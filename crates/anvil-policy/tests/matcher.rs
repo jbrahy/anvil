@@ -360,3 +360,47 @@ fn matcher_equality_is_structural_and_regex_by_pattern() {
     let c = compile(r#"path = { regex = "^/y" }"#, &d).unwrap();
     assert!(a == b && a != c);
 }
+
+#[test]
+fn non_ascii_utf8_header_values_still_match() {
+    let d = Data::default();
+    let mut r = Req::new("GET", "/");
+    r.headers.insert(
+        "user-agent",
+        HeaderValue::from_bytes("sqlmap é".as_bytes()).unwrap(),
+    );
+    let c = compile(
+        r#"header = { name = "User-Agent", contains = "sqlmap" }"#,
+        &d,
+    )
+    .unwrap();
+    assert!(r.eval(&c, &d));
+    let ca = compile(
+        r#"header = { name = "User-Agent", contains_any = ["SQLMAP"] }"#,
+        &d,
+    )
+    .unwrap();
+    assert!(r.eval(&ca, &d));
+    let re = compile(r#"header = { name = "User-Agent", regex = "é$" }"#, &d).unwrap();
+    assert!(r.eval(&re, &d));
+}
+
+#[test]
+fn header_and_query_need_exactly_one_test() {
+    let d = Data::default();
+    for src in [
+        r#"header = { name = "X-Admin" }"#,
+        r#"header = { name = "X-Admin", exact = "a", present = true }"#,
+        r#"query = { param = "a" }"#,
+        r#"query = { param = "a", exact = "1", present = true }"#,
+    ] {
+        let errs = compile(src, &d).unwrap_err();
+        assert_eq!(errs.len(), 1, "{src}");
+        let msg = &errs[0].message;
+        assert!(
+            msg.contains("test rule") && msg.contains("exactly one"),
+            "{msg}"
+        );
+        assert!(msg.contains("X-Admin") || msg.contains("\"a\""), "{msg}");
+    }
+}

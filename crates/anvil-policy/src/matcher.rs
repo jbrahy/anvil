@@ -14,6 +14,7 @@ use std::net::IpAddr;
 
 const MAX_REGEX_LEN: usize = 1024;
 
+#[derive(Debug)]
 pub struct RequestFacts<'a> {
     pub method: &'a http::Method,
     pub host: &'a Host,
@@ -23,6 +24,7 @@ pub struct RequestFacts<'a> {
     pub peer_ip: IpAddr,
 }
 
+#[derive(Debug)]
 pub struct EvalState {
     pub client_ip: IpAddr,
     pub vars: BTreeMap<String, String>,
@@ -167,6 +169,23 @@ impl Ctx<'_> {
                 return;
             }
         };
+        let set = [
+            h.exact.is_some(),
+            h.contains.is_some(),
+            h.contains_any.is_some(),
+            h.regex.is_some(),
+            h.present.is_some(),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count();
+        if set != 1 {
+            self.err(format!(
+                "header {:?} needs exactly one of exact, contains, contains_any, regex, present (found {set})",
+                h.name
+            ));
+            return;
+        }
         let mut push = |t: HeaderTest| out.push(Inner::Header(name.clone(), t));
         if let Some(v) = &h.exact {
             push(HeaderTest::Exact(v.clone()));
@@ -190,6 +209,14 @@ impl Ctx<'_> {
     }
 
     fn query(&mut self, q: &QueryMatch, out: &mut Vec<Inner>) {
+        let set = usize::from(q.exact.is_some()) + usize::from(q.present.is_some());
+        if set != 1 {
+            self.err(format!(
+                "query param {:?} needs exactly one of exact, present (found {set})",
+                q.param
+            ));
+            return;
+        }
         if let Some(v) = &q.exact {
             out.push(Inner::Query(q.param.clone(), QueryTest::Exact(v.clone())));
         }
@@ -350,7 +377,7 @@ fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTes
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| std::str::from_utf8(v.as_bytes()).ok())
         .any(|v| match test {
             HeaderTest::Exact(e) => v == e,
             HeaderTest::Contains(n) => v.to_ascii_lowercase().contains(n.as_str()),
