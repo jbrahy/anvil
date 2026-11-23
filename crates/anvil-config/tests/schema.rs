@@ -62,3 +62,33 @@ fn diagnostic_display() {
     };
     assert_eq!(d.to_string(), "error: a.toml:3: boom");
 }
+
+fn rejects(rule_body: &str) {
+    let src = format!("[[listeners]]\nname = \"a\"\nbind = []\n[[listeners.rules]]\n{rule_body}\n");
+    assert!(
+        anvil_config::parse_str(&src, Path::new("t.toml")).is_err(),
+        "should reject: {rule_body}"
+    );
+}
+
+#[test]
+fn unknown_key_in_respond_action_is_an_error() {
+    rejects(r#"then = [{ respond = { status = 200, contnet_type = "x" } }]"#);
+}
+
+#[test]
+fn unknown_key_in_set_header_action_is_an_error() {
+    rejects(r#"then = [{ set_header = { name = "a", value = "b", bogus = 1 } }]"#);
+}
+
+#[test]
+fn unknown_key_in_host_match_is_an_error() {
+    rejects("match = { host = { suffix = \"a\", bogus = 1 } }\nthen = []");
+}
+
+#[test]
+fn unknown_key_in_other_variants_is_an_error() {
+    rejects("match = { path = { prefix = \"/\", bogus = 1 } }\nthen = []");
+    rejects(r#"then = [{ site = { from_map = "m", bogus = 1 } }]"#);
+    rejects(r#"then = [{ redirect = { status = 301, location = "/", bogus = 1 } }]"#);
+}

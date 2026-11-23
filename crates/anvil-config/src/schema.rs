@@ -129,6 +129,7 @@ pub struct Match {
 /// `Exact("@name")` refers to a list.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
+#[serde(deny_unknown_fields)]
 pub enum HostMatch {
     Exact(String),
     Suffix { suffix: String },
@@ -137,6 +138,7 @@ pub enum HostMatch {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
+#[serde(deny_unknown_fields)]
 pub enum PathMatch {
     Exact(String),
     Prefix { prefix: String },
@@ -173,6 +175,7 @@ pub struct QueryMatch {
 /// `List("@name")` refers to a list.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
+#[serde(deny_unknown_fields)]
 pub enum IpMatch {
     List(String),
     Cidrs(Vec<String>),
@@ -187,6 +190,7 @@ pub struct VarMatch {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Action {
     SetHeader {
         name: String,
@@ -215,6 +219,7 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
+#[serde(deny_unknown_fields)]
 pub enum SiteTarget {
     Named(String),
     FromMap { from_map: String },
@@ -222,6 +227,7 @@ pub enum SiteTarget {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ResponseAction {
     SetHeader {
         name: String,
