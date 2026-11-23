@@ -1,0 +1,411 @@
+use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile, parse_str};
+use anvil_policy::{
+    Decision, HeaderOp, Host, NormalizedPath, Outcome, Policy, RequestFacts, ResponseOp, Template,
+};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+/// Build a policy from TOML plus in-memory data files. Each file is
+/// `(name, lines)`; a line is `key` (list) or `key value` (map). The name is
+/// looked up in the config's `maps` first, then `lists`.
+fn policy(src: &str, files: &[(&str, &[&str])]) -> Policy {
+    let config = parse_str(src, Path::new("t.toml")).unwrap();
+    let mut data = DataSet::default();
+    for (name, lines) in files {
+        let entries = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut f = l.split_whitespace();
+                RawEntry {
+                    line: i + 1,
+                    key: f.next().unwrap().to_string(),
+                    value: f.next().map(str::to_string),
+                }
+            })
+            .collect();
+        let file = RawFile {
+            path: PathBuf::from(format!("{name}.txt")),
+            entries,
+        };
+        if config.maps.contains_key(*name) {
+            data.maps.insert((*name).to_string(), file);
+        } else {
+            data.lists.insert((*name).to_string(), file);
+        }
+    }
+    let loaded = LoadedConfig {
+        config,
+        config_path: PathBuf::from("t.toml"),
+        data,
+    };
+    Policy::compile(&loaded).unwrap_or_else(|e| panic!("compile failed: {e:?}"))
+}
+
+struct Req {
+    host: Host,
+    path: NormalizedPath,
+    headers: HeaderMap,
+    peer: IpAddr,
+}
+
+fn req(host: &str, path: &str) -> Req {
+    Req {
+        host: Host::parse(host).unwrap(),
+        path: NormalizedPath::parse(path).unwrap(),
+        headers: HeaderMap::new(),
+        peer: "9.9.9.9".parse().unwrap(),
+    }
+}
+
+impl Req {
+    fn header(mut self, k: &'static str, v: &str) -> Self {
+        self.headers.append(k, HeaderValue::from_str(v).unwrap());
+        self
+    }
+    fn peer(mut self, ip: &str) -> Self {
+        self.peer = ip.parse().unwrap();
+        self
+    }
+    fn facts<'a>(&'a self, method: &'a Method) -> RequestFacts<'a> {
+        RequestFacts {
+            method,
+            host: &self.host,
+            path: &self.path,
+            query: None,
+            headers: &self.headers,
+            peer_ip: self.peer,
+        }
+    }
+    fn eval(&self, p: &Policy, listener: &str) -> Decision {
+        p.evaluate(listener, &self.facts(&Method::GET))
+    }
+}
+
+const BASE: &str = r#"
+[upstreams.sms_up]
+servers = ["10.0.0.1:80"]
+[upstreams.x_up]
+servers = ["10.0.0.2:80"]
+[sites.sms]
+upstream = "sms_up"
+[sites.x402]
+upstream = "x_up"
+"#;
+
+fn proxy(site: &str, upstream: &str) -> Outcome {
+    Outcome::Proxy {
+        site: site.into(),
+        upstream: upstream.into(),
+    }
+}
+
+#[test]
+fn listener_chooses_site_then_site_proxies() {
+    let src = format!(
+        r#"{BASE}
+[lists.sms_hosts]
+file = "h"
+kind = "host"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ host = "@sms_hosts" }}
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[("sms_hosts", &["a.example"])]);
+    let d = req("a.example", "/").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+}
+
+#[test]
+fn ua_rule_before_host_rule_wins() {
+    let src = format!(
+        r#"{BASE}
+[lists.sms]
+file = "h"
+kind = "host"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ host = "@sms", header = {{ name = "User-Agent", contains_any = ["googlebot"] }} }}
+then = [{{ site = "x402" }}]
+[[listeners.rules]]
+match = {{ host = "@sms" }}
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[("sms", &["a.example"])]);
+    let bot = req("a.example", "/").header("user-agent", "Googlebot/2.1");
+    assert_eq!(bot.eval(&p, "https").outcome, proxy("x402", "x_up"));
+    let human = req("a.example", "/").header("user-agent", "Mozilla");
+    assert_eq!(human.eval(&p, "https").outcome, proxy("sms", "sms_up"));
+}
+
+#[test]
+fn real_ip_from_trusted_proxy_only() {
+    let src = format!(
+        r#"{BASE}
+[lists.cf]
+file = "cf"
+kind = "cidr"
+[trusted_proxies.cloudflare]
+list = "cf"
+header = "CF-Connecting-IP"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+then = [{{ set_real_ip = "cloudflare" }}]
+"#
+    );
+    let p = policy(&src, &[("cf", &["173.245.48.0/20"])]);
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+    let d = req("a.example", "/")
+        .peer("173.245.48.5")
+        .header("cf-connecting-ip", "1.2.3.4")
+        .eval(&p, "https");
+    assert_eq!(d.client_ip, ip("1.2.3.4"));
+
+    let d = req("a.example", "/")
+        .peer("9.9.9.9")
+        .header("cf-connecting-ip", "1.2.3.4")
+        .eval(&p, "https");
+    assert_eq!(d.client_ip, ip("9.9.9.9"));
+
+    let d = req("a.example", "/")
+        .peer("173.245.48.5")
+        .header("cf-connecting-ip", "garbage")
+        .eval(&p, "https");
+    assert_eq!(d.client_ip, ip("173.245.48.5"));
+
+    let d = req("a.example", "/")
+        .peer("173.245.48.5")
+        .header("cf-connecting-ip", "1.2.3.4")
+        .header("cf-connecting-ip", "5.6.7.8")
+        .eval(&p, "https");
+    assert_eq!(d.client_ip, ip("173.245.48.5"));
+}
+
+#[test]
+fn parked_root_redirect_template() {
+    let src = r#"
+[lists.parked]
+file = "p"
+kind = "host"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = { host = "@parked", path = "/" }
+then = [{ redirect = { status = 301, location = "https://parking.example.net/?domain={host}" } }]
+"#;
+    let p = policy(src, &[("parked", &["parked.example"])]);
+    let d = req("Parked.Example:443", "/").eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Redirect {
+            status: StatusCode::MOVED_PERMANENTLY,
+            location: "https://parking.example.net/?domain=parked.example".into(),
+        }
+    );
+}
+
+#[test]
+fn template_values_are_not_reexpanded() {
+    let src = r#"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+then = [{ redirect = { status = 302, location = "https://x{path}" } }]
+"#;
+    let p = policy(src, &[]);
+    let d = req("a.example", "/%7Bhost%7D/{path}").eval(&p, "https");
+    match d.outcome {
+        Outcome::Redirect { location, .. } => assert_eq!(location, "https://x/%7Bhost%7D/{path}"),
+        other => panic!("unexpected {other}"),
+    }
+}
+
+#[test]
+fn from_map_miss_falls_through() {
+    let src = format!(
+        r#"{BASE}
+[maps.apps]
+file = "m"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+then = [{{ set_header = {{ name = "X-Queued", value = "1" }} }}, {{ site = {{ from_map = "apps" }} }}]
+[[listeners.rules]]
+then = [{{ respond = {{ status = 418 }} }}]
+"#
+    );
+    let p = policy(&src, &[("apps", &["a.example sms"])]);
+    let d = req("b.example", "/").eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Respond {
+            status: StatusCode::IM_A_TEAPOT,
+            content_type: None,
+            body: String::new()
+        }
+    );
+    assert!(d.request_ops.is_empty(), "queued ops must be discarded");
+    let d = req("a.example", "/").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+    assert_eq!(d.request_ops.len(), 1);
+}
+
+#[test]
+fn always_ops_survive_on_redirect_others_dropped() {
+    let src = r#"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+response = [
+  { set_header = { name = "Strict-Transport-Security", value = "max-age=1", always = true } },
+  { set_header = { name = "X-Other", value = "x" } },
+  { del_header = "Server" },
+]
+[[listeners.rules]]
+then = [{ redirect = { status = 301, location = "https://x/" } }]
+"#;
+    let p = policy(src, &[]);
+    let d = req("a.example", "/").eval(&p, "https");
+    assert_eq!(d.response_ops.len(), 1);
+    match &d.response_ops[0] {
+        ResponseOp::Set { name, always, .. } => {
+            assert_eq!(name.as_str(), "strict-transport-security");
+            assert!(*always);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn no_terminal_no_default_is_404() {
+    let src = r#"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+"#;
+    let p = policy(src, &[]);
+    let d = req("a.example", "/").eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Respond {
+            status: StatusCode::NOT_FOUND,
+            content_type: None,
+            body: String::new()
+        }
+    );
+}
+
+#[test]
+fn template_rejects_unknown_placeholder() {
+    assert!(Template::parse("{nope}").is_err());
+    assert!(Template::parse("{{lit}}").is_ok());
+}
+
+#[test]
+fn site_rules_run_after_listener_and_ops_accumulate_in_order() {
+    let src = r#"
+[upstreams.u]
+servers = ["10.0.0.1:80"]
+[sites.s]
+upstream = "u"
+response = [{ del_header = "X-Powered-By" }]
+[[sites.s.rules]]
+match = { path = { prefix = "/blocked" } }
+then = [{ deny = 403 }]
+[[sites.s.rules]]
+then = [{ set_header = { name = "X-Site", value = "{host}" } }]
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "s"
+response = [{ del_header = "Server" }]
+[[listeners.rules]]
+then = [{ set_header = { name = "X-L", value = "{method}" } }]
+"#;
+    let p = policy(src, &[]);
+    let d = req("a.example", "/ok").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("s", "u"));
+    let names: Vec<_> = d
+        .request_ops
+        .iter()
+        .map(|o| match o {
+            HeaderOp::Set(n, _) | HeaderOp::Del(n) => n.as_str().to_string(),
+        })
+        .collect();
+    assert_eq!(names, ["x-l", "x-site"]);
+    assert_eq!(d.response_ops.len(), 2);
+    let d = req("a.example", "/blocked/x").eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Deny {
+            status: StatusCode::FORBIDDEN
+        }
+    );
+}
+
+#[test]
+fn explain_traces_rules_and_decision() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ path = "/nope" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    let r = req("a.example", "/");
+    let (d, trace) = p.explain("https", &r.facts(&Method::GET));
+    assert_eq!(d.outcome.to_string(), "proxy site=sms upstream=sms_up");
+    assert_eq!(
+        trace,
+        [
+            "listener https rule 1: no match",
+            "listener https rule 2: matched",
+            "decision: proxy site=sms upstream=sms_up",
+        ]
+    );
+}
+
+#[test]
+fn site_proxy_action_overrides_upstream() {
+    let src = format!(
+        r#"{BASE}
+[[sites.sms.rules]]
+match = {{ path = {{ prefix = "/x" }} }}
+then = [{{ proxy = "x_up" }}]
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+"#
+    );
+    let p = policy(&src, &[]);
+    assert_eq!(
+        req("a.example", "/x/1").eval(&p, "https").outcome,
+        proxy("sms", "x_up")
+    );
+    assert_eq!(
+        req("a.example", "/y").eval(&p, "https").outcome,
+        proxy("sms", "sms_up")
+    );
+}

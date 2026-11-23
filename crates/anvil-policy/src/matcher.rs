@@ -30,6 +30,17 @@ pub struct EvalState {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Compile a config regex, enforcing the length and size limits.
+pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
+    if pattern.chars().count() > MAX_REGEX_LEN {
+        return Err(format!("regex is longer than {MAX_REGEX_LEN} characters"));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("bad regex {pattern:?}: {e}"))
+}
+
 /// A regex compared by its pattern string.
 #[derive(Debug, Clone)]
 struct Rx(Regex);
@@ -97,14 +108,10 @@ impl Ctx<'_> {
     }
 
     fn regex(&mut self, pattern: &str) -> Option<Rx> {
-        if pattern.chars().count() > MAX_REGEX_LEN {
-            self.err(format!("regex is longer than {MAX_REGEX_LEN} characters"));
-            return None;
-        }
-        match RegexBuilder::new(pattern).size_limit(1 << 20).build() {
+        match build_regex(pattern) {
             Ok(r) => Some(Rx(r)),
             Err(e) => {
-                self.err(format!("bad regex {pattern:?}: {e}"));
+                self.err(e);
                 None
             }
         }
@@ -357,7 +364,7 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
     }
 }
 
-fn in_nets(nets: &[IpNet], ip: IpAddr) -> bool {
+pub(crate) fn in_nets(nets: &[IpNet], ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     nets.iter().any(|n| n.contains(&ip))
 }
