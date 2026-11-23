@@ -1,3 +1,6 @@
 .remember/
 /target/
 .superpowers/
+fuzz/corpus
+fuzz/artifacts
+fuzz/target

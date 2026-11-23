@@ -1,0 +1,32 @@
+# Fuzzing
+
+Three libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member, so
+`scripts/check.sh` never builds it).
+
+| Target | What it checks |
+|---|---|
+| `path_normalize` | On `Ok`, `NormalizedPath::decoded()` has no `/../`, `/./`, trailing `/..` or `/.`, backslash or NUL, and `raw()` equals the input. |
+| `host_parse` | On `Ok`, `Host::as_str()` contains only `[a-z0-9._\-\[\]:]` and re-parsing it yields the same `Host`. |
+| `config_parse` | Arbitrary UTF-8 into `anvil_config::parse_str` never panics. |
+
+## Running
+
+cargo-fuzz needs a nightly toolchain: `rustup toolchain install nightly --profile minimal`.
+
+If `cargo` on your PATH is not the rustup proxy (for example Homebrew's), `+nightly` and
+`--toolchain` do not work. Put the nightly bin directory first instead:
+
+```
+export PATH="$(dirname "$(rustup which --toolchain nightly cargo)"):$PATH"
+~/.cargo/bin/cargo-fuzz run path_normalize -- -max_total_time=120
+~/.cargo/bin/cargo-fuzz run host_parse -- -max_total_time=120
+~/.cargo/bin/cargo-fuzz run config_parse -- -max_total_time=120
+```
+
+With a rustup-proxy `cargo`, `cargo +nightly fuzz run <target> -- -max_total_time=120` works.
+
+## Time budget
+
+Each target is run for 120 seconds at plan time (`-max_total_time=120`). Corpus, artifacts
+and build output (`fuzz/corpus`, `fuzz/artifacts`, `fuzz/target`) are git-ignored. A crash
+is a real bug: fix the library, add a regression test in that crate's tests, rerun.
