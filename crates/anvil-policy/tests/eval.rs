@@ -1,6 +1,7 @@
 use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile, parse_str};
 use anvil_policy::{
-    Decision, HeaderOp, Host, NormalizedPath, Outcome, Policy, RequestFacts, ResponseOp, Template,
+    Decision, EvalState, HeaderOp, Host, NormalizedPath, Outcome, Policy, RequestFacts, ResponseOp,
+    Template,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::net::IpAddr;
@@ -408,4 +409,153 @@ default_site = "sms"
         req("a.example", "/y").eval(&p, "https").outcome,
         proxy("sms", "sms_up")
     );
+}
+
+#[test]
+fn site_redirect_or_deny_keeps_only_always_response_ops() {
+    let src = r#"
+[upstreams.u]
+servers = ["10.0.0.1:80"]
+[sites.s]
+upstream = "u"
+response = [
+  { set_header = { name = "X-Site-Always", value = "a", always = true } },
+  { set_header = { name = "X-Site-Plain", value = "p" } },
+  { del_header = "X-Gone" },
+]
+[[sites.s.rules]]
+match = { path = "/r" }
+then = [{ redirect = { status = 302, location = "https://x/" } }]
+[[sites.s.rules]]
+match = { path = "/d" }
+then = [{ deny = 403 }]
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "s"
+response = [{ set_header = { name = "X-L-Plain", value = "p" } }]
+"#;
+    let p = policy(src, &[]);
+    for path in ["/r", "/d"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.response_ops.len(), 1, "{path}");
+        match &d.response_ops[0] {
+            ResponseOp::Set { name, always, .. } => {
+                assert_eq!(name.as_str(), "x-site-always");
+                assert!(*always);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn from_map_miss_rolls_back_client_ip_and_vars() {
+    let src = format!(
+        r#"{BASE}
+[lists.cf]
+file = "cf"
+kind = "cidr"
+[trusted_proxies.cloudflare]
+list = "cf"
+header = "CF-Connecting-IP"
+[maps.apps]
+file = "m"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+then = [
+  {{ set_real_ip = "cloudflare" }},
+  {{ set_var = {{ name = "v", value = "1" }} }},
+  {{ site = {{ from_map = "apps" }} }},
+]
+[[listeners.rules]]
+match = {{ var = {{ name = "v", equals = "1" }} }}
+then = [{{ respond = {{ status = 418 }} }}]
+[[listeners.rules]]
+then = [{{ set_header = {{ name = "X-Ip", value = "{{src_ip}}" }} }}, {{ deny = 403 }}]
+"#
+    );
+    let p = policy(
+        &src,
+        &[("cf", &["173.245.48.0/20"]), ("apps", &["a.example sms"])],
+    );
+    let d = req("b.example", "/")
+        .peer("173.245.48.5")
+        .header("cf-connecting-ip", "1.2.3.4")
+        .eval(&p, "https");
+    // The var must not survive (rule 2 does not fire) and the IP must be restored.
+    assert_eq!(
+        d.outcome,
+        Outcome::Deny {
+            status: StatusCode::FORBIDDEN
+        }
+    );
+    assert_eq!(d.client_ip, "173.245.48.5".parse::<IpAddr>().unwrap());
+    match &d.request_ops[0] {
+        HeaderOp::Set(_, t) => {
+            let r = req("b.example", "/");
+            let st = EvalState {
+                client_ip: d.client_ip,
+                vars: Default::default(),
+            };
+            assert_eq!(t.render(&r.facts(&Method::GET), &st), "173.245.48.5");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn src_ip_template_renders_client_ip_after_set_real_ip() {
+    let src = format!(
+        r#"{BASE}
+[lists.cf]
+file = "cf"
+kind = "cidr"
+[trusted_proxies.cloudflare]
+list = "cf"
+header = "CF-Connecting-IP"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+then = [
+  {{ set_header = {{ name = "X-Before", value = "{{src_ip}}" }} }},
+  {{ set_real_ip = "cloudflare" }},
+  {{ set_header = {{ name = "X-After", value = "{{src_ip}}" }} }},
+]
+"#
+    );
+    let p = policy(&src, &[("cf", &["173.245.48.0/20"])]);
+    let r = req("a.example", "/")
+        .peer("173.245.48.5")
+        .header("cf-connecting-ip", "1.2.3.4");
+    let d = r.eval(&p, "https");
+    let st = EvalState {
+        client_ip: d.client_ip,
+        vars: Default::default(),
+    };
+    let m = Method::GET;
+    let rendered: Vec<String> = d
+        .request_ops
+        .iter()
+        .map(|o| match o {
+            HeaderOp::Set(_, t) => t.render(&r.facts(&m), &st),
+            HeaderOp::Del(_) => unreachable!(),
+        })
+        .collect();
+    assert_eq!(rendered, ["173.245.48.5", "1.2.3.4"]);
+}
+
+#[test]
+fn doubled_braces_render_as_literal_placeholder_text() {
+    let t = Template::parse("{{host}}").unwrap();
+    let r = req("a.example", "/");
+    let st = EvalState {
+        client_ip: r.peer,
+        vars: Default::default(),
+    };
+    assert_eq!(t.render(&r.facts(&Method::GET), &st), "{host}");
 }
