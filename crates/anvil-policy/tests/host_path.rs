@@ -1,0 +1,143 @@
+use anvil_policy::{Host, HostError, NormalizedPath, PathError};
+use proptest::prelude::*;
+
+#[test]
+fn host_normalization_cases() {
+    for (raw, want) in [
+        ("Example.COM", "example.com"),
+        ("example.com:8443", "example.com"),
+        ("example.com.", "example.com"),
+        ("[::1]:8443", "[::1]"),
+        ("[::1]", "[::1]"),
+        ("10.0.0.1:80", "10.0.0.1"),
+        ("a_b.example.com", "a_b.example.com"),
+    ] {
+        assert_eq!(Host::parse(raw).unwrap().as_str(), want, "{raw}");
+    }
+    for (raw, err) in [
+        ("", HostError::Empty),
+        ("a..b", HostError::EmptyLabel),
+        ("a b", HostError::BadChar(' ')),
+        ("ex.com:99999", HostError::BadPort),
+        ("ex.com:", HostError::BadPort),
+        ("[::zz]", HostError::BadIpv6),
+        ("::1", HostError::BadChar(':')),
+    ] {
+        assert_eq!(Host::parse(raw).unwrap_err(), err, "{raw}");
+    }
+    assert_eq!(
+        Host::parse(&"a".repeat(64)).unwrap_err(),
+        HostError::LabelTooLong
+    );
+}
+
+#[test]
+fn host_edge_cases() {
+    assert_eq!(Host::parse("a..").unwrap_err(), HostError::EmptyLabel);
+    assert_eq!(Host::parse(".").unwrap_err(), HostError::Empty);
+    assert_eq!(Host::parse(":80").unwrap_err(), HostError::Empty);
+    assert_eq!(Host::parse("ex.com:65535").unwrap().as_str(), "ex.com");
+    assert_eq!(Host::parse("ex.com:65536").unwrap_err(), HostError::BadPort);
+    assert_eq!(Host::parse("ex.com:80a").unwrap_err(), HostError::BadPort);
+    assert_eq!(
+        Host::parse("ex.com:123456").unwrap_err(),
+        HostError::BadPort
+    );
+    assert_eq!(Host::parse("[::1]x").unwrap_err(), HostError::BadIpv6);
+    assert_eq!(Host::parse("[::1").unwrap_err(), HostError::BadIpv6);
+    assert_eq!(Host::parse("[::1]:").unwrap_err(), HostError::BadPort);
+    assert_eq!(Host::parse("a:1:2").unwrap_err(), HostError::BadChar(':'));
+    assert_eq!(
+        Host::parse("caf\u{e9}.com").unwrap_err(),
+        HostError::BadChar('\u{e9}')
+    );
+    assert_eq!(Host::parse("a/b").unwrap_err(), HostError::BadChar('/'));
+    let long = format!("{0}.{0}.{0}.{0}", "a".repeat(63));
+    assert_eq!(Host::parse(&long).unwrap_err(), HostError::TooLong);
+    let ok = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
+    assert_eq!(ok.len(), 253);
+    assert!(Host::parse(&ok).is_ok());
+}
+
+#[test]
+fn path_attack_cases() {
+    use PathError::*;
+    for (raw, err) in [
+        ("/%2e%2e/etc", DotSegment),
+        ("/%2E%2E/", DotSegment),
+        ("/a/../b", DotSegment),
+        ("/./a", DotSegment),
+        ("/a%2fb", EncodedSlash),
+        ("/a%5Cb", EncodedBackslash),
+        ("/a\\b", Backslash),
+        ("/%00", Nul),
+        ("/%c0%ae%c0%ae/", InvalidUtf8),
+        ("/%zz", BadEscape),
+        ("/%2", BadEscape),
+        ("relative", NotAbsolute),
+        ("/a%0ab", ControlChar),
+    ] {
+        assert_eq!(NormalizedPath::parse(raw).unwrap_err(), err, "{raw}");
+    }
+    let p = NormalizedPath::parse("/%252e%252e/x").unwrap();
+    assert_eq!(p.decoded(), "/%2e%2e/x");
+    assert_eq!(p.raw(), "/%252e%252e/x");
+    assert_eq!(
+        NormalizedPath::parse("/caf%C3%A9//x").unwrap().decoded(),
+        "/café//x"
+    );
+}
+
+#[test]
+fn path_edge_cases() {
+    use PathError::*;
+    for (raw, err) in [
+        ("", NotAbsolute),
+        ("/a%2Fb", EncodedSlash),
+        ("/a%5cb", EncodedBackslash),
+        ("/a\tb", ControlChar),
+        ("/a\x7fb", ControlChar),
+        ("/a%7fb", ControlChar),
+        ("/..", DotSegment),
+        ("/a/.", DotSegment),
+        ("/%2e", DotSegment),
+        ("/%", BadEscape),
+        ("/%0", BadEscape),
+        ("/%g0", BadEscape),
+        // Scan order: the first offending byte wins.
+        ("/\\%zz", Backslash),
+        ("/%zz\\", BadEscape),
+        ("/%2f%00", EncodedSlash),
+    ] {
+        assert_eq!(NormalizedPath::parse(raw).unwrap_err(), err, "{raw:?}");
+    }
+    assert_eq!(NormalizedPath::parse("/...").unwrap().decoded(), "/...");
+    assert_eq!(NormalizedPath::parse("/").unwrap().decoded(), "/");
+    assert_eq!(NormalizedPath::parse("//a//").unwrap().decoded(), "//a//");
+}
+
+proptest! {
+    #[test]
+    fn decoded_never_contains_dot_segment_or_backslash(
+        s in prop_oneof![any::<String>(), "/[a-zA-Z0-9%./\\\\]{0,24}"]
+    ) {
+        if let Ok(p) = NormalizedPath::parse(&s) {
+            let d = p.decoded();
+            prop_assert!(!d.contains("/../"));
+            prop_assert!(!d.contains("/./"));
+            prop_assert!(!d.contains('\\'));
+            prop_assert!(!d.contains('\0'));
+            prop_assert!(!d.ends_with("/.."));
+            prop_assert!(!d.ends_with("/."));
+        }
+    }
+
+    #[test]
+    fn host_parse_is_idempotent(
+        s in prop_oneof![any::<String>(), "[a-zA-Z0-9._:\\[\\]-]{0,40}"]
+    ) {
+        if let Ok(h) = Host::parse(&s) {
+            prop_assert_eq!(Host::parse(h.as_str()), Ok(h));
+        }
+    }
+}
