@@ -1,0 +1,20 @@
+[package]
+name = "anvil"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anvil-config = { version = "0.1.0", path = "../anvil-config" }
+anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
+clap = { version = "4.6.9", features = ["derive"] }
+http = "1.5.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

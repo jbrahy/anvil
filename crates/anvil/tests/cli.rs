@@ -1,0 +1,226 @@
+use assert_cmd::Command;
+use std::path::Path;
+
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/edge-subset");
+const CFG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/edge-subset/anvil.toml"
+);
+
+fn anvil() -> Command {
+    Command::cargo_bin("anvil").unwrap()
+}
+
+/// Runs `anvil explain CFG --listener https ...args` and returns stdout.
+fn explain(args: &[&str]) -> String {
+    let out = anvil()
+        .args(["explain", CFG, "--listener", "https"])
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+const BOT_UA: &str = "User-Agent: Mozilla/5.0 (compatible; GoogleBot/2.1)";
+
+#[test]
+fn validate_edge_subset_ok() {
+    anvil()
+        .args(["validate", CFG])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners, 5 sites,"));
+}
+
+#[test]
+fn validate_prints_exact_summary_line() {
+    anvil()
+        .args(["validate", CFG])
+        .assert()
+        .success()
+        .stdout("ok: 1 listeners, 5 sites, 5 upstreams, 2 maps (4 entries), 3 lists (6 entries)\n");
+}
+
+#[test]
+fn ai_crawler_goes_to_x402() {
+    let out = explain(&[
+        "--host",
+        "rd.sms-one.example",
+        "--path",
+        "/Sabc123",
+        "--header",
+        BOT_UA,
+    ]);
+    assert!(
+        out.contains("decision: proxy site=x402 upstream=x402"),
+        "{out}"
+    );
+}
+
+#[test]
+fn sms_host_goes_to_sms_proxy() {
+    let out = explain(&[
+        "--host",
+        "rd.sms-one.example",
+        "--path",
+        "/Sabc123",
+        "--header",
+        "User-Agent: Mozilla/5.0",
+    ]);
+    assert!(out.contains("decision: proxy site=sms_proxy"), "{out}");
+}
+
+#[test]
+fn parked_root_redirects() {
+    let out = explain(&["--host", "parked-one.example", "--path", "/"]);
+    assert!(
+        out.contains(
+            "decision: redirect 301 https://parking.example.net/?domain=parked-one.example"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn suffix_map_routes_subdomain() {
+    let out = explain(&["--host", "a.appstack.example", "--path", "/"]);
+    assert!(out.contains("site=be_nvm"), "{out}");
+}
+
+#[test]
+fn cloudflare_real_ip() {
+    let out = explain(&[
+        "--host",
+        "a.example",
+        "--path",
+        "/",
+        "--peer-ip",
+        "173.245.48.7",
+        "--header",
+        "CF-Connecting-IP: 198.51.100.4",
+    ]);
+    assert!(out.ends_with("client_ip: 198.51.100.4\n"), "{out}");
+}
+
+#[test]
+fn default_peer_ip_is_reported_last() {
+    let out = explain(&["--host", "a.example", "--path", "/healthz"]);
+    assert!(out.contains("decision: respond 200"), "{out}");
+    assert!(out.ends_with("client_ip: 203.0.113.9\n"), "{out}");
+}
+
+#[test]
+fn query_is_split_from_path() {
+    let out = explain(&["--host", "a.example", "--path", "/healthz?x=1"]);
+    assert!(out.contains("decision: respond 200"), "{out}");
+}
+
+#[test]
+fn traversal_path_is_rejected() {
+    anvil()
+        .args([
+            "explain",
+            CFG,
+            "--listener",
+            "https",
+            "--host",
+            "a.example",
+            "--path",
+            "/%2e%2e/x",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicates::str::contains("error: DotSegment"));
+}
+
+#[test]
+fn invalid_host_is_rejected() {
+    anvil()
+        .args([
+            "explain",
+            CFG,
+            "--listener",
+            "https",
+            "--host",
+            "",
+            "--path",
+            "/",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicates::str::contains("error: Empty"));
+}
+
+#[test]
+fn malformed_header_is_a_usage_error() {
+    anvil()
+        .args([
+            "explain",
+            CFG,
+            "--listener",
+            "https",
+            "--host",
+            "a.example",
+            "--path",
+            "/",
+            "--header",
+            "NoColon",
+        ])
+        .assert()
+        .code(2);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn broken_config_exits_1_with_all_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let src = std::fs::read_to_string(&cfg).unwrap();
+    let broken = src
+        .replace("upstream = \"x402\"", "upstream = \"nope_one\"")
+        .replace("upstream = \"be_nvm\"", "upstream = \"nope_two\"");
+    std::fs::write(&cfg, broken).unwrap();
+
+    let out = anvil()
+        .arg("validate")
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(lines.iter().all(|l| l.starts_with("error: ")), "{stderr}");
+}
+
+#[test]
+fn explain_with_broken_config_exits_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let src = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        src.replace("upstream = \"x402\"", "upstream = \"nope\""),
+    )
+    .unwrap();
+    anvil()
+        .arg("explain")
+        .arg(&cfg)
+        .args(["--listener", "https", "--host", "a.example", "--path", "/"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::starts_with("error: "));
+}

@@ -1,0 +1,132 @@
+//! The `anvil` command line: validate a config and explain a routing decision.
+
+use anvil_policy::{Host, NormalizedPath, Policy, RequestFacts};
+use clap::{Parser, Subcommand};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "anvil", version, about = "Security-focused edge proxy")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Load and compile a config, reporting every error.
+    Validate { config: PathBuf },
+    /// Show how a request would be routed.
+    Explain {
+        config: PathBuf,
+        #[arg(long)]
+        listener: String,
+        #[arg(long)]
+        host: String,
+        /// Path with an optional `?query`.
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value = "GET")]
+        method: Method,
+        /// Request header as "Name: value"; may be repeated.
+        #[arg(long = "header", value_parser = parse_header)]
+        headers: Vec<(HeaderName, HeaderValue)>,
+        #[arg(long, default_value = "203.0.113.9")]
+        peer_ip: IpAddr,
+    },
+}
+
+/// Split on the first ':' and trim the value.
+fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
+    let (name, value) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected \"Name: value\", got {s:?}"))?;
+    let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|e| e.to_string())?;
+    let value = HeaderValue::from_str(value.trim()).map_err(|e| e.to_string())?;
+    Ok((name, value))
+}
+
+fn compile(config: &Path) -> Result<Policy, ExitCode> {
+    anvil_config::load(config)
+        .and_then(|loaded| Policy::compile(&loaded))
+        .map_err(|diagnostics| {
+            for d in diagnostics {
+                eprintln!("{d}");
+            }
+            ExitCode::from(1)
+        })
+}
+
+fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::Validate { config } => match compile(&config) {
+            Ok(policy) => {
+                let s = policy.summary();
+                println!(
+                    "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
+                    s.listeners,
+                    s.sites,
+                    s.upstreams,
+                    s.maps,
+                    s.map_entries,
+                    s.lists,
+                    s.list_entries
+                );
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
+        Command::Explain {
+            config,
+            listener,
+            host,
+            path,
+            method,
+            headers,
+            peer_ip,
+        } => {
+            let policy = match compile(&config) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let (path, query) = match path.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (path.as_str(), None),
+            };
+            let host = match Host::parse(&host) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("error: {e:?}");
+                    return ExitCode::from(2);
+                }
+            };
+            let path = match NormalizedPath::parse(path) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("error: {e:?}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.append(name, value);
+            }
+            let facts = RequestFacts {
+                method: &method,
+                host: &host,
+                path: &path,
+                query,
+                headers: &map,
+                peer_ip,
+            };
+            let (decision, trace) = policy.explain(&listener, &facts);
+            for line in trace {
+                println!("{line}");
+            }
+            println!("client_ip: {}", decision.client_ip);
+            ExitCode::SUCCESS
+        }
+    }
+}

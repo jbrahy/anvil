@@ -1,0 +1,104 @@
+# Hand-written copy of the edge's routing, using example hosts only.
+
+[lists.cloudflare_ips]
+file = "cloudflare-ips.list"
+kind = "cidr"
+
+[lists.sms_proxy_hosts]
+file = "sms-proxy-hosts.list"
+kind = "host"
+
+[lists.parked_hosts]
+file = "parked-hosts.list"
+kind = "host"
+
+[maps.app_backends]
+file = "app-backends.map"
+
+[maps.app_backends_suffix]
+file = "app-backends-suffix.map"
+match = "suffix"
+
+[trusted_proxies.cloudflare]
+list = "cloudflare_ips"
+header = "CF-Connecting-IP"
+
+[upstreams.sms_proxy]
+servers = ["127.0.0.1:8080"]
+
+[upstreams.x402]
+servers = ["127.0.0.1:8081"]
+
+[upstreams.be_listicle]
+servers = ["10.0.10.162:80"]
+
+[upstreams.be_nvm]
+servers = ["10.0.10.198:443"]
+
+[upstreams.affiliate_sms]
+servers = ["www.tracker.example.net:80"]
+
+[sites.sms_proxy]
+upstream = "sms_proxy"
+response = [{ del_header = "Server" }]
+
+[sites.x402]
+upstream = "x402"
+
+[sites.be_listicle]
+upstream = "be_listicle"
+response = [{ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https://\\1" } }]
+
+[sites.be_nvm]
+upstream = "be_nvm"
+
+[sites.affiliate_sms]
+upstream = "affiliate_sms"
+
+[[sites.affiliate_sms.rules]]
+then = [{ set_header = { name = "Host", value = "www.landing.example.net" } }, { proxy = "affiliate_sms" }]
+
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+
+[[listeners.rules]]
+match = { src_ip = "@cloudflare_ips" }
+then = [{ set_real_ip = "cloudflare" }]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "OKAY" } }]
+
+[[listeners.rules]]
+match = { host = "@sms_proxy_hosts", header = { name = "User-Agent", contains_any = ["googlebot", "oai-searchbot", "claude-user", "perplexitybot", "bytespider", "ccbot", "diffbot", "timpibot"] } }
+then = [{ site = "x402" }]
+
+[[listeners.rules]]
+match = { host = "@sms_proxy_hosts" }
+then = [{ site = "sms_proxy" }]
+
+[[listeners.rules]]
+then = [{ site = { from_map = "app_backends" } }]
+
+[[listeners.rules]]
+then = [{ site = { from_map = "app_backends_suffix" } }]
+
+[[listeners.rules]]
+match = { host = "@parked_hosts", path = "/" }
+then = [{ redirect = { status = 301, location = "https://parking.example.net/?domain={host}" } }]
+
+[[listeners.rules]]
+match = { path = "/robots.txt" }
+then = [{ respond = { status = 200, body = "User-agent: *\nDisallow: /" } }]
+
+[[listeners.rules]]
+match = { path = "/favicon.ico" }
+then = [{ deny = 404 }]
+
+[[listeners.rules]]
+match = { path = { regex = "^/(cmp|J)[a-zA-Z0-9]{6,10}/[a-zA-Z0-9]{6,10}/?$" } }
+then = [{ site = "affiliate_sms" }]
+
+[[listeners.response]]
+set_header = { name = "Strict-Transport-Security", value = "max-age=63072000", always = true }
