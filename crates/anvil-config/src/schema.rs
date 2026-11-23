@@ -1,0 +1,238 @@
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub global: Global,
+    #[serde(default)]
+    pub trusted_proxies: BTreeMap<String, TrustedProxy>,
+    #[serde(default)]
+    pub maps: BTreeMap<String, MapDef>,
+    #[serde(default)]
+    pub lists: BTreeMap<String, ListDef>,
+    #[serde(default)]
+    pub upstreams: BTreeMap<String, Upstream>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, Site>,
+    pub listeners: Vec<Listener>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Global {
+    pub user: Option<String>,
+}
+
+/// `list` must name a list of kind `cidr`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedProxy {
+    pub list: String,
+    pub header: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapDef {
+    pub file: PathBuf,
+    #[serde(default, rename = "match")]
+    pub match_kind: MapMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapMatch {
+    #[default]
+    Exact,
+    Suffix,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListDef {
+    pub file: PathBuf,
+    pub kind: ListKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListKind {
+    Host,
+    Cidr,
+    String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub servers: Vec<String>,
+    pub health: Option<HealthCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    pub path: String,
+    pub interval: String,
+    pub expect_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub response: Vec<ResponseAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    pub name: String,
+    pub bind: Vec<String>,
+    pub tls: Option<String>,
+    pub default_site: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub response: Vec<ResponseAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(default, rename = "match")]
+    pub matcher: Match,
+    pub then: Vec<Action>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Match {
+    pub host: Option<HostMatch>,
+    pub path: Option<PathMatch>,
+    pub method: Option<OneOrMany>,
+    pub header: Option<HeaderMatch>,
+    pub query: Option<QueryMatch>,
+    pub src_ip: Option<IpMatch>,
+    pub var: Option<VarMatch>,
+    pub all: Option<Vec<Match>>,
+    pub any: Option<Vec<Match>>,
+    pub not: Option<Box<Match>>,
+}
+
+/// `Exact("@name")` refers to a list.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum HostMatch {
+    Exact(String),
+    Suffix { suffix: String },
+    Map { map: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum PathMatch {
+    Exact(String),
+    Prefix { prefix: String },
+    Regex { regex: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Exactly one test must be set; that is checked at validation time.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderMatch {
+    pub name: String,
+    pub exact: Option<String>,
+    pub contains: Option<String>,
+    pub contains_any: Option<Vec<String>>,
+    pub regex: Option<String>,
+    pub present: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryMatch {
+    pub param: String,
+    pub exact: Option<String>,
+    pub present: Option<bool>,
+}
+
+/// `List("@name")` refers to a list.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum IpMatch {
+    List(String),
+    Cidrs(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VarMatch {
+    pub name: String,
+    pub equals: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    SetHeader {
+        name: String,
+        value: String,
+    },
+    DelHeader(String),
+    SetVar {
+        name: String,
+        value: String,
+    },
+    SetRealIp(String),
+    Site(SiteTarget),
+    Proxy(String),
+    Redirect {
+        status: u16,
+        location: String,
+    },
+    Respond {
+        status: u16,
+        content_type: Option<String>,
+        #[serde(default)]
+        body: String,
+    },
+    Deny(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum SiteTarget {
+    Named(String),
+    FromMap { from_map: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseAction {
+    SetHeader {
+        name: String,
+        value: String,
+        #[serde(default)]
+        always: bool,
+    },
+    DelHeader(String),
+    ReplaceHeader {
+        name: String,
+        regex: String,
+        replace: String,
+    },
+}

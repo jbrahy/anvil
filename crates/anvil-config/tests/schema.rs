@@ -1,0 +1,64 @@
+use anvil_config::diag::Diagnostic;
+use anvil_config::schema::{Action, IpMatch, ResponseAction, SiteTarget};
+use std::path::Path;
+
+#[test]
+fn parses_spec_style_config() {
+    let src = r#"
+        [lists.cf]
+        file = "lists/cf.txt"
+        kind = "cidr"
+        [trusted_proxies.cloudflare]
+        list = "cf"
+        header = "CF-Connecting-IP"
+        [upstreams.sms]
+        servers = ["127.0.0.1:8080"]
+        health = { path = "/healthz", interval = "5s" }
+        [sites.sms]
+        upstream = "sms"
+        response = [{ del_header = "Server" }]
+        [[listeners]]
+        name = "http"
+        bind = ["0.0.0.0:80"]
+        [[listeners.rules]]
+        match = { src_ip = "@cf" }
+        then = [{ set_real_ip = "cloudflare" }]
+        [[listeners.rules]]
+        match = { host = { suffix = "example.com" }, path = { regex = "^/A[a-zA-Z0-9]{5,10}$" } }
+        then = [{ site = "sms" }]
+        [[listeners.rules]]
+        match = { path = "/robots.txt" }
+        then = [{ respond = { status = 200, content_type = "text/plain", body = "User-agent: *\nDisallow: /" } }]
+    "#;
+    let cfg = anvil_config::parse_str(src, Path::new("t.toml")).unwrap();
+    assert_eq!(cfg.listeners[0].rules.len(), 3);
+    assert_eq!(
+        cfg.listeners[0].rules[1].then,
+        vec![Action::Site(SiteTarget::Named("sms".into()))]
+    );
+    assert_eq!(
+        cfg.sites["sms"].response,
+        vec![ResponseAction::DelHeader("Server".into())]
+    );
+    assert!(
+        matches!(cfg.listeners[0].rules[0].matcher.src_ip, Some(IpMatch::List(ref s)) if s == "@cf")
+    );
+}
+
+#[test]
+fn unknown_key_is_an_error_with_line() {
+    let src = "[[listeners]]\nname = \"a\"\nbind = []\nbogus = 1\n";
+    let d = anvil_config::parse_str(src, Path::new("t.toml")).unwrap_err();
+    assert_eq!(d.line, Some(4));
+    assert!(d.message.contains("bogus"));
+}
+
+#[test]
+fn diagnostic_display() {
+    let d = Diagnostic {
+        file: "a.toml".into(),
+        line: Some(3),
+        message: "boom".into(),
+    };
+    assert_eq!(d.to_string(), "error: a.toml:3: boom");
+}
