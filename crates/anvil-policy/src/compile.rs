@@ -7,13 +7,13 @@ use crate::eval::{
 use crate::matcher::{Matcher, build_regex};
 use crate::template::Template;
 use anvil_config::LoadedConfig;
-use anvil_config::schema::{Action, Rule, SiteTarget};
+use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy};
 use anvil_config::schema::{ListKind, MapMatch};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::{HeaderName, StatusCode};
 use ipnet::IpNet;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Host to site-name map. Values are site names.
 #[derive(Debug, Clone, Default)]
@@ -181,30 +181,42 @@ fn compile_list(file: &RawFile, kind: &ListKind, errors: &mut Vec<Diagnostic>) -
     }
 }
 
-/// Normalize every map and list the config declares. Reports all bad entries.
-pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic>> {
+/// Normalize every map and list the config declares, reporting all bad entries.
+/// A declared map or list with no loaded file is reported and replaced by an
+/// empty one of the right kind, so later checks do not cascade from it.
+fn compile_data_all(cfg: &Config, data: &DataSet) -> (Data, Vec<Diagnostic>) {
     let mut out = Data::default();
     let mut errors = Vec::new();
     for (name, def) in &cfg.maps {
-        match data.maps.get(name) {
-            Some(file) => {
-                out.maps.insert(
-                    name.clone(),
-                    compile_map(file, &def.match_kind, &mut errors),
-                );
+        let map = match data.maps.get(name) {
+            Some(file) => compile_map(file, &def.match_kind, &mut errors),
+            None => {
+                errors.push(missing(name, "map"));
+                HostMap::default()
             }
-            None => errors.push(missing(name, "map")),
-        }
+        };
+        out.maps.insert(name.clone(), map);
     }
     for (name, def) in &cfg.lists {
-        match data.lists.get(name) {
-            Some(file) => {
-                out.lists
-                    .insert(name.clone(), compile_list(file, &def.kind, &mut errors));
+        let list = match data.lists.get(name) {
+            Some(file) => compile_list(file, &def.kind, &mut errors),
+            None => {
+                errors.push(missing(name, "list"));
+                match def.kind {
+                    ListKind::Host => CompiledList::Hosts(HashSet::new()),
+                    ListKind::Cidr => CompiledList::Cidrs(Vec::new()),
+                    ListKind::String => CompiledList::Strings(HashSet::new()),
+                }
             }
-            None => errors.push(missing(name, "list")),
-        }
+        };
+        out.lists.insert(name.clone(), list);
     }
+    (out, errors)
+}
+
+/// Normalize every map and list the config declares. Reports all bad entries.
+pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic>> {
+    let (out, errors) = compile_data_all(cfg, data);
     if errors.is_empty() {
         Ok(out)
     } else {
@@ -215,6 +227,8 @@ pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic
 struct Compiler<'a> {
     loaded: &'a LoadedConfig,
     data: &'a Data,
+    /// Trusted proxies that validated: list name and header. `None` once reported.
+    proxies: BTreeMap<String, Option<(String, HeaderName)>>,
     errors: Vec<Diagnostic>,
 }
 
@@ -247,17 +261,41 @@ impl Compiler<'_> {
         }
     }
 
-    fn status(&mut self, ctx: &str, code: u16) -> Option<StatusCode> {
+    /// `allowed` lists the permitted codes, `what` names them in the message.
+    fn status(
+        &mut self,
+        ctx: &str,
+        code: u16,
+        allowed: impl Fn(u16) -> bool,
+        what: &str,
+    ) -> Option<StatusCode> {
         match StatusCode::from_u16(code) {
-            Ok(s) => Some(s),
-            Err(_) => {
-                self.err(ctx, format!("invalid status code {code}"));
+            Ok(s) if allowed(code) => Some(s),
+            _ => {
+                self.err(ctx, format!("invalid status code {code}, expected {what}"));
                 None
             }
         }
     }
 
-    fn action(&mut self, ctx: &str, a: &Action) -> Option<CompiledAction> {
+    fn trusted_proxy(&mut self, name: &str, tp: &TrustedProxy) -> Option<(String, HeaderName)> {
+        let ctx = format!("trusted_proxy {name:?}");
+        let header = self.header_name(&ctx, &tp.header);
+        let list_ok = match self.data.lists.get(&tp.list) {
+            Some(CompiledList::Cidrs(_)) => true,
+            Some(_) => {
+                self.err(&ctx, format!("list {:?} is not a cidr list", tp.list));
+                false
+            }
+            None => {
+                self.err(&ctx, format!("unknown list {:?}", tp.list));
+                false
+            }
+        };
+        header.filter(|_| list_ok).map(|h| (tp.list.clone(), h))
+    }
+
+    fn action(&mut self, ctx: &str, a: &Action, listener_level: bool) -> Option<CompiledAction> {
         Some(match a {
             Action::SetHeader { name, value } => {
                 let n = self.header_name(ctx, name);
@@ -269,22 +307,17 @@ impl Compiler<'_> {
                 CompiledAction::SetVar(name.clone(), self.template(ctx, value)?)
             }
             Action::SetRealIp(name) => {
-                let Some(tp) = self.loaded.config.trusted_proxies.get(name) else {
+                // A declared but invalid trusted proxy was reported where it is declared.
+                let Some(tp) = self.proxies.get(name) else {
                     self.err(ctx, format!("unknown trusted proxy {name:?}"));
                     return None;
                 };
-                let header = self.header_name(ctx, &tp.header);
-                if !matches!(self.data.lists.get(&tp.list), Some(CompiledList::Cidrs(_))) {
-                    self.err(
-                        ctx,
-                        format!("trusted proxy {name:?}: {:?} is not a cidr list", tp.list),
-                    );
-                    return None;
-                }
-                CompiledAction::SetRealIp {
-                    list: tp.list.clone(),
-                    header: header?,
-                }
+                let (list, header) = tp.clone()?;
+                CompiledAction::SetRealIp { list, header }
+            }
+            Action::Site(_) if !listener_level => {
+                self.err(ctx, "site is only allowed in listener rules".to_string());
+                return None;
             }
             Action::Site(SiteTarget::Named(site)) => {
                 if !self.loaded.config.sites.contains_key(site) {
@@ -300,9 +333,24 @@ impl Compiler<'_> {
                 }
                 CompiledAction::SiteFromMap(from_map.clone())
             }
-            Action::Proxy(upstream) => CompiledAction::Proxy(upstream.clone()),
+            Action::Proxy(_) if listener_level => {
+                self.err(ctx, "proxy is only allowed in site rules".to_string());
+                return None;
+            }
+            Action::Proxy(upstream) => {
+                if !self.loaded.config.upstreams.contains_key(upstream) {
+                    self.err(ctx, format!("unknown upstream {upstream:?}"));
+                    return None;
+                }
+                CompiledAction::Proxy(upstream.clone())
+            }
             Action::Redirect { status, location } => {
-                let s = self.status(ctx, *status);
+                let s = self.status(
+                    ctx,
+                    *status,
+                    |c| matches!(c, 301 | 302 | 303 | 307 | 308),
+                    "301, 302, 303, 307 or 308",
+                );
                 let l = self.template(ctx, location);
                 CompiledAction::Redirect(s?, l?)
             }
@@ -311,16 +359,23 @@ impl Compiler<'_> {
                 content_type,
                 body,
             } => CompiledAction::Respond(
-                self.status(ctx, *status)?,
+                self.status(ctx, *status, |c| (200..=599).contains(&c), "200 to 599")?,
                 content_type.clone(),
                 body.clone(),
             ),
-            Action::Deny(status) => CompiledAction::Deny(self.status(ctx, *status)?),
+            Action::Deny(status) => CompiledAction::Deny(self.status(
+                ctx,
+                *status,
+                |c| (200..=599).contains(&c),
+                "200 to 599",
+            )?),
         })
     }
 
-    fn rules(&mut self, owner: &str, rules: &[Rule]) -> Vec<CompiledRule> {
+    fn rules(&mut self, owner: &str, rules: &[Rule], listener_level: bool) -> Vec<CompiledRule> {
         let mut out = Vec::new();
+        // Matchers of earlier rules that cannot fall through, with their rule number.
+        let mut terminal: Vec<(usize, Matcher)> = Vec::new();
         for (i, rule) in rules.iter().enumerate() {
             let ctx = format!("{owner} rule {}", i + 1);
             let matcher = match Matcher::compile(&rule.matcher, self.data, &ctx) {
@@ -336,10 +391,39 @@ impl Compiler<'_> {
                     None
                 }
             };
+            if let Some(n) = rule.then.iter().position(is_terminal)
+                && n + 1 < rule.then.len()
+            {
+                self.err(
+                    &ctx,
+                    format!(
+                        "action {} follows terminal action {} and never runs",
+                        n + 2,
+                        n + 1
+                    ),
+                );
+            }
+            if let Some(m) = &matcher {
+                if let Some((j, _)) = terminal.iter().find(|(_, t)| t.is_match_all() || t == m) {
+                    self.err(
+                        &ctx,
+                        format!(
+                            "unreachable: rule {j} always handles every request this rule matches"
+                        ),
+                    );
+                }
+                let falls_through = rule
+                    .then
+                    .iter()
+                    .any(|a| matches!(a, Action::Site(SiteTarget::FromMap { .. })));
+                if !falls_through && rule.then.iter().any(is_terminal) {
+                    terminal.push((i + 1, m.clone()));
+                }
+            }
             let actions: Vec<_> = rule
                 .then
                 .iter()
-                .filter_map(|a| self.action(&ctx, a))
+                .filter_map(|a| self.action(&ctx, a, listener_level))
                 .collect();
             if let Some(matcher) = matcher
                 && actions.len() == rule.then.len()
@@ -348,6 +432,27 @@ impl Compiler<'_> {
             }
         }
         out
+    }
+
+    /// Every map value must name a site; reported at the map file line.
+    fn map_values_name_sites(&mut self) {
+        let loaded = self.loaded;
+        for name in loaded.config.maps.keys() {
+            let Some(file) = loaded.data.maps.get(name) else {
+                continue;
+            };
+            for e in &file.entries {
+                if let Some(v) = &e.value
+                    && !loaded.config.sites.contains_key(v)
+                {
+                    self.errors.push(diag(
+                        file,
+                        e.line,
+                        format!("map {name:?} value {v:?} is not a site"),
+                    ));
+                }
+            }
+        }
     }
 
     fn response(
@@ -405,6 +510,18 @@ impl Compiler<'_> {
     }
 }
 
+/// An action after which no later action in the same rule runs.
+fn is_terminal(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Site(_)
+            | Action::Proxy(_)
+            | Action::Redirect { .. }
+            | Action::Respond { .. }
+            | Action::Deny(_)
+    )
+}
+
 fn list_len(l: &CompiledList) -> usize {
     match l {
         CompiledList::Hosts(s) => s.len(),
@@ -417,20 +534,36 @@ impl Policy {
     /// Compile a loaded config. Reports every problem it finds, not just the first.
     pub fn compile(loaded: &LoadedConfig) -> Result<Policy, Vec<Diagnostic>> {
         let cfg = &loaded.config;
-        let data = compile_data(cfg, &loaded.data)?;
+        let (data, mut data_errors) = compile_data_all(cfg, &loaded.data);
+        for d in &mut data_errors {
+            if d.file.as_os_str().is_empty() {
+                d.file = loaded.config_path.clone();
+            }
+        }
         let mut c = Compiler {
             loaded,
             data: &data,
-            errors: Vec::new(),
+            proxies: BTreeMap::new(),
+            errors: data_errors,
         };
+        for (name, tp) in &cfg.trusted_proxies {
+            let v = c.trusted_proxy(name, tp);
+            c.proxies.insert(name.clone(), v);
+        }
+        c.map_values_name_sites();
         let mut sites = BTreeMap::new();
         for (name, site) in &cfg.sites {
             let owner = format!("site {name:?}");
+            if let Some(u) = &site.upstream
+                && !cfg.upstreams.contains_key(u)
+            {
+                c.err(&owner, format!("unknown upstream {u:?}"));
+            }
             sites.insert(
                 name.clone(),
                 CompiledSite {
                     upstream: site.upstream.clone(),
-                    rules: c.rules(&owner, &site.rules),
+                    rules: c.rules(&owner, &site.rules, false),
                     response: c.response(&owner, &site.response),
                 },
             );
@@ -438,19 +571,24 @@ impl Policy {
         let mut listeners = BTreeMap::new();
         for l in &cfg.listeners {
             let owner = format!("listener {:?}", l.name);
+            for b in &l.bind {
+                if b.parse::<SocketAddr>().is_err() {
+                    c.err(&owner, format!("bind {b:?} is not a valid socket address"));
+                }
+            }
             if let Some(d) = &l.default_site
                 && !cfg.sites.contains_key(d)
             {
                 c.err(&owner, format!("unknown default_site {d:?}"));
             }
-            listeners.insert(
-                l.name.clone(),
-                CompiledListener {
-                    default_site: l.default_site.clone(),
-                    rules: c.rules(&owner, &l.rules),
-                    response: c.response(&owner, &l.response),
-                },
-            );
+            let compiled = CompiledListener {
+                default_site: l.default_site.clone(),
+                rules: c.rules(&owner, &l.rules, true),
+                response: c.response(&owner, &l.response),
+            };
+            if listeners.insert(l.name.clone(), compiled).is_some() {
+                c.err(&owner, "listener name is used more than once".to_string());
+            }
         }
         if !c.errors.is_empty() {
             return Err(c.errors);

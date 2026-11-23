@@ -1,0 +1,386 @@
+use anvil_config::{DataSet, Diagnostic, LoadedConfig, RawEntry, RawFile, parse_str};
+use anvil_policy::Policy;
+use std::path::{Path, PathBuf};
+
+/// Compile TOML plus in-memory data files. Each file is `(name, lines)`; a line
+/// is `key` (list) or `key value` (map), numbered from 1.
+fn compile(src: &str, files: &[(&str, &[&str])]) -> Result<Policy, Vec<Diagnostic>> {
+    let config = parse_str(src, Path::new("t.toml")).unwrap();
+    let mut data = DataSet::default();
+    for (name, lines) in files {
+        let entries = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut f = l.split_whitespace();
+                RawEntry {
+                    line: i + 1,
+                    key: f.next().unwrap().to_string(),
+                    value: f.next().map(str::to_string),
+                }
+            })
+            .collect();
+        let file = RawFile {
+            path: PathBuf::from(format!("{name}.txt")),
+            entries,
+        };
+        if config.maps.contains_key(*name) {
+            data.maps.insert((*name).to_string(), file);
+        } else {
+            data.lists.insert((*name).to_string(), file);
+        }
+    }
+    let loaded = LoadedConfig {
+        config,
+        config_path: PathBuf::from("t.toml"),
+        data,
+    };
+    Policy::compile(&loaded)
+}
+
+const BASE: &str = r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.a]
+upstream = "up"
+[lists.hosts]
+file = "h"
+kind = "host"
+[lists.nets]
+file = "n"
+kind = "cidr"
+[trusted_proxies.cf]
+list = "nets"
+header = "x-forwarded-for"
+"#;
+
+const FILES: &[(&str, &[&str])] = &[("hosts", &["a.example"]), ("nets", &["10.0.0.0/8"])];
+
+fn listener(rules: &str) -> String {
+    format!("{BASE}\n[[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\n{rules}\n")
+}
+
+/// Compile `src` with the standard data files and require errors.
+fn errs(src: &str) -> Vec<Diagnostic> {
+    compile(src, FILES).expect_err("expected compile errors")
+}
+
+fn one(src: &str, needle: &str) {
+    let e = errs(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].message.contains(needle), "{:?} lacks {needle:?}", e[0]);
+    assert_eq!(e[0].file, PathBuf::from("t.toml"));
+}
+
+#[test]
+fn valid_config_compiles() {
+    let src = listener(
+        r#"[[listeners.rules]]
+match = { host = "@hosts" }
+then = [{ set_real_ip = "cf" }, { site = "a" }]"#,
+    );
+    assert!(compile(&src, FILES).is_ok());
+}
+
+#[test]
+fn err_unknown_upstream() {
+    let src = format!(
+        "{BASE}\n[sites.b]\nupstream = \"nope\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    one(&src, "unknown upstream \"nope\"");
+}
+
+#[test]
+fn err_unknown_upstream_in_proxy() {
+    let src = format!(
+        "{BASE}\n[[sites.a.rules]]\nthen = [{{ proxy = \"nope\" }}]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    one(&src, "unknown upstream \"nope\"");
+}
+
+#[test]
+fn err_unknown_site() {
+    let src = listener("[[listeners.rules]]\nthen = [{ site = \"nope\" }]");
+    one(&src, "unknown site \"nope\"");
+}
+
+#[test]
+fn err_unknown_default_site() {
+    let src = format!(
+        "{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\ndefault_site = \"nope\"\n"
+    );
+    one(&src, "unknown default_site");
+}
+
+#[test]
+fn err_unknown_map() {
+    let src = listener("[[listeners.rules]]\nthen = [{ site = { from_map = \"nope\" } }]");
+    one(&src, "unknown map \"nope\"");
+}
+
+#[test]
+fn err_unknown_list() {
+    let src =
+        listener("[[listeners.rules]]\nmatch = { host = \"@nope\" }\nthen = [{ site = \"a\" }]");
+    one(&src, "unknown list \"nope\"");
+}
+
+#[test]
+fn err_unknown_trusted_proxy() {
+    let src = listener("[[listeners.rules]]\nthen = [{ set_real_ip = \"nope\" }]");
+    one(&src, "unknown trusted proxy \"nope\"");
+}
+
+#[test]
+fn err_trusted_proxy_list_not_cidr() {
+    let src = format!(
+        "{BASE}\n[trusted_proxies.bad]\nlist = \"hosts\"\nheader = \"x-real-ip\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    one(&src, "not a cidr list");
+}
+
+#[test]
+fn err_host_list_wrong_kind() {
+    let src =
+        listener("[[listeners.rules]]\nmatch = { host = \"@nets\" }\nthen = [{ site = \"a\" }]");
+    one(&src, "not a host list");
+}
+
+#[test]
+fn err_src_ip_list_wrong_kind() {
+    let src =
+        listener("[[listeners.rules]]\nmatch = { src_ip = \"@hosts\" }\nthen = [{ site = \"a\" }]");
+    one(&src, "not a cidr list");
+}
+
+#[test]
+fn err_map_value_unknown_site() {
+    let src = format!(
+        "{BASE}\n[maps.m]\nfile = \"m\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n[[listeners.rules]]\nthen = [{{ site = {{ from_map = \"m\" }} }}]\n"
+    );
+    let files: &[(&str, &[&str])] = &[
+        ("hosts", &["a.example"]),
+        ("nets", &["10.0.0.0/8"]),
+        ("m", &["ok.example a", "bad.example ghost"]),
+    ];
+    let e = compile(&src, files).err().unwrap();
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].message.contains("\"ghost\""));
+    assert_eq!(e[0].file, PathBuf::from("m.txt"));
+    assert_eq!(e[0].line, Some(2));
+}
+
+#[test]
+fn err_proxy_at_listener_level() {
+    let src = listener("[[listeners.rules]]\nthen = [{ proxy = \"up\" }]");
+    one(&src, "proxy is only allowed in site rules");
+}
+
+#[test]
+fn err_site_at_site_level() {
+    let src = format!(
+        "{BASE}\n[[sites.a.rules]]\nthen = [{{ site = \"a\" }}]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    one(&src, "site is only allowed in listener rules");
+}
+
+#[test]
+fn err_action_after_terminal() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ deny = 403 }, { set_var = { name = \"x\", value = \"y\" } }]",
+    );
+    one(&src, "action 2 follows terminal action 1");
+}
+
+#[test]
+fn err_header_match_two_tests() {
+    let src = listener(
+        "[[listeners.rules]]\nmatch = { header = { name = \"x-a\", exact = \"1\", present = true } }\nthen = [{ deny = 403 }]",
+    );
+    one(&src, "exactly one");
+}
+
+#[test]
+fn err_query_match_no_test() {
+    let src = listener(
+        "[[listeners.rules]]\nmatch = { query = { param = \"p\" } }\nthen = [{ deny = 403 }]",
+    );
+    one(&src, "exactly one");
+}
+
+#[test]
+fn err_redirect_status() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ redirect = { status = 200, location = \"https://x/\" } }]",
+    );
+    one(&src, "invalid status code 200");
+}
+
+#[test]
+fn err_respond_status() {
+    let src = listener("[[listeners.rules]]\nthen = [{ respond = { status = 600 } }]");
+    one(&src, "invalid status code 600");
+}
+
+#[test]
+fn err_deny_status() {
+    let src = listener("[[listeners.rules]]\nthen = [{ deny = 199 }]");
+    one(&src, "invalid status code 199");
+}
+
+#[test]
+fn err_bad_header_name_in_set_header() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ set_header = { name = \"bad name\", value = \"v\" } }, { site = \"a\" }]",
+    );
+    one(&src, "bad header name");
+}
+
+#[test]
+fn err_bad_header_name_in_del_header() {
+    let src =
+        listener("[[listeners.rules]]\nthen = [{ del_header = \"bad name\" }, { site = \"a\" }]");
+    one(&src, "bad header name");
+}
+
+#[test]
+fn err_bad_header_name_in_response_op() {
+    let src = listener("[[listeners.response]]\ndel_header = \"bad name\"");
+    one(&src, "bad header name");
+}
+
+#[test]
+fn err_template_parse() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ redirect = { status = 301, location = \"https://{nope}/\" } }]",
+    );
+    one(&src, "unknown placeholder");
+}
+
+#[test]
+fn err_regex_compile() {
+    let src = listener(
+        "[[listeners.rules]]\nmatch = { path = { regex = \"(\" } }\nthen = [{ deny = 403 }]",
+    );
+    one(&src, "bad regex");
+}
+
+#[test]
+fn err_regex_over_limit() {
+    let long = "a".repeat(1025);
+    let src = listener(&format!(
+        "[[listeners.rules]]\nmatch = {{ path = {{ regex = \"{long}\" }} }}\nthen = [{{ deny = 403 }}]"
+    ));
+    one(&src, "longer than 1024");
+}
+
+#[test]
+fn err_invalid_cidr_in_list() {
+    let src = listener("");
+    let files: &[(&str, &[&str])] = &[
+        ("hosts", &["a.example"]),
+        ("nets", &["10.0.0.0/8", "bogus"]),
+    ];
+    let e = compile(&src, files).err().unwrap();
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0].file, PathBuf::from("nets.txt"));
+    assert_eq!(e[0].line, Some(2));
+}
+
+#[test]
+fn err_duplicate_listener() {
+    let src = format!(
+        "{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:81\"]\n"
+    );
+    one(&src, "used more than once");
+}
+
+#[test]
+fn err_bad_bind_address() {
+    let src = format!("{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"example.com:80\"]\n");
+    one(&src, "not a valid socket address");
+}
+
+#[test]
+fn err_unreachable_after_match_all() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ site = \"a\" }]\n[[listeners.rules]]\nmatch = { host = \"x.example\" }\nthen = [{ deny = 403 }]",
+    );
+    one(&src, "listener \"https\" rule 2: unreachable");
+}
+
+#[test]
+fn err_unreachable_duplicate_match() {
+    let src = listener(
+        "[[listeners.rules]]\nmatch = { host = \"x.example\" }\nthen = [{ site = \"a\" }]\n[[listeners.rules]]\nmatch = { host = \"x.example\" }\nthen = [{ deny = 403 }]",
+    );
+    one(&src, "rule 2: unreachable");
+}
+
+#[test]
+fn non_terminal_rule_does_not_shadow() {
+    let src = listener(
+        "[[listeners.rules]]\nthen = [{ set_var = { name = \"x\", value = \"y\" } }]\n[[listeners.rules]]\nthen = [{ site = \"a\" }]",
+    );
+    assert!(compile(&src, FILES).is_ok());
+}
+
+#[test]
+fn all_errors_reported_at_once() {
+    let src = format!(
+        "{BASE}\n[sites.b]\nupstream = \"nope\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n[[listeners.rules]]\nmatch = {{ path = {{ regex = \"(\" }} }}\nthen = [{{ deny = 403 }}]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:81\"]\n"
+    );
+    let e = errs(&src);
+    assert_eq!(e.len(), 3, "{e:?}");
+}
+
+#[test]
+fn data_and_rule_errors_are_reported_together() {
+    let src = format!(
+        "{BASE}\n[maps.m]\nfile = \"m\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n[[listeners.rules]]\nthen = [{{ redirect = {{ status = 301, location = \"{{nope}}\" }} }}]\n"
+    );
+    let files: &[(&str, &[&str])] = &[
+        ("hosts", &["a.example"]),
+        ("nets", &["10.0.0.0/8"]),
+        ("m", &["bad_host!! a"]),
+    ];
+    let e = compile(&src, files).err().unwrap();
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert!(
+        e.iter()
+            .any(|d| d.file.as_path() == Path::new("m.txt") && d.line == Some(1))
+    );
+    assert!(e.iter().any(|d| d.message.contains("unknown placeholder")));
+}
+
+#[test]
+fn missing_data_file_does_not_cascade() {
+    let src =
+        listener("[[listeners.rules]]\nmatch = { host = \"@hosts\" }\nthen = [{ site = \"a\" }]");
+    let files: &[(&str, &[&str])] = &[("nets", &["10.0.0.0/8"])];
+    let e = compile(&src, files).err().unwrap();
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].message.contains("no loaded data file"));
+    assert_eq!(e[0].file, PathBuf::from("t.toml"));
+}
+
+#[test]
+fn original_spec_example_conflict_is_caught() {
+    let src = format!(
+        "{BASE}\n[[sites.a.rules]]\nmatch = {{ host = \"example.com\", path = {{ prefix = \"/\" }} }}\nthen = [{{ respond = {{ status = 200 }} }}]\n[[sites.a.rules]]\nmatch = {{ host = \"example.com\", path = {{ prefix = \"/\" }} }}\nthen = [{{ deny = 403 }}]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    one(&src, "site \"a\" rule 2: unreachable");
+}
+
+#[test]
+fn from_map_rule_does_not_shadow_later_rules() {
+    let src = format!(
+        "{BASE}\n[maps.m]\nfile = \"m\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n[[listeners.rules]]\nthen = [{{ site = {{ from_map = \"m\" }} }}]\n[[listeners.rules]]\nthen = [{{ respond = {{ status = 404 }} }}]\n"
+    );
+    let files: &[(&str, &[&str])] = &[
+        ("hosts", &["a.example"]),
+        ("nets", &["10.0.0.0/8"]),
+        ("m", &["x.example a"]),
+    ];
+    assert!(compile(&src, files).is_ok());
+}
