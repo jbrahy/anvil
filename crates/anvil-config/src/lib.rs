@@ -1,10 +1,12 @@
 //! Typed configuration schema for anvil.
 
+pub mod data;
 pub mod diag;
 pub mod schema;
 
 use std::path::Path;
 
+pub use data::{DataSet, LoadedConfig, RawEntry, RawFile, load, read_list_file, read_map_file};
 pub use diag::Diagnostic;
 pub use schema::Config;
 
