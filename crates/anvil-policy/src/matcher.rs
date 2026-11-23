@@ -1,0 +1,364 @@
+//! Compiled request matchers.
+
+use crate::compile::{parse_cidr, parse_suffix_key, suffix_matches};
+use crate::{CompiledList, Data, Host, NormalizedPath};
+use anvil_config::Diagnostic;
+use anvil_config::schema::{
+    HeaderMatch, HostMatch, IpMatch, Match, OneOrMany, PathMatch, QueryMatch, VarMatch,
+};
+use http::header::HeaderName;
+use ipnet::IpNet;
+use regex::{Regex, RegexBuilder};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+const MAX_REGEX_LEN: usize = 1024;
+
+pub struct RequestFacts<'a> {
+    pub method: &'a http::Method,
+    pub host: &'a Host,
+    pub path: &'a NormalizedPath,
+    pub query: Option<&'a str>,
+    pub headers: &'a http::HeaderMap,
+    pub peer_ip: IpAddr,
+}
+
+pub struct EvalState {
+    pub client_ip: IpAddr,
+    pub vars: BTreeMap<String, String>,
+}
+
+/// A regex compared by its pattern string.
+#[derive(Debug, Clone)]
+struct Rx(Regex);
+
+impl PartialEq for Rx {
+    fn eq(&self, other: &Rx) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HeaderTest {
+    Exact(String),
+    /// Lowercased needle.
+    Contains(String),
+    /// Lowercased needles.
+    ContainsAny(Vec<String>),
+    Regex(Rx),
+    Present(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum QueryTest {
+    Exact(String),
+    Present(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Inner {
+    HostExact(Host),
+    HostList(String),
+    HostSuffix(String),
+    HostMap(String),
+    PathExact(String),
+    PathPrefix(String),
+    PathRegex(Rx),
+    Method(Vec<String>),
+    Header(HeaderName, HeaderTest),
+    Query(String, QueryTest),
+    SrcList(String),
+    SrcCidrs(Vec<IpNet>),
+    Var(String, String),
+    And(Vec<Inner>),
+    Or(Vec<Inner>),
+    Not(Box<Inner>),
+}
+
+/// A compiled `Match`. Equality is structural, with regexes compared by pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Matcher(Inner);
+
+struct Ctx<'a> {
+    data: &'a Data,
+    ctx: &'a str,
+    errors: Vec<Diagnostic>,
+}
+
+impl Ctx<'_> {
+    fn err(&mut self, message: String) {
+        self.errors.push(Diagnostic {
+            file: Default::default(),
+            line: None,
+            message: format!("{}: {message}", self.ctx),
+        });
+    }
+
+    fn regex(&mut self, pattern: &str) -> Option<Rx> {
+        if pattern.chars().count() > MAX_REGEX_LEN {
+            self.err(format!("regex is longer than {MAX_REGEX_LEN} characters"));
+            return None;
+        }
+        match RegexBuilder::new(pattern).size_limit(1 << 20).build() {
+            Ok(r) => Some(Rx(r)),
+            Err(e) => {
+                self.err(format!("bad regex {pattern:?}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Resolve `@name` against the lists, requiring the given kind.
+    fn list_ref(&mut self, name: &str, want: &str) -> Option<String> {
+        match (self.data.lists.get(name), want) {
+            (Some(CompiledList::Hosts(_)), "host") | (Some(CompiledList::Cidrs(_)), "cidr") => {
+                Some(name.to_owned())
+            }
+            (Some(_), _) => {
+                self.err(format!("list {name:?} is not a {want} list"));
+                None
+            }
+            (None, _) => {
+                self.err(format!("unknown list {name:?}"));
+                None
+            }
+        }
+    }
+
+    fn host(&mut self, h: &HostMatch, out: &mut Vec<Inner>) {
+        match h {
+            HostMatch::Exact(s) => {
+                if let Some(name) = s.strip_prefix('@') {
+                    out.extend(self.list_ref(name, "host").map(Inner::HostList));
+                } else {
+                    match Host::parse(s) {
+                        Ok(h) => out.push(Inner::HostExact(h)),
+                        Err(e) => self.err(format!("bad host {s:?}: {e}")),
+                    }
+                }
+            }
+            HostMatch::Suffix { suffix } => match parse_suffix_key(suffix) {
+                Ok(k) => out.push(Inner::HostSuffix(k)),
+                Err(e) => self.err(format!("bad host suffix {suffix:?}: {e}")),
+            },
+            HostMatch::Map { map } => {
+                if self.data.maps.contains_key(map) {
+                    out.push(Inner::HostMap(map.clone()));
+                } else {
+                    self.err(format!("unknown map {map:?}"));
+                }
+            }
+        }
+    }
+
+    fn path(&mut self, p: &PathMatch, out: &mut Vec<Inner>) {
+        match p {
+            PathMatch::Exact(s) => out.push(Inner::PathExact(s.clone())),
+            PathMatch::Prefix { prefix } => out.push(Inner::PathPrefix(prefix.clone())),
+            PathMatch::Regex { regex } => out.extend(self.regex(regex).map(Inner::PathRegex)),
+        }
+    }
+
+    fn header(&mut self, h: &HeaderMatch, out: &mut Vec<Inner>) {
+        let name = match HeaderName::from_bytes(h.name.as_bytes()) {
+            Ok(n) => n,
+            Err(_) => {
+                self.err(format!("bad header name {:?}", h.name));
+                return;
+            }
+        };
+        let mut push = |t: HeaderTest| out.push(Inner::Header(name.clone(), t));
+        if let Some(v) = &h.exact {
+            push(HeaderTest::Exact(v.clone()));
+        }
+        if let Some(v) = &h.contains {
+            push(HeaderTest::Contains(v.to_ascii_lowercase()));
+        }
+        if let Some(vs) = &h.contains_any {
+            push(HeaderTest::ContainsAny(
+                vs.iter().map(|v| v.to_ascii_lowercase()).collect(),
+            ));
+        }
+        if let Some(p) = &h.regex
+            && let Some(rx) = self.regex(p)
+        {
+            push(HeaderTest::Regex(rx));
+        }
+        if let Some(b) = h.present {
+            push(HeaderTest::Present(b));
+        }
+    }
+
+    fn query(&mut self, q: &QueryMatch, out: &mut Vec<Inner>) {
+        if let Some(v) = &q.exact {
+            out.push(Inner::Query(q.param.clone(), QueryTest::Exact(v.clone())));
+        }
+        if let Some(b) = q.present {
+            out.push(Inner::Query(q.param.clone(), QueryTest::Present(b)));
+        }
+    }
+
+    fn src_ip(&mut self, ip: &IpMatch, out: &mut Vec<Inner>) {
+        match ip {
+            IpMatch::List(s) => match s.strip_prefix('@') {
+                Some(name) => out.extend(self.list_ref(name, "cidr").map(Inner::SrcList)),
+                None => self.err(format!(
+                    "src_ip {s:?} must be a list reference like \"@name\""
+                )),
+            },
+            IpMatch::Cidrs(items) => {
+                let mut nets = Vec::new();
+                for s in items {
+                    match parse_cidr(s) {
+                        Ok(n) => nets.push(n),
+                        Err(e) => self.err(e),
+                    }
+                }
+                out.push(Inner::SrcCidrs(nets));
+            }
+        }
+    }
+
+    fn compile(&mut self, m: &Match) -> Inner {
+        let mut parts = Vec::new();
+        if let Some(h) = &m.host {
+            self.host(h, &mut parts);
+        }
+        if let Some(p) = &m.path {
+            self.path(p, &mut parts);
+        }
+        if let Some(meth) = &m.method {
+            let list = match meth {
+                OneOrMany::One(s) => vec![s.clone()],
+                OneOrMany::Many(v) => v.clone(),
+            };
+            parts.push(Inner::Method(list));
+        }
+        if let Some(h) = &m.header {
+            self.header(h, &mut parts);
+        }
+        if let Some(q) = &m.query {
+            self.query(q, &mut parts);
+        }
+        if let Some(ip) = &m.src_ip {
+            self.src_ip(ip, &mut parts);
+        }
+        if let Some(VarMatch { name, equals }) = &m.var {
+            parts.push(Inner::Var(name.clone(), equals.clone()));
+        }
+        if let Some(all) = &m.all {
+            parts.push(Inner::And(all.iter().map(|c| self.compile(c)).collect()));
+        }
+        if let Some(any) = &m.any {
+            parts.push(Inner::Or(any.iter().map(|c| self.compile(c)).collect()));
+        }
+        if let Some(not) = &m.not {
+            parts.push(Inner::Not(Box::new(self.compile(not))));
+        }
+        if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            Inner::And(parts)
+        }
+    }
+}
+
+impl Matcher {
+    /// Compile a config matcher. `ctx` (for example `listener "https" rule 3`)
+    /// prefixes every diagnostic message. All errors are reported.
+    pub fn compile(m: &Match, data: &Data, ctx: &str) -> Result<Matcher, Vec<Diagnostic>> {
+        let mut c = Ctx {
+            data,
+            ctx,
+            errors: Vec::new(),
+        };
+        let inner = c.compile(m);
+        if c.errors.is_empty() {
+            Ok(Matcher(inner))
+        } else {
+            Err(c.errors)
+        }
+    }
+
+    pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
+        eval(&self.0, req, state, data)
+    }
+
+    /// True when the matcher accepts every request (an empty `Match`).
+    pub fn is_match_all(&self) -> bool {
+        match_all(&self.0)
+    }
+}
+
+fn match_all(i: &Inner) -> bool {
+    matches!(i, Inner::And(v) if v.iter().all(match_all))
+}
+
+fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
+    match i {
+        Inner::HostExact(h) => req.host == h,
+        Inner::HostList(n) => matches!(
+            data.lists.get(n),
+            Some(CompiledList::Hosts(s)) if s.contains(req.host)
+        ),
+        Inner::HostSuffix(k) => suffix_matches(k, req.host.as_str()),
+        Inner::HostMap(n) => data
+            .maps
+            .get(n)
+            .is_some_and(|m| m.lookup(req.host).is_some()),
+        Inner::PathExact(p) => req.path.decoded() == p,
+        Inner::PathPrefix(p) => req.path.decoded().starts_with(p.as_str()),
+        Inner::PathRegex(r) => r.0.is_match(req.path.decoded()),
+        Inner::Method(ms) => ms.iter().any(|m| m == req.method.as_str()),
+        Inner::Header(name, test) => header_matches(req.headers, name, test),
+        Inner::Query(param, test) => {
+            let found = query_param(req.query, param);
+            match test {
+                QueryTest::Exact(v) => found == Some(v.as_str()),
+                QueryTest::Present(b) => found.is_some() == *b,
+            }
+        }
+        Inner::SrcList(n) => matches!(
+            data.lists.get(n),
+            Some(CompiledList::Cidrs(nets)) if in_nets(nets, state.client_ip)
+        ),
+        Inner::SrcCidrs(nets) => in_nets(nets, state.client_ip),
+        Inner::Var(n, v) => state.vars.get(n).is_some_and(|x| x == v),
+        Inner::And(v) => v.iter().all(|c| eval(c, req, state, data)),
+        Inner::Or(v) => v.iter().any(|c| eval(c, req, state, data)),
+        Inner::Not(c) => !eval(c, req, state, data),
+    }
+}
+
+fn in_nets(nets: &[IpNet], ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    nets.iter().any(|n| n.contains(&ip))
+}
+
+/// First occurrence of `param`; a bare `param` has the empty value. No decoding.
+fn query_param<'a>(query: Option<&'a str>, param: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == param).then_some(v)
+    })
+}
+
+fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTest) -> bool {
+    if let HeaderTest::Present(b) = test {
+        return headers.contains_key(name) == *b;
+    }
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| match test {
+            HeaderTest::Exact(e) => v == e,
+            HeaderTest::Contains(n) => v.to_ascii_lowercase().contains(n.as_str()),
+            HeaderTest::ContainsAny(ns) => {
+                let lower = v.to_ascii_lowercase();
+                ns.iter().any(|n| lower.contains(n.as_str()))
+            }
+            HeaderTest::Regex(r) => r.0.is_match(v),
+            HeaderTest::Present(_) => false,
+        })
+}

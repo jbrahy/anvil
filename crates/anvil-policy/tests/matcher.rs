@@ -1,0 +1,362 @@
+use anvil_config::schema::Match;
+use anvil_config::{DataSet, RawEntry, RawFile, parse_str};
+use anvil_policy::{
+    CompiledList, Data, EvalState, Host, HostMap, Matcher, NormalizedPath, RequestFacts,
+    compile_data,
+};
+use http::{HeaderMap, HeaderValue, Method};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+fn h(s: &str) -> Host {
+    Host::parse(s).unwrap()
+}
+
+fn raw(lines: &[(&str, Option<&str>)]) -> RawFile {
+    RawFile {
+        path: PathBuf::from("data.txt"),
+        entries: lines
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| RawEntry {
+                line: i + 1,
+                key: (*k).to_string(),
+                value: v.map(str::to_string),
+            })
+            .collect(),
+    }
+}
+
+type MapSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// maps: (name, "exact"|"suffix", entries); lists: (name, "host"|"cidr"|"string", keys)
+fn build(
+    maps: &[MapSpec],
+    lists: &[(&str, &str, &[&str])],
+) -> Result<Data, Vec<anvil_config::Diagnostic>> {
+    let mut toml = String::new();
+    let mut ds = DataSet::default();
+    for (name, kind, entries) in maps {
+        toml += &format!("[maps.{name}]\nfile = \"{name}.map\"\nmatch = \"{kind}\"\n");
+        let lines: Vec<_> = entries.iter().map(|(k, v)| (*k, Some(*v))).collect();
+        ds.maps.insert((*name).to_string(), raw(&lines));
+    }
+    for (name, kind, keys) in lists {
+        toml += &format!("[lists.{name}]\nfile = \"{name}.list\"\nkind = \"{kind}\"\n");
+        let lines: Vec<_> = keys.iter().map(|k| (*k, None)).collect();
+        ds.lists.insert((*name).to_string(), raw(&lines));
+    }
+    toml += "[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n";
+    let cfg = parse_str(&toml, Path::new("t.toml")).unwrap();
+    compile_data(&cfg, &ds)
+}
+
+fn host_map_suffix(entries: &[(&str, &str)]) -> HostMap {
+    build(&[("m", "suffix", entries)], &[])
+        .unwrap()
+        .maps
+        .remove("m")
+        .unwrap()
+}
+
+fn m(src: &str) -> Match {
+    toml::from_str(src).unwrap()
+}
+
+fn compile(src: &str, data: &Data) -> Result<Matcher, Vec<anvil_config::Diagnostic>> {
+    Matcher::compile(&m(src), data, "test rule")
+}
+
+struct Req {
+    method: Method,
+    host: Host,
+    path: NormalizedPath,
+    query: Option<String>,
+    headers: HeaderMap,
+    peer: IpAddr,
+}
+
+impl Req {
+    fn new(method: &str, path: &str) -> Req {
+        Req {
+            method: method.parse().unwrap(),
+            host: h("example.com"),
+            path: NormalizedPath::parse(path).unwrap(),
+            query: None,
+            headers: HeaderMap::new(),
+            peer: "10.0.0.1".parse().unwrap(),
+        }
+    }
+    fn eval(&self, matcher: &Matcher, data: &Data) -> bool {
+        let state = EvalState {
+            client_ip: self.peer,
+            vars: BTreeMap::new(),
+        };
+        self.eval_with(matcher, data, &state)
+    }
+    fn eval_with(&self, matcher: &Matcher, data: &Data, state: &EvalState) -> bool {
+        let facts = RequestFacts {
+            method: &self.method,
+            host: &self.host,
+            path: &self.path,
+            query: self.query.as_deref(),
+            headers: &self.headers,
+            peer_ip: self.peer,
+        };
+        matcher.matches(&facts, state, data)
+    }
+}
+
+#[test]
+fn suffix_map_respects_label_boundary() {
+    let m = host_map_suffix(&[("appstack.example", "nvm"), (".only-sub.com", "sub")]);
+    assert_eq!(m.lookup(&h("appstack.example")), Some("nvm"));
+    assert_eq!(m.lookup(&h("a.b.appstack.example")), Some("nvm"));
+    assert_eq!(m.lookup(&h("evilappstack.example")), None);
+    assert_eq!(m.lookup(&h("only-sub.com")), None);
+    assert_eq!(m.lookup(&h("x.only-sub.com")), Some("sub"));
+}
+
+#[test]
+fn longest_suffix_wins() {
+    let m = host_map_suffix(&[("example.com", "a"), ("api.example.com", "b")]);
+    assert_eq!(m.lookup(&h("x.api.example.com")), Some("b"));
+    assert_eq!(m.lookup(&h("x.example.com")), Some("a"));
+    assert_eq!(m.len(), 2);
+}
+
+#[test]
+fn exact_map_is_normalized_hash_lookup() {
+    let d = build(&[("m", "exact", &[("A.com:8080", "s1")])], &[]).unwrap();
+    assert_eq!(d.maps["m"].lookup(&h("a.com")), Some("s1"));
+    assert_eq!(d.maps["m"].lookup(&h("x.a.com")), None);
+}
+
+#[test]
+fn duplicate_map_key_reports_both_lines() {
+    let errs = build(&[("m", "exact", &[("A.com", "s1"), ("a.com.", "s2")])], &[]).unwrap_err();
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].message.contains("line 1"), "{}", errs[0].message);
+    assert!(errs[0].message.contains("line 2"), "{}", errs[0].message);
+    assert_eq!(errs[0].file, PathBuf::from("data.txt"));
+}
+
+#[test]
+fn bad_map_and_list_entries_carry_file_and_line() {
+    let errs = build(
+        &[("m", "exact", &[("ok.com", "s"), ("bad host", "s")])],
+        &[("l", "cidr", &["10.0.0.0/8", "nonsense"])],
+    )
+    .unwrap_err();
+    assert_eq!(errs.len(), 2);
+    assert!(
+        errs.iter()
+            .all(|e| e.file.as_path() == Path::new("data.txt") && e.line == Some(2))
+    );
+}
+
+#[test]
+fn lists_compile_by_kind() {
+    let d = build(
+        &[],
+        &[
+            ("hosts", "host", &["A.com", "b.com"]),
+            ("nets", "cidr", &["10.0.0.0/8", "1.2.3.4"]),
+            ("strs", "string", &["x", "y"]),
+        ],
+    )
+    .unwrap();
+    match &d.lists["hosts"] {
+        CompiledList::Hosts(s) => assert!(s.contains(&h("a.com")) && s.len() == 2),
+        _ => panic!("kind"),
+    }
+    match &d.lists["nets"] {
+        CompiledList::Cidrs(v) => assert_eq!(v.len(), 2),
+        _ => panic!("kind"),
+    }
+    match &d.lists["strs"] {
+        CompiledList::Strings(s) => assert!(s.contains("x")),
+        _ => panic!("kind"),
+    }
+}
+
+#[test]
+fn header_contains_any_is_case_insensitive() {
+    let d = Data::default();
+    let mt = compile(
+        r#"header = { name = "User-Agent", contains_any = ["googlebot"] }"#,
+        &d,
+    )
+    .unwrap();
+    let mut r = Req::new("GET", "/");
+    r.headers.insert(
+        "user-agent",
+        HeaderValue::from_static("Mozilla (GoogleBot/2.1)"),
+    );
+    assert!(r.eval(&mt, &d));
+    r.headers
+        .insert("user-agent", HeaderValue::from_static("curl"));
+    assert!(!r.eval(&mt, &d));
+}
+
+#[test]
+fn header_exact_regex_present_and_multivalue() {
+    let d = Data::default();
+    let mut r = Req::new("GET", "/");
+    r.headers.append("x-a", HeaderValue::from_static("one"));
+    r.headers.append("x-a", HeaderValue::from_static("Two"));
+    r.headers
+        .insert("x-bin", HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+    let exact = compile(r#"header = { name = "X-A", exact = "Two" }"#, &d).unwrap();
+    assert!(r.eval(&exact, &d));
+    let exact_case = compile(r#"header = { name = "X-A", exact = "two" }"#, &d).unwrap();
+    assert!(!r.eval(&exact_case, &d));
+    let re = compile(r#"header = { name = "X-A", regex = "^on" }"#, &d).unwrap();
+    assert!(r.eval(&re, &d));
+    let present = compile(r#"header = { name = "X-A", present = true }"#, &d).unwrap();
+    assert!(r.eval(&present, &d));
+    let absent = compile(r#"header = { name = "X-Z", present = false }"#, &d).unwrap();
+    assert!(r.eval(&absent, &d));
+    let bin = compile(r#"header = { name = "X-Bin", regex = "" }"#, &d).unwrap();
+    assert!(!r.eval(&bin, &d));
+}
+
+#[test]
+fn src_ip_uses_client_ip_from_state() {
+    let d = build(&[], &[("cf", "cidr", &["173.245.48.0/20"])]).unwrap();
+    let mt = compile(r#"src_ip = "@cf""#, &d).unwrap();
+    let mut r = Req::new("GET", "/");
+    r.peer = "173.245.48.1".parse().unwrap();
+    let state = EvalState {
+        client_ip: "8.8.8.8".parse().unwrap(),
+        vars: BTreeMap::new(),
+    };
+    assert!(!r.eval_with(&mt, &d, &state));
+    assert!(r.eval(&mt, &d));
+    let inline = compile(r#"src_ip = ["8.8.8.0/24"]"#, &d).unwrap();
+    assert!(r.eval_with(&inline, &d, &state));
+}
+
+#[test]
+fn regex_over_limit_is_rejected() {
+    let d = Data::default();
+    let src = format!("path = {{ regex = \"{}\" }}", "a".repeat(1025));
+    let errs = compile(&src, &d).unwrap_err();
+    assert!(errs[0].message.contains("1024"), "{}", errs[0].message);
+    assert!(errs[0].message.contains("test rule"));
+    let ok = format!("path = {{ regex = \"{}\" }}", "a".repeat(1024));
+    assert!(compile(&ok, &d).is_ok());
+}
+
+#[test]
+fn unknown_list_name_is_rejected() {
+    let d = Data::default();
+    let errs = compile(r#"host = "@nope""#, &d).unwrap_err();
+    assert!(errs[0].message.contains("nope"));
+}
+
+#[test]
+fn any_all_not_compose() {
+    let d = Data::default();
+    let mt = compile(
+        r#"any = [{ path = "/a" }, { path = "/b" }]
+not = { method = "POST" }"#,
+        &d,
+    )
+    .unwrap();
+    assert!(Req::new("GET", "/b").eval(&mt, &d));
+    assert!(!Req::new("POST", "/b").eval(&mt, &d));
+    assert!(!Req::new("GET", "/c").eval(&mt, &d));
+    let all = compile(
+        r#"all = [{ path = { prefix = "/a" } }, { method = ["GET", "HEAD"] }]"#,
+        &d,
+    )
+    .unwrap();
+    assert!(Req::new("HEAD", "/a/x").eval(&all, &d));
+    assert!(!Req::new("POST", "/a/x").eval(&all, &d));
+}
+
+#[test]
+fn empty_match_matches_everything() {
+    let d = Data::default();
+    let mt = compile("", &d).unwrap();
+    assert!(mt.is_match_all());
+    assert!(Req::new("GET", "/").eval(&mt, &d));
+    assert!(!compile(r#"path = "/a""#, &d).unwrap().is_match_all());
+}
+
+#[test]
+fn path_uses_decoded_and_regex_runs_on_decoded() {
+    let d = Data::default();
+    let r = Req::new("GET", "/a%20b");
+    assert!(r.eval(&compile(r#"path = "/a b""#, &d).unwrap(), &d));
+    assert!(r.eval(&compile(r#"path = { prefix = "/a " }"#, &d).unwrap(), &d));
+    assert!(r.eval(&compile(r#"path = { regex = "a b$" }"#, &d).unwrap(), &d));
+}
+
+#[test]
+fn host_forms() {
+    let d = build(
+        &[("sites", "suffix", &[("appstack.example", "nvm")])],
+        &[("mine", "host", &["a.com"])],
+    )
+    .unwrap();
+    let mut r = Req::new("GET", "/");
+    r.host = h("www.appstack.example");
+    assert!(r.eval(&compile(r#"host = { map = "sites" }"#, &d).unwrap(), &d));
+    assert!(r.eval(
+        &compile(r#"host = { suffix = "appstack.example" }"#, &d).unwrap(),
+        &d
+    ));
+    assert!(!r.eval(&compile(r#"host = "appstack.example""#, &d).unwrap(), &d));
+    r.host = h("a.com");
+    assert!(r.eval(&compile(r#"host = "@mine""#, &d).unwrap(), &d));
+    assert!(r.eval(&compile(r#"host = "A.com:443""#, &d).unwrap(), &d));
+    r.host = h("evila.com");
+    assert!(!r.eval(&compile(r#"host = { suffix = "a.com" }"#, &d).unwrap(), &d));
+}
+
+#[test]
+fn query_and_var() {
+    let d = Data::default();
+    let mut r = Req::new("GET", "/");
+    r.query = Some("a=1&b=%41&a=2&flag".to_string());
+    assert!(r.eval(
+        &compile(r#"query = { param = "a", exact = "1" }"#, &d).unwrap(),
+        &d
+    ));
+    assert!(!r.eval(
+        &compile(r#"query = { param = "a", exact = "2" }"#, &d).unwrap(),
+        &d
+    ));
+    assert!(r.eval(
+        &compile(r#"query = { param = "b", exact = "%41" }"#, &d).unwrap(),
+        &d
+    ));
+    assert!(r.eval(
+        &compile(r#"query = { param = "flag", present = true }"#, &d).unwrap(),
+        &d
+    ));
+    assert!(r.eval(
+        &compile(r#"query = { param = "zz", present = false }"#, &d).unwrap(),
+        &d
+    ));
+    let mut state = EvalState {
+        client_ip: r.peer,
+        vars: BTreeMap::new(),
+    };
+    let v = compile(r#"var = { name = "bot", equals = "yes" }"#, &d).unwrap();
+    assert!(!r.eval_with(&v, &d, &state));
+    state.vars.insert("bot".into(), "yes".into());
+    assert!(r.eval_with(&v, &d, &state));
+}
+
+#[test]
+fn matcher_equality_is_structural_and_regex_by_pattern() {
+    let d = Data::default();
+    let a = compile(r#"path = { regex = "^/x" }"#, &d).unwrap();
+    let b = compile(r#"path = { regex = "^/x" }"#, &d).unwrap();
+    let c = compile(r#"path = { regex = "^/y" }"#, &d).unwrap();
+    assert!(a == b && a != c);
+}
