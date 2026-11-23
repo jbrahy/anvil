@@ -559,3 +559,62 @@ fn doubled_braces_render_as_literal_placeholder_text() {
     };
     assert_eq!(t.render(&r.facts(&Method::GET), &st), "{host}");
 }
+
+#[test]
+fn ipv6_host_deny_matches_non_canonical_spelling() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+match = {{ host = "[::1]" }}
+then = [{{ deny = 403 }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    let d = req("[0:0::1]", "/").eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Deny {
+            status: StatusCode::FORBIDDEN
+        }
+    );
+}
+
+#[test]
+fn ipv4_mapped_cidrs_match_ipv4_clients() {
+    let src = format!(
+        r#"{BASE}
+[lists.mapped]
+file = "m"
+kind = "cidr"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+match = {{ src_ip = "@mapped" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+match = {{ src_ip = ["::ffff:5.6.7.8"] }}
+then = [{{ deny = 401 }}]
+"#
+    );
+    let p = policy(&src, &[("mapped", &["::ffff:1.2.3.0/120"])]);
+    let deny = |s| Outcome::Deny {
+        status: StatusCode::from_u16(s).unwrap(),
+    };
+    for (peer, want) in [
+        ("1.2.3.4", deny(403)),
+        ("::ffff:1.2.3.200", deny(403)),
+        ("5.6.7.8", deny(401)),
+        ("::ffff:5.6.7.8", deny(401)),
+    ] {
+        let d = req("a.example", "/").peer(peer).eval(&p, "https");
+        assert_eq!(d.outcome, want, "{peer}");
+    }
+    let d = req("a.example", "/").peer("1.2.4.1").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+}

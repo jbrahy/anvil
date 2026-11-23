@@ -224,3 +224,93 @@ fn explain_with_broken_config_exits_1() {
         .code(1)
         .stderr(predicates::str::starts_with("error: "));
 }
+
+#[test]
+fn explain_unknown_listener_exits_2() {
+    anvil()
+        .args([
+            "explain",
+            CFG,
+            "--listener",
+            "nope",
+            "--host",
+            "a.example",
+            "--path",
+            "/",
+        ])
+        .assert()
+        .code(2)
+        .stdout("error: unknown listener \"nope\"\n");
+}
+
+#[test]
+fn explain_prints_header_changes() {
+    let out = explain(&["--host", "nomap.example", "--path", "/cmpabcdef/ghijkl"]);
+    let lines: Vec<&str> = out.lines().collect();
+    let n = lines.len();
+    assert_eq!(
+        lines[n - 4..],
+        [
+            "decision: proxy site=affiliate_sms upstream=affiliate_sms",
+            "request: set host: www.landing.example.net",
+            "response: set strict-transport-security: max-age=63072000 (always)",
+            "client_ip: 203.0.113.9",
+        ],
+        "{out}"
+    );
+}
+
+#[test]
+fn explain_prints_response_replace_and_del() {
+    let out = explain(&["--host", "listicle-one.example", "--path", "/"]);
+    assert!(
+        out.contains("response: replace location ^http://(.*)$ -> https://${1}\n"),
+        "{out}"
+    );
+    let out = explain(&[
+        "--host",
+        "rd.sms-one.example",
+        "--path",
+        "/Sabc123",
+        "--header",
+        "User-Agent: Mozilla/5.0",
+    ]);
+    assert!(out.contains("response: del server\n"), "{out}");
+}
+
+#[test]
+fn explain_marks_map_miss_as_skipped() {
+    let out = explain(&["--host", "nomap.example", "--path", "/x"]);
+    assert!(
+        out.contains("listener https rule 5: matched, map miss, skipped\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("listener https rule 6: matched, map miss, skipped\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn bad_regex_is_one_stderr_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let src = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        src.replace("regex = \"^/(cmp|J)", "regex = \"(^/(cmp|J)"),
+    )
+    .unwrap();
+    let out = anvil()
+        .arg("validate")
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(out).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("error: "), "{stderr}");
+}

@@ -38,7 +38,17 @@ pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
         .size_limit(1 << 20)
         .build()
-        .map_err(|e| format!("bad regex {pattern:?}: {e}"))
+        // The regex error spans several lines; keep the diagnostic on one.
+        .map_err(|e| {
+            let detail: Vec<String> = e
+                .to_string()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            format!("bad regex {pattern:?}: {}", detail.join(" "))
+        })
 }
 
 /// A regex compared by its pattern string.
@@ -160,11 +170,45 @@ impl Ctx<'_> {
         }
     }
 
+    /// A path value must itself be a valid request path; the matcher compares
+    /// against its decoded form, as requests are compared.
+    fn path_value(&mut self, s: &str) -> Option<String> {
+        match NormalizedPath::parse(s) {
+            Ok(p) => Some(p.decoded().to_owned()),
+            Err(e) => {
+                self.err(format!("bad path {s:?}: {e}"));
+                None
+            }
+        }
+    }
+
     fn path(&mut self, p: &PathMatch, out: &mut Vec<Inner>) {
         match p {
-            PathMatch::Exact(s) => out.push(Inner::PathExact(s.clone())),
-            PathMatch::Prefix { prefix } => out.push(Inner::PathPrefix(prefix.clone())),
+            PathMatch::Exact(s) => out.extend(self.path_value(s).map(Inner::PathExact)),
+            PathMatch::Prefix { prefix } => {
+                out.extend(self.path_value(prefix).map(Inner::PathPrefix))
+            }
             PathMatch::Regex { regex } => out.extend(self.regex(regex).map(Inner::PathRegex)),
+        }
+    }
+
+    /// Methods are compared exactly, so only uppercase tokens can ever match.
+    fn method(&mut self, m: &OneOrMany, out: &mut Vec<Inner>) {
+        let list = match m {
+            OneOrMany::One(s) => vec![s.clone()],
+            OneOrMany::Many(v) => v.clone(),
+        };
+        let mut ok = true;
+        for s in &list {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_uppercase()) {
+                self.err(format!(
+                    "bad method {s:?}: use an uppercase HTTP method such as \"GET\""
+                ));
+                ok = false;
+            }
+        }
+        if ok {
+            out.push(Inner::Method(list));
         }
     }
 
@@ -262,11 +306,7 @@ impl Ctx<'_> {
             self.path(p, &mut parts);
         }
         if let Some(meth) = &m.method {
-            let list = match meth {
-                OneOrMany::One(s) => vec![s.clone()],
-                OneOrMany::Many(v) => v.clone(),
-            };
-            parts.push(Inner::Method(list));
+            self.method(meth, &mut parts);
         }
         if let Some(h) = &m.header {
             self.header(h, &mut parts);
@@ -321,6 +361,30 @@ impl Matcher {
     /// True when the matcher accepts every request (an empty `Match`).
     pub fn is_match_all(&self) -> bool {
         match_all(&self.0)
+    }
+
+    /// True when the matcher reads a variable or the client IP, which
+    /// `set_var` and `set_real_ip` can change between rules.
+    pub(crate) fn reads_state(&self) -> bool {
+        reads_state(&self.0)
+    }
+}
+
+fn reads_state(i: &Inner) -> bool {
+    match i {
+        Inner::Var(..) | Inner::SrcList(_) | Inner::SrcCidrs(_) => true,
+        Inner::And(v) | Inner::Or(v) => v.iter().any(reads_state),
+        Inner::Not(c) => reads_state(c),
+        Inner::HostExact(_)
+        | Inner::HostList(_)
+        | Inner::HostSuffix(_)
+        | Inner::HostMap(_)
+        | Inner::PathExact(_)
+        | Inner::PathPrefix(_)
+        | Inner::PathRegex(_)
+        | Inner::Method(_)
+        | Inner::Header(..)
+        | Inner::Query(..) => false,
     }
 }
 

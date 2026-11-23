@@ -4,7 +4,7 @@ const MAX_HOST_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
 
 /// A normalized request host: lowercase, no port, no trailing dot.
-/// IPv6 literals keep their brackets.
+/// IPv6 literals keep their brackets and are written in canonical form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Host(String);
 
@@ -76,20 +76,21 @@ impl Host {
 
 fn parse_ipv6(lower: &str) -> Result<Host, HostError> {
     let end = lower.find(']').ok_or(HostError::BadIpv6)?;
-    lower[1..end]
+    let addr = lower[1..end]
         .parse::<Ipv6Addr>()
         .map_err(|_| HostError::BadIpv6)?;
     match &lower[end + 1..] {
         "" => {}
         rest => check_port(rest.strip_prefix(':').ok_or(HostError::BadIpv6)?)?,
     }
-    Ok(Host(lower[..=end].to_owned()))
+    // Rebuilt from the address so every spelling of it compares equal.
+    Ok(Host(format!("[{addr}]")))
 }
 
 fn check_port(port: &str) -> Result<(), HostError> {
     let digits = (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
     match port.parse::<u32>() {
-        Ok(n) if digits && n <= 65535 => Ok(()),
+        Ok(n) if digits && (1..=65535).contains(&n) => Ok(()),
         _ => Err(HostError::BadPort),
     }
 }

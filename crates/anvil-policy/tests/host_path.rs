@@ -141,3 +141,25 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn ipv6_literals_are_canonical() {
+    for (raw, want) in [
+        ("[0:0::1]", "[::1]"),
+        ("[0000:0000:0000:0000:0000:0000:0000:0001]:443", "[::1]"),
+        ("[2001:DB8:0::1]", "[2001:db8::1]"),
+        ("[::FFFF:1.2.3.4]", "[::ffff:1.2.3.4]"),
+    ] {
+        let h = Host::parse(raw).unwrap();
+        assert_eq!(h.as_str(), want, "{raw}");
+        assert_eq!(Host::parse(h.as_str()).unwrap(), h, "{raw}");
+    }
+}
+
+#[test]
+fn port_zero_is_rejected() {
+    assert_eq!(Host::parse("ex.com:0").unwrap_err(), HostError::BadPort);
+    assert_eq!(Host::parse("ex.com:00").unwrap_err(), HostError::BadPort);
+    assert_eq!(Host::parse("[::1]:0").unwrap_err(), HostError::BadPort);
+    assert!(Host::parse("ex.com:1").is_ok());
+}

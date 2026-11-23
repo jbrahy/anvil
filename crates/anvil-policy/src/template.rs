@@ -18,6 +18,8 @@ enum Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
     parts: Vec<Part>,
+    /// The text the template was built from.
+    src: String,
 }
 
 impl Template {
@@ -64,14 +66,32 @@ impl Template {
         if !lit.is_empty() {
             parts.push(Part::Lit(lit));
         }
-        Ok(Template { parts })
+        Ok(Template {
+            parts,
+            src: src.to_owned(),
+        })
     }
 
     /// A template that renders to exactly `s`, with no placeholders.
     pub(crate) fn literal(s: String) -> Template {
         Template {
-            parts: vec![Part::Lit(s)],
+            parts: vec![Part::Lit(s.clone())],
+            src: s,
         }
+    }
+
+    /// The template text as written in the config. For a value that was
+    /// already rendered (request header ops), the rendered value itself.
+    pub fn as_str(&self) -> &str {
+        &self.src
+    }
+
+    /// The literal (non-placeholder) text, with `{{` and `}}` already unescaped.
+    pub(crate) fn literals(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| match p {
+            Part::Lit(s) => Some(s.as_str()),
+            _ => None,
+        })
     }
 
     pub fn render(&self, req: &RequestFacts, state: &EvalState) -> String {

@@ -47,7 +47,7 @@ upstream = "x402"
 
 [sites.be_listicle]
 upstream = "be_listicle"
-response = [{ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https://\\1" } }]
+response = [{ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https://${1}" } }]
 
 [sites.be_nvm]
 upstream = "be_nvm"

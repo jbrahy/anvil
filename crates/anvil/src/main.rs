@@ -1,6 +1,6 @@
 //! The `anvil` command line: validate a config and explain a routing decision.
 
-use anvil_policy::{Host, NormalizedPath, Policy, RequestFacts};
+use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use std::net::IpAddr;
@@ -91,6 +91,10 @@ fn main() -> ExitCode {
                 Ok(p) => p,
                 Err(code) => return code,
             };
+            if !policy.has_listener(&listener) {
+                println!("error: unknown listener {listener:?}");
+                return ExitCode::from(2);
+            }
             let (path, query) = match path.split_once('?') {
                 Some((p, q)) => (p, Some(q)),
                 None => (path.as_str(), None),
@@ -124,6 +128,32 @@ fn main() -> ExitCode {
             let (decision, trace) = policy.explain(&listener, &facts);
             for line in trace {
                 println!("{line}");
+            }
+            for op in &decision.request_ops {
+                match op {
+                    HeaderOp::Set(name, value) => {
+                        println!("request: set {name}: {}", value.as_str())
+                    }
+                    HeaderOp::Del(name) => println!("request: del {name}"),
+                }
+            }
+            for op in &decision.response_ops {
+                match op {
+                    ResponseOp::Set {
+                        name,
+                        value,
+                        always,
+                    } => {
+                        let always = if *always { " (always)" } else { "" };
+                        println!("response: set {name}: {}{always}", value.as_str());
+                    }
+                    ResponseOp::Del(name) => println!("response: del {name}"),
+                    ResponseOp::Replace {
+                        name,
+                        regex,
+                        replace,
+                    } => println!("response: replace {name} {regex} -> {replace}"),
+                }
             }
             println!("client_ip: {}", decision.client_ip);
             ExitCode::SUCCESS

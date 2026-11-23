@@ -151,6 +151,11 @@ impl Policy {
         self.summary.clone()
     }
 
+    /// True when the config declares a listener with this name.
+    pub fn has_listener(&self, name: &str) -> bool {
+        self.listeners.contains_key(name)
+    }
+
     pub fn evaluate(&self, listener: &str, req: &RequestFacts) -> Decision {
         self.run(listener, req, None)
     }
@@ -247,16 +252,23 @@ impl Policy {
     ) -> Option<Terminal> {
         for (i, rule) in rules.iter().enumerate() {
             let hit = rule.matcher.matches(req, &w.state, &self.data);
-            if let Some(t) = w.trace.as_deref_mut() {
-                let verdict = if hit { "matched" } else { "no match" };
-                t.push(format!("{label} rule {}: {verdict}", i + 1));
-            }
             if !hit {
+                if let Some(t) = w.trace.as_deref_mut() {
+                    t.push(format!("{label} rule {}: no match", i + 1));
+                }
                 continue;
             }
             // Effects of a rule that turns out not to apply are rolled back.
             let saved = (w.state.client_ip, w.state.vars.clone(), w.ops.len());
-            match self.apply(rule, req, &mut w.state, &mut w.ops, listener_phase) {
+            let result = self.apply(rule, req, &mut w.state, &mut w.ops, listener_phase);
+            if let Some(t) = w.trace.as_deref_mut() {
+                let verdict = match result {
+                    RuleResult::Skipped => "matched, map miss, skipped",
+                    RuleResult::Continue | RuleResult::Done(_) => "matched",
+                };
+                t.push(format!("{label} rule {}: {verdict}", i + 1));
+            }
+            match result {
                 RuleResult::Continue => {}
                 RuleResult::Done(t) => return Some(t),
                 RuleResult::Skipped => {

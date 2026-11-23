@@ -384,3 +384,259 @@ fn from_map_rule_does_not_shadow_later_rules() {
     ];
     assert!(compile(&src, files).is_ok());
 }
+
+// Item 1: a set_real_ip or set_var rule changes what src_ip and var matchers see.
+
+#[test]
+fn set_real_ip_between_identical_src_ip_rules_is_reachable() {
+    let src = listener(
+        r#"[[listeners.rules]]
+match = { src_ip = "@nets" }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+then = [{ set_real_ip = "cf" }]
+[[listeners.rules]]
+match = { src_ip = "@nets" }
+then = [{ deny = 403 }]"#,
+    );
+    let r = compile(&src, FILES);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+#[test]
+fn set_var_between_identical_nested_var_rules_is_reachable() {
+    let src = listener(
+        r#"[[listeners.rules]]
+match = { any = [{ var = { name = "x", equals = "1" } }] }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+then = [{ set_var = { name = "x", value = "1" } }]
+[[listeners.rules]]
+match = { any = [{ var = { name = "x", equals = "1" } }] }
+then = [{ deny = 403 }]"#,
+    );
+    let r = compile(&src, FILES);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+#[test]
+fn identical_src_ip_rules_without_set_real_ip_are_unreachable() {
+    let src = listener(
+        r#"[[listeners.rules]]
+match = { src_ip = "@nets" }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { src_ip = "@nets" }
+then = [{ deny = 403 }]"#,
+    );
+    one(&src, "listener \"https\" rule 2: unreachable");
+}
+
+#[test]
+fn set_real_ip_does_not_clear_host_shadowing() {
+    let src = listener(
+        r#"[[listeners.rules]]
+match = { host = "x.example" }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+then = [{ set_real_ip = "cf" }]
+[[listeners.rules]]
+match = { host = "x.example" }
+then = [{ deny = 403 }]"#,
+    );
+    one(&src, "listener \"https\" rule 3: unreachable");
+}
+
+// Item 2: replace_header replacement strings.
+
+fn replace_rule(regex: &str, replace: &str) -> String {
+    listener(&format!(
+        "[[listeners.response]]\nreplace_header = {{ name = \"Location\", regex = {regex:?}, replace = {replace:?} }}"
+    ))
+}
+
+#[test]
+fn err_replace_backslash_backreference() {
+    one(
+        &replace_rule("^http://(.*)$", "https://\\1"),
+        "use \"${1}\" instead of \"\\1\"",
+    );
+}
+
+#[test]
+fn err_replace_unknown_numbered_group() {
+    one(
+        &replace_rule("^http://(.*)$", "https://$2"),
+        "capture group \"2\"",
+    );
+    one(
+        &replace_rule("^http://(.*)$", "https://${2}"),
+        "capture group \"2\"",
+    );
+}
+
+#[test]
+fn err_replace_unknown_named_group() {
+    one(
+        &replace_rule("^http://(.*)$", "https://${rest}"),
+        "capture group \"rest\"",
+    );
+    // `$1a` is the group named "1a", not group 1 followed by "a".
+    one(
+        &replace_rule("^http://(.*)$", "https://$1a"),
+        "capture group \"1a\"",
+    );
+}
+
+#[test]
+fn replace_valid_group_references_compile() {
+    for (regex, replace) in [
+        ("^http://(.*)$", "https://${1}"),
+        ("^http://(.*)$", "https://$1"),
+        ("^http://(.*)$", "$0 costs $$5"),
+        ("^http://(?P<rest>.*)$", "https://${rest}/$rest"),
+    ] {
+        let r = compile(&replace_rule(regex, replace), FILES);
+        assert!(r.is_ok(), "{replace}: {:?}", r.err());
+    }
+}
+
+// Item 4: matchers that could never match.
+
+#[test]
+fn err_lowercase_method() {
+    one(
+        &listener("[[listeners.rules]]\nmatch = { method = \"post\" }\nthen = [{ deny = 403 }]"),
+        "bad method \"post\"",
+    );
+    one(
+        &listener(
+            "[[listeners.rules]]\nmatch = { method = [\"GET\", \"PO ST\"] }\nthen = [{ deny = 403 }]",
+        ),
+        "bad method \"PO ST\"",
+    );
+    one(
+        &listener("[[listeners.rules]]\nmatch = { method = \"\" }\nthen = [{ deny = 403 }]"),
+        "bad method \"\"",
+    );
+}
+
+#[test]
+fn uppercase_methods_compile() {
+    let src = listener(
+        "[[listeners.rules]]\nmatch = { method = [\"GET\", \"POST\", \"PATCH\"] }\nthen = [{ deny = 403 }]",
+    );
+    assert!(compile(&src, FILES).is_ok());
+}
+
+#[test]
+fn err_relative_path_exact() {
+    one(
+        &listener("[[listeners.rules]]\nmatch = { path = \"admin\" }\nthen = [{ deny = 403 }]"),
+        "bad path \"admin\"",
+    );
+}
+
+#[test]
+fn err_relative_path_prefix() {
+    one(
+        &listener(
+            "[[listeners.rules]]\nmatch = { path = { prefix = \"admin\" } }\nthen = [{ deny = 403 }]",
+        ),
+        "bad path \"admin\"",
+    );
+}
+
+#[test]
+fn err_path_with_encoded_dot_segment() {
+    one(
+        &listener(
+            "[[listeners.rules]]\nmatch = { path = { prefix = \"/%2e%2e/admin\" } }\nthen = [{ deny = 403 }]",
+        ),
+        "bad path \"/%2e%2e/admin\"",
+    );
+}
+
+// Item 8: header values must be valid header values.
+
+#[test]
+fn err_crlf_in_request_set_header() {
+    one(
+        &listener(
+            r#"[[listeners.rules]]
+then = [{ set_header = { name = "X-A", value = "a\r\nX-Evil: 1" } }, { site = "a" }]"#,
+        ),
+        "not allowed in a header value",
+    );
+}
+
+#[test]
+fn err_crlf_in_response_set_header() {
+    one(
+        &listener(
+            r#"[[listeners.response]]
+set_header = { name = "X-A", value = "a\r\nX-Evil: 1" }"#,
+        ),
+        "not allowed in a header value",
+    );
+}
+
+#[test]
+fn err_newline_in_content_type() {
+    one(
+        &listener(
+            r#"[[listeners.rules]]
+then = [{ respond = { status = 200, content_type = "text/plain\nX-Evil: 1" } }]"#,
+        ),
+        "content_type",
+    );
+}
+
+#[test]
+fn err_crlf_in_redirect_location() {
+    one(
+        &listener(
+            r#"[[listeners.rules]]
+then = [{ redirect = { status = 301, location = "https://{host}/\r\nX-Evil: 1" } }]"#,
+        ),
+        "not allowed in a header value",
+    );
+}
+
+#[test]
+fn header_value_templates_with_placeholders_compile() {
+    let src = listener(
+        r#"[[listeners.rules]]
+then = [{ set_header = { name = "X-A", value = "ip={src_ip} {{x}}" } }, { site = "a" }]"#,
+    );
+    assert!(compile(&src, FILES).is_ok());
+}
+
+// Item 9: a rule must do something.
+
+#[test]
+fn err_empty_then() {
+    one(
+        &listener("[[listeners.rules]]\nmatch = { host = \"x.example\" }\nthen = []"),
+        "listener \"https\" rule 1: rule has no actions",
+    );
+}
+
+// Item 12: IPv4-mapped IPv6 networks.
+
+#[test]
+fn err_ipv4_mapped_cidr_with_short_prefix() {
+    let e = compile(
+        &listener(""),
+        &[("hosts", &[]), ("nets", &["::ffff:0.0.0.0/80"])],
+    )
+    .expect_err("expected compile errors");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].message.contains("prefix shorter than 96"), "{e:?}");
+    one(
+        &listener(
+            "[[listeners.rules]]\nmatch = { src_ip = [\"::ffff:1.2.3.0/90\"] }\nthen = [{ deny = 403 }]",
+        ),
+        "prefix shorter than 96",
+    );
+}

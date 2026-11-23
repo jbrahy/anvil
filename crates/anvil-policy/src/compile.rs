@@ -10,8 +10,9 @@ use anvil_config::LoadedConfig;
 use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy};
 use anvil_config::schema::{ListKind, MapMatch};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
-use http::{HeaderName, StatusCode};
-use ipnet::IpNet;
+use http::{HeaderName, HeaderValue, StatusCode};
+use ipnet::{IpNet, Ipv4Net};
+use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
@@ -79,12 +80,27 @@ pub struct Data {
     pub lists: BTreeMap<String, CompiledList>,
 }
 
+/// Parse a CIDR or bare IP. An IPv4-mapped IPv6 network becomes the equivalent
+/// IPv4 network, since client IPs are compared in canonical (IPv4) form.
 pub(crate) fn parse_cidr(raw: &str) -> Result<IpNet, String> {
-    if let Ok(net) = raw.parse::<IpNet>() {
+    let net = match raw.parse::<IpNet>() {
+        Ok(net) => net,
+        Err(_) => raw
+            .parse::<IpAddr>()
+            .map(IpNet::from)
+            .map_err(|_| format!("{raw:?} is not a CIDR or IP address"))?,
+    };
+    let IpNet::V6(v6) = net else {
         return Ok(net);
-    }
-    raw.parse::<IpAddr>()
-        .map(IpNet::from)
+    };
+    let Some(v4) = v6.addr().to_ipv4_mapped() else {
+        return Ok(net);
+    };
+    let prefix = v6.prefix_len().checked_sub(96).ok_or_else(|| {
+        format!("{raw:?} is an IPv4-mapped network with a prefix shorter than 96")
+    })?;
+    Ipv4Net::new(v4, prefix)
+        .map(IpNet::V4)
         .map_err(|_| format!("{raw:?} is not a CIDR or IP address"))
 }
 
@@ -261,6 +277,20 @@ impl Compiler<'_> {
         }
     }
 
+    /// A template whose result is sent as a header value. Placeholders expand
+    /// to header-safe text, so only the literal parts need checking.
+    fn header_value(&mut self, ctx: &str, src: &str) -> Option<Template> {
+        let t = self.template(ctx, src)?;
+        if t.literals().any(|l| HeaderValue::from_str(l).is_err()) {
+            self.err(
+                ctx,
+                format!("header value {src:?} contains a character not allowed in a header value"),
+            );
+            return None;
+        }
+        Some(t)
+    }
+
     /// `allowed` lists the permitted codes, `what` names them in the message.
     fn status(
         &mut self,
@@ -299,7 +329,7 @@ impl Compiler<'_> {
         Some(match a {
             Action::SetHeader { name, value } => {
                 let n = self.header_name(ctx, name);
-                let v = self.template(ctx, value);
+                let v = self.header_value(ctx, value);
                 CompiledAction::SetHeader(n?, v?)
             }
             Action::DelHeader(name) => CompiledAction::DelHeader(self.header_name(ctx, name)?),
@@ -351,18 +381,32 @@ impl Compiler<'_> {
                     |c| matches!(c, 301 | 302 | 303 | 307 | 308),
                     "301, 302, 303, 307 or 308",
                 );
-                let l = self.template(ctx, location);
+                let l = self.header_value(ctx, location);
                 CompiledAction::Redirect(s?, l?)
             }
             Action::Respond {
                 status,
                 content_type,
                 body,
-            } => CompiledAction::Respond(
-                self.status(ctx, *status, |c| (200..=599).contains(&c), "200 to 599")?,
-                content_type.clone(),
-                body.clone(),
-            ),
+            } => {
+                let s = self.status(ctx, *status, |c| (200..=599).contains(&c), "200 to 599");
+                let ct_ok = match content_type {
+                    Some(ct) if HeaderValue::from_str(ct).is_err() => {
+                        self.err(
+                            ctx,
+                            format!(
+                                "content_type {ct:?} contains a character not allowed in a header value"
+                            ),
+                        );
+                        false
+                    }
+                    _ => true,
+                };
+                if !ct_ok {
+                    return None;
+                }
+                CompiledAction::Respond(s?, content_type.clone(), body.clone())
+            }
             Action::Deny(status) => CompiledAction::Deny(self.status(
                 ctx,
                 *status,
@@ -391,6 +435,9 @@ impl Compiler<'_> {
                     None
                 }
             };
+            if rule.then.is_empty() {
+                self.err(&ctx, "rule has no actions (then is empty)".to_string());
+            }
             if let Some(n) = rule.then.iter().position(is_terminal)
                 && n + 1 < rule.then.len()
             {
@@ -403,15 +450,24 @@ impl Compiler<'_> {
                     ),
                 );
             }
+            if let Some(m) = &matcher
+                && let Some((j, _)) = terminal.iter().find(|(_, t)| t.is_match_all() || t == m)
+            {
+                self.err(
+                    &ctx,
+                    format!("unreachable: rule {j} always handles every request this rule matches"),
+                );
+            }
+            // Later rules see the state these actions leave, so an earlier
+            // rule that read a var or the client IP no longer shadows them.
+            if rule
+                .then
+                .iter()
+                .any(|a| matches!(a, Action::SetVar { .. } | Action::SetRealIp(_)))
+            {
+                terminal.retain(|(_, t)| !t.reads_state());
+            }
             if let Some(m) = &matcher {
-                if let Some((j, _)) = terminal.iter().find(|(_, t)| t.is_match_all() || t == m) {
-                    self.err(
-                        &ctx,
-                        format!(
-                            "unreachable: rule {j} always handles every request this rule matches"
-                        ),
-                    );
-                }
                 let falls_through = rule
                     .then
                     .iter()
@@ -471,7 +527,7 @@ impl Compiler<'_> {
                     always,
                 } => {
                     let n = self.header_name(&ctx, name);
-                    let v = self.template(&ctx, value);
+                    let v = self.header_value(&ctx, value);
                     if let (Some(name), Some(value)) = (n, v) {
                         out.push(ResponseOp::Set {
                             name,
@@ -490,7 +546,14 @@ impl Compiler<'_> {
                 } => {
                     let n = self.header_name(&ctx, name);
                     let rx = match build_regex(regex) {
-                        Ok(r) => Some(r),
+                        Ok(r) => {
+                            let errs = replacement_errors(&r, replace);
+                            let ok = errs.is_empty();
+                            for e in errs {
+                                self.err(&ctx, e);
+                            }
+                            ok.then_some(r)
+                        }
                         Err(e) => {
                             self.err(&ctx, e);
                             None
@@ -508,6 +571,65 @@ impl Compiler<'_> {
         }
         out
     }
+}
+
+/// Check a `replace_header` replacement against the regex crate's syntax:
+/// `$$` is a literal `$`, `${name}` and `$name` (greedy over `[0-9A-Za-z_]`)
+/// refer to a group by number or name. `\N` is not a backreference there.
+fn replacement_errors(regex: &Regex, replace: &str) -> Vec<String> {
+    let b = replace.as_bytes();
+    let mut errors = Vec::new();
+    let mut check = |name: &str| {
+        let exists = match name.parse::<usize>() {
+            Ok(n) => n < regex.captures_len(),
+            Err(_) => regex.capture_names().flatten().any(|c| c == name),
+        };
+        if !exists {
+            errors.push(format!(
+                "replacement {replace:?} refers to capture group {name:?}, which the regex does not have"
+            ));
+        }
+    };
+    let mut backrefs = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                let end = (i + 1..b.len())
+                    .find(|&j| !b[j].is_ascii_digit())
+                    .unwrap_or(b.len());
+                backrefs.push(replace[i + 1..end].to_owned());
+                i = end;
+            }
+            b'$' if b.get(i + 1) == Some(&b'$') => i += 2,
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                match replace[i + 2..].find('}') {
+                    Some(len) => {
+                        check(&replace[i + 2..i + 2 + len]);
+                        i += len + 3;
+                    }
+                    // No closing brace: the regex crate treats `$` as literal.
+                    None => i += 1,
+                }
+            }
+            b'$' => {
+                let end = (i + 1..b.len())
+                    .find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_'))
+                    .unwrap_or(b.len());
+                if end > i + 1 {
+                    check(&replace[i + 1..end]);
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    for n in backrefs {
+        errors.push(format!(
+            "replacement {replace:?} uses a backslash backreference; use \"${{{n}}}\" instead of \"\\{n}\""
+        ));
+    }
+    errors
 }
 
 /// An action after which no later action in the same rule runs.
