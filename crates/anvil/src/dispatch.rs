@@ -73,6 +73,10 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                     _ => return,
                 };
                 let mut entry = Entry::new(&listener, peer);
+                // The request line's own version when it was complete, else `http/1.1`.
+                if let Some(v) = conn.failed_head_version() {
+                    entry.proto = proto(v);
+                }
                 entry.term = term;
                 if conn.write_error(status).await.is_ok() {
                     entry.status = Some(status.as_u16());

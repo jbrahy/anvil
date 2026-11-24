@@ -14,7 +14,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::body::{BodySender, BoxError};
 use crate::chunked::{Chunk, ChunkedDecoder};
-use crate::head::{BodyFraming, HeadError, HeadLimits, RequestHead, parse_head};
+use crate::head::{
+    BodyFraming, HeadError, HeadLimits, RequestHead, parse_head, request_line_version,
+};
 use crate::response::{LAST_CHUNK, ResponseFraming, encode_chunk, encode_head};
 
 const READ_CHUNK: usize = 16 * 1024;
@@ -97,6 +99,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     #[doc(hidden)]
     pub fn head_parse_attempts(&self) -> u64 {
         self.parse_attempts
+    }
+
+    /// The version in the request line of the head that `next_request` just failed on, when
+    /// the line was complete (for logging the rejection).
+    pub fn failed_head_version(&self) -> Option<http::Version> {
+        request_line_version(&self.buf)
     }
 
     /// Waits up to `idle_timeout` for the first byte (`None` on clean EOF or idle timeout),

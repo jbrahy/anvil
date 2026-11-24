@@ -79,6 +79,19 @@ fn trim_ows(b: &[u8]) -> &[u8] {
     &b[start..end]
 }
 
+/// The version token of the request line at the start of `buf`, when the line is complete
+/// and the token is `HTTP/1.0` or `HTTP/1.1`. For logging a head that was rejected before
+/// it was parsed far enough to know its version; never used to decide anything.
+pub fn request_line_version(buf: &[u8]) -> Option<Version> {
+    let line_end = buf.iter().position(|&b| b == b'\r' || b == b'\n')?;
+    let token = buf[..line_end].rsplit(|&b| b == b' ').next()?;
+    match token {
+        b"HTTP/1.0" => Some(Version::HTTP_10),
+        b"HTTP/1.1" => Some(Version::HTTP_11),
+        _ => None,
+    }
+}
+
 /// Parses one request head from the start of `buf`. On success the `usize` is
 /// the number of bytes the head used.
 pub fn parse_head(buf: &[u8], limits: &HeadLimits) -> Result<(RequestHead, usize), HeadError> {
