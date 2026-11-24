@@ -54,7 +54,12 @@ impl Upstreams {
                 conn.enforce_http(true);
                 conn.set_connect_timeout(Some(u.connect_timeout.map_or(DEFAULT_CONNECT, |d| d.0)));
                 let client = Client::builder(TokioExecutor::new())
-                    .retry_canceled_requests(false)
+                    // The one retry anvil allows (John, 2026-11-24): hyper-util
+                    // resends only a request that was never written because a
+                    // pooled connection had already closed, so the upstream
+                    // cannot have seen it. Avoids false 502s on idle-closed
+                    // keep-alive connections; no other retries.
+                    .retry_canceled_requests(true)
                     .build(conn);
                 let pool = Pool {
                     servers: u.servers.clone(),
