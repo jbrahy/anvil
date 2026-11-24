@@ -330,6 +330,13 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     log.method = Some(method.as_str().to_owned());
     log.host = Some(valid.host.as_str().to_owned());
     log.path = Some(valid.path.raw().to_owned());
+    // A declared length over max_body is 413 for every outcome, before any decision (as
+    // HTTP/1 does at the head): no rule, no `always` op, no upstream.
+    if body.size_hint().lower() > ctx.shared.limits.head.max_body {
+        log.term = Term::BadRequest;
+        let parts = error_parts(StatusCode::PAYLOAD_TOO_LARGE, None, None);
+        return Ok(local(parts, &method, log, limit));
+    }
     if !host_covered(Some(&ctx.names), &valid.host) {
         log.term = Term::BadRequest;
         let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
@@ -459,8 +466,8 @@ struct Proxied<'a, 'f> {
     upstream: &'a str,
 }
 
-/// Sends the stream upstream as HTTP/1.1. The client body is limited by `max_body` (413)
-/// and by `body_timeout` and `body_min_rate` (408). After the response head went out, a
+/// Sends the stream upstream as HTTP/1.1. The client body is limited by `max_body` (413,
+/// a declared length is refused earlier, in `stream`) and by `body_timeout` and `body_min_rate` (408). After the response head went out, a
 /// body failure resets the stream only while the upstream response is still streaming
 /// (the upstream client drops the exchange, so the response body fails); an upstream
 /// answer that already arrived in full is still delivered.
@@ -486,10 +493,6 @@ async fn proxy(
             limits.body_timeout,
         )
     };
-    if body.size_hint().lower() > limits.head.max_body {
-        log.fail(Term::BadRequest);
-        return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, log));
-    }
     // Header rewrite errors come from here; `send_upstream` itself only fails as a proxy.
     let upstream_req = match UpstreamReq::new(valid, facts, decision, "https") {
         Ok(r) => r,

@@ -537,6 +537,40 @@ async fn h2_body_over_max_413() {
     assert_eq!(lines[1]["term"], "bad_request");
 }
 
+/// Regression caught: the declared-length check ran only on proxy outcomes and after the
+/// decision, so a local deny answered 403 and applied `always` response ops, where HTTP/1
+/// answers 413 at the head. Now a declared length over `max_body` is 413 with no decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_declared_over_max_is_413_before_a_local_deny() {
+    let extra = format!(
+        "{LOCAL_RULES}\n[[listeners.response]]\nset_header = {{ name = \"X-Always\", value = \"yes\", always = true }}\n"
+    );
+    let t = start_h2(hello().await, "[global.limits]\nmax_body = 16\n", &extra).await;
+    let (sr, _conn) = connect(&t).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("https://a.test/admin")
+        .header("content-length", "20")
+        .body(())
+        .unwrap();
+    let (resp, _tx) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, false)
+        .unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    assert_eq!(resp.status(), 413);
+    assert!(
+        resp.headers().get("x-always").is_none(),
+        "no decision, so no ops"
+    );
+    let line = &t.anvil.log.lines(1).await[0];
+    assert_eq!(line["status"], 413);
+    assert_eq!(line["outcome"], "error");
+}
+
 /// Regression caught: once the upstream answered, a body that then grows past `max_body`
 /// is still sent upstream in full. The response already started, so the stream is reset
 /// (hyper resets a failed response body with INTERNAL_ERROR) and the log says why.
