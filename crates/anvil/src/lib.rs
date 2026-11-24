@@ -1,11 +1,12 @@
 //! The anvil server: accept loop, per-request dispatch and the JSON access log.
 //!
 //! `server` owns accepting and connection limits; `core` holds the protocol-neutral request rules;
-//! `dispatch` is the HTTP/1 driver.
+//! `dispatch` is the HTTP/1 driver and `h2` the HTTP/2 driver.
 
 mod access_log;
 mod core;
 mod dispatch;
+mod h2;
 mod server;
 
 pub use access_log::AccessLog;

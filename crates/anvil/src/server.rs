@@ -178,8 +178,8 @@ async fn accept_loop(
             else {
                 return;
             };
-            // HTTP/2 arrives with its own driver; until then it is closed.
             if alpn.as_deref() == Some(b"h2".as_slice()) {
+                crate::h2::serve(shared, name, stream, ip, names).await;
                 return;
             }
             handle_conn(shared, name, stream, ip, Transport::Tls(names)).await;

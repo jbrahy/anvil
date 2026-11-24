@@ -271,16 +271,21 @@ async fn stalled_handshake_releases_permit() {
     assert_eq!(get(&t, "a.test", &[], "a.test").await.status, 200);
 }
 
-/// Until HTTP/2 is served (Task 6), an `h2` ALPN result completes the handshake and then
-/// closes the connection without a response.
+/// Regression caught: an `h2` ALPN result is closed instead of served. The full HTTP/2
+/// behaviour is in h2_e2e.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_alpn_is_closed_for_now() {
+async fn h2_alpn_is_served() {
     let t = start_tls(true, "").await;
-    let mut c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
         .await
         .unwrap();
     assert_eq!(c.stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-    assert!(c.closed().await);
+    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::get("https://a.test/p").body(()).unwrap();
+    let (resp, _) = send.ready().await.unwrap().send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
 }
 
 /// Resolves a different certificate on each call: the first for a.test, later ones for b.test.

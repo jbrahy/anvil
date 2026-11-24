@@ -39,7 +39,69 @@ pub fn validate_request(
     target: &str,
     headers: &HeaderMap,
 ) -> Result<ValidRequest, Reject> {
-    let reject = |status, reason| Reject { status, reason };
+    validate(method, target, || {
+        let mut hosts = headers.get_all(http::header::HOST).iter();
+        match (hosts.next(), hosts.next()) {
+            (Some(v), None) => Ok(v.clone()),
+            (None, _) => Err(reject(StatusCode::BAD_REQUEST, "missing host")),
+            _ => Err(reject(StatusCode::BAD_REQUEST, "duplicate host")),
+        }
+    })
+}
+
+/// Fields that only make sense on an HTTP/1 connection (RFC 9113 8.2.2).
+const CONNECTION_SPECIFIC: [&str; 5] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// The HTTP/2 entry point. `:authority` is required and becomes the Host; a Host header
+/// that names something else, a header value with a forbidden byte, or a
+/// connection-specific field (`te` other than `trailers` included) is 400. Then the same
+/// method, target, path and Host rules as `validate_request`. `path` is `:path`.
+pub fn validate_h2_request(
+    method: &Method,
+    authority: Option<&str>,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<ValidRequest, Reject> {
+    let bad = |reason| reject(StatusCode::BAD_REQUEST, reason);
+    let authority = authority.ok_or_else(|| bad("missing authority"))?;
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (None, _) => {}
+        (Some(h), None) if h.as_bytes().eq_ignore_ascii_case(authority.as_bytes()) => {}
+        _ => return Err(bad("host differs from authority")),
+    }
+    if !headers.values().all(|v| header_value_ok(v.as_bytes())) {
+        return Err(bad("invalid header value"));
+    }
+    if CONNECTION_SPECIFIC.iter().any(|n| headers.contains_key(*n))
+        || headers
+            .get_all(http::header::TE)
+            .iter()
+            .any(|v| v != "trailers")
+    {
+        return Err(bad("connection-specific header"));
+    }
+    validate(method, path, || {
+        HeaderValue::from_str(authority).map_err(|_| bad("invalid host"))
+    })
+}
+
+fn reject(status: StatusCode, reason: &'static str) -> Reject {
+    Reject { status, reason }
+}
+
+/// Method, then target, then path, then the Host value `host` yields.
+fn validate(
+    method: &Method,
+    target: &str,
+    host: impl FnOnce() -> Result<HeaderValue, Reject>,
+) -> Result<ValidRequest, Reject> {
     if !ALLOWED.contains(method) {
         return Err(reject(StatusCode::NOT_IMPLEMENTED, "method not allowed"));
     }
@@ -59,12 +121,7 @@ pub fn validate_request(
     };
     let path =
         NormalizedPath::parse(path).map_err(|_| reject(StatusCode::BAD_REQUEST, "invalid path"))?;
-    let mut hosts = headers.get_all(http::header::HOST).iter();
-    let host_header = match (hosts.next(), hosts.next()) {
-        (Some(v), None) => v.clone(),
-        (None, _) => return Err(reject(StatusCode::BAD_REQUEST, "missing host")),
-        _ => return Err(reject(StatusCode::BAD_REQUEST, "duplicate host")),
-    };
+    let host_header = host()?;
     let host = host_header
         .to_str()
         .ok()
@@ -164,5 +221,102 @@ mod tests {
         for t in ["/a/../b", "/a%2fb"] {
             assert_eq!(status(&Method::GET, t, &h), 400, "{t:?}");
         }
+    }
+
+    fn h2_hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (n, v) in pairs {
+            h.append(
+                http::HeaderName::from_bytes(n.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn h2_status(authority: Option<&str>, path: &str, pairs: &[(&str, &str)]) -> StatusCode {
+        validate_h2_request(&Method::GET, authority, path, &h2_hdrs(pairs))
+            .unwrap_err()
+            .status
+    }
+
+    /// Regression caught: `:authority` is ignored and the request is routed with no Host.
+    #[test]
+    fn h2_authority_becomes_host() {
+        let v = validate_h2_request(
+            &Method::GET,
+            Some("A.example:8443"),
+            "/a?b",
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(v.host.as_str(), "a.example");
+        assert_eq!(v.host_header, "A.example:8443");
+        assert_eq!(v.path.raw(), "/a");
+        assert_eq!(v.query.as_deref(), Some("b"));
+        assert_eq!(h2_status(None, "/", &[]), 400);
+        assert_eq!(h2_status(None, "/", &[("host", "a.example")]), 400);
+        assert_eq!(h2_status(Some("a..b"), "/", &[]), 400);
+        assert_eq!(h2_status(Some("user@a.example"), "/", &[]), 400);
+    }
+
+    /// Regression caught: a Host header naming another site than `:authority` is accepted,
+    /// so routing and the upstream could disagree about the site.
+    #[test]
+    fn h2_host_must_match_authority() {
+        assert_eq!(
+            h2_status(Some("a.example"), "/", &[("host", "b.example")]),
+            400
+        );
+        assert_eq!(
+            h2_status(
+                Some("a.example"),
+                "/",
+                &[("host", "a.example"), ("host", "a.example")]
+            ),
+            400
+        );
+        let same = h2_hdrs(&[("host", "A.Example")]);
+        let v = validate_h2_request(&Method::GET, Some("a.example"), "/", &same).unwrap();
+        assert_eq!(v.host_header, "a.example");
+    }
+
+    /// Regression caught: connection-specific fields are passed through to the HTTP/1
+    /// upstream path, where they would change framing or connection handling.
+    #[test]
+    fn h2_connection_specific_fields_400() {
+        for (n, v) in [
+            ("connection", "close"),
+            ("keep-alive", "5"),
+            ("proxy-connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "gzip"),
+            ("te", "trailers, gzip"),
+        ] {
+            assert_eq!(
+                h2_status(Some("a.example"), "/", &[(n, v)]),
+                400,
+                "{n}: {v}"
+            );
+        }
+        let te = h2_hdrs(&[("te", "trailers")]);
+        assert!(validate_h2_request(&Method::GET, Some("a.example"), "/", &te).is_ok());
+    }
+
+    /// The shared method, target and path rules still apply.
+    #[test]
+    fn h2_shared_rules() {
+        let none = HeaderMap::new();
+        let m = Method::from_bytes(b"CONNECT").unwrap();
+        assert_eq!(
+            validate_h2_request(&m, Some("a.example:443"), "", &none)
+                .unwrap_err()
+                .status,
+            501
+        );
+        assert_eq!(h2_status(Some("a.example"), "*", &[]), 400);
+        assert_eq!(h2_status(Some("a.example"), "/a/../b", &[]), 400);
+        assert_eq!(h2_status(Some("a.example"), "", &[]), 400);
     }
 }
