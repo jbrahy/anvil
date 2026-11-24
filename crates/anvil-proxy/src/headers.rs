@@ -31,12 +31,27 @@ pub fn upstream_request_headers(
     h.remove(CONTENT_LENGTH);
     h.remove(TRANSFER_ENCODING);
     h.remove(http::header::FORWARDED);
+    for n in [
+        "x-real-ip",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
+    ] {
+        h.remove(n);
+    }
     let xff = HeaderValue::from_str(&decision.client_ip.to_string())
         .expect("an IP address is a valid header value");
     h.insert(HeaderName::from_static("x-forwarded-for"), xff);
     h.insert(
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static("http"),
+    );
+    h.insert(
+        HeaderName::from_static("x-real-ip"),
+        HeaderValue::from_str(&decision.client_ip.to_string())
+            .expect("an IP address is a valid header value"),
     );
     h.insert(HOST, valid.host_header.clone());
     for op in &decision.request_ops {
@@ -52,6 +67,9 @@ pub fn upstream_request_headers(
                 h.remove(name);
             }
         }
+    }
+    if !h.contains_key(HOST) {
+        h.insert(HOST, valid.host_header.clone());
     }
     Ok(h)
 }
@@ -221,6 +239,39 @@ mod tests {
         let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
         assert!(h.get("content-length").is_none());
         assert!(h.get("transfer-encoding").is_none());
+    }
+
+    #[test]
+    fn client_forwarding_headers_dropped() {
+        let c = hm(&[
+            ("x-real-ip", "6.6.6.6"),
+            ("x-forwarded-host", "evil.test"),
+            ("x-forwarded-port", "1"),
+            ("x-client-ip", "6.6.6.6"),
+            ("true-client-ip", "6.6.6.6"),
+            ("cf-connecting-ip", "6.6.6.6"),
+        ]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        assert_eq!(
+            h.get_all("x-real-ip").iter().collect::<Vec<_>>(),
+            vec!["203.0.113.9"]
+        );
+        for n in [
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-client-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+        ] {
+            assert!(h.get(n).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn del_host_op_keeps_client_host() {
+        let ops = vec![HeaderOp::Del(HeaderName::from_static("host"))];
+        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap();
+        assert_eq!(h["host"], "a.test");
     }
 
     #[test]
