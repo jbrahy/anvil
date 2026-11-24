@@ -92,3 +92,34 @@ fn unknown_key_in_other_variants_is_an_error() {
     rejects(r#"then = [{ site = { from_map = "m", bogus = 1 } }]"#);
     rejects(r#"then = [{ redirect = { status = 301, location = "/", bogus = 1 } }]"#);
 }
+
+const MIN: &str = "[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+
+#[test]
+fn limits_default_values() {
+    let c = anvil_config::parse_str(MIN, Path::new("t.toml")).unwrap();
+    let l = &c.global.limits;
+    let s = |n| anvil_config::Duration(std::time::Duration::from_secs(n));
+    assert_eq!(l.header_timeout, s(5));
+    assert_eq!(l.idle_timeout, s(15));
+    assert_eq!(l.body_timeout, s(30));
+    assert_eq!(l.max_body, 10_485_760);
+    assert_eq!(l.max_header_bytes, 16_384);
+    assert_eq!(l.max_headers, 100);
+    assert_eq!(l.max_connections, 8000);
+    assert_eq!(l.max_connections_per_ip, None);
+}
+
+#[test]
+fn partial_limits_table() {
+    let src = format!("[global.limits]\nmax_body = 1024\n{MIN}");
+    let c = anvil_config::parse_str(&src, Path::new("t.toml")).unwrap();
+    assert_eq!(c.global.limits.max_body, 1024);
+    assert_eq!(c.global.limits.max_headers, 100);
+}
+
+#[test]
+fn unknown_limit_key_rejected() {
+    let src = format!("[global.limits]\nmax_bodyy = 1\n{MIN}");
+    assert!(anvil_config::parse_str(&src, Path::new("t.toml")).is_err());
+}

@@ -1,3 +1,4 @@
+use crate::duration::Duration;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +25,38 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Global {
     pub user: Option<String>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// Serving limits and client-side timeouts.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub header_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub body_timeout: Duration,
+    pub max_body: u64,
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_connections: usize,
+    pub max_connections_per_ip: Option<usize>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let secs = |s| Duration(std::time::Duration::from_secs(s));
+        Limits {
+            header_timeout: secs(5),
+            idle_timeout: secs(15),
+            body_timeout: secs(30),
+            max_body: 10_485_760,
+            max_header_bytes: 16_384,
+            max_headers: 100,
+            max_connections: 8000,
+            max_connections_per_ip: None,
+        }
+    }
 }
 
 /// `list` must name a list of kind `cidr`.
@@ -70,6 +103,8 @@ pub enum ListKind {
 pub struct Upstream {
     pub servers: Vec<String>,
     pub health: Option<HealthCheck>,
+    pub connect_timeout: Option<Duration>,
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

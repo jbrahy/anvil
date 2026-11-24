@@ -640,3 +640,40 @@ fn err_ipv4_mapped_cidr_with_short_prefix() {
         "prefix shorter than 96",
     );
 }
+
+#[test]
+fn upstream_timeout_over_3600s_rejected() {
+    let src = "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\ntimeout = \"3601s\"\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    one(src, "upstream \"up\": timeout is over 3600s");
+}
+
+#[test]
+fn zero_limits_rejected() {
+    for key in [
+        "max_body",
+        "max_headers",
+        "max_connections",
+        "max_connections_per_ip",
+    ] {
+        let src = format!(
+            "[global.limits]\n{key} = 0\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, &format!("{key} must not be 0"));
+    }
+}
+
+#[test]
+fn small_max_header_bytes_rejected() {
+    let src = "[global.limits]\nmax_header_bytes = 1023\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    one(src, "max_header_bytes must be at least 1024");
+}
+
+#[test]
+fn bad_upstream_server_rejected() {
+    for bad in ["10.0.0.1", "10.0.0.1:0", "http://x:80"] {
+        let src = format!(
+            "[upstreams.up]\nservers = [{bad:?}]\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, "is not host:port with a non-zero port");
+    }
+}

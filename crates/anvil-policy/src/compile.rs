@@ -257,6 +257,46 @@ impl Compiler<'_> {
         });
     }
 
+    fn limits_and_upstreams(&mut self) {
+        let cfg = &self.loaded.config;
+        let l = &cfg.global.limits;
+        let zero = |name: &str, bad: bool| bad.then(|| format!("{name} must not be 0"));
+        let mut msgs: Vec<String> = [
+            zero("max_body", l.max_body == 0),
+            zero("max_headers", l.max_headers == 0),
+            zero("max_connections", l.max_connections == 0),
+            zero(
+                "max_connections_per_ip",
+                l.max_connections_per_ip == Some(0),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if l.max_header_bytes < 1024 {
+            msgs.push("max_header_bytes must be at least 1024".to_string());
+        }
+        for m in msgs {
+            self.err("global.limits", m);
+        }
+        for (name, u) in &cfg.upstreams {
+            let owner = format!("upstream {name:?}");
+            if let Some(t) = u.timeout
+                && t.0.as_secs_f64() > 3600.0
+            {
+                self.err(&owner, "timeout is over 3600s".to_string());
+            }
+            for s in &u.servers {
+                if !valid_server(s) {
+                    self.err(
+                        &owner,
+                        format!("server {s:?} is not host:port with a non-zero port"),
+                    );
+                }
+            }
+        }
+    }
+
     fn header_name(&mut self, ctx: &str, name: &str) -> Option<HeaderName> {
         match HeaderName::from_bytes(name.as_bytes()) {
             Ok(n) => Some(n),
@@ -652,6 +692,23 @@ fn list_len(l: &CompiledList) -> usize {
     }
 }
 
+/// `host:port` with a non-zero port; host is a DNS name, IPv4 or `[IPv6]`.
+fn valid_server(s: &str) -> bool {
+    let Some((host, port)) = s.rsplit_once(':') else {
+        return false;
+    };
+    if !port.parse::<u16>().is_ok_and(|p| p != 0) {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+}
+
 impl Policy {
     /// Compile a loaded config. Reports every problem it finds, not just the first.
     pub fn compile(loaded: &LoadedConfig) -> Result<Policy, Vec<Diagnostic>> {
@@ -673,6 +730,7 @@ impl Policy {
             c.proxies.insert(name.clone(), v);
         }
         c.map_values_name_sites();
+        c.limits_and_upstreams();
         let mut sites = BTreeMap::new();
         for (name, site) in &cfg.sites {
             let owner = format!("site {name:?}");
@@ -729,6 +787,8 @@ impl Policy {
             sites,
             data,
             summary,
+            limits: cfg.global.limits.clone(),
+            upstreams: cfg.upstreams.clone(),
         })
     }
 }

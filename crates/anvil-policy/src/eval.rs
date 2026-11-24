@@ -122,6 +122,8 @@ pub struct Policy {
     pub(crate) sites: BTreeMap<String, CompiledSite>,
     pub(crate) data: Data,
     pub(crate) summary: Summary,
+    pub(crate) limits: anvil_config::schema::Limits,
+    pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
 }
 
 /// Mutable evaluation context shared by both phases.
@@ -147,6 +149,14 @@ enum Terminal {
 }
 
 impl Policy {
+    pub fn limits(&self) -> &anvil_config::schema::Limits {
+        &self.limits
+    }
+
+    pub fn upstreams(&self) -> &BTreeMap<String, anvil_config::schema::Upstream> {
+        &self.upstreams
+    }
+
     pub fn summary(&self) -> Summary {
         self.summary.clone()
     }
