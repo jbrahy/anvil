@@ -508,24 +508,18 @@ async fn read_flood_idle_closed() {
     still_serves(&t).await;
 }
 
+/// The size of each upstream write.
+const UPSTREAM_WRITE: usize = 16_384;
 const WINDOW_UPDATE: u8 = 8;
-const SEND_BUF: u32 = 16_384;
 const MAX_WINDOW: u32 = 0x7fff_ffff;
 
 /// An upstream that answers every request with a 16 MiB body written in 64 KiB pieces, and
-/// adds to `sent` each piece its socket accepted. The count is what anvil (plus the
-/// loopback socket buffers) has taken off the upstream so far.
+/// adds to `sent` each piece its socket accepted (a sanity count only).
 async fn streaming_upstream(sent: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Upstream {
     use std::sync::atomic::Ordering;
     const BODY: usize = 16 * 1024 * 1024;
-    const PIECE: usize = 65_536;
-    // A small send buffer, set before listening so accepted sockets inherit it and the
-    // kernel does not autotune it up: what the upstream's socket holds then stays small
-    // and the count follows what anvil read.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_send_buffer_size(SEND_BUF).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = socket.listen(128).unwrap();
+    const PIECE: usize = UPSTREAM_WRITE;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -567,44 +561,33 @@ async fn streaming_upstream(sent: std::sync::Arc<std::sync::atomic::AtomicUsize>
 /// largest stream and connection windows, opens 100 GETs (MAX_CONCURRENT_STREAMS) against
 /// an upstream streaming 16 MiB each, and never reads from TCP.
 ///
-/// Kernel socket buffers (autotuned, not controllable from here) dwarf 100 x 65_536, so a
-/// fixed limit would fit only one OS. The test calibrates itself: a control phase opens
-/// 100 HTTP/1.1 connections to the same listener and upstream, requests the same body and
-/// never reads. HTTP/1 has no per-stream send buffer in anvil, so the upstream bytes per
-/// connection there are F, a measure of this machine's socket buffers. F over-states the
-/// HTTP/2 floor (each HTTP/1 client has its own socket, HTTP/2 shares one), so the limit
-/// is 100 x (0.75 F + 65_536). The 0.75 is a heuristic; the assumption that the HTTP/2
-/// floor stays under 0.75 F is verified on macOS only.
+/// The observable is in process, with no upstream socket noise: the response body counts
+/// the bytes it hands to hyper into each stream's access log line (`bytes`), and hyper
+/// stops polling the body once `max_send_buf_size` is buffered for the stream. With
+/// `body_timeout` = 1s the write watchdog cuts each stuck stream and writes its line.
+/// The sum over the 100 streams is then 100 x `max_send_buf_size` plus what the one client
+/// TLS socket and the h2 codec absorbed before blocking (`SLACK`, shared by all streams).
+/// A per-stream limit does not work: the streams that fed the socket first hold more.
 ///
-/// Catches: a larger `max_send_buf_size` (the 1c value 409_600 adds about 344 KB per
-/// stream). Does not catch: values below 65_536, which sit inside the noise of the floor.
-/// Measured numbers are platform-specific and are in the task report, not here.
+/// Catches: a larger `max_send_buf_size`. The sum cannot fall below
+/// 100 x `max_send_buf_size` on any platform (every stream fills its buffer), so 409_600
+/// gives at least 40.96 MB against a limit of about 32 MB. Does not catch values below
+/// 65_536 (their sum stays inside `SLACK`). `SLACK` is a pinned allowance for one socket
+/// pair's buffers; it was sized from macOS runs (about 14 MB total with 65_536, 92 to
+/// 97 MB with 409_600), and a platform whose single-connection buffers exceed it would
+/// fail the 65_536 case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h2_send_buffer_bounded() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    const N: usize = 100;
+    const N: u32 = 100;
+    const MAX_SEND_BUF_SIZE: u64 = 65_536;
+    const SLACK: u64 = 24 * 1024 * 1024;
     let sent = std::sync::Arc::new(AtomicUsize::new(0));
-    let t = start_h2(streaming_upstream(sent.clone()).await, "").await;
-
-    // Control: N HTTP/1.1 connections, never read.
-    let mut h1 = Vec::new();
-    for _ in 0..N {
-        let mut c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"http/1.1"]), "a.test")
-            .await
-            .unwrap();
-        c.stream
-            .write_all(b"GET /big HTTP/1.1\r\nHost: a.test\r\n\r\n")
-            .await
-            .unwrap();
-        h1.push(c);
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let control = sent.load(Ordering::SeqCst);
-    drop(h1);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let base = sent.load(Ordering::SeqCst);
-    let floor = control / N;
-
+    let t = start_h2(
+        streaming_upstream(sent.clone()).await,
+        "[global.limits]\nbody_timeout = \"1s\"\n",
+    )
+    .await;
     let mut raw = Raw::open(&t).await;
     let mut b = frame(SETTINGS, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]);
     b.extend(frame(
@@ -613,19 +596,35 @@ async fn h2_send_buffer_bounded() {
         0,
         &(MAX_WINDOW - 65_535).to_be_bytes(),
     ));
-    for i in 0..N as u32 {
+    for i in 0..N {
         b.extend(get(2 * i + 1, &format!("/big{i}"), &[]));
     }
     raw.send(&b).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let total = sent.load(Ordering::SeqCst) - base;
-    let limit = N * (floor * 3 / 4 + 65_536);
-    eprintln!("h2_send_buffer_bounded: floor {floor}/conn, h2 total {total}, limit {limit}");
-    assert!(control > 0, "the control reached no upstream");
-    assert!(total > 0, "no stream reached the upstream");
+    let lines = t.anvil.log.lines(N as usize).await;
+    let bytes: Vec<u64> = lines
+        .iter()
+        .filter(|l| l["term"] == "timeout")
+        .map(|l| l["bytes"].as_u64().unwrap())
+        .collect();
+    let sum: u64 = bytes.iter().sum();
+    let limit = u64::from(N) * MAX_SEND_BUF_SIZE + SLACK;
+    eprintln!(
+        "h2_send_buffer_bounded: {} cut streams, max {}, sum {sum}, limit {limit}",
+        bytes.len(),
+        bytes.iter().max().unwrap_or(&0)
+    );
     assert!(
-        total <= limit,
-        "the upstream wrote {total} bytes into a client that never reads (limit {limit}, \
-         floor {floor} per connection)"
+        sent.load(Ordering::SeqCst) > 0,
+        "no stream reached the upstream"
+    );
+    assert_eq!(
+        bytes.len(),
+        N as usize,
+        "every stream is cut by the watchdog"
+    );
+    assert!(
+        sum <= limit,
+        "the streams took {sum} bytes from the upstream before hyper stopped polling \
+         (limit {limit})"
     );
 }
