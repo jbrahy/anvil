@@ -350,14 +350,25 @@ fn tls_cfg(verify: bool, sni: &str) -> UpstreamTls {
 }
 
 /// Regression caught: checks to a TLS upstream are sent in cleartext, ignore `verify`,
-/// or use the wrong SNI (must be `health.host`, else the fixed `sni`).
+/// or use the wrong SNI. A fixed `tls.sni` is what traffic sends, so the check sends it
+/// too; `health.host` is the Host header, and the SNI only when `sni = "host"`.
 #[tokio::test]
 async fn tls_health_check() {
-    // verify = false, health.host names the SNI.
+    // Fixed sni plus health.host: SNI is the fixed name, Host header is health.host.
     let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["app.internal"]))).await;
     let mut h = health(ms(60));
     h.host = Some("app.internal".to_string());
     let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), Some(tls_cfg(false, "fixed.test"))));
+    until(|| !o.checks().is_empty()).await;
+    assert_eq!(o.checks()[0].2.as_deref(), Some("fixed.test"));
+    assert_eq!(o.checks()[0].1, "app.internal");
+    drop(ups);
+
+    // sni = "host" plus health.host: SNI and Host header are both health.host.
+    let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["app.internal"]))).await;
+    let mut h = health(ms(60));
+    h.host = Some("app.internal".to_string());
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), Some(tls_cfg(false, "host"))));
     until(|| !o.checks().is_empty()).await;
     assert_eq!(o.checks()[0].2.as_deref(), Some("app.internal"));
     assert_eq!(o.checks()[0].1, "app.internal");
@@ -610,4 +621,27 @@ async fn all_down_503_even_with_pooled_connections() {
         seen,
         "origin saw a request"
     );
+}
+
+/// Regression caught: a status line without a reason phrase ("HTTP/1.1 200\r\n", which
+/// real servers send) failed to parse, so every probe failed and the upstream went down.
+#[tokio::test]
+async fn status_line_without_reason_phrase_stays_up() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let ups = Upstreams::from_config(&cfg(&[addr], Some(health(ms(60))), None));
+    tokio::time::sleep(Std::from_millis(500)).await;
+    assert_eq!(get(&ups).await, Ok(200));
 }

@@ -201,11 +201,11 @@ async fn probe(
     match tls {
         None => Ok(exchange(tcp, &req).await?),
         Some((connector, sni)) => {
-            // SNI: health.host, else the fixed sni, else the server address.
-            let name: ServerName<'static> = match (&check.host, sni) {
-                (Some(h), _) => server_name(strip_port(h))?,
-                (None, Sni::Fixed(n)) => n.clone(),
-                (None, Sni::FromUri) => server_name(strip_port(server))?,
+            // SNI as traffic sends it: a fixed `tls.sni` is used as is; with `sni = "host"`
+            // it is health.host, else the server address.
+            let name: ServerName<'static> = match sni {
+                Sni::Fixed(n) => n.clone(),
+                Sni::FromUri => server_name(strip_port(check.host.as_deref().unwrap_or(server)))?,
             };
             let stream = connector.connect(name, tcp).await?;
             Ok(exchange(stream, &req).await?)
@@ -227,12 +227,18 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &str) -> io:
     }
     let line = buf.split(|&b| b == b'\n').next().unwrap_or_default();
     let line = std::str::from_utf8(line).unwrap_or_default();
-    let mut parts = line.split(' ');
-    match (parts.next(), parts.next().map(str::parse::<u16>)) {
-        (Some(v), Some(Ok(code))) if v.starts_with("HTTP/1.") => Ok(code),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no HTTP status line",
-        )),
-    }
+    status_code(line.strip_suffix('\r').unwrap_or(line))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no HTTP status line"))
+}
+
+/// The status code of an `HTTP/1.x <3 digits>[ reason]` line. The reason phrase is
+/// optional (RFC 9112 requires the space only when a phrase follows).
+fn status_code(line: &str) -> Option<u16> {
+    let rest = line.strip_prefix("HTTP/1.")?;
+    let (_, rest) = rest.split_once(' ')?;
+    let digits = rest.get(..3)?;
+    let tail = &rest[3..];
+    (digits.bytes().all(|b| b.is_ascii_digit()) && (tail.is_empty() || tail.starts_with(' ')))
+        .then(|| digits.parse().ok())
+        .flatten()
 }
