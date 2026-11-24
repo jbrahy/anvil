@@ -329,14 +329,18 @@ async fn continuation_flood_closed() {
     still_serves(&t).await;
 }
 
-/// Writes `frame` over and over without ever reading, until the server stops taking bytes
-/// (a write blocked for a second) or 500_000 frames went out. Returns how many were taken.
+/// The most `flood` writes. Well above any loopback socket buffering (a few MB on macOS,
+/// up to about 10 MB on Linux), so reaching it means the server never stopped reading.
+const FLOOD_CAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Writes `one` over and over without ever reading, until the server stops taking bytes
+/// (a write blocked for a second) or `FLOOD_CAP_BYTES` went out. Returns the bytes taken.
 async fn flood(raw: &mut Raw, one: &[u8]) -> usize {
     let chunk = one.repeat(1000);
     let mut sent = 0;
-    for _ in 0..500 {
+    while sent < FLOOD_CAP_BYTES {
         match tokio::time::timeout(Duration::from_secs(1), raw.s.write_all(&chunk)).await {
-            Ok(Ok(())) => sent += 1000,
+            Ok(Ok(())) => sent += chunk.len(),
             _ => break,
         }
     }
@@ -344,7 +348,7 @@ async fn flood(raw: &mut Raw, one: &[u8]) -> usize {
 }
 
 /// What a flood that is never read leaves: the server stopped reading (our writes
-/// blocked) long before 500_000 frames, the connection is then dropped within two idle
+/// blocked) long before `FLOOD_CAP_BYTES`, the connection is then dropped within two idle
 /// periods (idle_timeout = 2s here, so 4s plus slack; GOAWAY cannot be written to a peer that
 /// is not reading, so only the close is seen), and a new connection is served.
 async fn unread_flood_is_bounded(ty: u8, payload: &[u8]) {
@@ -352,9 +356,10 @@ async fn unread_flood_is_bounded(ty: u8, payload: &[u8]) {
     let mut raw = Raw::open(&t).await;
     let start = Instant::now();
     let sent = flood(&mut raw, &frame(ty, 0, 0, payload)).await;
+    eprintln!("unread flood: the server took {sent} bytes before blocking");
     assert!(
-        sent < 500_000,
-        "the server read {sent} frames without ever being read from"
+        sent < FLOOD_CAP_BYTES,
+        "the server read {sent} bytes without ever being read from"
     );
     tokio::time::sleep(Duration::from_secs(6)).await;
     let (_, closed) = raw.until_closed(Duration::from_secs(10)).await;
