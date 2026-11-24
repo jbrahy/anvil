@@ -102,6 +102,79 @@ target="$scratch"
 case "$target" in /tmp/anvil-https-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
 
+## Upstreams
+
+```toml
+[upstreams.api]
+servers = ["10.0.0.5:8443", "10.0.0.6:8443"]
+max_connections = 512                # default 1024
+
+[upstreams.api.tls]                  # absent means cleartext HTTP/1.1
+verify = true                        # default true
+sni = "host"                         # default "host"; or a fixed DNS name
+ca_file = "/etc/anvil/internal-ca.pem"
+
+[upstreams.api.health]
+path = "/healthz"                    # required when [health] is set
+host = "api.internal"
+```
+
+The address anvil connects to comes only from `servers`, never from the request's Host,
+the SNI or a header.
+
+### Upstream TLS
+
+- `verify` (default `true`) checks the server certificate chain and name. `false` still
+  speaks TLS 1.2 or 1.3 but accepts any certificate, for internal upstreams with
+  self-signed certificates. The better answer is an internal CA through `ca_file`.
+- `sni` (default `"host"`) sends the request's Host as the TLS server name, so each Host
+  gets its own connections and a connection opened for one Host is never reused for
+  another. A fixed DNS name sends that name for every request and shares one pool. With
+  `verify = true` the certificate must cover the SNI name.
+- `ca_file` is a PEM bundle added to the operating system's roots. It has no effect, and
+  is an error, with `verify = false`.
+- With `verify = true` and `sni = "host"`, `health.host` is required whenever the upstream
+  has a `health` table: a check has no request Host to name the server by, so set
+  `health.host` to a name on the certificate. The config is refused without it.
+- A failed handshake, including a verification failure, is a 502 with term
+  `upstream_connect`.
+- With `sni = "host"`, clients choose the Host and so the pool key. Each distinct Host can
+  hold its own connections, up to `max_connections`. Prefer a fixed `sni` for upstreams
+  behind a `default_site` or a suffix site.
+
+### max_connections
+
+The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
+to 100000, default 1024. Past it a new connection fails at once with 502
+(`upstream_connect`) instead of queueing. Idle pooled connections are closed after 90s,
+with at most 32 idle per pool key.
+
+### Health checks
+
+An upstream with a `health` table is checked actively, per server. Options:
+
+| Option | Default |
+|---|---|
+| `path` | required, origin-form such as `/healthz` |
+| `interval` | `5s` |
+| `timeout` | `2s` (one check, connect to status line; less than `interval`) |
+| `method` | `"GET"` |
+| `host` | the server address (Host header, and SNI for TLS) |
+| `expect_status` | `"2xx"`; a comma list of codes or `Nxx` classes, for example `"200,204"` or `"2xx,3xx"` |
+| `rise` | `2` consecutive successes bring a down server up |
+| `fall` | `3` consecutive failures take an up server down |
+
+Servers start up, so a fresh start or a reload serves at once. Passive checking applies
+with or without an active check: 3 consecutive connect failures mark a server down. With
+an active check, a down server comes back on an active success; without one, it comes back
+after 10s. Anvil never tries a down server. When every server of the chosen upstream is
+down, the client gets an immediate 503 and the log term is `no_server`.
+
+### Round-robin
+
+Servers are chosen round-robin per request, skipping down servers. Pool keys are per
+(SNI, server), so a pooled connection is reused only for its own server and name.
+
 ## Reloading (SIGHUP)
 
 On Unix, `kill -HUP <pid>` makes anvil reload the config file it was started with and the
@@ -113,10 +186,11 @@ running config` followed by every error.
   its default certificate. A certificate directory other than the default that fails to
   load is skipped with a warning, as at startup.
 - **Refused:** a change to the listeners (names, binds, `tls` on or off) or to
-  `[global.limits]`. These are sized at startup; change them with a restart.
+  `[global.limits]`. Reordering the `[[listeners]]` entries, or the binds within one, is
+  refused as a listener change too. These are sized at startup; change them with a restart.
 - **Any error keeps the old config and the old certificates**, both halves: a config that
   does not load or compile, a refused change, or a default certificate that fails to load.
-  Nothing is applied in part.
+  A failed reload applies nothing.
 - **Per request.** A request uses the config that was current when it started, to its end
   (its rules, response ops and upstream timeouts). The next request on a keep-alive
   HTTP/1 connection, or the next stream on an HTTP/2 connection, uses the new config. A
@@ -125,6 +199,8 @@ running config` followed by every error.
   until the old in-flight requests finish and the old pooled connections close (idle
   ones after at most 90s). Until then the live connections to one upstream can reach about
   twice its `max_connections`.
+  A long response (a big download or a slow stream) keeps the old config and its upstream
+  client alive until it finishes.
 
 Try it with the loopback demo, using a scratch copy of the config under `/tmp` (no
 upstream is needed for `/healthz`):

@@ -4,6 +4,19 @@
 [upstreams.demo]
 servers = ["127.0.0.1:9099"]
 
+# An upstream that speaks TLS, and an active health check (both off here: the demo
+# upstream is plain local HTTP). See docs/running.md.
+# [upstreams.demo.tls]
+# verify = true            # default true
+# sni = "host"             # default; or a fixed name
+# ca_file = "/path/to/internal-ca.pem"
+#
+# [upstreams.demo.health]
+# path = "/healthz"
+# host = "demo.internal"   # required with verify = true and sni = "host"
+# interval = "5s"
+# expect_status = "2xx"
+
 [sites.demo]
 upstream = "demo"
 
