@@ -21,6 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
@@ -38,6 +39,9 @@ pub(crate) struct UpstreamConnector {
     servers: Arc<[String]>,
     next: Arc<AtomicUsize>,
     connect_timeout: Duration,
+    /// One permit per live connection, so client-chosen pool keys cannot pile up
+    /// connections without bound.
+    permits: Arc<Semaphore>,
     /// `None` is cleartext.
     tls: Option<(TlsConnector, Sni)>,
 }
@@ -46,12 +50,14 @@ impl UpstreamConnector {
     pub(crate) fn new(
         servers: Vec<String>,
         connect_timeout: Duration,
+        max_connections: usize,
         tls: Option<(TlsConnector, Sni)>,
     ) -> Self {
         Self {
             servers: servers.into(),
             next: Arc::new(AtomicUsize::new(0)),
             connect_timeout,
+            permits: Arc::new(Semaphore::new(max_connections)),
             tls,
         }
     }
@@ -89,6 +95,13 @@ impl Service<Uri> for UpstreamConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            // Held by the returned `Conn`, so it is released when hyper drops the
+            // connection. Never waits: a full upstream is a fast 502.
+            let permit = this
+                .permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "upstream connection limit reached")?;
             let server = this.pick().ok_or("upstream has no servers")?.to_owned();
             let name = match &this.tls {
                 None => None,
@@ -108,7 +121,7 @@ impl Service<Uri> for UpstreamConnector {
             let stream = tokio::time::timeout(this.connect_timeout, connect)
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-            Ok(Conn(TokioIo::new(stream)))
+            Ok(Conn(TokioIo::new(stream), permit))
         })
     }
 }
@@ -158,7 +171,8 @@ impl AsyncWrite for Stream {
     }
 }
 
-pub(crate) struct Conn(TokioIo<Stream>);
+/// The permit is held for the life of the connection and released when it drops.
+pub(crate) struct Conn(TokioIo<Stream>, #[allow(dead_code)] OwnedSemaphorePermit);
 
 impl Read for Conn {
     fn poll_read(

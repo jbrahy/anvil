@@ -827,3 +827,34 @@ fn bad_sni_rejected() {
         assert!(compile(&tls_src(&format!("sni = {ok:?}")), &[]).is_ok());
     }
 }
+
+#[test]
+fn upstream_max_connections_range_rejected() {
+    for bad in ["0", "100001"] {
+        let src = format!(
+            "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\nmax_connections = {bad}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, "max_connections must be from 1 to 100000");
+    }
+    let ok = "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\nmax_connections = 100000\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    assert!(compile(ok, &[]).is_ok());
+}
+
+#[test]
+fn ca_file_with_verify_false_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("ca.pem");
+    // Content is irrelevant: the combination is refused with its own message.
+    std::fs::write(&f, "x").unwrap();
+    let src = tls_src(&format!(
+        "verify = false\nca_file = {:?}",
+        f.display().to_string()
+    ));
+    let diags = compile(&src, &[]).err().unwrap();
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("ca_file has no effect with verify = false")),
+        "{diags:?}"
+    );
+}

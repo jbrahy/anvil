@@ -46,8 +46,6 @@ impl HostMap {
     }
 }
 
-/// `key` is a normalized suffix. The host must equal it or end with `"." + key`;
-/// a key with a leading `.` matches subdomains only.
 /// The file must hold at least one PEM certificate and nothing unparsable.
 fn check_ca_file(path: &std::path::Path) -> Result<(), String> {
     use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -62,6 +60,8 @@ fn check_ca_file(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `key` is a normalized suffix. The host must equal it or end with `"." + key`;
+/// a key with a leading `.` matches subdomains only.
 pub(crate) fn suffix_matches(key: &str, host: &str) -> bool {
     if key.starts_with('.') {
         host.ends_with(key)
@@ -329,7 +329,21 @@ impl Compiler<'_> {
             {
                 self.err(&owner, "timeout is over 3600s".to_string());
             }
+            if let Some(n) = u.max_connections
+                && !(1..=100_000).contains(&n)
+            {
+                self.err(
+                    &owner,
+                    "max_connections must be from 1 to 100000".to_string(),
+                );
+            }
             if let Some(t) = &u.tls {
+                if !t.verify && t.ca_file.is_some() {
+                    self.err(
+                        &owner,
+                        "tls.ca_file has no effect with verify = false".to_string(),
+                    );
+                }
                 if t.sni != "host" && rustls_pki_types::DnsName::try_from(t.sni.as_str()).is_err() {
                     self.err(
                         &owner,

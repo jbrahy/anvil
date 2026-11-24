@@ -121,6 +121,9 @@ pub struct Upstream {
     pub timeout: Option<Duration>,
     /// Absent means cleartext HTTP/1.1.
     pub tls: Option<UpstreamTls>,
+    /// Most live connections (idle pooled ones included) anvil holds to this upstream.
+    /// Default 1024. Past it a new connection fails at once (502) instead of queueing.
+    pub max_connections: Option<u32>,
 }
 
 /// TLS to the servers of one upstream.
@@ -134,7 +137,7 @@ pub struct UpstreamTls {
     /// `"host"` sends the request Host as SNI; otherwise a fixed DNS name.
     #[serde(default = "default_sni")]
     pub sni: String,
-    /// PEM bundle added to the system roots.
+    /// PEM bundle added to the system roots. Only with `verify = true`.
     pub ca_file: Option<PathBuf>,
 }
 

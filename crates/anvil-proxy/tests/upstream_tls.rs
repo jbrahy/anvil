@@ -95,6 +95,11 @@ struct TlsUp {
 }
 
 async fn tls_up(id: Identity) -> TlsUp {
+    tls_up_with(id, StdDuration::ZERO, false).await
+}
+
+/// `delay` before each response; `close` sends `Connection: close`.
+async fn tls_up_with(id: Identity, delay: StdDuration, close: bool) -> TlsUp {
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -134,9 +139,13 @@ async fn tls_up(id: Identity) -> TlsUp {
                             .map(|v| v.to_str().unwrap().to_owned())
                             .unwrap_or_default();
                         hosts.lock().unwrap().push(h);
-                        Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(
-                            b"ok",
-                        ))))
+                        tokio::time::sleep(delay).await;
+                        let mut r = http::Response::new(Full::new(Bytes::from_static(b"ok")));
+                        if close {
+                            r.headers_mut()
+                                .insert("connection", http::HeaderValue::from_static("close"));
+                        }
+                        Ok::<_, Infallible>(r)
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -158,6 +167,7 @@ fn cfg(servers: Vec<String>, tls: Option<UpstreamTls>) -> BTreeMap<String, Upstr
             connect_timeout: Some(Duration(StdDuration::from_secs(2))),
             timeout: Some(Duration(StdDuration::from_secs(5))),
             tls,
+            max_connections: None,
         },
     );
     m
@@ -248,6 +258,10 @@ async fn fixed_sni_used() {
 
 /// Regression caught: the connector dials the URI authority (derived from the request
 /// Host) instead of a configured server, so a client picks the address anvil connects to.
+/// What this catches: such a connector would dial `<host>:443`, which has no listener,
+/// so the 200 below would fail. The decoy assertion is only a backstop: `Host::parse`
+/// strips a port, so a Host cannot name the decoy's port and the decoy count cannot
+/// itself fail on that regression.
 #[tokio::test]
 async fn host_never_changes_dialed_address() {
     let real = tls_up(self_signed(&["real.test"])).await;
@@ -338,8 +352,8 @@ async fn verify_on_accepts_ca_file() {
     assert_eq!(get(&ups, "site.test").await.unwrap().0, 200);
 }
 
-/// Regression caught: `verify = false` is implemented by not sending SNI, or the
-/// verifier also skips handshake signature checks.
+/// Regression caught: `verify = false` is implemented by not sending SNI. (Handshake
+/// signature checks are covered by the verifier unit tests in `upstream.rs`.)
 #[tokio::test]
 async fn verify_off_accepts_self_signed_with_sni() {
     let up = tls_up(self_signed(&["site.test"])).await;
@@ -428,4 +442,36 @@ async fn cleartext_unchanged() {
             ("/p?q=1".to_string(), "other.test".to_string())
         ]
     );
+}
+
+/// Regression caught: no cap on live upstream connections, so a client sending many
+/// distinct Hosts (one pool key each) leaves that many idle upstream TLS connections.
+#[tokio::test]
+async fn max_connections_caps_live_upstream_connections() {
+    let delay = StdDuration::from_millis(600);
+    let up = tls_up_with(
+        self_signed(&["a.test", "b.test", "c.test", "d.test"]),
+        delay,
+        true,
+    )
+    .await;
+    let mut c = cfg(vec![up.addr.to_string()], Some(tls(false, "host", None)));
+    c.get_mut("u").unwrap().max_connections = Some(2);
+    let ups = Upstreams::from_config(&c);
+    let t = std::time::Instant::now();
+    let (a, b, c3) = tokio::join!(
+        async { (get(&ups, "a.test").await, t.elapsed()) },
+        async { (get(&ups, "b.test").await, t.elapsed()) },
+        async { (get(&ups, "c.test").await, t.elapsed()) },
+    );
+    let results = [a, b, c3];
+    let ok = results.iter().filter(|(r, _)| r.is_ok()).count();
+    let failed: Vec<_> = results.iter().filter(|(r, _)| r.is_err()).collect();
+    assert_eq!(ok, 2, "two succeed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, Err(ProxyError::Connect));
+    assert!(failed[0].1 < delay, "the refusal is immediate, not queued");
+    // Both connections were closed by the upstream, so the permits are back.
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert_eq!(get(&ups, "d.test").await.unwrap().0, 200);
 }

@@ -27,6 +27,7 @@ pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
 const DEFAULT_CONNECT: Duration = Duration::from_secs(3);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Pool key authority for cleartext upstreams. Never dialed, never sent.
@@ -81,7 +82,13 @@ impl Upstreams {
                     };
                     (TlsConnector::from(Arc::new(cfg)), sni)
                 });
-                let conn = UpstreamConnector::new(u.servers.clone(), connect_timeout, tls);
+                let conn = UpstreamConnector::new(
+                    u.servers.clone(),
+                    connect_timeout,
+                    u.max_connections
+                        .map_or(DEFAULT_MAX_CONNECTIONS, |n| n as usize),
+                    tls,
+                );
                 let client = Client::builder(TokioExecutor::new())
                     .pool_timer(TokioTimer::new())
                     .pool_max_idle_per_host(MAX_IDLE_PER_KEY)
@@ -237,5 +244,64 @@ impl ServerCertVerifier for AcceptAnyCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::SignatureScheme::ECDSA_NISTP256_SHA256;
+    use rustls::internal::msgs::codec::{Codec, Reader};
+
+    const MSG: &[u8] = b"handshake transcript";
+
+    /// A certificate, and a genuine ECDSA P-256 signature over MSG made by its key.
+    fn signed() -> (CertificateDer<'static>, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["a.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let signer = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(der.into())
+            .unwrap()
+            .choose_scheme(&[ECDSA_NISTP256_SHA256])
+            .unwrap();
+        (cert.der().clone(), signer.sign(MSG).unwrap())
+    }
+
+    /// `DigitallySignedStruct::new` is private; decode the wire form (scheme, u16 length,
+    /// signature), which is its `Codec` encoding.
+    fn dss(sig: &[u8]) -> DigitallySignedStruct {
+        let mut wire = 0x0403u16.to_be_bytes().to_vec(); // ecdsa_secp256r1_sha256
+        wire.extend_from_slice(&u16::try_from(sig.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(sig);
+        DigitallySignedStruct::read(&mut Reader::init(&wire)).unwrap()
+    }
+
+    fn verifier() -> AcceptAnyCert {
+        AcceptAnyCert(Arc::new(aws_lc_rs::default_provider()))
+    }
+
+    /// Regression caught: the `verify = false` verifier skips handshake signature
+    /// checks (returns Ok unconditionally), so a peer that does not hold the
+    /// certificate's key is accepted.
+    #[test]
+    fn verify_false_still_checks_handshake_signatures() {
+        let (cert, sig) = signed();
+        let v = verifier();
+        let good = dss(&sig);
+        assert!(v.verify_tls13_signature(MSG, &cert, &good).is_ok());
+        assert!(v.verify_tls12_signature(MSG, &cert, &good).is_ok());
+        let mut bad = sig;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let bad = dss(&bad);
+        assert!(v.verify_tls13_signature(MSG, &cert, &bad).is_err());
+        assert!(v.verify_tls12_signature(MSG, &cert, &bad).is_err());
+        // A valid signature over other data is also refused.
+        assert!(v.verify_tls13_signature(b"other", &cert, &good).is_err());
     }
 }
