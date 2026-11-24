@@ -10,7 +10,7 @@ to stderr. The log never contains a query string, a request header or a body.
 
 ## Loopback demo
 
-`examples/local-demo/anvil.toml` listens on `127.0.0.1:8088` and proxies to upstream `demo`
+`examples/local-demo/anvil.toml` listens on `127.0.0.1:18088` and proxies to upstream `demo`
 at `127.0.0.1:9099`. It has three local rules: `/old` redirects to `/new` (301), `/healthz`
 answers 200 `ok`, and `/admin` is denied (403). Everything else goes to the upstream.
 
@@ -29,12 +29,12 @@ cargo run -p anvil -- run examples/local-demo/anvil.toml
 Try it:
 
 ```sh
-curl -si http://127.0.0.1:8088/old | head -1      # HTTP/1.1 301 Moved Permanently
-curl -si http://127.0.0.1:8088/healthz | head -1  # HTTP/1.1 200 OK
-curl -si http://127.0.0.1:8088/admin | head -1    # HTTP/1.1 403 Forbidden
+curl -si http://127.0.0.1:18088/old | head -1      # HTTP/1.1 301 Moved Permanently
+curl -si http://127.0.0.1:18088/healthz | head -1  # HTTP/1.1 200 OK
+curl -si http://127.0.0.1:18088/admin | head -1    # HTTP/1.1 403 Forbidden
 ```
 
-A path with no rule, such as `curl -si http://127.0.0.1:8088/`, is proxied to the server
+A path with no rule, such as `curl -si http://127.0.0.1:18088/`, is proxied to the server
 on 9099. Each request prints one log line, for example:
 
 ```json

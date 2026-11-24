@@ -2,6 +2,7 @@
 
 mod common;
 
+use anvil::AccessLog;
 use common::*;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -743,4 +744,118 @@ async fn large_body_at_normal_rate_completes() {
     let resp = read_response(&mut c, false).await.unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(up.seen()[0].body.len(), BODY);
+}
+
+/// A writer whose `write` never returns, like a stdout whose reader stopped reading.
+struct StuckWriter;
+
+impl std::io::Write for StuckWriter {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        loop {
+            std::thread::park();
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Regression caught: a blocking log write inside the request path. With the old inline
+/// write, the first two requests park both runtime workers (and the log mutex) forever, so
+/// the 50 requests cannot finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_log_writer_does_not_stall_requests() {
+    let up = upstream(|_| ok("hello")).await;
+    let access = AccessLog::new(Box::new(StuckWriter));
+    let anvil = start_with(&config(up.addr, "5s", "", ""), access, LogBuf::default()).await;
+    // Plain threads and a std channel: if the runtime's workers were blocked, a tokio timer
+    // could never fire, so the deadline must not depend on the runtime.
+    let addr = anvil.addr;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..50 {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(GET.as_bytes()).unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 512];
+            while !got.ends_with(b"hello") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "closed before the response ended");
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert!(got.starts_with(b"HTTP/1.1 200"));
+        }
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("50 requests must finish while the log writer is stuck");
+}
+
+/// A writer that blocks every write until `release` is dropped, then records lines.
+struct GatedWriter {
+    gate: std::sync::mpsc::Receiver<()>,
+    sink: LogBuf,
+}
+
+impl std::io::Write for GatedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let _ = self.gate.recv();
+        self.sink.write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Regression caught: an unbounded or blocking queue (requests would stall once it fills),
+/// or a drop that is not counted (lines would vanish silently).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_log_queue_drops_and_counts() {
+    let up = upstream(|_| ok("hello")).await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let sink = LogBuf::default();
+    let access = AccessLog::with_queue(
+        Box::new(GatedWriter {
+            gate,
+            sink: sink.clone(),
+        }),
+        2,
+    );
+    let anvil = start_with(&config(up.addr, "5s", "", ""), access, LogBuf::default()).await;
+    for _ in 0..10 {
+        assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    }
+    // One line is held by the stuck writer and two sit in the queue; the rest are dropped.
+    let dropped = anvil.access.dropped_for_tests();
+    assert!(dropped >= 7, "dropped {dropped}");
+    drop(release);
+    anvil.access.flush_for_tests();
+    let written = sink.text().lines().count() as u64;
+    assert_eq!(written + dropped, 10, "every line is written or counted");
+}
+
+/// Regression caught: the permit is taken before accept (a third connection waits in the
+/// backlog instead of being closed), or the cap is not enforced at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_connections_refuses_extra() {
+    let up = upstream(|_| ok("hello")).await;
+    let global = "[global.limits]\nmax_connections = 2\n";
+    let anvil = start(&config(up.addr, "5s", global, "")).await;
+    let mut a = anvil.connect().await;
+    let mut b = anvil.connect().await;
+    for c in [&mut a, &mut b] {
+        c.stream.write_all(GET.as_bytes()).await.unwrap();
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+    let mut third = anvil.connect().await;
+    let _ = third.stream.write_all(GET.as_bytes()).await;
+    assert!(third.closed().await, "third connection: EOF with no bytes");
+    // The two open connections are still served.
+    a.stream.write_all(GET.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut a, false).await.unwrap().status, 200);
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
 }

@@ -127,12 +127,6 @@ impl Gate {
 
 async fn accept_loop(shared: Arc<Shared>, gate: Gate, name: Arc<str>, listener: TcpListener) {
     loop {
-        let permit = gate
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the connection semaphore is never closed");
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
@@ -140,6 +134,11 @@ async fn accept_loop(shared: Arc<Shared>, gate: Gate, name: Arc<str>, listener: 
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
+        };
+        // Over max_connections: close at once, no response. The permit is taken only now,
+        // so idle listeners hold none.
+        let Ok(permit) = gate.permits.clone().try_acquire_owned() else {
+            continue;
         };
         // Over the per-IP limit: close without a response.
         let Ok(slot) = gate.ip_slot(peer.ip()) else {

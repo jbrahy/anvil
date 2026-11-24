@@ -300,6 +300,7 @@ impl LogBuf {
 pub struct Anvil {
     pub addr: SocketAddr,
     pub log: LogBuf,
+    pub access: AccessLog,
     _dir: tempfile::TempDir,
 }
 
@@ -346,6 +347,13 @@ pub async fn read_response(r: &mut Reader, head_req: bool) -> Option<Response> {
 /// Writes `config` to a temp dir, compiles it and serves every listener on 127.0.0.1:0.
 /// Tests use a single listener; its address is `addr`.
 pub async fn start(config: &str) -> Anvil {
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    start_with(config, access, log).await
+}
+
+/// Like `start`, but with a caller-built access log. `log` is what `Anvil::log` reads.
+pub async fn start_with(config: &str, access: AccessLog, log: LogBuf) -> Anvil {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anvil.toml");
     std::fs::write(&path, config).unwrap();
@@ -360,12 +368,16 @@ pub async fn start(config: &str) -> Anvil {
         ));
     }
     let addr = listeners[0].1.local_addr().unwrap();
-    let log = LogBuf::default();
-    let access = AccessLog::new(Box::new(log.clone()));
-    tokio::spawn(serve(Arc::new(policy), upstreams, listeners, access));
+    tokio::spawn(serve(
+        Arc::new(policy),
+        upstreams,
+        listeners,
+        access.clone(),
+    ));
     Anvil {
         addr,
         log,
+        access,
         _dir: dir,
     }
 }

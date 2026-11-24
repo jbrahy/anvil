@@ -1,4 +1,4 @@
-# Loopback demo: anvil on 127.0.0.1:8088 in front of any HTTP server on 127.0.0.1:9099.
+# Loopback demo: anvil on 127.0.0.1:18088 in front of any HTTP server on 127.0.0.1:9099.
 # See docs/running.md.
 
 [upstreams.demo]
@@ -9,7 +9,7 @@ upstream = "demo"
 
 [[listeners]]
 name = "http"
-bind = ["127.0.0.1:8088"]
+bind = ["127.0.0.1:18088"]
 default_site = "demo"
 
 [[listeners.rules]]
