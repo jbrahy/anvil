@@ -1,5 +1,6 @@
-//! The `anvil` command line: validate a config and explain a routing decision.
+//! The `anvil` command line: validate a config, explain a routing decision, or run the server.
 
+use anvil_config::LoadedConfig;
 use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
@@ -18,6 +19,8 @@ struct Cli {
 enum Command {
     /// Load and compile a config, reporting every error.
     Validate { config: PathBuf },
+    /// Serve plain HTTP/1 on every listener until Ctrl-C or SIGTERM.
+    Run { config: PathBuf },
     /// Show how a request would be routed.
     Explain {
         config: PathBuf,
@@ -49,8 +52,12 @@ fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
 }
 
 fn compile(config: &Path) -> Result<Policy, ExitCode> {
+    load_and_compile(config).map(|(_, policy)| policy)
+}
+
+fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
     anvil_config::load(config)
-        .and_then(|loaded| Policy::compile(&loaded))
+        .and_then(|loaded| Policy::compile(&loaded).map(|policy| (loaded, policy)))
         .map_err(|diagnostics| {
             for d in diagnostics {
                 eprintln!("{d}");
@@ -59,8 +66,29 @@ fn compile(config: &Path) -> Result<Policy, ExitCode> {
         })
 }
 
+fn run(config: &Path) -> ExitCode {
+    let (loaded, policy) = match load_and_compile(config) {
+        Ok(compiled) => compiled,
+        Err(code) => return code,
+    };
+    if let Some(l) = loaded.config.listeners.iter().find(|l| l.tls.is_some()) {
+        eprintln!("listener {:?}: tls listeners arrive in plan 1c", l.name);
+        return ExitCode::from(1);
+    }
+    let result =
+        tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(anvil::run(&loaded, policy)));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Run { config } => run(&config),
         Command::Validate { config } => match compile(&config) {
             Ok(policy) => {
                 let s = policy.summary();

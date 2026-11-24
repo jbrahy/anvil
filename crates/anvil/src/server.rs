@@ -1,0 +1,178 @@
+//! Accept loop, connection limits, and `anvil run`.
+
+use crate::access_log::AccessLog;
+use crate::dispatch::{Shared, handle_conn};
+use anvil_config::LoadedConfig;
+use anvil_h1::{ConnLimits, HeadLimits};
+use anvil_policy::Policy;
+use anvil_proxy::Upstreams;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+/// Default upstream `timeout`, also the default gap allowed between response body frames.
+const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause after a failed accept (for example out of file descriptors).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Runs a connection in its own task, so a panic ends only that connection.
+pub fn spawn_conn<F: Future<Output = ()> + Send + 'static>(f: F) {
+    drop(tokio::spawn(f));
+}
+
+/// Serves already-bound listeners until the returned future is dropped.
+pub async fn serve(
+    policy: Arc<Policy>,
+    upstreams: Arc<Upstreams>,
+    listeners: Vec<(String, TcpListener)>,
+    log: AccessLog,
+) -> io::Result<()> {
+    let limits = policy.limits();
+    let conn_limits = ConnLimits {
+        head: HeadLimits {
+            max_header_bytes: limits.max_header_bytes,
+            max_headers: limits.max_headers,
+            max_body: limits.max_body,
+        },
+        header_timeout: limits.header_timeout.0,
+        idle_timeout: limits.idle_timeout.0,
+        body_timeout: limits.body_timeout.0,
+    };
+    let body_gap: BTreeMap<String, Duration> = policy
+        .upstreams()
+        .iter()
+        .map(|(name, u)| {
+            let t = u.timeout.map_or(DEFAULT_UPSTREAM_TIMEOUT, |d| d.0);
+            (name.clone(), t)
+        })
+        .collect();
+    let gate = Gate {
+        permits: Arc::new(Semaphore::new(limits.max_connections)),
+        per_ip: limits
+            .max_connections_per_ip
+            .map(|max| (max, Arc::new(Mutex::new(HashMap::new())))),
+    };
+    let shared = Arc::new(Shared {
+        policy,
+        upstreams,
+        log,
+        limits: conn_limits,
+        body_gap,
+    });
+    let mut loops = JoinSet::new();
+    for (name, listener) in listeners {
+        loops.spawn(accept_loop(
+            shared.clone(),
+            gate.clone(),
+            Arc::from(name),
+            listener,
+        ));
+    }
+    while loops.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Live connection count per peer IP.
+type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+#[derive(Clone)]
+struct Gate {
+    permits: Arc<Semaphore>,
+    per_ip: Option<(usize, IpCounts)>,
+}
+
+/// Holds one slot of a peer IP's connection count until dropped.
+struct IpSlot {
+    ip: IpAddr,
+    counts: IpCounts,
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = counts.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl Gate {
+    /// `Err(())` when the peer is at its limit; `Ok(None)` when there is no per-IP limit.
+    fn ip_slot(&self, ip: IpAddr) -> Result<Option<IpSlot>, ()> {
+        let Some((max, counts)) = &self.per_ip else {
+            return Ok(None);
+        };
+        let mut map = counts.lock().unwrap_or_else(|p| p.into_inner());
+        let n = map.entry(ip).or_insert(0);
+        if *n >= *max {
+            return Err(());
+        }
+        *n += 1;
+        Ok(Some(IpSlot {
+            ip,
+            counts: counts.clone(),
+        }))
+    }
+}
+
+async fn accept_loop(shared: Arc<Shared>, gate: Gate, name: Arc<str>, listener: TcpListener) {
+    loop {
+        let permit = gate
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the connection semaphore is never closed");
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                eprintln!("anvil: accept on listener {name:?}: {e}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        // Over the per-IP limit: close without a response.
+        let Ok(slot) = gate.ip_slot(peer.ip()) else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let shared = shared.clone();
+        let name = name.clone();
+        spawn_conn(async move {
+            let _permit = permit;
+            let _slot = slot;
+            handle_conn(shared, name, stream, peer.ip()).await;
+        });
+    }
+}
+
+/// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
+/// SIGTERM. The caller has already refused TLS listeners.
+pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
+    let mut listeners = Vec::new();
+    for l in &loaded.config.listeners {
+        for addr in &l.bind {
+            let socket = TcpListener::bind(addr.as_str())
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
+            eprintln!("anvil: listener {:?} on {}", l.name, socket.local_addr()?);
+            listeners.push((l.name.clone(), socket));
+        }
+    }
+    let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
+    let log = AccessLog::new(Box::new(io::stdout()));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = serve(Arc::new(policy), upstreams, listeners, log) => r,
+        r = tokio::signal::ctrl_c() => r,
+        _ = term.recv() => Ok(()),
+    }
+}

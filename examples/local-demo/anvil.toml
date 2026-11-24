@@ -1,0 +1,25 @@
+# Loopback demo: anvil on 127.0.0.1:8088 in front of any HTTP server on 127.0.0.1:9099.
+# See docs/running.md.
+
+[upstreams.demo]
+servers = ["127.0.0.1:9099"]
+
+[sites.demo]
+upstream = "demo"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:8088"]
+default_site = "demo"
+
+[[listeners.rules]]
+match = { path = "/old" }
+then = [{ redirect = { status = 301, location = "/new" } }]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+
+[[listeners.rules]]
+match = { path = "/admin" }
+then = [{ deny = 403 }]

@@ -7,9 +7,19 @@ publish = false
 
 [dependencies]
 anvil-config = { version = "0.1.0", path = "../anvil-config" }
+anvil-h1 = { version = "0.1.0", path = "../anvil-h1" }
 anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
+anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
+bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive"] }
 http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+httpdate = "1.0.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+time = "0.3.55"
+tokio = { version = "1.54.1", features = ["net", "signal", "macros", "rt-multi-thread", "time", "io-util", "sync"] }
 
 [lints]
 workspace = true

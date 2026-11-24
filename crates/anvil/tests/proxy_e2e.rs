@@ -1,0 +1,529 @@
+//! End to end: `serve` on loopback in front of a scripted fake upstream.
+
+mod common;
+
+use common::*;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+
+const GET: &str = "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+
+async fn simple() -> (Upstream, Anvil) {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    (up, anvil)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_is_proxied_with_xff_and_host() {
+    let (up, anvil) = simple().await;
+    let resp = anvil
+        .roundtrip(
+            "GET /a/b?x=1 HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n",
+        )
+        .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello");
+    let seen = up.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].request_line(), "GET /a/b?x=1 HTTP/1.1");
+    assert_eq!(seen[0].header("x-forwarded-for").unwrap(), "127.0.0.1");
+    assert_eq!(seen[0].header("host").unwrap(), "example.test");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_length_body_forwarded() {
+    let (up, anvil) = simple().await;
+    let resp = anvil
+        .roundtrip("POST /f HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhello")
+        .await;
+    assert_eq!(resp.status, 200);
+    let seen = up.seen();
+    assert_eq!(seen[0].body, b"hello");
+    assert_eq!(seen[0].header("content-length").unwrap(), "5");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_chunked_body_reframed_upstream() {
+    let (up, anvil) = simple().await;
+    let resp = anvil
+        .roundtrip(
+            "POST /f HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+             5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(up.seen()[0].body, b"hello world");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_without_body_sends_no_framing_upstream() {
+    let (up, anvil) = simple().await;
+    for method in ["GET", "DELETE", "OPTIONS"] {
+        let resp = anvil
+            .roundtrip(&format!(
+                "{method} / HTTP/1.1\r\nHost: example.test\r\n\r\n"
+            ))
+            .await;
+        assert_eq!(resp.status, 200);
+    }
+    for req in up.seen() {
+        assert!(req.header("transfer-encoding").is_none(), "{}", req.head);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_keeps_content_length_no_body() {
+    let up = upstream(|req| {
+        if req.request_line().starts_with("HEAD") {
+            vec![Step::Write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(),
+            )]
+        } else {
+            ok("again")
+        }
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut c, true).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("content-length").unwrap(), "5");
+    c.stream.write_all(GET.as_bytes()).await.unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_alive_two_requests_one_connection() {
+    let (up, anvil) = simple().await;
+    let mut c = anvil.connect().await;
+    for _ in 0..2 {
+        c.stream.write_all(GET.as_bytes()).await.unwrap();
+        let resp = read_response(&mut c, false).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.header("connection").is_none());
+    }
+    assert_eq!(up.seen().len(), 2);
+}
+
+const LOCAL_RULES: &str = r#"
+[[listeners.rules]]
+match = { path = "/old" }
+then = [{ redirect = { status = 301, location = "/new" } }]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+
+[[listeners.rules]]
+match = { path = "/admin" }
+then = [{ deny = 403 }]
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_respond_deny_outcomes() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |path: &str| {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    let r = next("/old").await;
+    assert_eq!(r.status, 301);
+    assert_eq!(r.header("location").unwrap(), "/new");
+    assert_eq!(r.header("content-length").unwrap(), "0");
+    assert!(r.header("date").is_some());
+    let r = next("/healthz").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"ok");
+    assert_eq!(
+        r.header("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    let r = next("/admin").await;
+    assert_eq!(r.status, 403);
+    assert!(r.body.is_empty());
+    assert!(up.seen().is_empty());
+    let lines = anvil.log.lines(3).await;
+    let outcomes: Vec<&str> = lines
+        .iter()
+        .map(|l| l["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["redirect", "respond", "deny"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_on_respond_rule_has_no_body() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(b"HEAD /healthz HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, true).await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-length").unwrap(), "2");
+    c.stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.unwrap();
+    assert_eq!(r.body, b"ok");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expect_continue_gets_100_then_response() {
+    let (up, anvil) = simple().await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(
+            b"POST /f HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let interim = read_response(&mut c, false).await.unwrap();
+    assert_eq!(interim.status, 100);
+    c.stream.write_all(b"hello").await.unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let seen = up.seen();
+    assert_eq!(seen[0].body, b"hello");
+    assert!(seen[0].header("expect").is_none(), "{}", seen[0].head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expect_on_deny_closes_without_reading_body() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(
+            b"POST /admin HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 403);
+    assert_eq!(resp.header("connection").unwrap(), "close");
+    assert!(c.closed().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_down_502() {
+    let anvil = start(&config(closed_port().await, "5s", "", "")).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 502);
+    assert_eq!(resp.header("connection").unwrap(), "close");
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["outcome"], "error");
+    assert_eq!(line["term"], "upstream_connect");
+    assert_eq!(line["upstream"], "app");
+    assert!(line["upstream_ms"].is_u64());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_slow_504() {
+    let up = upstream(|_| {
+        let mut s = vec![Step::Sleep(Duration::from_secs(3))];
+        s.extend(ok("late"));
+        s
+    })
+    .await;
+    let anvil = start(&config(up.addr, "1s", "", "")).await;
+    let t = Instant::now();
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 504);
+    assert!(t.elapsed() < Duration::from_millis(2500));
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "upstream_timeout");
+    assert!(line["upstream_ms"].is_u64());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_upstream_body_closes_client() {
+    let up = upstream(|_| {
+        vec![
+            Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345".to_vec()),
+            Step::Close,
+        ]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let mut c = anvil.connect().await;
+    c.stream.write_all(GET.as_bytes()).await.unwrap();
+    let (all, eof) = c.read_until_close().await;
+    assert!(eof, "client connection must close");
+    let text = String::from_utf8_lossy(&all);
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    assert!(text.ends_with("\r\n\r\n12345"), "{text}");
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "upstream_abort");
+    assert_eq!(line["outcome"], "proxy");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_stall_mid_body_closes_with_upstream_abort() {
+    let up = upstream(|_| {
+        vec![
+            Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345".to_vec()),
+            Step::Sleep(Duration::from_secs(4)),
+            Step::Write(b"67890".to_vec()),
+        ]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "1s", "", "")).await;
+    let t = Instant::now();
+    let mut c = anvil.connect().await;
+    c.stream.write_all(GET.as_bytes()).await.unwrap();
+    let (all, eof) = c.read_until_close().await;
+    assert!(eof, "client connection must close");
+    assert!(String::from_utf8_lossy(&all).ends_with("12345"));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "upstream_abort");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_streams_before_upstream_finishes() {
+    let up = upstream(|_| {
+        vec![
+            Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst".to_vec()),
+            Step::Sleep(Duration::from_secs(2)),
+            Step::Write(b"later".to_vec()),
+        ]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let mut c = anvil.connect().await;
+    c.stream.write_all(GET.as_bytes()).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(1), async {
+        let head = c.read_head().await.unwrap();
+        (head, c.read_exact(5).await.unwrap())
+    })
+    .await
+    .expect("first chunk within 1s");
+    assert_eq!(first.1, b"first");
+    assert_eq!(c.read_exact(5).await.unwrap(), b"later");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_204_has_no_content_length() {
+    let up = upstream(|_| {
+        vec![Step::Write(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 204);
+    assert!(resp.header("content-length").is_none(), "{}", resp.head);
+}
+
+/// Covers only a small response the upstream sends at once. A larger or slower early
+/// response is cut short: cancelling the pump fails the request body inside hyper, which
+/// also ends the response body (see the Task 8 report, concerns).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_answers_before_body_is_read() {
+    let up = upstream_with(false, |_| {
+        vec![
+            Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".to_vec()),
+            Step::Close,
+        ]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 100000\r\n\r\nabc")
+        .await
+        .unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"no");
+    assert_eq!(resp.header("connection").unwrap(), "close");
+    assert!(c.closed().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_chunk_gives_400_bad_request() {
+    let (_up, anvil) = simple().await;
+    let resp = anvil
+        .roundtrip(
+            "POST /f HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        )
+        .await;
+    assert_eq!(resp.status, 400);
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "bad_request");
+    assert_eq!(line["status"], 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_body_timeout_is_client_abort() {
+    let up = upstream(|_| ok("hello")).await;
+    let global = "[global.limits]\nbody_timeout = \"500ms\"\n";
+    let anvil = start(&config(up.addr, "5s", global, "")).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 10\r\n\r\nabc")
+        .await
+        .unwrap();
+    c.read_to_end().await;
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "client_abort");
+    assert_eq!(line["outcome"], "error");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_close_still_gets_response() {
+    let (_up, anvil) = simple().await;
+    let mut c = anvil.connect().await;
+    c.stream.write_all(GET.as_bytes()).await.unwrap();
+    c.stream.shutdown().await.unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_header_on_502() {
+    let extra = r#"
+[[listeners.response]]
+set_header = { name = "X-Always", value = "yes", always = true }
+
+[[listeners.response]]
+set_header = { name = "X-Sometimes", value = "yes" }
+"#;
+    let anvil = start(&config(closed_port().await, "5s", "", extra)).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 502);
+    assert_eq!(resp.header("x-always").unwrap(), "yes");
+    assert!(resp.header("x-sometimes").is_none(), "{}", resp.head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_connections_per_ip_refuses_extra() {
+    let up = upstream(|_| ok("hello")).await;
+    let global = "[global.limits]\nmax_connections_per_ip = 1\n";
+    let anvil = start(&config(up.addr, "5s", global, "")).await;
+    let mut first = anvil.connect().await;
+    first.stream.write_all(GET.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut first, false).await.unwrap().status, 200);
+    let mut second = anvil.connect().await;
+    let _ = second.stream.write_all(GET.as_bytes()).await;
+    assert!(second.closed().await, "second connection must be closed");
+    first.stream.write_all(GET.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut first, false).await.unwrap().status, 200);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_in_one_connection_task_does_not_stop_server() {
+    let (_up, anvil) = simple().await;
+    anvil::spawn_conn(async { panic!("boom") });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_log_line_has_no_query() {
+    let (_up, anvil) = simple().await;
+    let resp = anvil
+        .roundtrip("GET /p?email=a@b.example HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await;
+    assert_eq!(resp.status, 200);
+    let lines = anvil.log.lines(1).await;
+    let text = anvil.log.text();
+    assert!(text.contains(r#""path":"/p""#), "{text}");
+    assert!(!text.contains("email"), "{text}");
+    let line = lines[0].as_object().unwrap();
+    let mut keys: Vec<&str> = line.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "bytes",
+            "client_ip",
+            "dur_ms",
+            "host",
+            "listener",
+            "method",
+            "outcome",
+            "path",
+            "peer_ip",
+            "status",
+            "term",
+            "ts",
+            "upstream",
+            "upstream_ms"
+        ]
+    );
+    assert_eq!(line["listener"], "http");
+    assert_eq!(line["peer_ip"], "127.0.0.1");
+    assert_eq!(line["client_ip"], "127.0.0.1");
+    assert_eq!(line["method"], "GET");
+    assert_eq!(line["host"], "example.test");
+    assert_eq!(line["status"], 200);
+    assert_eq!(line["bytes"], 5);
+    assert_eq!(line["outcome"], "proxy");
+    assert_eq!(line["upstream"], "app");
+    assert_eq!(line["term"], "ok");
+    assert!(line["upstream_ms"].is_u64());
+    let ts = line["ts"].as_str().unwrap();
+    assert_eq!(ts.len(), "2026-11-23T10:00:00.000Z".len(), "{ts}");
+    assert!(ts.ends_with('Z'), "{ts}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_request_logs_null_host_and_path() {
+    let (_up, anvil) = simple().await;
+    let resp = anvil.roundtrip("GET / HTTP/1.1\r\n\r\n").await;
+    assert_eq!(resp.status, 400);
+    let line = &anvil.log.lines(1).await[0];
+    assert!(line["host"].is_null());
+    assert!(line["path"].is_null());
+    assert!(line["upstream_ms"].is_null());
+    assert_eq!(line["term"], "bad_request");
+    assert_eq!(line["outcome"], "error");
+}
+
+#[test]
+fn run_refuses_tls_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    let cfg = r#"
+[upstreams.app]
+servers = ["127.0.0.1:9"]
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "web"
+bind = ["127.0.0.1:0"]
+tls = "default"
+default_site = "app"
+"#;
+    std::fs::write(&path, cfg).unwrap();
+    assert_cmd::Command::cargo_bin("anvil")
+        .unwrap()
+        .arg("run")
+        .arg(&path)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            r#"listener "web": tls listeners arrive in plan 1c"#,
+        ));
+}
