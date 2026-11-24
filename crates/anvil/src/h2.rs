@@ -102,9 +102,10 @@ pub(crate) async fn serve<IO>(
     loop {
         tokio::select! {
             _ = conn.as_mut() => return,
-            // Idle, or a stream cut by the write watchdog still held by hyper for a whole
-            // idle period (hyper cannot be told to reset it, and busy neighbours keep the
-            // idle rule off): GOAWAY, then drop the connection one period later.
+            // Idle, or cut streams (write watchdog) held by hyper without a break for a
+            // whole idle period; the timer is per connection, so any cut stream keeps it
+            // running (hyper cannot be told to reset one, and busy neighbours keep the idle
+            // rule off): GOAWAY, then drop the connection one period later.
             () = open.idle_for(idle) => {
                 if going_away {
                     return;
@@ -150,7 +151,9 @@ impl Open {
         self.changed.notify_waiters();
     }
 
-    /// Returns once at least one cut stream has been held for `idle` without a break.
+    /// Returns once the connection has held at least one cut stream, any of them, without a
+    /// break for `idle`. Per connection, not per stream: the timer starts when the count
+    /// leaves zero and resets only when it returns to zero.
     async fn stuck_for(&self, idle: Duration) {
         loop {
             let since = loop {
@@ -422,16 +425,17 @@ fn respond(
     strip_hop_by_hop(&mut headers);
     log.status = Some(status.as_u16());
     log.responded = true;
-    let log_open = log._open.0.clone();
+    let open = log._open.0.clone();
     let watch = Arc::new(Watch {
         slot: Mutex::new(Slot {
             inner,
             log: Some(log),
             handed_at: None,
             cut: false,
+            dropped: false,
         }),
         handed: Notify::new(),
-        open: log_open.clone(),
+        open,
     });
     let mut body = RespBody {
         watch,
@@ -571,6 +575,8 @@ struct Slot {
     handed_at: Option<Instant>,
     /// The watchdog gave up on the client: the source and the log are gone.
     cut: bool,
+    /// The body was dropped; the watchdog must not cut (its count would never be undone).
+    dropped: bool,
 }
 
 impl Watch {
@@ -593,6 +599,7 @@ async fn watchdog(watch: Arc<Watch>, limit: Duration) {
         let (cut, due) = {
             let mut s = watch.slot();
             match s.handed_at {
+                _ if s.dropped => return,
                 None => (None, None),
                 Some(t) if Instant::now() >= t + limit => {
                     s.cut = true;
@@ -715,8 +722,12 @@ impl Drop for RespBody {
         if let Some(w) = self.watchdog.take() {
             w.abort();
         }
+        // `abort` does not stop a watchdog already running; marking the slot under its lock
+        // does. Either the watchdog cut first (counted, undone here) or it sees `dropped`
+        // and stops, so every `cut` has exactly one `uncut`.
         let (log, inner) = {
             let mut s = self.watch.slot();
+            s.dropped = true;
             if s.cut {
                 self.watch.open.uncut();
             }
@@ -924,5 +935,37 @@ mod tests {
         assert_eq!(MAX_FRAME_SIZE, 16_384);
         assert_eq!(KEEP_ALIVE_INTERVAL, Duration::from_secs(20));
         assert_eq!(KEEP_ALIVE_TIMEOUT, Duration::from_secs(20));
+    }
+
+    fn watch(handed_at: Instant, dropped: bool) -> Arc<Watch> {
+        Arc::new(Watch {
+            slot: Mutex::new(Slot {
+                inner: Inner::Empty,
+                log: None,
+                handed_at: Some(handed_at),
+                cut: false,
+                dropped,
+            }),
+            handed: Notify::new(),
+            open: Arc::new(Open::default()),
+        })
+    }
+
+    /// The interleaving where the body's drop runs while the watchdog is past its last
+    /// await: drop marks the slot first, then the watchdog takes the lock with a frame
+    /// overdue. It must not cut, or the connection's cut count would never come back to
+    /// zero and the stuck rule would close a healthy connection. The control (not dropped)
+    /// shows the same overdue slot is cut.
+    #[tokio::test]
+    async fn watchdog_never_cuts_a_dropped_body() {
+        let overdue = Instant::now() - Duration::from_secs(5);
+        let dropped = watch(overdue, true);
+        watchdog(dropped.clone(), Duration::from_secs(1)).await;
+        assert!(!dropped.slot().cut);
+        assert_eq!(dropped.open.cut.load(Ordering::SeqCst), 0);
+        let live = watch(overdue, false);
+        watchdog(live.clone(), Duration::from_secs(1)).await;
+        assert!(live.slot().cut);
+        assert_eq!(live.open.cut.load(Ordering::SeqCst), 1);
     }
 }
