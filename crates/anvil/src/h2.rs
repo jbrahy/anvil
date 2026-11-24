@@ -8,6 +8,7 @@ use crate::core::{FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
 };
+use crate::runtime::Runtime;
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
 use anvil_policy::{Decision, Outcome, RequestFacts};
@@ -283,6 +284,8 @@ impl Drop for StreamLog {
 /// One stream. `Err` (a stream reset) only when the client's own body failed, so the
 /// stream is already broken; every other outcome is an answer on the stream.
 async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBody>, BoxError> {
+    // The config snapshot, once per stream: the next stream on this connection sees a reload.
+    let rt = ctx.shared.runtime.load_full();
     let mut log = StreamLog::new(&ctx);
     let limit = ctx.shared.limits.body_timeout;
     let (parts, body) = req.into_parts();
@@ -342,7 +345,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
         return Ok(local(parts, &method, log, limit));
     }
-    let decision = decide(&ctx.shared, &ctx.listener, &facts);
+    let decision = decide(&rt, &ctx.listener, &facts);
     log.client_ip = decision.client_ip;
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
@@ -354,7 +357,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 decision: &decision,
                 upstream,
             };
-            proxy(&ctx.shared, req, body, log).await
+            proxy(&ctx.shared, &rt, req, body, log).await
         }
         _ => match local_parts(&decision, &facts) {
             Ok(p) => {
@@ -473,6 +476,7 @@ struct Proxied<'a, 'f> {
 /// answer that already arrived in full is still delivered.
 async fn proxy(
     shared: &Shared,
+    rt: &Arc<Runtime>,
     req: Proxied<'_, '_>,
     body: Incoming,
     mut log: StreamLog,
@@ -508,7 +512,7 @@ async fn proxy(
     let result = tokio::select! {
         biased;
         _ = state.failed() => None,
-        r = send_upstream(shared, upstream, upstream_req, req_body) => Some(r),
+        r = send_upstream(rt, upstream, upstream_req, req_body) => Some(r),
     };
     log.upstream_ms = Some(millis(sent_at.elapsed()));
     if let Some(fail) = state.get() {

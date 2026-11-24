@@ -102,6 +102,54 @@ target="$scratch"
 case "$target" in /tmp/anvil-https-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
 
+## Reloading (SIGHUP)
+
+On Unix, `kill -HUP <pid>` makes anvil reload the config file it was started with and the
+certificate store. Stderr says `anvil: reloaded`, or `anvil: reload failed, keeping the
+running config` followed by every error.
+
+- **Swapped:** sites, rules, maps and lists, upstreams (with fresh health state: the old
+  health checks stop and new ones start, servers start up), and the certificate store with
+  its default certificate. A certificate directory other than the default that fails to
+  load is skipped with a warning, as at startup.
+- **Refused:** a change to the listeners (names, binds, `tls` on or off) or to
+  `[global.limits]`. These are sized at startup; change them with a restart.
+- **Any error keeps the old config and the old certificates**, both halves: a config that
+  does not load or compile, a refused change, or a default certificate that fails to load.
+  Nothing is applied in part.
+- **Per request.** A request uses the config that was current when it started, to its end
+  (its rules, response ops and upstream timeouts). The next request on a keep-alive
+  HTTP/1 connection, or the next stream on an HTTP/2 connection, uses the new config. A
+  TLS connection keeps the certificate its handshake chose.
+- **Upstream connections during a reload.** The old and new upstream clients coexist
+  until the old in-flight requests finish and the old pooled connections close (idle
+  ones after at most 90s). Until then the live connections to one upstream can reach about
+  twice its `max_connections`.
+
+Try it with the loopback demo, using a scratch copy of the config under `/tmp` (no
+upstream is needed for `/healthz`):
+
+```sh
+cargo build -p anvil
+scratch=$(mktemp -d /tmp/anvil-reload-demo.XXXXXX)
+cp examples/local-demo/anvil.toml "$scratch/anvil.toml"
+target/debug/anvil run "$scratch/anvil.toml" 2>"$scratch/stderr" >/dev/null &
+pid=$!
+# Wait for the listener line: SIGHUP is handled from then on (before it, it would end anvil).
+until grep -q listener "$scratch/stderr"; do sleep 0.1; done
+curl -s -w '\n' http://127.0.0.1:18088/healthz           # ok
+sed -i.bak 's/body = "ok"/body = "reloaded"/' "$scratch/anvil.toml"
+kill -HUP "$pid"; sleep 1
+curl -s -w '\n' http://127.0.0.1:18088/healthz           # reloaded
+echo 'this is not toml [' >> "$scratch/anvil.toml"
+kill -HUP "$pid"; sleep 1
+curl -s -w '\n' http://127.0.0.1:18088/healthz           # still reloaded
+cat "$scratch/stderr"                                   # anvil: reloaded, then the errors
+kill "$pid"
+target="$scratch"
+case "$target" in /tmp/anvil-reload-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
+```
+
 ## Timeouts toward an upstream
 
 An upstream's `timeout` (default 60s) covers DNS resolution, connecting, sending the

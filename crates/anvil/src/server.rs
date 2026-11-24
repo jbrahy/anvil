@@ -3,11 +3,11 @@
 use crate::access_log::AccessLog;
 use crate::core::Shared;
 use crate::dispatch::{Transport, handle_conn};
+use crate::runtime::ReloadHandle;
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
-use anvil_proxy::Upstreams;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-/// Default upstream `timeout`, also the default gap allowed between response body frames.
-pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long shutdown waits for the access log writer to finish.
 const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept (for example out of file descriptors).
@@ -35,14 +33,15 @@ pub struct ListenerSpec {
     pub tls: Option<Arc<rustls::ServerConfig>>,
 }
 
-/// Serves already-bound listeners until the returned future is dropped.
+/// Serves already-bound listeners until the returned future is dropped. The config
+/// snapshot comes from `reload`, which can replace it while serving; the limits are the
+/// ones it started with.
 pub async fn serve(
-    policy: Arc<Policy>,
-    upstreams: Arc<Upstreams>,
+    reload: ReloadHandle,
     listeners: Vec<ListenerSpec>,
     log: AccessLog,
 ) -> io::Result<()> {
-    let limits = policy.limits();
+    let limits = reload.limits();
     let conn_limits = ConnLimits {
         head: HeadLimits {
             max_header_bytes: limits.max_header_bytes,
@@ -55,14 +54,6 @@ pub async fn serve(
         body_min_rate: limits.body_min_rate,
         body_rate_grace: limits.body_rate_grace.0,
     };
-    let body_gap: BTreeMap<String, Duration> = policy
-        .upstreams()
-        .iter()
-        .map(|(name, u)| {
-            let t = u.timeout.map_or(DEFAULT_UPSTREAM_TIMEOUT, |d| d.0);
-            (name.clone(), t)
-        })
-        .collect();
     let gate = Gate {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
         per_ip: limits
@@ -70,11 +61,9 @@ pub async fn serve(
             .map(|max| (max, Arc::new(Mutex::new(HashMap::new())))),
     };
     let shared = Arc::new(Shared {
-        policy,
-        upstreams,
+        runtime: reload.runtime(),
         log,
         limits: conn_limits,
-        body_gap,
     });
     let mut loops = JoinSet::new();
     for spec in listeners {
@@ -220,13 +209,18 @@ async fn handshake(
 }
 
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
-/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]`.
+/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]`. On
+/// Unix, SIGHUP reloads the config file and the certificate store; the outcome goes to
+/// stderr.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
-    let tls = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
-        Some(tls_config(loaded)?)
+    // Installed first, so a SIGHUP never takes its default action (exit) once serving.
+    let hangups = hangups()?;
+    let resolver = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
+        Some(cert_resolver(loaded)?)
     } else {
         None
     };
+    let tls = resolver.clone().map(anvil_tls::server_config);
     let mut listeners = Vec::new();
     for l in &loaded.config.listeners {
         for addr in &l.bind {
@@ -241,11 +235,13 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
             });
         }
     }
-    let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
+    let reload = ReloadHandle::new(loaded, policy, resolver);
+    let reloads = reload_signals(reload.clone(), hangups);
     let log = AccessLog::new(Box::new(io::stdout()));
     let result = tokio::select! {
-        r = serve(Arc::new(policy), upstreams, listeners, log.clone()) => r,
+        r = serve(reload, listeners, log.clone()) => r,
         r = shutdown_signal() => r,
+        r = reloads => r,
     };
     // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
     // stdout may be stuck.
@@ -256,9 +252,37 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     result
 }
 
-/// Loads the certificate store. A directory that fails to load is a warning; the default
-/// certificate failing is fatal.
-fn tls_config(loaded: &LoadedConfig) -> io::Result<Arc<rustls::ServerConfig>> {
+/// The SIGHUP stream.
+#[cfg(unix)]
+fn hangups() -> io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+}
+
+/// No SIGHUP off Unix.
+#[cfg(not(unix))]
+fn hangups() -> io::Result<()> {
+    Ok(())
+}
+
+/// Reloads on every SIGHUP, reporting to stderr. Never returns.
+#[cfg(unix)]
+async fn reload_signals(
+    reload: ReloadHandle,
+    mut hup: tokio::signal::unix::Signal,
+) -> io::Result<()> {
+    crate::runtime::reload_on(&reload, async || hup.recv().await, &mut io::stderr()).await;
+    std::future::pending().await
+}
+
+/// No SIGHUP off Unix: never returns.
+#[cfg(not(unix))]
+async fn reload_signals(_reload: ReloadHandle, _hup: ()) -> io::Result<()> {
+    std::future::pending().await
+}
+
+/// Loads the certificate store into a resolver. A directory that fails to load is a
+/// warning; the default certificate failing is fatal.
+fn cert_resolver(loaded: &LoadedConfig) -> io::Result<Arc<anvil_tls::SniResolver>> {
     let section = loaded
         .config
         .tls
@@ -270,8 +294,7 @@ fn tls_config(loaded: &LoadedConfig) -> io::Result<Arc<rustls::ServerConfig>> {
     for e in skipped {
         eprintln!("anvil: warning: skipped {e}");
     }
-    let resolver = Arc::new(anvil_tls::SniResolver::new(&store));
-    Ok(anvil_tls::server_config(resolver))
+    Ok(Arc::new(anvil_tls::SniResolver::new(&store)))
 }
 
 /// Ctrl-C, or SIGTERM on Unix.

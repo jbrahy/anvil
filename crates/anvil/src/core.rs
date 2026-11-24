@@ -2,20 +2,19 @@
 //! names an HTTP/1 connection type; the drivers (`dispatch` today) own the wire.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
-use crate::server::DEFAULT_UPSTREAM_TIMEOUT;
+use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::ValidRequest;
-use anvil_policy::{Decision, Host, Outcome, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
-    ProxyBody, ProxyError, Upstreams, apply_response_ops, check_upstream_response,
-    upstream_request_headers,
+    ProxyBody, ProxyError, apply_response_ops, check_upstream_response, upstream_request_headers,
 };
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,17 +23,16 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 pub(crate) struct Shared {
-    pub policy: Arc<Policy>,
-    pub upstreams: Arc<Upstreams>,
+    /// The config snapshot. A request loads it once (`load_full`) at its start and uses
+    /// only that snapshot to its end; a reload stores a new one.
+    pub runtime: Arc<ArcSwap<Runtime>>,
     pub log: AccessLog,
     pub limits: ConnLimits,
-    /// Per upstream: the longest gap allowed between response body frames.
-    pub body_gap: BTreeMap<String, Duration>,
 }
 
 /// Evaluates the policy for one request.
-pub(crate) fn decide(shared: &Shared, listener: &str, facts: &RequestFacts<'_>) -> Decision {
-    shared.policy.evaluate(listener, facts)
+pub(crate) fn decide(rt: &Runtime, listener: &str, facts: &RequestFacts<'_>) -> Decision {
+    rt.policy.evaluate(listener, facts)
 }
 
 /// On a TLS connection every request's Host must be a name the connection's certificate
@@ -264,9 +262,10 @@ pub(crate) struct UpstreamResp {
     pub progress: Arc<Progress>,
 }
 
-/// Sends the request upstream and prepares the answer for the client.
+/// Sends the request upstream and prepares the answer for the client. The response body
+/// keeps `rt` alive until it ends.
 pub(crate) async fn send_upstream(
-    shared: &Shared,
+    rt: &Arc<Runtime>,
     upstream: &str,
     req: UpstreamReq<'_>,
     body: ProxyBody,
@@ -283,7 +282,7 @@ pub(crate) async fn send_upstream(
     *request.method_mut() = method.clone();
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    let mut resp = shared
+    let mut resp = rt
         .upstreams
         .send(upstream, &host, request)
         .await
@@ -310,7 +309,7 @@ pub(crate) async fn send_upstream(
         facts,
         decision.client_ip,
     );
-    let gap = shared
+    let gap = rt
         .body_gap
         .get(upstream)
         .copied()
@@ -320,6 +319,7 @@ pub(crate) async fn send_upstream(
         incoming.map_err(Into::into).boxed(),
         gap,
         Arc::clone(&progress),
+        Arc::clone(rt),
     );
     Ok(UpstreamResp {
         status,
@@ -340,16 +340,20 @@ pub(crate) struct FrameGap {
     sleep: Pin<Box<tokio::time::Sleep>>,
     waiting: bool,
     progress: Arc<Progress>,
+    /// The request's snapshot: its upstreams (and their health checks) stay alive until
+    /// the body is done, also on HTTP/2 where the body outlives the stream handler.
+    _runtime: Arc<Runtime>,
 }
 
 impl FrameGap {
-    fn new(inner: ProxyBody, gap: Duration, progress: Arc<Progress>) -> Self {
+    fn new(inner: ProxyBody, gap: Duration, progress: Arc<Progress>, rt: Arc<Runtime>) -> Self {
         Self {
             inner,
             gap,
             sleep: Box::pin(tokio::time::sleep(gap)),
             waiting: false,
             progress,
+            _runtime: rt,
         }
     }
 }

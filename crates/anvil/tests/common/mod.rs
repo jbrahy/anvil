@@ -2,9 +2,8 @@
 //! that starts `serve` on an ephemeral loopback port, and a raw TCP client.
 #![allow(dead_code)]
 
-use anvil::{AccessLog, ListenerSpec, serve};
+use anvil::{AccessLog, ListenerSpec, ReloadHandle, serve};
 use anvil_policy::Policy;
-use anvil_proxy::Upstreams;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -372,7 +371,7 @@ pub async fn start_with_tls(
     std::fs::write(&path, config).unwrap();
     let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
     let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
-    let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
+    let reload = ReloadHandle::new(&loaded, policy, None);
     let mut listeners = Vec::new();
     for l in &loaded.config.listeners {
         listeners.push(ListenerSpec {
@@ -382,12 +381,7 @@ pub async fn start_with_tls(
         });
     }
     let addr = listeners[0].socket.local_addr().unwrap();
-    tokio::spawn(serve(
-        Arc::new(policy),
-        upstreams,
-        listeners,
-        access.clone(),
-    ));
+    tokio::spawn(serve(reload, listeners, access.clone()));
     Anvil {
         addr,
         log,

@@ -5,6 +5,7 @@ use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, fail, host_covered, local_parts,
     log_entry, send_upstream,
 };
+use crate::runtime::Runtime;
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
@@ -98,7 +99,9 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     }
 }
 
-/// Handles one request and logs it. Returns true when the connection must close.
+/// Handles one request and logs it. Returns true when the connection must close. The
+/// config snapshot is loaded here, once per request, so the next request on a keep-alive
+/// connection sees a reload.
 async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
     listener: &str,
@@ -108,6 +111,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     transport: &Transport,
     start: Instant,
 ) -> bool {
+    let rt = shared.runtime.load_full();
     let facts = RequestFacts {
         method: &head.method,
         host: &head.valid.host,
@@ -127,7 +131,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         shared.log.record(entry, start);
         return close;
     }
-    let decision = decide(shared, listener, &facts);
+    let decision = decide(&rt, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     let close = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
@@ -137,7 +141,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 facts: &facts,
                 decision: &decision,
             };
-            proxy(shared, req, upstream, transport.scheme(), &mut entry).await
+            proxy(&rt, req, upstream, transport.scheme(), &mut entry).await
         }
         _ => {
             let req = Req {
@@ -257,7 +261,7 @@ async fn error_response<IO: AsyncRead + AsyncWrite + Unpin + Send>(
 }
 
 async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
-    shared: &Shared,
+    rt: &Arc<Runtime>,
     req: Req<'_, '_, IO>,
     upstream: &str,
     scheme: &'static str,
@@ -301,7 +305,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         let pump = conn.pump_body(head.framing, &tx);
         let send = async {
             send_ran.store(true, Ordering::Relaxed);
-            send_upstream(shared, upstream, upstream_req, body).await
+            send_upstream(rt, upstream, upstream_req, body).await
         };
         tokio::pin!(pump, send);
         let mut pumped: Option<Result<(), ConnError>> = None;

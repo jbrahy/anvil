@@ -12,6 +12,7 @@ anvil-message = { version = "0.1.0", path = "../anvil-message" }
 anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
 anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
 anvil-tls = { version = "0.1.0", path = "../anvil-tls" }
+arc-swap = "1.9.5"
 bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive"] }
 http = "1.5.0"

@@ -71,6 +71,7 @@ dependencies = [
  "anvil-policy",
  "anvil-proxy",
  "anvil-tls",
+ "arc-swap",
  "assert_cmd",
  "bytes",
  "clap",

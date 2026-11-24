@@ -1,0 +1,468 @@
+//! Reload: a new config and certificate store swapped in through `ReloadHandle`, the old
+//! one kept on any error, and a snapshot per request on HTTP/1 and HTTP/2. No test sends a
+//! real signal; `sighup_triggers_reload` drives the loop `anvil run` feeds SIGHUP into.
+//! Certificates are generated at runtime (keys 0600 in temp directories); none is committed.
+
+mod common;
+
+use anvil::{AccessLog, ListenerSpec, ReloadHandle, serve};
+use anvil_policy::Policy;
+use bytes::Bytes;
+use common::*;
+use h2::client::SendRequest;
+use http::Request;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+/// A server whose config file can be rewritten and reloaded. With `tls`, the listener
+/// serves HTTPS with the certificates in `certs` (leaf `a` for a.test, the default).
+struct Srv {
+    addr: SocketAddr,
+    handle: ReloadHandle,
+    path: PathBuf,
+    certs: PathBuf,
+    ca: Ca,
+    tls: bool,
+    _dir: tempfile::TempDir,
+}
+
+/// Adds `tls = "auto"` to the listener and a `[tls]` section in front.
+fn tlsify(cfg: &str, certs: &std::path::Path) -> String {
+    format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
+        certs.display(),
+        cfg.replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+    )
+}
+
+/// One listener `http` answering every request with 200 `body`. `top` goes in front
+/// (tables such as `[global.limits]` or `[upstreams.x]`).
+fn respond(top: &str, body: &str) -> String {
+    format!(
+        r#"{top}
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+
+[[listeners.rules]]
+then = [{{ respond = {{ status = 200, body = "{body}" }} }}]
+"#
+    )
+}
+
+/// Listener `http` proxying to upstream `app` at `up` with `timeout`, and a response op
+/// setting `X-Cfg: <tag>`.
+fn proxied(up: SocketAddr, timeout: &str, tag: &str) -> String {
+    format!(
+        r#"
+[upstreams.app]
+servers = ["{up}"]
+timeout = "{timeout}"
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+
+[[listeners.response]]
+set_header = {{ name = "X-Cfg", value = "{tag}" }}
+"#
+    )
+}
+
+impl Srv {
+    async fn start(cfg: &str, tls: bool) -> Srv {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = dir.path().join("certs");
+        let ca = Ca::new();
+        ca.write_leaf(&certs, "a", &["a.test"]);
+        let path = dir.path().join("anvil.toml");
+        let cfg = if tls {
+            tlsify(cfg, &certs)
+        } else {
+            cfg.to_owned()
+        };
+        std::fs::write(&path, cfg).unwrap();
+        let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+        let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+        let resolver = tls.then(|| {
+            let (store, skipped) = anvil_tls::CertStore::load(&certs, Some("a")).unwrap();
+            assert!(skipped.is_empty(), "{skipped:?}");
+            Arc::new(anvil_tls::SniResolver::new(&store))
+        });
+        let handle = ReloadHandle::new(&loaded, policy, resolver.clone());
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let listeners = vec![ListenerSpec {
+            name: "http".into(),
+            socket,
+            tls: resolver.map(anvil_tls::server_config),
+        }];
+        let access = AccessLog::new(Box::new(LogBuf::default()));
+        tokio::spawn(serve(handle.clone(), listeners, access));
+        Srv {
+            addr,
+            handle,
+            path,
+            certs,
+            ca,
+            tls,
+            _dir: dir,
+        }
+    }
+
+    /// Writes `cfg` (made TLS like the start config) to the config file.
+    fn write(&self, cfg: &str) {
+        let cfg = if self.tls {
+            tlsify(cfg, &self.certs)
+        } else {
+            cfg.to_owned()
+        };
+        std::fs::write(&self.path, cfg).unwrap();
+    }
+
+    async fn reload(&self, cfg: &str) -> Result<(), Vec<String>> {
+        self.write(cfg);
+        self.handle.reload().await
+    }
+
+    /// GET `path` with Host a.test on a new HTTP/1.1 connection (TLS with SNI a.test when
+    /// the server is TLS).
+    async fn get(&self, path: &str) -> Response {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: a.test\r\n\r\n");
+        if self.tls {
+            let mut c = tls_connect(self.addr, self.ca.client_config(&[b"http/1.1"]), "a.test")
+                .await
+                .unwrap();
+            c.stream.write_all(req.as_bytes()).await.unwrap();
+            read_response(&mut c, false).await.expect("a response")
+        } else {
+            let mut c = Reader::new(tokio::net::TcpStream::connect(self.addr).await.unwrap());
+            c.stream.write_all(req.as_bytes()).await.unwrap();
+            read_response(&mut c, false).await.expect("a response")
+        }
+    }
+
+    async fn body(&self) -> String {
+        String::from_utf8(self.get("/").await.body).unwrap()
+    }
+
+    /// An h2 client connection with SNI a.test.
+    async fn h2(&self) -> SendRequest<Bytes> {
+        let c = tls_connect(self.addr, self.ca.client_config(&[b"h2"]), "a.test")
+            .await
+            .unwrap();
+        let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+        tokio::spawn(conn);
+        send
+    }
+}
+
+/// One HTTP/2 GET: status, `x-cfg` and the body.
+async fn h2_get(send: &SendRequest<Bytes>, path: &str) -> (u16, Option<String>, Vec<u8>) {
+    let req = Request::get(format!("https://a.test{path}"))
+        .body(())
+        .unwrap();
+    let mut send = send.clone().ready().await.unwrap();
+    let (resp, _) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    let (parts, mut body) = resp.into_parts();
+    let mut data = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.unwrap() {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    let tag = parts
+        .headers
+        .get("x-cfg")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (parts.status.as_u16(), tag, data)
+}
+
+/// Regression caught: the reload compiles the new config but never stores the new
+/// runtime, so the old respond body keeps being served (proved by skipping the store).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_swaps_routing() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    assert_eq!(s.body().await, "one");
+    s.reload(&respond("", "two")).await.unwrap();
+    assert_eq!(s.body().await, "two");
+}
+
+/// Regression caught: a reload that applies one half before the other half failed (the
+/// certificate store swapped although the config did not compile, or the config stored
+/// although the default certificate failed). Proved by swapping the store before the
+/// config errors are checked, and by storing the runtime before the certificate load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_reload_keeps_old() {
+    let s = Srv::start(&respond("", "one"), true).await;
+    assert_eq!(s.body().await, "one");
+    let b_client = s.ca.client_config(&[b"http/1.1"]);
+
+    // Bad TOML.
+    std::fs::write(&s.path, "listeners = [").unwrap();
+    let errs = s.handle.reload().await.unwrap_err();
+    assert!(!errs.is_empty());
+    assert_eq!(s.body().await, "one");
+
+    // An unknown upstream, with a new certificate for b.test on disk: neither is applied.
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    let bad = respond("[sites.x]\nupstream = \"nope\"", "two");
+    let errs = s.reload(&bad).await.unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("nope")), "{errs:?}");
+    assert_eq!(s.body().await, "one");
+    assert!(
+        tls_connect(s.addr, b_client.clone(), "b.test")
+            .await
+            .is_err(),
+        "the certificate store was swapped by a reload that failed"
+    );
+
+    // A broken default certificate with a valid new config: the config is not applied.
+    std::fs::write(s.certs.join("a").join("fullchain.pem"), "not a certificate").unwrap();
+    let errs = s.reload(&respond("", "two")).await.unwrap_err();
+    assert!(!errs.is_empty());
+    assert_eq!(s.body().await, "one", "the old store still serves a.test");
+    assert!(
+        tls_connect(s.addr, b_client.clone(), "b.test")
+            .await
+            .is_err()
+    );
+
+    // Positive control: the same config with the certificate fixed applies both.
+    s.ca.write_leaf(&s.certs, "a", &["a.test"]);
+    s.reload(&respond("", "two")).await.unwrap();
+    assert_eq!(s.body().await, "two");
+    assert!(tls_connect(s.addr, b_client, "b.test").await.is_ok());
+}
+
+/// Regression caught: listener changes (a bind, a name, TLS on or off) are applied or
+/// ignored instead of refused, so the new respond body is served (proved by dropping the
+/// listener comparison).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_change_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let two = respond("", "two");
+    for changed in [
+        two.replace("127.0.0.1:0", "127.0.0.1:1"),
+        two.replace("name = \"http\"", "name = \"other\""),
+        tlsify(&two, &s.certs),
+    ] {
+        std::fs::write(&s.path, &changed).unwrap();
+        let errs = s.handle.reload().await.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("listener") && e.contains("restart")),
+            "{errs:?}"
+        );
+        assert_eq!(s.body().await, "one");
+    }
+}
+
+/// Regression caught: a `[global.limits]` change is applied or ignored instead of refused
+/// (proved by dropping the limits comparison). The comparison is by value: limits written
+/// out but equal to the running ones reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_change_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let errs = s
+        .reload(&respond("[global.limits]\nmax_headers = 50", "two"))
+        .await
+        .unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("limits") && e.contains("restart")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "one");
+    s.reload(&respond("[global.limits]\nmax_headers = 100", "two"))
+        .await
+        .unwrap();
+    assert_eq!(s.body().await, "two");
+}
+
+/// A slow upstream: the head after 400ms, half the body, then the rest after 700ms.
+async fn slow_upstream() -> Upstream {
+    upstream(|_| {
+        vec![
+            Step::Sleep(Duration::from_millis(400)),
+            Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".to_vec()),
+            Step::Sleep(Duration::from_millis(700)),
+            Step::Write(b"world".to_vec()),
+        ]
+    })
+    .await
+}
+
+/// Regression caught: part of a request in flight reads the new snapshot. The new config
+/// shortens the upstream timeout to 200ms, below the 700ms gap in the body, so a request
+/// that looks up its body gap (or anything else) again after the reload is cut off.
+/// Proved by loading the runtime a second time in `send_upstream`: the HTTP/1 body is cut
+/// short and the HTTP/2 stream is reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_request_keeps_old_snapshot() {
+    // HTTP/1.
+    let up = slow_upstream().await;
+    let s = Srv::start(&proxied(up.addr, "5s", "old"), false).await;
+    let s = Arc::new(s);
+    let req = tokio::spawn({
+        let s = s.clone();
+        async move { s.get("/").await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.reload(&proxied(up.addr, "200ms", "new")).await.unwrap();
+    let r = req.await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"helloworld");
+    assert_eq!(r.header("x-cfg").as_deref(), Some("old"));
+    // A new request uses the new snapshot.
+    let up2 = upstream(|_| ok("x")).await;
+    s.reload(&proxied(up2.addr, "200ms", "new")).await.unwrap();
+    assert_eq!(s.get("/").await.header("x-cfg").as_deref(), Some("new"));
+
+    // HTTP/2: the response body outlives the stream handler.
+    let up = slow_upstream().await;
+    let s = Srv::start(&proxied(up.addr, "5s", "old"), true).await;
+    let send = s.h2().await;
+    let req = tokio::spawn(async move { h2_get(&send, "/").await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.reload(&proxied(up.addr, "200ms", "new")).await.unwrap();
+    let (status, tag, body) = req.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"helloworld");
+    assert_eq!(tag.as_deref(), Some("old"));
+}
+
+/// Regression caught: the snapshot is taken once per connection instead of once per
+/// request, so a keep-alive HTTP/1 connection or an HTTP/2 connection keeps the old
+/// config. Proved by loading it above the HTTP/1 request loop, and separately once per
+/// HTTP/2 connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_request_uses_new_snapshot() {
+    // HTTP/1 keep-alive.
+    let s = Srv::start(&respond("", "one"), false).await;
+    let mut c = Reader::new(tokio::net::TcpStream::connect(s.addr).await.unwrap());
+    let req = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    c.stream.write_all(req).await.unwrap();
+    assert_eq!(read_response(&mut c, false).await.unwrap().body, b"one");
+    s.reload(&respond("", "two")).await.unwrap();
+    c.stream.write_all(req).await.unwrap();
+    assert_eq!(read_response(&mut c, false).await.unwrap().body, b"two");
+
+    // HTTP/2, same connection.
+    let s = Srv::start(&respond("", "one"), true).await;
+    let send = s.h2().await;
+    assert_eq!(h2_get(&send, "/").await.2, b"one");
+    s.reload(&respond("", "two")).await.unwrap();
+    assert_eq!(h2_get(&send, "/").await.2, b"two");
+}
+
+/// Regression caught: a reload re-reads the config but not the certificate store, so a
+/// certificate added to `cert_dir` is not served (proved by skipping the swap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_swaps_certificates() {
+    let s = Srv::start(&respond("", "one"), true).await;
+    let client = s.ca.client_config(&[b"http/1.1"]);
+    // Only a.test's certificate: a client verifying b.test refuses it.
+    assert!(tls_connect(s.addr, client.clone(), "b.test").await.is_err());
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    s.reload(&respond("", "one")).await.unwrap();
+    let mut c = tls_connect(s.addr, client, "b.test").await.unwrap();
+    c.stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: b.test\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"one");
+}
+
+/// Probes `path` every 100ms against `up`.
+fn checked(up: SocketAddr, path: &str) -> String {
+    format!(
+        r#"
+[upstreams.app]
+servers = ["{up}"]
+health = {{ path = "{path}", interval = "100ms", timeout = "50ms" }}
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+"#
+    )
+}
+
+/// Regression caught: the old runtime stays referenced after a reload, so its health
+/// checks keep probing (proved by leaking an `Arc` of the old runtime in `reload`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_restarts_health_checks() {
+    let up = upstream(|_| ok("")).await;
+    let count = |path: &str| {
+        let line = format!("GET {path} HTTP/1.1");
+        up.seen()
+            .iter()
+            .filter(|r| r.request_line() == line)
+            .count()
+    };
+    let s = Srv::start(&checked(up.addr, "/a"), false).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(count("/a") >= 2, "the first checks run");
+    s.reload(&checked(up.addr, "/b")).await.unwrap();
+    // Let a probe already on the wire land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let a = count("/a");
+    let b = count("/b");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(count("/a"), a, "the old checks still run");
+    assert!(count("/b") >= b + 3, "the new checks run");
+}
+
+/// Regression caught: the reload loop that `anvil run` feeds SIGHUP into ignores its
+/// trigger or does not report the outcome (proved by a loop that never reloads). The
+/// loop is driven by a channel here; `run` passes `SignalKind::hangup()`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_triggers_reload() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+    let out = LogBuf::default();
+    let mut w = out.clone();
+    let reloads = anvil::reload_on(&s.handle, async || rx.recv().await, &mut w);
+    let wait_for = async |text: &str| {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !out.text().contains(text) {
+            assert!(tokio::time::Instant::now() < deadline, "{}", out.text());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let test = async {
+        s.write(&respond("", "two"));
+        tx.send(()).await.unwrap();
+        wait_for("anvil: reloaded").await;
+        assert_eq!(s.body().await, "two");
+        std::fs::write(&s.path, "listeners = [").unwrap();
+        tx.send(()).await.unwrap();
+        wait_for("anvil: reload failed").await;
+        assert_eq!(s.body().await, "two");
+    };
+    tokio::select! {
+        _ = reloads => panic!("the reload loop ended"),
+        _ = test => {}
+    }
+}
