@@ -754,3 +754,24 @@ fn limits_upper_bounds_rejected() {
     let ok = "[global.limits]\nmax_headers = 1000\nmax_header_bytes = 1048576\nmax_connections = 1000000\nmax_connections_per_ip = 1000000\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
     assert!(compile(ok, &[]).is_ok());
 }
+
+/// The config parser already refuses `"0s"`; compile refuses a zero grace that reaches it
+/// some other way. `body_min_rate = 0` (disabled) is valid.
+#[test]
+fn body_rate_grace_zero_rejected_and_min_rate_zero_allowed() {
+    let src = "[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    let mut loaded = LoadedConfig {
+        config: parse_str(src, Path::new("t.toml")).unwrap(),
+        config_path: PathBuf::from("t.toml"),
+        data: DataSet::default(),
+    };
+    loaded.config.global.limits.body_min_rate = 0;
+    assert!(Policy::compile(&loaded).is_ok());
+    loaded.config.global.limits.body_rate_grace = anvil_config::Duration(std::time::Duration::ZERO);
+    let errs = Policy::compile(&loaded).err().unwrap();
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("body_rate_grace must not be 0")),
+        "{errs:?}"
+    );
+}

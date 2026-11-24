@@ -62,12 +62,14 @@ pub(crate) async fn handle_conn(
                     entry.status = Some(status.as_u16());
                 }
                 shared.log.record(entry, start);
+                conn.close().await;
                 return;
             }
         };
         let start = Instant::now();
         let close = request(&shared, &listener, &mut conn, &head, peer, start).await;
         if close {
+            conn.close().await;
             return;
         }
     }
@@ -339,6 +341,11 @@ async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut En
             if let Some(Err(ConnError::Reject(r))) = pump {
                 fail(entry, Term::BadRequest);
                 return error_response(conn, r.status, decision, facts, entry).await;
+            }
+            if let Some(Err(ConnError::BodyTooSlow)) = pump {
+                fail(entry, Term::Timeout);
+                return error_response(conn, StatusCode::REQUEST_TIMEOUT, decision, facts, entry)
+                    .await;
             }
             fail(entry, Term::ClientAbort);
             return true;

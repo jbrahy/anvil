@@ -18,6 +18,9 @@ use crate::head::{BodyFraming, HeadError, HeadLimits, RequestHead, parse_head};
 use crate::response::{LAST_CHUNK, ResponseFraming, encode_chunk, encode_head};
 
 const READ_CHUNK: usize = 16 * 1024;
+/// Lingering close: stop discarding client bytes after this long or this many bytes.
+const LINGER_TIME: Duration = Duration::from_secs(2);
+const LINGER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConnLimits {
@@ -25,6 +28,10 @@ pub struct ConnLimits {
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     pub body_timeout: Duration,
+    /// Minimum average body rate in bytes per second; 0 disables the rule.
+    pub body_min_rate: u64,
+    /// How long a body may run before `body_min_rate` is enforced.
+    pub body_rate_grace: Duration,
 }
 
 #[derive(Debug)]
@@ -33,6 +40,9 @@ pub enum ConnError {
     /// Bytes arrived but the head did not finish: the caller answers 408.
     HeaderTimeout,
     BodyTimeout,
+    /// The body arrived slower than `body_min_rate` after the grace period: the caller
+    /// answers 408.
+    BodyTooSlow,
     /// The body receiver was dropped; the connection must close.
     BodyAbandoned,
     /// The response body disagreed with its framing or failed; the connection must close.
@@ -46,6 +56,7 @@ impl fmt::Display for ConnError {
             Self::Reject(r) => write!(f, "request rejected: {}", r.reason),
             Self::HeaderTimeout => f.write_str("request head timed out"),
             Self::BodyTimeout => f.write_str("body transfer timed out"),
+            Self::BodyTooSlow => f.write_str("body below the minimum rate"),
             Self::BodyAbandoned => f.write_str("request body abandoned"),
             Self::UpstreamBody => f.write_str("response body invalid"),
             Self::Io(e) => write!(f, "io error: {e}"),
@@ -67,6 +78,8 @@ pub struct H1Conn<IO> {
     buf: BytesMut,
     limits: ConnLimits,
     parse_attempts: u64,
+    /// The client closed its write side: nothing more can arrive.
+    peer_eof: bool,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
@@ -76,6 +89,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
             buf: BytesMut::new(),
             limits,
             parse_attempts: 0,
+            peer_eof: false,
         }
     }
 
@@ -123,6 +137,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
                 },
             };
             if n == 0 {
+                self.peer_eof = true;
                 return if before == 0 {
                     Ok(None)
                 } else {
@@ -167,13 +182,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     }
 
     async fn pump_inner(&mut self, framing: BodyFraming, tx: &BodySender) -> Result<(), ConnError> {
+        let mut rate = RateClock::new(self.limits.body_min_rate, self.limits.body_rate_grace);
         match framing {
             BodyFraming::None => Ok(()),
             BodyFraming::Length(len) => {
                 let mut remaining = len;
                 while remaining > 0 {
                     if self.buf.is_empty() {
-                        self.fill(tx).await?;
+                        self.fill(tx, &mut rate).await?;
                     }
                     let take = self
                         .buf
@@ -181,9 +197,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
                         .min(usize::try_from(remaining).unwrap_or(usize::MAX));
                     let data = self.buf.split_to(take).freeze();
                     remaining -= take as u64;
-                    tx.send_data(data)
-                        .await
-                        .map_err(|_| ConnError::BodyAbandoned)?;
+                    rate.send(tx, data).await?;
                 }
                 Ok(())
             }
@@ -191,11 +205,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
                 let mut decoder = ChunkedDecoder::new(self.limits.head.max_body);
                 loop {
                     match decoder.decode(&mut self.buf).map_err(ConnError::Reject)? {
-                        Chunk::Data(data) => tx
-                            .send_data(data)
-                            .await
-                            .map_err(|_| ConnError::BodyAbandoned)?,
-                        Chunk::NeedMore => self.fill(tx).await?,
+                        Chunk::Data(data) => rate.send(tx, data).await?,
+                        Chunk::NeedMore => self.fill(tx, &mut rate).await?,
                         Chunk::End => return Ok(()),
                     }
                 }
@@ -203,21 +214,54 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         }
     }
 
-    /// One bounded read of body bytes; stops early if the receiver is dropped.
-    async fn fill(&mut self, tx: &BodySender) -> Result<(), ConnError> {
+    /// One bounded read of body bytes; stops early if the receiver is dropped. The read also
+    /// ends when the client would fall below the minimum rate if it sent nothing more.
+    async fn fill(&mut self, tx: &BodySender, rate: &mut RateClock) -> Result<(), ConnError> {
         self.buf.reserve(READ_CHUNK);
         let read = self.io.read_buf(&mut self.buf);
+        let stall_at = Instant::now() + self.limits.body_timeout;
+        let (deadline, rate_bound) = match rate.deadline() {
+            Some(d) if d < stall_at => (d, true),
+            _ => (stall_at, false),
+        };
         let n = tokio::select! {
             () = tx.closed() => return Err(ConnError::BodyAbandoned),
-            r = timeout(self.limits.body_timeout, read) => match r {
+            r = timeout_at(deadline, read) => match r {
                 Ok(r) => r?,
+                Err(_) if rate_bound => return Err(ConnError::BodyTooSlow),
                 Err(_) => return Err(ConnError::BodyTimeout),
             },
         };
         if n == 0 {
+            self.peer_eof = true;
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
+        rate.received += n as u64;
         Ok(())
+    }
+
+    /// Ends the connection so a response already written is not lost. Unread client bytes
+    /// make the kernel answer our close with a reset, which can destroy the response in
+    /// flight. So the write side is half-closed first (`shutdown`: a TCP FIN, or a TLS
+    /// close_notify then FIN), then client bytes are read and discarded for at most 2s or
+    /// 256 KiB, and only then is the connection dropped.
+    pub async fn close(mut self) {
+        let _ = timeout(LINGER_TIME, self.io.shutdown()).await;
+        if self.peer_eof {
+            return;
+        }
+        let mut left = LINGER_BYTES.saturating_sub(self.buf.len());
+        let io = &mut self.io;
+        let drain = async {
+            let mut sink = [0u8; READ_CHUNK];
+            while left > 0 {
+                match io.read(&mut sink).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => left = left.saturating_sub(n),
+                }
+            }
+        };
+        let _ = timeout(LINGER_TIME, drain).await;
     }
 
     /// Streams the response, flushing after each frame. Returns body bytes written. For
@@ -322,5 +366,49 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
             Ok(r) => Ok(r?),
             Err(_) => Err(ConnError::BodyTimeout),
         }
+    }
+}
+
+/// Tracks the minimum-rate rule for one body. Time spent handing data to a slow receiver is
+/// not the client's, so it is excluded from the elapsed time.
+struct RateClock {
+    min_rate: u64,
+    grace: Duration,
+    start: Instant,
+    blocked: Duration,
+    received: u64,
+}
+
+impl RateClock {
+    fn new(min_rate: u64, grace: Duration) -> Self {
+        Self {
+            min_rate,
+            grace,
+            start: Instant::now(),
+            blocked: Duration::ZERO,
+            received: 0,
+        }
+    }
+
+    /// The instant at which the client, sending nothing more, is below the minimum rate
+    /// (never before the grace period ends). `None` when the rule is off.
+    fn deadline(&self) -> Option<Instant> {
+        if self.min_rate == 0 {
+            return None;
+        }
+        let earned = Duration::try_from_secs_f64(self.received as f64 / self.min_rate as f64)
+            .unwrap_or(Duration::MAX);
+        let after = self.grace.max(earned);
+        self.start.checked_add(self.blocked)?.checked_add(after)
+    }
+
+    async fn send(&mut self, tx: &BodySender, data: Bytes) -> Result<(), ConnError> {
+        let t = Instant::now();
+        let r = tx
+            .send_data(data)
+            .await
+            .map_err(|_| ConnError::BodyAbandoned);
+        self.blocked += t.elapsed();
+        r
     }
 }

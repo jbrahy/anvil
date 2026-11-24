@@ -70,7 +70,11 @@ pub fn encode_head(
         }
         ResponseFraming::Chunked => out.put_slice(b"Transfer-Encoding: chunked\r\n"),
         ResponseFraming::Empty => {
-            if let Some(n) = content_length {
+            // RFC 9110 8.6: no Content-Length on 1xx or 204.
+            if let Some(n) = content_length
+                && !status.is_informational()
+                && status != StatusCode::NO_CONTENT
+            {
                 out.put_slice(format!("Content-Length: {n}\r\n").as_bytes());
             }
         }

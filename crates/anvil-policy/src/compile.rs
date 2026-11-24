@@ -276,6 +276,7 @@ impl Compiler<'_> {
         let l = &cfg.global.limits;
         let zero = |name: &str, bad: bool| bad.then(|| format!("{name} must not be 0"));
         let mut msgs: Vec<String> = [
+            zero("body_rate_grace", l.body_rate_grace.0.is_zero()),
             zero("max_body", l.max_body == 0),
             zero("max_headers", l.max_headers == 0),
             zero("max_connections", l.max_connections == 0),

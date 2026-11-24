@@ -42,6 +42,8 @@ pub async fn serve(
         header_timeout: limits.header_timeout.0,
         idle_timeout: limits.idle_timeout.0,
         body_timeout: limits.body_timeout.0,
+        body_min_rate: limits.body_min_rate,
+        body_rate_grace: limits.body_rate_grace.0,
     };
     let body_gap: BTreeMap<String, Duration> = policy
         .upstreams()

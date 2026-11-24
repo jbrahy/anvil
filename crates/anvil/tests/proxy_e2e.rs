@@ -652,3 +652,87 @@ default_site = "app"
             r#"listener "web": tls listeners arrive in plan 1c"#,
         ));
 }
+
+/// Regression caught: closing with unread client bytes and no half-close/drain, so the
+/// kernel resets the connection and the 403 is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lingering_close_delivers_response_with_unread_body() {
+    const BODY: usize = 2 * 1024 * 1024;
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    let head =
+        format!("POST /admin HTTP/1.1\r\nHost: example.test\r\nContent-Length: {BODY}\r\n\r\n");
+    c.stream.write_all(head.as_bytes()).await.unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    c.stream.write_all(&chunk).await.unwrap();
+    // Let the server answer and close while request bytes are still unread (or still to
+    // come): a close without the half-close and drain resets the connection here.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The client sends every byte before it reads. The server stops draining after 256 KiB,
+    // so late writes may fail; that must not cost the client the response.
+    let _ = tokio::time::timeout(WAIT, async {
+        for _ in 0..BODY / chunk.len() {
+            if c.stream.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    let resp = read_response(&mut c, false)
+        .await
+        .expect("the 403 must survive unread request bytes");
+    assert_eq!(resp.status, 403);
+    assert_eq!(resp.header("connection").unwrap(), "close");
+}
+
+/// Regression caught: the minimum rate is never checked (the 10 bytes per second client
+/// would be held until `body_timeout`, 30s, and get no 408).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_body_below_min_rate_408() {
+    let up = upstream(|_| ok("hello")).await;
+    let global = "[global.limits]\nbody_min_rate = 1024\nbody_rate_grace = \"1s\"\n";
+    let anvil = start(&config(up.addr, "5s", global, "")).await;
+    let std = std::net::TcpStream::connect(anvil.addr).unwrap();
+    std.set_nonblocking(true).unwrap();
+    let writer_half = tokio::net::TcpStream::from_std(std.try_clone().unwrap()).unwrap();
+    let mut c = Reader::new(tokio::net::TcpStream::from_std(std).unwrap());
+    let t = Instant::now();
+    // Trickles 10 bytes per second against a body that promises 1000.
+    let writer = tokio::spawn(async move {
+        let mut w = writer_half;
+        let head = b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1000\r\n\r\n";
+        if w.write_all(head).await.is_err() {
+            return;
+        }
+        while w.write_all(b"0123456789").await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let resp = read_response(&mut c, false).await.expect("a 408");
+    writer.abort();
+    assert_eq!(resp.status, 408);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["status"], 408);
+    assert_eq!(line["term"], "timeout");
+}
+
+/// Regression caught: a rate rule that cuts off a large upload at a normal rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_body_at_normal_rate_completes() {
+    const BODY: usize = 8 * 1024 * 1024;
+    let up = upstream(|_| ok("done")).await;
+    let global = "[global.limits]\nmax_body = 16777216\n";
+    let anvil = start(&config(up.addr, "10s", global, "")).await;
+    let mut c = anvil.connect().await;
+    let head = format!("POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: {BODY}\r\n\r\n");
+    c.stream.write_all(head.as_bytes()).await.unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..BODY / chunk.len() {
+        c.stream.write_all(&chunk).await.unwrap();
+    }
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(up.seen()[0].body.len(), BODY);
+}

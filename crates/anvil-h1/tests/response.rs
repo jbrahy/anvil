@@ -139,3 +139,38 @@ fn chunk_encoding() {
     encode_chunk(b"", &mut out);
     assert!(out.is_empty());
 }
+
+/// Regression caught: `Empty` framing echoing a Content-Length on 1xx/204 (RFC 9110 8.6).
+#[test]
+fn empty_framing_204_drops_content_length() {
+    for status in [StatusCode::NO_CONTENT, StatusCode::CONTINUE] {
+        let mut out = BytesMut::new();
+        encode_head(
+            status,
+            &HeaderMap::new(),
+            ResponseFraming::Empty,
+            Some(5),
+            false,
+            &mut out,
+        );
+        let text = String::from_utf8(out.to_vec()).unwrap();
+        assert!(
+            !text.to_ascii_lowercase().contains("content-length"),
+            "{text}"
+        );
+    }
+    let mut out = BytesMut::new();
+    encode_head(
+        StatusCode::OK,
+        &HeaderMap::new(),
+        ResponseFraming::Empty,
+        Some(5),
+        false,
+        &mut out,
+    );
+    assert!(
+        String::from_utf8(out.to_vec())
+            .unwrap()
+            .contains("Content-Length: 5\r\n")
+    );
+}

@@ -103,6 +103,8 @@ fn limits_default_values() {
     assert_eq!(l.header_timeout, s(5));
     assert_eq!(l.idle_timeout, s(15));
     assert_eq!(l.body_timeout, s(30));
+    assert_eq!(l.body_min_rate, 1024);
+    assert_eq!(l.body_rate_grace, s(10));
     assert_eq!(l.max_body, 10_485_760);
     assert_eq!(l.max_header_bytes, 16_384);
     assert_eq!(l.max_headers, 100);

@@ -15,6 +15,8 @@ fn limits() -> ConnLimits {
         header_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(15),
         body_timeout: Duration::from_secs(30),
+        body_min_rate: 0,
+        body_rate_grace: Duration::from_secs(10),
     }
 }
 
@@ -362,4 +364,123 @@ async fn cancelled_pump_leaves_body_open_while_sender_is_held() {
     drop(tx);
     assert!(rx.frame().await.unwrap().is_err());
     drop(client);
+}
+
+/// Regression caught: `close` dropping the connection at once (no half-close) or half-closing
+/// without ever reading again. The peer must see EOF while its own writes still succeed.
+#[tokio::test(start_paused = true)]
+async fn close_half_closes_then_drains() {
+    let (mut client, conn) = pair(limits());
+    let closer = tokio::spawn(conn.close());
+    let mut b = [0u8; 8];
+    assert_eq!(client.read(&mut b).await.unwrap(), 0, "peer sees EOF");
+    client.write_all(b"late bytes").await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        !closer.is_finished(),
+        "close keeps draining until the peer ends"
+    );
+    client.shutdown().await.unwrap();
+    closer.await.unwrap();
+}
+
+/// Regression caught: an unbounded drain, which lets a peer that never stops writing hold
+/// the connection open forever.
+#[tokio::test(start_paused = true)]
+async fn close_drain_is_bounded() {
+    let (mut client, conn) = pair(limits());
+    let writer = tokio::spawn(async move {
+        loop {
+            if client.write_all(&[0u8; 512]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let t = tokio::time::Instant::now();
+    conn.close().await;
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_millis(1900) && took <= Duration::from_millis(2500),
+        "{took:?}"
+    );
+    writer.await.unwrap();
+}
+
+/// Regression caught: no byte bound on the drain.
+#[tokio::test(start_paused = true)]
+async fn close_drain_stops_at_256_kib() {
+    let (mut client, conn) = pair(limits());
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0u8; 16 * 1024];
+        let mut sent = 0usize;
+        while client.write_all(&chunk).await.is_ok() {
+            sent += chunk.len();
+        }
+        sent
+    });
+    let t = tokio::time::Instant::now();
+    conn.close().await;
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    let sent = writer.await.unwrap();
+    assert!(
+        (256 * 1024..=256 * 1024 + 128 * 1024).contains(&sent),
+        "{sent}"
+    );
+}
+
+/// Regression caught: the rate is never checked, so a client at 10 bytes per second is
+/// held until `body_timeout` per read.
+#[tokio::test(start_paused = true)]
+async fn slow_body_below_min_rate_is_cut() {
+    let mut l = limits();
+    l.body_min_rate = 1024;
+    l.body_rate_grace = Duration::from_secs(1);
+    let (mut client, mut conn) = pair(l);
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 100\r\n\r\n")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, _rx) = body_channel();
+    let trickle = tokio::spawn(async move {
+        loop {
+            if client.write_all(b"0123456789").await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let t = tokio::time::Instant::now();
+    let r = conn.pump_body(head.framing, &tx).await;
+    assert!(matches!(r, Err(ConnError::BodyTooSlow)), "{r:?}");
+    assert!(t.elapsed() <= Duration::from_secs(2), "{:?}", t.elapsed());
+    trickle.abort();
+}
+
+/// Regression caught: a rate rule that also cuts a fast client (or counts time spent
+/// waiting on the receiver).
+#[tokio::test(start_paused = true)]
+async fn fast_body_passes_min_rate() {
+    let mut l = limits();
+    l.body_min_rate = 1024;
+    l.body_rate_grace = Duration::from_secs(1);
+    let (mut client, mut conn) = pair(l);
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 20480\r\n\r\n")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, rx) = body_channel();
+    let writer = tokio::spawn(async move {
+        for _ in 0..20 {
+            client.write_all(&[7u8; 1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        client
+    });
+    let (r, got) = tokio::join!(conn.pump_body(head.framing, &tx), rx.collect());
+    r.unwrap();
+    assert_eq!(got.unwrap().to_bytes().len(), 20480);
+    drop(writer.await.unwrap());
 }
