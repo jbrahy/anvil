@@ -243,10 +243,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     /// Ends the connection so a response already written is not lost. Unread client bytes
     /// make the kernel answer our close with a reset, which can destroy the response in
     /// flight. So the write side is half-closed first (`shutdown`: a TCP FIN, or a TLS
-    /// close_notify then FIN), then client bytes are read and discarded for at most 2s or
-    /// 256 KiB, and only then is the connection dropped.
+    /// close_notify then FIN), then client bytes are read and discarded, and only then is
+    /// the connection dropped. The whole close, shutdown included, is bounded by 2s and
+    /// the drain by 256 KiB.
     pub async fn close(mut self) {
-        let _ = timeout(LINGER_TIME, self.io.shutdown()).await;
+        let deadline = Instant::now() + LINGER_TIME;
+        let _ = timeout_at(deadline, self.io.shutdown()).await;
         if self.peer_eof {
             return;
         }
@@ -261,7 +263,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
                 }
             }
         };
-        let _ = timeout(LINGER_TIME, drain).await;
+        let _ = timeout_at(deadline, drain).await;
     }
 
     /// Streams the response, flushing after each frame. Returns body bytes written. For

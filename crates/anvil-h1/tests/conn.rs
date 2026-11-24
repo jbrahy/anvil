@@ -484,3 +484,52 @@ async fn fast_body_passes_min_rate() {
     assert_eq!(got.unwrap().to_bytes().len(), 20480);
     drop(writer.await.unwrap());
 }
+
+/// Regression caught: `RateClock::deadline` not excluding time spent handing data to a slow
+/// receiver. The 4-frame body channel fills, so the pump blocks in `send_data` for 30s (far
+/// over the 1s grace and over the 11s the bytes received so far would earn). The client then
+/// sends its last chunk, within `body_timeout`. Backpressure is not the client's fault, so
+/// the body must complete instead of ending in `BodyTooSlow`.
+#[tokio::test(start_paused = true)]
+async fn receiver_backpressure_does_not_count_against_rate() {
+    let mut l = limits();
+    l.body_min_rate = 1024;
+    l.body_rate_grace = Duration::from_secs(1);
+    let (mut client, mut conn) = pair(l);
+    const CHUNKS: usize = 12;
+    client
+        .write_all(
+            format!(
+                "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: {}\r\n\r\n",
+                CHUNKS * 1024
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, mut rx) = body_channel();
+    let writer = tokio::spawn(async move {
+        for _ in 0..CHUNKS - 1 {
+            client.write_all(&[1u8; 1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        client.write_all(&[1u8; 1024]).await.unwrap();
+        client
+    });
+    let reader = async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut n = 0;
+        while let Some(f) = rx.frame().await {
+            if let Ok(d) = f.unwrap().into_data() {
+                n += d.len();
+            }
+        }
+        n
+    };
+    let (r, n) = tokio::join!(conn.pump_body(head.framing, &tx), reader);
+    r.unwrap();
+    assert_eq!(n, CHUNKS * 1024);
+    drop(writer.await.unwrap());
+}

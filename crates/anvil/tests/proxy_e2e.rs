@@ -653,37 +653,45 @@ default_site = "app"
         ));
 }
 
-/// Regression caught: closing with unread client bytes and no half-close/drain, so the
-/// kernel resets the connection and the 403 is lost.
+/// Regression caught: closing with unread client bytes and no half-close/drain. The kernel
+/// then answers with a reset (`ConnectionReset` on the client's read) instead of a FIN, and
+/// can destroy the response in flight. The test asserts how the connection ends, not just
+/// that the 403 arrived: a clean EOF, and the client's late write still accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lingering_close_delivers_response_with_unread_body() {
-    const BODY: usize = 2 * 1024 * 1024;
+    use tokio::io::AsyncReadExt;
+    const BODY: usize = 64 * 1024;
     let up = upstream(|_| ok("hello")).await;
     let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
     let mut c = anvil.connect().await;
     let head =
         format!("POST /admin HTTP/1.1\r\nHost: example.test\r\nContent-Length: {BODY}\r\n\r\n");
     c.stream.write_all(head.as_bytes()).await.unwrap();
-    let chunk = vec![b'x'; 64 * 1024];
-    c.stream.write_all(&chunk).await.unwrap();
-    // Let the server answer and close while request bytes are still unread (or still to
-    // come): a close without the half-close and drain resets the connection here.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // The client sends every byte before it reads. The server stops draining after 256 KiB,
-    // so late writes may fail; that must not cost the client the response.
-    let _ = tokio::time::timeout(WAIT, async {
-        for _ in 0..BODY / chunk.len() {
-            if c.stream.write_all(&chunk).await.is_err() {
-                break;
-            }
+    c.stream.write_all(&vec![b'x'; BODY]).await.unwrap();
+    // The client now stops writing. The deny rule never reads the body.
+    let mut got = Vec::new();
+    let mut buf = [0u8; 1024];
+    tokio::time::timeout(WAIT, async {
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.stream.read(&mut buf).await.expect("read the 403 head");
+            assert!(n > 0, "EOF before the 403");
+            got.extend_from_slice(&buf[..n]);
         }
     })
-    .await;
-    let resp = read_response(&mut c, false)
+    .await
+    .expect("403 head");
+    let text = String::from_utf8_lossy(&got).into_owned();
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    // The server is draining, not reset: a further small write is accepted...
+    c.stream.write_all(b"late").await.expect("late write");
+    // ...and the stream ends in a clean EOF, not ConnectionReset.
+    let end = tokio::time::timeout(WAIT, c.stream.read(&mut buf))
         .await
-        .expect("the 403 must survive unread request bytes");
-    assert_eq!(resp.status, 403);
-    assert_eq!(resp.header("connection").unwrap(), "close");
+        .expect("the server must half-close");
+    assert!(
+        matches!(end, Ok(0)),
+        "stream must end in clean EOF: {end:?}"
+    );
 }
 
 /// Regression caught: the minimum rate is never checked (the 10 bytes per second client
