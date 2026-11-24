@@ -1,0 +1,317 @@
+use std::time::Duration;
+
+use anvil_h1::{
+    BodyFraming, ConnError, ConnLimits, H1Conn, HeadLimits, ResponseFraming, body_channel,
+};
+use bytes::Bytes;
+use http::{HeaderMap, Method, StatusCode};
+use http_body::Body;
+use http_body_util::{BodyExt, Full};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+fn limits() -> ConnLimits {
+    ConnLimits {
+        head: HeadLimits::default(),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(15),
+        body_timeout: Duration::from_secs(30),
+    }
+}
+
+fn pair(l: ConnLimits) -> (DuplexStream, H1Conn<DuplexStream>) {
+    let (client, server) = duplex(65536);
+    (client, H1Conn::new(server, l))
+}
+
+async fn read_n(client: &mut DuplexStream, n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    client.read_exact(&mut buf).await.unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+#[tokio::test]
+async fn simple_get() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(head.method, Method::GET);
+    assert_eq!(head.framing, BodyFraming::None);
+    let n = conn
+        .write_response(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            ResponseFraming::Length(2),
+            Some(2),
+            false,
+            Full::new(Bytes::from_static(b"hi")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    let want = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+    assert_eq!(read_n(&mut client, want.len()).await, want);
+}
+
+#[tokio::test]
+async fn pipelined_requests_in_order() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(
+            b"GET /a?1 HTTP/1.1\r\nHost: a.test\r\n\r\nGET /b?2 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let first = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(first.valid.query.as_deref(), Some("1"));
+    conn.write_local(
+        StatusCode::OK,
+        &HeaderMap::new(),
+        Bytes::from_static(b"A"),
+        false,
+    )
+    .await
+    .unwrap();
+    let second = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(second.valid.query.as_deref(), Some("2"));
+    conn.write_local(
+        StatusCode::OK,
+        &HeaderMap::new(),
+        Bytes::from_static(b"B"),
+        false,
+    )
+    .await
+    .unwrap();
+    let want = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nAHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB";
+    assert_eq!(read_n(&mut client, want.len()).await, want);
+}
+
+#[tokio::test]
+async fn length_body_pumped() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nhe")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(head.framing, BodyFraming::Length(5));
+    let (tx, rx) = body_channel();
+    let rx = rx.with_exact_len(5);
+    assert_eq!(rx.size_hint().exact(), Some(5));
+    let writer = async {
+        tokio::task::yield_now().await;
+        client.write_all(b"llo").await.unwrap();
+    };
+    let (pumped, _, collected) =
+        tokio::join!(conn.pump_body(head.framing, tx), writer, rx.collect());
+    pumped.unwrap();
+    assert_eq!(collected.unwrap().to_bytes(), Bytes::from_static(b"hello"));
+}
+
+#[tokio::test]
+async fn chunked_body_pumped_and_next_request_parsed() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /next?z HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(head.framing, BodyFraming::Chunked);
+    let (tx, rx) = body_channel();
+    let (pumped, collected) = tokio::join!(conn.pump_body(head.framing, tx), rx.collect());
+    pumped.unwrap();
+    assert_eq!(collected.unwrap().to_bytes(), Bytes::from_static(b"hello"));
+    let next = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(next.valid.query.as_deref(), Some("z"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_stall_times_out() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nhello")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, mut rx) = body_channel();
+    let (pumped, frames) = tokio::join!(conn.pump_body(head.framing, tx), async {
+        let first = rx.frame().await.unwrap().unwrap().into_data().unwrap();
+        let second = rx.frame().await.unwrap();
+        (first, second)
+    });
+    assert!(matches!(pumped, Err(ConnError::BodyTimeout)));
+    assert_eq!(frames.0, Bytes::from_static(b"hello"));
+    assert!(frames.1.is_err());
+    drop(client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_timeout_returns_none() {
+    let (_client, mut conn) = pair(limits());
+    assert!(conn.next_request().await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn header_timeout_after_partial_head() {
+    let (mut client, mut conn) = pair(limits());
+    client.write_all(b"GET / HT").await.unwrap();
+    assert!(matches!(
+        conn.next_request().await,
+        Err(ConnError::HeaderTimeout)
+    ));
+}
+
+#[tokio::test]
+async fn half_close_after_request_still_writes_response() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    conn.next_request().await.unwrap().unwrap();
+    conn.write_local(
+        StatusCode::OK,
+        &HeaderMap::new(),
+        Bytes::from_static(b"ok"),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+    let want = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    assert_eq!(read_n(&mut client, want.len()).await, want);
+}
+
+#[tokio::test]
+async fn write_response_chunked_streams_frames() {
+    let (mut client, mut conn) = pair(limits());
+    let (tx, body) = body_channel();
+    let task = tokio::spawn(async move {
+        conn.write_response(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            ResponseFraming::Chunked,
+            None,
+            false,
+            body,
+        )
+        .await
+    });
+    tx.send_data(Bytes::from_static(b"ab")).await.unwrap();
+    // The first frame must reach the client before the second is sent.
+    let part = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n";
+    assert_eq!(read_n(&mut client, part.len()).await, part);
+    tx.send_data(Bytes::from_static(b"cde")).await.unwrap();
+    assert_eq!(read_n(&mut client, 8).await, "3\r\ncde\r\n");
+    tx.finish().await;
+    assert_eq!(read_n(&mut client, 5).await, "0\r\n\r\n");
+    assert_eq!(task.await.unwrap().unwrap(), 5);
+}
+
+#[tokio::test]
+async fn length_mismatch_is_upstream_body_error() {
+    for body in [&b"abc"[..], &b"abcdefg"[..]] {
+        let (_client, mut conn) = pair(limits());
+        let r = conn
+            .write_response(
+                StatusCode::OK,
+                &HeaderMap::new(),
+                ResponseFraming::Length(5),
+                Some(5),
+                false,
+                Full::new(Bytes::copy_from_slice(body)),
+            )
+            .await;
+        assert!(matches!(r, Err(ConnError::UpstreamBody)), "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn receiver_dropped_is_body_abandoned() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nhello")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, rx) = body_channel();
+    drop(rx);
+    assert!(matches!(
+        conn.pump_body(head.framing, tx).await,
+        Err(ConnError::BodyAbandoned)
+    ));
+}
+
+#[tokio::test]
+async fn dropped_sender_is_an_error_not_a_clean_end() {
+    let (tx, rx) = body_channel();
+    drop(tx);
+    assert!(rx.collect().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reject_returns_reject_without_reading_further() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"BREW / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    match conn.next_request().await {
+        Err(ConnError::Reject(r)) => assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED),
+        other => panic!("expected reject, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_error_is_empty_and_closes() {
+    let (mut client, mut conn) = pair(limits());
+    conn.write_error(StatusCode::REQUEST_TIMEOUT).await.unwrap();
+    let want = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(read_n(&mut client, want.len()).await, want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trickled_head_reparses_only_on_line_breaks() {
+    let head = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let (mut client, mut conn) = pair(limits());
+    let writer = async {
+        for b in head {
+            client.write_all(&[*b]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (parsed, _) = tokio::join!(conn.next_request(), writer);
+    parsed.unwrap().unwrap();
+    // One parse per CR or LF byte (six), not one per byte (33).
+    assert_eq!(conn.head_parse_attempts(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_head_without_line_breaks_still_gets_431() {
+    let mut l = limits();
+    l.head.max_header_bytes = 64;
+    let (mut client, mut conn) = pair(l);
+    let writer = async {
+        // "GET /" then filler with no CR or LF, one byte per read.
+        client.write_all(b"GET /").await.unwrap();
+        for _ in 0..200 {
+            if client.write_all(b"a").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (res, _) = tokio::join!(conn.next_request(), writer);
+    match res {
+        Err(ConnError::Reject(r)) => {
+            assert_eq!(r.status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        }
+        other => panic!("expected 431, got {other:?}"),
+    }
+    assert_eq!(conn.head_parse_attempts(), 1);
+}
