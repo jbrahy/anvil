@@ -42,6 +42,8 @@ pub enum ProxyError {
     Protocol,
     /// Every server of the upstream is down. Nothing was dialed.
     NoServer,
+    /// The upstream's `max_connections` cap is reached. Nothing was dialed.
+    Limit,
 }
 
 impl std::fmt::Display for ProxyError {
@@ -51,6 +53,7 @@ impl std::fmt::Display for ProxyError {
             ProxyError::Timeout => "upstream timed out",
             ProxyError::Protocol => "upstream protocol error",
             ProxyError::NoServer => "no upstream server is up",
+            ProxyError::Limit => "upstream connection limit reached",
         })
     }
 }
@@ -60,7 +63,9 @@ impl std::error::Error for ProxyError {}
 impl ProxyError {
     pub fn status(&self) -> StatusCode {
         match self {
-            ProxyError::Connect | ProxyError::Protocol => StatusCode::BAD_GATEWAY,
+            ProxyError::Connect | ProxyError::Protocol | ProxyError::Limit => {
+                StatusCode::BAD_GATEWAY
+            }
             ProxyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
             ProxyError::NoServer => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -200,7 +205,7 @@ impl Upstreams {
     }
 }
 
-/// A connect error is `NoServer` when the connector said so, else `Connect`.
+/// A connect error is `NoServer` or `Limit` when the connector said so, else `Connect`.
 fn connect_error(e: &(dyn std::error::Error + 'static)) -> ProxyError {
     let mut cur = Some(e);
     while let Some(err) = cur {

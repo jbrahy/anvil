@@ -165,6 +165,7 @@ pub(crate) fn proxy_term(e: ProxyError) -> Term {
         ProxyError::Timeout => Term::UpstreamTimeout,
         ProxyError::Protocol => Term::UpstreamAbort,
         ProxyError::NoServer => Term::NoServer,
+        ProxyError::Limit => Term::UpstreamLimit,
     }
 }
 

@@ -121,7 +121,7 @@ impl Service<Uri> for UpstreamConnector {
                 .permits
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| "upstream connection limit reached")?;
+                .map_err(|_| ProxyError::Limit)?;
             let name = match &this.tls {
                 None => None,
                 Some((_, Sni::Fixed(n))) => Some(n.clone()),

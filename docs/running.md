@@ -129,13 +129,17 @@ the SNI or a header.
   self-signed certificates. The better answer is an internal CA through `ca_file`.
 - `sni` (default `"host"`) sends the request's Host as the TLS server name, so each Host
   gets its own connections and a connection opened for one Host is never reused for
-  another. A fixed DNS name sends that name for every request and shares one pool. With
+  another. A fixed DNS name sends that name for every request, with one pool key per
+  server. With
   `verify = true` the certificate must cover the SNI name.
 - `ca_file` is a PEM bundle added to the operating system's roots. It has no effect, and
   is an error, with `verify = false`.
 - With `verify = true` and `sni = "host"`, `health.host` is required whenever the upstream
   has a `health` table: a check has no request Host to name the server by, so set
   `health.host` to a name on the certificate. The config is refused without it.
+- The SNI is the client's original Host, not a Host rewritten by a request op.
+- `ca_file` and `[tls] cert_dir` paths resolve against the working directory, while map
+  and list files resolve against the config file's directory.
 - A failed handshake, including a verification failure, is a 502 with term
   `upstream_connect`.
 - With `sni = "host"`, clients choose the Host and so the pool key. Each distinct Host can
@@ -146,7 +150,7 @@ the SNI or a header.
 
 The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
 to 100000, default 1024. Past it a new connection fails at once with 502
-(`upstream_connect`) instead of queueing. Idle pooled connections are closed after 90s,
+(`upstream_limit`) instead of queueing. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
 ### Health checks
@@ -159,16 +163,23 @@ An upstream with a `health` table is checked actively, per server. Options:
 | `interval` | `5s` |
 | `timeout` | `2s` (one check, connect to status line; less than `interval`) |
 | `method` | `"GET"` |
-| `host` | the server address (Host header, and SNI for TLS) |
+| `host` | the server address. Always the probe's Host header. The probe's SNI is `host` only when `tls.sni = "host"`; with a fixed `tls.sni` the probe sends that name, as traffic does |
 | `expect_status` | `"2xx"`; a comma list of codes or `Nxx` classes, for example `"200,204"` or `"2xx,3xx"` |
 | `rise` | `2` consecutive successes bring a down server up |
 | `fall` | `3` consecutive failures take an up server down |
 
 Servers start up, so a fresh start or a reload serves at once. Passive checking applies
-with or without an active check: 3 consecutive connect failures mark a server down. With
-an active check, a down server comes back on an active success; without one, it comes back
-after 10s. Anvil never tries a down server. When every server of the chosen upstream is
+with or without an active check: 3 consecutive TCP connect failures (or connect timeouts)
+mark a server down; TLS failures and DNS failures do not count. With an active check, a
+server marked down passively comes back on one active success, while one marked down by
+`fall` active failures needs `rise` active successes; without an active check, it comes
+back after 10s. Anvil never tries a down server. When every server of the chosen upstream is
 down, the client gets an immediate 503 and the log term is `no_server`.
+
+Validation limits (the config is refused outside them): `rise` and `fall` from 1 to 100;
+`interval` at least 100ms; `timeout` above 0 and below `interval`; `method` upper-case
+letters only; `host` a host name or IP address with an optional port; at most 1000
+servers per upstream; `max_connections` from 1 to 100000.
 
 ### Round-robin
 
@@ -197,8 +208,9 @@ running config` followed by every error.
   TLS connection keeps the certificate its handshake chose.
 - **Upstream connections during a reload.** The old and new upstream clients coexist
   until the old in-flight requests finish and the old pooled connections close (idle
-  ones after at most 90s). Until then the live connections to one upstream can reach about
-  twice its `max_connections`.
+  ones after at most 90s). Until then the live connections to one upstream can exceed its
+  `max_connections` by one extra cap for each old snapshot still held by an in-flight
+  body, and the old health checks keep running for as long.
   A long response (a big download or a slow stream) keeps the old config and its upstream
   client alive until it finishes.
 
@@ -248,7 +260,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny` or `error` (anvil generated an error). |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
 | `dur_ms` | From the end of the request head to the end of the response. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 

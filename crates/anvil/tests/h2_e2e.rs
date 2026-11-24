@@ -23,6 +23,11 @@ struct H2 {
 /// An HTTPS listener in front of `up`. Certificates `a` (a.test, www.a.test; the default)
 /// and `b` (b.test). `limits` is prepended (for `[global.limits]`), `extra` appended.
 async fn start_h2(up: Upstream, limits: &str, extra: &str) -> H2 {
+    start_h2_with(up, limits, extra, "").await
+}
+
+/// `start_h2` with `upstream_extra` lines added to the `app` upstream.
+async fn start_h2_with(up: Upstream, limits: &str, extra: &str, upstream_extra: &str) -> H2 {
     let ca = Ca::new();
     let dir = tempfile::tempdir().unwrap();
     let certs = dir.path().join("certs");
@@ -32,10 +37,15 @@ async fn start_h2(up: Upstream, limits: &str, extra: &str) -> H2 {
         "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{limits}\n",
         certs.display()
     );
-    let cfg = config(up.addr, "5s", &global, extra).replace(
-        "bind = [\"127.0.0.1:0\"]",
-        "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
-    );
+    let cfg = config(up.addr, "5s", &global, extra)
+        .replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+        .replace(
+            "timeout = \"5s\"",
+            &format!("timeout = \"5s\"\n{upstream_extra}"),
+        );
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
     let tls = server_tls(&certs, Some("a"));
@@ -877,6 +887,28 @@ async fn h2_upstream_down_502() {
     let line = &t.anvil.log.lines(1).await[0];
     assert_eq!(line["status"], 502);
     assert_eq!(line["term"], "upstream_connect");
+}
+
+/// Regression caught: a stream refused by the upstream's `max_connections` cap is logged
+/// as `upstream_connect` instead of `upstream_limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_upstream_cap_logs_upstream_limit() {
+    let up = upstream(|_| {
+        let mut s = vec![Step::Sleep(Duration::from_millis(800))];
+        s.extend(ok("slow"));
+        s
+    })
+    .await;
+    let t = start_h2_with(up, "", "", "max_connections = 1").await;
+    let (sr, _conn) = connect(&t).await;
+    let (a, b) = tokio::join!(get(&sr, "/p"), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        get(&sr, "/p").await
+    });
+    assert_eq!((a.status, b.status), (200, 502));
+    let lines = t.anvil.log.lines(2).await;
+    let refused = lines.iter().find(|l| l["status"] == 502).unwrap();
+    assert_eq!(refused["term"], "upstream_limit");
 }
 
 /// Regression caught: an idle HTTP/2 connection is held open forever (hyper has no idle

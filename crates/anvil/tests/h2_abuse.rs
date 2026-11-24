@@ -518,7 +518,7 @@ const UPSTREAM_WRITE: usize = 16_384;
 const WINDOW_UPDATE: u8 = 8;
 const MAX_WINDOW: u32 = 0x7fff_ffff;
 
-/// An upstream that answers every request with a 16 MiB body written in 64 KiB pieces, and
+/// An upstream that answers every request with a 16 MiB body written in 16 KiB pieces, and
 /// adds to `sent` each piece its socket accepted (a sanity count only).
 async fn streaming_upstream(sent: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Upstream {
     use std::sync::atomic::Ordering;

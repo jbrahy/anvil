@@ -631,7 +631,9 @@ async fn status_line_without_reason_phrase_stays_up() {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             tokio::spawn(async move {
                 let mut b = [0u8; 1024];
                 let _ = s.read(&mut b).await;

@@ -301,6 +301,7 @@ pub(crate) enum Term {
     Timeout,
     ClientAbort,
     UpstreamConnect,
+    UpstreamLimit,
     UpstreamTimeout,
     UpstreamAbort,
     NoServer,

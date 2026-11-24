@@ -469,7 +469,7 @@ async fn max_connections_caps_live_upstream_connections() {
     let failed: Vec<_> = results.iter().filter(|(r, _)| r.is_err()).collect();
     assert_eq!(ok, 2, "two succeed");
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].0, Err(ProxyError::Connect));
+    assert_eq!(failed[0].0, Err(ProxyError::Limit));
     assert!(failed[0].1 < delay, "the refusal is immediate, not queued");
     // Both connections were closed by the upstream, so the permits are back.
     tokio::time::sleep(StdDuration::from_millis(200)).await;

@@ -231,6 +231,31 @@ async fn upstream_down_502() {
     assert!(line["upstream_ms"].is_u64());
 }
 
+/// Regression caught: a request refused by the upstream's `max_connections` cap is logged
+/// as `upstream_connect`, indistinguishable from a dead server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_cap_logs_upstream_limit() {
+    let up = upstream(|_| {
+        let mut s = vec![Step::Sleep(Duration::from_millis(800))];
+        s.extend(ok("slow"));
+        s
+    })
+    .await;
+    let cfg = config(up.addr, "5s", "", "")
+        .replace("timeout = \"5s\"", "timeout = \"5s\"\nmax_connections = 1");
+    let anvil = start(&cfg).await;
+    let mut a = anvil.connect().await;
+    a.stream.write_all(GET.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 502);
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["status"], 502);
+    assert_eq!(line["term"], "upstream_limit");
+    let first = read_response(&mut a, false).await.unwrap();
+    assert_eq!(first.status, 200);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upstream_slow_504() {
     let up = upstream(|_| {
