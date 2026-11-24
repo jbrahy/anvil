@@ -1,9 +1,10 @@
 //! The anvil server: accept loop, per-request dispatch and the JSON access log.
 //!
-//! `server` owns accepting and connection limits; `dispatch` owns per-request policy
-//! evaluation and outcome handling.
+//! `server` owns accepting and connection limits; `core` holds the protocol-neutral request rules;
+//! `dispatch` is the HTTP/1 driver.
 
 mod access_log;
+mod core;
 mod dispatch;
 mod server;
 

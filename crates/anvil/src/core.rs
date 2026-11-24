@@ -1,0 +1,433 @@
+//! Protocol-neutral request handling: the rules HTTP/1 and HTTP/2 share. Nothing here
+//! names an HTTP/1 connection type; the drivers (`dispatch` today) own the wire.
+
+use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
+use crate::server::DEFAULT_UPSTREAM_TIMEOUT;
+use anvil_h1::{BoxError, ConnLimits};
+use anvil_message::ValidRequest;
+use anvil_policy::{Decision, Outcome, Policy, RequestFacts, ResponseOp};
+use anvil_proxy::{
+    ProxyBody, ProxyError, Upstreams, apply_response_ops, check_upstream_response,
+    upstream_request_headers,
+};
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
+
+pub(crate) struct Shared {
+    pub policy: Arc<Policy>,
+    pub upstreams: Arc<Upstreams>,
+    pub log: AccessLog,
+    pub limits: ConnLimits,
+    /// Per upstream: the longest gap allowed between response body frames.
+    pub body_gap: BTreeMap<String, Duration>,
+}
+
+/// Evaluates the policy for one request.
+pub(crate) fn decide(shared: &Shared, listener: &str, facts: &RequestFacts<'_>) -> Decision {
+    shared.policy.evaluate(listener, facts)
+}
+
+/// A locally generated response, before any protocol framing.
+pub(crate) struct LocalParts {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    /// What the access log records as the outcome.
+    pub outcome: OutcomeKind,
+}
+
+fn date() -> HeaderValue {
+    HeaderValue::from_str(&httpdate::fmt_http_date(SystemTime::now()))
+        .expect("an HTTP date is a valid header value")
+}
+
+/// Redirect, respond or deny. The decision's ops are already only the `always` ones.
+/// `Err(500)` when a redirect location cannot be a header value (log term `internal`).
+/// A 204 never carries a body.
+pub(crate) fn local_parts(
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> Result<LocalParts, StatusCode> {
+    let mut headers = HeaderMap::new();
+    headers.insert(DATE, date());
+    let (status, body, outcome) = match &decision.outcome {
+        Outcome::Redirect { status, location } => {
+            let v =
+                HeaderValue::from_str(location).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            headers.insert(LOCATION, v);
+            (*status, Bytes::new(), OutcomeKind::Redirect)
+        }
+        Outcome::Respond {
+            status,
+            content_type,
+            body,
+        } => {
+            let ct = content_type
+                .as_deref()
+                .and_then(|c| HeaderValue::from_str(c).ok())
+                .unwrap_or(HeaderValue::from_static("text/plain; charset=utf-8"));
+            headers.insert(CONTENT_TYPE, ct);
+            (*status, Bytes::from(body.clone()), OutcomeKind::Respond)
+        }
+        Outcome::Deny { status } => (*status, Bytes::new(), OutcomeKind::Deny),
+        Outcome::Proxy { .. } => unreachable!("proxy outcomes are sent upstream"),
+    };
+    apply_response_ops(
+        &mut headers,
+        &decision.response_ops,
+        facts,
+        decision.client_ip,
+    );
+    let body = if status == StatusCode::NO_CONTENT {
+        Bytes::new()
+    } else {
+        body
+    };
+    Ok(LocalParts {
+        status,
+        headers,
+        body,
+        outcome,
+    })
+}
+
+/// An anvil-generated error: empty body, `Date`, and only the decision's `always`
+/// set-header ops (none when there is no decision yet).
+pub(crate) fn error_parts(
+    status: StatusCode,
+    decision: Option<&Decision>,
+    facts: Option<&RequestFacts<'_>>,
+) -> LocalParts {
+    let mut headers = HeaderMap::new();
+    headers.insert(DATE, date());
+    if let (Some(decision), Some(facts)) = (decision, facts) {
+        let always: Vec<ResponseOp> = decision
+            .response_ops
+            .iter()
+            .filter(|op| matches!(op, ResponseOp::Set { always: true, .. }))
+            .cloned()
+            .collect();
+        apply_response_ops(&mut headers, &always, facts, decision.client_ip);
+    }
+    LocalParts {
+        status,
+        headers,
+        body: Bytes::new(),
+        outcome: OutcomeKind::Error,
+    }
+}
+
+/// The log entry for a request whose head parsed and was evaluated.
+pub(crate) fn log_entry<'a>(
+    listener: &'a str,
+    peer: IpAddr,
+    facts: &RequestFacts<'a>,
+    decision: &'a Decision,
+) -> Entry<'a> {
+    let mut entry = Entry::new(listener, peer);
+    entry.client_ip = decision.client_ip;
+    entry.method = Some(facts.method.as_str());
+    entry.host = Some(facts.host.as_str());
+    entry.path = Some(facts.path.raw());
+    if let Outcome::Proxy { upstream, .. } = &decision.outcome {
+        entry.outcome = OutcomeKind::Proxy;
+        entry.upstream = Some(upstream);
+    }
+    entry
+}
+
+/// Marks a request that ended in an anvil error.
+pub(crate) fn fail(entry: &mut Entry<'_>, term: Term) {
+    entry.outcome = OutcomeKind::Error;
+    entry.term = term;
+}
+
+pub(crate) fn proxy_term(e: ProxyError) -> Term {
+    match e {
+        ProxyError::Connect => Term::UpstreamConnect,
+        ProxyError::Timeout => Term::UpstreamTimeout,
+        ProxyError::Protocol => Term::UpstreamAbort,
+    }
+}
+
+/// Why a request could not be sent upstream or its answer was refused.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UpstreamError {
+    /// The request itself is bad (400) or a request op cannot render (500).
+    Reject(StatusCode, Term),
+    Proxy(ProxyError),
+}
+
+impl UpstreamError {
+    pub(crate) fn status(self) -> StatusCode {
+        match self {
+            UpstreamError::Reject(s, _) => s,
+            UpstreamError::Proxy(e) => e.status(),
+        }
+    }
+
+    pub(crate) fn term(self) -> Term {
+        match self {
+            UpstreamError::Reject(_, t) => t,
+            UpstreamError::Proxy(e) => proxy_term(e),
+        }
+    }
+}
+
+/// A request ready to go upstream, minus its body.
+pub(crate) struct UpstreamReq<'a> {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    decision: &'a Decision,
+    facts: &'a RequestFacts<'a>,
+}
+
+impl<'a> UpstreamReq<'a> {
+    /// Rewrites the client headers (`scheme` is the client-facing `http` or `https`) and
+    /// builds the target. Fails before anything is sent.
+    pub(crate) fn new(
+        valid: &ValidRequest,
+        facts: &'a RequestFacts<'a>,
+        decision: &'a Decision,
+        scheme: &'static str,
+    ) -> Result<Self, UpstreamError> {
+        let mut headers = upstream_request_headers(facts.headers, valid, decision, scheme)
+            .map_err(|r| UpstreamError::Reject(r.status, Term::BadRequest))?;
+        // anvil answers `Expect` itself, so the upstream never sees it.
+        headers.remove(EXPECT);
+        let target = match &valid.query {
+            Some(q) => format!("{}?{q}", valid.path.raw()),
+            None => valid.path.raw().to_owned(),
+        };
+        let uri = Uri::try_from(target)
+            .map_err(|_| UpstreamError::Reject(StatusCode::BAD_REQUEST, Term::BadRequest))?;
+        Ok(Self {
+            method: facts.method.clone(),
+            uri,
+            headers,
+            decision,
+            facts,
+        })
+    }
+}
+
+/// What the response body writer pulled from the upstream body. Shared with the body so
+/// the driver can read it after the body was moved into the writer.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// The writer asked for a frame, so the head had been written.
+    polled: AtomicBool,
+    /// Data bytes handed to the writer.
+    bytes: AtomicU64,
+}
+
+impl Progress {
+    pub(crate) fn polled(&self) -> bool {
+        self.polled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// The upstream answer after hop-by-hop stripping and the decision's response ops.
+pub(crate) struct UpstreamResp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: FrameGap,
+    pub content_length: Option<u64>,
+    pub progress: Arc<Progress>,
+}
+
+/// Sends the request upstream and prepares the answer for the client.
+pub(crate) async fn send_upstream(
+    shared: &Shared,
+    upstream: &str,
+    req: UpstreamReq<'_>,
+    body: ProxyBody,
+) -> Result<UpstreamResp, UpstreamError> {
+    let UpstreamReq {
+        method,
+        uri,
+        headers,
+        decision,
+        facts,
+    } = req;
+    let mut request = Request::new(body);
+    *request.method_mut() = method.clone();
+    *request.uri_mut() = uri;
+    *request.headers_mut() = headers;
+    let mut resp = shared
+        .upstreams
+        .send(upstream, request)
+        .await
+        .map_err(UpstreamError::Proxy)?;
+    check_upstream_response(&mut resp).map_err(UpstreamError::Proxy)?;
+    let (parts, incoming) = resp.into_parts();
+    let status = parts.status;
+    let mut headers = parts.headers;
+    let content_length = if status == StatusCode::NO_CONTENT {
+        // RFC 9110 8.6: no Content-Length on a 204.
+        headers.remove(CONTENT_LENGTH);
+        None
+    } else if method == Method::HEAD || status == StatusCode::NOT_MODIFIED {
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    } else {
+        incoming.size_hint().exact()
+    };
+    apply_response_ops(
+        &mut headers,
+        &decision.response_ops,
+        facts,
+        decision.client_ip,
+    );
+    let gap = shared
+        .body_gap
+        .get(upstream)
+        .copied()
+        .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT);
+    let progress = Arc::new(Progress::default());
+    let body = FrameGap::new(
+        incoming.map_err(Into::into).boxed(),
+        gap,
+        Arc::clone(&progress),
+    );
+    Ok(UpstreamResp {
+        status,
+        headers,
+        body,
+        content_length,
+        progress,
+    })
+}
+
+/// Fails the body when the next frame takes longer than `gap` to arrive, so an upstream
+/// that stalls mid-response cannot hold the client connection open. The clock starts
+/// each time the writer asks for a frame, so time spent writing to the client is not
+/// counted. Also records progress for the access log.
+pub(crate) struct FrameGap {
+    inner: ProxyBody,
+    gap: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    waiting: bool,
+    progress: Arc<Progress>,
+}
+
+impl FrameGap {
+    fn new(inner: ProxyBody, gap: Duration, progress: Arc<Progress>) -> Self {
+        Self {
+            inner,
+            gap,
+            sleep: Box::pin(tokio::time::sleep(gap)),
+            waiting: false,
+            progress,
+        }
+    }
+}
+
+impl Body for FrameGap {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        this.progress.polled.store(true, Ordering::Relaxed);
+        if !this.waiting {
+            let deadline = tokio::time::Instant::now() + this.gap;
+            this.sleep.as_mut().reset(deadline);
+            this.waiting = true;
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                this.waiting = false;
+                Poll::Ready(frame.map(|f| {
+                    let f = f?;
+                    if let Some(data) = f.data_ref() {
+                        this.progress
+                            .bytes
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(f)
+                }))
+            }
+            Poll::Pending => match this.sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Some(Err("upstream body stalled".into()))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_policy::{Host, NormalizedPath, Template};
+    use http::HeaderName;
+
+    #[test]
+    fn error_parts_applies_only_always_ops() {
+        let set = |name: &'static str, value: &str, always| ResponseOp::Set {
+            name: HeaderName::from_static(name),
+            value: Template::parse(value).unwrap(),
+            always,
+        };
+        let decision = Decision {
+            outcome: Outcome::Deny {
+                status: StatusCode::FORBIDDEN,
+            },
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops: vec![],
+            response_ops: vec![
+                set("x-always", "yes", true),
+                set("x-sometimes", "no", false),
+                ResponseOp::Del(HeaderName::from_static("date")),
+            ],
+        };
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let headers = HeaderMap::new();
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        let p = error_parts(StatusCode::BAD_GATEWAY, Some(&decision), Some(&facts));
+        assert_eq!(p.status, StatusCode::BAD_GATEWAY);
+        assert!(p.body.is_empty());
+        assert_eq!(p.headers.get("x-always").unwrap(), "yes");
+        assert!(p.headers.get("x-sometimes").is_none());
+        assert!(p.headers.get(DATE).is_some(), "Del ops are not applied");
+        let bare = error_parts(StatusCode::BAD_REQUEST, None, None);
+        assert!(bare.headers.get("x-always").is_none());
+        assert!(bare.headers.get(DATE).is_some());
+    }
+}

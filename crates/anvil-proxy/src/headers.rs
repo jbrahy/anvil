@@ -20,6 +20,7 @@ pub fn upstream_request_headers(
     client: &HeaderMap,
     valid: &ValidRequest,
     decision: &Decision,
+    scheme: &'static str,
 ) -> Result<HeaderMap, Reject> {
     let mut h = HeaderMap::with_capacity(client.len() + 3);
     for (name, value) in client {
@@ -46,7 +47,7 @@ pub fn upstream_request_headers(
     h.insert(HeaderName::from_static("x-forwarded-for"), xff);
     h.insert(
         HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static("http"),
+        HeaderValue::from_static(scheme),
     );
     h.insert(
         HeaderName::from_static("x-real-ip"),
@@ -185,7 +186,7 @@ mod tests {
             ("x-forwarded-for", "1.2.3.4"),
             ("x-forwarded-proto", "https"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         let xff: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
         assert_eq!(xff, vec!["203.0.113.9"]);
         assert_eq!(
@@ -197,7 +198,7 @@ mod tests {
     #[test]
     fn forwarded_header_removed() {
         let c = hm(&[("forwarded", "for=1.2.3.4")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         assert!(h.get("forwarded").is_none());
     }
 
@@ -211,7 +212,7 @@ mod tests {
             ("upgrade", "websocket"),
             ("x-keep", "yes"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         for n in ["connection", "x-secret", "keep-alive", "te", "upgrade"] {
             assert!(h.get(n).is_none(), "{n}");
         }
@@ -221,14 +222,14 @@ mod tests {
     #[test]
     fn connection_naming_host_keeps_host() {
         let c = hm(&[("host", "a.test"), ("connection", "host")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         assert_eq!(h["host"], "a.test");
     }
 
     #[test]
     fn underscore_header_names_dropped() {
         let c = hm(&[("x_forwarded_for", "6.6.6.6"), ("x-ok", "1")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         assert!(h.get("x_forwarded_for").is_none());
         assert_eq!(h["x-ok"], "1");
     }
@@ -236,7 +237,7 @@ mod tests {
     #[test]
     fn client_framing_headers_removed() {
         let c = hm(&[("content-length", "0005"), ("transfer-encoding", "chunked")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         assert!(h.get("content-length").is_none());
         assert!(h.get("transfer-encoding").is_none());
     }
@@ -251,7 +252,7 @@ mod tests {
             ("true-client-ip", "6.6.6.6"),
             ("cf-connecting-ip", "6.6.6.6"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
         assert_eq!(
             h.get_all("x-real-ip").iter().collect::<Vec<_>>(),
             vec!["203.0.113.9"]
@@ -270,7 +271,8 @@ mod tests {
     #[test]
     fn del_host_op_keeps_client_host() {
         let ops = vec![HeaderOp::Del(HeaderName::from_static("host"))];
-        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap();
+        let h =
+            upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http").unwrap();
         assert_eq!(h["host"], "a.test");
     }
 
@@ -280,15 +282,21 @@ mod tests {
             HeaderName::from_static("host"),
             Template::parse("backend.internal").unwrap(),
         )];
-        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap();
+        let h =
+            upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http").unwrap();
         assert_eq!(h["host"], "backend.internal");
     }
 
     #[test]
     fn del_op_removes_header() {
         let ops = vec![HeaderOp::Del(HeaderName::from_static("x-drop"))];
-        let h = upstream_request_headers(&hm(&[("x-drop", "1")]), &valid("a.test"), &decision(ops))
-            .unwrap();
+        let h = upstream_request_headers(
+            &hm(&[("x-drop", "1")]),
+            &valid("a.test"),
+            &decision(ops),
+            "http",
+        )
+        .unwrap();
         assert!(h.get("x-drop").is_none());
     }
 
@@ -298,7 +306,8 @@ mod tests {
             HeaderName::from_static("x-bad"),
             Template::parse("a\u{1}b").unwrap(),
         )];
-        let r = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap_err();
+        let r = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http")
+            .unwrap_err();
         assert_eq!(r.status, http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(r.reason, "request header render");
     }

@@ -1,7 +1,8 @@
 //! Accept loop, connection limits, and `anvil run`.
 
 use crate::access_log::AccessLog;
-use crate::dispatch::{Shared, handle_conn};
+use crate::core::Shared;
+use crate::dispatch::handle_conn;
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;

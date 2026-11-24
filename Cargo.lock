@@ -67,6 +67,7 @@ version = "0.1.0"
 dependencies = [
  "anvil-config",
  "anvil-h1",
+ "anvil-message",
  "anvil-policy",
  "anvil-proxy",
  "assert_cmd",
