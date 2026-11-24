@@ -203,11 +203,16 @@ async fn handshake(
             tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
                 .await
                 .ok()?;
-        // The same lookup the handshake is about to make. No certificate: the handshake
-        // fails (unknown SNI without a default certificate).
+        // Resolve once. No certificate: the handshake fails (unknown SNI without a default
+        // certificate). Invariant: rustls is handed a config pinned to this very key, so the
+        // names checked against each Host are the served certificate's names by
+        // construction, even if the store is swapped while the handshake runs. Everything
+        // else in the config (versions, ALPN, session storage, ticketer) is shared.
         let key = config.cert_resolver.resolve(start.client_hello())?;
         let names: Arc<[String]> = anvil_tls::leaf_dns_names(&key).into();
-        let tls = start.into_stream(config.clone()).await.ok()?;
+        let mut pinned = (**config).clone();
+        pinned.cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(key));
+        let tls = start.into_stream(Arc::new(pinned)).await.ok()?;
         let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
         Some((tls, names, alpn))
     };

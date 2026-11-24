@@ -5,6 +5,7 @@ mod common;
 
 use anvil::AccessLog;
 use common::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -228,4 +229,119 @@ async fn access_log_has_proto() {
     let mut protos: Vec<&str> = lines.iter().map(|l| l["proto"].as_str().unwrap()).collect();
     protos.sort_unstable();
     assert_eq!(protos, ["http/1.0", "http/1.1"]);
+}
+
+/// A 421 on a request that carries a body closes the connection: the body is never read, so
+/// the connection cannot be reused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn misdirected_request_with_body_closes() {
+    let t = start_tls(true, "").await;
+    let mut c = tls_connect(t.anvil.addr, t.ca.client_config(&[]), "a.test")
+        .await
+        .unwrap();
+    c.stream
+        .write_all(b"POST / HTTP/1.1\r\nHost: b.test\r\nContent-Length: 5\r\n\r\nhello")
+        .await
+        .unwrap();
+    let resp = read_response(&mut c, false).await.expect("a response");
+    assert_eq!(resp.status, 421);
+    assert!(
+        c.closed().await,
+        "connection stayed open after 421 with a body"
+    );
+    assert!(t.up.seen().is_empty());
+}
+
+/// A stalled handshake is cut at `header_timeout` and gives its connection permit back:
+/// with `max_connections = 1`, the next connection is served afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_handshake_releases_permit() {
+    let t = start_tls(
+        true,
+        "[global.limits]\nheader_timeout = \"1s\"\nmax_connections = 1",
+    )
+    .await;
+    let mut stalled = TcpStream::connect(t.anvil.addr).await.unwrap();
+    let mut b = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(4), stalled.read(&mut b))
+        .await
+        .expect("the stalled connection is closed")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    assert_eq!(get(&t, "a.test", &[], "a.test").await.status, 200);
+}
+
+/// Until HTTP/2 is served (Task 6), an `h2` ALPN result completes the handshake and then
+/// closes the connection without a response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_alpn_is_closed_for_now() {
+    let t = start_tls(true, "").await;
+    let mut c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    assert_eq!(c.stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    assert!(c.closed().await);
+}
+
+/// Resolves a different certificate on each call: the first for a.test, later ones for b.test.
+#[derive(Debug)]
+struct Flip {
+    keys: Vec<Arc<rustls::sign::CertifiedKey>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl rustls::server::ResolvesServerCert for Flip {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(self.keys[n.min(self.keys.len() - 1)].clone())
+    }
+}
+
+/// Regression caught: the certificate is resolved once for the names checked against Host
+/// and again inside rustls for the one served. A swap between the two (modelled by a
+/// resolver that answers differently on its second call) would serve b.test's certificate
+/// while Host is checked against a.test's names. The served certificate must be the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_certificate_is_the_one_whose_names_are_checked() {
+    let up = upstream(|_| ok("hello")).await;
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    ca.write_leaf(&certs, "b", &["b.test"]);
+    let (store, _) = anvil_tls::CertStore::load(&certs, None).unwrap();
+    let keys: Vec<_> = store.entries().iter().map(|e| e.key.clone()).collect();
+    let first = keys[0].cert[0].clone();
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(Flip {
+        keys,
+        calls: Default::default(),
+    }));
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let global = format!("[tls]\ncert_dir = \"{}\"\n", certs.display());
+    let text = config(up.addr, "5s", &global, "").replace(
+        "bind = [\"127.0.0.1:0\"]",
+        "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+    );
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let anvil = start_with_tls(&text, access, log, Some(Arc::new(cfg))).await;
+    let mut c = tls_connect(anvil.addr, insecure_client_config(), "a.test")
+        .await
+        .unwrap();
+    let served = c.stream.get_ref().1.peer_certificates().unwrap()[0].clone();
+    assert_eq!(
+        served, first,
+        "served a certificate other than the one resolved first"
+    );
+    c.stream.write_all(req("a.test").as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut c, false).await.unwrap().status, 200);
 }
