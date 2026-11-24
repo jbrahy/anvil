@@ -2,8 +2,8 @@
 
 use crate::access_log::{Entry, Term, millis};
 use crate::core::{
-    LocalParts, Shared, UpstreamReq, decide, error_parts, fail, local_parts, log_entry,
-    send_upstream,
+    LocalParts, Shared, UpstreamReq, decide, error_parts, fail, host_covered, local_parts,
+    log_entry, send_upstream,
 };
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
@@ -11,22 +11,53 @@ use anvil_h1::{
 use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
 use bytes::Bytes;
-use http::StatusCode;
+use http::{StatusCode, Version};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
-type Conn = H1Conn<TcpStream>;
+/// The scheme the client used and, on TLS, the DNS names of the certificate chosen at the
+/// handshake.
+#[derive(Clone)]
+pub(crate) enum Transport {
+    Plain,
+    Tls(Arc<[String]>),
+}
+
+impl Transport {
+    fn scheme(&self) -> &'static str {
+        match self {
+            Transport::Plain => "http",
+            Transport::Tls(_) => "https",
+        }
+    }
+
+    fn names(&self) -> Option<&[String]> {
+        match self {
+            Transport::Plain => None,
+            Transport::Tls(names) => Some(names),
+        }
+    }
+}
+
+fn proto(version: Version) -> &'static str {
+    if version == Version::HTTP_10 {
+        "http/1.0"
+    } else {
+        "http/1.1"
+    }
+}
 
 /// Serves requests on one connection until it closes. Idle closes are not logged.
-pub(crate) async fn handle_conn(
+pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared>,
     listener: Arc<str>,
-    stream: TcpStream,
+    stream: IO,
     peer: IpAddr,
+    transport: Transport,
 ) {
     let mut conn = H1Conn::new(stream, shared.limits);
     loop {
@@ -52,7 +83,10 @@ pub(crate) async fn handle_conn(
             }
         };
         let start = Instant::now();
-        let close = request(&shared, &listener, &mut conn, &head, peer, start).await;
+        let close = request(
+            &shared, &listener, &mut conn, &head, peer, &transport, start,
+        )
+        .await;
         if close {
             conn.close().await;
             return;
@@ -61,12 +95,13 @@ pub(crate) async fn handle_conn(
 }
 
 /// Handles one request and logs it. Returns true when the connection must close.
-async fn request(
+async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
     listener: &str,
-    conn: &mut Conn,
+    conn: &mut H1Conn<IO>,
     head: &RequestHead,
     peer: IpAddr,
+    transport: &Transport,
     start: Instant,
 ) -> bool {
     let facts = RequestFacts {
@@ -77,8 +112,19 @@ async fn request(
         headers: &head.headers,
         peer_ip: peer,
     };
+    if !host_covered(transport.names(), &head.valid.host) {
+        let mut entry = Entry::new(listener, peer);
+        entry.proto = proto(head.version);
+        entry.method = Some(facts.method.as_str());
+        entry.host = Some(facts.host.as_str());
+        entry.path = Some(facts.path.raw());
+        entry.term = Term::BadRequest;
+        let close = misdirected(conn, head, &mut entry).await;
+        shared.log.record(entry, start);
+        return close;
+    }
     let decision = decide(shared, listener, &facts);
-    let mut entry = log_entry(listener, peer, &facts, &decision);
+    let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     let close = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             let req = Req {
@@ -87,7 +133,7 @@ async fn request(
                 facts: &facts,
                 decision: &decision,
             };
-            proxy(shared, req, upstream, &mut entry).await
+            proxy(shared, req, upstream, transport.scheme(), &mut entry).await
         }
         _ => {
             let req = Req {
@@ -103,15 +149,43 @@ async fn request(
     close
 }
 
-struct Req<'a, 'f> {
-    conn: &'a mut Conn,
+/// 421: the Host is not covered by the connection's certificate. The connection stays open
+/// unless the request's body is unread or the client asked to close.
+async fn misdirected<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    conn: &mut H1Conn<IO>,
+    head: &RequestHead,
+    entry: &mut Entry<'_>,
+) -> bool {
+    let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
+    let unread_body = !matches!(head.framing, BodyFraming::None | BodyFraming::Length(0));
+    let close = !head.keep_alive || unread_body;
+    match conn
+        .write_local(parts.status, &parts.headers, parts.body, close)
+        .await
+    {
+        Ok(_) => {
+            entry.status = Some(parts.status.as_u16());
+            close
+        }
+        Err(_) => {
+            entry.term = Term::ClientAbort;
+            true
+        }
+    }
+}
+
+struct Req<'a, 'f, IO> {
+    conn: &'a mut H1Conn<IO>,
     head: &'a RequestHead,
     facts: &'a RequestFacts<'f>,
     decision: &'a Decision,
 }
 
 /// Redirect, respond or deny. The decision's ops are already only the `always` ones.
-async fn local(req: Req<'_, '_>, entry: &mut Entry<'_>) -> bool {
+async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    req: Req<'_, '_, IO>,
+    entry: &mut Entry<'_>,
+) -> bool {
     let Req {
         conn,
         head,
@@ -160,8 +234,8 @@ async fn local(req: Req<'_, '_>, entry: &mut Entry<'_>) -> bool {
 
 /// An anvil-generated error after policy: empty body, `Connection: close`, `Date`, and
 /// only the decision's `always` set-header ops. Always closes.
-async fn error_response(
-    conn: &mut Conn,
+async fn error_response<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    conn: &mut H1Conn<IO>,
     status: StatusCode,
     decision: &Decision,
     facts: &RequestFacts<'_>,
@@ -178,14 +252,20 @@ async fn error_response(
     true
 }
 
-async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut Entry<'_>) -> bool {
+async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    shared: &Shared,
+    req: Req<'_, '_, IO>,
+    upstream: &str,
+    scheme: &'static str,
+    entry: &mut Entry<'_>,
+) -> bool {
     let Req {
         conn,
         head,
         facts,
         decision,
     } = req;
-    let upstream_req = match UpstreamReq::new(&head.valid, facts, decision, "http") {
+    let upstream_req = match UpstreamReq::new(&head.valid, facts, decision, scheme) {
         Ok(r) => r,
         Err(e) => {
             fail(entry, e.term());

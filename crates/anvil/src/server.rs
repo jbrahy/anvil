@@ -2,7 +2,7 @@
 
 use crate::access_log::AccessLog;
 use crate::core::Shared;
-use crate::dispatch::handle_conn;
+use crate::dispatch::{Transport, handle_conn};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
@@ -28,11 +28,18 @@ pub fn spawn_conn<F: Future<Output = ()> + Send + 'static>(f: F) {
     drop(tokio::spawn(f));
 }
 
+/// A bound listener: `tls` set makes it an HTTPS listener.
+pub struct ListenerSpec {
+    pub name: String,
+    pub socket: TcpListener,
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+}
+
 /// Serves already-bound listeners until the returned future is dropped.
 pub async fn serve(
     policy: Arc<Policy>,
     upstreams: Arc<Upstreams>,
-    listeners: Vec<(String, TcpListener)>,
+    listeners: Vec<ListenerSpec>,
     log: AccessLog,
 ) -> io::Result<()> {
     let limits = policy.limits();
@@ -70,12 +77,13 @@ pub async fn serve(
         body_gap,
     });
     let mut loops = JoinSet::new();
-    for (name, listener) in listeners {
+    for spec in listeners {
         loops.spawn(accept_loop(
             shared.clone(),
             gate.clone(),
-            Arc::from(name),
-            listener,
+            Arc::from(spec.name),
+            spec.socket,
+            spec.tls,
         ));
     }
     while loops.join_next().await.is_some() {}
@@ -128,7 +136,13 @@ impl Gate {
     }
 }
 
-async fn accept_loop(shared: Arc<Shared>, gate: Gate, name: Arc<str>, listener: TcpListener) {
+async fn accept_loop(
+    shared: Arc<Shared>,
+    gate: Gate,
+    name: Arc<str>,
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -150,17 +164,64 @@ async fn accept_loop(shared: Arc<Shared>, gate: Gate, name: Arc<str>, listener: 
         let _ = stream.set_nodelay(true);
         let shared = shared.clone();
         let name = name.clone();
+        let tls = tls.clone();
         spawn_conn(async move {
             let _permit = permit;
             let _slot = slot;
-            handle_conn(shared, name, stream, peer.ip()).await;
+            let ip = peer.ip();
+            let Some(config) = tls else {
+                handle_conn(shared, name, stream, ip, Transport::Plain).await;
+                return;
+            };
+            let Some((stream, names, alpn)) =
+                handshake(&config, stream, shared.limits.header_timeout).await
+            else {
+                return;
+            };
+            // HTTP/2 arrives with its own driver; until then it is closed.
+            if alpn.as_deref() == Some(b"h2".as_slice()) {
+                return;
+            }
+            handle_conn(shared, name, stream, ip, Transport::Tls(names)).await;
         });
     }
 }
 
+/// The TLS handshake, bounded by `limit` (a timeout or a failure closes silently). Returns
+/// the stream, the DNS names of the certificate the handshake chose, and the ALPN result.
+async fn handshake(
+    config: &Arc<rustls::ServerConfig>,
+    stream: tokio::net::TcpStream,
+    limit: Duration,
+) -> Option<(
+    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    Arc<[String]>,
+    Option<Vec<u8>>,
+)> {
+    let attempt = async {
+        let start =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                .await
+                .ok()?;
+        // The same lookup the handshake is about to make. No certificate: the handshake
+        // fails (unknown SNI without a default certificate).
+        let key = config.cert_resolver.resolve(start.client_hello())?;
+        let names: Arc<[String]> = anvil_tls::leaf_dns_names(&key).into();
+        let tls = start.into_stream(config.clone()).await.ok()?;
+        let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+        Some((tls, names, alpn))
+    };
+    tokio::time::timeout(limit, attempt).await.ok().flatten()
+}
+
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
-/// SIGTERM. The caller has already refused TLS listeners.
+/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]`.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
+    let tls = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
+        Some(tls_config(loaded)?)
+    } else {
+        None
+    };
     let mut listeners = Vec::new();
     for l in &loaded.config.listeners {
         for addr in &l.bind {
@@ -168,7 +229,11 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
                 .await
                 .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
             eprintln!("anvil: listener {:?} on {}", l.name, socket.local_addr()?);
-            listeners.push((l.name.clone(), socket));
+            listeners.push(ListenerSpec {
+                name: l.name.clone(),
+                socket,
+                tls: l.tls.is_some().then(|| tls.clone()).flatten(),
+            });
         }
     }
     let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
@@ -184,6 +249,24 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         eprintln!("anvil: access log not fully written at shutdown");
     }
     result
+}
+
+/// Loads the certificate store. A directory that fails to load is a warning; the default
+/// certificate failing is fatal.
+fn tls_config(loaded: &LoadedConfig) -> io::Result<Arc<rustls::ServerConfig>> {
+    let section = loaded
+        .config
+        .tls
+        .as_ref()
+        .ok_or_else(|| io::Error::other("a tls listener needs a [tls] section"))?;
+    let (store, skipped) =
+        anvil_tls::CertStore::load(&section.cert_dir, section.default_cert.as_deref())
+            .map_err(io::Error::other)?;
+    for e in skipped {
+        eprintln!("anvil: warning: skipped {e}");
+    }
+    let resolver = Arc::new(anvil_tls::SniResolver::new(&store));
+    Ok(anvil_tls::server_config(resolver))
 }
 
 /// Ctrl-C, or SIGTERM on Unix.

@@ -5,4 +5,4 @@ mod resolver;
 mod store;
 
 pub use resolver::{SniResolver, covers, server_config};
-pub use store::{CertEntry, CertStore, LoadError, StoreError};
+pub use store::{CertEntry, CertStore, LoadError, StoreError, leaf_dns_names};

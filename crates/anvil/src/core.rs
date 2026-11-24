@@ -5,7 +5,7 @@ use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
 use crate::server::DEFAULT_UPSTREAM_TIMEOUT;
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::ValidRequest;
-use anvil_policy::{Decision, Outcome, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{Decision, Host, Outcome, Policy, RequestFacts, ResponseOp};
 use anvil_proxy::{
     ProxyBody, ProxyError, Upstreams, apply_response_ops, check_upstream_response,
     upstream_request_headers,
@@ -35,6 +35,13 @@ pub(crate) struct Shared {
 /// Evaluates the policy for one request.
 pub(crate) fn decide(shared: &Shared, listener: &str, facts: &RequestFacts<'_>) -> Decision {
     shared.policy.evaluate(listener, facts)
+}
+
+/// On a TLS connection every request's Host must be a name the connection's certificate
+/// covers (`tls_names` is that certificate's DNS names); otherwise the answer is 421. A
+/// cleartext connection (`None`) has no such rule.
+pub(crate) fn host_covered(tls_names: Option<&[String]>, host: &Host) -> bool {
+    tls_names.is_none_or(|names| anvil_tls::covers(names, host))
 }
 
 /// A locally generated response, before any protocol framing.
@@ -133,8 +140,10 @@ pub(crate) fn log_entry<'a>(
     peer: IpAddr,
     facts: &RequestFacts<'a>,
     decision: &'a Decision,
+    proto: &'static str,
 ) -> Entry<'a> {
     let mut entry = Entry::new(listener, peer);
+    entry.proto = proto;
     entry.client_ip = decision.client_ip;
     entry.method = Some(facts.method.as_str());
     entry.host = Some(facts.host.as_str());

@@ -19,7 +19,7 @@ struct Cli {
 enum Command {
     /// Load and compile a config, reporting every error.
     Validate { config: PathBuf },
-    /// Serve plain HTTP/1 on every listener until Ctrl-C or SIGTERM.
+    /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM.
     Run { config: PathBuf },
     /// Show how a request would be routed.
     Explain {
@@ -71,10 +71,6 @@ fn run(config: &Path) -> ExitCode {
         Ok(compiled) => compiled,
         Err(code) => return code,
     };
-    if let Some(l) = loaded.config.listeners.iter().find(|l| l.tls.is_some()) {
-        eprintln!("listener {:?}: tls listeners arrive in plan 1c", l.name);
-        return ExitCode::from(1);
-    }
     // Warnings go to stderr; stdout is the access log.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

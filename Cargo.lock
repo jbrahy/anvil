@@ -70,6 +70,7 @@ dependencies = [
  "anvil-message",
  "anvil-policy",
  "anvil-proxy",
+ "anvil-tls",
  "assert_cmd",
  "bytes",
  "clap",
@@ -78,11 +79,14 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "predicates",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1369,6 +1373,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

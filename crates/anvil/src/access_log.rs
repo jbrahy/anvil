@@ -249,6 +249,8 @@ pub(crate) struct Entry<'a> {
     pub ts: String,
     pub listener: &'a str,
     pub peer_ip: IpAddr,
+    /// `http/1.0`, `http/1.1` or `h2`.
+    pub proto: &'static str,
     pub client_ip: IpAddr,
     pub method: Option<&'a str>,
     pub host: Option<&'a str>,
@@ -268,6 +270,7 @@ impl<'a> Entry<'a> {
             ts: String::new(),
             listener,
             peer_ip,
+            proto: "http/1.1",
             client_ip: peer_ip,
             method: None,
             host: None,

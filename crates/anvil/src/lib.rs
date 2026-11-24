@@ -9,4 +9,4 @@ mod dispatch;
 mod server;
 
 pub use access_log::AccessLog;
-pub use server::{run, serve, spawn_conn};
+pub use server::{ListenerSpec, run, serve, spawn_conn};

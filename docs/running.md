@@ -1,9 +1,15 @@
 # Running anvil
 
 `anvil run <config>` compiles the config (exiting 1 on any diagnostic, as `validate` does),
-binds every listener's `bind` addresses and serves plain HTTP/1 until Ctrl-C or SIGTERM.
-TLS listeners arrive in plan 1c: a config with `tls` on any listener exits 1 with
-`listener "<name>": tls listeners arrive in plan 1c`.
+binds every listener's `bind` addresses and serves until Ctrl-C or SIGTERM. A listener with
+`tls = "auto"` serves HTTPS (HTTP/1.1; an `h2` ALPN result is closed for now) with the
+certificates in the config's `[tls] cert_dir`, one directory per certificate holding
+`fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
+a stray `.DS_Store`, is a warning on stderr and is skipped; the `default_cert` failing to
+load stops startup. On TLS the TLS handshake must finish within `header_timeout`, and every
+request's Host must be a name the connection's certificate covers (exact, or one label
+under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
+the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
 
 The access log goes to stdout, one JSON object per request. Startup and accept errors go
 to stderr. The log never contains a query string, a request header or a body.
@@ -38,11 +44,61 @@ A path with no rule, such as `curl -si http://127.0.0.1:18088/`, is proxied to t
 on 9099. Each request prints one log line, for example:
 
 ```json
-{"ts":"2026-11-23T18:04:05.123Z","listener":"http","peer_ip":"127.0.0.1","client_ip":"127.0.0.1","method":"GET","host":"127.0.0.1","path":"/healthz","status":200,"bytes":2,"outcome":"respond","upstream":null,"term":"ok","dur_ms":0,"upstream_ms":null}
+{"ts":"2026-11-23T18:04:05.123Z","listener":"http","peer_ip":"127.0.0.1","proto":"http/1.1","client_ip":"127.0.0.1","method":"GET","host":"127.0.0.1","path":"/healthz","status":200,"bytes":2,"outcome":"respond","upstream":null,"term":"ok","dur_ms":0,"upstream_ms":null}
 ```
 
 Never point `anvil run` at `examples/edge-subset`: its upstreams are real hosts. That
 config is a fixture for `validate` and `explain` only.
+
+## HTTPS demo
+
+Generate a throwaway self-signed certificate into a scratch directory under `/tmp` (the key
+never goes in the repository), then serve it. Run the first block once:
+
+```sh
+scratch=$(mktemp -d /tmp/anvil-https-demo.XXXXXX)
+mkdir -p "$scratch/certs/demo.test"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+  -subj "/CN=demo.test" -addext "subjectAltName=DNS:demo.test" \
+  -keyout "$scratch/certs/demo.test/privkey.pem" \
+  -out "$scratch/certs/demo.test/fullchain.pem"
+chmod 600 "$scratch/certs/demo.test/privkey.pem"
+cat > "$scratch/anvil.toml" <<EOF
+[tls]
+cert_dir = "$scratch/certs"
+default_cert = "demo.test"
+
+[upstreams.demo]
+servers = ["127.0.0.1:9099"]
+
+[sites.demo]
+upstream = "demo"
+
+[[listeners]]
+name = "https"
+bind = ["127.0.0.1:18443"]
+tls = "auto"
+default_site = "demo"
+EOF
+```
+
+With `python3 -m http.server 9099 --bind 127.0.0.1` running, start anvil with
+`cargo run -p anvil -- run "$scratch/anvil.toml"`, then (`--http1.1` because HTTP/2 is not served yet, and curl offers it first):
+
+```sh
+curl -si --http1.1 --cacert "$scratch/certs/demo.test/fullchain.pem" \
+  --resolve demo.test:18443:127.0.0.1 https://demo.test:18443/ | head -1   # HTTP/1.1 200 OK
+curl -si --http1.1 --cacert "$scratch/certs/demo.test/fullchain.pem" \
+  --resolve demo.test:18443:127.0.0.1 -H 'Host: other.test' \
+  https://demo.test:18443/ | head -1                                       # HTTP/1.1 421 Misdirected Request
+```
+
+Stop both servers, then remove the scratch directory with a guarded delete:
+
+```sh
+target="$scratch"
+case "$target" in /tmp/anvil-https-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
+```
 
 ## Timeouts toward an upstream
 
@@ -59,6 +115,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `ts` | When the request finished, RFC 3339 UTC with milliseconds. |
 | `listener` | Listener name. |
 | `peer_ip` | The TCP peer. |
+| `proto` | `http/1.0` or `http/1.1` (`h2` once HTTP/2 is served). |
 | `client_ip` | The client after `set_real_ip` (the peer when no rule set it). |
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |

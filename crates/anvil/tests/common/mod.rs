@@ -2,27 +2,27 @@
 //! that starts `serve` on an ephemeral loopback port, and a raw TCP client.
 #![allow(dead_code)]
 
-use anvil::{AccessLog, serve};
+use anvil::{AccessLog, ListenerSpec, serve};
 use anvil_policy::Policy;
 use anvil_proxy::Upstreams;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Upper bound for any single wait in a test.
 pub const WAIT: Duration = Duration::from_secs(5);
 
 /// Buffered reader over a socket with just enough HTTP/1 parsing for tests.
-pub struct Reader {
-    pub stream: TcpStream,
+pub struct Reader<S = TcpStream> {
+    pub stream: S,
     buf: Vec<u8>,
 }
 
-impl Reader {
-    pub fn new(stream: TcpStream) -> Self {
+impl<S: AsyncRead + Unpin> Reader<S> {
+    pub fn new(stream: S) -> Self {
         Self {
             stream,
             buf: Vec::new(),
@@ -331,7 +331,10 @@ impl Response {
 }
 
 /// Reads one response; `head_req` means the request was HEAD (no body follows).
-pub async fn read_response(r: &mut Reader, head_req: bool) -> Option<Response> {
+pub async fn read_response<S: AsyncRead + Unpin>(
+    r: &mut Reader<S>,
+    head_req: bool,
+) -> Option<Response> {
     let head = tokio::time::timeout(WAIT, r.read_head()).await.ok()??;
     let status = head.get(9..12)?.parse().ok()?;
     let body = if head_req || status == 204 || status == 304 || status / 100 == 1 {
@@ -354,6 +357,16 @@ pub async fn start(config: &str) -> Anvil {
 
 /// Like `start`, but with a caller-built access log. `log` is what `Anvil::log` reads.
 pub async fn start_with(config: &str, access: AccessLog, log: LogBuf) -> Anvil {
+    start_with_tls(config, access, log, None).await
+}
+
+/// Like `start_with`; every listener serves TLS with `tls` when it is set.
+pub async fn start_with_tls(
+    config: &str,
+    access: AccessLog,
+    log: LogBuf,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Anvil {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anvil.toml");
     std::fs::write(&path, config).unwrap();
@@ -362,12 +375,13 @@ pub async fn start_with(config: &str, access: AccessLog, log: LogBuf) -> Anvil {
     let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
     let mut listeners = Vec::new();
     for l in &loaded.config.listeners {
-        listeners.push((
-            l.name.clone(),
-            TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        ));
+        listeners.push(ListenerSpec {
+            name: l.name.clone(),
+            socket: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            tls: tls.clone(),
+        });
     }
-    let addr = listeners[0].1.local_addr().unwrap();
+    let addr = listeners[0].socket.local_addr().unwrap();
     tokio::spawn(serve(
         Arc::new(policy),
         upstreams,
@@ -402,4 +416,148 @@ default_site = "app"
 {extra}
 "#
     )
+}
+
+/// A throwaway certificate authority and the leaf certificates it signs. Keys exist only in
+/// memory and in mode-0600 files inside test temp directories; nothing is committed.
+pub struct Ca {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    der: rustls::pki_types::CertificateDer<'static>,
+}
+
+impl Ca {
+    pub fn new() -> Ca {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let der = params.self_signed(&key).unwrap().der().clone();
+        Ca {
+            issuer: rcgen::Issuer::new(params, key),
+            der,
+        }
+    }
+
+    /// Writes `<root>/<dir>/fullchain.pem` and `privkey.pem` (mode 0600) for a leaf valid for
+    /// `sans` (DNS names, or IP addresses when they parse as one).
+    pub fn write_leaf(&self, root: &std::path::Path, dir: &str, sans: &[&str]) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = sans
+            .iter()
+            .map(|s| match s.parse::<std::net::IpAddr>() {
+                Ok(ip) => rcgen::SanType::IpAddress(ip),
+                Err(_) => rcgen::SanType::DnsName((*s).try_into().unwrap()),
+            })
+            .collect();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let d = root.join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("fullchain.pem"), cert.pem()).unwrap();
+        let key_path = d.join("privkey.pem");
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// A TLS client config that trusts this CA, offering `alpn`.
+    pub fn client_config(&self, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.der.clone()).unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(cfg)
+    }
+}
+
+/// The server TLS config over the certificates in `dir`, as `anvil run` builds it.
+pub fn server_tls(dir: &std::path::Path, default: Option<&str>) -> Arc<rustls::ServerConfig> {
+    let (store, errors) = anvil_tls::CertStore::load(dir, default).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    anvil_tls::server_config(Arc::new(anvil_tls::SniResolver::new(&store)))
+}
+
+/// A TLS handshake to `addr` verifying the server as `name` (an IP address sends no SNI).
+pub async fn tls_connect(
+    addr: SocketAddr,
+    cfg: Arc<rustls::ClientConfig>,
+    name: &str,
+) -> std::io::Result<Reader<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let tcp = TcpStream::connect(addr).await?;
+    let name = rustls::pki_types::ServerName::try_from(name.to_owned()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(cfg)
+        .connect(name, tcp)
+        .await?;
+    Ok(Reader::new(tls))
+}
+
+/// Accepts any server certificate, so a test can tell "the server refused" from "the
+/// client refused the certificate".
+#[derive(Debug)]
+struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            msg,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            msg,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A TLS client config that accepts any certificate (tests only, loopback only).
+pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+        .with_no_client_auth();
+    Arc::new(cfg)
 }

@@ -589,6 +589,7 @@ async fn access_log_line_has_no_query() {
             "outcome",
             "path",
             "peer_ip",
+            "proto",
             "status",
             "term",
             "ts",
@@ -600,6 +601,7 @@ async fn access_log_line_has_no_query() {
     assert_eq!(line["peer_ip"], "127.0.0.1");
     assert_eq!(line["client_ip"], "127.0.0.1");
     assert_eq!(line["method"], "GET");
+    assert_eq!(line["proto"], "http/1.1");
     assert_eq!(line["host"], "example.test");
     assert_eq!(line["status"], 200);
     assert_eq!(line["bytes"], 5);
@@ -625,13 +627,28 @@ async fn rejected_request_logs_null_host_and_path() {
     assert_eq!(line["outcome"], "error");
 }
 
-#[test]
-fn run_refuses_tls_listener() {
+/// `anvil run` serves a `tls = "auto"` listener: the binary starts, prints the bound
+/// address, and a TLS client trusting the test CA gets a proxied answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_starts_tls_listener() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let up = upstream(|_| ok("hello")).await;
+    let ca = Ca::new();
     let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "web.test", &["web.test"]);
+    // A stray file in the store is a warning on stderr, never a startup failure.
+    std::fs::write(certs.join(".DS_Store"), b"x").unwrap();
     let path = dir.path().join("anvil.toml");
-    let cfg = r#"
+    let cfg = format!(
+        r#"
+[tls]
+cert_dir = "{}"
+default_cert = "web.test"
+
 [upstreams.app]
-servers = ["127.0.0.1:9"]
+servers = ["{}"]
 
 [sites.app]
 upstream = "app"
@@ -639,19 +656,65 @@ upstream = "app"
 [[listeners]]
 name = "web"
 bind = ["127.0.0.1:0"]
-tls = "default"
+tls = "auto"
 default_site = "app"
-"#;
+"#,
+        certs.display(),
+        up.addr
+    );
     std::fs::write(&path, cfg).unwrap();
-    assert_cmd::Command::cargo_bin("anvil")
-        .unwrap()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_anvil"))
         .arg("run")
         .arg(&path)
-        .assert()
-        .code(1)
-        .stderr(predicates::str::contains(
-            r#"listener "web": tls must be "auto", got "default""#,
-        ));
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let addr = loop {
+        match rx.recv_timeout(WAIT) {
+            Ok(line) => {
+                if let Some(a) = line.strip_prefix(r#"anvil: listener "web" on "#) {
+                    break a.parse::<std::net::SocketAddr>().unwrap();
+                }
+                seen.push(line);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                panic!("anvil did not start a listener: {seen:?}");
+            }
+        }
+    };
+    let result = async {
+        let mut c = tls_connect(addr, ca.client_config(&[]), "web.test").await?;
+        let req = "GET / HTTP/1.1\r\nHost: web.test\r\n\r\n";
+        c.stream.write_all(req.as_bytes()).await?;
+        Ok::<_, std::io::Error>(read_response(&mut c, false).await)
+    }
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let resp = result.unwrap().expect("a response");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello");
+    assert!(!seen.iter().any(|l| l.contains("plan 1c")), "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|l| l.contains("warning") && l.contains(".DS_Store")),
+        "{seen:?}"
+    );
 }
 
 /// Regression caught: closing with unread client bytes and no half-close/drain. The kernel

@@ -159,6 +159,16 @@ fn check_key_mode(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The DNS names (lowercase) in the leaf of a certificate chain; empty when the chain has no
+/// parseable leaf.
+pub fn leaf_dns_names(key: &CertifiedKey) -> Vec<String> {
+    key.cert
+        .first()
+        .and_then(|leaf| leaf_facts(leaf).ok())
+        .map(|(names, _)| names)
+        .unwrap_or_default()
+}
+
 /// DNS subjectAltNames (lowercase) and notAfter of a leaf certificate.
 fn leaf_facts(der: &CertificateDer<'_>) -> Result<(Vec<String>, SystemTime), String> {
     use x509_parser::extensions::GeneralName;
