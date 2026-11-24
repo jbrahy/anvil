@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-message"
+version = "0.1.0"
+dependencies = [
+ "anvil-policy",
+ "http",
+]
+
+[[package]]
 name = "anvil-policy"
 version = "0.1.0"
 dependencies = [
