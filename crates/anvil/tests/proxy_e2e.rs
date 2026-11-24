@@ -1072,3 +1072,53 @@ async fn tls_upstream_gets_request_host_as_sni() {
         vec![(Some("example.test".to_string()), "example.test".to_string())]
     );
 }
+
+/// Regression caught: a server the active check has marked down is still dialed, or the
+/// all-down case answers 502 (a connect attempt) instead of an immediate 503 `no_server`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_servers_down_503_no_server() {
+    let up = upstream(|_| {
+        vec![Step::Write(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )]
+    })
+    .await;
+    // fall = 1 and a long interval: the first check marks the only server down.
+    let cfg = format!(
+        r#"
+[upstreams.app]
+servers = ["{}"]
+health = {{ path = "/h", interval = "1h", fall = 1 }}
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+"#,
+        up.addr
+    );
+    let anvil = start(&cfg).await;
+    // Wait for the first check to land.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while up.seen().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = up.seen().len();
+    let t = Instant::now();
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 503);
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(up.seen().len(), before, "a down server was dialed");
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["outcome"], "error");
+    assert_eq!(line["term"], "no_server");
+    assert_eq!(line["status"], 503);
+}

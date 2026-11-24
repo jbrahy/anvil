@@ -6,7 +6,8 @@
 //! the SNI name, so hyper-util pools connections per SNI; for cleartext upstreams it is
 //! a fixed per-upstream key. Its port is fixed and never dialed.
 
-use crate::upstream::BoxError;
+use crate::health::ServerState;
+use crate::upstream::{BoxError, ProxyError};
 use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -36,7 +37,7 @@ pub(crate) enum Sni {
 
 #[derive(Clone)]
 pub(crate) struct UpstreamConnector {
-    servers: Arc<[String]>,
+    servers: Arc<[Arc<ServerState>]>,
     next: Arc<AtomicUsize>,
     connect_timeout: Duration,
     /// One permit per live connection, so client-chosen pool keys cannot pile up
@@ -48,7 +49,7 @@ pub(crate) struct UpstreamConnector {
 
 impl UpstreamConnector {
     pub(crate) fn new(
-        servers: Vec<String>,
+        servers: Vec<Arc<ServerState>>,
         connect_timeout: Duration,
         max_connections: usize,
         tls: Option<(TlsConnector, Sni)>,
@@ -62,19 +63,24 @@ impl UpstreamConnector {
         }
     }
 
-    /// Round-robin over new connections. This is where health filtering belongs.
-    fn pick(&self) -> Option<&str> {
-        if self.servers.is_empty() {
+    /// Round-robin over new connections, skipping servers that are down. `None` when
+    /// none is up (or there are none).
+    fn pick(&self) -> Option<Arc<ServerState>> {
+        let n = self.servers.len();
+        if n == 0 {
             return None;
         }
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len();
-        Some(&self.servers[i])
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        (0..n)
+            .map(|k| &self.servers[start.wrapping_add(k) % n])
+            .find(|s| s.is_up())
+            .cloned()
     }
 }
 
 /// The server name for a URI host. A bracketed or bare IP literal becomes an IP name (no
 /// SNI is sent for it, RFC 6066); anything else must be a valid DNS name for rustls.
-fn server_name(uri_host: &str) -> Result<ServerName<'static>, BoxError> {
+pub(crate) fn server_name(uri_host: &str) -> Result<ServerName<'static>, BoxError> {
     let h = uri_host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -95,6 +101,8 @@ impl Service<Uri> for UpstreamConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            // Nothing up: answer at once, without dialing or taking a permit.
+            let server = this.pick().ok_or(ProxyError::NoServer)?;
             // Held by the returned `Conn`, so it is released when hyper drops the
             // connection. Never waits: a full upstream is a fast 502.
             let permit = this
@@ -102,25 +110,43 @@ impl Service<Uri> for UpstreamConnector {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| "upstream connection limit reached")?;
-            let server = this.pick().ok_or("upstream has no servers")?.to_owned();
             let name = match &this.tls {
                 None => None,
                 Some((_, Sni::Fixed(n))) => Some(n.clone()),
                 Some((_, Sni::FromUri)) => Some(server_name(uri.host().unwrap_or_default())?),
             };
-            let connect = async {
-                let tcp = TcpStream::connect(&server).await?;
-                match (&this.tls, name) {
-                    (Some((c, _)), Some(name)) => {
-                        let tls = c.connect(name, tcp).await?;
-                        Ok::<_, BoxError>(Stream::Tls(Box::new(tls)))
+            // Only a failed or timed-out TCP connect counts against the server; a TLS
+            // failure is a certificate or protocol problem, not a dead server. The
+            // timeout bounds TCP and handshake together.
+            let started = tokio::time::Instant::now();
+            let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
+            let tcp =
+                match tokio::time::timeout(this.connect_timeout, TcpStream::connect(&server.addr))
+                    .await
+                {
+                    Ok(Ok(t)) => {
+                        server.connect_succeeded();
+                        t
                     }
-                    _ => Ok(Stream::Plain(tcp)),
+                    Ok(Err(e)) => {
+                        server.connect_failed();
+                        return Err(e.into());
+                    }
+                    Err(_) => {
+                        server.connect_failed();
+                        return Err(timed_out().into());
+                    }
+                };
+            let stream = match (&this.tls, name) {
+                (Some((c, _)), Some(name)) => {
+                    let left = this.connect_timeout.saturating_sub(started.elapsed());
+                    let tls = tokio::time::timeout(left, c.connect(name, tcp))
+                        .await
+                        .map_err(|_| timed_out())??;
+                    Stream::Tls(Box::new(tls))
                 }
+                _ => Stream::Plain(tcp),
             };
-            let stream = tokio::time::timeout(this.connect_timeout, connect)
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
             Ok(Conn(TokioIo::new(stream), permit))
         })
     }

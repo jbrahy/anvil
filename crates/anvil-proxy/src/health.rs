@@ -1,0 +1,232 @@
+//! Server health: one `ServerState` per configured server, moved by active checks (a
+//! tokio task per server, owned by `Upstreams`) and by passive marking from connect
+//! failures. The connector skips servers that are down.
+
+use crate::connector::{Sni, server_name};
+use crate::upstream::BoxError;
+use anvil_config::schema::{ExpectStatus, HealthCheck};
+use rustls::pki_types::ServerName;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_rustls::TlsConnector;
+
+/// Consecutive connect failures that mark a server down.
+pub(crate) const PASSIVE_FAILS: u32 = 3;
+/// How long a passively downed server stays down when the upstream has no active check.
+pub(crate) const PASSIVE_DOWN: Duration = Duration::from_secs(10);
+
+/// One server and whether it takes traffic. Servers start up.
+pub(crate) struct ServerState {
+    pub(crate) addr: String,
+    up: AtomicBool,
+    /// Consecutive failed connects, reset by a successful one.
+    connect_failures: AtomicU32,
+    /// Without an active check a passive mark expires: milliseconds after `base`, 0 = none.
+    passive_expiry: bool,
+    base: Instant,
+    down_until_ms: AtomicU64,
+}
+
+impl ServerState {
+    /// `has_check`: the upstream has an active check. Without one, passive marks expire.
+    pub(crate) fn new(addr: String, has_check: bool) -> ServerState {
+        ServerState {
+            addr,
+            up: AtomicBool::new(true),
+            connect_failures: AtomicU32::new(0),
+            passive_expiry: !has_check,
+            base: Instant::now(),
+            down_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn is_up(&self) -> bool {
+        if self.up.load(Ordering::Acquire) {
+            return true;
+        }
+        let until = self.down_until_ms.load(Ordering::Acquire);
+        if self.passive_expiry && until != 0 && self.now_ms() >= until {
+            self.mark_up();
+            return true;
+        }
+        false
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn mark_up(&self) {
+        self.connect_failures.store(0, Ordering::Release);
+        self.down_until_ms.store(0, Ordering::Release);
+        self.up.store(true, Ordering::Release);
+    }
+
+    fn mark_down(&self) {
+        self.up.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn connect_succeeded(&self) {
+        self.connect_failures.store(0, Ordering::Release);
+    }
+
+    /// A TCP connect to this server failed or timed out.
+    pub(crate) fn connect_failed(&self) {
+        let n = self.connect_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if n >= PASSIVE_FAILS {
+            if self.passive_expiry {
+                // +1 so the stored value is never the "none" marker 0.
+                let until = self.now_ms() + PASSIVE_DOWN.as_millis() as u64 + 1;
+                self.down_until_ms.store(until, Ordering::Release);
+            }
+            self.mark_down();
+        }
+    }
+}
+
+/// The settings of an active check, resolved from config.
+struct Check {
+    path: String,
+    method: String,
+    host: Option<String>,
+    expect: ExpectStatus,
+    interval: Duration,
+    timeout: Duration,
+    rise: u32,
+    fall: u32,
+}
+
+/// Stops its tasks when dropped.
+pub(crate) struct Checks(Vec<JoinHandle<()>>);
+
+impl Drop for Checks {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+/// Starts one check task per server. Must run inside a tokio runtime. The probes dial
+/// on their own, outside the connector's connection cap, with the request path's TLS
+/// settings.
+pub(crate) fn spawn_checks(
+    servers: &[Arc<ServerState>],
+    hc: &HealthCheck,
+    tls: Option<(TlsConnector, Sni)>,
+) -> Checks {
+    // Compile already validated `expect_status`; a hand-built config that is wrong
+    // falls back to the default.
+    let expect = ExpectStatus::parse(&hc.expect_status)
+        .or_else(|_| ExpectStatus::parse("2xx"))
+        .expect("2xx parses");
+    let check = Arc::new(Check {
+        path: hc.path.clone(),
+        method: hc.method.clone(),
+        host: hc.host.clone(),
+        expect,
+        interval: hc.interval.0,
+        timeout: hc.timeout.0,
+        rise: hc.rise,
+        fall: hc.fall,
+    });
+    let tls = Arc::new(tls);
+    Checks(
+        servers
+            .iter()
+            .map(|s| tokio::spawn(run(s.clone(), check.clone(), tls.clone())))
+            .collect(),
+    )
+}
+
+/// One server's check loop: first probe at once, then every `interval`.
+async fn run(state: Arc<ServerState>, check: Arc<Check>, tls: Arc<Option<(TlsConnector, Sni)>>) {
+    let mut tick = tokio::time::interval(check.interval);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (mut ok, mut bad) = (0u32, 0u32);
+    loop {
+        tick.tick().await;
+        let pass = matches!(
+            tokio::time::timeout(check.timeout, probe(&state.addr, &check, tls.as_ref().as_ref()))
+                .await,
+            Ok(Ok(code)) if check.expect.matches(code)
+        );
+        if pass {
+            (ok, bad) = (ok.saturating_add(1), 0);
+            if ok >= check.rise && !state.up.load(Ordering::Acquire) {
+                state.mark_up();
+            }
+        } else {
+            (ok, bad) = (0, bad.saturating_add(1));
+            if bad >= check.fall {
+                state.mark_down();
+            }
+        }
+    }
+}
+
+/// The host part of a `host[:port]` or `[v6]:port` authority.
+fn strip_port(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !h.ends_with(':') => h,
+        _ => authority,
+    }
+}
+
+/// One check: connect, optional TLS, send the request, read the status code. The caller
+/// bounds it with the check timeout.
+async fn probe(
+    server: &str,
+    check: &Check,
+    tls: Option<&(TlsConnector, Sni)>,
+) -> Result<u16, BoxError> {
+    let tcp = TcpStream::connect(server).await?;
+    let host = check.host.as_deref().unwrap_or(server);
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        check.method, check.path
+    );
+    match tls {
+        None => Ok(exchange(tcp, &req).await?),
+        Some((connector, sni)) => {
+            // SNI: health.host, else the fixed sni, else the server address.
+            let name: ServerName<'static> = match (&check.host, sni) {
+                (Some(h), _) => server_name(strip_port(h))?,
+                (None, Sni::Fixed(n)) => n.clone(),
+                (None, Sni::FromUri) => server_name(strip_port(server))?,
+            };
+            let stream = connector.connect(name, tcp).await?;
+            Ok(exchange(stream, &req).await?)
+        }
+    }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &str) -> io::Result<u16> {
+    s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    while !buf.contains(&b'\n') && buf.len() < 256 {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let line = buf.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = std::str::from_utf8(line).unwrap_or_default();
+    let mut parts = line.split(' ');
+    match (parts.next(), parts.next().map(str::parse::<u16>)) {
+        (Some(v), Some(Ok(code))) if v.starts_with("HTTP/1.") => Ok(code),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no HTTP status line",
+        )),
+    }
+}

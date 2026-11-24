@@ -124,7 +124,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny` or `error` (anvil generated an error). |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_timeout` or `upstream_abort`. |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
 | `dur_ms` | From the end of the request head to the end of the response. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 

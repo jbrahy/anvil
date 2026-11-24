@@ -303,6 +303,7 @@ pub(crate) enum Term {
     UpstreamConnect,
     UpstreamTimeout,
     UpstreamAbort,
+    NoServer,
 }
 
 /// One request. `status` is null when no response was written; `method`, `host` and

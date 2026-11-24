@@ -277,6 +277,51 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    fn check_health(&mut self, owner: &str, h: &anvil_config::schema::HealthCheck) {
+        if !valid_check_path(&h.path) {
+            self.err(
+                owner,
+                format!(
+                    "health.path {:?} must be an origin-form path: start with \"/\", no \"//\" start, spaces, control characters or \"#\"",
+                    h.path
+                ),
+            );
+        }
+        if let Err(m) = anvil_config::schema::ExpectStatus::parse(&h.expect_status) {
+            self.err(owner, format!("health.{m}"));
+        }
+        for (name, n) in [("rise", h.rise), ("fall", h.fall)] {
+            if !(1..=100).contains(&n) {
+                self.err(owner, format!("health.{name} must be from 1 to 100"));
+            }
+        }
+        if h.timeout.0 >= h.interval.0 {
+            self.err(
+                owner,
+                "health.timeout must be less than health.interval".to_string(),
+            );
+        }
+        if h.method.is_empty() || !h.method.bytes().all(|b| b.is_ascii_uppercase()) {
+            self.err(
+                owner,
+                format!(
+                    "health.method {:?} must be upper-case letters, for example \"GET\"",
+                    h.method
+                ),
+            );
+        }
+        if let Some(host) = &h.host
+            && !valid_check_host(host)
+        {
+            self.err(
+                owner,
+                format!(
+                    "health.host {host:?} is not a host name or IP address, with an optional port"
+                ),
+            );
+        }
+    }
+
     fn err(&mut self, ctx: &str, message: String) {
         self.errors.push(Diagnostic {
             file: self.loaded.config_path.clone(),
@@ -336,6 +381,9 @@ impl Compiler<'_> {
                     &owner,
                     "max_connections must be from 1 to 100000".to_string(),
                 );
+            }
+            if let Some(h) = &u.health {
+                self.check_health(&owner, h);
             }
             if let Some(t) = &u.tls {
                 if !t.verify && t.ca_file.is_some() {
@@ -887,4 +935,25 @@ impl Policy {
             upstreams: cfg.upstreams.clone(),
         })
     }
+}
+
+/// An origin-form path for a health check: `/...`, not `//...`, no whitespace, control
+/// characters or fragment.
+fn valid_check_path(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.starts_with("//")
+        && p.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+}
+
+/// `host`, `host:port`, `1.2.3.4[:port]` or `[v6][:port]` for the check's Host header.
+fn valid_check_host(h: &str) -> bool {
+    let name = match h.rsplit_once(':') {
+        Some((n, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => h,
+    };
+    let name = name
+        .strip_prefix('[')
+        .and_then(|n| n.strip_suffix(']'))
+        .unwrap_or(name);
+    name.parse::<std::net::IpAddr>().is_ok() || rustls_pki_types::DnsName::try_from(name).is_ok()
 }

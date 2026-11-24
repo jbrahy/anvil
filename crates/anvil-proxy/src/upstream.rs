@@ -3,6 +3,7 @@
 //! only as pool keys.
 
 use crate::connector::{Sni, UpstreamConnector};
+use crate::health::{Checks, ServerState, spawn_checks};
 use anvil_config::schema::{Upstream, UpstreamTls};
 use anvil_policy::Host;
 use bytes::Bytes;
@@ -38,13 +39,29 @@ pub enum ProxyError {
     Connect,
     Timeout,
     Protocol,
+    /// Every server of the upstream is down. Nothing was dialed.
+    NoServer,
 }
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ProxyError::Connect => "upstream connect failed",
+            ProxyError::Timeout => "upstream timed out",
+            ProxyError::Protocol => "upstream protocol error",
+            ProxyError::NoServer => "no upstream server is up",
+        })
+    }
+}
+
+impl std::error::Error for ProxyError {}
 
 impl ProxyError {
     pub fn status(&self) -> StatusCode {
         match self {
             ProxyError::Connect | ProxyError::Protocol => StatusCode::BAD_GATEWAY,
             ProxyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            ProxyError::NoServer => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -60,6 +77,8 @@ struct Pool {
 
 pub struct Upstreams {
     pools: BTreeMap<String, Pool>,
+    /// Dropping `Upstreams` stops every active check (a reload relies on this).
+    _checks: Vec<Checks>,
 }
 
 impl Upstreams {
@@ -70,6 +89,7 @@ impl Upstreams {
             .values()
             .any(|u| u.tls.as_ref().is_some_and(|t| t.verify))
             .then(system_roots);
+        let mut checks = Vec::new();
         let pools = upstreams
             .iter()
             .map(|(name, u)| {
@@ -82,8 +102,16 @@ impl Upstreams {
                     };
                     (TlsConnector::from(Arc::new(cfg)), sni)
                 });
+                let servers: Vec<Arc<ServerState>> = u
+                    .servers
+                    .iter()
+                    .map(|a| Arc::new(ServerState::new(a.clone(), u.health.is_some())))
+                    .collect();
+                if let Some(hc) = &u.health {
+                    checks.push(spawn_checks(&servers, hc, tls.clone()));
+                }
                 let conn = UpstreamConnector::new(
-                    u.servers.clone(),
+                    servers,
                     connect_timeout,
                     u.max_connections
                         .map_or(DEFAULT_MAX_CONNECTIONS, |n| n as usize),
@@ -113,7 +141,10 @@ impl Upstreams {
                 (name.clone(), pool)
             })
             .collect();
-        Upstreams { pools }
+        Upstreams {
+            pools,
+            _checks: checks,
+        }
     }
 
     /// Sends `req` (origin-form URI) to a server of upstream `name`, chosen by the
@@ -146,10 +177,22 @@ impl Upstreams {
         match tokio::time::timeout(pool.timeout, pool.client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(e)) if e.is_connect() => Err(ProxyError::Connect),
+            Ok(Err(e)) if e.is_connect() => Err(connect_error(&e)),
             Ok(Err(_)) => Err(ProxyError::Protocol),
         }
     }
+}
+
+/// A connect error is `NoServer` when the connector said so, else `Connect`.
+fn connect_error(e: &(dyn std::error::Error + 'static)) -> ProxyError {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if let Some(p) = err.downcast_ref::<ProxyError>() {
+            return *p;
+        }
+        cur = err.source();
+    }
+    ProxyError::Connect
 }
 
 fn fixed_name(t: &UpstreamTls) -> Option<ServerName<'static>> {

@@ -858,3 +858,84 @@ fn ca_file_with_verify_false_rejected() {
         "{diags:?}"
     );
 }
+
+fn health_src(health: &str) -> String {
+    format!(
+        "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\nhealth = {{ {health} }}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+    )
+}
+
+#[test]
+fn health_defaults_and_valid_forms_compile() {
+    for ok in [
+        r#"path = "/healthz""#,
+        r#"path = "/h?x=1", interval = "10s", timeout = "9s", method = "HEAD", host = "app.internal:8080", expect_status = "200,204", rise = 1, fall = 100"#,
+        r#"path = "/h", expect_status = "2xx,3xx", rise = 100, fall = 1"#,
+    ] {
+        assert!(compile(&health_src(ok), &[]).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn health_bad_expect_status_rejected() {
+    for bad in ["", "2x", "600", "099", "6xx", "200,", "abc", "2xx 3xx"] {
+        let src = health_src(&format!("path = \"/h\", expect_status = {bad:?}"));
+        one(&src, "expect_status");
+    }
+}
+
+#[test]
+fn health_rise_fall_range_rejected() {
+    for field in ["rise", "fall"] {
+        for bad in ["0", "101"] {
+            let src = health_src(&format!("path = \"/h\", {field} = {bad}"));
+            one(&src, &format!("health.{field} must be from 1 to 100"));
+        }
+    }
+}
+
+#[test]
+fn health_timeout_must_be_less_than_interval() {
+    for (i, t) in [("2s", "2s"), ("1s", "3s"), ("1s", "2s")] {
+        let src = health_src(&format!("path = \"/h\", interval = {i:?}, timeout = {t:?}"));
+        one(&src, "health.timeout must be less than health.interval");
+    }
+    // The default timeout is 2s, so a short interval alone is refused too.
+    one(
+        &health_src("path = \"/h\", interval = \"1s\""),
+        "health.timeout must be less than health.interval",
+    );
+}
+
+#[test]
+fn health_path_must_be_origin_form() {
+    for bad in [
+        "healthz",
+        "",
+        "http://x/h",
+        "//x",
+        "/a b",
+        "/a\r\nb",
+        "/a#f",
+        "*",
+    ] {
+        let src = health_src(&format!("path = {bad:?}"));
+        one(&src, "health.path");
+    }
+}
+
+#[test]
+fn health_method_and_host_validated() {
+    for bad in ["get", "GE T", "", "GET\r\nX: y"] {
+        one(
+            &health_src(&format!("path = \"/h\", method = {bad:?}")),
+            "health.method",
+        );
+    }
+    for bad in ["", "a b", "a\r\nb", "bad_host!", "a..b"] {
+        one(
+            &health_src(&format!("path = \"/h\", host = {bad:?}")),
+            "health.host",
+        );
+    }
+}

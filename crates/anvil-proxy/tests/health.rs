@@ -1,0 +1,465 @@
+//! Health checks, passive marking and the immediate 503. Upstreams are raw loopback
+//! servers that record what they were asked and answer with a scripted status. Checks
+//! run on real time with short intervals; the passive timer test uses paused time.
+
+use anvil_config::Duration;
+use anvil_config::schema::{HealthCheck, Upstream, UpstreamTls};
+use anvil_policy::Host;
+use anvil_proxy::{ProxyBody, ProxyError, Upstreams};
+use bytes::Bytes;
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as Std, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+/// (request line, Host header, SNI)
+type Req = (String, String, Option<String>);
+type Seen = Arc<Mutex<Vec<Req>>>;
+
+const CHECK: &str = "/healthz";
+
+/// A scripted origin. `status` answers every request.
+struct Origin {
+    addr: SocketAddr,
+    status: Arc<AtomicU16>,
+    accepted: Arc<AtomicUsize>,
+    /// (request line, Host header, SNI) of every request.
+    seen: Seen,
+}
+
+impl Origin {
+    fn checks(&self) -> Vec<Req> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, _, _)| l.contains(CHECK))
+            .cloned()
+            .collect()
+    }
+    fn non_checks(&self) -> usize {
+        let total = self.seen.lock().unwrap().len();
+        total - self.checks().len()
+    }
+}
+
+async fn origin(status: u16) -> Origin {
+    origin_on("127.0.0.1:0", status, None).await
+}
+
+async fn origin_on(bind: &str, status: u16, tls: Option<Arc<rustls::ServerConfig>>) -> Origin {
+    let l = TcpListener::bind(bind).await.unwrap();
+    let o = Origin {
+        addr: l.local_addr().unwrap(),
+        status: Arc::new(AtomicU16::new(status)),
+        accepted: Arc::default(),
+        seen: Arc::default(),
+    };
+    let (st, acc, seen) = (o.status.clone(), o.accepted.clone(), o.seen.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else { return };
+            acc.fetch_add(1, Ordering::SeqCst);
+            let (st, seen) = (st.clone(), seen.clone());
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                match tls {
+                    None => serve(s, None, st, seen).await,
+                    Some(cfg) => {
+                        let Ok(t) = TlsAcceptor::from(cfg).accept(s).await else {
+                            return;
+                        };
+                        let sni = t.get_ref().1.server_name().map(str::to_owned);
+                        serve(t, Some(sni), st, seen).await
+                    }
+                }
+            });
+        }
+    });
+    o
+}
+
+async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut s: S,
+    sni: Option<Option<String>>,
+    st: Arc<AtomicU16>,
+    seen: Seen,
+) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let line = text.lines().next().unwrap_or_default().to_owned();
+    let host = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Host: ")
+                .or_else(|| l.strip_prefix("host: "))
+        })
+        .unwrap_or_default()
+        .to_owned();
+    seen.lock().unwrap().push((line, host, sni.flatten()));
+    let code = st.load(Ordering::SeqCst);
+    let _ = s
+        .write_all(
+            format!("HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .as_bytes(),
+        )
+        .await;
+    let _ = s.shutdown().await;
+}
+
+fn tls_server(sans: &[&str]) -> Arc<rustls::ServerConfig> {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = sans
+        .iter()
+        .map(|s| rcgen::SanType::DnsName((*s).try_into().unwrap()))
+        .collect();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap(),
+    )
+}
+
+fn ms(n: u64) -> Duration {
+    Duration(Std::from_millis(n))
+}
+
+fn health(interval: Duration) -> HealthCheck {
+    HealthCheck {
+        path: CHECK.to_string(),
+        interval,
+        timeout: ms(40),
+        method: "GET".to_string(),
+        host: None,
+        expect_status: "2xx".to_string(),
+        rise: 2,
+        fall: 3,
+    }
+}
+
+fn cfg(
+    servers: &[SocketAddr],
+    health: Option<HealthCheck>,
+    tls: Option<UpstreamTls>,
+) -> BTreeMap<String, Upstream> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "u".to_string(),
+        Upstream {
+            servers: servers.iter().map(ToString::to_string).collect(),
+            health,
+            connect_timeout: Some(Duration(Std::from_secs(2))),
+            timeout: Some(Duration(Std::from_secs(5))),
+            tls,
+            max_connections: None,
+        },
+    );
+    m
+}
+
+async fn get(ups: &Upstreams) -> Result<u16, ProxyError> {
+    let body: ProxyBody = Full::new(Bytes::new())
+        .map_err(|e: Infallible| match e {})
+        .boxed();
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/p")
+        .header("host", "site.test")
+        .body(body)
+        .unwrap();
+    let resp = ups
+        .send("u", &Host::parse("site.test").unwrap(), req)
+        .await?;
+    let s = resp.status().as_u16();
+    resp.into_body().collect().await.unwrap();
+    Ok(s)
+}
+
+/// Polls `f` every 5ms for up to 10s.
+async fn until<F: FnMut() -> bool>(mut f: F) {
+    let deadline = Instant::now() + Std::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < deadline, "condition not reached in 10s");
+        tokio::time::sleep(Std::from_millis(5)).await;
+    }
+}
+
+/// Polls requests until one returns `want` (Ok status, or the error).
+async fn until_result(ups: &Upstreams, want: Result<u16, ProxyError>) {
+    let deadline = Instant::now() + Std::from_secs(10);
+    while get(ups).await != want {
+        assert!(Instant::now() < deadline, "never saw {want:?}");
+        tokio::time::sleep(Std::from_millis(5)).await;
+    }
+}
+
+/// Regression caught: servers start down, so a fresh start or reload answers 503 until
+/// the first checks pass.
+#[tokio::test]
+async fn starts_up() {
+    let o = origin(500).await;
+    // Interval of an hour: only the first check runs, one failure of three.
+    let ups = Upstreams::from_config(&cfg(
+        &[o.addr],
+        Some(health(Duration(Std::from_secs(3600)))),
+        None,
+    ));
+    assert_eq!(get(&ups).await, Ok(500));
+}
+
+/// Regression caught: `fall` is ignored (one failed check marks the server down, or it
+/// never goes down).
+#[tokio::test]
+async fn goes_down_after_fall_failures() {
+    let o = origin(500).await;
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(health(ms(60))), None));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+    // First seen down: no earlier than the third failed check.
+    assert!(o.checks().len() >= 3, "{} checks", o.checks().len());
+}
+
+/// Regression caught: `rise` is ignored (one good check brings the server back), or a
+/// recovered server is never put back.
+#[tokio::test]
+async fn recovers_after_rise() {
+    let o = origin(500).await;
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(health(ms(60))), None));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+    let failed = o.checks().len();
+    o.status.store(200, Ordering::SeqCst);
+    until_result(&ups, Ok(200)).await;
+    // Traffic returns on the second good check, not the first.
+    assert!(
+        o.checks().len() >= failed + 2,
+        "{} checks",
+        o.checks().len()
+    );
+}
+
+/// Regression caught: `expect_status` is ignored and only 2xx counts, or any answer counts.
+#[tokio::test]
+async fn expect_status_classes() {
+    // 302 is a failure by default.
+    let o = origin(302).await;
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(health(ms(60))), None));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+    // "200,204" and "2xx,3xx" accept it.
+    for (expect, status) in [("2xx,3xx", 302), ("200,204", 204)] {
+        let o = origin(status).await;
+        let mut h = health(ms(40));
+        h.expect_status = expect.to_string();
+        let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
+        until(|| o.checks().len() >= 6).await;
+        assert_eq!(get(&ups).await, Ok(status), "{expect}");
+    }
+    // "200,204" refuses a 201.
+    let o = origin(201).await;
+    let mut h = health(ms(60));
+    h.expect_status = "200,204".to_string();
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+}
+
+/// Regression caught: the check sends the wrong method or path, or the server address
+/// instead of `host` as the Host header.
+#[tokio::test]
+async fn health_host_header_sent() {
+    let o = origin(200).await;
+    let mut h = health(ms(60));
+    h.host = Some("app.internal".to_string());
+    h.method = "HEAD".to_string();
+    let _ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
+    until(|| !o.checks().is_empty()).await;
+    let (line, host, _) = o.checks()[0].clone();
+    assert_eq!(line, format!("HEAD {CHECK} HTTP/1.1"));
+    assert_eq!(host, "app.internal");
+
+    // Default: the server address.
+    let o = origin(200).await;
+    let _ups = Upstreams::from_config(&cfg(&[o.addr], Some(health(ms(60))), None));
+    until(|| !o.checks().is_empty()).await;
+    assert_eq!(o.checks()[0].0, format!("GET {CHECK} HTTP/1.1"));
+    assert_eq!(o.checks()[0].1, o.addr.to_string());
+}
+
+fn tls_cfg(verify: bool, sni: &str) -> UpstreamTls {
+    UpstreamTls {
+        verify,
+        sni: sni.to_string(),
+        ca_file: None,
+    }
+}
+
+/// Regression caught: checks to a TLS upstream are sent in cleartext, ignore `verify`,
+/// or use the wrong SNI (must be `health.host`, else the fixed `sni`).
+#[tokio::test]
+async fn tls_health_check() {
+    // verify = false, health.host names the SNI.
+    let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["app.internal"]))).await;
+    let mut h = health(ms(60));
+    h.host = Some("app.internal".to_string());
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), Some(tls_cfg(false, "fixed.test"))));
+    until(|| !o.checks().is_empty()).await;
+    assert_eq!(o.checks()[0].2.as_deref(), Some("app.internal"));
+    assert_eq!(o.checks()[0].1, "app.internal");
+    drop(ups);
+
+    // No health.host: the fixed sni.
+    let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["fixed.test"]))).await;
+    let _ups = Upstreams::from_config(&cfg(
+        &[o.addr],
+        Some(health(ms(60))),
+        Some(tls_cfg(false, "fixed.test")),
+    ));
+    until(|| !o.checks().is_empty()).await;
+    assert_eq!(o.checks()[0].2.as_deref(), Some("fixed.test"));
+
+    // verify = true and an untrusted certificate: the check fails, the server goes down.
+    let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["fixed.test"]))).await;
+    let ups = Upstreams::from_config(&cfg(
+        &[o.addr],
+        Some(health(ms(60))),
+        Some(tls_cfg(true, "fixed.test")),
+    ));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+    assert!(o.checks().is_empty());
+}
+
+/// Regression caught: connect failures are not counted (a dead server is dialed forever),
+/// or one failure marks it down.
+#[tokio::test]
+async fn passive_connect_failures_mark_down() {
+    let dead = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let ups = Upstreams::from_config(&cfg(&[dead], None, None));
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+}
+
+/// Regression caught: a passively downed server never returns when there is no active
+/// check (permanent outage), or returns at once (no down time). Paused time.
+#[tokio::test(start_paused = true)]
+async fn passive_down_expires_without_active_check() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    let ups = Upstreams::from_config(&cfg(&[addr], None, None));
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+    tokio::time::advance(Std::from_secs(9)).await;
+    assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+    // Past 10s the server is tried again: a connect error, not an instant 503.
+    tokio::time::advance(Std::from_secs(2)).await;
+    assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+}
+
+/// Regression caught: the connector rotates over every server, down ones included.
+#[tokio::test]
+async fn down_server_skipped_in_rotation() {
+    let good = origin(200).await;
+    let bad = origin(500).await;
+    let mut h = health(Duration(Std::from_secs(3600)));
+    h.fall = 1;
+    // The check marks `bad` down on its first run; `good` stays up.
+    let ups = Upstreams::from_config(&cfg(&[good.addr, bad.addr], Some(h), None));
+    until(|| !bad.checks().is_empty() && !good.checks().is_empty()).await;
+    tokio::time::sleep(Std::from_millis(100)).await;
+    for _ in 0..8 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(bad.non_checks(), 0, "a down server received requests");
+    assert_eq!(good.non_checks(), 8);
+}
+
+/// Regression caught: with every server down the connector still dials (or waits on the
+/// connect timeout), so the 503 is slow or a connect error.
+#[tokio::test]
+async fn all_down_503_fast() {
+    let o = origin(500).await;
+    let mut h = health(Duration(Std::from_secs(3600)));
+    h.fall = 1;
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
+    until_result(&ups, Err(ProxyError::NoServer)).await;
+    let conns = o.accepted.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        let t = Instant::now();
+        assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+        assert!(t.elapsed() < Std::from_millis(100), "{:?}", t.elapsed());
+    }
+    assert_eq!(
+        o.accepted.load(Ordering::SeqCst),
+        conns,
+        "a down server was dialed"
+    );
+}
+
+/// Regression caught: check tasks outlive `Upstreams` (a reload would leak a set of
+/// checks per reload and keep probing removed servers).
+#[tokio::test]
+async fn checks_stop_when_upstreams_dropped() {
+    let o = origin(200).await;
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(health(ms(30))), None));
+    until(|| o.checks().len() >= 3).await;
+    drop(ups);
+    tokio::time::sleep(Std::from_millis(100)).await;
+    let n = o.accepted.load(Ordering::SeqCst);
+    tokio::time::sleep(Std::from_millis(300)).await;
+    assert_eq!(o.accepted.load(Ordering::SeqCst), n, "checks kept running");
+}
+
+/// Regression caught: probes take the request-path connection permits, so a saturated
+/// upstream (max_connections reached) fails its health checks and goes down.
+#[tokio::test]
+async fn probes_do_not_use_connection_permits() {
+    let o = origin(200).await;
+    let mut c = cfg(&[o.addr], Some(health(ms(30))), None);
+    c.get_mut("u").unwrap().max_connections = Some(1);
+    let ups = Upstreams::from_config(&c);
+    // Hold the only permit: a response whose body is never read keeps its connection.
+    let body: ProxyBody = Full::new(Bytes::new())
+        .map_err(|e: Infallible| match e {})
+        .boxed();
+    let req = Request::builder()
+        .uri("/p")
+        .header("host", "site.test")
+        .body(body)
+        .unwrap();
+    let held = ups
+        .send("u", &Host::parse("site.test").unwrap(), req)
+        .await
+        .unwrap();
+    // Probes must still reach the origin, one after another.
+    until(|| o.checks().len() >= 8).await;
+    drop(held);
+}

@@ -3,6 +3,7 @@
 
 mod connector;
 mod headers;
+mod health;
 mod upstream;
 
 pub use headers::{apply_response_ops, check_upstream_response, upstream_request_headers};

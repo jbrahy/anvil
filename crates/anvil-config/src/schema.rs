@@ -149,12 +149,103 @@ fn default_sni() -> String {
     "host".to_string()
 }
 
+/// Active health check of every server of an upstream.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
+    /// Origin-form path, for example `/healthz`.
     pub path: String,
-    pub interval: String,
-    pub expect_status: Option<String>,
+    /// Time between checks of one server. Default 5s.
+    #[serde(default = "default_interval")]
+    pub interval: Duration,
+    /// Bound on one check, connect to status line. Default 2s; less than `interval`.
+    #[serde(default = "default_check_timeout")]
+    pub timeout: Duration,
+    #[serde(default = "default_method")]
+    pub method: String,
+    /// Host header (and TLS SNI) of the check. Default: the server address.
+    pub host: Option<String>,
+    /// Comma list of codes or `Nxx` classes. Default `"2xx"`.
+    #[serde(default = "default_expect")]
+    pub expect_status: String,
+    /// Consecutive successes that bring a down server up. Default 2.
+    #[serde(default = "default_rise")]
+    pub rise: u32,
+    /// Consecutive failures that take an up server down. Default 3.
+    #[serde(default = "default_fall")]
+    pub fall: u32,
+}
+
+fn default_interval() -> Duration {
+    Duration(std::time::Duration::from_secs(5))
+}
+
+fn default_check_timeout() -> Duration {
+    Duration(std::time::Duration::from_secs(2))
+}
+
+fn default_method() -> String {
+    "GET".to_string()
+}
+
+fn default_expect() -> String {
+    "2xx".to_string()
+}
+
+fn default_rise() -> u32 {
+    2
+}
+
+fn default_fall() -> u32 {
+    3
+}
+
+/// A parsed `expect_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectStatus(Vec<StatusSpec>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusSpec {
+    Code(u16),
+    /// The hundreds digit, 1 to 5.
+    Class(u16),
+}
+
+impl ExpectStatus {
+    /// `"200,204"`, `"2xx"`, `"2xx,3xx"`. Codes are 100 to 599, classes `1xx` to `5xx`.
+    pub fn parse(s: &str) -> Result<ExpectStatus, String> {
+        let bad = |item: &str| {
+            format!(
+                "expect_status item {item:?} is not a code from 100 to 599 or a class like \"2xx\""
+            )
+        };
+        let mut specs = Vec::new();
+        for item in s.split(',') {
+            let item = item.trim();
+            let b = item.as_bytes();
+            let spec = match b {
+                [c @ b'1'..=b'5', b'x', b'x'] => StatusSpec::Class(u16::from(c - b'0')),
+                [a, b_, c] if b.iter().all(u8::is_ascii_digit) => {
+                    let n =
+                        u16::from(a - b'0') * 100 + u16::from(b_ - b'0') * 10 + u16::from(c - b'0');
+                    if !(100..=599).contains(&n) {
+                        return Err(bad(item));
+                    }
+                    StatusSpec::Code(n)
+                }
+                _ => return Err(bad(item)),
+            };
+            specs.push(spec);
+        }
+        Ok(ExpectStatus(specs))
+    }
+
+    pub fn matches(&self, status: u16) -> bool {
+        self.0.iter().any(|s| match *s {
+            StatusSpec::Code(c) => c == status,
+            StatusSpec::Class(k) => status / 100 == k,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

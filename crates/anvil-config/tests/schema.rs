@@ -125,3 +125,60 @@ fn unknown_limit_key_rejected() {
     let src = format!("[global.limits]\nmax_bodyy = 1\n{MIN}");
     assert!(anvil_config::parse_str(&src, Path::new("t.toml")).is_err());
 }
+
+#[test]
+fn health_defaults() {
+    let src = r#"
+        [upstreams.a]
+        servers = ["127.0.0.1:1"]
+        health = { path = "/h" }
+        [[listeners]]
+        name = "l"
+        bind = ["127.0.0.1:80"]
+    "#;
+    let cfg = anvil_config::parse_str(src, Path::new("t.toml")).unwrap();
+    let h = cfg.upstreams["a"].health.clone().unwrap();
+    let s = std::time::Duration::from_secs;
+    assert_eq!((h.interval.0, h.timeout.0), (s(5), s(2)));
+    assert_eq!(
+        (h.method.as_str(), h.expect_status.as_str()),
+        ("GET", "2xx")
+    );
+    assert_eq!((h.rise, h.fall, h.host), (2, 3, None));
+}
+
+#[test]
+fn health_interval_must_be_a_duration() {
+    let src = r#"
+        [upstreams.a]
+        servers = ["127.0.0.1:1"]
+        health = { path = "/h", interval = "soon" }
+        [[listeners]]
+        name = "l"
+        bind = ["127.0.0.1:80"]
+    "#;
+    assert!(anvil_config::parse_str(src, Path::new("t.toml")).is_err());
+}
+
+#[test]
+fn expect_status_matching() {
+    use anvil_config::schema::ExpectStatus;
+    let e = ExpectStatus::parse("200, 204,3xx").unwrap();
+    for (code, want) in [
+        (200, true),
+        (204, true),
+        (201, false),
+        (301, true),
+        (399, true),
+        (400, false),
+        (500, false),
+    ] {
+        assert_eq!(e.matches(code), want, "{code}");
+    }
+    assert!(ExpectStatus::parse("2xx").unwrap().matches(299));
+    for bad in [
+        "", "2x", "600", "099", "6xx", "0xx", "200,", "abc", "20", "2000",
+    ] {
+        assert!(ExpectStatus::parse(bad).is_err(), "{bad:?}");
+    }
+}
