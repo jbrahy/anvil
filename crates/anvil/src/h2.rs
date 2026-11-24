@@ -9,11 +9,11 @@ use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
 };
 use anvil_h1::{BoxError, ConnLimits};
-use anvil_message::{strip_hop_by_hop, validate_h2_request};
+use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
 use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, COOKIE, EXPECT};
+use http::header::{CONTENT_LENGTH, COOKIE};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -231,22 +231,39 @@ impl Drop for StreamLog {
 /// stream is already broken; every other outcome is an answer on the stream.
 async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBody>, BoxError> {
     let mut log = StreamLog::new(&ctx);
+    let limit = ctx.shared.limits.body_timeout;
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let mut headers = parts.headers;
     let authority = parts.uri.authority().map(|a| a.as_str());
     let path = parts.uri.path_and_query().map_or("", |p| p.as_str());
+    // HTTP/1's field count limit; the byte size is bounded by max_header_list_size.
+    if headers.len() > ctx.shared.limits.head.max_headers {
+        log.term = Term::BadRequest;
+        let parts = error_parts(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, None, None);
+        return Ok(local(parts, &method, log, limit));
+    }
     let valid = match validate_h2_request(&method, authority, path, &headers) {
         Ok(v) => v,
         Err(r) => {
             log.term = Term::BadRequest;
-            return Ok(local(error_parts(r.status, None, None), &method, log));
+            return Ok(local(
+                error_parts(r.status, None, None),
+                &method,
+                log,
+                limit,
+            ));
         }
     };
-    if !expect_ok(&headers) {
+    // `100-continue` passes (core removes it before the upstream); anything else is 417.
+    if let Err(r) = expect_continue(&headers) {
         log.term = Term::BadRequest;
-        let parts = error_parts(StatusCode::EXPECTATION_FAILED, None, None);
-        return Ok(local(parts, &method, log));
+        return Ok(local(
+            error_parts(r.status, None, None),
+            &method,
+            log,
+            limit,
+        ));
     }
     join_cookies(&mut headers);
     let facts = RequestFacts {
@@ -263,7 +280,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     if !host_covered(Some(&ctx.names), &valid.host) {
         log.term = Term::BadRequest;
         let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
-        return Ok(local(parts, &method, log));
+        return Ok(local(parts, &method, log, limit));
     }
     let decision = decide(&ctx.shared, &ctx.listener, &facts);
     log.client_ip = decision.client_ip;
@@ -282,28 +299,14 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         _ => match local_parts(&decision, &facts) {
             Ok(p) => {
                 log.outcome = p.outcome;
-                Ok(local(p, &method, log))
+                Ok(local(p, &method, log, limit))
             }
             Err(status) => {
                 log.fail(Term::Internal);
                 let parts = error_parts(status, Some(&decision), Some(&facts));
-                Ok(local(parts, &method, log))
+                Ok(local(parts, &method, log, limit))
             }
         },
-    }
-}
-
-/// No `Expect`, or exactly one `100-continue` (which core removes before the upstream);
-/// anything else is 417, as on HTTP/1.
-fn expect_ok(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(EXPECT).iter();
-    match (values.next(), values.next()) {
-        (None, _) => true,
-        (Some(v), None) => v
-            .as_bytes()
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"100-continue"),
-        _ => false,
     }
 }
 
@@ -318,14 +321,15 @@ fn join_cookies(headers: &mut HeaderMap) {
         .iter()
         .map(|v| v.as_bytes())
         .collect();
-    if let Ok(v) = HeaderValue::from_bytes(&values.join(&b"; "[..])) {
-        headers.insert(COOKIE, v);
-    }
+    // Valid field values joined by "; " are a valid field value.
+    let joined = HeaderValue::from_bytes(&values.join(&b"; "[..]))
+        .expect("valid values joined with \"; \" form a valid value");
+    headers.insert(COOKIE, joined);
 }
 
 /// A local or anvil-generated answer. Content-Length is always set (none on a 204); HEAD,
 /// 204 and 304 carry no body.
-fn local(p: LocalParts, method: &Method, log: StreamLog) -> Response<RespBody> {
+fn local(p: LocalParts, method: &Method, log: StreamLog, limit: Duration) -> Response<RespBody> {
     let LocalParts {
         status,
         mut headers,
@@ -340,7 +344,7 @@ fn local(p: LocalParts, method: &Method, log: StreamLog) -> Response<RespBody> {
     } else {
         body
     };
-    respond(status, headers, Inner::Full(Some(body)), log, None)
+    respond(status, headers, Inner::Full(Some(body)), log, None, limit)
 }
 
 fn bodyless(method: &Method, status: StatusCode) -> bool {
@@ -349,23 +353,38 @@ fn bodyless(method: &Method, status: StatusCode) -> bool {
 
 /// Hands the response to hyper. Hop-by-hop fields are removed here, last, so none reaches
 /// the h2 encoder whatever hyper's own stripping does (h2 refuses to send a
-/// connection-specific field and the stream would be reset).
+/// connection-specific field and the stream would be reset). A body with frames to send
+/// gets a write watchdog bounded by `limit` (`body_timeout`).
 fn respond(
     status: StatusCode,
     mut headers: HeaderMap,
     inner: Inner,
     mut log: StreamLog,
     req: Option<Arc<BodyState>>,
+    limit: Duration,
 ) -> Response<RespBody> {
     strip_hop_by_hop(&mut headers);
     log.status = Some(status.as_u16());
     log.responded = true;
-    let mut resp = Response::new(RespBody {
-        inner,
-        log,
+    let watch = Arc::new(Watch {
+        slot: Mutex::new(Slot {
+            inner,
+            log: Some(log),
+            handed_at: None,
+            cut: false,
+        }),
+        handed: Notify::new(),
+    });
+    let mut body = RespBody {
+        watch,
         req,
         done: false,
-    });
+        watchdog: None,
+    };
+    if !body.is_end_stream() {
+        body.watchdog = Some(tokio::spawn(watchdog(body.watch.clone(), limit)));
+    }
+    let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     resp
@@ -396,14 +415,15 @@ async fn proxy(
         upstream,
     } = req;
     let method = facts.method;
+    let limits = &shared.limits;
     let error = |status, log| {
         local(
             error_parts(status, Some(decision), Some(facts)),
             method,
             log,
+            limits.body_timeout,
         )
     };
-    let limits = &shared.limits;
     if body.size_hint().lower() > limits.head.max_body {
         log.fail(Term::BadRequest);
         return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, log));
@@ -455,7 +475,14 @@ async fn proxy(
     } else {
         Inner::Upstream(body)
     };
-    Ok(respond(status, headers, inner, log, Some(state)))
+    Ok(respond(
+        status,
+        headers,
+        inner,
+        log,
+        Some(state),
+        limits.body_timeout,
+    ))
 }
 
 /// The response body. Counts bytes for the log and writes the log line when dropped. A
@@ -463,16 +490,85 @@ async fn proxy(
 /// the exchange, so this body fails (hyper resets the stream) and the log keeps the
 /// client-side reason.
 struct RespBody {
-    inner: Inner,
-    log: StreamLog,
+    watch: Arc<Watch>,
     req: Option<Arc<BodyState>>,
     done: bool,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// What the response body and its write watchdog share.
+struct Watch {
+    slot: Mutex<Slot>,
+    /// Signalled each time a frame is handed to hyper.
+    handed: Notify,
+}
+
+struct Slot {
+    inner: Inner,
+    /// Taken (and so written) by whichever of the body or the watchdog finishes the stream.
+    log: Option<StreamLog>,
+    /// Set when a frame is handed to hyper, cleared when hyper polls again.
+    handed_at: Option<Instant>,
+    /// The watchdog gave up on the client: the source and the log are gone.
+    cut: bool,
+}
+
+impl Watch {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Bounds each response write. hyper takes a frame and then waits for flow-control window
+/// without polling the body again, so a client that never grants window would hold the
+/// stream and its upstream connection forever; no body timer runs and PINGs are still
+/// answered. Once a frame has waited longer than `limit`, the watchdog drops the body's
+/// source (closing the upstream connection), writes the log line with term `timeout`, and
+/// releases the stream from the idle count, so the idle rule closes the connection. If
+/// hyper polls again, the stream is reset.
+async fn watchdog(watch: Arc<Watch>, limit: Duration) {
+    loop {
+        let notified = watch.handed.notified();
+        let (cut, due) = {
+            let mut s = watch.slot();
+            match s.handed_at {
+                None => (None, None),
+                Some(t) if Instant::now() >= t + limit => {
+                    s.cut = true;
+                    let inner = std::mem::replace(&mut s.inner, Inner::Empty);
+                    (Some((inner, s.log.take())), None)
+                }
+                Some(t) => (None, Some(t + limit)),
+            }
+        };
+        if let Some((inner, log)) = cut {
+            drop(inner);
+            if let Some(mut log) = log {
+                log.fail(Term::Timeout);
+            }
+            return;
+        }
+        match due {
+            Some(due) => tokio::time::sleep_until(due).await,
+            None => notified.await,
+        }
+    }
 }
 
 enum Inner {
     Full(Option<Bytes>),
     Upstream(FrameGap),
     Empty,
+}
+
+impl Inner {
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Inner::Full(b) => b.as_ref().is_none_or(Bytes::is_empty),
+            Inner::Upstream(g) => g.is_end_stream(),
+            Inner::Empty => true,
+        }
+    }
 }
 
 impl RespBody {
@@ -490,8 +586,14 @@ impl Body for RespBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
+        let req_failed = this.req_failed();
+        let mut s = this.watch.slot();
+        s.handed_at = None;
+        if s.cut {
+            return Poll::Ready(Some(Err("client did not take the response in time".into())));
+        }
         loop {
-            let frame = match &mut this.inner {
+            let frame = match &mut s.inner {
                 Inner::Full(b) => b
                     .take()
                     .filter(|b| !b.is_empty())
@@ -505,15 +607,23 @@ impl Body for RespBody {
             match frame {
                 Some(Ok(f)) => match f.data_ref() {
                     Some(data) => {
-                        this.log.bytes += data.len() as u64;
+                        let len = data.len() as u64;
+                        if let Some(log) = s.log.as_mut() {
+                            log.bytes += len;
+                        }
+                        s.handed_at = Some(Instant::now());
+                        drop(s);
+                        this.watch.handed.notify_one();
                         return Poll::Ready(Some(Ok(f)));
                     }
                     // anvil does not forward trailers.
                     None => continue,
                 },
                 Some(Err(e)) => {
-                    let term = this.req_failed().map_or(Term::UpstreamAbort, Fail::term);
-                    this.log.fail(term);
+                    let term = req_failed.map_or(Term::UpstreamAbort, Fail::term);
+                    if let Some(log) = s.log.as_mut() {
+                        log.fail(term);
+                    }
                     return Poll::Ready(Some(Err(e)));
                 }
                 None => {
@@ -525,15 +635,11 @@ impl Body for RespBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        match &self.inner {
-            Inner::Full(b) => b.as_ref().is_none_or(Bytes::is_empty),
-            Inner::Upstream(g) => g.is_end_stream(),
-            Inner::Empty => true,
-        }
+        self.watch.slot().inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.inner {
+        match &self.watch.slot().inner {
             Inner::Full(b) => SizeHint::with_exact(b.as_ref().map_or(0, |b| b.len() as u64)),
             Inner::Upstream(g) => g.size_hint(),
             Inner::Empty => SizeHint::with_exact(0),
@@ -543,11 +649,26 @@ impl Body for RespBody {
 
 impl Drop for RespBody {
     /// hyper never polls a body that is already at its end; that is a complete answer.
-    /// Anything else dropped early was abandoned by the client (a reset).
+    /// Anything else dropped early was abandoned by the client (a reset). The log line is
+    /// written here unless the watchdog already wrote it.
     fn drop(&mut self) {
-        if !self.done && !self.is_end_stream() && self.log.term == Term::Ok {
-            self.log.fail(Term::ClientAbort);
+        if let Some(w) = self.watchdog.take() {
+            w.abort();
         }
+        let (log, inner) = {
+            let mut s = self.watch.slot();
+            let end = self.done || s.inner.is_end_stream();
+            let mut log = s.log.take();
+            if let Some(log) = log.as_mut()
+                && !end
+                && log.term == Term::Ok
+            {
+                log.fail(Term::ClientAbort);
+            }
+            (log, std::mem::replace(&mut s.inner, Inner::Empty))
+        };
+        drop(inner);
+        drop(log);
     }
 }
 
@@ -646,13 +767,13 @@ impl ReqBody {
     /// When the client, sending nothing more, falls below the minimum rate (never before
     /// the grace period ends). `None` when the rule is off.
     fn rate_deadline(&self) -> Option<Instant> {
-        if self.min_rate == 0 {
-            return None;
-        }
-        let earned = Duration::try_from_secs_f64(self.received as f64 / self.min_rate as f64)
-            .unwrap_or(Duration::MAX);
-        let after = self.grace.max(earned);
-        self.start.checked_add(self.blocked)?.checked_add(after)
+        anvil_h1::rate_deadline(
+            self.min_rate,
+            self.grace,
+            self.start,
+            self.blocked,
+            self.received,
+        )
     }
 
     fn fail(&self, fail: Fail, why: &'static str) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
@@ -718,5 +839,27 @@ impl Body for ReqBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The HTTP/2 settings against plan 1c's Global Constraints table. Changing a value
+    /// fails here; dropping one from `builder` leaves its constant unused, which fails
+    /// clippy (`-D warnings`, dead code).
+    #[test]
+    fn settings_match_plan_table() {
+        assert_eq!(MAX_CONCURRENT_STREAMS, 100);
+        assert_eq!(HEADER_TABLE_SIZE, 4096);
+        assert_eq!(MAX_PENDING_ACCEPT_RESET_STREAMS, 20);
+        assert_eq!(MAX_LOCAL_ERROR_RESET_STREAMS, 100);
+        assert_eq!(MAX_SEND_BUF_SIZE, 409_600);
+        assert_eq!(INITIAL_STREAM_WINDOW_SIZE, 1_048_576);
+        assert_eq!(INITIAL_CONNECTION_WINDOW_SIZE, 2_097_152);
+        assert_eq!(MAX_FRAME_SIZE, 16_384);
+        assert_eq!(KEEP_ALIVE_INTERVAL, Duration::from_secs(20));
+        assert_eq!(KEEP_ALIVE_TIMEOUT, Duration::from_secs(20));
     }
 }

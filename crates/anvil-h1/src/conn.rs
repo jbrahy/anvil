@@ -371,6 +371,26 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     }
 }
 
+/// The minimum-rate rule, shared by the HTTP/1 and HTTP/2 drivers: the instant at which a
+/// body that has delivered `received` bytes since `start` falls below `min_rate` bytes per
+/// second if nothing more arrives, never before `grace` has passed. `blocked` is time not
+/// charged to the client (spent waiting on the receiving side). `None` when `min_rate` is 0.
+pub fn rate_deadline(
+    min_rate: u64,
+    grace: Duration,
+    start: Instant,
+    blocked: Duration,
+    received: u64,
+) -> Option<Instant> {
+    if min_rate == 0 {
+        return None;
+    }
+    let earned =
+        Duration::try_from_secs_f64(received as f64 / min_rate as f64).unwrap_or(Duration::MAX);
+    let after = grace.max(earned);
+    start.checked_add(blocked)?.checked_add(after)
+}
+
 /// Tracks the minimum-rate rule for one body. Time spent handing data to a slow receiver is
 /// not the client's, so it is excluded from the elapsed time.
 struct RateClock {
@@ -395,13 +415,13 @@ impl RateClock {
     /// The instant at which the client, sending nothing more, is below the minimum rate
     /// (never before the grace period ends). `None` when the rule is off.
     fn deadline(&self) -> Option<Instant> {
-        if self.min_rate == 0 {
-            return None;
-        }
-        let earned = Duration::try_from_secs_f64(self.received as f64 / self.min_rate as f64)
-            .unwrap_or(Duration::MAX);
-        let after = self.grace.max(earned);
-        self.start.checked_add(self.blocked)?.checked_add(after)
+        rate_deadline(
+            self.min_rate,
+            self.grace,
+            self.start,
+            self.blocked,
+            self.received,
+        )
     }
 
     async fn send(&mut self, tx: &BodySender, data: Bytes) -> Result<(), ConnError> {

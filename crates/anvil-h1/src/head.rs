@@ -2,7 +2,7 @@
 //! that CL+TE, bare LF and duplicate Content-Length are rejected, not tolerated.
 
 use anvil_message::{Reject, ValidRequest, header_value_ok, validate_request};
-use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 
 /// Limits applied while reading a request head.
@@ -221,13 +221,5 @@ fn expect(version: Version, headers: &HeaderMap) -> Result<bool, HeadError> {
     if version == Version::HTTP_10 {
         return Ok(false);
     }
-    let mut values = headers.get_all(EXPECT).iter();
-    match (values.next(), values.next()) {
-        (None, _) => Ok(false),
-        (Some(v), None) if trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"100-continue") => Ok(true),
-        _ => Err(rej(
-            StatusCode::EXPECTATION_FAILED,
-            "unsupported expectation",
-        )),
-    }
+    anvil_message::expect_continue(headers).map_err(HeadError::Reject)
 }

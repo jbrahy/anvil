@@ -92,6 +92,27 @@ pub fn validate_h2_request(
     })
 }
 
+/// The `Expect` rule shared by HTTP/1.1 and HTTP/2: no field is `Ok(false)`, exactly one
+/// `100-continue` (case-insensitive, optional whitespace) is `Ok(true)`, anything else
+/// (another expectation, or several fields) is 417.
+pub fn expect_continue(headers: &HeaderMap) -> Result<bool, Reject> {
+    let mut values = headers.get_all(http::header::EXPECT).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(false),
+        (Some(v), None)
+            if v.as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"100-continue") =>
+        {
+            Ok(true)
+        }
+        _ => Err(reject(
+            StatusCode::EXPECTATION_FAILED,
+            "unsupported expectation",
+        )),
+    }
+}
+
 fn reject(status: StatusCode, reason: &'static str) -> Reject {
     Reject { status, reason }
 }
@@ -318,5 +339,22 @@ mod tests {
         assert_eq!(h2_status(Some("a.example"), "*", &[]), 400);
         assert_eq!(h2_status(Some("a.example"), "/a/../b", &[]), 400);
         assert_eq!(h2_status(Some("a.example"), "", &[]), 400);
+    }
+
+    /// The one Expect rule for both protocols. Regression caught: a second expectation or
+    /// an unknown one slips through and the request is proxied without it.
+    #[test]
+    fn expect_rule() {
+        assert_eq!(expect_continue(&HeaderMap::new()), Ok(false));
+        assert_eq!(
+            expect_continue(&h2_hdrs(&[("expect", " 100-Continue ")])),
+            Ok(true)
+        );
+        for bad in [
+            &[("expect", "something")][..],
+            &[("expect", "100-continue"), ("expect", "100-continue")],
+        ] {
+            assert_eq!(expect_continue(&h2_hdrs(bad)).unwrap_err().status, 417);
+        }
     }
 }

@@ -1024,3 +1024,128 @@ async fn h2_log_proto() {
     assert_eq!(line["term"], "ok");
     assert!(line["upstream_ms"].is_u64());
 }
+
+/// An upstream that answers every request with a large Content-Length body, and sets the
+/// returned flag when a write fails because anvil closed the socket under it.
+async fn big_upstream() -> (Upstream, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHUNK: usize = 64 * 1024;
+    const CHUNKS: usize = 256; // 16 MiB, far more than the socket buffers hold
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = closed.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let flag = flag.clone();
+            tokio::spawn(async move {
+                let mut r = Reader::new(stream);
+                if r.read_head().await.is_none() {
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    CHUNK * CHUNKS
+                );
+                let chunk = vec![b'x'; CHUNK];
+                let mut ok = r.stream.write_all(head.as_bytes()).await.is_ok();
+                for _ in 0..CHUNKS {
+                    ok = ok && r.stream.write_all(&chunk).await.is_ok();
+                }
+                if !ok {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let up = Upstream {
+        addr,
+        seen: Default::default(),
+        aborted: Default::default(),
+    };
+    (up, closed)
+}
+
+/// Regression caught: a client that never grants flow-control window pins the stream and
+/// its upstream connection forever (hyper waits for capacity without polling the body, so
+/// no body timer runs, PINGs are still answered, and the open stream keeps the idle rule
+/// off). With `body_timeout = "1s"` the upstream socket is closed, the stream is logged as
+/// a timeout, and the connection is closed by the idle rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_client_that_never_reads_is_cut_off() {
+    let (up, upstream_closed) = big_upstream().await;
+    let limits = "[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n";
+    let t = start_h2(up, limits, "").await;
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (sr, conn) = h2::client::Builder::new()
+        .initial_window_size(0)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    let conn = tokio::spawn(conn);
+    let req = Request::get("https://a.test/big").body(()).unwrap();
+    let (resp, _tx) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    let _body = resp.into_body(); // never read, never released
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(6);
+    while !upstream_closed.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "upstream socket still open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let line = &t.anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "timeout");
+    assert_eq!(line["status"], 200);
+    tokio::time::timeout(Duration::from_secs(6), conn)
+        .await
+        .expect("connection closed")
+        .unwrap()
+        .ok();
+}
+
+/// Regression caught: `max_headers` is not applied to HTTP/2, so a request may carry any
+/// number of fields within the header list size. More than `max_headers` fields is 431.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_too_many_headers_431() {
+    let t = start_h2(hello().await, "[global.limits]\nmax_headers = 4\n", "").await;
+    let (sr, _conn) = connect(&t).await;
+    let four = [("x-a", "1"), ("x-b", "1"), ("x-c", "1"), ("x-d", "1")];
+    let r = send(
+        &sr,
+        Send {
+            headers: &four,
+            ..Send::get("/p")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let five = [
+        ("x-a", "1"),
+        ("x-b", "1"),
+        ("x-c", "1"),
+        ("x-d", "1"),
+        ("x-e", "1"),
+    ];
+    let r = send(
+        &sr,
+        Send {
+            headers: &five,
+            ..Send::get("/p")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 431);
+    assert_eq!(r.header("content-length"), Some("0"));
+    assert_eq!(t.up.seen().len(), 1);
+}
