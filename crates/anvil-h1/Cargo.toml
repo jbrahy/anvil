@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anvil-message = { version = "0.1.0", path = "../anvil-message" }
+bytes = "1.12.2"
 http = "1.5.0"
 httparse = "1.10.1"
 

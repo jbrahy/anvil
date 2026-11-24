@@ -1,6 +1,6 @@
 # Fuzzing
 
-Three libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member, so
+Five libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member, so
 `scripts/check.sh` never builds it).
 
 | Target | What it checks |
@@ -8,6 +8,8 @@ Three libFuzzer targets live in `fuzz/` (a separate crate, not a workspace membe
 | `path_normalize` | On `Ok`, `NormalizedPath::decoded()` has no `/../`, `/./`, trailing `/..` or `/.`, backslash or NUL, and `raw()` equals the input. |
 | `host_parse` | On `Ok`, `Host::as_str()` contains only `[a-z0-9._\-\[\]:]` and re-parsing it yields the same `Host`. |
 | `config_parse` | Arbitrary UTF-8 into `anvil_config::parse_str` never panics. |
+| `h1_head` | `anvil_h1::parse_head` on arbitrary bytes with default limits; on `Ok` the consumed length is at most the input length. |
+| `h1_chunked` | Arbitrary bytes fed to `ChunkedDecoder` in pieces of a fuzz-chosen size; total `Data` length never exceeds `max_body`. |
 
 ## Running
 
@@ -21,6 +23,8 @@ export PATH="$(dirname "$(rustup which --toolchain nightly cargo)"):$PATH"
 ~/.cargo/bin/cargo-fuzz run path_normalize -- -max_total_time=120
 ~/.cargo/bin/cargo-fuzz run host_parse -- -max_total_time=120
 ~/.cargo/bin/cargo-fuzz run config_parse -- -max_total_time=120
+~/.cargo/bin/cargo-fuzz run h1_head -- -max_total_time=120
+~/.cargo/bin/cargo-fuzz run h1_chunked -- -max_total_time=120
 ```
 
 With a rustup-proxy `cargo`, `cargo +nightly fuzz run <target> -- -max_total_time=120` works.

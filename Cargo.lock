@@ -89,6 +89,7 @@ name = "anvil-h1"
 version = "0.1.0"
 dependencies = [
  "anvil-message",
+ "bytes",
  "http",
  "httparse",
 ]

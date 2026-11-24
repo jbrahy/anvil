@@ -11,6 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 anvil-config = { path = "../crates/anvil-config" }
 anvil-policy = { path = "../crates/anvil-policy" }
+bytes = "1.12.2"
+anvil-h1 = { version = "0.1.0", path = "../crates/anvil-h1" }
 
 [workspace]
 
@@ -31,6 +33,20 @@ bench = false
 [[bin]]
 name = "config_parse"
 path = "fuzz_targets/config_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1_head"
+path = "fuzz_targets/h1_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1_chunked"
+path = "fuzz_targets/h1_chunked.rs"
 test = false
 doc = false
 bench = false
