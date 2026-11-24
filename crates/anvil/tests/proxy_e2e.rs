@@ -329,9 +329,7 @@ async fn upstream_204_has_no_content_length() {
     assert!(resp.header("content-length").is_none(), "{}", resp.head);
 }
 
-/// Covers only a small response the upstream sends at once. A larger or slower early
-/// response is cut short: cancelling the pump fails the request body inside hyper, which
-/// also ends the response body (see the Task 8 report, concerns).
+/// A small early answer; `early_upstream_answer_body_not_truncated` covers a large, slow one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upstream_answers_before_body_is_read() {
     let up = upstream_with(false, |_| {
@@ -366,6 +364,92 @@ async fn bad_chunk_gives_400_bad_request() {
     let line = &anvil.log.lines(1).await[0];
     assert_eq!(line["term"], "bad_request");
     assert_eq!(line["status"], 400);
+    // The pump failed on its first poll, before the upstream exchange ever ran.
+    assert!(line["upstream_ms"].is_null(), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_chunk_with_upstream_not_reading_gives_400_fast() {
+    // The upstream reads the head, never reads the body and never answers.
+    let up = upstream_with(false, |_| vec![Step::Sleep(Duration::from_secs(30))]).await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let t = Instant::now();
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(b"POST /f HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.stream
+        .write_all(b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n1\r\ne\r\nzz\r\n")
+        .await
+        .unwrap();
+    let resp = read_response(&mut c, false).await.unwrap();
+    assert_eq!(resp.status, 400);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let line = &anvil.log.lines(1).await[0];
+    assert_eq!(line["term"], "bad_request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_upstream_answer_body_not_truncated() {
+    const BODY: usize = 128 * 1024;
+    // Answers 413 right after the head, without reading the body: head, a pause, then
+    // a large body.
+    let up = upstream_with(false, |_| {
+        vec![
+            Step::Write(
+                format!("HTTP/1.1 413 Payload Too Large\r\nContent-Length: {BODY}\r\n\r\n")
+                    .into_bytes(),
+            ),
+            Step::Sleep(Duration::from_millis(200)),
+            Step::Write(vec![b'y'; BODY]),
+        ]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let stream = tokio::net::TcpStream::connect(anvil.addr).await.unwrap();
+    let (rd, mut wr) = stream.into_split();
+    // The client keeps sending a large body while it reads the answer.
+    let total = 8 * 1024 * 1024;
+    let writer = tokio::spawn(async move {
+        let head =
+            format!("POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: {total}\r\n\r\n");
+        if wr.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk = vec![b'x'; 16 * 1024];
+        for _ in 0..total / chunk.len() {
+            if wr.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut all = Vec::new();
+    let mut rd = rd;
+    let _ = tokio::time::timeout(WAIT, async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut rd, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    writer.abort();
+    let text = String::from_utf8_lossy(&all[..all.len().min(200)]).into_owned();
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    let body_start = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(
+        all.len() - body_start,
+        BODY,
+        "client must receive the full body"
+    );
+    let line = &anvil.log.lines(1).await[0];
+    assert_ne!(line["term"], "upstream_abort", "{line}");
+    assert_eq!(line["status"], 413);
+    assert_eq!(line["bytes"], BODY as u64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -378,10 +462,11 @@ async fn client_body_timeout_is_client_abort() {
         .write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 10\r\n\r\nabc")
         .await
         .unwrap();
-    c.read_to_end().await;
+    assert!(c.closed().await, "connection must close with no response");
     let line = &anvil.log.lines(1).await[0];
     assert_eq!(line["term"], "client_abort");
     assert_eq!(line["outcome"], "error");
+    assert!(line["status"].is_null(), "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -409,6 +494,14 @@ set_header = { name = "X-Sometimes", value = "yes" }
     assert_eq!(resp.status, 502);
     assert_eq!(resp.header("x-always").unwrap(), "yes");
     assert!(resp.header("x-sometimes").is_none(), "{}", resp.head);
+
+    // Positive control: on a normal proxied response both headers are set.
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", extra)).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("x-always").unwrap(), "yes");
+    assert_eq!(resp.header("x-sometimes").unwrap(), "yes");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -432,8 +525,18 @@ async fn max_connections_per_ip_refuses_extra() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn panic_in_one_connection_task_does_not_stop_server() {
     let (_up, anvil) = simple().await;
-    anvil::spawn_conn(async { panic!("boom") });
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    anvil::spawn_conn(async move {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("boom")
+    });
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        "spawn_conn must run the future"
+    );
+    // A connection opened after the panic is still served.
     assert_eq!(anvil.roundtrip(GET).await.status, 200);
 }
 

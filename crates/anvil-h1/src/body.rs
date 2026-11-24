@@ -35,6 +35,17 @@ impl BodySender {
         let _ = self.tx.send(Item::Error(error)).await;
     }
 
+    /// Queues an error frame without waiting. Returns false when the channel is full or
+    /// closed; dropping the sender then still fails the body.
+    pub fn try_send_error(&self, error: BoxError) -> bool {
+        self.tx.try_send(Item::Error(error)).is_ok()
+    }
+
+    /// Marks a clean end without giving up the sender.
+    pub async fn send_end(&self) {
+        let _ = self.tx.send(Item::End).await;
+    }
+
     /// Marks a clean end. Dropping the sender without this makes the body fail instead,
     /// so a cancelled pump can never look like a complete body.
     pub async fn finish(self) {

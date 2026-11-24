@@ -1,6 +1,7 @@
 //! Per-connection request loop: policy evaluation and outcome dispatch.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, millis};
+use crate::server::DEFAULT_UPSTREAM_TIMEOUT;
 use anvil_h1::{
     BodyFraming, BoxError, ConnError, ConnLimits, H1Conn, RequestHead, ResponseFraming,
     body_channel, response_framing,
@@ -19,6 +20,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
@@ -198,9 +200,10 @@ async fn local(req: Req<'_, '_>, entry: &mut Entry<'_>) -> bool {
         }
         _ => conn.write_local(status, &headers, body, close).await,
     };
-    entry.status = Some(status.as_u16());
+    // The head and body go out in one write: on failure nothing is counted as written.
     match written {
         Ok(n) => {
+            entry.status = Some(status.as_u16());
             entry.bytes = n;
             close
         }
@@ -294,11 +297,17 @@ async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut En
     }
 
     // The body pump and the upstream exchange run together in this task. Whichever side
-    // fails first drops (cancels) the other; nothing outlives the connection.
+    // fails first drops (cancels) the other; nothing outlives the connection. `tx` stays
+    // here, so a cancelled pump leaves the upstream body open (neither ended nor failed)
+    // until `tx` is dropped: an early upstream answer is then streamed in full.
     let sent_at = Instant::now();
+    let send_ran = AtomicBool::new(false);
     let (pump, response) = {
-        let pump = conn.pump_body(head.framing, tx);
-        let send = shared.upstreams.send(upstream, upstream_req);
+        let pump = conn.pump_body(head.framing, &tx);
+        let send = async {
+            send_ran.store(true, Ordering::Relaxed);
+            shared.upstreams.send(upstream, upstream_req).await
+        };
         tokio::pin!(pump, send);
         let mut pumped: Option<Result<(), ConnError>> = None;
         let response = loop {
@@ -318,8 +327,10 @@ async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut En
         };
         (pumped, response)
     };
-    // Set whenever the upstream was contacted, including a failed or cancelled exchange.
-    entry.upstream_ms = Some(millis(sent_at.elapsed()));
+    // Set whenever the upstream exchange ran, including a failed or cancelled one.
+    if send_ran.load(Ordering::Relaxed) {
+        entry.upstream_ms = Some(millis(sent_at.elapsed()));
+    }
     let body_complete = matches!(pump, Some(Ok(())));
 
     let mut resp = match response {
@@ -370,20 +381,26 @@ async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut En
         .body_gap
         .get(upstream)
         .copied()
-        .unwrap_or(Duration::from_secs(60));
-    let mut yielded = 0u64;
-    let body = FrameGap::new(incoming, gap, &mut yielded);
+        .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT);
+    let mut progress = Progress::default();
+    let body = FrameGap::new(incoming, gap, &mut progress);
     let written = conn
         .write_response(status, &headers, framing, content_length, close, body)
         .await;
-    entry.status = Some(status.as_u16());
+    // Only now may the upstream request body end (in error, if it was not complete).
+    drop(tx);
     match written {
         Ok(n) => {
+            entry.status = Some(status.as_u16());
             entry.bytes = n;
             close
         }
         Err(e) => {
-            entry.bytes = yielded;
+            // `write_response` polls the body only after the head was written.
+            if progress.polled {
+                entry.status = Some(status.as_u16());
+            }
+            entry.bytes = progress.bytes;
             entry.term = match e {
                 ConnError::UpstreamBody => Term::UpstreamAbort,
                 _ => Term::ClientAbort,
@@ -396,23 +413,32 @@ async fn proxy(shared: &Shared, req: Req<'_, '_>, upstream: &str, entry: &mut En
 /// Fails the body when the next frame takes longer than `gap` to arrive, so an upstream
 /// that stalls mid-response cannot hold the client connection open. The clock starts
 /// each time the writer asks for a frame, so time spent writing to the client is not
-/// counted. Also counts the data bytes handed out.
+/// counted. Also records progress for the access log.
 struct FrameGap<'a, B> {
     inner: B,
     gap: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
     waiting: bool,
-    yielded: &'a mut u64,
+    progress: &'a mut Progress,
+}
+
+/// What the response writer pulled from the upstream body.
+#[derive(Default)]
+struct Progress {
+    /// The writer asked for a frame, so the head had been written.
+    polled: bool,
+    /// Data bytes handed to the writer.
+    bytes: u64,
 }
 
 impl<'a, B> FrameGap<'a, B> {
-    fn new(inner: B, gap: Duration, yielded: &'a mut u64) -> Self {
+    fn new(inner: B, gap: Duration, progress: &'a mut Progress) -> Self {
         Self {
             inner,
             gap,
             sleep: Box::pin(tokio::time::sleep(gap)),
             waiting: false,
-            yielded,
+            progress,
         }
     }
 }
@@ -430,6 +456,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
+        this.progress.polled = true;
         if !this.waiting {
             let deadline = tokio::time::Instant::now() + this.gap;
             this.sleep.as_mut().reset(deadline);
@@ -441,7 +468,7 @@ where
                 Poll::Ready(frame.map(|f| {
                     let f = f.map_err(Into::into)?;
                     if let Some(data) = f.data_ref() {
-                        *this.yielded += data.len() as u64;
+                        this.progress.bytes += data.len() as u64;
                     }
                     Ok(f)
                 }))

@@ -67,6 +67,6 @@ frames; when a gap runs out the client connection is closed and the log says
 | `upstream` | Upstream name, or null. |
 | `term` | `ok`, `bad_request`, `timeout`, `client_abort`, `upstream_connect`, `upstream_timeout` or `upstream_abort`. |
 | `dur_ms` | From the end of the request head to the end of the response. |
-| `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when no upstream was contacted. |
+| `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 
 Idle keep-alive connections that close without a request are not logged.

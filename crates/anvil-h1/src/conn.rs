@@ -144,17 +144,24 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     }
 
     /// Reads the framed body into `tx`. Always call it, also for `BodyFraming::None`, so the
-    /// receiver sees a clean end. On failure the error is sent into the channel too.
+    /// receiver sees a clean end. On failure an error frame is queued without waiting (a
+    /// full channel drops it; the caller then drops `tx`, which fails the body anyway), so
+    /// the error returns promptly even when the receiver has stopped reading.
+    ///
+    /// The caller keeps `tx`: if this future is cancelled the body is neither ended nor
+    /// failed until the caller drops the sender.
     pub async fn pump_body(
         &mut self,
         framing: BodyFraming,
-        tx: BodySender,
+        tx: &BodySender,
     ) -> Result<(), ConnError> {
-        let result = self.pump_inner(framing, &tx).await;
+        let result = self.pump_inner(framing, tx).await;
         match &result {
-            Ok(()) => tx.finish().await,
+            Ok(()) => tx.send_end().await,
             Err(ConnError::BodyAbandoned) => {}
-            Err(e) => tx.send_error(e.to_string().into()).await,
+            Err(e) => {
+                tx.try_send_error(e.to_string().into());
+            }
         }
         result
     }

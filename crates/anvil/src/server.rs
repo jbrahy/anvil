@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
-const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Pause after a failed accept (for example out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -169,10 +169,24 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     }
     let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
     let log = AccessLog::new(Box::new(io::stdout()));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         r = serve(Arc::new(policy), upstreams, listeners, log) => r,
+        r = shutdown_signal() => r,
+    }
+}
+
+/// Ctrl-C, or SIGTERM on Unix.
+#[cfg(unix)]
+async fn shutdown_signal() -> io::Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
         r = tokio::signal::ctrl_c() => r,
         _ = term.recv() => Ok(()),
     }
+}
+
+/// Ctrl-C.
+#[cfg(not(unix))]
+async fn shutdown_signal() -> io::Result<()> {
+    tokio::signal::ctrl_c().await
 }

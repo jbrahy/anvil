@@ -105,7 +105,7 @@ async fn length_body_pumped() {
         client.write_all(b"llo").await.unwrap();
     };
     let (pumped, _, collected) =
-        tokio::join!(conn.pump_body(head.framing, tx), writer, rx.collect());
+        tokio::join!(conn.pump_body(head.framing, &tx), writer, rx.collect());
     pumped.unwrap();
     assert_eq!(collected.unwrap().to_bytes(), Bytes::from_static(b"hello"));
 }
@@ -122,7 +122,7 @@ async fn chunked_body_pumped_and_next_request_parsed() {
     let head = conn.next_request().await.unwrap().unwrap();
     assert_eq!(head.framing, BodyFraming::Chunked);
     let (tx, rx) = body_channel();
-    let (pumped, collected) = tokio::join!(conn.pump_body(head.framing, tx), rx.collect());
+    let (pumped, collected) = tokio::join!(conn.pump_body(head.framing, &tx), rx.collect());
     pumped.unwrap();
     assert_eq!(collected.unwrap().to_bytes(), Bytes::from_static(b"hello"));
     let next = conn.next_request().await.unwrap().unwrap();
@@ -138,7 +138,7 @@ async fn body_stall_times_out() {
         .unwrap();
     let head = conn.next_request().await.unwrap().unwrap();
     let (tx, mut rx) = body_channel();
-    let (pumped, frames) = tokio::join!(conn.pump_body(head.framing, tx), async {
+    let (pumped, frames) = tokio::join!(conn.pump_body(head.framing, &tx), async {
         let first = rx.frame().await.unwrap().unwrap().into_data().unwrap();
         let second = rx.frame().await.unwrap();
         (first, second)
@@ -242,7 +242,7 @@ async fn receiver_dropped_is_body_abandoned() {
     let (tx, rx) = body_channel();
     drop(rx);
     assert!(matches!(
-        conn.pump_body(head.framing, tx).await,
+        conn.pump_body(head.framing, &tx).await,
         Err(ConnError::BodyAbandoned)
     ));
 }
@@ -314,4 +314,52 @@ async fn long_head_without_line_breaks_still_gets_431() {
         other => panic!("expected 431, got {other:?}"),
     }
     assert_eq!(conn.head_parse_attempts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_error_with_full_channel_returns_promptly() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+              1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\nzz\r\n",
+        )
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    // The receiver is alive but never read: four data frames fill the channel.
+    let (tx, _rx) = body_channel();
+    let pumped = tokio::time::timeout(Duration::from_secs(1), conn.pump_body(head.framing, &tx))
+        .await
+        .expect("pump_body must not block on a full channel after an error");
+    match pumped {
+        Err(ConnError::Reject(r)) => assert_eq!(r.status, StatusCode::BAD_REQUEST),
+        other => panic!("expected reject, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_pump_leaves_body_open_while_sender_is_held() {
+    let (mut client, mut conn) = pair(limits());
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nhello")
+        .await
+        .unwrap();
+    let head = conn.next_request().await.unwrap().unwrap();
+    let (tx, mut rx) = body_channel();
+    // Cancel the pump while it waits for the rest of the body.
+    let first = tokio::select! {
+        r = conn.pump_body(head.framing, &tx) => panic!("pump finished: {r:?}"),
+        f = rx.frame() => f.unwrap().unwrap().into_data().unwrap(),
+    };
+    assert_eq!(first, Bytes::from_static(b"hello"));
+    // Sender held: the body neither ends nor fails.
+    let pending = tokio::time::timeout(Duration::from_secs(60), rx.frame()).await;
+    assert!(
+        pending.is_err(),
+        "body must stay open while the sender is held"
+    );
+    drop(tx);
+    assert!(rx.frame().await.unwrap().is_err());
+    drop(client);
 }
