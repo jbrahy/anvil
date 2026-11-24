@@ -650,7 +650,7 @@ default_site = "app"
         .assert()
         .code(1)
         .stderr(predicates::str::contains(
-            r#"listener "web": tls listeners arrive in plan 1c"#,
+            r#"listener "web": tls must be "auto", got "default""#,
         ));
 }
 

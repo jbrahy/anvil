@@ -1,0 +1,320 @@
+use anvil_policy::Host;
+use anvil_tls::{CertStore, SniResolver, StoreError, covers, server_config};
+use rcgen::{CertificateParams, KeyPair, SanType};
+use rustls::pki_types::{CertificateDer, ServerName};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Write `<root>/<dir>/fullchain.pem` and `privkey.pem` (mode 0600) for a
+/// self-signed certificate valid for `sans`. Returns the certificate DER.
+fn write_cert(root: &Path, dir: &str, sans: &[&str]) -> CertificateDer<'static> {
+    write_cert_with(root, dir, sans, 0o600, None)
+}
+
+fn write_cert_with(
+    root: &Path,
+    dir: &str,
+    sans: &[&str],
+    key_mode: u32,
+    expired: Option<()>,
+) -> CertificateDer<'static> {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = sans
+        .iter()
+        .map(|s| SanType::DnsName((*s).try_into().unwrap()))
+        .collect();
+    if expired.is_some() {
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+    }
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let d = root.join(dir);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("fullchain.pem"), cert.pem()).unwrap();
+    let key_path = d.join("privkey.pem");
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    set_mode(&key_path, key_mode);
+    cert.der().clone()
+}
+
+#[cfg(unix)]
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) {}
+
+fn host(s: &str) -> Host {
+    Host::parse(s).unwrap()
+}
+
+fn names(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn resolver(root: &Path, default: Option<&str>) -> (SniResolver, CertStore) {
+    let (store, errs) = CertStore::load(root, default).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    (SniResolver::new(&store), store)
+}
+
+fn entry<'a>(store: &'a CertStore, name: &str) -> &'a anvil_tls::CertEntry {
+    store.entries().iter().find(|e| e.name == name).unwrap()
+}
+
+#[test]
+fn loads_cert_dirs() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a.example", &["a.example", "www.a.example"]);
+    write_cert(t.path(), "wild", &["*.b.example", "B.Example"]);
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty());
+    let all: Vec<_> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(all, ["a.example", "wild"]);
+    assert_eq!(
+        entry(&store, "a.example").dns_names,
+        ["a.example", "www.a.example"]
+    );
+    assert_eq!(
+        entry(&store, "wild").dns_names,
+        ["*.b.example", "b.example"]
+    );
+    assert!(entry(&store, "a.example").not_after > SystemTime::now());
+    assert!(store.default_entry().is_none());
+}
+
+#[test]
+fn bad_dir_skipped_and_reported() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "good", &["good.example"]);
+    std::fs::create_dir(t.path().join("empty")).unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    assert_eq!(store.entries().len(), 1);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].dir.ends_with("empty"));
+}
+
+#[test]
+fn bad_default_is_fatal() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "good", &["good.example"]);
+    std::fs::create_dir(t.path().join("broken")).unwrap();
+    let e = CertStore::load(t.path(), Some("broken")).unwrap_err();
+    assert!(matches!(e, StoreError::Default { .. }), "{e}");
+    let e = CertStore::load(t.path(), Some("missing")).unwrap_err();
+    assert!(matches!(e, StoreError::Default { .. }), "{e}");
+    assert!(CertStore::load(t.path(), Some("good")).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn world_readable_key_refused() {
+    // Regression caught: the key mode is not checked, so a 0644 key loads.
+    let t = tempfile::tempdir().unwrap();
+    write_cert_with(t.path(), "open", &["open.example"], 0o644, None);
+    write_cert_with(t.path(), "group", &["group.example"], 0o640, None);
+    write_cert(t.path(), "ok", &["ok.example"]);
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    let loaded: Vec<_> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(loaded, ["ok"]);
+    assert_eq!(errs.len(), 2);
+    assert!(
+        errs.iter().all(|e| e.reason.contains("chmod 600")),
+        "{errs:?}"
+    );
+    let e = CertStore::load(t.path(), Some("open")).unwrap_err();
+    assert!(matches!(e, StoreError::Default { .. }));
+}
+
+#[test]
+fn mismatched_key_refused() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "one", &["one.example"]);
+    write_cert(t.path(), "two", &["two.example"]);
+    std::fs::copy(
+        t.path().join("two/privkey.pem"),
+        t.path().join("one/privkey.pem"),
+    )
+    .unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    assert_eq!(store.entries().len(), 1);
+    assert!(errs[0].reason.contains("does not match"), "{errs:?}");
+}
+
+#[test]
+fn exact_beats_wildcard() {
+    // Regression caught: the wildcard is consulted before the exact name, so
+    // the wildcard certificate answers for a name that has its own certificate.
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a-wild", &["*.example.com"]);
+    write_cert(t.path(), "z-exact", &["www.example.com"]);
+    let (r, store) = resolver(t.path(), None);
+    let exact = entry(&store, "z-exact").key.clone();
+    let wild = entry(&store, "a-wild").key.clone();
+    assert!(Arc::ptr_eq(
+        &r.select(Some("www.example.com")).unwrap(),
+        &exact
+    ));
+    assert!(Arc::ptr_eq(
+        &r.select(Some("WWW.Example.com.")).unwrap(),
+        &exact
+    ));
+    assert!(Arc::ptr_eq(
+        &r.select(Some("api.example.com")).unwrap(),
+        &wild
+    ));
+}
+
+#[test]
+fn wildcard_one_label_only() {
+    // Regression caught: a wildcard matches by suffix, so `example.com` or
+    // `a.b.example.com` is served a certificate that does not cover it.
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "wild", &["*.example.com"]);
+    let (r, _) = resolver(t.path(), None);
+    assert!(r.select(Some("a.example.com")).is_some());
+    assert!(r.select(Some("example.com")).is_none());
+    assert!(r.select(Some("a.b.example.com")).is_none());
+    assert!(r.names_for(Some("a.b.example.com")).is_none());
+}
+
+#[test]
+fn unknown_sni_uses_default() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "main", &["main.example"]);
+    write_cert(t.path(), "dflt", &["dflt.example", "*.dflt.example"]);
+    let (r, store) = resolver(t.path(), Some("dflt"));
+    let d = entry(&store, "dflt").key.clone();
+    assert!(Arc::ptr_eq(&r.select(Some("other.example")).unwrap(), &d));
+    assert!(Arc::ptr_eq(&r.select(None).unwrap(), &d));
+    assert_eq!(
+        &*r.names_for(Some("other.example")).unwrap(),
+        ["dflt.example", "*.dflt.example"]
+    );
+    assert_eq!(
+        &*r.names_for(None).unwrap(),
+        ["dflt.example", "*.dflt.example"]
+    );
+    assert_eq!(
+        &*r.names_for(Some("main.example")).unwrap(),
+        ["main.example"]
+    );
+}
+
+#[test]
+fn unknown_sni_without_default_fails() {
+    // Regression caught: with no default configured, an unknown or absent SNI
+    // is handed some certificate (for example the first one) instead of failing.
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "main", &["main.example"]);
+    let (r, _) = resolver(t.path(), None);
+    assert!(r.select(Some("other.example")).is_none());
+    assert!(r.select(None).is_none());
+    assert!(r.names_for(Some("other.example")).is_none());
+    assert!(r.names_for(None).is_none());
+}
+
+#[test]
+fn covers_rules() {
+    let n = names(&["example.com", "*.example.com"]);
+    assert!(covers(&n, &host("example.com")));
+    assert!(covers(&n, &host("a.example.com")));
+    assert!(covers(&n, &host("A.Example.com:8443")));
+    assert!(!covers(&n, &host("a.b.example.com")));
+    assert!(!covers(&n, &host("badexample.com")));
+    assert!(!covers(&n, &host("example.org")));
+    let only_wild = names(&["*.example.com"]);
+    assert!(!covers(&only_wild, &host("example.com")));
+    assert!(!covers(&only_wild, &host("[::1]")));
+    assert!(!covers(&[], &host("example.com")));
+}
+
+#[test]
+fn swap_replaces_index() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "old", &["old.example"]);
+    let (r, _) = resolver(t.path(), None);
+    assert!(r.select(Some("old.example")).is_some());
+    let t2 = tempfile::tempdir().unwrap();
+    write_cert(t2.path(), "new", &["new.example"]);
+    let (store2, _) = CertStore::load(t2.path(), None).unwrap();
+    r.swap(store2);
+    assert!(r.select(Some("old.example")).is_none());
+    assert!(r.select(Some("new.example")).is_some());
+}
+
+#[test]
+fn expired_cert_loads() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert_with(t.path(), "old", &["old.example"], 0o600, Some(()));
+    let (store, errs) = CertStore::load(t.path(), Some("old")).unwrap();
+    assert!(errs.is_empty());
+    assert!(entry(&store, "old").not_after < SystemTime::now());
+}
+
+/// Run a full in-memory TLS handshake; returns the client result and the
+/// negotiated ALPN protocol.
+fn handshake(
+    cfg: Arc<rustls::ServerConfig>,
+    trust: &CertificateDer<'static>,
+    sni: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(trust.clone()).unwrap();
+    let mut ccfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    ccfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(ccfg),
+        ServerName::try_from(sni.to_string()).unwrap(),
+    )
+    .unwrap();
+    let mut server = rustls::ServerConnection::new(cfg).unwrap();
+    for _ in 0..20 {
+        let mut buf = Vec::new();
+        client.write_tls(&mut buf).unwrap();
+        if !buf.is_empty() {
+            server
+                .read_tls(&mut buf.as_slice())
+                .map_err(|e| e.to_string())?;
+            server.process_new_packets().map_err(|e| e.to_string())?;
+        }
+        let mut buf = Vec::new();
+        server.write_tls(&mut buf).unwrap();
+        if !buf.is_empty() {
+            client
+                .read_tls(&mut buf.as_slice())
+                .map_err(|e| e.to_string())?;
+            client.process_new_packets().map_err(|e| e.to_string())?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok(client.alpn_protocol().map(|p| p.to_vec()));
+        }
+    }
+    Err("handshake did not finish".to_string())
+}
+
+#[test]
+fn server_config_serves_by_sni_with_h2() {
+    let t = tempfile::tempdir().unwrap();
+    let der = write_cert(t.path(), "main", &["main.example"]);
+    let (r, _) = resolver(t.path(), None);
+    let cfg = server_config(Arc::new(r));
+    assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+    assert_eq!(
+        handshake(cfg.clone(), &der, "main.example")
+            .unwrap()
+            .unwrap(),
+        b"h2"
+    );
+    // Unknown SNI without a default fails the handshake.
+    assert!(handshake(cfg, &der, "other.example").is_err());
+}

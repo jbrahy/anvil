@@ -18,7 +18,17 @@ pub struct Config {
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
     pub sites: BTreeMap<String, Site>,
+    #[serde(default)]
+    pub tls: Option<Tls>,
     pub listeners: Vec<Listener>,
+}
+
+/// Certificate store for listeners with `tls = "auto"`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    pub cert_dir: PathBuf,
+    pub default_cert: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]

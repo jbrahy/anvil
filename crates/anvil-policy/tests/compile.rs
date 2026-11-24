@@ -775,3 +775,20 @@ fn body_rate_grace_zero_rejected_and_min_rate_zero_allowed() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn tls_listener_needs_tls_section() {
+    let src =
+        format!("{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:443\"]\ntls = \"auto\"\n");
+    one(&src, "needs a [tls] section");
+    let ok = format!("{src}\n[tls]\ncert_dir = \"/certs\"\n");
+    assert!(compile(&ok, FILES).is_ok());
+}
+
+#[test]
+fn tls_value_must_be_auto() {
+    let src = format!(
+        "{BASE}\n[tls]\ncert_dir = \"/certs\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:443\"]\ntls = \"manual\"\n"
+    );
+    one(&src, "tls must be \"auto\"");
+}

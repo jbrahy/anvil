@@ -1,0 +1,21 @@
+[package]
+name = "anvil-tls"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
+arc-swap = "1.9.5"
+rustls = "0.23.46"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+x509-parser = "0.18.1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rcgen = "0.14.10"
+tempfile = "3.27.0"

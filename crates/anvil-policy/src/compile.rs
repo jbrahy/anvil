@@ -801,6 +801,16 @@ impl Policy {
                     c.err(&owner, format!("bind {b:?} is not a valid socket address"));
                 }
             }
+            match l.tls.as_deref() {
+                None => {}
+                Some("auto") if cfg.tls.is_none() => {
+                    c.err(&owner, "tls = \"auto\" needs a [tls] section".to_string());
+                }
+                Some("auto") => {}
+                Some(other) => {
+                    c.err(&owner, format!("tls must be \"auto\", got {other:?}"));
+                }
+            }
             if let Some(d) = &l.default_site
                 && !cfg.sites.contains_key(d)
             {

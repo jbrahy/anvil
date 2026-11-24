@@ -1,0 +1,8 @@
+//! Static certificate store, SNI certificate resolver and rustls server config
+//! for anvil's HTTPS listeners.
+
+mod resolver;
+mod store;
+
+pub use resolver::{SniResolver, covers, server_config};
+pub use store::{CertEntry, CertStore, LoadError, StoreError};
