@@ -64,7 +64,10 @@ impl NormalizedPath {
             }
         }
         let decoded = String::from_utf8(out).map_err(|_| PathError::InvalidUtf8)?;
-        if decoded.split('/').any(|seg| seg == "." || seg == "..") {
+        if decoded
+            .split('/')
+            .any(|seg| matches!(seg.split(';').next(), Some("." | "..")))
+        {
             return Err(PathError::DotSegment);
         }
         Ok(NormalizedPath {

@@ -116,6 +116,23 @@ fn path_edge_cases() {
     assert_eq!(NormalizedPath::parse("//a//").unwrap().decoded(), "//a//");
 }
 
+#[test]
+fn semicolon_dot_segments_rejected() {
+    for p in [
+        "/a/..;/b",
+        "/a/.;/b",
+        "/a/..;x=1/b",
+        "/a/.%3b/b",
+        "/a/..%3B/b",
+        "/..;",
+    ] {
+        assert_eq!(NormalizedPath::parse(p), Err(PathError::DotSegment), "{p}");
+    }
+    for p in ["/a/b;c/d", "/a;b/", "/a/...;/b", "/a/.x;/b"] {
+        assert!(NormalizedPath::parse(p).is_ok(), "{p}");
+    }
+}
+
 proptest! {
     #[test]
     fn decoded_never_contains_dot_segment_or_backslash(
