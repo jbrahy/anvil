@@ -2,7 +2,7 @@
 
 `anvil run <config>` compiles the config (exiting 1 on any diagnostic, as `validate` does),
 binds every listener's `bind` addresses and serves until Ctrl-C or SIGTERM. A listener with
-`tls = "auto"` serves HTTPS (HTTP/1.1; an `h2` ALPN result is closed for now) with the
+`tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
 `fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
 a stray `.DS_Store`, is a warning on stderr and is skipped; the `default_cert` failing to
@@ -83,7 +83,7 @@ EOF
 ```
 
 With `python3 -m http.server 9099 --bind 127.0.0.1` running, start anvil with
-`cargo run -p anvil -- run "$scratch/anvil.toml"`, then (`--http1.1` because HTTP/2 is not served yet, and curl offers it first):
+`cargo run -p anvil -- run "$scratch/anvil.toml"`, then (curl offers HTTP/2 first, so `--http1.1` and `--http2` pick the protocol):
 
 ```sh
 curl -si --http1.1 --cacert "$scratch/certs/demo.test/fullchain.pem" \
@@ -91,6 +91,8 @@ curl -si --http1.1 --cacert "$scratch/certs/demo.test/fullchain.pem" \
 curl -si --http1.1 --cacert "$scratch/certs/demo.test/fullchain.pem" \
   --resolve demo.test:18443:127.0.0.1 -H 'Host: other.test' \
   https://demo.test:18443/ | head -1                                       # HTTP/1.1 421 Misdirected Request
+curl -si --http2 --cacert "$scratch/certs/demo.test/fullchain.pem" \
+  --resolve demo.test:18443:127.0.0.1 https://demo.test:18443/ | head -1   # HTTP/2 200
 ```
 
 Stop both servers, then remove the scratch directory with a guarded delete:
@@ -115,7 +117,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `ts` | When the request finished, RFC 3339 UTC with milliseconds. |
 | `listener` | Listener name. |
 | `peer_ip` | The TCP peer. |
-| `proto` | `http/1.0` or `http/1.1` (`h2` once HTTP/2 is served). |
+| `proto` | `http/1.0`, `http/1.1` or `h2`. A rejected HTTP/1 head shows the version in its request line when that line was complete, else `http/1.1`. |
 | `client_ip` | The client after `set_real_ip` (the peer when no rule set it). |
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
@@ -127,3 +129,13 @@ frames; when a gap runs out the client connection is closed and the log says
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 
 Idle keep-alive connections that close without a request are not logged.
+
+## HTTP/2 notes
+
+- A request rejected inside the HTTP/2 library (431 over the header list size,
+  `PROTOCOL_ERROR` resets for connection-specific fields, `REFUSED_STREAM`, and a GOAWAY
+  for a rapid-reset or CONTINUATION flood) leaves no access log line, unlike the same
+  rejections over HTTP/1. Only requests that reach anvil's own handler are logged.
+- `Expect: 100-continue` is accepted but no `100 Continue` is sent (hyper's HTTP/2 server
+  has no support for it), so a client that waits for the 100 before sending its body waits
+  out its own timeout. Clients that send the body anyway are served normally.
