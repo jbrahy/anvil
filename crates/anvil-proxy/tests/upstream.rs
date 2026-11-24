@@ -114,11 +114,7 @@ async fn forwards_method_path_query_and_host() {
     assert_eq!(resp.status(), 200);
     let seen = log.lock().unwrap()[0].clone();
     assert_eq!(seen.method, Method::POST);
-    assert!(
-        seen.uri.ends_with("/a/b?x=1&y=2") || seen.uri == "/a/b?x=1&y=2",
-        "{}",
-        seen.uri
-    );
+    assert_eq!(seen.uri, "/a/b?x=1&y=2");
     assert_eq!(seen.headers["host"], "site.test");
     assert_eq!(seen.body, b"hello");
 }
