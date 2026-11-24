@@ -102,7 +102,17 @@ pub(crate) async fn serve<IO>(
     loop {
         tokio::select! {
             _ = conn.as_mut() => return,
+            // Idle, or a stream cut by the write watchdog still held by hyper for a whole
+            // idle period (hyper cannot be told to reset it, and busy neighbours keep the
+            // idle rule off): GOAWAY, then drop the connection one period later.
             () = open.idle_for(idle) => {
+                if going_away {
+                    return;
+                }
+                conn.as_mut().graceful_shutdown();
+                going_away = true;
+            }
+            () = open.stuck_for(idle) => {
                 if going_away {
                     return;
                 }
@@ -113,10 +123,12 @@ pub(crate) async fn serve<IO>(
     }
 }
 
-/// Open streams on one connection, for the idle rule.
+/// Open streams on one connection, for the idle rule, and streams cut by the write
+/// watchdog that hyper still holds, for the stuck rule.
 #[derive(Default)]
 struct Open {
     count: AtomicUsize,
+    cut: AtomicUsize,
     changed: Notify,
 }
 
@@ -125,6 +137,44 @@ impl Open {
         self.count.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
         OpenGuard(self.clone())
+    }
+
+    /// A stream was cut by the write watchdog; `uncut` when hyper drops it.
+    fn cut(&self) {
+        self.cut.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    fn uncut(&self) {
+        self.cut.fetch_sub(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Returns once at least one cut stream has been held for `idle` without a break.
+    async fn stuck_for(&self, idle: Duration) {
+        loop {
+            let since = loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.cut.load(Ordering::SeqCst) > 0 {
+                    break Instant::now();
+                }
+                changed.await;
+            };
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.cut.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep_until(since + idle) => return,
+                    () = changed => {}
+                }
+            }
+        }
     }
 
     /// Returns once no stream has been open for `idle`.
@@ -238,7 +288,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     let authority = parts.uri.authority().map(|a| a.as_str());
     let path = parts.uri.path_and_query().map_or("", |p| p.as_str());
     // HTTP/1's field count limit; the byte size is bounded by max_header_list_size.
-    if headers.len() > ctx.shared.limits.head.max_headers {
+    if field_count(&headers) > ctx.shared.limits.head.max_headers {
         log.term = Term::BadRequest;
         let parts = error_parts(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, None, None);
         return Ok(local(parts, &method, log, limit));
@@ -310,6 +360,12 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     }
 }
 
+/// Header fields as HTTP/1 would count them: split `cookie` fields are one Cookie line.
+fn field_count(headers: &HeaderMap) -> usize {
+    let cookies = headers.get_all(COOKIE).iter().count();
+    headers.len() - cookies.saturating_sub(1)
+}
+
 /// RFC 9113 8.2.3: split `cookie` fields are joined with "; " before the request goes to
 /// an HTTP/1.1 upstream.
 fn join_cookies(headers: &mut HeaderMap) {
@@ -366,6 +422,7 @@ fn respond(
     strip_hop_by_hop(&mut headers);
     log.status = Some(status.as_u16());
     log.responded = true;
+    let log_open = log._open.0.clone();
     let watch = Arc::new(Watch {
         slot: Mutex::new(Slot {
             inner,
@@ -374,6 +431,7 @@ fn respond(
             cut: false,
         }),
         handed: Notify::new(),
+        open: log_open.clone(),
     });
     let mut body = RespBody {
         watch,
@@ -501,6 +559,8 @@ struct Watch {
     slot: Mutex<Slot>,
     /// Signalled each time a frame is handed to hyper.
     handed: Notify,
+    /// The connection's stream counts; a cut stream is counted until hyper drops it.
+    open: Arc<Open>,
 }
 
 struct Slot {
@@ -524,8 +584,9 @@ impl Watch {
 /// stream and its upstream connection forever; no body timer runs and PINGs are still
 /// answered. Once a frame has waited longer than `limit`, the watchdog drops the body's
 /// source (closing the upstream connection), writes the log line with term `timeout`, and
-/// releases the stream from the idle count, so the idle rule closes the connection. If
-/// hyper polls again, the stream is reset.
+/// releases the stream from the idle count. The cut stream is counted on the connection
+/// until hyper drops it; held for a whole `idle_timeout`, the connection is shut down (see
+/// `serve`). If hyper polls again, the stream is reset.
 async fn watchdog(watch: Arc<Watch>, limit: Duration) {
     loop {
         let notified = watch.handed.notified();
@@ -535,6 +596,7 @@ async fn watchdog(watch: Arc<Watch>, limit: Duration) {
                 None => (None, None),
                 Some(t) if Instant::now() >= t + limit => {
                     s.cut = true;
+                    watch.open.cut();
                     let inner = std::mem::replace(&mut s.inner, Inner::Empty);
                     (Some((inner, s.log.take())), None)
                 }
@@ -571,12 +633,6 @@ impl Inner {
     }
 }
 
-impl RespBody {
-    fn req_failed(&self) -> Option<Fail> {
-        self.req.as_ref().and_then(|s| s.get())
-    }
-}
-
 impl Body for RespBody {
     type Data = Bytes;
     type Error = BoxError;
@@ -586,7 +642,6 @@ impl Body for RespBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
-        let req_failed = this.req_failed();
         let mut s = this.watch.slot();
         s.handed_at = None;
         if s.cut {
@@ -620,6 +675,8 @@ impl Body for RespBody {
                     None => continue,
                 },
                 Some(Err(e)) => {
+                    // Read only now: the request body may have failed during this poll.
+                    let req_failed = this.req.as_ref().and_then(|r| r.get());
                     let term = req_failed.map_or(Term::UpstreamAbort, Fail::term);
                     if let Some(log) = s.log.as_mut() {
                         log.fail(term);
@@ -634,8 +691,11 @@ impl Body for RespBody {
         }
     }
 
+    /// Never true after a cut: the body was truncated, so hyper must not end the stream
+    /// cleanly.
     fn is_end_stream(&self) -> bool {
-        self.watch.slot().inner.is_end_stream()
+        let s = self.watch.slot();
+        !s.cut && s.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -657,6 +717,9 @@ impl Drop for RespBody {
         }
         let (log, inner) = {
             let mut s = self.watch.slot();
+            if s.cut {
+                self.watch.open.uncut();
+            }
             let end = self.done || s.inner.is_end_stream();
             let mut log = s.log.take();
             if let Some(log) = log.as_mut()

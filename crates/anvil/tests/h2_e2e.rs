@@ -1149,3 +1149,83 @@ async fn h2_too_many_headers_431() {
     assert_eq!(r.header("content-length"), Some("0"));
     assert_eq!(t.up.seen().len(), 1);
 }
+
+/// Regression caught: a stream cut by the write watchdog is never reset while other streams
+/// keep the connection busy, so a client can hold ~99 stuck streams (and their send
+/// buffers) next to one rotating request forever. With a cut stream still held for
+/// `idle_timeout`, the connection gets GOAWAY and is dropped one `idle_timeout` later, even
+/// though a healthy stream keeps making requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_stuck_stream_closes_busy_connection() {
+    let (up, _upstream_closed) = big_upstream().await;
+    let limits = "[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n";
+    let t = start_h2(up, limits, LOCAL_RULES).await;
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    // Window 0: no response DATA can ever be sent. Deny answers have no body, so they
+    // still complete.
+    let (sr, conn) = h2::client::Builder::new()
+        .initial_window_size(0)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    let mut conn = tokio::spawn(conn);
+    let req = Request::get("https://a.test/big").body(()).unwrap();
+    let (resp, _tx) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    let _stuck = resp.into_body();
+    let busy = tokio::spawn(async move {
+        loop {
+            match send(&sr, Send::get("/admin")).await {
+                Ok(r) => assert_eq!(r.status, 403),
+                Err(_) => return,
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let closed = tokio::time::timeout(Duration::from_secs(6), &mut conn).await;
+    busy.abort();
+    assert!(
+        closed.is_ok(),
+        "busy connection with a stuck stream stayed open"
+    );
+}
+
+/// Regression caught: split cookie fields are counted one by one against `max_headers`, so a
+/// browser's many cookies get 431 on HTTP/2 but 200 on HTTP/1 (one Cookie line).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_cookie_fields_count_as_one_header() {
+    let t = start_h2(hello().await, "[global.limits]\nmax_headers = 4\n", "").await;
+    let (sr, _conn) = connect(&t).await;
+    let cookies = [
+        ("cookie", "a=1"),
+        ("cookie", "b=2"),
+        ("cookie", "c=3"),
+        ("cookie", "d=4"),
+        ("cookie", "e=5"),
+        ("cookie", "f=6"),
+        ("x-a", "1"),
+    ];
+    let r = send(
+        &sr,
+        Send {
+            headers: &cookies,
+            ..Send::get("/p")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        t.up.seen()[0].header("cookie").as_deref(),
+        Some("a=1; b=2; c=3; d=4; e=5; f=6")
+    );
+}
