@@ -1,0 +1,233 @@
+//! Request head parsing. anvil owns this instead of hyper's HTTP/1 server so
+//! that CL+TE, bare LF and duplicate Content-Length are rejected, not tolerated.
+
+use anvil_message::{Reject, ValidRequest, header_value_ok, validate_request};
+use http::header::{CONNECTION, CONTENT_LENGTH, EXPECT, TRANSFER_ENCODING};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+
+/// Limits applied while reading a request head.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadLimits {
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_body: u64,
+}
+
+impl Default for HeadLimits {
+    fn default() -> Self {
+        Self {
+            max_header_bytes: 16384,
+            max_headers: 100,
+            max_body: 10_485_760,
+        }
+    }
+}
+
+/// How the request body is delimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyFraming {
+    None,
+    Length(u64),
+    Chunked,
+}
+
+/// A fully validated request head.
+#[derive(Debug)]
+pub struct RequestHead {
+    pub method: Method,
+    pub version: Version,
+    pub headers: HeaderMap,
+    pub valid: ValidRequest,
+    pub framing: BodyFraming,
+    pub expect_continue: bool,
+    pub keep_alive: bool,
+}
+
+#[derive(Debug)]
+pub enum HeadError {
+    /// No complete head yet and the size limit is not reached.
+    Incomplete,
+    Reject(Reject),
+}
+
+fn rej(status: StatusCode, reason: &'static str) -> HeadError {
+    HeadError::Reject(Reject { status, reason })
+}
+
+fn bad(reason: &'static str) -> HeadError {
+    rej(StatusCode::BAD_REQUEST, reason)
+}
+
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+/// Any LF without a preceding CR, or CR without a following LF. A CR that is
+/// the last byte received is not yet decidable and waits for more data.
+fn bad_line_ending(region: &[u8]) -> bool {
+    region.iter().enumerate().any(|(i, &b)| match b {
+        b'\n' => i == 0 || region[i - 1] != b'\r',
+        b'\r' => region.get(i + 1).is_some_and(|&n| n != b'\n'),
+        _ => false,
+    })
+}
+
+fn trim_ows(b: &[u8]) -> &[u8] {
+    let is_ows = |c: &u8| *c == b' ' || *c == b'\t';
+    let start = b.iter().position(|c| !is_ows(c)).unwrap_or(b.len());
+    let end = b.iter().rposition(|c| !is_ows(c)).map_or(start, |i| i + 1);
+    &b[start..end]
+}
+
+/// Parses one request head from the start of `buf`. On success the `usize` is
+/// the number of bytes the head used.
+pub fn parse_head(buf: &[u8], limits: &HeadLimits) -> Result<(RequestHead, usize), HeadError> {
+    if buf.starts_with(b"\r\n") {
+        return Err(bad("blank line before request line"));
+    }
+    let end = find_head_end(buf);
+    if bad_line_ending(&buf[..end.unwrap_or(buf.len())]) {
+        return Err(bad("bare CR or LF"));
+    }
+    let too_large = || {
+        rej(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "head too large",
+        )
+    };
+    let end = match end {
+        Some(e) if e > limits.max_header_bytes => return Err(too_large()),
+        Some(e) => e,
+        None if buf.len() >= limits.max_header_bytes => return Err(too_large()),
+        None => return Err(HeadError::Incomplete),
+    };
+
+    let mut storage = vec![httparse::EMPTY_HEADER; limits.max_headers];
+    let mut parsed = httparse::Request::new(&mut storage);
+    match parsed.parse(&buf[..end]) {
+        Ok(httparse::Status::Complete(n)) if n == end => {}
+        Ok(_) => return Err(bad("malformed request head")),
+        Err(httparse::Error::TooManyHeaders) => {
+            return Err(rej(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "too many headers",
+            ));
+        }
+        Err(httparse::Error::Version) => {
+            return Err(rej(
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                "unsupported http version",
+            ));
+        }
+        Err(_) => return Err(bad("malformed request head")),
+    }
+
+    let version = match parsed.version {
+        Some(0) => Version::HTTP_10,
+        Some(1) => Version::HTTP_11,
+        _ => {
+            return Err(rej(
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                "unsupported http version",
+            ));
+        }
+    };
+    let method = Method::from_bytes(parsed.method.unwrap_or("").as_bytes())
+        .map_err(|_| bad("invalid method"))?;
+    let target = parsed.path.unwrap_or("");
+
+    let mut headers = HeaderMap::with_capacity(parsed.headers.len());
+    for h in parsed.headers.iter() {
+        let name =
+            HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| bad("invalid header name"))?;
+        if !header_value_ok(h.value) {
+            return Err(bad("invalid header value"));
+        }
+        let value = HeaderValue::from_bytes(h.value).map_err(|_| bad("invalid header value"))?;
+        headers.append(name, value);
+    }
+
+    let valid = validate_request(&method, target, &headers).map_err(HeadError::Reject)?;
+    let framing = framing(version, &headers, limits)?;
+    let expect_continue = expect(version, &headers)?;
+    let keep_alive = version == Version::HTTP_11
+        && !headers.get_all(CONNECTION).iter().any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|t| trim_ows(t).eq_ignore_ascii_case(b"close"))
+        });
+
+    Ok((
+        RequestHead {
+            method,
+            version,
+            headers,
+            valid,
+            framing,
+            expect_continue,
+            keep_alive,
+        },
+        end,
+    ))
+}
+
+fn framing(
+    version: Version,
+    headers: &HeaderMap,
+    limits: &HeadLimits,
+) -> Result<BodyFraming, HeadError> {
+    let te_count = headers.get_all(TRANSFER_ENCODING).iter().count();
+    let cl_count = headers.get_all(CONTENT_LENGTH).iter().count();
+    if te_count > 0 {
+        if version == Version::HTTP_10 {
+            return Err(bad("transfer-encoding on http/1.0"));
+        }
+        if te_count > 1 {
+            return Err(bad("duplicate transfer-encoding"));
+        }
+        if cl_count > 0 {
+            return Err(bad("content-length with transfer-encoding"));
+        }
+        let value = headers[TRANSFER_ENCODING].as_bytes();
+        if trim_ows(value).eq_ignore_ascii_case(b"chunked") {
+            return Ok(BodyFraming::Chunked);
+        }
+        return Err(rej(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported transfer-encoding",
+        ));
+    }
+    match cl_count {
+        0 => Ok(BodyFraming::None),
+        1 => {
+            let digits = trim_ows(headers[CONTENT_LENGTH].as_bytes());
+            if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
+                return Err(bad("invalid content-length"));
+            }
+            let n = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|d| d.parse::<u64>().ok())
+                .ok_or_else(|| bad("invalid content-length"))?;
+            if n > limits.max_body {
+                return Err(rej(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
+            }
+            Ok(BodyFraming::Length(n))
+        }
+        _ => Err(bad("duplicate content-length")),
+    }
+}
+
+fn expect(version: Version, headers: &HeaderMap) -> Result<bool, HeadError> {
+    if version == Version::HTTP_10 {
+        return Ok(false);
+    }
+    let mut values = headers.get_all(EXPECT).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(false),
+        (Some(v), None) if trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"100-continue") => Ok(true),
+        _ => Err(rej(
+            StatusCode::EXPECTATION_FAILED,
+            "unsupported expectation",
+        )),
+    }
+}
