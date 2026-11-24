@@ -17,6 +17,8 @@ use tokio::task::JoinSet;
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long shutdown waits for the access log writer to finish.
+const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept (for example out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -170,10 +172,17 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     }
     let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
     let log = AccessLog::new(Box::new(io::stdout()));
-    tokio::select! {
-        r = serve(Arc::new(policy), upstreams, listeners, log) => r,
+    let result = tokio::select! {
+        r = serve(Arc::new(policy), upstreams, listeners, log.clone()) => r,
         r = shutdown_signal() => r,
+    };
+    // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
+    // stdout may be stuck.
+    let drained = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
+    if !matches!(drained, Ok(true)) {
+        eprintln!("anvil: access log not fully written at shutdown");
     }
+    result
 }
 
 /// Ctrl-C, or SIGTERM on Unix.

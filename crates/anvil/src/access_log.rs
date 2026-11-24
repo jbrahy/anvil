@@ -4,25 +4,67 @@
 use serde::Serialize;
 use std::io::Write;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Lines the queue holds before further lines are dropped.
 const QUEUE_LINES: usize = 8192;
-/// The writer thread reports dropped lines at most this often.
+/// Dropped lines are reported at most this often.
 const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
+/// How often the writer thread checks for a shutdown request while idle.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Counters shared by every handle and the writer thread.
 struct State {
     /// Lines dropped because the queue was full, not yet reported.
-    dropped: AtomicU64,
+    unreported: AtomicU64,
     /// Lines dropped since the start, for tests.
     dropped_total: AtomicU64,
+    /// Dropped lines already reported, for tests.
+    reported_total: AtomicU64,
+    /// Milliseconds since `born` of the last report; `u64::MAX` before the first.
+    last_report_ms: AtomicU64,
+    born: Instant,
     /// Lines queued or being written.
     pending: Mutex<usize>,
     idle: Condvar,
+    /// Set by `shutdown`: the writer drains the queue and exits.
+    stop: AtomicBool,
+    finished: Mutex<bool>,
+    finished_cv: Condvar,
+}
+
+impl State {
+    /// Reports the dropped lines not yet reported (the caller says why it may).
+    fn report_drops(&self) {
+        let n = self.unreported.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            self.reported_total.fetch_add(n, Ordering::Relaxed);
+            tracing::warn!(dropped = n, "access log queue full, lines dropped");
+        }
+    }
+
+    /// Called by `record` when it drops a line: reports at once the first time, then at
+    /// most every `DROP_REPORT_EVERY`. This runs on the request path, never on the writer
+    /// thread, which is the one that may be stuck.
+    fn note_drop(&self) {
+        self.unreported.fetch_add(1, Ordering::Relaxed);
+        self.dropped_total.fetch_add(1, Ordering::Relaxed);
+        let now = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let last = self.last_report_ms.load(Ordering::Relaxed);
+        let due =
+            last == u64::MAX || now.saturating_sub(last) >= DROP_REPORT_EVERY.as_millis() as u64;
+        if due
+            && self
+                .last_report_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.report_drops();
+        }
+    }
 }
 
 /// Cloneable handle to the access log. A dedicated OS thread owns the writer, so a stalled
@@ -43,15 +85,28 @@ impl AccessLog {
     pub fn with_queue(out: Box<dyn Write + Send>, lines: usize) -> AccessLog {
         let (tx, rx) = sync_channel(lines);
         let state = Arc::new(State {
-            dropped: AtomicU64::new(0),
+            unreported: AtomicU64::new(0),
             dropped_total: AtomicU64::new(0),
+            reported_total: AtomicU64::new(0),
+            last_report_ms: AtomicU64::new(u64::MAX),
+            born: Instant::now(),
             pending: Mutex::new(0),
             idle: Condvar::new(),
+            stop: AtomicBool::new(false),
+            finished: Mutex::new(false),
+            finished_cv: Condvar::new(),
         });
         let thread_state = state.clone();
         std::thread::Builder::new()
             .name("anvil-access-log".into())
-            .spawn(move || write_lines(out, &rx, &thread_state))
+            .spawn(move || {
+                write_lines(out, &rx, &thread_state);
+                *thread_state
+                    .finished
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = true;
+                thread_state.finished_cv.notify_all();
+            })
             .expect("spawn the access log thread");
         AccessLog { tx, state }
     }
@@ -69,16 +124,31 @@ impl AccessLog {
         match self.tx.try_send(line) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                self.state.dropped.fetch_add(1, Ordering::Relaxed);
-                self.state.dropped_total.fetch_add(1, Ordering::Relaxed);
-                self.done_one();
+                self.state.note_drop();
+                done_one(&self.state);
             }
-            Err(TrySendError::Disconnected(_)) => self.done_one(),
+            Err(TrySendError::Disconnected(_)) => done_one(&self.state),
         }
     }
 
-    fn done_one(&self) {
-        done_one(&self.state);
+    /// Asks the writer to write everything queued and exit, waiting at most `wait` (stdout
+    /// may be stuck), and reports any dropped lines not yet reported. True when the writer
+    /// finished in time. Handles live in connection tasks, so this does not rely on every
+    /// sender being dropped.
+    pub fn shutdown(&self, wait: Duration) -> bool {
+        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.report_drops();
+        let guard = self
+            .state
+            .finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .state
+            .finished_cv
+            .wait_timeout_while(guard, wait, |done| !*done)
+            .unwrap_or_else(|p| p.into_inner());
+        *guard
     }
 
     /// Waits (at most 5s) until every queued line has been handed to the writer.
@@ -96,6 +166,12 @@ impl AccessLog {
     pub fn dropped_for_tests(&self) -> u64 {
         self.state.dropped_total.load(Ordering::Relaxed)
     }
+
+    /// Dropped lines that a warning has already covered.
+    #[doc(hidden)]
+    pub fn reported_for_tests(&self) -> u64 {
+        self.state.reported_total.load(Ordering::Relaxed)
+    }
 }
 
 fn done_one(state: &State) {
@@ -106,24 +182,21 @@ fn done_one(state: &State) {
     }
 }
 
-/// Body of the writer thread: writes each line, reports drops, exits when every handle is gone.
+/// Body of the writer thread: writes each line; exits when every handle is gone, or when
+/// `shutdown` was asked for and the queue is empty.
 fn write_lines(mut out: Box<dyn Write + Send>, rx: &Receiver<Vec<u8>>, state: &State) {
-    let mut last_report = Instant::now();
     loop {
-        let next = rx.recv_timeout(DROP_REPORT_EVERY);
-        if let Ok(line) = &next {
-            let _ = out.write_all(line).and_then(|()| out.flush());
-            done_one(state);
-        }
-        if last_report.elapsed() >= DROP_REPORT_EVERY {
-            let dropped = state.dropped.swap(0, Ordering::Relaxed);
-            if dropped > 0 {
-                tracing::warn!(dropped, "access log queue full, lines dropped");
+        match rx.recv_timeout(STOP_POLL) {
+            Ok(line) => {
+                let _ = out.write_all(&line).and_then(|()| out.flush());
+                done_one(state);
             }
-            last_report = Instant::now();
-        }
-        if matches!(next, Err(RecvTimeoutError::Disconnected)) {
-            return;
+            Err(RecvTimeoutError::Timeout) => {
+                if state.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }

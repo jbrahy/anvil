@@ -797,10 +797,13 @@ async fn blocked_log_writer_does_not_stall_requests() {
 struct GatedWriter {
     gate: std::sync::mpsc::Receiver<()>,
     sink: LogBuf,
+    /// Told once the first write has started (and is now held at the gate).
+    started: std::sync::mpsc::Sender<()>,
 }
 
 impl std::io::Write for GatedWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let _ = self.started.send(());
         let _ = self.gate.recv();
         self.sink.write(data)
     }
@@ -809,31 +812,101 @@ impl std::io::Write for GatedWriter {
     }
 }
 
-/// Regression caught: an unbounded or blocking queue (requests would stall once it fills),
-/// or a drop that is not counted (lines would vanish silently).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_log_queue_drops_and_counts() {
-    let up = upstream(|_| ok("hello")).await;
+fn gated_log(
+    queue: usize,
+) -> (
+    AccessLog,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+    LogBuf,
+) {
     let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (started, started_rx) = std::sync::mpsc::channel::<()>();
     let sink = LogBuf::default();
     let access = AccessLog::with_queue(
         Box::new(GatedWriter {
             gate,
             sink: sink.clone(),
+            started,
         }),
-        2,
+        queue,
     );
+    (access, release, started_rx, sink)
+}
+
+/// Regression caught: an unbounded or blocking queue (requests would stall once it fills),
+/// a drop that is not counted (lines would vanish silently), or a drop that is not reported
+/// while the writer is stuck (the warning must come from the request path, not the writer).
+/// Deterministic: line 1 is held by the writer, 2 sit in the queue, so lines 4..=10 drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_log_queue_drops_and_counts() {
+    let up = upstream(|_| ok("hello")).await;
+    let (access, release, started, sink) = gated_log(2);
     let anvil = start_with(&config(up.addr, "5s", "", ""), access, LogBuf::default()).await;
-    for _ in 0..10 {
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    started
+        .recv_timeout(WAIT)
+        .expect("the writer takes the first line");
+    for _ in 0..9 {
         assert_eq!(anvil.roundtrip(GET).await.status, 200);
     }
-    // One line is held by the stuck writer and two sit in the queue; the rest are dropped.
-    let dropped = anvil.access.dropped_for_tests();
-    assert!(dropped >= 7, "dropped {dropped}");
+    // A line may be recorded just after its response, so wait for the count to settle.
+    let deadline = Instant::now() + WAIT;
+    while anvil.access.dropped_for_tests() < 7 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(anvil.access.dropped_for_tests(), 7);
+    // The first drop is reported at once even though the writer is stuck.
+    assert!(
+        anvil.access.reported_for_tests() >= 1,
+        "a drop must be reported while the writer is blocked"
+    );
     drop(release);
     anvil.access.flush_for_tests();
-    let written = sink.text().lines().count() as u64;
-    assert_eq!(written + dropped, 10, "every line is written or counted");
+    assert_eq!(sink.text().lines().count(), 3);
+    // Shutdown reports the rest.
+    assert!(anvil.access.shutdown(WAIT));
+    assert_eq!(anvil.access.reported_for_tests(), 7);
+}
+
+/// Regression caught: lines still queued are lost when the process shuts down (the writer
+/// thread is never drained or joined).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_writes_every_queued_line() {
+    let up = upstream(|_| ok("hello")).await;
+    let (access, release, started, sink) = gated_log(100);
+    let anvil = start_with(&config(up.addr, "5s", "", ""), access, LogBuf::default()).await;
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    started.recv_timeout(WAIT).unwrap();
+    for _ in 0..7 {
+        assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(release);
+    });
+    let access = anvil.access.clone();
+    let finished = tokio::task::spawn_blocking(move || access.shutdown(WAIT))
+        .await
+        .unwrap();
+    assert!(finished, "the writer must finish once released");
+    assert_eq!(sink.text().lines().count(), 8);
+}
+
+/// Regression caught: shutdown waits forever on a stuck stdout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_is_bounded_when_writer_is_stuck() {
+    let access = AccessLog::new(Box::new(StuckWriter));
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start_with(&config(up.addr, "5s", "", ""), access, LogBuf::default()).await;
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    let t = Instant::now();
+    let a = anvil.access.clone();
+    let finished = tokio::task::spawn_blocking(move || a.shutdown(Duration::from_millis(300)))
+        .await
+        .unwrap();
+    assert!(!finished);
+    assert!(t.elapsed() < Duration::from_secs(3));
 }
 
 /// Regression caught: the permit is taken before accept (a third connection waits in the
