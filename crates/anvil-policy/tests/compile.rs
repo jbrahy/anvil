@@ -792,3 +792,38 @@ fn tls_value_must_be_auto() {
     );
     one(&src, "tls must be \"auto\"");
 }
+
+fn tls_src(tls: &str) -> String {
+    format!(
+        "[upstreams.up]\nservers = [\"10.0.0.1:443\"]\n[upstreams.up.tls]\n{tls}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+    )
+}
+
+#[test]
+fn bad_ca_file_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let junk = dir.path().join("junk.pem");
+    std::fs::write(&junk, "not a certificate\n").unwrap();
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    let missing = dir.path().join("missing.pem");
+    for (p, why) in [(&junk, "junk"), (&empty, "no certificate"), (&missing, "")] {
+        let src = tls_src(&format!("ca_file = {:?}", p.display().to_string()));
+        let diags = compile(&src, &[]).err().unwrap_or_else(|| panic!("{why}"));
+        assert!(
+            diags.iter().any(|d| d.message.contains("tls.ca_file")),
+            "{diags:?}"
+        );
+    }
+}
+
+#[test]
+fn bad_sni_rejected() {
+    for bad in ["has space", "a..b", "-x.test", ""] {
+        let src = tls_src(&format!("sni = {bad:?}"));
+        one(&src, "is not \"host\" or a valid DNS name");
+    }
+    for ok in ["host", "origin.example"] {
+        assert!(compile(&tls_src(&format!("sni = {ok:?}")), &[]).is_ok());
+    }
+}

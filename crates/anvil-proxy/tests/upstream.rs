@@ -1,5 +1,6 @@
 use anvil_config::Duration;
 use anvil_config::schema::Upstream;
+use anvil_policy::Host;
 use anvil_proxy::{ProxyBody, ProxyError, Upstreams, check_upstream_response};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request};
@@ -76,9 +77,14 @@ fn cfg(servers: Vec<String>, connect_ms: u64, timeout_ms: u64) -> BTreeMap<Strin
             health: None,
             connect_timeout: Some(Duration(StdDuration::from_millis(connect_ms))),
             timeout: Some(Duration(StdDuration::from_millis(timeout_ms))),
+            tls: None,
         },
     );
     m
+}
+
+fn host() -> Host {
+    Host::parse("site.test").unwrap()
 }
 
 fn body(b: &'static str) -> ProxyBody {
@@ -102,6 +108,7 @@ async fn forwards_method_path_query_and_host() {
     let resp = ups
         .send(
             "u",
+            &host(),
             req(
                 Method::POST,
                 "/a/b?x=1&y=2",
@@ -149,7 +156,7 @@ async fn client_content_length_not_forwarded() {
         .body(body("hello"))
         .unwrap();
     *r.headers_mut() = hdrs;
-    ups.send("u", r).await.unwrap();
+    ups.send("u", &host(), r).await.unwrap();
     let seen = log.lock().unwrap()[0].clone();
     assert_eq!(
         seen.headers
@@ -164,11 +171,16 @@ async fn client_content_length_not_forwarded() {
 
 #[tokio::test]
 async fn round_robin_over_two_servers() {
-    let (a1, l1) = fake(StdDuration::ZERO, vec![]).await;
-    let (a2, l2) = fake(StdDuration::ZERO, vec![]).await;
+    let (a1, l1) = fake(StdDuration::from_millis(200), vec![]).await;
+    let (a2, l2) = fake(StdDuration::from_millis(200), vec![]).await;
     let ups = Upstreams::from_config(&cfg(vec![a1, a2], 1000, 5000));
-    for _ in 0..4 {
-        ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    // Round-robin is per new connection (plan 1d). Concurrent requests to a slow
+    // upstream cannot share a connection, so each dials the next server.
+    let h = host();
+    let one = || ups.send("u", &h, req(Method::GET, "/", &[], ""));
+    let (r1, r2, r3, r4) = tokio::join!(one(), one(), one(), one());
+    for r in [r1, r2, r3, r4] {
+        r.unwrap();
     }
     assert_eq!(l1.lock().unwrap().len(), 2);
     assert_eq!(l2.lock().unwrap().len(), 2);
@@ -181,7 +193,7 @@ async fn connect_refused_is_502() {
     drop(l);
     let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
     let e = ups
-        .send("u", req(Method::GET, "/", &[], ""))
+        .send("u", &host(), req(Method::GET, "/", &[], ""))
         .await
         .unwrap_err();
     assert!(matches!(e, ProxyError::Connect), "{e:?}");
@@ -193,7 +205,7 @@ async fn slow_upstream_is_504() {
     let (addr, _) = fake(StdDuration::from_secs(1), vec![]).await;
     let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 200));
     let e = ups
-        .send("u", req(Method::GET, "/", &[], ""))
+        .send("u", &host(), req(Method::GET, "/", &[], ""))
         .await
         .unwrap_err();
     assert!(matches!(e, ProxyError::Timeout), "{e:?}");
@@ -218,7 +230,10 @@ async fn upstream_101_is_protocol_error() {
         }
     });
     let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
-    let mut resp = ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    let mut resp = ups
+        .send("u", &host(), req(Method::GET, "/", &[], ""))
+        .await
+        .unwrap();
     let e = check_upstream_response(&mut resp).unwrap_err();
     assert!(matches!(e, ProxyError::Protocol), "{e:?}");
     assert_eq!(e.status(), 502);
@@ -237,7 +252,10 @@ async fn response_hop_by_hop_stripped() {
     )
     .await;
     let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
-    let mut resp = ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    let mut resp = ups
+        .send("u", &host(), req(Method::GET, "/", &[], ""))
+        .await
+        .unwrap();
     check_upstream_response(&mut resp).unwrap();
     for n in ["connection", "x-hop", "keep-alive"] {
         assert!(resp.headers().get(n).is_none(), "{n}");

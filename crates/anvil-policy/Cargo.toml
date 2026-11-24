@@ -10,6 +10,7 @@ anvil-config = { version = "0.1.0", path = "../anvil-config" }
 http = "1.5.0"
 ipnet = "2.12.2"
 regex = "1.13.2"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 thiserror = "2.0.21"
 
 [lints]
@@ -17,4 +18,5 @@ workspace = true
 
 [dev-dependencies]
 proptest = "1.12.0"
+tempfile = "3.27.0"
 toml = "1.2.2"

@@ -1,0 +1,195 @@
+//! The connector behind every upstream client. It is the one place a server is chosen
+//! and the one place anything is dialed: the address always comes from the configured
+//! `servers`, never from the request.
+//!
+//! The URI hyper-util hands to `call` is only a pool key. For TLS upstreams its host is
+//! the SNI name, so hyper-util pools connections per SNI; for cleartext upstreams it is
+//! a fixed per-upstream key. Its port is fixed and never dialed.
+
+use crate::upstream::BoxError;
+use http::Uri;
+use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tower_service::Service;
+
+/// How to name the server in the handshake.
+#[derive(Clone)]
+pub(crate) enum Sni {
+    /// The URI host: the request Host chosen by `Upstreams::send`.
+    FromUri,
+    /// A fixed name from config.
+    Fixed(ServerName<'static>),
+}
+
+#[derive(Clone)]
+pub(crate) struct UpstreamConnector {
+    servers: Arc<[String]>,
+    next: Arc<AtomicUsize>,
+    connect_timeout: Duration,
+    /// `None` is cleartext.
+    tls: Option<(TlsConnector, Sni)>,
+}
+
+impl UpstreamConnector {
+    pub(crate) fn new(
+        servers: Vec<String>,
+        connect_timeout: Duration,
+        tls: Option<(TlsConnector, Sni)>,
+    ) -> Self {
+        Self {
+            servers: servers.into(),
+            next: Arc::new(AtomicUsize::new(0)),
+            connect_timeout,
+            tls,
+        }
+    }
+
+    /// Round-robin over new connections. This is where health filtering belongs.
+    fn pick(&self) -> Option<&str> {
+        if self.servers.is_empty() {
+            return None;
+        }
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len();
+        Some(&self.servers[i])
+    }
+}
+
+/// The server name for a URI host. A bracketed or bare IP literal becomes an IP name (no
+/// SNI is sent for it, RFC 6066); anything else must be a valid DNS name for rustls.
+fn server_name(uri_host: &str) -> Result<ServerName<'static>, BoxError> {
+    let h = uri_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(uri_host);
+    ServerName::try_from(h.to_owned())
+        .map_err(|_| format!("{h:?} is not a valid server name").into())
+}
+
+impl Service<Uri> for UpstreamConnector {
+    type Response = Conn;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Conn, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move {
+            let server = this.pick().ok_or("upstream has no servers")?.to_owned();
+            let name = match &this.tls {
+                None => None,
+                Some((_, Sni::Fixed(n))) => Some(n.clone()),
+                Some((_, Sni::FromUri)) => Some(server_name(uri.host().unwrap_or_default())?),
+            };
+            let connect = async {
+                let tcp = TcpStream::connect(&server).await?;
+                match (&this.tls, name) {
+                    (Some((c, _)), Some(name)) => {
+                        let tls = c.connect(name, tcp).await?;
+                        Ok::<_, BoxError>(Stream::Tls(Box::new(tls)))
+                    }
+                    _ => Ok(Stream::Plain(tcp)),
+                }
+            };
+            let stream = tokio::time::timeout(this.connect_timeout, connect)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+            Ok(Conn(TokioIo::new(stream)))
+        })
+    }
+}
+
+pub(crate) enum Stream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub(crate) struct Conn(TokioIo<Stream>);
+
+impl Read for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl Write for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl Connection for Conn {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}

@@ -119,6 +119,31 @@ pub struct Upstream {
     pub health: Option<HealthCheck>,
     pub connect_timeout: Option<Duration>,
     pub timeout: Option<Duration>,
+    /// Absent means cleartext HTTP/1.1.
+    pub tls: Option<UpstreamTls>,
+}
+
+/// TLS to the servers of one upstream.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTls {
+    /// Verify the server certificate chain and name. `false` still does TLS but
+    /// accepts any certificate.
+    #[serde(default = "default_true")]
+    pub verify: bool,
+    /// `"host"` sends the request Host as SNI; otherwise a fixed DNS name.
+    #[serde(default = "default_sni")]
+    pub sni: String,
+    /// PEM bundle added to the system roots.
+    pub ca_file: Option<PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sni() -> String {
+    "host".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -1,22 +1,36 @@
-//! One pooled HTTP/1.1 client per upstream, round-robin over its servers.
+//! One pooled HTTP/1.1 client per upstream. Servers are chosen by the connector (see
+//! `connector.rs`); this module builds the clients and the request URIs, which serve
+//! only as pool keys.
 
-use anvil_config::schema::Upstream;
+use crate::connector::{Sni, UpstreamConnector};
+use anvil_config::schema::{Upstream, UpstreamTls};
+use anvil_policy::Host;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use rustls::RootCertStore;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio_rustls::TlsConnector;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
 const DEFAULT_CONNECT: Duration = Duration::from_secs(3);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_IDLE_PER_KEY: usize = 32;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Pool key authority for cleartext upstreams. Never dialed, never sent.
+const CLEARTEXT_KEY: &str = "upstream.invalid:80";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyError {
@@ -35,10 +49,12 @@ impl ProxyError {
 }
 
 struct Pool {
-    servers: Vec<String>,
-    next: AtomicUsize,
     timeout: Duration,
-    client: Client<HttpConnector, ProxyBody>,
+    /// A fixed SNI name, which is also the pool key; `None` keys the pool by the
+    /// request Host. Meaningful only when `tls`.
+    fixed_sni: Option<String>,
+    tls: bool,
+    client: Client<UpstreamConnector, ProxyBody>,
 }
 
 pub struct Upstreams {
@@ -47,13 +63,29 @@ pub struct Upstreams {
 
 impl Upstreams {
     pub fn from_config(upstreams: &BTreeMap<String, Upstream>) -> Upstreams {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        // The system roots are read once per build, and only if an upstream verifies.
+        let system_roots = upstreams
+            .values()
+            .any(|u| u.tls.as_ref().is_some_and(|t| t.verify))
+            .then(system_roots);
         let pools = upstreams
             .iter()
             .map(|(name, u)| {
-                let mut conn = HttpConnector::new();
-                conn.enforce_http(true);
-                conn.set_connect_timeout(Some(u.connect_timeout.map_or(DEFAULT_CONNECT, |d| d.0)));
+                let connect_timeout = u.connect_timeout.map_or(DEFAULT_CONNECT, |d| d.0);
+                let tls = u.tls.as_ref().map(|t| {
+                    let cfg = client_config(t, &provider, system_roots.as_ref());
+                    let sni = match fixed_name(t) {
+                        Some(n) => Sni::Fixed(n),
+                        None => Sni::FromUri,
+                    };
+                    (TlsConnector::from(Arc::new(cfg)), sni)
+                });
+                let conn = UpstreamConnector::new(u.servers.clone(), connect_timeout, tls);
                 let client = Client::builder(TokioExecutor::new())
+                    .pool_timer(TokioTimer::new())
+                    .pool_max_idle_per_host(MAX_IDLE_PER_KEY)
+                    .pool_idle_timeout(IDLE_TIMEOUT)
                     // The one retry anvil allows (John, 2026-11-24): hyper-util
                     // resends only a request that was never written because a
                     // pooled connection had already closed, so the upstream
@@ -62,9 +94,13 @@ impl Upstreams {
                     .retry_canceled_requests(true)
                     .build(conn);
                 let pool = Pool {
-                    servers: u.servers.clone(),
-                    next: AtomicUsize::new(0),
                     timeout: u.timeout.map_or(DEFAULT_TIMEOUT, |d| d.0),
+                    fixed_sni: u
+                        .tls
+                        .as_ref()
+                        .filter(|t| t.sni != "host")
+                        .map(|t| t.sni.clone()),
+                    tls: u.tls.is_some(),
                     client,
                 };
                 (name.clone(), pool)
@@ -73,26 +109,32 @@ impl Upstreams {
         Upstreams { pools }
     }
 
-    /// Sends `req` (origin-form URI) to the next server of upstream `name`.
-    /// The whole call is bounded by the upstream's `timeout`. No retries.
+    /// Sends `req` (origin-form URI) to a server of upstream `name`, chosen by the
+    /// connector. `host` is the request's validated Host: for a TLS upstream with
+    /// `sni = "host"` it is the SNI name and the pool key, and it has no other effect.
+    /// The caller sets the Host header. The whole call is bounded by the upstream's
+    /// `timeout`. No retries.
     pub async fn send(
         &self,
         name: &str,
+        host: &Host,
         mut req: Request<ProxyBody>,
     ) -> Result<Response<Incoming>, ProxyError> {
         let pool = self.pools.get(name).ok_or(ProxyError::Connect)?;
-        if pool.servers.is_empty() {
-            return Err(ProxyError::Connect);
-        }
-        let i = pool.next.fetch_add(1, Ordering::Relaxed) % pool.servers.len();
         let pq = req
             .uri()
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
-        let uri: Uri = format!("http://{}{}", pool.servers[i], pq)
-            .parse()
-            .map_err(|_| ProxyError::Protocol)?;
+        // Only a pool key: the connector never dials it and the port is fixed.
+        let uri: Uri = if pool.tls {
+            let sni = pool.fixed_sni.as_deref().unwrap_or_else(|| host.as_str());
+            format!("https://{sni}:443{pq}")
+        } else {
+            format!("http://{CLEARTEXT_KEY}{pq}")
+        }
+        .parse()
+        .map_err(|_| ProxyError::Protocol)?;
         *req.uri_mut() = uri;
         match tokio::time::timeout(pool.timeout, pool.client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
@@ -100,5 +142,100 @@ impl Upstreams {
             Ok(Err(e)) if e.is_connect() => Err(ProxyError::Connect),
             Ok(Err(_)) => Err(ProxyError::Protocol),
         }
+    }
+}
+
+fn fixed_name(t: &UpstreamTls) -> Option<ServerName<'static>> {
+    (t.sni != "host")
+        .then(|| ServerName::try_from(t.sni.clone()).ok())
+        .flatten()
+}
+
+fn system_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    for e in &found.errors {
+        tracing::warn!(error = %e, "loading a system root certificate failed");
+    }
+    let (added, ignored) = roots.add_parsable_certificates(found.certs);
+    tracing::debug!(added, ignored, "system roots loaded");
+    roots
+}
+
+/// TLS 1.2 and 1.3 with aws-lc-rs, HTTP/1.1 only (no ALPN).
+fn client_config(
+    t: &UpstreamTls,
+    provider: &Arc<CryptoProvider>,
+    system_roots: Option<&RootCertStore>,
+) -> ClientConfig {
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions");
+    if !t.verify {
+        return builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider.clone())))
+            .with_no_client_auth();
+    }
+    let mut roots = system_roots.cloned().unwrap_or_else(RootCertStore::empty);
+    if let Some(path) = &t.ca_file {
+        // Compile already checked the file. If it changed since, trust less, not more.
+        match CertificateDer::pem_file_iter(path).and_then(|it| it.collect::<Result<Vec<_>, _>>()) {
+            Ok(certs) => {
+                roots.add_parsable_certificates(certs);
+            }
+            Err(e) => tracing::error!(error = %e, "upstream tls ca_file could not be read"),
+        }
+    }
+    builder.with_root_certificates(roots).with_no_client_auth()
+}
+
+/// `verify = false`: accepts any certificate chain and name, but still checks that the
+/// handshake signature was made by the certificate's key, with the provider's algorithms.
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }

@@ -1023,3 +1023,52 @@ async fn max_connections_refuses_extra() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(anvil.roundtrip(GET).await.status, 200);
 }
+
+/// A TLS upstream (self-signed chain via `Ca`) behind anvil: the request Host becomes the
+/// SNI, `verify = false` accepts the certificate, and the origin sees the client's Host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_upstream_gets_request_host_as_sni() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    let certs = tempfile::tempdir().unwrap();
+    Ca::new().write_leaf(certs.path(), "up", &["example.test"]);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(certs.path(), None));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    type Seen = Vec<(Option<String>, String)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            let (acceptor, s2) = (acceptor.clone(), s2.clone());
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(s).await.unwrap();
+                let sni = tls.get_ref().1.server_name().map(str::to_owned);
+                let mut buf = vec![0u8; 4096];
+                let n = tls.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                s2.lock()
+                    .unwrap()
+                    .push((sni, header(&head, "host").unwrap()));
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+            });
+        }
+    });
+    let cfg = format!(
+        "[upstreams.app]\nservers = [\"{addr}\"]\n[upstreams.app.tls]\nverify = false\n\n\
+         [sites.app]\nupstream = \"app\"\n\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n"
+    );
+    let anvil = start(&cfg).await;
+    let resp = anvil.roundtrip(GET).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(Some("example.test".to_string()), "example.test".to_string())]
+    );
+}

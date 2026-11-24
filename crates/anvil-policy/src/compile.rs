@@ -48,6 +48,20 @@ impl HostMap {
 
 /// `key` is a normalized suffix. The host must equal it or end with `"." + key`;
 /// a key with a leading `.` matches subdomains only.
+/// The file must hold at least one PEM certificate and nothing unparsable.
+fn check_ca_file(path: &std::path::Path) -> Result<(), String> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let mut n = 0;
+    for c in CertificateDer::pem_file_iter(path).map_err(|e| e.to_string())? {
+        c.map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err("no certificate found".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn suffix_matches(key: &str, host: &str) -> bool {
     if key.starts_with('.') {
         host.ends_with(key)
@@ -314,6 +328,19 @@ impl Compiler<'_> {
                 && t.0.as_secs_f64() > 3600.0
             {
                 self.err(&owner, "timeout is over 3600s".to_string());
+            }
+            if let Some(t) = &u.tls {
+                if t.sni != "host" && rustls_pki_types::DnsName::try_from(t.sni.as_str()).is_err() {
+                    self.err(
+                        &owner,
+                        format!("tls.sni {:?} is not \"host\" or a valid DNS name", t.sni),
+                    );
+                }
+                if let Some(path) = &t.ca_file
+                    && let Err(m) = check_ca_file(path)
+                {
+                    self.err(&owner, format!("tls.ca_file {}: {m}", path.display()));
+                }
             }
             for s in &u.servers {
                 if !valid_server(s) {

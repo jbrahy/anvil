@@ -200,6 +200,8 @@ pub(crate) struct UpstreamReq<'a> {
     headers: HeaderMap,
     decision: &'a Decision,
     facts: &'a RequestFacts<'a>,
+    /// The request's validated Host: the upstream TLS SNI when `sni = "host"`.
+    host: Host,
 }
 
 impl<'a> UpstreamReq<'a> {
@@ -227,6 +229,7 @@ impl<'a> UpstreamReq<'a> {
             headers,
             decision,
             facts,
+            host: valid.host.clone(),
         })
     }
 }
@@ -273,6 +276,7 @@ pub(crate) async fn send_upstream(
         headers,
         decision,
         facts,
+        host,
     } = req;
     let mut request = Request::new(body);
     *request.method_mut() = method.clone();
@@ -280,7 +284,7 @@ pub(crate) async fn send_upstream(
     *request.headers_mut() = headers;
     let mut resp = shared
         .upstreams
-        .send(upstream, request)
+        .send(upstream, &host, request)
         .await
         .map_err(UpstreamError::Proxy)?;
     check_upstream_response(&mut resp).map_err(UpstreamError::Proxy)?;
