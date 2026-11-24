@@ -809,6 +809,28 @@ async fn large_body_at_normal_rate_completes() {
     assert_eq!(up.seen()[0].body.len(), BODY);
 }
 
+/// Regression caught: every HTTP/1 head rejection logged `http/1.1`, even for an HTTP/1.0
+/// request line. The version is read from the request line when it is complete; a head
+/// with no readable version token keeps `http/1.1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_head_logs_its_own_version() {
+    let (_up, anvil) = simple().await;
+    // No Host on HTTP/1.0 is accepted elsewhere; a bare LF is rejected at the head.
+    let r = anvil
+        .roundtrip("GET / HTTP/1.0\r\nHost: a\nX: y\r\n\r\n")
+        .await;
+    assert_eq!(r.status, 400);
+    let r = anvil
+        .roundtrip("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n")
+        .await;
+    assert_eq!(r.status, 400);
+    let r = anvil.roundtrip("GET / HTTP/9.9\r\nHost: a\r\n\r\n").await;
+    assert_eq!(r.status, 505);
+    let lines = anvil.log.lines(3).await;
+    let protos: Vec<_> = lines.iter().map(|l| l["proto"].as_str().unwrap()).collect();
+    assert_eq!(protos, ["http/1.0", "http/1.1", "http/1.1"]);
+}
+
 /// A writer whose `write` never returns, like a stdout whose reader stopped reading.
 struct StuckWriter;
 
@@ -886,20 +908,23 @@ fn gated_log(
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let (started, started_rx) = std::sync::mpsc::channel::<()>();
     let sink = LogBuf::default();
-    let access = AccessLog::with_queue(
+    let access = AccessLog::with_reporter(
         Box::new(GatedWriter {
             gate,
             sink: sink.clone(),
             started,
         }),
         queue,
+        Duration::from_millis(20),
+        Box::new(|_| {}),
     );
     (access, release, started_rx, sink)
 }
 
 /// Regression caught: an unbounded or blocking queue (requests would stall once it fills),
 /// a drop that is not counted (lines would vanish silently), or a drop that is not reported
-/// while the writer is stuck (the warning must come from the request path, not the writer).
+/// while the writer is stuck (the warning must come from the reporter thread, not the writer
+/// and not the request path).
 /// Deterministic: line 1 is held by the writer, 2 sit in the queue, so lines 4..=10 drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_log_queue_drops_and_counts() {
@@ -919,7 +944,10 @@ async fn full_log_queue_drops_and_counts() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(anvil.access.dropped_for_tests(), 7);
-    // The first drop is reported at once even though the writer is stuck.
+    // The reporter thread reports even though the writer is stuck.
+    while anvil.access.reported_for_tests() < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         anvil.access.reported_for_tests() >= 1,
         "a drop must be reported while the writer is blocked"

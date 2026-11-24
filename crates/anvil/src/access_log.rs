@@ -16,7 +16,10 @@ const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often the writer thread checks for a shutdown request while idle.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
-/// Counters shared by every handle and the writer thread.
+/// Where the reporter sends the count of lines dropped since its last report.
+type DropSink = Box<dyn Fn(u64) + Send>;
+
+/// Counters shared by every handle, the writer thread and the reporter thread.
 struct State {
     /// Lines dropped because the queue was full, not yet reported.
     unreported: AtomicU64,
@@ -24,45 +27,62 @@ struct State {
     dropped_total: AtomicU64,
     /// Dropped lines already reported, for tests.
     reported_total: AtomicU64,
-    /// Milliseconds since `born` of the last report; `u64::MAX` before the first.
-    last_report_ms: AtomicU64,
-    born: Instant,
     /// Lines queued or being written.
     pending: Mutex<usize>,
     idle: Condvar,
-    /// Set by `shutdown`: the writer drains the queue and exits.
+    /// Set by `shutdown` (or when the writer exits): the writer drains the queue and exits,
+    /// the reporter makes a last report and exits. Only ever set under `wake`.
     stop: AtomicBool,
+    wake: Mutex<()>,
+    wake_cv: Condvar,
     finished: Mutex<bool>,
     finished_cv: Condvar,
+    reporter_finished: Mutex<bool>,
+    reporter_finished_cv: Condvar,
 }
 
 impl State {
-    /// Reports the dropped lines not yet reported (the caller says why it may).
-    fn report_drops(&self) {
-        let n = self.unreported.swap(0, Ordering::Relaxed);
-        if n > 0 {
-            self.reported_total.fetch_add(n, Ordering::Relaxed);
-            tracing::warn!(dropped = n, "access log queue full, lines dropped");
-        }
-    }
-
-    /// Called by `record` when it drops a line: reports at once the first time, then at
-    /// most every `DROP_REPORT_EVERY`. This runs on the request path, never on the writer
-    /// thread, which is the one that may be stuck.
+    /// Called by `record` when it drops a line. Only counts: the request path does no
+    /// logging and no I/O, because the warning's sink (stderr, shared with a stalled
+    /// journald under systemd) may block.
     fn note_drop(&self) {
         self.unreported.fetch_add(1, Ordering::Relaxed);
         self.dropped_total.fetch_add(1, Ordering::Relaxed);
-        let now = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        let last = self.last_report_ms.load(Ordering::Relaxed);
-        let due =
-            last == u64::MAX || now.saturating_sub(last) >= DROP_REPORT_EVERY.as_millis() as u64;
-        if due
-            && self
-                .last_report_ms
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.report_drops();
+    }
+
+    /// Hands the dropped lines not yet reported to `sink`.
+    fn report_drops(&self, sink: &DropSink) {
+        let n = self.unreported.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            self.reported_total.fetch_add(n, Ordering::Relaxed);
+            sink(n);
+        }
+    }
+
+    /// Asks the writer and the reporter to finish.
+    fn request_stop(&self) {
+        let _g = self.wake.lock().unwrap_or_else(|p| p.into_inner());
+        self.stop.store(true, Ordering::Relaxed);
+        self.wake_cv.notify_all();
+    }
+}
+
+fn warn_dropped(n: u64) {
+    tracing::warn!(dropped = n, "access log queue full, lines dropped");
+}
+
+/// Body of the reporter thread, separate from the writer so a blocked warning sink never
+/// delays log writing: reports dropped lines every `every`, and once more at stop.
+fn report_loop(state: &State, every: Duration, sink: &DropSink) {
+    loop {
+        let guard = state.wake.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = state
+            .wake_cv
+            .wait_timeout_while(guard, every, |_| !state.stop.load(Ordering::Relaxed))
+            .unwrap_or_else(|p| p.into_inner());
+        state.report_drops(sink);
+        if state.stop.load(Ordering::Relaxed) {
+            return;
         }
     }
 }
@@ -83,18 +103,31 @@ impl AccessLog {
     /// Like `new` with a chosen queue length.
     #[doc(hidden)]
     pub fn with_queue(out: Box<dyn Write + Send>, lines: usize) -> AccessLog {
+        AccessLog::with_reporter(out, lines, DROP_REPORT_EVERY, Box::new(warn_dropped))
+    }
+
+    /// Like `with_queue` with a chosen report interval and report sink.
+    #[doc(hidden)]
+    pub fn with_reporter(
+        out: Box<dyn Write + Send>,
+        lines: usize,
+        report_every: Duration,
+        sink: Box<dyn Fn(u64) + Send>,
+    ) -> AccessLog {
         let (tx, rx) = sync_channel(lines);
         let state = Arc::new(State {
             unreported: AtomicU64::new(0),
             dropped_total: AtomicU64::new(0),
             reported_total: AtomicU64::new(0),
-            last_report_ms: AtomicU64::new(u64::MAX),
-            born: Instant::now(),
             pending: Mutex::new(0),
             idle: Condvar::new(),
             stop: AtomicBool::new(false),
+            wake: Mutex::new(()),
+            wake_cv: Condvar::new(),
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
+            reporter_finished: Mutex::new(false),
+            reporter_finished_cv: Condvar::new(),
         });
         let thread_state = state.clone();
         std::thread::Builder::new()
@@ -106,8 +139,22 @@ impl AccessLog {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = true;
                 thread_state.finished_cv.notify_all();
+                // Every handle is gone or shutdown ran: let the reporter finish too.
+                thread_state.request_stop();
             })
             .expect("spawn the access log thread");
+        let reporter_state = state.clone();
+        std::thread::Builder::new()
+            .name("anvil-access-log-report".into())
+            .spawn(move || {
+                report_loop(&reporter_state, report_every, &sink);
+                *reporter_state
+                    .reporter_finished
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = true;
+                reporter_state.reporter_finished_cv.notify_all();
+            })
+            .expect("spawn the access log reporter thread");
         AccessLog { tx, state }
     }
 
@@ -131,13 +178,13 @@ impl AccessLog {
         }
     }
 
-    /// Asks the writer to write everything queued and exit, waiting at most `wait` (stdout
-    /// may be stuck), and reports any dropped lines not yet reported. True when the writer
-    /// finished in time. Handles live in connection tasks, so this does not rely on every
-    /// sender being dropped.
+    /// Asks the writer to write everything queued and exit, and the reporter to report any
+    /// dropped lines not yet reported, waiting at most `wait` for both (stdout or stderr may
+    /// be stuck). True when the writer finished in time. Handles live in connection tasks,
+    /// so this does not rely on every sender being dropped.
     pub fn shutdown(&self, wait: Duration) -> bool {
-        self.state.stop.store(true, Ordering::Relaxed);
-        self.state.report_drops();
+        let deadline = Instant::now() + wait;
+        self.state.request_stop();
         let guard = self
             .state
             .finished
@@ -148,7 +195,23 @@ impl AccessLog {
             .finished_cv
             .wait_timeout_while(guard, wait, |done| !*done)
             .unwrap_or_else(|p| p.into_inner());
-        *guard
+        let writer_done = *guard;
+        drop(guard);
+        let guard = self
+            .state
+            .reporter_finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _ = self
+            .state
+            .reporter_finished_cv
+            .wait_timeout_while(
+                guard,
+                deadline.saturating_duration_since(Instant::now()),
+                |d| !*d,
+            )
+            .unwrap_or_else(|p| p.into_inner());
+        writer_done
     }
 
     /// Waits (at most 5s) until every queued line has been handed to the writer.
