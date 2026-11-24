@@ -270,6 +270,7 @@ async fn rapid_reset_goaway() {
     let (goaway, closed) = raw.until_closed(WAIT).await;
     assert_eq!(goaway, Some(ENHANCE_YOUR_CALM));
     assert!(closed);
+    t.up.settle().await;
     assert!(
         t.up.seen().is_empty(),
         "a reset stream reached the upstream"
@@ -304,8 +305,9 @@ async fn header_list_over_limit_rejected() {
 /// 50 frames of 16 KiB (800 KiB, so the connection never buffers that much). Empty
 /// CONTINUATION frames, which a size budget would not notice, are cut the same way. Nothing
 /// reaches the upstream. Regression caught: the CONTINUATION budget removed (an h2 upgrade
-/// that stops deriving it, or `max_header_bytes` raised: shown with 10_000_000, where the
-/// flood is read to the end instead of cut).
+/// that stops deriving it, or `max_header_bytes` raised: shown with 1_000_000, where the
+/// 16 KiB flood ends in GOAWAY PROTOCOL_ERROR instead of ENHANCE_YOUR_CALM; the empty-frame
+/// case was not mutated, its sensitivity rests on reasoning about the same budget).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuation_flood_closed() {
     let t = start_h2(hello().await, "").await;
@@ -363,7 +365,8 @@ async fn unread_flood_is_bounded(ty: u8, payload: &[u8]) {
 
 /// PING flood without reading. Observed: anvil answers each PING until its output
 /// backs up, then stops reading (h2 holds one pending PONG), so a flooder that never reads
-/// blocks its own writes after roughly 100k to 150k frames (about 2 MB, the socket buffers)
+/// blocks its own writes after roughly 100k to 150k frames (about 2 MB, the socket buffers;
+/// the figure is specific to macOS loopback)
 /// and holds no more server memory than that. The connection has no stream, so it is
 /// dropped after two `idle_timeout` periods. Regression caught: unbounded buffering of PONGs
 /// or of unread input (the writes would never block), or the idle drop failing on a
@@ -376,7 +379,8 @@ async fn ping_flood_bounded() {
 /// SETTINGS flood without reading: same bound as the PING flood (each SETTINGS is
 /// acknowledged, the acknowledgements back up in the socket, anvil stops reading, the idle
 /// connection is dropped). Regression caught: an unbounded queue of SETTINGS
-/// acknowledgements, or the idle drop failing for this connection.
+/// acknowledgements, or the idle drop failing for this connection. The idle-drop mutation
+/// (idle_timeout = 60s) was run for the PING test only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_flood_bounded() {
     unread_flood_is_bounded(SETTINGS, &[]).await;
@@ -464,4 +468,42 @@ async fn concurrent_streams_capped() {
     let seen = t.up.seen();
     assert_eq!(seen.len(), 100);
     assert!(seen.iter().all(|r| !r.request_line().contains("/s100")));
+}
+
+/// A flooder that reads every reply. With no stream open the idle rule closes it whether or not it
+/// reads: observed, GOAWAY NO_ERROR (graceful shutdown) after one `idle_timeout` (2s here)
+/// and the close right behind it; a peer that does not read needs the second period. Not bounded: a connection that keeps one stream
+/// open (or sends one cheap GET per idle period) is never idle; its cost is symmetric (one
+/// PONG per PING, no amplification) but its lifetime is unbounded (see the 1c follow-ups).
+/// Regression caught: the idle rule no longer applying to a connection busy with control
+/// frames only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_flood_idle_closed() {
+    let t = start_h2(hello().await, "[global.limits]\nidle_timeout = \"2s\"\n").await;
+    let mut raw = Raw::open(&t).await;
+    let ping = frame(PING, 0, 0, &[0u8; 8]);
+    let start = Instant::now();
+    let mut goaway = None;
+    let mut closed = false;
+    while start.elapsed() < Duration::from_secs(10) && !closed {
+        raw.send(&ping.repeat(50)).await;
+        while let Some(ev) = raw.try_next(Duration::from_millis(20)).await {
+            match ev {
+                Ev::GoAway(c) => goaway = goaway.or(Some(c)),
+                Ev::Closed => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(closed, "a reading flooder was never closed");
+    assert_eq!(goaway, Some(0));
+    assert!(
+        start.elapsed() >= Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+    still_serves(&t).await;
 }
