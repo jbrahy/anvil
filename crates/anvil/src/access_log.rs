@@ -67,6 +67,7 @@ pub(crate) enum OutcomeKind {
 pub(crate) enum Term {
     Ok,
     BadRequest,
+    Internal,
     Timeout,
     ClientAbort,
     UpstreamConnect,

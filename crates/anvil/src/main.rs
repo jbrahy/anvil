@@ -75,6 +75,12 @@ fn run(config: &Path) -> ExitCode {
         eprintln!("listener {:?}: tls listeners arrive in plan 1c", l.name);
         return ExitCode::from(1);
     }
+    // Warnings go to stderr; stdout is the access log.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+        .init();
     let result =
         tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(anvil::run(&loaded, policy)));
     match result {

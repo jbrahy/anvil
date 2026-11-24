@@ -467,6 +467,28 @@ async fn client_body_timeout_is_client_abort() {
     assert_eq!(line["term"], "client_abort");
     assert_eq!(line["outcome"], "error");
     assert!(line["status"].is_null(), "{line}");
+    up.settle().await;
+    assert!(up.seen().is_empty(), "upstream completed {:?}", up.seen());
+    assert_eq!(up.aborted(), 1, "upstream request must be cut off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipelined_proxied_requests_in_order() {
+    let up = upstream(|r| ok(r.request_line())).await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+    let mut c = anvil.connect().await;
+    let two = "GET /one HTTP/1.1\r\nHost: example.test\r\n\r\nGET /two HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    c.stream.write_all(two.as_bytes()).await.unwrap();
+    let first = read_response(&mut c, false).await.unwrap();
+    let second = read_response(&mut c, false).await.unwrap();
+    assert_eq!(first.status, 200);
+    assert_eq!(second.status, 200);
+    assert_eq!(first.body, b"GET /one HTTP/1.1");
+    assert_eq!(second.body, b"GET /two HTTP/1.1");
+    let seen = up.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].request_line(), "GET /one HTTP/1.1");
+    assert_eq!(seen[1].request_line(), "GET /two HTTP/1.1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

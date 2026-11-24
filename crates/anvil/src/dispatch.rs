@@ -149,7 +149,7 @@ async fn local(req: Req<'_, '_>, entry: &mut Entry<'_>) -> bool {
             entry.outcome = OutcomeKind::Redirect;
             let Ok(v) = HeaderValue::from_str(location) else {
                 entry.outcome = OutcomeKind::Error;
-                entry.term = Term::BadRequest;
+                entry.term = Term::Internal;
                 return error_response(
                     conn,
                     StatusCode::INTERNAL_SERVER_ERROR,

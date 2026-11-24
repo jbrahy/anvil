@@ -175,7 +175,7 @@ async fn chunk_extension_400() {
     // sees nothing. Either way the request must never complete there: if it started, it
     // must have been cut off.
     assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
-    assert!(up.aborted() <= 1, "at most the one request, cut off");
+    assert_eq!(up.aborted(), 0, "anvil rejects before connecting upstream");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -198,7 +198,7 @@ async fn trailer_400() {
     // sees nothing. Either way the request must never complete there: if it started, it
     // must have been cut off.
     assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
-    assert!(up.aborted() <= 1, "at most the one request, cut off");
+    assert_eq!(up.aborted(), 0, "anvil rejects before connecting upstream");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
