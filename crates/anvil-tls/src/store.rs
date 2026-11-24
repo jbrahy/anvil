@@ -59,10 +59,7 @@ impl CertStore {
         };
         let mut dirs = Vec::new();
         for item in std::fs::read_dir(dir).map_err(read)? {
-            let item = item.map_err(read)?;
-            if item.file_type().map_err(read)?.is_dir() {
-                dirs.push(item.path());
-            }
+            dirs.push(item.map_err(read)?.path());
         }
         dirs.sort();
 
@@ -74,7 +71,13 @@ impl CertStore {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            match load_entry(&path, &name) {
+            // metadata() follows symlinks, so certbot-style link layouts load.
+            let loaded = match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => load_entry(&path, &name),
+                Ok(_) => Err("not a directory".to_string()),
+                Err(e) => Err(format!("cannot be read: {e}")),
+            };
+            match loaded {
                 Ok(e) => entries.push(Arc::new(e)),
                 Err(reason) => {
                     if default == Some(name.as_str()) {
@@ -166,6 +169,7 @@ fn leaf_facts(der: &CertificateDer<'_>) -> Result<(Vec<String>, SystemTime), Str
         for gn in &san.value.general_names {
             if let GeneralName::DNSName(n) = gn {
                 let n = n.to_ascii_lowercase();
+                let n = n.strip_suffix('.').unwrap_or(&n).to_string();
                 let body = n.strip_prefix("*.").unwrap_or(&n);
                 if body.is_empty() || body.contains('*') {
                     return Err(format!("unsupported wildcard name {n:?}"));

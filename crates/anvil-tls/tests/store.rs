@@ -261,13 +261,14 @@ fn handshake(
     cfg: Arc<rustls::ServerConfig>,
     trust: &CertificateDer<'static>,
     sni: &str,
+    versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Result<Option<Vec<u8>>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
     let mut ccfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(versions)
     .unwrap()
     .with_root_certificates(roots)
     .with_no_client_auth();
@@ -285,7 +286,9 @@ fn handshake(
             server
                 .read_tls(&mut buf.as_slice())
                 .map_err(|e| e.to_string())?;
-            server.process_new_packets().map_err(|e| e.to_string())?;
+            server
+                .process_new_packets()
+                .map_err(|e| format!("server: {e}"))?;
         }
         let mut buf = Vec::new();
         server.write_tls(&mut buf).unwrap();
@@ -293,7 +296,9 @@ fn handshake(
             client
                 .read_tls(&mut buf.as_slice())
                 .map_err(|e| e.to_string())?;
-            client.process_new_packets().map_err(|e| e.to_string())?;
+            client
+                .process_new_packets()
+                .map_err(|e| format!("client: {e}"))?;
         }
         if !client.is_handshaking() && !server.is_handshaking() {
             return Ok(client.alpn_protocol().map(|p| p.to_vec()));
@@ -301,6 +306,9 @@ fn handshake(
     }
     Err("handshake did not finish".to_string())
 }
+
+const BOTH: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
 
 #[test]
 fn server_config_serves_by_sni_with_h2() {
@@ -310,11 +318,80 @@ fn server_config_serves_by_sni_with_h2() {
     let cfg = server_config(Arc::new(r));
     assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
     assert_eq!(
-        handshake(cfg.clone(), &der, "main.example")
+        handshake(cfg.clone(), &der, "main.example", BOTH)
             .unwrap()
             .unwrap(),
         b"h2"
     );
-    // Unknown SNI without a default fails the handshake.
-    assert!(handshake(cfg, &der, "other.example").is_err());
+    // Regression caught: an unknown SNI with no default is handed another
+    // certificate. The failure must come from the server, not from the client
+    // rejecting the name.
+    let e = handshake(cfg, &der, "other.example", BOTH).unwrap_err();
+    assert!(e.starts_with("server:"), "{e}");
+}
+
+#[test]
+fn tls12_and_tls13_both_accepted() {
+    let t = tempfile::tempdir().unwrap();
+    let der = write_cert(t.path(), "main", &["main.example"]);
+    let (r, _) = resolver(t.path(), None);
+    let cfg = server_config(Arc::new(r));
+    for v in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let alpn = handshake(cfg.clone(), &der, "main.example", &[v]).unwrap();
+        assert_eq!(alpn.unwrap(), b"h2");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_cert_dir_loads() {
+    // Regression caught: symlinked certificate directories are ignored.
+    let t = tempfile::tempdir().unwrap();
+    let real = tempfile::tempdir().unwrap();
+    write_cert(real.path(), "real", &["link.example"]);
+    std::os::unix::fs::symlink(real.path().join("real"), t.path().join("link")).unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(entry(&store, "link").dns_names, ["link.example"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_default_loads() {
+    let t = tempfile::tempdir().unwrap();
+    let real = tempfile::tempdir().unwrap();
+    write_cert(real.path(), "real", &["link.example"]);
+    std::os::unix::fs::symlink(real.path().join("real"), t.path().join("link")).unwrap();
+    let (store, _) = CertStore::load(t.path(), Some("link")).unwrap();
+    assert_eq!(store.default_entry().unwrap().name, "link");
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_link_reported() {
+    // Regression caught: a dangling link or stray file is silently ignored.
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "good", &["good.example"]);
+    std::os::unix::fs::symlink(t.path().join("nowhere"), t.path().join("dangling")).unwrap();
+    std::fs::write(t.path().join("README"), "x").unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    assert_eq!(store.entries().len(), 1);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs.iter().any(|e| e.dir.ends_with("dangling")));
+    assert!(errs.iter().any(|e| e.dir.ends_with("README")));
+    let e = CertStore::load(t.path(), Some("dangling")).unwrap_err();
+    assert!(
+        matches!(e, StoreError::Default { ref reason, .. } if reason.contains("cannot be read")),
+        "{e}"
+    );
+}
+
+#[test]
+fn trailing_dot_san_is_stripped() {
+    // Regression caught: a SAN written `example.com.` never matches SNI.
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "dot", &["dot.example."]);
+    let (r, store) = resolver(t.path(), None);
+    assert_eq!(entry(&store, "dot").dns_names, ["dot.example"]);
+    assert!(r.select(Some("dot.example")).is_some());
 }
