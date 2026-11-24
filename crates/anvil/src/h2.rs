@@ -36,7 +36,7 @@ const MAX_CONCURRENT_STREAMS: u32 = 100;
 const HEADER_TABLE_SIZE: u32 = 4096;
 const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 100;
-const MAX_SEND_BUF_SIZE: usize = 409_600;
+const MAX_SEND_BUF_SIZE: usize = 65_536;
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 1_048_576;
 const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2_097_152;
 const MAX_FRAME_SIZE: u32 = 16_384;
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(HEADER_TABLE_SIZE, 4096);
         assert_eq!(MAX_PENDING_ACCEPT_RESET_STREAMS, 20);
         assert_eq!(MAX_LOCAL_ERROR_RESET_STREAMS, 100);
-        assert_eq!(MAX_SEND_BUF_SIZE, 409_600);
+        assert_eq!(MAX_SEND_BUF_SIZE, 65_536);
         assert_eq!(INITIAL_STREAM_WINDOW_SIZE, 1_048_576);
         assert_eq!(INITIAL_CONNECTION_WINDOW_SIZE, 2_097_152);
         assert_eq!(MAX_FRAME_SIZE, 16_384);

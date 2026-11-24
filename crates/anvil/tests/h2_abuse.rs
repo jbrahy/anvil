@@ -507,3 +507,100 @@ async fn read_flood_idle_closed() {
     );
     still_serves(&t).await;
 }
+
+const WINDOW_UPDATE: u8 = 8;
+const SEND_BUF: u32 = 16_384;
+/// What the loopback socket pairs hold beyond `max_send_buf_size`. Measured on macOS: each
+/// upstream connection keeps about 0.65 MB in kernel buffers even with the upstream's send
+/// buffer pinned small, because anvil's receive buffer is autotuned and the test cannot
+/// shrink it. 8 MiB (the first guess) is far below that. The runs were about 66.6 MB with 65_536
+/// and about 116 MB with 409_600 (8_192 gave 65.6 MB, so the floor is the sockets), so 72 MiB
+/// of slack puts the limit (about 82 MiB) between the two.
+const SOCKET_SLACK: usize = 72 * 1024 * 1024;
+const MAX_WINDOW: u32 = 0x7fff_ffff;
+
+/// An upstream that answers every request with a 16 MiB body written in 64 KiB pieces, and
+/// adds to `sent` each piece its socket accepted. The count is what anvil (plus the
+/// loopback socket buffers) has taken off the upstream so far.
+async fn streaming_upstream(sent: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Upstream {
+    use std::sync::atomic::Ordering;
+    const BODY: usize = 16 * 1024 * 1024;
+    const PIECE: usize = 65_536;
+    // A small send buffer, set before listening so accepted sockets inherit it and the
+    // kernel does not autotune it up: what the upstream's socket holds then stays small
+    // and the count follows what anvil read.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(SEND_BUF).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(128).unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let piece = vec![b'x'; PIECE];
+                for _ in 0..BODY / PIECE {
+                    if s.write_all(&piece).await.is_err() {
+                        return;
+                    }
+                    sent.fetch_add(PIECE, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    Upstream {
+        addr,
+        seen: Default::default(),
+        aborted: Default::default(),
+    }
+}
+
+/// One HTTP/2 connection must not be able to pin much memory. The client grants the
+/// largest stream and connection windows, opens 100 GETs (MAX_CONCURRENT_STREAMS) against an
+/// upstream streaming 16 MiB each, and never reads from TCP. anvil then holds what it can
+/// buffer per stream (`max_send_buf_size`) and stops reading the upstream; the upstream's
+/// count of accepted bytes after 3s is therefore about 100 x 65_536 plus the loopback socket
+/// buffers (`SOCKET_SLACK`, which dominates: see there). Regression caught: a larger `max_send_buf_size` (shown with
+/// 409_600, the 1c value: about 40 MiB per connection).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_send_buffer_bounded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sent = std::sync::Arc::new(AtomicUsize::new(0));
+    let t = start_h2(streaming_upstream(sent.clone()).await, "").await;
+    let mut raw = Raw::open(&t).await;
+    let mut b = frame(SETTINGS, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]);
+    b.extend(frame(
+        WINDOW_UPDATE,
+        0,
+        0,
+        &(MAX_WINDOW - 65_535).to_be_bytes(),
+    ));
+    for i in 0..100u32 {
+        b.extend(get(2 * i + 1, &format!("/big{i}"), &[]));
+    }
+    raw.send(&b).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let total = sent.load(Ordering::SeqCst);
+    let limit = 100 * 65_536 + SOCKET_SLACK;
+    eprintln!("h2_send_buffer_bounded: upstream wrote {total} bytes (limit {limit})");
+    assert!(total > 0, "no stream reached the upstream");
+    assert!(
+        total <= limit,
+        "the upstream wrote {total} bytes into a client that never reads (limit {limit})"
+    );
+}
