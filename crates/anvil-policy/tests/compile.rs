@@ -995,3 +995,23 @@ fn health_interval_lower_bound() {
         .is_err()
     );
 }
+
+/// Regression caught: no cap on servers per upstream, so the server index (carried in
+/// the pool key's port) can overflow a port.
+#[test]
+fn upstream_server_count_capped() {
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| format!("\"10.0.{}.{}:80\"", i / 250, i % 250 + 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let src = |n| {
+        format!(
+            "[upstreams.up]\nservers = [{}]\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n",
+            list(n)
+        )
+    };
+    assert!(compile(&src(1000), &[]).is_ok());
+    one(&src(1001), "at most 1000 servers");
+}

@@ -175,8 +175,8 @@ async fn round_robin_over_two_servers() {
     let (a1, l1) = fake(StdDuration::from_millis(200), vec![]).await;
     let (a2, l2) = fake(StdDuration::from_millis(200), vec![]).await;
     let ups = Upstreams::from_config(&cfg(vec![a1, a2], 1000, 5000));
-    // Round-robin is per new connection (plan 1d). Concurrent requests to a slow
-    // upstream cannot share a connection, so each dials the next server.
+    // Round-robin is per request (amended in plan 1d fix round 2; it was per new
+    // connection). Concurrent requests alternate servers.
     let h = host();
     let one = || ups.send("u", &h, req(Method::GET, "/", &[], ""));
     let (r1, r2, r3, r4) = tokio::join!(one(), one(), one(), one());
@@ -185,6 +185,27 @@ async fn round_robin_over_two_servers() {
     }
     assert_eq!(l1.lock().unwrap().len(), 2);
     assert_eq!(l2.lock().unwrap().len(), 2);
+}
+
+/// Regression caught: the server is chosen once per connection, so sequential requests
+/// on a keep-alive connection all go to one server.
+#[tokio::test]
+async fn round_robin_is_per_request() {
+    let (a1, l1) = fake(StdDuration::ZERO, vec![]).await;
+    let (a2, l2) = fake(StdDuration::ZERO, vec![]).await;
+    let ups = Upstreams::from_config(&cfg(vec![a1, a2], 1000, 5000));
+    let h = host();
+    for _ in 0..6 {
+        let r = ups
+            .send("u", &h, req(Method::GET, "/", &[], ""))
+            .await
+            .unwrap();
+        http_body_util::BodyExt::collect(r.into_body())
+            .await
+            .unwrap();
+    }
+    assert_eq!(l1.lock().unwrap().len(), 3);
+    assert_eq!(l2.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

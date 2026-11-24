@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
 
@@ -74,8 +74,8 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
-    /// Part of the pool key (see `ServerState`).
-    epoch: Arc<AtomicU64>,
+    /// Round-robin position, per request.
+    next: AtomicUsize,
     client: Client<UpstreamConnector, ProxyBody>,
 }
 
@@ -106,17 +106,10 @@ impl Upstreams {
                     };
                     (TlsConnector::from(Arc::new(cfg)), sni)
                 });
-                let epoch = Arc::new(AtomicU64::new(0));
                 let servers: Vec<Arc<ServerState>> = u
                     .servers
                     .iter()
-                    .map(|a| {
-                        Arc::new(ServerState::new(
-                            a.clone(),
-                            u.health.is_some(),
-                            epoch.clone(),
-                        ))
-                    })
+                    .map(|a| Arc::new(ServerState::new(a.clone(), u.health.is_some())))
                     .collect();
                 if let Some(hc) = &u.health {
                     checks.push(spawn_checks(&servers, hc, tls.clone()));
@@ -148,7 +141,7 @@ impl Upstreams {
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
                     servers,
-                    epoch,
+                    next: AtomicUsize::new(0),
                     client,
                 };
                 (name.clone(), pool)
@@ -177,15 +170,18 @@ impl Upstreams {
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
-        // Only a pool key: the connector never dials it; the port is the health epoch.
-        // The pool does not call the connector for an idle connection, so health must
-        // be enforced here. With nothing up, answer at once. And a server going down
-        // changes the epoch, hence the key, hence no connection pooled before it is
-        // reused: the next request dials a server that is up.
-        if !pool.servers.iter().any(|s| s.is_up()) {
-            return Err(ProxyError::NoServer);
-        }
-        let port = 1 + pool.epoch.load(Ordering::Acquire) % 65_535;
+        // The pool does not call the connector for an idle connection, so the server is
+        // chosen here, per request, among those that are up. Its index is the URI port,
+        // part of the pool key: a down server's connections are simply not chosen and
+        // the others are untouched. Nothing up: answer at once, before the pool.
+        let n = pool.servers.len();
+        let start = pool.next.fetch_add(1, Ordering::Relaxed);
+        let idx = (0..n)
+            .map(|k| start.wrapping_add(k) % n)
+            .find(|&i| pool.servers[i].is_up())
+            .ok_or(ProxyError::NoServer)?;
+        // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
+        let port = idx + 1;
         let uri: Uri = if pool.tls {
             let sni = pool.fixed_sni.as_deref().unwrap_or_else(|| host.as_str());
             format!("https://{sni}:{port}{pq}")

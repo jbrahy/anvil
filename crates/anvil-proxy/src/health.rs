@@ -31,14 +31,11 @@ pub(crate) struct ServerState {
     passive_expiry: bool,
     base: Instant,
     down_until_ms: AtomicU64,
-    /// Shared by the upstream's servers; bumped each time one goes down. It is part
-    /// of the pool key, so connections pooled before the change are never reused.
-    epoch: Arc<AtomicU64>,
 }
 
 impl ServerState {
     /// `has_check`: the upstream has an active check. Without one, passive marks expire.
-    pub(crate) fn new(addr: String, has_check: bool, epoch: Arc<AtomicU64>) -> ServerState {
+    pub(crate) fn new(addr: String, has_check: bool) -> ServerState {
         ServerState {
             addr,
             up: AtomicBool::new(true),
@@ -46,7 +43,6 @@ impl ServerState {
             passive_expiry: !has_check,
             base: Instant::now(),
             down_until_ms: AtomicU64::new(0),
-            epoch,
         }
     }
 
@@ -72,10 +68,13 @@ impl ServerState {
         self.up.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_down_for_test(&self) {
+        self.mark_down();
+    }
+
     fn mark_down(&self) {
-        if self.up.swap(false, Ordering::AcqRel) {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-        }
+        self.up.store(false, Ordering::Release);
     }
 
     pub(crate) fn connect_succeeded(&self) {

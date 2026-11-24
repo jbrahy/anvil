@@ -31,6 +31,8 @@ struct Origin {
     addr: SocketAddr,
     status: Arc<AtomicU16>,
     accepted: Arc<AtomicUsize>,
+    /// Connections that carried at least one non-check request.
+    req_conns: Arc<AtomicUsize>,
     /// (request line, Host header, SNI) of every request.
     seen: Seen,
 }
@@ -71,24 +73,30 @@ async fn origin_with(
         addr: l.local_addr().unwrap(),
         status: Arc::new(AtomicU16::new(status)),
         accepted: Arc::default(),
+        req_conns: Arc::default(),
         seen: Arc::default(),
     };
-    let (st, acc, seen) = (o.status.clone(), o.accepted.clone(), o.seen.clone());
+    let (st, acc, seen, rc) = (
+        o.status.clone(),
+        o.accepted.clone(),
+        o.seen.clone(),
+        o.req_conns.clone(),
+    );
     tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else { return };
             acc.fetch_add(1, Ordering::SeqCst);
-            let (st, seen) = (st.clone(), seen.clone());
+            let (st, seen, rc) = (st.clone(), seen.clone(), rc.clone());
             let tls = tls.clone();
             tokio::spawn(async move {
                 match tls {
-                    None => serve(s, None, st, seen, keep).await,
+                    None => serve(s, None, st, seen, rc, keep).await,
                     Some(cfg) => {
                         let Ok(t) = TlsAcceptor::from(cfg).accept(s).await else {
                             return;
                         };
                         let sni = t.get_ref().1.server_name().map(str::to_owned);
-                        serve(t, Some(sni), st, seen, keep).await
+                        serve(t, Some(sni), st, seen, rc, keep).await
                     }
                 }
             });
@@ -102,8 +110,10 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     sni: Option<Option<String>>,
     st: Arc<AtomicU16>,
     seen: Seen,
+    req_conns: Arc<AtomicUsize>,
     keep: bool,
 ) {
+    let mut counted = false;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -124,6 +134,10 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             })
             .unwrap_or_default()
             .to_owned();
+        if !line.contains(CHECK) && !counted {
+            counted = true;
+            req_conns.fetch_add(1, Ordering::SeqCst);
+        }
         seen.lock()
             .unwrap()
             .push((line, host, sni.clone().flatten()));
@@ -500,33 +514,78 @@ async fn more_checks(o: &Origin, n: usize) {
     until(|| o.checks().len() >= want).await;
 }
 
-/// Regression caught: an idle keep-alive connection to a server that went down is reused
-/// (the pool never asks the connector), so traffic keeps flowing to a down server.
+/// Regression caught: requests keep going to a server that went down (its pooled
+/// keep-alive connection is reused, or the server is still chosen).
 #[tokio::test]
 async fn pooled_connection_to_down_server_not_reused() {
     let (a, b, ups) = warm_pair().await;
     until(|| !a.checks().is_empty() && !b.checks().is_empty()).await;
-    // Warm one keep-alive connection; it lands on a or b.
+    // Round-robin per request: one keep-alive connection to each.
     assert_eq!(get(&ups).await, Ok(200));
-    let (warm, other) = if a.non_checks() == 1 {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    assert_eq!((warm.non_checks(), other.non_checks()), (1, 0));
-    // Reused while healthy: the second request stays on the pooled connection.
     assert_eq!(get(&ups).await, Ok(200));
-    assert_eq!(warm.non_checks(), 2);
-    // Its health check starts failing.
-    warm.status.store(500, Ordering::SeqCst);
-    more_checks(warm, 3).await;
+    assert_eq!((a.non_checks(), b.non_checks()), (1, 1));
+    // a's health check starts failing.
+    a.status.store(500, Ordering::SeqCst);
+    more_checks(&a, 3).await;
+    for _ in 0..4 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(a.non_checks(), 1, "a down server received a request");
+    assert_eq!(b.non_checks(), 5);
+}
+
+/// Regression caught: one server going down abandons the pooled connections of the
+/// healthy ones (a shared pool key), forcing reconnects and holding their permits.
+#[tokio::test]
+async fn healthy_pool_survives_peer_down() {
+    let (a, b, ups) = warm_pair().await;
+    until(|| !a.checks().is_empty() && !b.checks().is_empty()).await;
+    assert_eq!(get(&ups).await, Ok(200));
     assert_eq!(get(&ups).await, Ok(200));
     assert_eq!(
-        warm.non_checks(),
-        2,
-        "pooled connection to a down server was reused"
+        (
+            a.req_conns.load(Ordering::SeqCst),
+            b.req_conns.load(Ordering::SeqCst)
+        ),
+        (1, 1)
     );
-    assert_eq!(other.non_checks(), 1);
+    a.status.store(500, Ordering::SeqCst);
+    more_checks(&a, 3).await;
+    for _ in 0..5 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(b.non_checks(), 6);
+    assert_eq!(
+        b.req_conns.load(Ordering::SeqCst),
+        1,
+        "b's connection was not reused"
+    );
+}
+
+/// Regression caught: a recovered server is never chosen again (or only once new
+/// connections are forced).
+#[tokio::test]
+async fn recovered_server_gets_traffic_again() {
+    let a = origin_with("127.0.0.1:0", 500, None, true).await;
+    let b = origin_with("127.0.0.1:0", 200, None, true).await;
+    let mut h = health(ms(30));
+    h.fall = 1;
+    h.rise = 1;
+    let ups = Upstreams::from_config(&cfg(&[a.addr, b.addr], Some(h), None));
+    // a fails its first check and is down; b takes everything.
+    until(|| !a.checks().is_empty()).await;
+    more_checks(&a, 2).await;
+    for _ in 0..4 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(a.non_checks(), 0);
+    a.status.store(200, Ordering::SeqCst);
+    let deadline = Instant::now() + Std::from_secs(10);
+    while a.non_checks() == 0 {
+        assert!(Instant::now() < deadline, "a never got traffic back");
+        assert_eq!(get(&ups).await, Ok(200));
+        tokio::time::sleep(Std::from_millis(5)).await;
+    }
 }
 
 /// Regression caught: with every server down a request is still proxied over a pooled

@@ -427,6 +427,9 @@ impl Compiler<'_> {
                     self.err(&owner, format!("tls.ca_file {}: {m}", path.display()));
                 }
             }
+            if u.servers.len() > 1000 {
+                self.err(&owner, "an upstream has at most 1000 servers".to_string());
+            }
             for s in &u.servers {
                 if !valid_server(s) {
                     self.err(

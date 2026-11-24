@@ -4,7 +4,9 @@
 //!
 //! The URI hyper-util hands to `call` is only a pool key. For TLS upstreams its host is
 //! the SNI name, so hyper-util pools connections per SNI; for cleartext upstreams it is
-//! a fixed per-upstream key. Its port is an epoch counter and never dialed.
+//! a fixed per-upstream key. Its port is `1 + the index` of the server `Upstreams::send`
+//! chose, so each server has its own pool entries: a down server is simply not chosen and
+//! the pooled connections of the others are untouched. Round-robin is per request.
 
 use crate::health::ServerState;
 use crate::upstream::{BoxError, ProxyError};
@@ -17,7 +19,6 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -38,7 +39,6 @@ pub(crate) enum Sni {
 #[derive(Clone)]
 pub(crate) struct UpstreamConnector {
     servers: Arc<[Arc<ServerState>]>,
-    next: Arc<AtomicUsize>,
     connect_timeout: Duration,
     /// One permit per live connection, so client-chosen pool keys cannot pile up
     /// connections without bound.
@@ -56,25 +56,26 @@ impl UpstreamConnector {
     ) -> Self {
         Self {
             servers: servers.into(),
-            next: Arc::new(AtomicUsize::new(0)),
             connect_timeout,
             permits: Arc::new(Semaphore::new(max_connections)),
             tls,
         }
     }
 
-    /// Round-robin over new connections, skipping servers that are down. `None` when
-    /// none is up (or there are none).
-    fn pick(&self) -> Option<Arc<ServerState>> {
-        let n = self.servers.len();
-        if n == 0 {
-            return None;
+    /// The server a pool key names: `Upstreams::send` puts `1 + index` in the URI port.
+    /// Nothing is dialed for a server that went down since it was chosen, or for an
+    /// index that names no server.
+    fn server_for(&self, uri: &Uri) -> Result<Arc<ServerState>, ProxyError> {
+        let server = uri
+            .port_u16()
+            .and_then(|p| usize::from(p).checked_sub(1))
+            .and_then(|i| self.servers.get(i))
+            .ok_or(ProxyError::Connect)?;
+        if server.is_up() {
+            Ok(server.clone())
+        } else {
+            Err(ProxyError::NoServer)
         }
-        let start = self.next.fetch_add(1, Ordering::Relaxed);
-        (0..n)
-            .map(|k| &self.servers[start.wrapping_add(k) % n])
-            .find(|s| s.is_up())
-            .cloned()
     }
 }
 
@@ -111,8 +112,9 @@ impl Service<Uri> for UpstreamConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
-            // Nothing up: answer at once, without dialing or taking a permit.
-            let server = this.pick().ok_or(ProxyError::NoServer)?;
+            // A server that went down after `send` chose it: answer at once, without
+            // dialing or taking a permit.
+            let server = this.server_for(&uri)?;
             // Held by the returned `Conn`, so it is released when hyper drops the
             // connection. Never waits: a full upstream is a fast 502.
             let permit = this
@@ -274,5 +276,46 @@ mod tests {
         // EMFILE and ENFILE surface as raw OS errors, not as a server-side kind.
         assert!(!points_at_server(&io::Error::from_raw_os_error(24)));
         assert!(!points_at_server(&io::Error::from_raw_os_error(23)));
+    }
+
+    fn state(addr: &str, up: bool) -> Arc<ServerState> {
+        let s = Arc::new(ServerState::new(addr.to_string(), true));
+        if !up {
+            s.mark_down_for_test();
+        }
+        s
+    }
+
+    fn connector(servers: Vec<Arc<ServerState>>) -> UpstreamConnector {
+        UpstreamConnector::new(servers, Duration::from_secs(1), 10, None)
+    }
+
+    /// Regression caught: the connector picks a server itself (or follows a stale choice
+    /// to a server that has since gone down) and dials it.
+    #[tokio::test]
+    async fn down_or_unknown_server_fails_fast_without_dialing() {
+        // A listener that must see no connection.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let mut c = connector(vec![state(&addr, false), state("127.0.0.1:1", true)]);
+        let uri = |port: u16| {
+            format!("http://upstream.invalid:{port}/")
+                .parse::<Uri>()
+                .unwrap()
+        };
+        let err = c.call(uri(1)).await.err().unwrap();
+        assert_eq!(
+            *err.downcast_ref::<ProxyError>().unwrap(),
+            ProxyError::NoServer
+        );
+        for bad in [3, 9999] {
+            let err = c.call(uri(bad)).await.err().unwrap();
+            assert_eq!(
+                *err.downcast_ref::<ProxyError>().unwrap(),
+                ProxyError::Connect
+            );
+        }
+        let t = tokio::time::timeout(Duration::from_millis(100), l.accept()).await;
+        assert!(t.is_err(), "the down server was dialed");
     }
 }
