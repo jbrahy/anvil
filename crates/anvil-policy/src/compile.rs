@@ -277,7 +277,12 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
-    fn check_health(&mut self, owner: &str, h: &anvil_config::schema::HealthCheck) {
+    fn check_health(
+        &mut self,
+        owner: &str,
+        h: &anvil_config::schema::HealthCheck,
+        tls: Option<&anvil_config::schema::UpstreamTls>,
+    ) {
         if !valid_check_path(&h.path) {
             self.err(
                 owner,
@@ -294,6 +299,24 @@ impl Compiler<'_> {
             if !(1..=100).contains(&n) {
                 self.err(owner, format!("health.{name} must be from 1 to 100"));
             }
+        }
+        if h.interval.0 < std::time::Duration::from_millis(100) {
+            self.err(owner, "health.interval must be at least 100ms".to_string());
+        }
+        if h.timeout.0.is_zero() {
+            self.err(owner, "health.timeout must be above zero".to_string());
+        }
+        // The probe names the server by its address unless told otherwise, and a
+        // certificate rarely has an IP SAN: it would fail and take every server down.
+        if h.host.is_none()
+            && let Some(t) = tls
+            && t.verify
+            && t.sni == "host"
+        {
+            self.err(
+                owner,
+                "health.host is required when tls verifies certificates and sni = \"host\": the check has no request Host to name the server by, so set health.host to a name on the certificate".to_string(),
+            );
         }
         if h.timeout.0 >= h.interval.0 {
             self.err(
@@ -383,7 +406,7 @@ impl Compiler<'_> {
                 );
             }
             if let Some(h) = &u.health {
-                self.check_health(&owner, h);
+                self.check_health(&owner, h, u.tls.as_ref());
             }
             if let Some(t) = &u.tls {
                 if !t.verify && t.ca_file.is_some() {

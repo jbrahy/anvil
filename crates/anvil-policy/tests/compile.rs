@@ -939,3 +939,59 @@ fn health_method_and_host_validated() {
         );
     }
 }
+
+fn health_tls_src(tls: &str, health: &str) -> String {
+    format!(
+        "[upstreams.up]\nservers = [\"10.0.0.1:443\"]\nhealth = {{ {health} }}\n[upstreams.up.tls]\n{tls}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+    )
+}
+
+/// Regression caught: a verifying TLS upstream with sni = "host" and no health.host gets
+/// probes named by the server's IP address, which fails certificates without IP SANs and
+/// takes every server down.
+#[test]
+fn health_host_required_for_verifying_host_sni_tls() {
+    one(
+        &health_tls_src("", r#"path = "/h""#),
+        "health.host is required",
+    );
+    one(
+        &health_tls_src("verify = true\nsni = \"host\"", r#"path = "/h""#),
+        "health.host is required",
+    );
+    // Not needed: host given, verify off, a fixed sni, or no TLS.
+    for (tls, h) in [
+        ("", r#"path = "/h", host = "app.test""#),
+        ("verify = false", r#"path = "/h""#),
+        ("sni = \"origin.test\"", r#"path = "/h""#),
+    ] {
+        assert!(compile(&health_tls_src(tls, h), &[]).is_ok(), "{tls} {h}");
+    }
+    assert!(compile(&health_src(r#"path = "/h""#), &[]).is_ok());
+}
+
+/// Regression caught: a tiny interval turns the check into a flood against the origin.
+#[test]
+fn health_interval_lower_bound() {
+    for bad in ["1ms", "99ms"] {
+        let src = health_src(&format!(
+            "path = \"/h\", interval = {bad:?}, timeout = \"1ms\""
+        ));
+        let e = errs(&src);
+        assert!(
+            e.iter()
+                .any(|d| d.message.contains("health.interval must be at least 100ms")),
+            "{e:?}"
+        );
+    }
+    let ok = health_src(r#"path = "/h", interval = "100ms", timeout = "99ms""#);
+    assert!(compile(&ok, &[]).is_ok());
+    // A zero timeout never parses as a Duration.
+    assert!(
+        parse_str(
+            &health_src(r#"path = "/h", timeout = "0s""#),
+            Path::new("t.toml")
+        )
+        .is_err()
+    );
+}

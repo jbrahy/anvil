@@ -4,7 +4,7 @@
 //!
 //! The URI hyper-util hands to `call` is only a pool key. For TLS upstreams its host is
 //! the SNI name, so hyper-util pools connections per SNI; for cleartext upstreams it is
-//! a fixed per-upstream key. Its port is fixed and never dialed.
+//! a fixed per-upstream key. Its port is an epoch counter and never dialed.
 
 use crate::health::ServerState;
 use crate::upstream::{BoxError, ProxyError};
@@ -78,6 +78,16 @@ impl UpstreamConnector {
     }
 }
 
+/// Whether a failed TCP connect says something about the server. Errors on anvil's side
+/// (out of file descriptors or ports, no buffers) must not take a healthy server down.
+fn points_at_server(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionRefused | TimedOut | HostUnreachable | NetworkUnreachable | ConnectionReset
+    )
+}
+
 /// The server name for a URI host. A bracketed or bare IP literal becomes an IP name (no
 /// SNI is sent for it, RFC 6066); anything else must be a valid DNS name for rustls.
 pub(crate) fn server_name(uri_host: &str) -> Result<ServerName<'static>, BoxError> {
@@ -129,7 +139,9 @@ impl Service<Uri> for UpstreamConnector {
                         t
                     }
                     Ok(Err(e)) => {
-                        server.connect_failed();
+                        if points_at_server(&e) {
+                            server.connect_failed();
+                        }
                         return Err(e.into());
                     }
                     Err(_) => {
@@ -231,5 +243,36 @@ impl Write for Conn {
 impl Connection for Conn {
     fn connected(&self) -> Connected {
         Connected::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression caught: every connect error counts, so anvil running out of file
+    /// descriptors or ports marks healthy servers down and turns its own fault into 503s.
+    #[test]
+    fn only_server_side_connect_errors_count() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(points_at_server(&io::Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!points_at_server(&io::Error::from(kind)), "{kind:?}");
+        }
+        // EMFILE and ENFILE surface as raw OS errors, not as a server-side kind.
+        assert!(!points_at_server(&io::Error::from_raw_os_error(24)));
+        assert!(!points_at_server(&io::Error::from_raw_os_error(23)));
     }
 }

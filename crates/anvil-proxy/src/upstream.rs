@@ -20,6 +20,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
 
@@ -32,7 +33,7 @@ const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Pool key authority for cleartext upstreams. Never dialed, never sent.
-const CLEARTEXT_KEY: &str = "upstream.invalid:80";
+const CLEARTEXT_HOST: &str = "upstream.invalid";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyError {
@@ -72,6 +73,9 @@ struct Pool {
     /// request Host. Meaningful only when `tls`.
     fixed_sni: Option<String>,
     tls: bool,
+    servers: Vec<Arc<ServerState>>,
+    /// Part of the pool key (see `ServerState`).
+    epoch: Arc<AtomicU64>,
     client: Client<UpstreamConnector, ProxyBody>,
 }
 
@@ -102,16 +106,23 @@ impl Upstreams {
                     };
                     (TlsConnector::from(Arc::new(cfg)), sni)
                 });
+                let epoch = Arc::new(AtomicU64::new(0));
                 let servers: Vec<Arc<ServerState>> = u
                     .servers
                     .iter()
-                    .map(|a| Arc::new(ServerState::new(a.clone(), u.health.is_some())))
+                    .map(|a| {
+                        Arc::new(ServerState::new(
+                            a.clone(),
+                            u.health.is_some(),
+                            epoch.clone(),
+                        ))
+                    })
                     .collect();
                 if let Some(hc) = &u.health {
                     checks.push(spawn_checks(&servers, hc, tls.clone()));
                 }
                 let conn = UpstreamConnector::new(
-                    servers,
+                    servers.clone(),
                     connect_timeout,
                     u.max_connections
                         .map_or(DEFAULT_MAX_CONNECTIONS, |n| n as usize),
@@ -136,6 +147,8 @@ impl Upstreams {
                         .filter(|t| t.sni != "host")
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
+                    servers,
+                    epoch,
                     client,
                 };
                 (name.clone(), pool)
@@ -164,12 +177,20 @@ impl Upstreams {
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
-        // Only a pool key: the connector never dials it and the port is fixed.
+        // Only a pool key: the connector never dials it; the port is the health epoch.
+        // The pool does not call the connector for an idle connection, so health must
+        // be enforced here. With nothing up, answer at once. And a server going down
+        // changes the epoch, hence the key, hence no connection pooled before it is
+        // reused: the next request dials a server that is up.
+        if !pool.servers.iter().any(|s| s.is_up()) {
+            return Err(ProxyError::NoServer);
+        }
+        let port = 1 + pool.epoch.load(Ordering::Acquire) % 65_535;
         let uri: Uri = if pool.tls {
             let sni = pool.fixed_sni.as_deref().unwrap_or_else(|| host.as_str());
-            format!("https://{sni}:443{pq}")
+            format!("https://{sni}:{port}{pq}")
         } else {
-            format!("http://{CLEARTEXT_KEY}{pq}")
+            format!("http://{CLEARTEXT_HOST}:{port}{pq}")
         }
         .parse()
         .map_err(|_| ProxyError::Protocol)?;

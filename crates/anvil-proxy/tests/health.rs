@@ -56,6 +56,16 @@ async fn origin(status: u16) -> Origin {
 }
 
 async fn origin_on(bind: &str, status: u16, tls: Option<Arc<rustls::ServerConfig>>) -> Origin {
+    origin_with(bind, status, tls, false).await
+}
+
+/// `keep`: serve many requests per connection (no `Connection: close`).
+async fn origin_with(
+    bind: &str,
+    status: u16,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    keep: bool,
+) -> Origin {
     let l = TcpListener::bind(bind).await.unwrap();
     let o = Origin {
         addr: l.local_addr().unwrap(),
@@ -72,13 +82,13 @@ async fn origin_on(bind: &str, status: u16, tls: Option<Arc<rustls::ServerConfig
             let tls = tls.clone();
             tokio::spawn(async move {
                 match tls {
-                    None => serve(s, None, st, seen).await,
+                    None => serve(s, None, st, seen, keep).await,
                     Some(cfg) => {
                         let Ok(t) = TlsAcceptor::from(cfg).accept(s).await else {
                             return;
                         };
                         let sni = t.get_ref().1.server_name().map(str::to_owned);
-                        serve(t, Some(sni), st, seen).await
+                        serve(t, Some(sni), st, seen, keep).await
                     }
                 }
             });
@@ -92,34 +102,44 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     sni: Option<Option<String>>,
     st: Arc<AtomicU16>,
     seen: Seen,
+    keep: bool,
 ) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        match s.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+    loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        buf.clear();
+        let line = text.lines().next().unwrap_or_default().to_owned();
+        let host = text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Host: ")
+                    .or_else(|| l.strip_prefix("host: "))
+            })
+            .unwrap_or_default()
+            .to_owned();
+        seen.lock()
+            .unwrap()
+            .push((line, host, sni.clone().flatten()));
+        let code = st.load(Ordering::SeqCst);
+        let conn = if keep { "keep-alive" } else { "close" };
+        let _ = s
+            .write_all(
+                format!("HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: {conn}\r\n\r\nok")
+                    .as_bytes(),
+            )
+            .await;
+        if !keep {
+            let _ = s.shutdown().await;
+            return;
         }
     }
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let line = text.lines().next().unwrap_or_default().to_owned();
-    let host = text
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("Host: ")
-                .or_else(|| l.strip_prefix("host: "))
-        })
-        .unwrap_or_default()
-        .to_owned();
-    seen.lock().unwrap().push((line, host, sni.flatten()));
-    let code = st.load(Ordering::SeqCst);
-    let _ = s
-        .write_all(
-            format!("HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .as_bytes(),
-        )
-        .await;
-    let _ = s.shutdown().await;
 }
 
 fn tls_server(sans: &[&str]) -> Arc<rustls::ServerConfig> {
@@ -462,4 +482,73 @@ async fn probes_do_not_use_connection_permits() {
     // Probes must still reach the origin, one after another.
     until(|| o.checks().len() >= 8).await;
     drop(held);
+}
+
+/// Two keep-alive origins with fast checks (fall = 1, so one failed probe marks down).
+async fn warm_pair() -> (Origin, Origin, Upstreams) {
+    let a = origin_with("127.0.0.1:0", 200, None, true).await;
+    let b = origin_with("127.0.0.1:0", 200, None, true).await;
+    let mut h = health(ms(30));
+    h.fall = 1;
+    let ups = Upstreams::from_config(&cfg(&[a.addr, b.addr], Some(h), None));
+    (a, b, ups)
+}
+
+/// Waits for `o` to run `n` more checks than it had.
+async fn more_checks(o: &Origin, n: usize) {
+    let want = o.checks().len() + n;
+    until(|| o.checks().len() >= want).await;
+}
+
+/// Regression caught: an idle keep-alive connection to a server that went down is reused
+/// (the pool never asks the connector), so traffic keeps flowing to a down server.
+#[tokio::test]
+async fn pooled_connection_to_down_server_not_reused() {
+    let (a, b, ups) = warm_pair().await;
+    until(|| !a.checks().is_empty() && !b.checks().is_empty()).await;
+    // Warm one keep-alive connection; it lands on a or b.
+    assert_eq!(get(&ups).await, Ok(200));
+    let (warm, other) = if a.non_checks() == 1 {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    assert_eq!((warm.non_checks(), other.non_checks()), (1, 0));
+    // Reused while healthy: the second request stays on the pooled connection.
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(warm.non_checks(), 2);
+    // Its health check starts failing.
+    warm.status.store(500, Ordering::SeqCst);
+    more_checks(warm, 3).await;
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(
+        warm.non_checks(),
+        2,
+        "pooled connection to a down server was reused"
+    );
+    assert_eq!(other.non_checks(), 1);
+}
+
+/// Regression caught: with every server down a request is still proxied over a pooled
+/// connection instead of answering 503 at once.
+#[tokio::test]
+async fn all_down_503_even_with_pooled_connections() {
+    let (a, b, ups) = warm_pair().await;
+    until(|| !a.checks().is_empty() && !b.checks().is_empty()).await;
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(get(&ups).await, Ok(200));
+    let seen = a.non_checks() + b.non_checks();
+    assert_eq!(seen, 2);
+    a.status.store(500, Ordering::SeqCst);
+    b.status.store(500, Ordering::SeqCst);
+    more_checks(&a, 3).await;
+    more_checks(&b, 3).await;
+    let t = Instant::now();
+    assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+    assert!(t.elapsed() < Std::from_millis(100));
+    assert_eq!(
+        a.non_checks() + b.non_checks(),
+        seen,
+        "origin saw a request"
+    );
 }

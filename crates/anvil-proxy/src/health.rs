@@ -31,11 +31,14 @@ pub(crate) struct ServerState {
     passive_expiry: bool,
     base: Instant,
     down_until_ms: AtomicU64,
+    /// Shared by the upstream's servers; bumped each time one goes down. It is part
+    /// of the pool key, so connections pooled before the change are never reused.
+    epoch: Arc<AtomicU64>,
 }
 
 impl ServerState {
     /// `has_check`: the upstream has an active check. Without one, passive marks expire.
-    pub(crate) fn new(addr: String, has_check: bool) -> ServerState {
+    pub(crate) fn new(addr: String, has_check: bool, epoch: Arc<AtomicU64>) -> ServerState {
         ServerState {
             addr,
             up: AtomicBool::new(true),
@@ -43,6 +46,7 @@ impl ServerState {
             passive_expiry: !has_check,
             base: Instant::now(),
             down_until_ms: AtomicU64::new(0),
+            epoch,
         }
     }
 
@@ -69,14 +73,17 @@ impl ServerState {
     }
 
     fn mark_down(&self) {
-        self.up.store(false, Ordering::Release);
+        if self.up.swap(false, Ordering::AcqRel) {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn connect_succeeded(&self) {
         self.connect_failures.store(0, Ordering::Release);
     }
 
-    /// A TCP connect to this server failed or timed out.
+    /// A TCP connect to this server failed or timed out. Connections are tried per
+    /// request, so concurrent failures during one blip each count toward the threshold.
     pub(crate) fn connect_failed(&self) {
         let n = self.connect_failures.fetch_add(1, Ordering::AcqRel) + 1;
         if n >= PASSIVE_FAILS {
