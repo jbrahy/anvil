@@ -1,0 +1,250 @@
+use anvil_config::Duration;
+use anvil_config::schema::Upstream;
+use anvil_proxy::{ProxyBody, ProxyError, Upstreams, check_upstream_response};
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: Method,
+    uri: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+type Log = Arc<Mutex<Vec<Seen>>>;
+
+/// A hyper server on loopback. Returns its address and what it saw.
+async fn fake(
+    delay: StdDuration,
+    resp_headers: Vec<(&'static str, &'static str)>,
+) -> (String, Log) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let log: Log = Arc::default();
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            let log = log2.clone();
+            let rh = resp_headers.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let log = log.clone();
+                    let rh = rh.clone();
+                    async move {
+                        let (p, b) = req.into_parts();
+                        let body = b.collect().await.unwrap().to_bytes().to_vec();
+                        log.lock().unwrap().push(Seen {
+                            method: p.method,
+                            uri: p.uri.to_string(),
+                            headers: p.headers,
+                            body,
+                        });
+                        tokio::time::sleep(delay).await;
+                        let mut r = http::Response::new(Full::new(Bytes::from_static(b"ok")));
+                        for (k, v) in rh {
+                            r.headers_mut().append(k, v.parse().unwrap());
+                        }
+                        Ok::<_, Infallible>(r)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, log)
+}
+
+fn cfg(servers: Vec<String>, connect_ms: u64, timeout_ms: u64) -> BTreeMap<String, Upstream> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "u".to_string(),
+        Upstream {
+            servers,
+            health: None,
+            connect_timeout: Some(Duration(StdDuration::from_millis(connect_ms))),
+            timeout: Some(Duration(StdDuration::from_millis(timeout_ms))),
+        },
+    );
+    m
+}
+
+fn body(b: &'static str) -> ProxyBody {
+    Full::new(Bytes::from_static(b.as_bytes()))
+        .map_err(|e: Infallible| match e {})
+        .boxed()
+}
+
+fn req(method: Method, pq: &str, headers: &[(&str, &str)], b: &'static str) -> Request<ProxyBody> {
+    let mut r = Request::builder().method(method).uri(pq);
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    r.body(body(b)).unwrap()
+}
+
+#[tokio::test]
+async fn forwards_method_path_query_and_host() {
+    let (addr, log) = fake(StdDuration::ZERO, vec![]).await;
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
+    let resp = ups
+        .send(
+            "u",
+            req(
+                Method::POST,
+                "/a/b?x=1&y=2",
+                &[("host", "site.test")],
+                "hello",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let seen = log.lock().unwrap()[0].clone();
+    assert_eq!(seen.method, Method::POST);
+    assert!(
+        seen.uri.ends_with("/a/b?x=1&y=2") || seen.uri == "/a/b?x=1&y=2",
+        "{}",
+        seen.uri
+    );
+    assert_eq!(seen.headers["host"], "site.test");
+    assert_eq!(seen.body, b"hello");
+}
+
+#[tokio::test]
+async fn client_content_length_not_forwarded() {
+    let (addr, log) = fake(StdDuration::ZERO, vec![]).await;
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
+    let c: HeaderMap = [("content-length", "0005"), ("transfer-encoding", "chunked")]
+        .iter()
+        .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+        .collect();
+    let valid = anvil_message::ValidRequest {
+        host: anvil_policy::Host::parse("site.test").unwrap(),
+        host_header: "site.test".parse().unwrap(),
+        path: anvil_policy::NormalizedPath::parse("/").unwrap(),
+        query: None,
+    };
+    let dec = anvil_policy::Decision {
+        outcome: anvil_policy::Outcome::Proxy {
+            site: "s".into(),
+            upstream: "u".into(),
+        },
+        client_ip: "127.0.0.1".parse().unwrap(),
+        request_ops: vec![],
+        response_ops: vec![],
+    };
+    let hdrs = anvil_proxy::upstream_request_headers(&c, &valid, &dec).unwrap();
+    let mut r = Request::builder()
+        .method("POST")
+        .uri("/")
+        .body(body("hello"))
+        .unwrap();
+    *r.headers_mut() = hdrs;
+    ups.send("u", r).await.unwrap();
+    let seen = log.lock().unwrap()[0].clone();
+    assert_eq!(
+        seen.headers
+            .get_all("content-length")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec!["5"]
+    );
+    assert!(seen.headers.get("transfer-encoding").is_none());
+    assert_eq!(seen.body, b"hello");
+}
+
+#[tokio::test]
+async fn round_robin_over_two_servers() {
+    let (a1, l1) = fake(StdDuration::ZERO, vec![]).await;
+    let (a2, l2) = fake(StdDuration::ZERO, vec![]).await;
+    let ups = Upstreams::from_config(&cfg(vec![a1, a2], 1000, 5000));
+    for _ in 0..4 {
+        ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    }
+    assert_eq!(l1.lock().unwrap().len(), 2);
+    assert_eq!(l2.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn connect_refused_is_502() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    drop(l);
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
+    let e = ups
+        .send("u", req(Method::GET, "/", &[], ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, ProxyError::Connect), "{e:?}");
+    assert_eq!(e.status(), 502);
+}
+
+#[tokio::test]
+async fn slow_upstream_is_504() {
+    let (addr, _) = fake(StdDuration::from_secs(1), vec![]).await;
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 200));
+    let e = ups
+        .send("u", req(Method::GET, "/", &[], ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, ProxyError::Timeout), "{e:?}");
+    assert_eq!(e.status(), 504);
+}
+
+#[tokio::test]
+async fn upstream_101_is_protocol_error() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                    .await;
+                tokio::time::sleep(StdDuration::from_secs(2)).await;
+            });
+        }
+    });
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
+    let mut resp = ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    let e = check_upstream_response(&mut resp).unwrap_err();
+    assert!(matches!(e, ProxyError::Protocol), "{e:?}");
+    assert_eq!(e.status(), 502);
+}
+
+#[tokio::test]
+async fn response_hop_by_hop_stripped() {
+    let (addr, _) = fake(
+        StdDuration::ZERO,
+        vec![
+            ("connection", "x-hop"),
+            ("x-hop", "1"),
+            ("keep-alive", "timeout=5"),
+            ("x-keep", "yes"),
+        ],
+    )
+    .await;
+    let ups = Upstreams::from_config(&cfg(vec![addr], 1000, 5000));
+    let mut resp = ups.send("u", req(Method::GET, "/", &[], "")).await.unwrap();
+    check_upstream_response(&mut resp).unwrap();
+    for n in ["connection", "x-hop", "keep-alive"] {
+        assert!(resp.headers().get(n).is_none(), "{n}");
+    }
+    assert_eq!(resp.headers()["x-keep"], "yes");
+}

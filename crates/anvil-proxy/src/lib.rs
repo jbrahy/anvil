@@ -1,0 +1,8 @@
+//! Cleartext HTTP/1.1 upstream client and header rewriting, shared by the
+//! HTTP/1 and (later) HTTP/2 front ends. It does not depend on `anvil-h1`.
+
+mod headers;
+mod upstream;
+
+pub use headers::{apply_response_ops, check_upstream_response, upstream_request_headers};
+pub use upstream::{BoxError, ProxyBody, ProxyError, Upstreams};

@@ -1,0 +1,324 @@
+//! Request and response header rewriting.
+
+use crate::upstream::ProxyError;
+use anvil_message::{Reject, ValidRequest, strip_hop_by_hop};
+use anvil_policy::{Decision, EvalState, HeaderOp, RequestFacts, ResponseOp};
+use http::header::{CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use hyper::body::Incoming;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+/// Builds the header map sent upstream.
+///
+/// Copies the client headers (dropping names that contain `_`, which CGI-style
+/// backends fold into `-`), strips hop-by-hop fields, drops the client's
+/// framing headers (hyper derives framing from the body), replaces
+/// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded`, sets Host
+/// from the validated request, then applies the decision's request ops.
+pub fn upstream_request_headers(
+    client: &HeaderMap,
+    valid: &ValidRequest,
+    decision: &Decision,
+) -> Result<HeaderMap, Reject> {
+    let mut h = HeaderMap::with_capacity(client.len() + 3);
+    for (name, value) in client {
+        if !name.as_str().contains('_') {
+            h.append(name.clone(), value.clone());
+        }
+    }
+    strip_hop_by_hop(&mut h);
+    h.remove(CONTENT_LENGTH);
+    h.remove(TRANSFER_ENCODING);
+    h.remove(http::header::FORWARDED);
+    let xff = HeaderValue::from_str(&decision.client_ip.to_string())
+        .expect("an IP address is a valid header value");
+    h.insert(HeaderName::from_static("x-forwarded-for"), xff);
+    h.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("http"),
+    );
+    h.insert(HOST, valid.host_header.clone());
+    for op in &decision.request_ops {
+        match op {
+            HeaderOp::Set(name, tpl) => {
+                let v = HeaderValue::from_str(tpl.as_str()).map_err(|_| Reject {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    reason: "request header render",
+                })?;
+                h.insert(name.clone(), v);
+            }
+            HeaderOp::Del(name) => {
+                h.remove(name);
+            }
+        }
+    }
+    Ok(h)
+}
+
+/// Applies response ops in order. An invalid rendered or replaced value keeps
+/// the original and logs the header name only.
+pub fn apply_response_ops(
+    headers: &mut HeaderMap,
+    ops: &[ResponseOp],
+    facts: &RequestFacts,
+    client_ip: IpAddr,
+) {
+    let state = EvalState {
+        client_ip,
+        vars: BTreeMap::new(),
+    };
+    for op in ops {
+        match op {
+            ResponseOp::Set { name, value, .. } => {
+                match HeaderValue::from_str(&value.render(facts, &state)) {
+                    Ok(v) => {
+                        headers.insert(name.clone(), v);
+                    }
+                    Err(_) => {
+                        tracing::warn!(header = %name, "response header value invalid, skipped")
+                    }
+                }
+            }
+            ResponseOp::Del(name) => {
+                headers.remove(name);
+            }
+            ResponseOp::Replace {
+                name,
+                regex,
+                replace,
+            } => {
+                let old: Vec<HeaderValue> = headers.get_all(name).iter().cloned().collect();
+                if old.is_empty() {
+                    continue;
+                }
+                headers.remove(name);
+                for v in old {
+                    let new = v
+                        .to_str()
+                        .ok()
+                        .map(|s| regex.replace_all(s, replace.as_str()))
+                        .and_then(|s| HeaderValue::from_str(&s).ok());
+                    match new {
+                        Some(nv) => headers.append(name.clone(), nv),
+                        None => {
+                            tracing::warn!(header = %name, "replaced header value invalid, kept original");
+                            headers.append(name.clone(), v)
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Rejects any 1xx response (including 101) and strips hop-by-hop fields.
+pub fn check_upstream_response(resp: &mut http::Response<Incoming>) -> Result<(), ProxyError> {
+    if resp.status().is_informational() {
+        return Err(ProxyError::Protocol);
+    }
+    strip_hop_by_hop(resp.headers_mut());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_message::ValidRequest;
+    use anvil_policy::{Decision, HeaderOp, Host, NormalizedPath, Outcome, ResponseOp, Template};
+    use http::{HeaderMap, HeaderName, HeaderValue};
+
+    fn valid(host: &str) -> ValidRequest {
+        ValidRequest {
+            host: Host::parse(host).unwrap(),
+            host_header: HeaderValue::from_str(host).unwrap(),
+            path: NormalizedPath::parse("/p").unwrap(),
+            query: None,
+        }
+    }
+
+    fn decision(ops: Vec<HeaderOp>) -> Decision {
+        Decision {
+            outcome: Outcome::Proxy {
+                site: "s".into(),
+                upstream: "u".into(),
+            },
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops: ops,
+            response_ops: vec![],
+        }
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn xff_replaced_not_appended() {
+        let c = hm(&[
+            ("host", "a.test"),
+            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        let xff: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
+        assert_eq!(xff, vec!["203.0.113.9"]);
+        assert_eq!(
+            h.get_all("x-forwarded-proto").iter().collect::<Vec<_>>(),
+            vec!["http"]
+        );
+    }
+
+    #[test]
+    fn forwarded_header_removed() {
+        let c = hm(&[("forwarded", "for=1.2.3.4")]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        assert!(h.get("forwarded").is_none());
+    }
+
+    #[test]
+    fn hop_by_hop_and_connection_named_stripped() {
+        let c = hm(&[
+            ("connection", "x-secret, close"),
+            ("x-secret", "1"),
+            ("keep-alive", "5"),
+            ("te", "trailers"),
+            ("upgrade", "websocket"),
+            ("x-keep", "yes"),
+        ]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        for n in ["connection", "x-secret", "keep-alive", "te", "upgrade"] {
+            assert!(h.get(n).is_none(), "{n}");
+        }
+        assert_eq!(h["x-keep"], "yes");
+    }
+
+    #[test]
+    fn connection_naming_host_keeps_host() {
+        let c = hm(&[("host", "a.test"), ("connection", "host")]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        assert_eq!(h["host"], "a.test");
+    }
+
+    #[test]
+    fn underscore_header_names_dropped() {
+        let c = hm(&[("x_forwarded_for", "6.6.6.6"), ("x-ok", "1")]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        assert!(h.get("x_forwarded_for").is_none());
+        assert_eq!(h["x-ok"], "1");
+    }
+
+    #[test]
+    fn client_framing_headers_removed() {
+        let c = hm(&[("content-length", "0005"), ("transfer-encoding", "chunked")]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![])).unwrap();
+        assert!(h.get("content-length").is_none());
+        assert!(h.get("transfer-encoding").is_none());
+    }
+
+    #[test]
+    fn set_host_op_overrides_host() {
+        let ops = vec![HeaderOp::Set(
+            HeaderName::from_static("host"),
+            Template::parse("backend.internal").unwrap(),
+        )];
+        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap();
+        assert_eq!(h["host"], "backend.internal");
+    }
+
+    #[test]
+    fn del_op_removes_header() {
+        let ops = vec![HeaderOp::Del(HeaderName::from_static("x-drop"))];
+        let h = upstream_request_headers(&hm(&[("x-drop", "1")]), &valid("a.test"), &decision(ops))
+            .unwrap();
+        assert!(h.get("x-drop").is_none());
+    }
+
+    #[test]
+    fn request_op_render_failure_is_500() {
+        let ops = vec![HeaderOp::Set(
+            HeaderName::from_static("x-bad"),
+            Template::parse("a\u{1}b").unwrap(),
+        )];
+        let r = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops)).unwrap_err();
+        assert_eq!(r.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(r.reason, "request header render");
+    }
+
+    struct Ctx {
+        host: Host,
+        path: NormalizedPath,
+        headers: HeaderMap,
+    }
+
+    fn run_ops(headers: &mut HeaderMap, ops: &[ResponseOp]) {
+        let ctx = Ctx {
+            host: Host::parse("a.test").unwrap(),
+            path: NormalizedPath::parse("/p").unwrap(),
+            headers: HeaderMap::new(),
+        };
+        let facts = anvil_policy::RequestFacts {
+            method: &http::Method::GET,
+            host: &ctx.host,
+            path: &ctx.path,
+            query: None,
+            headers: &ctx.headers,
+            peer_ip: "127.0.0.1".parse().unwrap(),
+        };
+        apply_response_ops(headers, ops, &facts, "203.0.113.9".parse().unwrap());
+    }
+
+    fn replace(re: &str, with: &str) -> ResponseOp {
+        ResponseOp::Replace {
+            name: HeaderName::from_static("location"),
+            regex: regex::Regex::new(re).unwrap(),
+            replace: with.into(),
+        }
+    }
+
+    #[test]
+    fn replace_location_http_to_https() {
+        let mut h = hm(&[("location", "http://a.test/x")]);
+        run_ops(&mut h, &[replace("^http://", "https://")]);
+        assert_eq!(h["location"], "https://a.test/x");
+    }
+
+    #[test]
+    fn replace_applies_to_every_value() {
+        let mut h = hm(&[("location", "http://a/1"), ("location", "http://a/2")]);
+        run_ops(&mut h, &[replace("^http://", "https://")]);
+        let v: Vec<_> = h.get_all("location").iter().collect();
+        assert_eq!(v, vec!["https://a/1", "https://a/2"]);
+    }
+
+    #[test]
+    fn replace_producing_crlf_keeps_original() {
+        let mut h = hm(&[("location", "http://a.test/x")]);
+        run_ops(&mut h, &[replace("^http://", "x\r\nSet-Cookie: a=b\r\n")]);
+        assert_eq!(h["location"], "http://a.test/x");
+    }
+
+    #[test]
+    fn always_set_applies() {
+        let mut h = hm(&[("x-v", "old")]);
+        let ops = [
+            ResponseOp::Set {
+                name: HeaderName::from_static("x-v"),
+                value: Template::parse("ip={src_ip}").unwrap(),
+                always: true,
+            },
+            ResponseOp::Del(HeaderName::from_static("x-gone")),
+        ];
+        h.insert("x-gone", HeaderValue::from_static("1"));
+        run_ops(&mut h, &ops);
+        assert_eq!(h["x-v"], "ip=203.0.113.9");
+        assert!(h.get("x-gone").is_none());
+    }
+}
