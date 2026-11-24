@@ -677,3 +677,80 @@ fn bad_upstream_server_rejected() {
         one(&src, "is not host:port with a non-zero port");
     }
 }
+
+#[test]
+fn proxy_owned_headers_rejected_in_every_action() {
+    for name in [
+        "Content-Length",
+        "transfer-encoding",
+        "CONNECTION",
+        "keep-alive",
+        "Proxy-Connection",
+        "TE",
+        "trailer",
+        "Upgrade",
+        "expect",
+    ] {
+        let want = "is managed by the proxy";
+        one(
+            &listener(&format!(
+                "[[listeners.rules]]\nthen = [{{ set_header = {{ name = {name:?}, value = \"3\" }} }}, {{ site = \"a\" }}]"
+            )),
+            want,
+        );
+        one(
+            &listener(&format!(
+                "[[listeners.rules]]\nthen = [{{ del_header = {name:?} }}, {{ site = \"a\" }}]"
+            )),
+            want,
+        );
+        one(
+            &listener(&format!(
+                "response = [{{ set_header = {{ name = {name:?}, value = \"3\" }} }}]"
+            )),
+            want,
+        );
+        one(
+            &listener(&format!("response = [{{ del_header = {name:?} }}]")),
+            want,
+        );
+        one(
+            &listener(&format!(
+                "response = [{{ replace_header = {{ name = {name:?}, regex = \"a\", replace = \"b\" }} }}]"
+            )),
+            want,
+        );
+    }
+}
+
+#[test]
+fn proxy_owned_headers_rejected_in_site_response() {
+    let src = "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\n[sites.a]\nupstream = \"up\"\nresponse = [{ del_header = \"Content-Length\" }]\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    one(src, "is managed by the proxy");
+}
+
+#[test]
+fn limits_upper_bounds_rejected() {
+    for (limit, msg) in [
+        ("max_headers = 1001", "max_headers must be at most 1000"),
+        (
+            "max_header_bytes = 1048577",
+            "max_header_bytes must be at most 1048576",
+        ),
+        (
+            "max_connections = 1000001",
+            "max_connections must be at most 1000000",
+        ),
+        (
+            "max_connections = 10\nmax_connections_per_ip = 11",
+            "max_connections_per_ip must not exceed max_connections",
+        ),
+    ] {
+        let src = format!(
+            "[global.limits]\n{limit}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, msg);
+    }
+    let ok = "[global.limits]\nmax_headers = 1000\nmax_header_bytes = 1048576\nmax_connections = 1000000\nmax_connections_per_ip = 1000000\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    assert!(compile(ok, &[]).is_ok());
+}

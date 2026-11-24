@@ -240,6 +240,20 @@ pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic
     }
 }
 
+/// Lower-case header names that rules may not touch: they frame the message or
+/// are hop-by-hop, and hyper derives them itself.
+const PROXY_OWNED_HEADERS: [&str; 9] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
 struct Compiler<'a> {
     loaded: &'a LoadedConfig,
     data: &'a Data,
@@ -276,6 +290,20 @@ impl Compiler<'_> {
         if l.max_header_bytes < 1024 {
             msgs.push("max_header_bytes must be at least 1024".to_string());
         }
+        if l.max_header_bytes > 1_048_576 {
+            msgs.push("max_header_bytes must be at most 1048576".to_string());
+        }
+        if l.max_headers > 1000 {
+            msgs.push("max_headers must be at most 1000".to_string());
+        }
+        if l.max_connections > 1_000_000 {
+            msgs.push("max_connections must be at most 1000000".to_string());
+        }
+        if l.max_connections_per_ip
+            .is_some_and(|n| n > l.max_connections)
+        {
+            msgs.push("max_connections_per_ip must not exceed max_connections".to_string());
+        }
         for m in msgs {
             self.err("global.limits", m);
         }
@@ -305,6 +333,22 @@ impl Compiler<'_> {
                 None
             }
         }
+    }
+
+    /// A header name a rule may set, delete or rewrite. Names that carry
+    /// message framing or hop-by-hop semantics belong to the proxy.
+    fn rewritable_name(&mut self, ctx: &str, name: &str) -> Option<HeaderName> {
+        let n = self.header_name(ctx, name)?;
+        if PROXY_OWNED_HEADERS.contains(&n.as_str()) {
+            self.err(
+                ctx,
+                format!(
+                    "header {name:?} is managed by the proxy and cannot be set, deleted or replaced"
+                ),
+            );
+            return None;
+        }
+        Some(n)
     }
 
     fn template(&mut self, ctx: &str, src: &str) -> Option<Template> {
@@ -368,11 +412,11 @@ impl Compiler<'_> {
     fn action(&mut self, ctx: &str, a: &Action, listener_level: bool) -> Option<CompiledAction> {
         Some(match a {
             Action::SetHeader { name, value } => {
-                let n = self.header_name(ctx, name);
+                let n = self.rewritable_name(ctx, name);
                 let v = self.header_value(ctx, value);
                 CompiledAction::SetHeader(n?, v?)
             }
-            Action::DelHeader(name) => CompiledAction::DelHeader(self.header_name(ctx, name)?),
+            Action::DelHeader(name) => CompiledAction::DelHeader(self.rewritable_name(ctx, name)?),
             Action::SetVar { name, value } => {
                 CompiledAction::SetVar(name.clone(), self.template(ctx, value)?)
             }
@@ -566,7 +610,7 @@ impl Compiler<'_> {
                     value,
                     always,
                 } => {
-                    let n = self.header_name(&ctx, name);
+                    let n = self.rewritable_name(&ctx, name);
                     let v = self.header_value(&ctx, value);
                     if let (Some(name), Some(value)) = (n, v) {
                         out.push(ResponseOp::Set {
@@ -577,14 +621,14 @@ impl Compiler<'_> {
                     }
                 }
                 R::DelHeader(name) => {
-                    out.extend(self.header_name(&ctx, name).map(ResponseOp::Del));
+                    out.extend(self.rewritable_name(&ctx, name).map(ResponseOp::Del));
                 }
                 R::ReplaceHeader {
                     name,
                     regex,
                     replace,
                 } => {
-                    let n = self.header_name(&ctx, name);
+                    let n = self.rewritable_name(&ctx, name);
                     let rx = match build_regex(regex) {
                         Ok(r) => {
                             let errs = replacement_errors(&r, replace);

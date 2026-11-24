@@ -84,7 +84,7 @@ fn path_attack_cases() {
     assert_eq!(p.raw(), "/%252e%252e/x");
     assert_eq!(
         NormalizedPath::parse("/caf%C3%A9//x").unwrap().decoded(),
-        "/café//x"
+        "/café/x"
     );
 }
 
@@ -113,7 +113,7 @@ fn path_edge_cases() {
     }
     assert_eq!(NormalizedPath::parse("/...").unwrap().decoded(), "/...");
     assert_eq!(NormalizedPath::parse("/").unwrap().decoded(), "/");
-    assert_eq!(NormalizedPath::parse("//a//").unwrap().decoded(), "//a//");
+    assert_eq!(NormalizedPath::parse("//a//").unwrap().decoded(), "/a/");
 }
 
 #[test]
@@ -179,4 +179,13 @@ fn port_zero_is_rejected() {
     assert_eq!(Host::parse("ex.com:00").unwrap_err(), HostError::BadPort);
     assert_eq!(Host::parse("[::1]:0").unwrap_err(), HostError::BadPort);
     assert!(Host::parse("ex.com:1").is_ok());
+}
+
+#[test]
+fn repeated_slashes_collapse_in_decoded_only() {
+    for (raw, decoded) in [("//admin", "/admin"), ("/a//b///c", "/a/b/c"), ("///", "/")] {
+        let p = NormalizedPath::parse(raw).unwrap();
+        assert_eq!(p.decoded(), decoded, "{raw}");
+        assert_eq!(p.raw(), raw);
+    }
 }

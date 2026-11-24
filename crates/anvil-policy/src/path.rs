@@ -1,5 +1,5 @@
 /// A request path that passed strict validation. `raw` is what the client
-/// sent; `decoded` is percent-decoded exactly once.
+/// sent; `decoded` is percent-decoded exactly once, with runs of `/` collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedPath {
     raw: String,
@@ -70,9 +70,18 @@ impl NormalizedPath {
         {
             return Err(PathError::DotSegment);
         }
+        // Matching sees runs of '/' as one, so `//admin` cannot slip past a
+        // rule for `/admin`. The raw form, forwarded upstream, is unchanged.
+        let mut collapsed = String::with_capacity(decoded.len());
+        for c in decoded.chars() {
+            if c == '/' && collapsed.ends_with('/') {
+                continue;
+            }
+            collapsed.push(c);
+        }
         Ok(NormalizedPath {
             raw: raw.to_owned(),
-            decoded,
+            decoded: collapsed,
         })
     }
 
@@ -81,7 +90,7 @@ impl NormalizedPath {
         &self.raw
     }
 
-    /// Percent-decoded once; used by every path matcher.
+    /// Percent-decoded once, runs of `/` collapsed to one; used by every path matcher.
     pub fn decoded(&self) -> &str {
         &self.decoded
     }

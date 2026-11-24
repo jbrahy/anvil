@@ -618,3 +618,29 @@ then = [{{ deny = 401 }}]
     let d = req("a.example", "/").peer("1.2.4.1").eval(&p, "https");
     assert_eq!(d.outcome, proxy("sms", "sms_up"));
 }
+
+#[test]
+fn double_slash_path_hits_exact_path_deny() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+match = {{ path = "/admin" }}
+then = [{{ deny = 403 }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in ["/admin", "//admin", "///admin"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(
+            d.outcome,
+            Outcome::Deny {
+                status: StatusCode::FORBIDDEN
+            },
+            "{path}"
+        );
+    }
+}
