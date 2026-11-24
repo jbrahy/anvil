@@ -10,28 +10,29 @@ use tokio::io::AsyncWriteExt;
 
 const H: &str = "Host: a.example\r\n";
 
-/// Sends `raw` on a fresh connection, expects exactly one response with `status`, no
-/// further bytes, EOF, and zero upstream requests.
-async fn assert_rejected(raw: &[u8], status: u16, limits: &str) {
-    let up = upstream(|_| ok("hello")).await;
-    let anvil = start(&config(up.addr, "5s", limits, "")).await;
-    let mut c = anvil.connect().await;
-    c.stream.write_all(raw).await.unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(
-        resp.status,
-        status,
-        "{:?}: {}",
-        String::from_utf8_lossy(raw),
-        resp.head
-    );
+/// Reads the single rejection response on `c`: status, empty body, `Content-Length: 0`,
+/// `Connection: close`, then EOF with no extra bytes.
+async fn expect_rejection(c: &mut Reader, status: u16, what: &str) {
+    let resp = read_response(c, false).await.expect("a response");
+    assert_eq!(resp.status, status, "{what}: {}", resp.head);
     assert!(resp.body.is_empty());
     assert_eq!(resp.header("content-length").as_deref(), Some("0"));
     assert_eq!(resp.header("connection").as_deref(), Some("close"));
     assert!(
         c.closed().await,
-        "connection must close with no extra bytes"
+        "{what}: connection must close with no extra bytes"
     );
+}
+
+/// Sends `raw` on a fresh connection, expects exactly one rejection with `status`, EOF, and
+/// zero upstream heads (the upstream here logs a request as soon as its head arrives).
+async fn assert_rejected(raw: &[u8], status: u16, limits: &str) {
+    let up = upstream_with(false, |_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", limits, "")).await;
+    let mut c = anvil.connect().await;
+    c.stream.write_all(raw).await.unwrap();
+    expect_rejection(&mut c, status, &String::from_utf8_lossy(raw)).await;
+    up.settle().await;
     assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
 }
 
@@ -123,6 +124,12 @@ async fn http2_preface_505() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expect_other_417() {
     assert_rejected(&post("Expect: foo\r\n"), 417, "").await;
+    assert_rejected(
+        &post("Expect: 100-continue\r\nExpect: 100-continue\r\n"),
+        417,
+        "",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -161,11 +168,14 @@ async fn chunk_extension_400() {
         .write_all(b"5;ext=1\r\nhello\r\n0\r\n\r\n")
         .await
         .unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(resp.status, 400, "{}", resp.head);
-    assert!(c.closed().await);
-    // The upstream never gets a complete request out of a rejected body.
+    expect_rejection(&mut c, 400, "chunk_extension_400").await;
+    up.settle().await;
+    // The head may legitimately reach the upstream (the body pump runs concurrently with
+    // the head write); observed here: anvil rejects before it ever connects, so the upstream
+    // sees nothing. Either way the request must never complete there: if it started, it
+    // must have been cut off.
     assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
+    assert!(up.aborted() <= 1, "at most the one request, cut off");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -181,24 +191,27 @@ async fn trailer_400() {
         .write_all(b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n")
         .await
         .unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(resp.status, 400, "{}", resp.head);
-    assert!(c.closed().await);
+    expect_rejection(&mut c, 400, "trailer_400").await;
+    up.settle().await;
+    // The head may legitimately reach the upstream (the body pump runs concurrently with
+    // the head write); observed here: anvil rejects before it ever connects, so the upstream
+    // sees nothing. Either way the request must never complete there: if it started, it
+    // must have been cut off.
     assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
+    assert!(up.aborted() <= 1, "at most the one request, cut off");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_stops_the_connection() {
-    let up = upstream(|_| ok("hello")).await;
+    let up = upstream_with(false, |_| ok("hello")).await;
     let anvil = start(&config(up.addr, "5s", "", "")).await;
     let mut c = anvil.connect().await;
     let mut raw = post("Content-Length: 3\r\nTransfer-Encoding: chunked\r\n");
     raw.extend_from_slice(b"GET /smuggled HTTP/1.1\r\nHost: a.example\r\n\r\n");
     c.stream.write_all(&raw).await.unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(resp.status, 400);
-    assert!(c.closed().await, "exactly one response, then EOF");
-    assert!(up.seen().is_empty());
+    expect_rejection(&mut c, 400, "pipelined after reject").await;
+    up.settle().await;
+    assert!(up.seen().is_empty(), "upstream saw {:?}", up.seen());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -258,9 +271,8 @@ then = [{ set_header = { name = "X-Orig-Path", value = "{path}" } }, { proxy = "
         .write_all(b"GET /a%0d%0aX-Injected:%201 HTTP/1.1\r\nHost: a.example\r\n\r\n")
         .await
         .unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(resp.status, 400, "{}", resp.head);
-    assert!(c.closed().await);
+    expect_rejection(&mut c, 400, "path injection").await;
+    up.settle().await;
     assert_eq!(
         up.seen().len(),
         1,
@@ -284,25 +296,71 @@ async fn upstream_response_splitting_blocked() {
         .write_all(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n")
         .await
         .unwrap();
-    let (bytes, _) = c.read_until_close().await;
+    let (bytes, eof) = c.read_until_close().await;
+    assert!(eof, "connection must close");
     let text = String::from_utf8_lossy(&bytes).into_owned();
     assert!(text.starts_with("HTTP/1.1 502 "), "{text:?}");
     assert!(!text.contains("pwned"), "{text:?}");
-    assert!(!text.contains("X-A"), "{text:?}");
-    assert!(!text.contains("Set-Cookie"), "{text:?}");
+    let lower = text.to_ascii_lowercase();
+    assert!(!lower.contains("x-a"), "{text:?}");
+    assert!(!lower.contains("set-cookie"), "{text:?}");
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\r' {
+            assert_eq!(bytes.get(i + 1), Some(&b'\n'), "lone CR at {i}: {text:?}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slowloris_head_408() {
-    let up = upstream(|_| ok("hello")).await;
+    let up = upstream_with(false, |_| ok("hello")).await;
     let limits = "[global.limits]\nheader_timeout = \"1s\"\n";
     let anvil = start(&config(up.addr, "5s", limits, "")).await;
+    let c = anvil.connect().await;
+    // Trickle one byte every 500ms, ignoring write errors once the server has closed. The
+    // timer must not reset per byte: the 408 arrives about 1s after the first byte.
+    let (mut rd, mut wr) = c.stream.into_split();
+    let start_at = std::time::Instant::now();
+    let trickle = tokio::spawn(async move {
+        for b in b"GET / HTTP/1.1\r\nHost: a.example\r\nX-A: b" {
+            let _ = wr.write_all(&[*b]).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        wr
+    });
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(WAIT, async {
+        use tokio::io::AsyncReadExt;
+        let _ = rd.read_to_end(&mut buf).await;
+    })
+    .await;
+    let elapsed = start_at.elapsed();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    assert!(text.starts_with("HTTP/1.1 408 "), "{text:?}");
+    assert!(text.contains("Connection: close"), "{text:?}");
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(1400),
+        "408 after {elapsed:?}"
+    );
+    trickle.abort();
+    up.settle().await;
+    assert!(up.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_lf_before_head_complete_400_at_once() {
+    let up = upstream_with(false, |_| ok("hello")).await;
+    // Default header_timeout is 5s; the answer must not wait for a terminator.
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
     let mut c = anvil.connect().await;
-    c.stream.write_all(b"G").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    c.stream.write_all(b"E").await.unwrap();
-    let resp = read_response(&mut c, false).await.expect("a response");
-    assert_eq!(resp.status, 408, "{}", resp.head);
-    assert!(c.closed().await);
+    let t = std::time::Instant::now();
+    c.stream.write_all(b"GET / HTTP/1.1\nHo").await.unwrap();
+    expect_rejection(&mut c, 400, "bare lf").await;
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        t.elapsed()
+    );
+    up.settle().await;
     assert!(up.seen().is_empty());
 }

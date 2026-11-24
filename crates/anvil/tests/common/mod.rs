@@ -170,9 +170,20 @@ pub fn ok(body: &str) -> Vec<Step> {
 pub struct Upstream {
     pub addr: SocketAddr,
     pub seen: Arc<Mutex<Vec<Recorded>>>,
+    /// Requests whose head arrived but whose body was cut off before it completed.
+    pub aborted: Arc<Mutex<usize>>,
 }
 
 impl Upstream {
+    /// Waits briefly so a late upstream log cannot slip past a following assertion.
+    pub async fn settle(&self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    pub fn aborted(&self) -> usize {
+        *self.aborted.lock().unwrap()
+    }
+
     pub fn seen(&self) -> Vec<Recorded> {
         self.seen.lock().unwrap().clone()
     }
@@ -196,6 +207,8 @@ where
     let seen = Arc::new(Mutex::new(Vec::new()));
     let reply = Arc::new(reply);
     let rec = seen.clone();
+    let aborted = Arc::new(Mutex::new(0usize));
+    let ab = aborted.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -203,13 +216,17 @@ where
             };
             let reply = reply.clone();
             let rec = rec.clone();
+            let ab = ab.clone();
             tokio::spawn(async move {
                 let mut r = Reader::new(stream);
                 'conn: while let Some(head) = r.read_head().await {
                     let body = if read_body {
                         match r.read_body(&head).await {
                             Some(b) => b,
-                            None => return,
+                            None => {
+                                *ab.lock().unwrap() += 1;
+                                return;
+                            }
                         }
                     } else {
                         Vec::new()
@@ -231,7 +248,11 @@ where
             });
         }
     });
-    Upstream { addr, seen }
+    Upstream {
+        addr,
+        seen,
+        aborted,
+    }
 }
 
 /// A loopback address with nothing listening on it.
