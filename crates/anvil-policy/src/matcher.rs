@@ -268,11 +268,19 @@ impl Ctx<'_> {
             ));
             return;
         }
+        let name = String::from_utf8_lossy(&normalize_name(q.param.as_bytes())).into_owned();
         if let Some(v) = &q.exact {
-            out.push(Inner::Query(q.param.clone(), QueryTest::Exact(v.clone())));
+            if has_escape(v) {
+                self.err(format!(
+                    "query param {:?}: exact value {v:?} contains a %XX escape; values are compared decoded, so write the decoded text",
+                    q.param
+                ));
+                return;
+            }
+            out.push(Inner::Query(name.clone(), QueryTest::Exact(v.clone())));
         }
         if let Some(b) = q.present {
-            out.push(Inner::Query(q.param.clone(), QueryTest::Present(b)));
+            out.push(Inner::Query(name, QueryTest::Present(b)));
         }
     }
 
@@ -410,10 +418,10 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
         Inner::Method(ms) => ms.iter().any(|m| m == req.method.as_str()),
         Inner::Header(name, test) => header_matches(req.headers, name, test),
         Inner::Query(param, test) => {
-            let found = query_param(req.query, param);
+            let mut values = query_values(req.query, param);
             match test {
-                QueryTest::Exact(v) => found == Some(v.as_str()),
-                QueryTest::Present(b) => found.is_some() == *b,
+                QueryTest::Exact(v) => values.any(|x| x == v.as_bytes()),
+                QueryTest::Present(b) => values.next().is_some() == *b,
             }
         }
         Inner::SrcList(n) => matches!(
@@ -433,12 +441,78 @@ pub(crate) fn in_nets(nets: &[IpNet], ip: IpAddr) -> bool {
     nets.iter().any(|n| n.contains(&ip))
 }
 
-/// First occurrence of `param`; a bare `param` has the empty value. No decoding.
-fn query_param<'a>(query: Option<&'a str>, param: &str) -> Option<&'a str> {
-    query?.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (k == param).then_some(v)
-    })
+/// Every value of `param`, name and value each decoded exactly once (`%XX`
+/// and `+` as space). A bare `param` has the empty value. Matching any copy
+/// means `debug=0&debug=1` cannot slip past a rule on `debug=1`, whichever
+/// copy the upstream reads.
+///
+/// Pairs are split on `&` and `;` (Rack, Perl CGI and older Python split on
+/// both). Names are compared after `normalize_name`, which folds the ways PHP
+/// rewrites a name, so `de.bug`, ` debug` and `debug[]` all count as `debug`.
+/// For a deny rule these only ever widen the match.
+fn query_values<'a>(query: Option<&'a str>, param: &'a str) -> impl Iterator<Item = Vec<u8>> + 'a {
+    query
+        .unwrap_or("")
+        .split(['&', ';'])
+        .filter_map(move |pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (!pair.is_empty() && normalize_name(&decode_component(k)) == param.as_bytes())
+                .then(|| decode_component(v))
+        })
+}
+
+/// PHP-style name folding: leading spaces dropped, everything from the first
+/// `[` dropped, `.` and space turned into `_`.
+fn normalize_name(name: &[u8]) -> Vec<u8> {
+    let start = name.iter().position(|&c| c != b' ').unwrap_or(name.len());
+    let name = &name[start..];
+    let end = name.iter().position(|&c| c == b'[').unwrap_or(name.len());
+    name[..end]
+        .iter()
+        .map(|&c| if c == b'.' || c == b' ' { b'_' } else { c })
+        .collect()
+}
+
+/// True when `s` contains a well-formed `%XX` escape.
+fn has_escape(s: &str) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && hex(&w[1]).is_some() && hex(&w[2]).is_some())
+}
+
+/// Form-style decode, applied once: `+` becomes a space and a valid `%XX`
+/// becomes its byte. A malformed escape is kept as literal text.
+fn decode_component(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => match (b.get(i + 1).and_then(hex), b.get(i + 2).and_then(hex)) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn hex(c: &u8) -> Option<u8> {
+    (*c as char).to_digit(16).map(|d| d as u8)
 }
 
 fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTest) -> bool {

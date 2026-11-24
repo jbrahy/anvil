@@ -318,6 +318,106 @@ fn host_forms() {
 }
 
 #[test]
+fn query_decoded_once_before_matching() {
+    let d = Data::default();
+    let deny = compile(r#"query = { param = "debug", exact = "1" }"#, &d).unwrap();
+    let mut r = Req::new("GET", "/");
+    for q in [
+        "debug=1",
+        "debug=%31",
+        "de%62ug=1",
+        "x=0&debug=0&debug=1",
+        "debug=1&debug=0",
+    ] {
+        r.query = Some(q.to_string());
+        assert!(r.eval(&deny, &d), "{q} must match");
+    }
+    // Decoded exactly once: %2531 decodes to the literal "%31", not "1".
+    for q in ["debug=%2531", "debug=2", "debug=%3", "debug=", "debugx=1"] {
+        r.query = Some(q.to_string());
+        assert!(!r.eval(&deny, &d), "{q} must not match");
+    }
+    // '+' is a space, as form-encoded queries (PHP and most frameworks) read it.
+    let spaced = compile(r#"query = { param = "q", exact = "a b" }"#, &d).unwrap();
+    for q in ["q=a+b", "q=a%20b", "q=a b"] {
+        r.query = Some(q.to_string());
+        assert!(r.eval(&spaced, &d), "{q} must match");
+    }
+    // ';' separates pairs too (Rack, Perl CGI, older Python).
+    for q in ["debug=0;debug=1", "a=b;debug=1"] {
+        r.query = Some(q.to_string());
+        assert!(r.eval(&deny, &d), "{q} must match");
+    }
+    // PHP name folding: '.', ' ' become '_', leading spaces and [..] dropped.
+    let php = compile(r#"query = { param = "de_bug", exact = "1" }"#, &d).unwrap();
+    for q in [
+        "de.bug=1",
+        "de%20bug=1",
+        "de+bug=1",
+        "de_bug[]=1",
+        "%20de_bug=1",
+    ] {
+        r.query = Some(q.to_string());
+        assert!(r.eval(&php, &d), "{q} must match");
+    }
+    r.query = Some("debug[]=1&debug[x]=2".to_string());
+    assert!(r.eval(&deny, &d), "array form must match");
+    // Hex case, %2B as a literal plus, high bytes stay bytes, lone % stays literal.
+    for (rule, q, want) in [
+        (r#"query = { param = "z", exact = "z" }"#, "z=%7a", true),
+        (r#"query = { param = "z", exact = "z" }"#, "z=%7A", true),
+        (r#"query = { param = "p", exact = "a+b" }"#, "p=a%2Bb", true),
+        (r#"query = { param = "p", exact = "a+b" }"#, "p=a+b", false),
+        (
+            r#"query = { param = "debug", exact = "1" }"#,
+            "debug=%C0%B1",
+            false,
+        ),
+        (r#"query = { param = "t", exact = "%" }"#, "t=%", true),
+        (r#"query = { param = "t", exact = "%3" }"#, "t=%3", true),
+    ] {
+        r.query = Some(q.to_string());
+        assert_eq!(
+            r.eval(&compile(rule, &d).unwrap(), &d),
+            want,
+            "{rule} vs {q}"
+        );
+    }
+    // Empty pairs are skipped; a bare name has the empty value.
+    r.query = Some("&&debug&".to_string());
+    assert!(r.eval(&present_rule(&d, true), &d));
+    assert!(!r.eval(&deny, &d));
+    // present = false holds only when no copy exists in any form.
+    for q in ["x=1", ""] {
+        r.query = Some(q.to_string());
+        assert!(r.eval(&present_rule(&d, false), &d), "{q:?}");
+    }
+    for q in ["debug=", "de%62ug=1", "x=1&debug[]=2"] {
+        r.query = Some(q.to_string());
+        assert!(!r.eval(&present_rule(&d, false), &d), "{q}");
+    }
+    // Present also sees encoded names.
+    let present = compile(r#"query = { param = "debug", present = true }"#, &d).unwrap();
+    r.query = Some("de%62ug".to_string());
+    assert!(r.eval(&present, &d));
+}
+
+fn present_rule(d: &Data, b: bool) -> Matcher {
+    compile(
+        &format!(r#"query = {{ param = "debug", present = {b} }}"#),
+        d,
+    )
+    .unwrap()
+}
+
+#[test]
+fn query_exact_with_escape_rejected() {
+    let d = Data::default();
+    let err = compile(r#"query = { param = "b", exact = "%41" }"#, &d).unwrap_err();
+    assert!(format!("{err:?}").contains("compared decoded"), "{err:?}");
+}
+
+#[test]
 fn query_and_var() {
     let d = Data::default();
     let mut r = Req::new("GET", "/");
@@ -326,12 +426,18 @@ fn query_and_var() {
         &compile(r#"query = { param = "a", exact = "1" }"#, &d).unwrap(),
         &d
     ));
-    assert!(!r.eval(
+    // Any copy of a repeated parameter can match (a=1&a=2 matches both).
+    assert!(r.eval(
         &compile(r#"query = { param = "a", exact = "2" }"#, &d).unwrap(),
         &d
     ));
+    assert!(!r.eval(
+        &compile(r#"query = { param = "a", exact = "3" }"#, &d).unwrap(),
+        &d
+    ));
+    // Values are percent-decoded once before comparison.
     assert!(r.eval(
-        &compile(r#"query = { param = "b", exact = "%41" }"#, &d).unwrap(),
+        &compile(r#"query = { param = "b", exact = "A" }"#, &d).unwrap(),
         &d
     ));
     assert!(r.eval(
