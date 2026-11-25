@@ -316,9 +316,23 @@ fn compile_data_all(cfg: &Config, data: &DataSet) -> (Data, Vec<Diagnostic>) {
                       errors: &mut Vec<Diagnostic>| {
             let path = path.as_ref()?;
             match raw {
-                Some(f) => Some(BotTokens::from_keys(
-                    f.entries.iter().map(|e| e.key.as_str()),
-                )),
+                Some(f) => {
+                    let tokens = BotTokens::from_keys(f.entries.iter().map(|e| e.key.as_str()));
+                    if name == "bot_list" && tokens.is_empty() {
+                        // An empty replacement list would silently treat every agent as
+                        // a browser.
+                        errors.push(Diagnostic {
+                            file: Default::default(),
+                            line: None,
+                            message: format!(
+                                "x402 bot_list {:?} has no tokens",
+                                path.display().to_string()
+                            ),
+                        });
+                        return None;
+                    }
+                    Some(tokens)
+                }
                 None => {
                     errors.push(missing(
                         &path.display().to_string(),
@@ -1227,7 +1241,8 @@ fn valid_https_url(u: &str) -> bool {
         })
 }
 
-/// The credentials file must exist, be mode 600 and hold `key_id` and `key_secret` lines.
+/// The credentials file must exist, have no group or other permission bits (so 0600 and 0400
+/// both pass) and hold `key_id` and `key_secret` lines.
 /// The returned message never contains file content.
 fn check_credentials(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -1235,11 +1250,15 @@ fn check_credentials(path: &Path) -> Result<(), String> {
     if !meta.is_file() {
         return Err("is not a file".to_string());
     }
-    if meta.permissions().mode() & 0o777 != 0o600 {
-        return Err("must be mode 600 (owner read and write only)".to_string());
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(
+            "must be readable by its owner only (no group or other permissions)".to_string(),
+        );
     }
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {}", e.kind()))?;
+    // The secret is wiped from memory when the check ends.
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {}", e.kind()))?,
+    );
     for key in ["key_id", "key_secret"] {
         let has = text.lines().any(|l| {
             let mut f = l.split_whitespace();

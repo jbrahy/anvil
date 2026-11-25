@@ -612,3 +612,17 @@ fn bot_list_replace_and_extra() {
     assert!(bot_req(Some("xx mycrawl/1")).eval(&mt, &extended));
     assert!(bot_req(Some("GPTBot/1.1")).eval(&mt, &extended));
 }
+
+#[test]
+fn empty_bot_list_is_an_error() {
+    // Regression: a bot_list file with no tokens compiled to an empty list, so no agent was
+    // ever a bot and nothing was ever charged.
+    let toml = "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\nfacilitator = \"https://facilitator.invalid\"\nbot_list = \"bots.list\"\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n";
+    let cfg = parse_str(toml, Path::new("t.toml")).unwrap();
+    let ds = DataSet {
+        bot_list: Some(raw(&[])),
+        ..DataSet::default()
+    };
+    let e = compile_data(&cfg, &ds).expect_err("an empty bot_list must not compile");
+    assert!(e[0].message.contains("no tokens"), "{e:?}");
+}

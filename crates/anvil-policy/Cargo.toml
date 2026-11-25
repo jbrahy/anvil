@@ -12,6 +12,7 @@ ipnet = "2.12.2"
 regex = "1.13.2"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 thiserror = "2.0.21"
+zeroize = "1.9.2"
 
 [lints]
 workspace = true

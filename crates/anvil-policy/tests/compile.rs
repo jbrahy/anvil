@@ -1156,8 +1156,18 @@ fn cdp_needs_credentials_mode_600() {
     let loose_dir = tempfile::tempdir().unwrap();
     let loose = creds(&loose_dir, 0o644);
     let m = errs(&cdp(Some(&loose)))[0].message.clone();
-    assert!(m.contains("mode 600"), "{m}");
+    assert!(m.contains("owner only"), "{m}");
     assert!(!m.contains("PLACEHOLDERSECRET"), "{m}");
+
+    // Regression: requiring exactly 0600 refused a read-only 0400 file, while 0640 (group
+    // readable) must still be refused.
+    let ro_dir = tempfile::tempdir().unwrap();
+    let ro = creds(&ro_dir, 0o400);
+    assert!(compile(&cdp(Some(&ro)), FILES).is_ok());
+    let grp_dir = tempfile::tempdir().unwrap();
+    let grp = creds(&grp_dir, 0o640);
+    let m = errs(&cdp(Some(&grp)))[0].message.clone();
+    assert!(m.contains("owner only"), "{m}");
 
     let gone = dir.path().join("nope");
     let m = errs(&cdp(Some(&gone)))[0].message.clone();

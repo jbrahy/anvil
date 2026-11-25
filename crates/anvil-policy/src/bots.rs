@@ -46,6 +46,10 @@ impl BotTokens {
         )
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn extend(&mut self, other: BotTokens) {
         self.0.extend(other.0);
     }
