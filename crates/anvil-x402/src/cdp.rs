@@ -8,6 +8,7 @@ use http::Uri;
 use serde_json::json;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// Token lifetime in seconds.
 const LIFETIME_SECONDS: u64 = 120;
@@ -31,29 +32,38 @@ impl Jwt {
         if key_id.is_empty() {
             return Err("CDP key id is empty".to_owned());
         }
-        let bytes = STANDARD
-            .decode(key_secret.trim())
-            .map_err(|_| "CDP key secret is not valid base64".to_owned())?;
+        // Decoded bytes and the seed copy are wiped when they drop.
+        let bytes = Zeroizing::new(
+            STANDARD
+                .decode(key_secret.trim())
+                .map_err(|_| "CDP key secret is not valid base64".to_owned())?,
+        );
         if bytes.len() != 64 {
             return Err("CDP key secret must decode to 64 bytes".to_owned());
         }
-        let seed: [u8; 32] = bytes[..32].try_into().expect("slice is 32 bytes");
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&bytes[..32]);
+        let key = SigningKey::from_bytes(&seed);
+        if key.verifying_key().as_bytes() != &bytes[32..] {
+            return Err("CDP key secret public half does not match its seed".to_owned());
+        }
         Ok(Jwt {
             key_id: key_id.to_owned(),
-            key: SigningKey::from_bytes(&seed),
+            key,
         })
     }
 
     /// Signs a token for `<method> <url>`. The `uri` claim is the method, the host and the
     /// path, with no scheme, port or query.
     ///
-    /// Panics only if the operating system cannot supply random bytes.
-    pub fn sign(&self, method: &str, url: &str, now: SystemTime) -> String {
-        let uri: Uri = url.parse().unwrap_or_default();
-        let target = format!("{method} {}{}", uri.host().unwrap_or_default(), uri.path());
+    /// Fails, with fixed text, if `uri` has no host or the operating system cannot supply
+    /// random bytes.
+    pub fn sign(&self, method: &str, uri: &Uri, now: SystemTime) -> Result<String, &'static str> {
+        let host = uri.host().ok_or("CDP token target has no host")?;
+        let target = format!("{method} {host}{}", uri.path());
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).expect("operating system random source failed");
+        getrandom::fill(&mut nonce).map_err(|_| "random source failed")?;
         let header = json!({
             "alg": "EdDSA",
             "typ": "JWT",
@@ -74,9 +84,9 @@ impl Jwt {
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
         let signature = self.key.sign(signing_input.as_bytes());
-        format!(
+        Ok(format!(
             "{signing_input}.{}",
             URL_SAFE_NO_PAD.encode(signature.to_bytes())
-        )
+        ))
     }
 }

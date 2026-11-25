@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use zeroize::Zeroize;
 
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,8 +93,27 @@ pub fn system_roots() -> RootCertStore {
     roots
 }
 
+/// Bound on TCP connect plus TLS handshake for each new connection. The pool may finish a
+/// connect in the background after the call that asked for it has given up, so the connector
+/// carries its own bound. Defaults to the verify timeout.
+pub const CONNECT_TIMEOUT: Duration = VERIFY_TIMEOUT;
+
+type HttpClient = Client<Connector, Full<Bytes>>;
+
+fn build_client(tls: &TlsConnector, connect_timeout: Duration) -> HttpClient {
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .build(Connector {
+            tls: tls.clone(),
+            timeout: connect_timeout,
+        })
+}
+
 pub struct Facilitator {
-    client: Client<Connector, Full<Bytes>>,
+    client: HttpClient,
+    tls: TlsConnector,
     base: String,
     jwt: Option<Jwt>,
     permits: Arc<Semaphore>,
@@ -109,7 +129,8 @@ impl fmt::Debug for Facilitator {
 
 impl Facilitator {
     /// `roots` is the set of trusted CAs, normally `system_roots()`. The URL must be https.
-    pub fn new(cfg: &FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
+    /// The config is taken by value so the caller does not keep the credentials.
+    pub fn new(mut cfg: FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
         let uri: Uri = cfg
             .url
             .parse()
@@ -117,9 +138,13 @@ impl Facilitator {
         if uri.scheme_str() != Some("https") || uri.host().is_none() || uri.query().is_some() {
             return Err("facilitator url must be https with a host and no query".to_owned());
         }
-        let jwt = match &cfg.auth {
+        let jwt = match &mut cfg.auth {
             FacilitatorAuth::None => None,
-            FacilitatorAuth::Cdp { key_id, key_secret } => Some(Jwt::new(key_id, key_secret)?),
+            FacilitatorAuth::Cdp { key_id, key_secret } => {
+                let jwt = Jwt::new(key_id, key_secret);
+                key_secret.zeroize();
+                Some(jwt?)
+            }
         };
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -128,14 +153,11 @@ impl Facilitator {
         .map_err(|_| "TLS protocol setup failed".to_owned())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let connector = Connector(TlsConnector::from(Arc::new(tls)));
-        let client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build(connector);
+        let tls = TlsConnector::from(Arc::new(tls));
+        let client = build_client(&tls, CONNECT_TIMEOUT);
         Ok(Facilitator {
             client,
+            tls,
             base: cfg.url.trim_end_matches('/').to_owned(),
             jwt,
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
@@ -149,6 +171,13 @@ impl Facilitator {
     pub fn with_timeouts(mut self, verify: Duration, settle: Duration) -> Facilitator {
         self.verify_timeout = verify;
         self.settle_timeout = settle;
+        self
+    }
+
+    /// Overrides the bound on each new connection's TCP connect plus TLS handshake.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Facilitator {
+        self.client = build_client(&self.tls, timeout);
         self
     }
 
@@ -191,14 +220,17 @@ impl Facilitator {
             "paymentRequirements": requirements,
         }))
         .map_err(|_| FacError::Bad)?;
+        let uri: Uri = url.parse().map_err(|_| FacError::Bad)?;
         let mut request = Request::builder()
             .method(Method::POST)
-            .uri(&url)
+            .uri(uri.clone())
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| FacError::Bad)?;
         if let Some(jwt) = &self.jwt {
-            let token = jwt.sign("POST", &url, SystemTime::now());
+            let token = jwt
+                .sign("POST", &uri, SystemTime::now())
+                .map_err(|_| FacError::Bad)?;
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| FacError::Bad)?;
             value.set_sensitive(true);
@@ -238,7 +270,10 @@ async fn read_capped(mut body: hyper::body::Incoming) -> Result<Vec<u8>, FacErro
 }
 
 #[derive(Clone)]
-struct Connector(TlsConnector);
+struct Connector {
+    tls: TlsConnector,
+    timeout: Duration,
+}
 
 impl tower_service::Service<Uri> for Connector {
     type Response = Conn;
@@ -250,14 +285,19 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let tls = self.0.clone();
+        let (tls, timeout) = (self.tls.clone(), self.timeout);
         Box::pin(async move {
             let host = uri.host().unwrap_or_default().to_owned();
             let port = uri.port_u16().unwrap_or(443);
             let name = ServerName::try_from(host.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
-            let tcp = TcpStream::connect((host.as_str(), port)).await?;
-            let stream = tls.connect(name, tcp).await?;
+            let connect = async {
+                let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                tls.connect(name, tcp).await
+            };
+            let stream = tokio::time::timeout(timeout, connect)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
             Ok(Conn(TokioIo::new(stream)))
         })
     }

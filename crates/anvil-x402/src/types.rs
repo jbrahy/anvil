@@ -74,7 +74,9 @@ pub struct SettleResponse {
     pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
+    #[serde(default)]
     pub transaction: String,
+    #[serde(default)]
     pub network: String,
 }
 

@@ -34,6 +34,8 @@ enum Mode {
     Huge,
     NotJson,
     Status(u16),
+    /// A 200 with this exact body.
+    Json(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +59,7 @@ impl Fake {
 
     fn facilitator(&self, auth: FacilitatorAuth) -> Facilitator {
         Facilitator::new(
-            &FacilitatorConfig {
+            FacilitatorConfig {
                 url: self.url(),
                 auth,
             },
@@ -164,6 +166,7 @@ async fn handle(
             "{{\"isValid\":true,\"pad\":\"{}\"}}",
             "a".repeat(70_000)
         )),
+        Mode::Json(body) => Response::new(body.to_owned()),
         Mode::NotJson => Response::new("<html>not json</html>".to_owned()),
         Mode::Status(code) => Response::builder()
             .status(code)
@@ -269,11 +272,15 @@ fn cdp_jwt_fields_and_signature() {
     let (secret, public) = cdp_key();
     let jwt = Jwt::new(KEY_ID, &secret).unwrap();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let token = jwt.sign(
-        "POST",
-        "https://api.example.test:8443/platform/v2/x402/verify?x=1",
-        now,
-    );
+    let token = jwt
+        .sign(
+            "POST",
+            &"https://api.example.test:8443/platform/v2/x402/verify?x=1"
+                .parse()
+                .unwrap(),
+            now,
+        )
+        .unwrap();
 
     let header = part(&token, 0);
     assert_eq!(header["alg"], "EdDSA");
@@ -301,11 +308,15 @@ fn cdp_jwt_fields_and_signature() {
     tampered.push('x');
     assert!(public.verify(tampered.as_bytes(), &sig).is_err());
 
-    let again = jwt.sign(
-        "POST",
-        "https://api.example.test/platform/v2/x402/verify",
-        now,
-    );
+    let again = jwt
+        .sign(
+            "POST",
+            &"https://api.example.test/platform/v2/x402/verify"
+                .parse()
+                .unwrap(),
+            now,
+        )
+        .unwrap();
     assert_ne!(part(&again, 0)["nonce"], header["nonce"]);
 }
 
@@ -476,7 +487,7 @@ async fn credentials_never_in_error_text() {
         url: f.url(),
         auth: auth.clone(),
     };
-    let fac = Facilitator::new(&cfg, f.roots.clone()).unwrap();
+    let fac = Facilitator::new(cfg.clone(), f.roots.clone()).unwrap();
     let jwt = Jwt::new(KEY_ID, &secret).unwrap();
 
     let err = fac
@@ -494,7 +505,7 @@ async fn credentials_never_in_error_text() {
         format!(
             "{:?}",
             Facilitator::new(
-                &FacilitatorConfig {
+                FacilitatorConfig {
                     url: "http://x".into(),
                     auth: auth.clone()
                 },
@@ -532,6 +543,157 @@ fn https_only() {
             url: url.to_owned(),
             auth: FacilitatorAuth::None,
         };
-        assert!(Facilitator::new(&cfg, roots.clone()).is_err(), "{url}");
+        assert!(Facilitator::new(cfg, roots.clone()).is_err(), "{url}");
     }
+}
+
+/// Regression caught: the connector has no bound of its own. hyper-util can finish a connect in
+/// the background after the call that wanted it has given up and released its permit, so a
+/// facilitator that accepts TCP and stalls the TLS handshake piles up tasks and sockets. The
+/// verify timeout here is 30s, so only the connect bound can end this call quickly and close
+/// the socket.
+#[tokio::test]
+async fn stalled_tls_handshake_is_bounded_and_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (open2, accepted2) = (open.clone(), accepted.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            accepted2.fetch_add(1, Ordering::SeqCst);
+            open2.fetch_add(1, Ordering::SeqCst);
+            let open = open2.clone();
+            tokio::spawn(async move {
+                // Never answers the ClientHello; ends only when the client closes.
+                let mut buf = [0u8; 4096];
+                while matches!(tcp.read(&mut buf).await, Ok(n) if n > 0) {}
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let fac = Facilitator::new(
+        FacilitatorConfig {
+            url: format!("https://127.0.0.1:{port}"),
+            auth: FacilitatorAuth::None,
+        },
+        RootCertStore::empty(),
+    )
+    .unwrap()
+    .with_timeouts(Duration::from_secs(30), Duration::from_secs(30))
+    .with_connect_timeout(Duration::from_millis(150));
+    let started = std::time::Instant::now();
+    let err = fac
+        .verify(&client_payment(), &requirements())
+        .await
+        .unwrap_err();
+    assert_eq!(err, FacError::Transport);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(accepted.load(Ordering::SeqCst) >= 1);
+    for _ in 0..50 {
+        if open.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "a connect task outlived its bound: {} sockets open",
+        open.load(Ordering::SeqCst)
+    );
+}
+
+/// Regression caught: the TLS certificate is not verified (a no-verify verifier or a bad root
+/// store is accepted), so a man in the middle could answer verify and settle.
+#[tokio::test]
+async fn untrusted_certificate_rejected() {
+    let f = fake(Mode::Ok).await;
+    let fac = Facilitator::new(
+        FacilitatorConfig {
+            url: f.url(),
+            auth: FacilitatorAuth::None,
+        },
+        RootCertStore::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        fac.verify(&client_payment(), &requirements())
+            .await
+            .unwrap_err(),
+        FacError::Transport
+    );
+    assert!(
+        f.seen().is_empty(),
+        "no request may be sent over an unverified connection"
+    );
+}
+
+/// Regression caught: a malformed CDP secret is accepted at startup and fails (or signs with the
+/// wrong key) on the first paid request. The format is base64 of 64 bytes, seed then public key.
+#[test]
+fn bad_cdp_secrets_rejected() {
+    let (good, _) = cdp_key();
+    assert!(Jwt::new(KEY_ID, &good).is_ok());
+    let raw = STANDARD.decode(&good).unwrap();
+    let mut corrupted = raw.clone();
+    corrupted[40] ^= 1;
+    for (name, secret) in [
+        ("not base64", "not base64 !!".to_owned()),
+        ("10 bytes", STANDARD.encode([7u8; 10])),
+        ("seed only", STANDARD.encode(&raw[..32])),
+        (
+            "public half does not match seed",
+            STANDARD.encode(corrupted),
+        ),
+    ] {
+        assert!(Jwt::new(KEY_ID, &secret).is_err(), "{name}");
+    }
+    assert!(Jwt::new("", &good).is_err());
+}
+
+/// Regression caught: sign silently falls back to a `POST /` target when the URL has no host.
+#[test]
+fn sign_without_host_is_error() {
+    let (secret, _) = cdp_key();
+    let jwt = Jwt::new(KEY_ID, &secret).unwrap();
+    let uri: http::Uri = "/just/a/path".parse().unwrap();
+    assert!(jwt.sign("POST", &uri, SystemTime::now()).is_err());
+}
+
+/// Regression caught: a facilitator's negative answer (isValid false, or a failed settle that
+/// omits `transaction` and `network`) is treated as a facilitator fault instead of reaching the
+/// caller with its reason.
+#[tokio::test]
+async fn negative_answers_reach_the_caller() {
+    let f = fake(Mode::Json(
+        r#"{"isValid":false,"invalidReason":"insufficient_funds"}"#,
+    ))
+    .await;
+    let v = f
+        .facilitator(FacilitatorAuth::None)
+        .verify(&client_payment(), &requirements())
+        .await
+        .unwrap();
+    assert!(!v.is_valid);
+    assert_eq!(v.invalid_reason.as_deref(), Some("insufficient_funds"));
+
+    let f = fake(Mode::Json(
+        r#"{"success":false,"errorReason":"nonce_already_used"}"#,
+    ))
+    .await;
+    let s = f
+        .facilitator(FacilitatorAuth::None)
+        .settle(&client_payment(), &requirements())
+        .await
+        .unwrap();
+    assert!(!s.success);
+    assert_eq!(s.error_reason.as_deref(), Some("nonce_already_used"));
 }
