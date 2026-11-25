@@ -1,7 +1,9 @@
 use crate::{Account, AcmeError, Challenge, Challenges, cert_info};
 use instant_acme::{
-    AuthorizationStatus, ChallengeType, Identifier, NewOrder, OrderStatus, RetryPolicy,
+    AuthorizationStatus, CertificateIdentifier, ChallengeType, Identifier, NewOrder, OrderStatus,
+    RetryPolicy,
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::time::Duration;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -59,15 +61,40 @@ pub async fn issue(
     challenge: Challenge,
     responder: &dyn Challenges,
 ) -> Result<Issued, AcmeError> {
+    issue_replacing(account, names, challenge, responder, None).await
+}
+
+/// The ARI identifier (RFC 9773) of the leaf of `chain_pem`.
+fn cert_id(chain_pem: &str) -> Result<CertificateIdentifier<'static>, AcmeError> {
+    let leaf = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .next()
+        .ok_or(AcmeError::Certificate("the chain holds no certificate"))?
+        .map_err(|_| AcmeError::Certificate("the chain is not valid PEM"))?;
+    CertificateIdentifier::try_from(&leaf)
+        .map(CertificateIdentifier::into_owned)
+        .map_err(|_| AcmeError::Certificate("the leaf has no ARI identifier"))
+}
+
+/// Like `issue`, and when `replaces` holds the chain of the certificate this order renews,
+/// tell the CA so (the ARI `replaces` field). Only pass a chain this account was issued.
+pub async fn issue_replacing(
+    account: &Account,
+    names: &[String],
+    challenge: Challenge,
+    responder: &dyn Challenges,
+    replaces: Option<&str>,
+) -> Result<Issued, AcmeError> {
+    let replaces = replaces.map(cert_id).transpose()?;
     let wanted = match challenge {
         Challenge::Http01 => ChallengeType::Http01,
         Challenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
     };
     let identifiers: Vec<Identifier> = names.iter().map(|n| Identifier::Dns(n.clone())).collect();
-    let mut order = account
-        .inner()
-        .new_order(&NewOrder::new(&identifiers))
-        .await?;
+    let mut new_order = NewOrder::new(&identifiers);
+    if let Some(id) = replaces {
+        new_order = new_order.replaces(id);
+    }
+    let mut order = account.inner().new_order(&new_order).await?;
     let mut cleanup = Cleanup {
         responder,
         published: Vec::new(),
@@ -122,6 +149,31 @@ pub async fn issue(
         chain_pem,
         key_pem,
         not_after: info.not_after,
+    })
+}
+
+/// The CA's suggested renewal window (ARI) for a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalWindow {
+    pub start: OffsetDateTime,
+    pub end: OffsetDateTime,
+    pub explanation_url: Option<String>,
+}
+
+/// Ask the account's CA for the renewal window of the leaf of `chain_pem`. A CA without
+/// ARI answers with `AcmeError::Protocol`.
+pub async fn renewal_info(account: &Account, chain_pem: &str) -> Result<RenewalWindow, AcmeError> {
+    let id = cert_id(chain_pem)?;
+    let (info, _retry_after) = account.inner().renewal_info(&id).await?;
+    if info.suggested_window.end <= info.suggested_window.start {
+        return Err(AcmeError::Protocol(
+            "the renewal window ends before it starts",
+        ));
+    }
+    Ok(RenewalWindow {
+        start: info.suggested_window.start,
+        end: info.suggested_window.end,
+        explanation_url: info.explanation_url,
     })
 }
 

@@ -4,7 +4,7 @@ use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::Shared;
 use crate::dispatch::{Transport, handle_conn};
-use crate::runtime::ReloadHandle;
+use crate::runtime::{AcmeControl, ReloadHandle};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
@@ -235,34 +235,30 @@ async fn handshake(
 }
 
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
-/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]`. On
-/// Unix, SIGHUP reloads the config file and the certificate store; the outcome goes to
-/// stderr.
+/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]` (or
+/// `[acme] store`). On Unix, SIGHUP reloads the config file and the certificate store; the
+/// outcome goes to stderr.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     // Installed first, so a SIGHUP never takes its default action (exit) once serving.
     let hangups = hangups()?;
-    let resolver = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
-        Some(cert_resolver(loaded)?)
-    } else {
-        None
-    };
-    let tls = resolver.clone().map(anvil_tls::server_config);
-    let mut listeners = Vec::new();
+    let mut sockets = Vec::new();
     for l in &loaded.config.listeners {
         for addr in &l.bind {
             let socket = TcpListener::bind(addr.as_str())
                 .await
                 .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
-            eprintln!("anvil: listener {:?} on {}", l.name, socket.local_addr()?);
-            listeners.push(ListenerSpec {
-                name: l.name.clone(),
-                socket,
-                tls: l.tls.is_some().then(|| tls.clone()).flatten(),
-                http01: None,
-            });
+            sockets.push((l.name.clone(), socket));
         }
     }
-    let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
+    let mut bound = Vec::new();
+    for (name, socket) in &sockets {
+        bound.push((name.clone(), socket.local_addr()?));
+    }
+    let Prepared { reload, listeners } = prepare(loaded, policy, sockets)?;
+    // Announced once the certificates have loaded, so the store's warnings come first.
+    for (name, addr) in bound {
+        eprintln!("anvil: listener {name:?} on {addr}");
+    }
     let reloads = reload_signals(reload.clone(), hangups);
     let log = AccessLog::new(Box::new(io::stdout()));
     let result = tokio::select! {
@@ -277,6 +273,126 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         eprintln!("anvil: access log not fully written at shutdown");
     }
     result
+}
+
+/// Listeners ready to `serve`, and the handle that reloads them.
+pub struct Prepared {
+    pub reload: ReloadHandle,
+    pub listeners: Vec<ListenerSpec>,
+}
+
+/// Everything `run` does between binding and serving, for sockets already bound (each with
+/// its listener's name): the certificate store and resolver, the reload handle and, with
+/// `[acme]`, the challenge answers on every listener and the order scheduler. The
+/// scheduler starts once its account is loaded (retried in the background, so a CA outage
+/// never stops serving); it gets the certificate plan now and after every reload, and each
+/// certificate it writes is swapped into the live resolver. Needs a tokio runtime.
+pub fn prepare(
+    loaded: &LoadedConfig,
+    policy: Policy,
+    sockets: Vec<(String, TcpListener)>,
+) -> io::Result<Prepared> {
+    let acme = loaded.config.acme.as_ref().map(acme_settings);
+    // Opened (created mode 700 if absent) before the resolver loads `<store>/certs`.
+    let store = match &acme {
+        Some(s) => Some(
+            anvil_acme::store::ManagedStore::open(&s.store)
+                .map_err(|e| io::Error::other(format!("acme store: {e}")))?,
+        ),
+        None => None,
+    };
+    let resolver = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
+        Some(cert_resolver(loaded)?)
+    } else {
+        None
+    };
+    let challenges = acme.as_ref().map(|_| Arc::new(AcmeChallenges::new()));
+    if let (Some(r), Some(c)) = (&resolver, &challenges) {
+        r.set_alpn_source(c.clone());
+    }
+    let tls = resolver.clone().map(anvil_tls::server_config);
+    let listeners = sockets
+        .into_iter()
+        .map(|(name, socket)| {
+            let is_tls = loaded
+                .config
+                .listeners
+                .iter()
+                .any(|l| l.name == name && l.tls.is_some());
+            ListenerSpec {
+                tls: is_tls.then(|| tls.clone()).flatten(),
+                http01: match (&acme, &challenges) {
+                    (Some(s), Some(c)) => Some(Http01 {
+                        challenges: c.clone(),
+                        port: s.http_port,
+                    }),
+                    _ => None,
+                },
+                name,
+                socket,
+            }
+        })
+        .collect();
+    let plan = crate::runtime::cert_requests(&policy);
+    let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
+    if let (Some(settings), Some(store), Some(challenges)) = (acme, store, challenges) {
+        let control = Arc::new(AcmeControl::default());
+        control.set_plan(plan);
+        reload.attach_acme(control.clone());
+        start_acme(settings, store, challenges, control, reload.clone())?;
+    }
+    Ok(Prepared { reload, listeners })
+}
+
+/// `[acme]` as the scheduler takes it.
+fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeSettings {
+    anvil_acme::AcmeSettings {
+        email: a.email.clone(),
+        ca: a.ca.clone(),
+        staging_ca: a.staging_ca.clone(),
+        store: a.store.clone(),
+        ca_roots_file: a.ca_roots_file.clone(),
+        http_port: a.http_port,
+        tls_port: a.tls_port,
+        orders_per_hour: a.orders_per_hour,
+        concurrent_orders: a.concurrent_orders,
+        per_domain_per_week: a.per_domain_per_week,
+        alert_days: a.alert_days,
+    }
+}
+
+/// Loads (or registers) the account in the background, retrying with backoff, then starts
+/// the scheduler and hands it to `control`.
+fn start_acme(
+    settings: anvil_acme::AcmeSettings,
+    store: anvil_acme::store::ManagedStore,
+    challenges: Arc<AcmeChallenges>,
+    control: Arc<AcmeControl>,
+    reload: ReloadHandle,
+) -> io::Result<()> {
+    let roots = anvil_acme::roots_with_extra(settings.ca_roots_file.as_deref())
+        .map_err(|e| io::Error::other(format!("acme: {e}")))?;
+    tokio::spawn(async move {
+        let url = settings.directory_url();
+        let mut wait = Duration::from_secs(60);
+        let account = loop {
+            match anvil_acme::account::load_or_create(&store, &url, &settings.email, &roots).await {
+                Ok(a) => break a,
+                Err(e) => {
+                    eprintln!(
+                        "anvil: acme account at {url}: {e}; retrying in {}s",
+                        wait.as_secs()
+                    );
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(3600));
+                }
+            }
+        };
+        let handle =
+            anvil_acme::Scheduler::spawn(settings, store, account, challenges, reload.on_issued());
+        control.attach(handle);
+    });
+    Ok(())
 }
 
 /// The SIGHUP stream.

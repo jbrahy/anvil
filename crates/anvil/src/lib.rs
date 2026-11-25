@@ -15,4 +15,4 @@ mod server;
 pub use access_log::AccessLog;
 pub use acme_challenges::AcmeChallenges;
 pub use runtime::{ReloadHandle, reload_on};
-pub use server::{Http01, ListenerSpec, run, serve, spawn_conn};
+pub use server::{Http01, ListenerSpec, Prepared, prepare, run, serve, spawn_conn};

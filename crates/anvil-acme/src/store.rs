@@ -361,6 +361,27 @@ impl ManagedStore {
         fsync_dir(&vdir)
     }
 
+    /// Replace the `meta.toml` of the version `certs/<dir_name>` points at, atomically (a
+    /// temporary dot-file, fsync, rename). The pair is untouched and no version is added, so
+    /// recording a failure or an ARI window never prunes the previous pair. The directory
+    /// must already have a `meta.toml`.
+    pub fn update_meta(&self, dir_name: &str, meta: &Meta) -> Result<(), StoreError> {
+        check_name(dir_name)?;
+        let text = toml::to_string_pretty(meta).map_err(|e| StoreError::Meta {
+            name: dir_name.to_string(),
+            reason: e.to_string(),
+        })?;
+        let dir = std::fs::canonicalize(self.certs_dir().join(dir_name))
+            .map_err(io_err(&self.certs_dir().join(dir_name)))?;
+        let dest = dir.join(META);
+        std::fs::metadata(&dest).map_err(io_err(&dest))?;
+        let tmp = dir.join(".meta.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        write_new(&tmp, text.as_bytes(), 0o644)?;
+        std::fs::rename(&tmp, &dest).map_err(io_err(&dest))?;
+        fsync_dir(&dir)
+    }
+
     /// The certificate's metadata, or `None` when the directory has no `meta.toml`
     /// (such a directory is served but never renewed).
     pub fn read_meta(&self, dir_name: &str) -> Result<Option<Meta>, StoreError> {

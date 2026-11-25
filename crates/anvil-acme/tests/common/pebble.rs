@@ -250,6 +250,47 @@ impl Pebble {
         self.tls.take().expect("tls listener already taken")
     }
 
+    /// One request to Pebble's management interface; returns the whole response.
+    async fn management(&self, request: &[u8]) -> String {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(self.api_roots())
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.mgmt_port))
+            .await
+            .unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(request).await.unwrap();
+        let mut body = Vec::new();
+        let _ = tls.read_to_end(&mut body).await;
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    /// Make Pebble's ARI answer for the leaf of `chain_pem` the window `start`..`end`
+    /// (RFC 3339).
+    pub async fn set_renewal_window(&self, chain_pem: &str, start: &str, end: &str) {
+        let ari = serde_json::json!({ "suggestedWindow": { "start": start, "end": end } });
+        let body = serde_json::json!({
+            "Certificate": chain_pem,
+            "ARIResponse": ari.to_string(),
+        })
+        .to_string();
+        let req = format!(
+            "POST /set-renewal-info/ HTTP/1.0\r\nHost: localhost\r\nUser-Agent: anvil-tests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = self.management(req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.0 200"),
+            "set-renewal-info: {resp:?}"
+        );
+    }
+
     /// Pebble's issuing root (the one that signs the chains it hands out), from its
     /// management interface.
     pub async fn issuing_root(&self) -> RootCertStore {

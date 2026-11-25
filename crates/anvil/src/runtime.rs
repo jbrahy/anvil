@@ -14,7 +14,7 @@ use rustls::RootCertStore;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -111,10 +111,63 @@ fn listener_keys(listeners: &[Listener]) -> Vec<ListenerKey> {
         .collect()
 }
 
+/// The certificate plan as the ACME scheduler takes it.
+pub(crate) fn cert_requests(policy: &Policy) -> Vec<anvil_acme::CertRequest> {
+    anvil_policy::cert_names(policy)
+        .certs
+        .into_iter()
+        .map(|c| anvil_acme::CertRequest {
+            dir: c.dir,
+            names: c.names,
+            challenges: c
+                .challenges
+                .into_iter()
+                .map(|ch| match ch {
+                    anvil_policy::Challenge::TlsAlpn01 => anvil_acme::Challenge::TlsAlpn01,
+                    anvil_policy::Challenge::Http01 => anvil_acme::Challenge::Http01,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The ACME scheduler, once its account is loaded, and the latest plan. A plan set before
+/// the scheduler exists is handed to it when it starts.
+#[derive(Default)]
+pub(crate) struct AcmeControl {
+    slot: Mutex<(
+        Option<anvil_acme::SchedulerHandle>,
+        Vec<anvil_acme::CertRequest>,
+    )>,
+}
+
+impl AcmeControl {
+    pub(crate) fn set_plan(&self, plan: Vec<anvil_acme::CertRequest>) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = &slot.0 {
+            h.set_plan(plan.clone());
+        }
+        slot.1 = plan;
+    }
+
+    pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        handle.set_plan(slot.1.clone());
+        slot.0 = Some(handle);
+    }
+}
+
 struct Inner {
     path: PathBuf,
     listeners: Vec<ListenerKey>,
     limits: Limits,
+    /// `[acme]` as started; changing it takes a restart.
+    acme_config: Option<anvil_config::schema::Acme>,
+    /// The running ACME scheduler, fed a new plan on every reload.
+    acme: OnceLock<Arc<AcmeControl>>,
+    /// Where the live certificates load from, and the default certificate, as of the last
+    /// successful start or reload.
+    certs: Mutex<Option<(PathBuf, Option<String>)>>,
     runtime: Arc<ArcSwap<Runtime>>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
     resolver: Option<Arc<SniResolver>>,
@@ -122,7 +175,8 @@ struct Inner {
     facilitator_roots: Option<RootCertStore>,
     /// Facilitator calls in flight, across every snapshot: a reload never adds a second cap.
     facilitator_permits: Arc<Semaphore>,
-    /// One reload at a time.
+    /// One reload at a time; also held by `certs_written`, so a certificate store loaded
+    /// before a write is never swapped in after the store loaded after it.
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -166,11 +220,18 @@ impl ReloadHandle {
         let limits = policy.limits().clone();
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
         let runtime = Runtime::new(policy, facilitator_roots.as_ref(), &facilitator_permits)?;
+        let certs = loaded
+            .config
+            .cert_store()
+            .map(|(dir, default)| (dir, default.map(str::to_owned)));
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
                 listeners: listener_keys(&loaded.config.listeners),
                 limits,
+                acme_config: loaded.config.acme.clone(),
+                acme: OnceLock::new(),
+                certs: Mutex::new(certs),
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 resolver,
                 facilitator_roots,
@@ -186,6 +247,64 @@ impl ReloadHandle {
 
     pub(crate) fn limits(&self) -> &Limits {
         &self.inner.limits
+    }
+
+    /// Feed `control` the plan on every successful reload.
+    pub(crate) fn attach_acme(&self, control: Arc<AcmeControl>) {
+        let _ = self.inner.acme.set(control);
+    }
+
+    /// `certs_written` for the scheduler's `on_issued`. Holds the handle weakly, so the
+    /// scheduler (owned through the handle) does not keep it alive.
+    pub(crate) fn on_issued(&self) -> anvil_acme::scheduler::OnIssued {
+        let weak = Arc::downgrade(&self.inner);
+        Box::new(move |dir: &str| {
+            if let Some(inner) = weak.upgrade() {
+                ReloadHandle { inner }.certs_written(dir);
+            }
+        })
+    }
+
+    /// The ACME scheduler wrote certificate directory `dir`: reload the live certificates.
+    /// When the store does not load, or `dir` itself does not, the running certificates
+    /// stay and the reason goes to stderr. Blocks (call it off the async workers); runs
+    /// under the reload lock.
+    #[doc(hidden)]
+    pub fn certs_written(&self, dir: &str) {
+        let _one = self.inner.lock.blocking_lock();
+        let Some(resolver) = &self.inner.resolver else {
+            return;
+        };
+        let source = self
+            .inner
+            .certs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some((path, default)) = source else {
+            return;
+        };
+        match CertStore::load(&path, default.as_deref()) {
+            Err(e) => eprintln!(
+                "anvil: certificate {dir} written but not loaded, keeping the running certificates: {e}"
+            ),
+            Ok((store, skipped)) => {
+                if let Some(e) = skipped
+                    .iter()
+                    .find(|e| e.dir.file_name().is_some_and(|n| n == dir))
+                {
+                    eprintln!(
+                        "anvil: certificate {dir} written but not loaded, keeping the running certificates: {}",
+                        e.reason
+                    );
+                    return;
+                }
+                for e in skipped {
+                    eprintln!("anvil: warning: skipped {e}");
+                }
+                resolver.swap(store);
+            }
+        }
     }
 
     /// Loads and compiles the config file and loads the certificate store. Any error keeps
@@ -212,8 +331,13 @@ impl ReloadHandle {
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;
         // Everything fallible is done; commit both halves.
+        let (store, source) = store;
         if let (Some(resolver), Some(store)) = (&self.inner.resolver, store) {
             resolver.swap(store);
+        }
+        *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
+        if let Some(acme) = self.inner.acme.get() {
+            acme.set_plan(cert_requests(&runtime.policy));
         }
         self.inner.runtime.store(runtime);
         Ok(())
@@ -221,8 +345,18 @@ impl ReloadHandle {
 }
 
 impl Inner {
-    /// Every fallible step of a reload, collecting all errors.
-    fn prepare(&self) -> Result<(Policy, Option<CertStore>), Vec<String>> {
+    /// Every fallible step of a reload, collecting all errors. Returns the policy, the
+    /// loaded certificate store, and where it was loaded from.
+    #[allow(clippy::type_complexity)]
+    fn prepare(
+        &self,
+    ) -> Result<
+        (
+            Policy,
+            (Option<CertStore>, Option<(PathBuf, Option<String>)>),
+        ),
+        Vec<String>,
+    > {
         let text = |d: Vec<anvil_config::Diagnostic>| -> Vec<String> {
             d.iter().map(ToString::to_string).collect()
         };
@@ -237,6 +371,13 @@ impl Inner {
         if loaded.config.global.limits != self.limits {
             errors.push("[global.limits] changed; a limits change takes a restart".to_string());
         }
+        if loaded.config.acme != self.acme_config {
+            errors.push("[acme] changed; an [acme] change takes a restart".to_string());
+        }
+        let source = loaded
+            .config
+            .cert_store()
+            .map(|(dir, default)| (dir, default.map(str::to_owned)));
         let policy = Policy::compile(&loaded).map_err(text);
         let store = match &self.resolver {
             None => None,
@@ -267,7 +408,7 @@ impl Inner {
             }
         };
         if errors.is_empty() {
-            Ok((policy, store))
+            Ok((policy, (store, source)))
         } else {
             Err(errors)
         }

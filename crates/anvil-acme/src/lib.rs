@@ -8,14 +8,17 @@ pub mod account;
 mod cert;
 mod error;
 mod http;
+pub mod limits;
 pub mod order;
+pub mod scheduler;
 pub mod store;
 
 pub use account::Account;
 pub use cert::{CertInfo, cert_info};
 pub use error::AcmeError;
 pub use http::{roots_with_extra, system_roots};
-pub use order::Issued;
+pub use order::{Issued, RenewalWindow};
+pub use scheduler::{Scheduler, SchedulerHandle};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -72,4 +75,25 @@ pub struct AcmeSettings {
     pub concurrent_orders: u32,
     pub per_domain_per_week: u32,
     pub alert_days: u32,
+}
+
+impl AcmeSettings {
+    /// The production CA's directory URL.
+    pub fn directory_url(&self) -> String {
+        match self.ca.as_str() {
+            "letsencrypt" => instant_acme::LetsEncrypt::Production.url().to_string(),
+            "letsencrypt-staging" => instant_acme::LetsEncrypt::Staging.url().to_string(),
+            url => url.to_string(),
+        }
+    }
+
+    /// The staging CA used for staging-first retries: `staging_ca`, else Let's Encrypt's
+    /// staging directory when `ca = "letsencrypt"`, else none.
+    pub fn staging_url(&self) -> Option<String> {
+        match (&self.staging_ca, self.ca.as_str()) {
+            (Some(url), _) => Some(url.clone()),
+            (None, "letsencrypt") => Some(instant_acme::LetsEncrypt::Staging.url().to_string()),
+            (None, _) => None,
+        }
+    }
 }
