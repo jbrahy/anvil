@@ -135,7 +135,9 @@ What does not count:
 - Only listeners with `tls = "auto"` count. Cleartext listeners earn nothing.
 - Only positive positions count: a rule's own `match`, and inside `all` and `any`. A host inside
   `not` never earns a certificate.
-- A rule whose actions are all `deny` does not earn one. `respond`, `redirect`, `proxy` and the rest do.
+- A rule earns a certificate only when it routes the request: its first terminal action is
+  `site`, `proxy`, `redirect` or `respond`. A rule whose terminal action is `deny`, or that has
+  no terminal action at all (only `set_header` and the like), earns none.
 - Rules with no `host` matcher contribute nothing.
 - IP literals (`192.0.2.1`, `[::1]`), names containing `_`, and names with no dot are skipped and
   reported as "cannot be issued" with the reason.
@@ -148,8 +150,18 @@ directory is named for the name (a `*.` would be written `_wildcard.`). `anvil v
 `anvil validate -v` lists each name with its challenges or its reason. `anvil explain` prints
 `certificate:` with the store directory (`managed`), `(served from store)` or `none`.
 
+`anvil validate` also warns on stderr (it still succeeds):
+
+- when `ca` is Let's Encrypt (production or staging, by keyword or URL) and a planned name's
+  suffix is not in the Public Suffix List (`.internal`, `.lan`, `.local`, `.test` and the like):
+  Let's Encrypt refuses such names;
+- with `-v`, for each managed certificate in the store holding a name anvil cannot renew in 2a
+  (see "Certificates anvil cannot renew" below). It only reads the store.
+
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
-served from the store.
+served from the store until it expires, and stays there after that: anvil never deletes it. An
+expired certificate is served only for a name no unexpired certificate covers. Remove its
+directory to stop serving it.
 
 ### How a name is proven
 
@@ -164,8 +176,8 @@ When no challenge applies, the name is reported as "cannot be issued" and the re
 
 When a challenge fails, the next one is tried at once, in the same round. A failure that says the
 CA (or the way to it) is not taking orders ends the round instead, because another challenge would
-fail the same way: a `rateLimited` problem or a bare HTTP 429, any 5xx, a transport failure, and a
-timeout. The name then backs off. When the CA sent a `Retry-After`, the next attempt waits at
+fail the same way: a `rateLimited` problem or a bare HTTP 429, any 5xx, a transport failure, a
+timeout, and an internal error (an order task that stopped before it finished). The name then backs off. When the CA sent a `Retry-After`, the next attempt waits at
 least that long, capped at 7 days, and never less than the backoff below.
 
 ### `[acme]` fields
@@ -176,7 +188,7 @@ All fields are checked by `anvil validate` and `anvil run`. Unknown fields are a
 |---|---|---|
 | `email` | required | Account contact; must contain `@`. |
 | `ca` | `"letsencrypt"` | `"letsencrypt"`, `"letsencrypt-staging"`, or an `https://` directory URL. |
-| `staging_ca` | Let's Encrypt staging when `ca = "letsencrypt"`, else none | An `https://` directory URL. Used for the staging-first retry. |
+| `staging_ca` | Let's Encrypt staging when `ca` is Let's Encrypt production (`"letsencrypt"` or its directory URL written out), else none | An `https://` directory URL. Used for the staging-first retry. |
 | `store` | required | The store directory. Replaces `[tls] cert_dir`: setting both is a config error. |
 | `ca_roots_file` | none | PEM file of extra trust roots for the CA's HTTPS (the system roots stay trusted). Must exist and hold a certificate. |
 | `http_port` | `80` | 1 to 65535. A cleartext listener bound to this port makes HTTP-01 available and answers it. |
@@ -192,16 +204,22 @@ own listener ports the CA reaches. They do not open a port.
 ### Limits
 
 - **Orders per hour.** Every order sent to a CA counts, a failed one and a fall-through to the
-  next challenge included. This is a rolling hour, not a refilling rate.
-- **Per registered domain per week.** Only issuances count. A slot is held while an order runs
-  and is given back unless the order issued a production certificate (a failed order, and a
-  staging order, spend nothing). At start the counts are rebuilt from the certificates in the
-  store issued in the last 7 days, so a restart does not forget them. A name over its domain's cap
-  waits for the next week's room, and one `skipped` line is logged when it starts waiting.
+  next challenge included. This is a rolling hour, not a refilling rate. Retries (orders for a
+  certificate whose last round failed) may spend at most half of it (at least one an hour).
+- **Per registered domain per week.** Only new certificates count. A renewal for the same names
+  as the certificate it replaces neither checks nor spends the cap (the hourly cap still
+  applies); a renewal that drops names counts as new. A slot is held while an order runs and is
+  given back unless the order issued a production certificate (a failed order, and a staging
+  order, spend nothing). At start the counts are rebuilt from the certificates in the store
+  issued in the last 7 days, except those `meta.toml` records as same-names renewals
+  (`renewal = true`), so a restart does not forget them. A name over its domain's cap waits for
+  the next week's room, and one `skipped` line is logged when it starts waiting.
 - **Concurrent orders.** At most `concurrent_orders` run at once, and no two orders ever share a
   name.
 
-A name held back by the hourly or concurrent limit simply waits its turn (no log line).
+A name held back by the hourly or concurrent limit simply waits its turn (no log line). Due work
+starts in this order: renewals, soonest expiry first; then names never ordered; then retries. A
+failing name therefore never holds up a healthy one.
 
 ### Backoff, giving up and staging-first
 
@@ -212,17 +230,21 @@ in `scheduler-state.json`, so a restart keeps them.
 - **Give-up.** A certificate that has failed continuously for 30 days is given up: an
   `acme_given_up` line is logged (`cert`, `names`, `failing_since`) and it is not ordered again.
   A reload (SIGHUP) retries it. A restart keeps it given up.
-- **Staging-first.** From the third consecutive failed round, a round starts against the staging
-  CA (`staging_ca`, or Let's Encrypt staging when `ca = "letsencrypt"`; none for other CAs, which
-  skips this). Staging certificates are never installed. A staging order that passes logs
-  `"result":"issued"` with `"ca":"staging"` and `next_attempt` set to now, and the production order
-  follows at once, using the challenge that passed on staging. A staging failure counts as the
-  round's failure.
+- **Staging-first.** After three failed production orders for a certificate (each challenge
+  tried counts, so this can be inside the second round), the next attempt starts against the
+  staging CA (`staging_ca`, or Let's Encrypt staging when `ca` is Let's Encrypt production; none
+  for other CAs, which skips this), and so does every attempt after it until a production
+  certificate is issued. Staging certificates are never installed. A staging order that passes
+  logs `"result":"issued"` with `"ca":"staging"` and `next_attempt` set to now, and the production
+  order follows at once, using the challenge that passed on staging. A staging failure counts as
+  the round's failure. The count survives a restart (in `scheduler-state.json`).
 
 Renewal happens inside the CA's ACME Renewal Information window (checked daily, a point in the
 window fixed per certificate), or at two thirds of the certificate's life when the CA gives no
-window. The renewal's first order tells the CA which certificate it replaces, when the same
-account issued it.
+window. A window that opens after the certificate expires, or that has already closed when it is
+fetched for a certificate issued less than a day ago, is a CA error and is ignored (two thirds of
+the lifetime applies). The renewal's first order tells the CA which certificate it replaces, when
+the same account issued it.
 
 ### The store
 
@@ -238,11 +260,30 @@ account issued it.
 numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
 the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
-the mode (`chmod 700`). A key group or other can read is not loaded.
+the mode (`chmod 700`). A key group or other can read is not loaded: that directory is skipped
+with a warning on stderr and the rest load, except that the `default_cert` failing this way
+stops startup (and fails a reload).
+
+When several certificates cover a name, the one served is an unexpired one with the latest
+expiry (an exact name before a wildcard), so a freshly issued certificate wins over an older
+imported or hand-made one regardless of directory names.
 
 Only certificates anvil manages are renewed: every directory with a `meta.toml`. A directory
-without one is served but never renewed. A renewal keeps the stored names that are still in the
-plan; with none left it stops.
+without one is served but never renewed. A directory of a planned name that holds no certificate
+at all (an empty directory, or a link that leads nowhere) counts as absent: the name is issued
+into it, with one warning in the log. A renewal keeps the stored names minus those that left the
+routes; with none left it stops.
+
+#### Certificates anvil cannot renew
+
+A stored certificate can hold a name the routes still serve but 2a cannot issue: a wildcard
+(`*.example.com`, routed by a suffix matcher), or a name routed only by a suffix matcher. Renewing
+without that name would silently drop it, so anvil does not renew such a certificate at all. From
+its renewal point on, a `cannot_renew` line says so once a day (see "Log lines"), and the usual
+expiry alerts follow. Renew it outside anvil (for example keep certbot renewing that lineage) or
+wait for DNS-01 in plan 2b. `anvil import certbot` and `anvil validate -v` warn about such
+certificates. A wildcard whose suffix route is gone has left the routes, and the certificate is
+renewed without it.
 
 `scheduler-state.json` holds the last hour's order times and each failing certificate. A missing
 file is a first start. A corrupt, unreadable or open-mode (group or other can access) file may have
@@ -270,10 +311,17 @@ One `acme_order` line per order outcome, with exactly these keys:
 
 Other lines:
 
-- `cert_expiring`: `cert`, `names`, `not_after`; once per day for each certificate that serves a
-  planned name and is within `alert_days` of expiry.
-- `cert_expired`: the same keys; once when a certificate that serves a planned name has expired.
+- `cert_expiring`: `cert`, `names`, `not_after`; once per day for each managed certificate (any
+  directory with `meta.toml`, its names planned or not) and each other certificate that serves a
+  planned name, within `alert_days` of expiry.
+- `cert_expired`: the same keys; once per certificate (per `not_after`) when it has expired.
+- `cannot_renew`: `ts`, `cert`, `names` (the stored names), `reason` (each name that cannot be
+  issued, with why, `; `-separated), `not_after`; once per day for a certificate past its renewal
+  point that anvil will not renew (see "Certificates anvil cannot renew").
 - `acme_given_up`: see above.
+
+Which alerts were already sent is held in memory only: after a restart each one is sent again at
+the next tick.
 
 Warnings (a store write that failed and is being retried, an unreadable `meta.toml`, an account
 that cannot be loaded) go to the ordinary stderr log. The account is loaded in the background and
@@ -297,15 +345,19 @@ anvil import certbot /etc/letsencrypt --store /var/lib/anvil/acme
 ```
 
 `--store` is the `[acme] store` directory; `--dry-run` reports and writes nothing (not even the
-store directory). Stop anvil's renewals from fighting certbot by turning certbot's renewal off
-once the import is done.
+store directory). Run the import while anvil is stopped: anvil's scheduler writes the same store
+directories, and the certificates are loaded at start. Stop anvil's renewals from fighting
+certbot by turning certbot's renewal off once the import is done, except for lineages anvil
+cannot renew (below).
 
 - Imports every lineage under `live/` (its `fullchain.pem` and `privkey.pem`) into the store under
   certbot's lineage name, with its full set of names. A lineage that is expired, whose key does not
   match, or that is over 1 MiB per file is skipped with a reason. One that is already in the store,
   or whose store certificate expires later, is skipped too, so the import is safe to run again.
 - Imported certificates are renewed like any other, by their set of names (minus names that left
-  the plan).
+  the routes). A lineage holding a wildcard is imported with a `warning:` line: anvil serves it
+  but cannot renew it until DNS-01 (see "Certificates anvil cannot renew"), so leave certbot
+  renewing it.
 - The account (`accounts/` and the `server` and `account` of `renewal/<lineage>.conf`) is imported
   only when its key is ECDSA P-256. certbot's default RSA account keys cannot be used: anvil
   registers a new account and the report says so. An account the store already has for that CA is
