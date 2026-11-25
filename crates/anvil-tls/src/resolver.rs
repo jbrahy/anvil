@@ -7,11 +7,13 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 struct Slot {
     key: Arc<CertifiedKey>,
     names: Arc<[String]>,
+    not_after: SystemTime,
 }
 
 impl Slot {
@@ -19,16 +21,23 @@ impl Slot {
         Slot {
             key: e.key.clone(),
             names: e.dns_names.clone().into(),
+            not_after: e.not_after,
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct Index {
-    exact: HashMap<String, Slot>,
-    /// Keyed by the part after `*.`.
-    wildcard: HashMap<String, Slot>,
+    /// Every certificate claiming a name, latest `not_after` first.
+    exact: HashMap<String, Vec<Slot>>,
+    /// Keyed by the part after `*.`, latest `not_after` first.
+    wildcard: HashMap<String, Vec<Slot>>,
     default: Option<Slot>,
+}
+
+/// The first slot of `slots` (latest first) that has not expired at `now`.
+fn fresh(slots: Option<&Vec<Slot>>, now: SystemTime) -> Option<&Slot> {
+    slots?.iter().find(|s| s.not_after > now)
 }
 
 impl Index {
@@ -41,28 +50,33 @@ impl Index {
                     Some(rest) => (&mut ix.wildcard, rest),
                     None => (&mut ix.exact, n.as_str()),
                 };
-                // Entries are ordered by directory name; the first claim wins.
-                if map.contains_key(key) {
-                    tracing::warn!(name = %n, cert = %e.name, "name already served by another certificate");
-                } else {
-                    map.insert(key.to_string(), slot.clone());
-                }
+                map.entry(key.to_string()).or_default().push(slot.clone());
             }
+        }
+        // Stable: certificates expiring at the same moment keep directory-name order.
+        for slots in ix.exact.values_mut().chain(ix.wildcard.values_mut()) {
+            slots.sort_by_key(|s| std::cmp::Reverse(s.not_after));
         }
         ix.default = store.default_entry().map(|e| Slot::new(e));
         ix
     }
 
-    /// Exact name, then a one-label wildcard, then the default.
+    /// Among the certificates covering `sni`, an unexpired one with the latest `not_after`
+    /// (an exact name before a one-label wildcard); an expired one only when nothing
+    /// unexpired covers it; then the default.
     fn pick(&self, sni: Option<&str>) -> Option<&Slot> {
         if let Some(sni) = sni {
             let sni = sni.to_ascii_lowercase();
             let sni = sni.strip_suffix('.').unwrap_or(&sni);
-            if let Some(s) = self.exact.get(sni) {
-                return Some(s);
-            }
-            if let Some((_, rest)) = sni.split_once('.')
-                && let Some(s) = self.wildcard.get(rest)
+            let exact = self.exact.get(sni);
+            let wildcard = sni
+                .split_once('.')
+                .and_then(|(_, rest)| self.wildcard.get(rest));
+            let now = SystemTime::now();
+            if let Some(s) = fresh(exact, now)
+                .or_else(|| fresh(wildcard, now))
+                .or_else(|| exact.and_then(|v| v.first()))
+                .or_else(|| wildcard.and_then(|v| v.first()))
             {
                 return Some(s);
             }

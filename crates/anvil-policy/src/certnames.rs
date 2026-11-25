@@ -49,6 +49,28 @@ fn name_problem(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a rule's outcome serves the request: its first terminal action (evaluation
+/// stops there) is a site, a proxy, a redirect or a response. A rule that ends in a deny,
+/// or has no terminal action at all, earns no certificate, whatever headers it sets.
+fn serves(actions: &[CompiledAction]) -> bool {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            CompiledAction::Site(_)
+            | CompiledAction::SiteFromMap(_)
+            | CompiledAction::Proxy(_)
+            | CompiledAction::Redirect(..)
+            | CompiledAction::Respond(..) => Some(true),
+            CompiledAction::Deny(_) => Some(false),
+            CompiledAction::SetHeader(..)
+            | CompiledAction::DelHeader(_)
+            | CompiledAction::SetVar(..)
+            | CompiledAction::SetRealIp { .. }
+            | CompiledAction::X402(_) => None,
+        })
+        .unwrap_or(false)
+}
+
 /// The names the rules of every `tls = "auto"` listener ask for, and the wildcard names
 /// (suffix matchers) that need DNS-01.
 fn collect(policy: &Policy) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -56,12 +78,7 @@ fn collect(policy: &Policy) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut suffixes = BTreeSet::new();
     for l in policy.listeners.values().filter(|l| l.tls_auto) {
         for rule in &l.rules {
-            let deny_only = !rule.actions.is_empty()
-                && rule
-                    .actions
-                    .iter()
-                    .all(|a| matches!(a, CompiledAction::Deny(_)));
-            if deny_only {
+            if !serves(&rule.actions) {
                 continue;
             }
             for h in rule.matcher.positive_hosts() {

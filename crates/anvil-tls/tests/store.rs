@@ -168,6 +168,53 @@ fn exact_beats_wildcard() {
     ));
 }
 
+/// A certificate for `sans` valid from the start of 2020 to the start of `until` (a year).
+fn write_cert_until(root: &Path, dir: &str, sans: &[&str], until: i32) {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = sans
+        .iter()
+        .map(|s| SanType::DnsName((*s).try_into().unwrap()))
+        .collect();
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(until, 1, 1);
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let d = root.join(dir);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("fullchain.pem"), cert.pem()).unwrap();
+    let key_path = d.join("privkey.pem");
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    set_mode(&key_path, 0o600);
+}
+
+#[test]
+fn latest_unexpired_certificate_wins() {
+    // Regression caught: the certificate whose directory sorts first answers for a name, so
+    // a freshly issued managed certificate stays hidden behind an older unmanaged one (or an
+    // expired one) until that directory is removed.
+    let t = tempfile::tempdir().unwrap();
+    write_cert_until(t.path(), "a-unmanaged", &["www.example.com"], 2030);
+    write_cert_until(t.path(), "z-managed", &["www.example.com"], 2040);
+    write_cert_until(t.path(), "a-expired", &["x.example.com"], 2021);
+    write_cert_until(t.path(), "z-fresh", &["x.example.com"], 2030);
+    // An expired exact certificate loses to an unexpired wildcard.
+    write_cert_until(t.path(), "a-exact-expired", &["w.wild.example"], 2021);
+    write_cert_until(t.path(), "z-wild", &["*.wild.example"], 2030);
+    // Expired, but nothing else covers the name: it is still served.
+    write_cert_until(t.path(), "only-expired", &["only.example.com"], 2021);
+    let (r, store) = resolver(t.path(), None);
+    let pick = |sni: &str, dir: &str| {
+        assert!(
+            Arc::ptr_eq(&r.select(Some(sni)).unwrap(), &entry(&store, dir).key),
+            "{sni} should be served by {dir}"
+        );
+    };
+    pick("www.example.com", "z-managed");
+    pick("x.example.com", "z-fresh");
+    pick("w.wild.example", "z-wild");
+    pick("only.example.com", "only-expired");
+}
+
 #[test]
 fn wildcard_one_label_only() {
     // Regression caught: a wildcard matches by suffix, so `example.com` or
