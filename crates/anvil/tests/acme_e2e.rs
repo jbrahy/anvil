@@ -82,12 +82,30 @@ async fn served(addr: SocketAddr, sni: &str) -> (Vec<String>, Vec<u8>) {
     (names, leaf.as_ref().to_vec())
 }
 
+/// The leaf for `sni`, or `None` when the handshake fails (no certificate to serve).
+async fn try_served(addr: SocketAddr, sni: &str) -> Option<(Vec<String>, Vec<u8>)> {
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.ok()?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from(sni.to_string()).unwrap(), tcp)
+        .await
+        .ok()?;
+    let _ = tls;
+    Some(served(addr, sni).await)
+}
+
 /// Polls until `sni` is served a certificate for itself, for at most 60 seconds.
 async fn wait_served(addr: SocketAddr, sni: &str) -> Vec<u8> {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
-        let (names, der) = served(addr, sni).await;
-        if names == [sni] {
+        if let Some((names, der)) = try_served(addr, sni).await
+            && names == [sni]
+        {
             return der;
         }
         assert!(
@@ -107,7 +125,14 @@ struct Rig {
     reload: anvil::ReloadHandle,
 }
 
-fn config_text(p: &pebble::Pebble, dir: &Path, http: u16, tls: u16, hosts: &[&str]) -> String {
+fn config_text(
+    p: &pebble::Pebble,
+    dir: &Path,
+    http: u16,
+    tls: u16,
+    hosts: &[&str],
+    default: &str,
+) -> String {
     let roots = dir.join("pebble-api-ca.pem");
     std::fs::write(&roots, &p.api_ca_pem).unwrap();
     let mut rules = String::new();
@@ -127,7 +152,7 @@ http_port = {http}
 tls_port = {tls}
 
 [tls]
-default_cert = "default"
+default_cert = "{default}"
 
 [[listeners]]
 name = "https"
@@ -147,6 +172,12 @@ bind = ["127.0.0.1:{http}"]
 /// Starts anvil's `run` wiring on Pebble's reserved challenge ports with `hosts` routed.
 /// The store holds only an unmanaged default certificate.
 async fn start(hosts: &[&str]) -> Rig {
+    start_with_default(hosts, None).await
+}
+
+/// `default`: the default certificate's directory, `None` for an unmanaged one pre-seeded
+/// as `default` (names `default.invalid`).
+async fn start_with_default(hosts: &[&str], default: Option<&str>) -> Rig {
     let mut p = pebble::Pebble::start();
     let http = p.take_http_listener();
     let tls = p.take_tls_listener();
@@ -157,11 +188,20 @@ async fn start(hosts: &[&str]) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     anvil_acme::store::ManagedStore::open(&store).unwrap();
-    common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    if default.is_none() {
+        common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    }
     let config = dir.path().join("anvil.toml");
     std::fs::write(
         &config,
-        config_text(&p, dir.path(), http_port, tls_port, hosts),
+        config_text(
+            &p,
+            dir.path(),
+            http_port,
+            tls_port,
+            hosts,
+            default.unwrap_or("default"),
+        ),
     )
     .unwrap();
     let loaded = anvil_config::load(&config).unwrap();
@@ -256,4 +296,26 @@ async fn reload_adds_name_and_it_is_issued() {
     // The first name is still served.
     let (names, _) = served(rig.tls_addr, first).await;
     assert_eq!(names, [first]);
+}
+
+/// Regression caught: with `[acme]`, a `default_cert` that anvil has yet to issue makes the
+/// first start fail (the store is empty), or is never picked up as the default once issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planned_default_cert_issued_then_served_as_default() {
+    let name = "main.anvil.test";
+    let rig = start_with_default(&[name], Some(name)).await;
+    wait_served(rig.tls_addr, name).await;
+    // Another SNI falls back to the default, which is now the issued certificate.
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some((names, _)) = try_served(rig.tls_addr, "other.invalid").await {
+            assert_eq!(names, [name]);
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "no default certificate after issuance"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

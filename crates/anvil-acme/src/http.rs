@@ -18,7 +18,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
@@ -139,9 +139,23 @@ impl Connection for Conn {
     }
 }
 
+/// The latest `Retry-After` a CA sent with an error response: when it was seen, and until
+/// when to wait. Shared by an account's HTTP client and the account.
+pub(crate) type RetrySlot = Arc<std::sync::Mutex<Option<(SystemTime, SystemTime)>>>;
+
 pub(crate) struct AcmeHttp {
     client: Client<Connector, BodyWrapper<Bytes>>,
     timeout: Duration,
+    retry: RetrySlot,
+}
+
+/// `Retry-After` as delay-seconds or an HTTP date.
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
+    let value = value.trim();
+    match value.parse::<u64>() {
+        Ok(secs) => now.checked_add(Duration::from_secs(secs)),
+        Err(_) => httpdate::parse_http_date(value).ok(),
+    }
 }
 
 impl AcmeHttp {
@@ -166,7 +180,14 @@ impl AcmeHttp {
         AcmeHttp {
             client: Client::builder(TokioExecutor::new()).build(connector),
             timeout,
+            retry: RetrySlot::default(),
         }
+    }
+
+    /// Record error responses' `Retry-After` into `slot`.
+    pub(crate) fn with_retry_slot(mut self, slot: RetrySlot) -> Self {
+        self.retry = slot;
+        self
     }
 }
 
@@ -188,12 +209,24 @@ impl HttpClient for AcmeHttp {
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
         let fut = self.client.request(req);
         let timeout = self.timeout;
+        let retry = self.retry.clone();
         Box::pin(async move {
             // One deadline covers headers and body, and the body is read here, bounded,
             // so instant-acme only ever sees a fully buffered response.
             let work = async {
                 let rsp = fut.await.map_err(|e| chain(&e))?;
                 let (parts, body) = rsp.into_parts();
+                if parts.status.is_client_error() || parts.status.is_server_error() {
+                    let now = SystemTime::now();
+                    if let Some(until) = parts
+                        .headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| parse_retry_after(v, now))
+                    {
+                        *retry.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, until));
+                    }
+                }
                 let bytes = Limited::new(body, MAX_BODY)
                     .collect()
                     .await
@@ -284,6 +317,34 @@ mod tests {
             .into_bytes()
             .await
             .map_err(instant_acme::Error::Other)
+    }
+
+    /// Regression caught: a CA's `Retry-After` on a refusal is dropped, so a rate-limited
+    /// account retries on its own short backoff and is refused again.
+    #[tokio::test]
+    async fn retry_after_of_an_error_is_recorded() {
+        let (port, roots) = server(|mut tls| async move {
+            let _ = tls
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = tls.shutdown().await;
+        })
+        .await;
+        let slot = RetrySlot::default();
+        let client =
+            AcmeHttp::with_timeout(&roots, Duration::from_secs(5)).with_retry_slot(slot.clone());
+        let req = http::Request::get(format!("https://localhost:{port}/dir"))
+            .body(BodyWrapper::default())
+            .unwrap();
+        let before = SystemTime::now();
+        client.request(req).await.unwrap();
+        let (seen, until) = slot.lock().unwrap().expect("recorded");
+        assert!(seen >= before);
+        let wait = until.duration_since(seen).unwrap();
+        assert_eq!(wait.as_secs(), 120);
+        let date = httpdate::fmt_http_date(before + Duration::from_secs(3600));
+        let parsed = parse_retry_after(&date, before).unwrap();
+        assert!(parsed.duration_since(before).unwrap().as_secs() >= 3599);
     }
 
     #[tokio::test]

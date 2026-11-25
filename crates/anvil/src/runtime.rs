@@ -111,6 +111,37 @@ fn listener_keys(listeners: &[Listener]) -> Vec<ListenerKey> {
         .collect()
 }
 
+/// Loads the certificate store. With `[acme]`, a default certificate that is absent from
+/// the store and in the plan (`planned` dirs) is not an error: the store loads without a
+/// default (a warning) until the scheduler issues it. A default that is present but does
+/// not load stays an error.
+pub(crate) fn load_certs(
+    dir: &Path,
+    default: Option<&str>,
+    planned: &[String],
+) -> Result<(CertStore, Vec<anvil_tls::LoadError>), String> {
+    let pending_default = default.filter(|d| {
+        planned.iter().any(|p| p == d) && std::fs::symlink_metadata(dir.join(d)).is_err()
+    });
+    if let Some(d) = pending_default {
+        eprintln!(
+            "anvil: warning: default certificate {d:?} is not in the store yet; it is planned, \
+             and until it is issued there is no default certificate"
+        );
+        return CertStore::load(dir, None).map_err(|e| e.to_string());
+    }
+    CertStore::load(dir, default).map_err(|e| e.to_string())
+}
+
+/// The store directories the ACME plan of `policy` holds; empty without `[acme]`.
+pub(crate) fn planned_dirs(policy: &Policy) -> Vec<String> {
+    anvil_policy::cert_names(policy)
+        .certs
+        .into_iter()
+        .map(|c| c.dir)
+        .collect()
+}
+
 /// The certificate plan as the ACME scheduler takes it.
 pub(crate) fn cert_requests(policy: &Policy) -> Vec<anvil_acme::CertRequest> {
     anvil_policy::cert_names(policy)
@@ -148,6 +179,12 @@ impl AcmeControl {
             h.set_plan(plan.clone());
         }
         slot.1 = plan;
+    }
+
+    /// The store directories of the latest plan.
+    pub(crate) fn planned_dirs(&self) -> Vec<String> {
+        let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.1.iter().map(|c| c.dir.clone()).collect()
     }
 
     pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
@@ -284,7 +321,13 @@ impl ReloadHandle {
         let Some((path, default)) = source else {
             return;
         };
-        match CertStore::load(&path, default.as_deref()) {
+        let planned = self
+            .inner
+            .acme
+            .get()
+            .map(|a| a.planned_dirs())
+            .unwrap_or_default();
+        match load_certs(&path, default.as_deref(), &planned) {
             Err(e) => eprintln!(
                 "anvil: certificate {dir} written but not loaded, keeping the running certificates: {e}"
             ),
@@ -386,7 +429,11 @@ impl Inner {
                     errors.push("a tls listener needs a [tls] section".to_string());
                     None
                 }
-                Some((dir, default_cert)) => match CertStore::load(&dir, default_cert) {
+                Some((dir, default_cert)) => match load_certs(
+                    &dir,
+                    default_cert,
+                    &policy.as_ref().map(planned_dirs).unwrap_or_default(),
+                ) {
                     Ok((store, skipped)) => {
                         for e in skipped {
                             eprintln!("anvil: warning: skipped {e}");
@@ -394,7 +441,7 @@ impl Inner {
                         Some(store)
                     }
                     Err(e) => {
-                        errors.push(e.to_string());
+                        errors.push(e);
                         None
                     }
                 },

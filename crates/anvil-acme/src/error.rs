@@ -49,6 +49,27 @@ impl AcmeError {
     }
 }
 
+impl AcmeError {
+    /// The CA (or the way to it) is not taking orders now: rate limited, a server error, a
+    /// connection failure or a timeout. Another challenge would fail the same way, so the
+    /// round ends.
+    pub fn ca_unavailable(&self) -> bool {
+        match self {
+            AcmeError::Server {
+                problem_type,
+                status,
+            } => {
+                problem_type
+                    .as_deref()
+                    .is_some_and(|t| t.ends_with(":rateLimited"))
+                    || status.is_some_and(|s| s >= 500)
+            }
+            AcmeError::Transport(_) | AcmeError::Timeout => true,
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for AcmeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

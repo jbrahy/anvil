@@ -6,7 +6,7 @@
 mod common;
 
 use anvil_acme::scheduler::{
-    BoxFuture, Ca, Clock, Issuer, RenewalWindow, Scheduler, SchedulerHandle,
+    BoxFuture, Ca, Clock, Issuer, OrderError, RenewalWindow, Scheduler, SchedulerHandle,
 };
 use anvil_acme::store::{ManagedStore, Meta};
 use anvil_acme::{AcmeError, AcmeSettings, CertRequest, Challenge, Challenges, Issued};
@@ -72,6 +72,10 @@ struct FakeIssuer {
     overlap: std::sync::atomic::AtomicBool,
     /// When set, each order signals the first and waits for the second.
     gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// The `Retry-After` attached to every failure.
+    retry_after: Mutex<Option<OffsetDateTime>>,
+    /// Names issued with a key that does not match the chain.
+    bad_key: Mutex<HashSet<String>>,
 }
 
 impl FakeIssuer {
@@ -89,6 +93,8 @@ impl FakeIssuer {
             active: Mutex::new(HashSet::new()),
             overlap: std::sync::atomic::AtomicBool::new(false),
             gate: Mutex::new(None),
+            retry_after: Mutex::new(None),
+            bad_key: Mutex::new(HashSet::new()),
         })
     }
     fn set_fail(&self, fail: FailRule) {
@@ -142,7 +148,7 @@ impl Issuer for FakeIssuer {
         challenge: Challenge,
         _responder: &'a dyn Challenges,
         replaces: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Issued, AcmeError>> {
+    ) -> BoxFuture<'a, Result<Issued, OrderError>> {
         Box::pin(async move {
             let now = self.clock.now();
             let call = Call {
@@ -176,14 +182,21 @@ impl Issuer for FakeIssuer {
                 }
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            if let Some(e) = (self.fail.lock().unwrap())(&call) {
-                return Err(e);
+            if let Some(error) = (self.fail.lock().unwrap())(&call) {
+                return Err(OrderError {
+                    error,
+                    retry_after: *self.retry_after.lock().unwrap(),
+                });
             }
             let cn = match ca {
                 Ca::Production => "fake production",
                 Ca::Staging => "fake staging",
             };
-            Ok(pair(names, now, now + Duration::days(90), cn))
+            let mut issued = pair(names, now, now + Duration::days(90), cn);
+            if self.bad_key.lock().unwrap().contains(&names[0]) {
+                issued.key_pem = pair(names, now, now + Duration::days(90), cn).key_pem;
+            }
+            Ok(issued)
         })
     }
     fn renewal_info<'a>(
@@ -273,6 +286,7 @@ fn req(name: &str) -> CertRequest {
 struct Rig {
     _tmp: tempfile::TempDir,
     root: std::path::PathBuf,
+    settings: AcmeSettings,
     clock: Arc<FakeClock>,
     issuer: Arc<FakeIssuer>,
     log: LogBuf,
@@ -306,7 +320,7 @@ impl Rig {
         let issued = Arc::new(Mutex::new(Vec::new()));
         let seen = issued.clone();
         let sched = Scheduler::new(
-            settings,
+            settings.clone(),
             store,
             issuer.clone(),
             Arc::new(NoChallenges),
@@ -317,12 +331,27 @@ impl Rig {
         Rig {
             _tmp: tmp,
             root,
+            settings,
             clock,
             issuer,
             log,
             issued,
             sched,
         }
+    }
+
+    /// A new scheduler on the same store, clock, issuer and log, as after a restart.
+    fn restart(&mut self) {
+        let seen = self.issued.clone();
+        self.sched = Scheduler::new(
+            self.settings.clone(),
+            ManagedStore::open(&self.root).unwrap(),
+            self.issuer.clone(),
+            Arc::new(NoChallenges),
+            Box::new(move |dir: &str| seen.lock().unwrap().push(dir.to_string())),
+            self.clock.clone(),
+            Box::new(self.log.clone()),
+        );
     }
 
     /// Ticks until a tick starts no order (fall-through retries run at once).
@@ -753,6 +782,43 @@ async fn staging_first_after_three_failures() {
     assert_eq!(meta.failures, 0);
 }
 
+/// Regression caught: after staging passes on the second challenge, production starts
+/// again with the first (which staging just showed cannot pass).
+#[tokio::test]
+async fn production_starts_with_the_challenge_staging_passed() {
+    let name = "flaky.example";
+    let rig = Rig::new(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                true,
+                Box::new(|c: &Call| {
+                    let fails = c.ca == Ca::Production || c.challenge == Challenge::TlsAlpn01;
+                    fails.then(challenge_failed)
+                }),
+            )
+        },
+    );
+    rig.sched.set_plan(vec![req(name)]);
+    for wait in [0, 1, 2, 4] {
+        rig.clock.advance(Duration::minutes(wait));
+        rig.settle().await;
+    }
+    let round4: Vec<(Ca, Challenge)> = rig.issuer.calls()[6..]
+        .iter()
+        .map(|c| (c.ca, c.challenge))
+        .collect();
+    assert_eq!(
+        round4,
+        vec![
+            (Ca::Staging, Challenge::TlsAlpn01),
+            (Ca::Staging, Challenge::Http01),
+            (Ca::Production, Challenge::Http01),
+        ]
+    );
+}
+
 /// Regression caught: a renewal re-orders names that left the plan (an order the CA may
 /// refuse, and a name anvil no longer routes), a certificate whose names all left is still
 /// renewed, or `replaces` is sent for a certificate another account issued (the CA
@@ -916,25 +982,285 @@ async fn in_flight_order_finishes_after_plan_change() {
     );
 }
 
-/// Regression caught: the CA issues but the store write fails, and the scheduler falls
-/// through to the next challenge: a second real order for a certificate it already got.
+/// Regression caught: the CA issues but the store write fails, and the scheduler orders
+/// again (falling through to the next challenge, or a new order each round): every round
+/// spends a certificate of the CA's duplicate-certificate limit. The issued certificate is
+/// kept and only its write is retried, with backoff, until it lands.
 #[tokio::test]
-async fn write_failure_backs_off_without_fallthrough() {
+async fn write_failure_retries_install_not_order() {
     let name = "nowrite.example";
     let rig = Rig::seeded(
         |_| {},
         FakeIssuer::new,
-        |store| store.crash_at_for_test(anvil_acme::store::CrashPoint::BeforeSwap),
+        |store| store.crash_times_for_test(anvil_acme::store::CrashPoint::BeforeSwap, 3),
+    );
+    rig.sched.set_plan(vec![req(name)]);
+    // Write attempts at 0, +1, +3 fail; the one at +7 minutes lands.
+    for step in [0, 1, 2, 4] {
+        rig.clock.advance(Duration::minutes(step));
+        rig.settle().await;
+    }
+    assert_eq!(rig.issuer.calls_for(name).len(), 1, "ordered again");
+    let lines = rig.log.orders_for(name);
+    let results: Vec<&str> = lines
+        .iter()
+        .map(|l| l["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["failed", "failed", "failed", "issued"]);
+    let waits: Vec<Duration> = lines[..3]
+        .iter()
+        .map(|l| ts(&l["next_attempt"]) - ts(&l["ts"]))
+        .collect();
+    assert_eq!(waits, [1, 2, 4].map(Duration::minutes));
+    assert!(rig.meta(name).is_some());
+    assert_eq!(rig.issued(), vec![name.to_string()]);
+}
+
+/// Regression caught: an issued key that does not match its chain is written and handed to
+/// the live reload, or the name is ordered again each round.
+#[tokio::test]
+async fn unloadable_pair_never_installed() {
+    let name = "badkey.example";
+    let rig = Rig::new(|_| {}, FakeIssuer::new);
+    rig.issuer.bad_key.lock().unwrap().insert(name.to_string());
+    rig.sched.set_plan(vec![req(name)]);
+    for _ in 0..6 {
+        rig.settle().await;
+        rig.clock.advance(Duration::hours(1));
+    }
+    assert_eq!(rig.issuer.calls_for(name).len(), 1, "ordered again");
+    assert!(rig.log.orders_for(name).len() >= 5, "write not retried");
+    assert!(rig.meta(name).is_none(), "an unloadable pair was written");
+    assert!(rig.issued().is_empty());
+}
+
+/// Regression caught: a rate limit, a CA server error or an unreachable CA falls through
+/// to the next challenge (another refused order), or the CA's Retry-After is ignored.
+#[tokio::test]
+async fn ca_unavailable_ends_round_and_honours_retry_after() {
+    let rig = Rig::new(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| match c.names[0].as_str() {
+                    "limited.example" => Some(AcmeError::Server {
+                        problem_type: Some("urn:ietf:params:acme:error:rateLimited".into()),
+                        status: Some(429),
+                    }),
+                    "down.example" => Some(AcmeError::Transport("connection refused".into())),
+                    "slow.example" => Some(AcmeError::Timeout),
+                    "broken.example" => Some(AcmeError::Server {
+                        problem_type: Some("urn:ietf:params:acme:error:serverInternal".into()),
+                        status: Some(500),
+                    }),
+                    _ => None,
+                }),
+            )
+        },
+    );
+    let after = t0() + Duration::hours(2);
+    *rig.issuer.retry_after.lock().unwrap() = Some(after);
+    let names = [
+        "broken.example",
+        "down.example",
+        "limited.example",
+        "slow.example",
+    ];
+    rig.sched.set_plan(names.iter().map(|n| req(n)).collect());
+    rig.settle().await;
+    for n in names {
+        let calls = rig.issuer.calls_for(n);
+        assert_eq!(calls.len(), 1, "{n} fell through: {calls:?}");
+        let lines = rig.log.orders_for(n);
+        assert_eq!(
+            ts(&lines[0]["next_attempt"]),
+            after,
+            "{n}: Retry-After ignored"
+        );
+    }
+    // Without Retry-After, the normal backoff.
+    *rig.issuer.retry_after.lock().unwrap() = None;
+    rig.clock.set(after);
+    rig.settle().await;
+    let line = rig.log.orders_for("down.example").pop().unwrap();
+    assert_eq!(
+        ts(&line["next_attempt"]) - ts(&line["ts"]),
+        Duration::minutes(2)
+    );
+}
+
+/// Regression caught: a restart (the only way to change `[acme]`) resets the hourly order
+/// count, a failing name's backoff, or a give-up, so a crash loop or a config change
+/// hammers the CA.
+#[tokio::test]
+async fn restart_keeps_hourly_count_backoff_and_give_up() {
+    let mut rig = Rig::new(
+        |c| {
+            c.orders_per_hour = 3;
+            c.per_domain_per_week = 1000;
+        },
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| c.names[0].starts_with("fail").then(challenge_failed)),
+            )
+        },
+    );
+    // Three orders this hour: two for the failing name (both challenges), one success.
+    rig.sched
+        .set_plan(vec![req("fail.example"), req("ok1.example")]);
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls().len(), 3);
+    rig.restart();
+    rig.sched.set_plan(vec![
+        req("fail.example"),
+        req("ok1.example"),
+        req("ok2.example"),
+    ]);
+    rig.clock.advance(Duration::minutes(59));
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls().len(),
+        3,
+        "the hourly count was reset by the restart"
+    );
+    rig.clock.advance(Duration::minutes(1));
+    rig.settle().await;
+    assert!(names_ordered(&rig.issuer).contains("ok2.example"));
+
+    // The failing name's backoff survives: failures 1 then 2, next attempt 2 minutes out.
+    let fail_calls = rig.issuer.calls_for("fail.example").len();
+    rig.restart();
+    rig.sched.set_plan(vec![
+        req("fail.example"),
+        req("ok1.example"),
+        req("ok2.example"),
+    ]);
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls_for("fail.example").len(),
+        fail_calls,
+        "backoff reset"
+    );
+    let last = rig.log.orders_for("fail.example").pop().unwrap();
+    assert_eq!(
+        ts(&last["next_attempt"]) - ts(&last["ts"]),
+        Duration::minutes(2)
+    );
+
+    // Give up (30 days), restart: still given up; only a reload retries it.
+    for _ in 0..(32 * 4) {
+        rig.clock.advance(Duration::hours(6));
+        rig.settle().await;
+    }
+    let gave_up = rig
+        .log
+        .lines()
+        .into_iter()
+        .filter(|l| l["event"] == "acme_given_up")
+        .count();
+    assert_eq!(gave_up, 1);
+    let calls = rig.issuer.calls_for("fail.example").len();
+    rig.restart();
+    let plan = || vec![req("fail.example"), req("ok1.example"), req("ok2.example")];
+    // The first plan after a start restores; it is not a reload.
+    rig.sched.set_plan(plan());
+    rig.settle().await;
+    rig.clock.advance(Duration::days(2));
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls_for("fail.example").len(),
+        calls,
+        "give-up lost on restart"
+    );
+    // A reload retries it.
+    rig.sched.set_plan(plan());
+    rig.settle().await;
+    assert!(rig.issuer.calls_for("fail.example").len() > calls);
+}
+
+/// Regression caught: a reload (set_plan) clears the backoff of names still failing, so
+/// every SIGHUP sends a burst of retries.
+#[tokio::test]
+async fn set_plan_keeps_backoff() {
+    let name = "fail.example";
+    let rig = Rig::new(
+        |_| {},
+        |clock| FakeIssuer::with(clock, false, Box::new(|_| Some(challenge_failed()))),
     );
     rig.sched.set_plan(vec![req(name)]);
     rig.settle().await;
-    assert_eq!(rig.issuer.calls_for(name).len(), 1);
-    let lines = rig.log.orders_for(name);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["result"], "failed");
-    assert_eq!(
-        ts(&lines[0]["next_attempt"]) - ts(&lines[0]["ts"]),
-        Duration::minutes(1)
+    let calls = rig.issuer.calls_for(name).len();
+    rig.clock.advance(Duration::seconds(30));
+    rig.sched.set_plan(vec![req(name), req("other.example")]);
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for(name).len(), calls);
+}
+
+/// Regression caught: the weekly per-domain count lives only in memory, so a restart lets
+/// a domain at its cap order a full week's worth again.
+#[tokio::test]
+async fn domain_count_rebuilt_from_store_at_start() {
+    let t = t0();
+    let d = Duration::days;
+    let rig = Rig::seeded(
+        |c| c.per_domain_per_week = 2,
+        FakeIssuer::new,
+        |store| {
+            Seed::new("a.example.com", &["a.example.com"], t - d(1), t + d(89)).write(store);
+            Seed::new("b.example.com", &["b.example.com"], t - d(2), t + d(88)).write(store);
+            // Older than a week: does not count.
+            Seed::new("old.example.org", &["old.example.org"], t - d(8), t + d(82)).write(store);
+        },
+    );
+    rig.sched.set_plan(vec![
+        req("a.example.com"),
+        req("b.example.com"),
+        req("c.example.com"),
+        req("new.example.org"),
+        req("old.example.org"),
+    ]);
+    rig.settle().await;
+    let got = names_ordered(&rig.issuer);
+    assert!(
+        !got.contains("c.example.com"),
+        "the cap was reset by the start"
+    );
+    assert!(got.contains("new.example.org"));
+    rig.clock.set(t + d(5) + Duration::seconds(1));
+    rig.settle().await;
+    assert!(names_ordered(&rig.issuer).contains("c.example.com"));
+}
+
+/// Regression caught: a name that always fails spends its registered domain's weekly
+/// budget, so its siblings cannot be issued that week.
+#[tokio::test]
+async fn failing_name_does_not_spend_domain_budget() {
+    let rig = Rig::new(
+        |c| c.per_domain_per_week = 3,
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| (c.names[0] == "a-fail.example.com").then(challenge_failed)),
+            )
+        },
+    );
+    rig.sched.set_plan(vec![req("a-fail.example.com")]);
+    for _ in 0..48 {
+        rig.settle().await;
+        rig.clock.advance(Duration::hours(1));
+    }
+    assert!(rig.issuer.calls_for("a-fail.example.com").len() > 6);
+    rig.sched
+        .set_plan(vec![req("a-fail.example.com"), req("b.example.com")]);
+    rig.settle().await;
+    assert!(
+        rig.meta("b.example.com").is_some(),
+        "the sibling was deferred"
     );
 }
 
@@ -1061,15 +1387,22 @@ async fn order_log_lines_exact_keys() {
     assert_eq!(bad[1]["error"], "urn:ietf:params:acme:error:connection");
     ts(&bad[1]["next_attempt"]);
     let down = rig.log.orders_for("down.example.net");
-    assert!(
-        down[1]["error"].is_null(),
-        "no CA problem type: {}",
-        down[1]
+    assert_eq!(
+        down.len(),
+        1,
+        "a transport failure ends the round: {down:?}"
     );
+    assert!(
+        down[0]["error"].is_null(),
+        "no CA problem type: {}",
+        down[0]
+    );
+    ts(&down[0]["next_attempt"]);
 }
 
-/// Regression caught: an expiring certificate (managed or not) is never reported, or is
-/// reported on every tick instead of once a day.
+/// Regression caught: an expiring certificate (managed or not) is never reported, is
+/// reported on every tick instead of once a day, is still reported after its names left the
+/// plan, or is reported as expiring forever after it expired.
 #[tokio::test]
 async fn expiry_alert_once_per_day() {
     let t = t0();
@@ -1078,28 +1411,40 @@ async fn expiry_alert_once_per_day() {
         |c| c.alert_days = 14,
         FakeIssuer::new,
         |store| {
-            Seed::new("soon.example", &["soon.example"], t - d(80), t + d(10)).write(store);
+            // ARI window ahead: not due for renewal yet, so the alert is about this cert.
+            let mut x = Seed::new("soon.example", &["soon.example"], t - d(80), t + d(10));
+            x.ari = Some((t + d(5), t + d(6)));
+            x.write(store);
             Seed::new("later.example", &["later.example"], t - d(10), t + d(20)).write(store);
+            Seed::new("left.example", &["left.example"], t - d(80), t + d(10)).write(store);
         },
     );
     unmanaged(&rig.root, "manual.example", &["manual.example"], t + d(3));
-    rig.sched.set_plan(Vec::new());
-    let alerts = |rig: &Rig| -> Vec<serde_json::Value> {
+    let plan = || {
+        vec![
+            req("soon.example"),
+            req("later.example"),
+            req("manual.example"),
+        ]
+    };
+    rig.sched.set_plan(plan());
+    let events = |rig: &Rig, event: &str| -> Vec<serde_json::Value> {
         rig.log
             .lines()
             .into_iter()
-            .filter(|l| l["event"] == "cert_expiring")
+            .filter(|l| l["event"] == event)
             .collect()
     };
     rig.sched.run_once().await;
-    let first = alerts(&rig);
+    let first = events(&rig, "cert_expiring");
     let certs: HashSet<String> = first
         .iter()
         .map(|l| l["cert"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(
         certs,
-        ["soon.example", "manual.example"].map(String::from).into()
+        ["soon.example", "manual.example"].map(String::from).into(),
+        "left.example's names left the plan"
     );
     for l in &first {
         let keys: HashSet<&str> = l.as_object().unwrap().keys().map(String::as_str).collect();
@@ -1111,10 +1456,50 @@ async fn expiry_alert_once_per_day() {
 
     rig.clock.advance(Duration::hours(23));
     rig.sched.run_once().await;
-    assert_eq!(alerts(&rig).len(), 2, "alerted twice inside a day");
+    assert_eq!(
+        events(&rig, "cert_expiring").len(),
+        2,
+        "alerted twice inside a day"
+    );
     rig.clock.advance(Duration::hours(1));
     rig.sched.run_once().await;
-    assert_eq!(alerts(&rig).len(), 4);
+    assert_eq!(events(&rig, "cert_expiring").len(), 4);
+
+    // manual.example expires: one cert_expired line, then nothing more about it.
+    rig.clock.set(t + d(3) + Duration::seconds(1));
+    rig.sched.run_once().await;
+    rig.clock.advance(d(1));
+    rig.sched.run_once().await;
+    rig.clock.advance(d(1));
+    rig.sched.run_once().await;
+    let expired = events(&rig, "cert_expired");
+    assert_eq!(expired.len(), 1, "{expired:?}");
+    assert_eq!(expired[0]["cert"], "manual.example");
+    assert!(
+        events(&rig, "cert_expiring")
+            .iter()
+            .all(|l| l["cert"] != "manual.example" || ts(&l["ts"]) < t + d(3)),
+        "an expired certificate was reported as expiring"
+    );
+
+    // Its names leave the plan and return within the day: the alert state was forgotten,
+    // so it is reported at once again.
+    let before = events(&rig, "cert_expiring").len();
+    rig.sched.set_plan(vec![req("later.example")]);
+    rig.sched.run_once().await;
+    assert_eq!(
+        events(&rig, "cert_expiring").len(),
+        before,
+        "left the plan, still alerted"
+    );
+    rig.sched.set_plan(plan());
+    rig.sched.run_once().await;
+    assert!(
+        events(&rig, "cert_expiring")[before..]
+            .iter()
+            .any(|l| l["cert"] == "soon.example"),
+        "alert state of a name that left the plan was kept"
+    );
 }
 
 /// Regression caught: a name given up after 30 days of failures is retried forever, or is
@@ -1135,6 +1520,10 @@ async fn given_up_after_30_days_until_reload() {
     assert!(
         last <= t0() + Duration::days(31),
         "still retrying at {last}"
+    );
+    assert!(
+        last >= t0() + Duration::days(29),
+        "gave up early, at {last}"
     );
     let final_line = rig.log.orders_for(name).pop().unwrap();
     assert!(final_line["next_attempt"].is_null(), "{final_line}");
@@ -1230,14 +1619,11 @@ async fn ari_window_respected() {
         (s2.unix_timestamp(), e2.unix_timestamp()),
         (new_start.unix_timestamp(), new_end.unix_timestamp())
     );
-    clock.set(s2 - Duration::seconds(1));
-    assert_eq!(
-        sched.run_once().await,
-        0,
-        "renewed before the window opened"
-    );
-    clock.set(e2 + Duration::seconds(1));
-    assert_eq!(sched.run_once().await, 1, "not renewed after the window");
+    // The point is strictly inside the window: not at its start, reached by its end.
+    clock.set(s2);
+    assert_eq!(sched.run_once().await, 0, "renewed at the window's start");
+    clock.set(e2);
+    assert_eq!(sched.run_once().await, 1, "not renewed by the window's end");
     let lines = log.orders_for(name);
     assert_eq!(lines.len(), 2);
     assert!(lines.iter().all(|l| l["result"] == "issued"), "{lines:?}");

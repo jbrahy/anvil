@@ -302,7 +302,10 @@ pub fn prepare(
         None => None,
     };
     let resolver = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
-        Some(cert_resolver(loaded)?)
+        Some(cert_resolver(
+            loaded,
+            &crate::runtime::planned_dirs(&policy),
+        )?)
     } else {
         None
     };
@@ -374,7 +377,7 @@ fn start_acme(
         .map_err(|e| io::Error::other(format!("acme: {e}")))?;
     tokio::spawn(async move {
         let url = settings.directory_url();
-        let mut wait = Duration::from_secs(60);
+        let mut wait = Duration::from_secs(5);
         let account = loop {
             match anvil_acme::account::load_or_create(&store, &url, &settings.email, &roots).await {
                 Ok(a) => break a,
@@ -424,14 +427,17 @@ async fn reload_signals(_reload: ReloadHandle, _hup: ()) -> io::Result<()> {
 }
 
 /// Loads the certificate store into a resolver. A directory that fails to load is a
-/// warning; the default certificate failing is fatal.
-fn cert_resolver(loaded: &LoadedConfig) -> io::Result<Arc<anvil_tls::SniResolver>> {
+/// warning; the default certificate failing is fatal, unless `[acme]` will issue it.
+fn cert_resolver(
+    loaded: &LoadedConfig,
+    planned: &[String],
+) -> io::Result<Arc<anvil_tls::SniResolver>> {
     let (dir, default_cert) = loaded
         .config
         .cert_store()
         .ok_or_else(|| io::Error::other("a tls listener needs a [tls] section"))?;
     let (store, skipped) =
-        anvil_tls::CertStore::load(&dir, default_cert).map_err(io::Error::other)?;
+        crate::runtime::load_certs(&dir, default_cert, planned).map_err(io::Error::other)?;
     for e in skipped {
         eprintln!("anvil: warning: skipped {e}");
     }

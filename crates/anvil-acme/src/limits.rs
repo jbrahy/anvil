@@ -1,6 +1,7 @@
-//! The order limits: orders per hour, orders in flight, and orders per registered domain
-//! per rolling week. Every order sent to a CA counts, a failed one and a fall-through to the
-//! next challenge included.
+//! The order limits: orders per hour, orders in flight, and certificates per registered
+//! domain per rolling week. Every order sent to a CA counts against the hourly cap, a failed
+//! one and a fall-through to the next challenge included. A weekly domain slot is reserved
+//! when an order starts and refunded unless the order issued a production certificate.
 
 use std::collections::{HashMap, VecDeque};
 use time::{Duration, OffsetDateTime};
@@ -22,6 +23,13 @@ pub enum Refusal {
     Hourly,
     /// The registered domain that is at its weekly cap.
     Domain(String),
+}
+
+/// The domain slots an order holds until it ends: refunded unless it issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    at: OffsetDateTime,
+    domains: Vec<String>,
 }
 
 /// The three limits, checked together: an order starts only when all of them allow it, and
@@ -72,8 +80,13 @@ impl Limits {
     }
 
     /// Start an order for `names` at `now` if every limit allows it; on success it counts
-    /// against all three until `finish` (the in-flight count) or until it ages out.
-    pub fn try_start(&mut self, names: &[String], now: OffsetDateTime) -> Result<(), Refusal> {
+    /// against all three until `finish` (the in-flight count), `refund` (its domain slots)
+    /// or until it ages out.
+    pub fn try_start(
+        &mut self,
+        names: &[String],
+        now: OffsetDateTime,
+    ) -> Result<Reservation, Refusal> {
         self.prune(now);
         if self.running >= self.concurrent {
             return Err(Refusal::Concurrent);
@@ -89,10 +102,48 @@ impl Limits {
         }
         self.running += 1;
         self.spent.push_back(now);
-        for d in domains {
-            self.domains.entry(d).or_default().push_back(now);
+        for d in &domains {
+            self.domains.entry(d.clone()).or_default().push_back(now);
         }
-        Ok(())
+        Ok(Reservation { at: now, domains })
+    }
+
+    /// Give back the domain slots of an order that issued no production certificate.
+    pub fn refund(&mut self, r: &Reservation) {
+        for d in &r.domains {
+            if let Some(times) = self.domains.get_mut(d)
+                && let Some(i) = times.iter().position(|t| *t == r.at)
+            {
+                times.remove(i);
+            }
+        }
+    }
+
+    /// Count a certificate issued at `at` (found in the store at start) against its domains.
+    pub fn record_issued(&mut self, names: &[String], at: OffsetDateTime) {
+        for d in Limits::domains_of(names) {
+            let times = self.domains.entry(d).or_default();
+            let i = times.partition_point(|t| *t <= at);
+            times.insert(i, at);
+        }
+    }
+
+    /// Count orders placed at `times` (restored at start) against the hourly cap.
+    pub fn record_orders(&mut self, times: &[OffsetDateTime]) {
+        let mut all: Vec<OffsetDateTime> = self
+            .spent
+            .iter()
+            .copied()
+            .chain(times.iter().copied())
+            .collect();
+        all.sort();
+        self.spent = all.into();
+    }
+
+    /// The order times still inside the last hour.
+    pub fn orders(&mut self, now: OffsetDateTime) -> Vec<OffsetDateTime> {
+        self.prune(now);
+        self.spent.iter().copied().collect()
     }
 
     /// An order started by `try_start` has ended.
@@ -128,23 +179,39 @@ mod tests {
     fn limits_checked_together_and_rolling() {
         let t = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let mut l = Limits::new(2, 10, 1);
-        assert_eq!(l.try_start(&v(&["a.example.com"]), t), Ok(()));
+        assert!(l.try_start(&v(&["a.example.com"]), t).is_ok());
         assert_eq!(
             l.try_start(&v(&["b.example.com"]), t),
             Err(Refusal::Domain("example.com".into()))
         );
         // The refusal spent nothing: one hourly token is left.
-        assert_eq!(l.try_start(&v(&["a.example.net"]), t), Ok(()));
+        assert!(l.try_start(&v(&["a.example.net"]), t).is_ok());
         assert_eq!(l.try_start(&v(&["a.example.org"]), t), Err(Refusal::Hourly));
         assert_eq!(
             l.try_start(&v(&["a.example.org"]), t + Duration::minutes(59)),
             Err(Refusal::Hourly)
         );
-        assert_eq!(l.try_start(&v(&["a.example.org"]), t + HOUR), Ok(()));
+        assert!(l.try_start(&v(&["a.example.org"]), t + HOUR).is_ok());
         let mut c = Limits::new(10, 1, 10);
-        assert_eq!(c.try_start(&v(&["a.test"]), t), Ok(()));
+        assert!(c.try_start(&v(&["a.test"]), t).is_ok());
         assert_eq!(c.try_start(&v(&["b.test"]), t), Err(Refusal::Concurrent));
         c.finish();
-        assert_eq!(c.try_start(&v(&["b.test"]), t), Ok(()));
+        assert!(c.try_start(&v(&["b.test"]), t).is_ok());
+    }
+
+    /// Regression caught: a refunded order keeps its weekly domain slot, so failures spend
+    /// the budget of the domain's other names.
+    #[test]
+    fn refund_frees_the_domain_slot() {
+        let t = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let mut l = Limits::new(100, 10, 1);
+        let r = l.try_start(&v(&["a.example.com"]), t).unwrap();
+        l.finish();
+        l.refund(&r);
+        assert!(l.try_start(&v(&["b.example.com"]), t).is_ok());
+        assert_eq!(
+            l.try_start(&v(&["c.example.com"]), t),
+            Err(Refusal::Domain("example.com".into()))
+        );
     }
 }

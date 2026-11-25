@@ -110,6 +110,7 @@ dependencies = [
  "bytes",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "instant-acme",

@@ -26,6 +26,7 @@ const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
 const META: &str = "meta.toml";
 const LINK_TMP: &str = ".link.tmp";
+const STATE: &str = "scheduler-state.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -127,7 +128,7 @@ pub enum CrashPoint {
 pub struct ManagedStore {
     root: PathBuf,
     #[cfg(feature = "test-hooks")]
-    crash: std::sync::Mutex<Option<CrashPoint>>,
+    crash: std::sync::Mutex<Option<(CrashPoint, u32)>>,
 }
 
 impl std::fmt::Debug for ManagedStore {
@@ -264,12 +265,24 @@ impl ManagedStore {
     /// there would.
     #[cfg(feature = "test-hooks")]
     pub fn crash_at_for_test(&self, point: CrashPoint) {
-        *self.crash.lock().unwrap() = Some(point);
+        self.crash_times_for_test(point, u32::MAX);
+    }
+
+    /// Test hook: make the next `times` writes stop at `point`.
+    #[cfg(feature = "test-hooks")]
+    pub fn crash_times_for_test(&self, point: CrashPoint, times: u32) {
+        *self.crash.lock().unwrap() = Some((point, times));
     }
 
     #[cfg(feature = "test-hooks")]
     fn crashes_at(&self, point: CrashPoint) -> bool {
-        *self.crash.lock().unwrap() == Some(point)
+        match &mut *self.crash.lock().unwrap() {
+            Some((p, n)) if *p == point && *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Write the account for `directory_url`, mode 600, atomically.
@@ -359,6 +372,30 @@ impl ManagedStore {
             }
         }
         fsync_dir(&vdir)
+    }
+
+    /// The scheduler's saved state, `<store>/scheduler-state.json`, if any. A file group or
+    /// other can access is refused.
+    pub fn read_state(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.root.join(STATE);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                check_private_file(&path)?;
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(&path)(e)),
+        }
+    }
+
+    /// Replace the scheduler's saved state atomically, mode 600.
+    pub fn write_state(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let dest = self.root.join(STATE);
+        let tmp = self.root.join(".state.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        write_new(&tmp, bytes, 0o600)?;
+        std::fs::rename(&tmp, &dest).map_err(io_err(&dest))?;
+        fsync_dir(&self.root)
     }
 
     /// Replace the `meta.toml` of the version `certs/<dir_name>` points at, atomically (a

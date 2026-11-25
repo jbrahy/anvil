@@ -1,5 +1,5 @@
 use crate::AcmeError;
-use crate::http::AcmeHttp;
+use crate::http::{AcmeHttp, RetrySlot};
 use crate::store::{ManagedStore, account_file_name, check_private_file};
 use instant_acme::{AccountCredentials, NewAccount};
 use rustls::RootCertStore;
@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 pub struct Account {
     inner: instant_acme::Account,
     file: String,
+    retry: RetrySlot,
 }
 
 impl Account {
@@ -25,6 +26,15 @@ impl Account {
 
     pub(crate) fn inner(&self) -> &instant_acme::Account {
         &self.inner
+    }
+
+    /// The latest `Retry-After` the CA sent this account with an error, when it was sent at
+    /// or after `since`.
+    pub fn retry_after_since(&self, since: std::time::SystemTime) -> Option<std::time::SystemTime> {
+        match *self.retry.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some((seen, until)) if seen >= since => Some(until),
+            _ => None,
+        }
     }
 }
 
@@ -45,7 +55,12 @@ pub async fn load_or_create(
     email: &str,
     roots: &RootCertStore,
 ) -> Result<Account, AcmeError> {
-    let builder = || instant_acme::Account::builder_with_http(Box::new(AcmeHttp::new(roots)));
+    let retry = RetrySlot::default();
+    let builder = || {
+        instant_acme::Account::builder_with_http(Box::new(
+            AcmeHttp::new(roots).with_retry_slot(retry.clone()),
+        ))
+    };
     let path = store.account_path(directory_url);
     let file = account_file_name(directory_url);
     match std::fs::read(&path) {
@@ -55,7 +70,7 @@ pub async fn load_or_create(
             let creds: AccountCredentials = serde_json::from_slice(&bytes)
                 .map_err(|_| AcmeError::Credentials("the credentials cannot be read"))?;
             let inner = builder().from_credentials(creds).await?;
-            Ok(Account { inner, file })
+            Ok(Account { inner, file, retry })
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let contact = format!("mailto:{email}");
@@ -75,7 +90,7 @@ pub async fn load_or_create(
                     .map_err(|_| AcmeError::Credentials("the credentials cannot be saved"))?,
             );
             store.write_account(directory_url, &json)?;
-            Ok(Account { inner, file })
+            Ok(Account { inner, file, retry })
         }
         Err(e) => Err(AcmeError::AccountIo(e.kind())),
     }

@@ -4,6 +4,7 @@
 //!
 //! A tick runs once a minute, at once after `set_plan`, and at once after an order ends.
 //! A tick reads the store, picks due work and starts it; orders run as their own tasks.
+//! Nothing is picked before the first `set_plan`.
 //!
 //! Due work, per certificate:
 //! - a planned certificate with no store entry;
@@ -11,21 +12,27 @@
 //!   not load;
 //! - a managed certificate past a point inside its ARI window (fixed per window), or past
 //!   two thirds of its lifetime without ARI;
-//! - a failed certificate whose `next_attempt` has passed.
+//! - a failed certificate whose `next_attempt` has passed;
+//! - an issued certificate whose store write failed: the write is retried, never the order.
 //!
 //! A directory without `meta.toml` is served but never renewed. A managed certificate is
 //! renewed for its stored names that are still planned; with none left it is not renewed.
 //! No two orders sharing a name ever run at once.
+//!
+//! The hourly order times and every failing certificate's backoff survive a restart in
+//! `<store>/scheduler-state.json`; the weekly per-domain counts are rebuilt at start from the
+//! certificates in the store.
 
-use crate::limits::{Limits, Refusal};
+use crate::limits::{Limits, Refusal, Reservation};
 use crate::order;
 use crate::store::{ManagedStore, Meta};
 use crate::{
     Account, AcmeError, AcmeSettings, CertRequest, Challenge, Challenges, Issued, cert_info,
 };
 use rustls::RootCertStore;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
@@ -47,6 +54,8 @@ const BACKOFF_MAX: Duration = Duration::days(1);
 const GIVE_UP_AFTER: Duration = Duration::days(30);
 /// From this many consecutive failed rounds, a round starts against the staging CA.
 const STAGING_AFTER: u32 = 3;
+/// The window of the per-domain cap.
+const WEEK: Duration = Duration::days(7);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -79,6 +88,22 @@ impl Ca {
     }
 }
 
+/// A failed order, and how long the CA asked to wait (`Retry-After`), if it did.
+#[derive(Debug)]
+pub struct OrderError {
+    pub error: AcmeError,
+    pub retry_after: Option<OffsetDateTime>,
+}
+
+impl From<AcmeError> for OrderError {
+    fn from(error: AcmeError) -> Self {
+        OrderError {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
 /// Places orders and fetches ARI windows. `AcmeIssuer` talks to the CA; tests use a fake.
 pub trait Issuer: Send + Sync {
     /// The production account's file name, recorded as `Meta::account`.
@@ -94,7 +119,7 @@ pub trait Issuer: Send + Sync {
         challenge: Challenge,
         responder: &'a dyn Challenges,
         replaces: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Issued, AcmeError>>;
+    ) -> BoxFuture<'a, Result<Issued, OrderError>>;
     /// The production CA's renewal window for the leaf of `chain_pem`.
     fn renewal_info<'a>(
         &'a self,
@@ -137,6 +162,14 @@ impl AcmeIssuer {
     }
 }
 
+/// The error, with the `Retry-After` the account's CA sent since `since`.
+fn with_retry(account: &Account, since: std::time::SystemTime, error: AcmeError) -> OrderError {
+    OrderError {
+        error,
+        retry_after: account.retry_after_since(since).map(OffsetDateTime::from),
+    }
+}
+
 impl Issuer for AcmeIssuer {
     fn account(&self) -> &str {
         self.production.file_name()
@@ -153,16 +186,20 @@ impl Issuer for AcmeIssuer {
         challenge: Challenge,
         responder: &'a dyn Challenges,
         replaces: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Issued, AcmeError>> {
+    ) -> BoxFuture<'a, Result<Issued, OrderError>> {
         Box::pin(async move {
+            let since = std::time::SystemTime::now();
             match ca {
                 Ca::Production => {
                     order::issue_replacing(&self.production, names, challenge, responder, replaces)
                         .await
+                        .map_err(|e| with_retry(&self.production, since, e))
                 }
                 Ca::Staging => {
                     let account = self.staging_account().await?;
-                    order::issue(account, names, challenge, responder).await
+                    order::issue(account, names, challenge, responder)
+                        .await
+                        .map_err(|e| with_retry(account, since, e))
                 }
             }
         })
@@ -180,9 +217,16 @@ impl Issuer for AcmeIssuer {
 /// thread, while store writes are held off: reload the live certificates here.
 pub type OnIssued = Box<dyn Fn(&str) + Send + Sync>;
 
-/// One certificate's order history, in memory. For a managed certificate the failure count
-/// and next attempt are also kept in its `meta.toml`.
-#[derive(Debug, Default)]
+/// An issued certificate not yet in the store (its write failed). Held only in memory.
+struct Pending {
+    issued: Issued,
+    names: Vec<String>,
+    challenge: Challenge,
+    window: Option<RenewalWindow>,
+}
+
+/// One certificate's order history.
+#[derive(Default)]
 struct Track {
     failures: u32,
     next_attempt: Option<OffsetDateTime>,
@@ -194,17 +238,42 @@ struct Track {
     given_up: bool,
     /// A "skipped" line was logged for the current deferral.
     deferred: bool,
-    /// Failure state was read from `meta.toml`.
+    /// Failure state was restored (from the state file or `meta.toml`).
     restored: bool,
+    /// The CA issued; the store write is retried, the order never.
+    pending: Option<Arc<Pending>>,
+}
+
+/// What `<store>/scheduler-state.json` holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    /// Order times within the last hour, unix seconds.
+    orders: Vec<i64>,
+    /// Per failing certificate directory.
+    failing: BTreeMap<String, SavedTrack>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedTrack {
+    failures: u32,
+    first_failure: Option<i64>,
+    next_attempt: Option<i64>,
+    given_up: bool,
 }
 
 struct State {
     plan: Vec<CertRequest>,
+    /// No work is picked before the first plan.
+    plan_set: bool,
     limits: Limits,
     busy_names: HashSet<String>,
     busy_dirs: HashSet<String>,
     tracks: HashMap<String, Track>,
     alerted: HashMap<String, OffsetDateTime>,
+    /// Certificates reported expired, with the `not_after` reported.
+    expired: HashMap<String, OffsetDateTime>,
     ari_checked: HashMap<String, OffsetDateTime>,
 }
 
@@ -217,8 +286,11 @@ struct Shared {
     clock: Arc<dyn Clock>,
     log: Mutex<Box<dyn Write + Send>>,
     state: Mutex<State>,
-    /// Store writes, each with the `on_issued` reload after it, one at a time.
+    /// Store writes (certificates, meta, the state file), each certificate with the
+    /// `on_issued` reload after it, one at a time.
     writes: Mutex<()>,
+    /// The state file's content as last written, so an unchanged state is not rewritten.
+    saved: Mutex<Vec<u8>>,
     wake: Notify,
 }
 
@@ -226,24 +298,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// One order to place.
+/// One order to place, or one write of an issued certificate to retry.
 struct Job {
     dir: String,
     names: Vec<String>,
     challenge: Challenge,
+    challenge_index: usize,
     challenge_count: usize,
     ca: Ca,
     replaces: Option<String>,
     managed: bool,
+    /// Set for an order: its limits are released when it ends.
+    reservation: Option<Reservation>,
+    /// Set for a write retry.
+    install: Option<Arc<Pending>>,
 }
 
 enum Outcome {
     Issued,
     StagingPassed,
-    Failed(AcmeError),
-    /// The CA issued but the store write failed: no other challenge is tried (that would be
-    /// a second real order); the round fails and backs off.
-    WriteFailed(AcmeError),
+    Failed(OrderError),
+    /// The CA issued but the certificate is not in the store: the write is retried after a
+    /// backoff, and no other challenge is tried (that would be a second real order).
+    WriteFailed(AcmeError, Arc<Pending>),
 }
 
 /// What the store holds for one directory.
@@ -266,10 +343,32 @@ impl Entry {
     }
 }
 
+/// Whether `key_pem` parses and matches the leaf of `chain_pem`, as the live resolver would
+/// load them.
+fn pair_matches(chain_pem: &str, key_pem: &[u8]) -> bool {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let Ok(chain) = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+    else {
+        return false;
+    };
+    if chain.is_empty() {
+        return false;
+    }
+    let Ok(key) = PrivateKeyDer::from_pem_slice(key_pem) else {
+        return false;
+    };
+    let Ok(signer) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key) else {
+        return false;
+    };
+    rustls::sign::CertifiedKey::new(chain, signer)
+        .keys_match()
+        .is_ok()
+}
+
 /// The chain in `dir` when the pair loads as the live resolver would load it: a private key
 /// only the owner can read, that parses and matches the leaf.
 fn load_pair(dir: &Path) -> Option<String> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use std::os::unix::fs::PermissionsExt;
     let dir = std::fs::canonicalize(dir).ok()?;
     let key_path = dir.join("privkey.pem");
@@ -278,18 +377,7 @@ fn load_pair(dir: &Path) -> Option<String> {
     }
     let chain_pem = std::fs::read_to_string(dir.join("fullchain.pem")).ok()?;
     let key_pem = zeroize::Zeroizing::new(std::fs::read(&key_path).ok()?);
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-        .collect::<Result<_, _>>()
-        .ok()?;
-    if chain.is_empty() {
-        return None;
-    }
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).ok()?;
-    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).ok()?;
-    rustls::sign::CertifiedKey::new(chain, signer)
-        .keys_match()
-        .ok()?;
-    Some(chain_pem)
+    pair_matches(&chain_pem, &key_pem).then_some(chain_pem)
 }
 
 /// Every directory under `certs/`, by name.
@@ -324,18 +412,18 @@ fn backoff(failures: u32) -> Duration {
     wait
 }
 
-/// When a managed certificate is due: a point inside its ARI window, fixed for that window
-/// (derived from the directory name and the window, so a restart keeps it and certificates
-/// spread across the window), or two thirds of its lifetime without ARI.
+/// When a managed certificate is due: a point strictly inside its ARI window, fixed for
+/// that window (derived from the directory name and the window, so a restart keeps it and
+/// certificates spread across the window), or two thirds of its lifetime without ARI.
 fn renew_at(dir: &str, meta: &Meta) -> OffsetDateTime {
     match meta.ari_window {
-        Some((start, end)) if end > start => {
+        Some((start, end)) if (end - start).whole_seconds() >= 2 => {
             let seed = format!("{dir}|{start}|{end}");
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, seed.as_bytes());
             let mut b = [0u8; 8];
             b.copy_from_slice(&digest.as_ref()[..8]);
-            let span = (end - start).whole_seconds().max(0) as u64;
-            start + Duration::seconds((u64::from_be_bytes(b) % (span + 1)) as i64)
+            let inner = (end - start).whole_seconds() as u64 - 1;
+            start + Duration::seconds(1 + (u64::from_be_bytes(b) % inner) as i64)
         }
         Some((start, _)) => start,
         None => meta.not_before + (meta.not_after - meta.not_before) * 2 / 3,
@@ -364,6 +452,10 @@ fn challenge_str(c: Challenge) -> &'static str {
     }
 }
 
+fn unix(t: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(t).ok()
+}
+
 /// The order outcome line. Exactly these keys; `error` is the CA's problem type or null.
 #[allow(clippy::too_many_arguments)]
 fn order_line(
@@ -389,6 +481,36 @@ fn order_line(
     })
 }
 
+impl State {
+    /// The state file's content: the last hour's orders and every failing certificate.
+    fn saved(&mut self, now: OffsetDateTime) -> Saved {
+        Saved {
+            orders: self
+                .limits
+                .orders(now)
+                .iter()
+                .map(|t| t.unix_timestamp())
+                .collect(),
+            failing: self
+                .tracks
+                .iter()
+                .filter(|(_, t)| t.failures > 0 || t.given_up)
+                .map(|(dir, t)| {
+                    (
+                        dir.clone(),
+                        SavedTrack {
+                            failures: t.failures,
+                            first_failure: t.first_failure.map(|t| t.unix_timestamp()),
+                            next_attempt: t.next_attempt.map(|t| t.unix_timestamp()),
+                            given_up: t.given_up,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 impl Shared {
     fn write_lines(&self, lines: &[serde_json::Value]) {
         if lines.is_empty() {
@@ -401,6 +523,26 @@ impl Shared {
         let _ = out.flush();
     }
 
+    /// Write the state file. Blocks; call it off the async workers.
+    fn save(&self) {
+        let saved = {
+            let mut st = lock(&self.state);
+            st.saved(self.clock.now())
+        };
+        let Ok(bytes) = serde_json::to_vec(&saved) else {
+            return;
+        };
+        let _one = lock(&self.writes);
+        let mut last = lock(&self.saved);
+        if *last == bytes {
+            return;
+        }
+        match self.store.write_state(&bytes) {
+            Ok(()) => *last = bytes,
+            Err(e) => tracing::warn!(error = %e, "acme: cannot save the scheduler state"),
+        }
+    }
+
     /// The challenges the plan offers for any of `names`.
     fn challenges_for(plan: &[CertRequest], names: &[String]) -> Vec<Challenge> {
         plan.iter()
@@ -409,8 +551,8 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    /// Pick due work at `now` and reserve it; log skips and expiry alerts. Returns the
-    /// orders to start and the ARI checks (directory, chain, not_after) to run.
+    /// Pick due work at `now` and reserve it; log skips and expiry alerts. Returns the jobs
+    /// to start and the ARI checks (directory, chain, not_after) to run.
     fn select(
         &self,
         entries: Vec<Entry>,
@@ -419,6 +561,9 @@ impl Shared {
         let mut lines = Vec::new();
         let mut st = lock(&self.state);
         let st = &mut *st;
+        if !st.plan_set {
+            return (Vec::new(), Vec::new());
+        }
         let planned: HashSet<&str> = st
             .plan
             .iter()
@@ -437,25 +582,43 @@ impl Shared {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
         let mut in_store: HashSet<String> = HashSet::new();
+        // Directories whose state is kept; the rest is pruned.
+        let mut relevant: HashSet<String> = st.plan.iter().map(|c| c.dir.clone()).collect();
         let alert_within = Duration::days(i64::from(self.settings.alert_days));
 
         for e in &entries {
             in_store.insert(e.dir.clone());
+            // Alerts only for certificates still serving a planned name.
             if let Some((names, not_after)) = e.expiry()
-                && not_after - now <= alert_within
-                && st
-                    .alerted
-                    .get(&e.dir)
-                    .is_none_or(|last| now - *last >= Duration::days(1))
+                && names.iter().any(|n| planned.contains(n.as_str()))
             {
-                st.alerted.insert(e.dir.clone(), now);
-                lines.push(json!({
-                    "ts": rfc3339(now),
-                    "event": "cert_expiring",
-                    "cert": e.dir,
-                    "names": names,
-                    "not_after": rfc3339(not_after),
-                }));
+                relevant.insert(e.dir.clone());
+                if not_after <= now {
+                    if st.expired.get(&e.dir) != Some(&not_after) {
+                        st.expired.insert(e.dir.clone(), not_after);
+                        lines.push(json!({
+                            "ts": rfc3339(now),
+                            "event": "cert_expired",
+                            "cert": e.dir,
+                            "names": names,
+                            "not_after": rfc3339(not_after),
+                        }));
+                    }
+                } else if not_after - now <= alert_within
+                    && st
+                        .alerted
+                        .get(&e.dir)
+                        .is_none_or(|last| now - *last >= Duration::days(1))
+                {
+                    st.alerted.insert(e.dir.clone(), now);
+                    lines.push(json!({
+                        "ts": rfc3339(now),
+                        "event": "cert_expiring",
+                        "cert": e.dir,
+                        "names": names,
+                        "not_after": rfc3339(not_after),
+                    }));
+                }
             }
             match &e.meta {
                 Ok(None) => {}
@@ -519,6 +682,38 @@ impl Shared {
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut jobs = Vec::new();
+        // Issued certificates whose write failed: retry the write, never the order. A
+        // name that left the plan meanwhile is still written (the certificate is valid).
+        let mut retries: Vec<(String, Arc<Pending>)> = st
+            .tracks
+            .iter()
+            .filter(|(dir, t)| {
+                !st.busy_dirs.contains(*dir) && t.next_attempt.is_none_or(|a| a <= now)
+            })
+            .filter_map(|(dir, t)| Some((dir.clone(), t.pending.clone()?)))
+            .collect();
+        retries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (dir, pending) in retries {
+            if pending.names.iter().any(|n| st.busy_names.contains(n)) {
+                continue;
+            }
+            st.busy_dirs.insert(dir.clone());
+            st.busy_names.extend(pending.names.iter().cloned());
+            let managed = matches!(self.store.read_meta(&dir), Ok(Some(_)));
+            jobs.push(Job {
+                dir,
+                names: pending.names.clone(),
+                challenge: pending.challenge,
+                challenge_index: 0,
+                challenge_count: 1,
+                ca: Ca::Production,
+                replaces: None,
+                managed,
+                reservation: None,
+                install: Some(pending),
+            });
+        }
+
         for (dir, names, challenges, due, meta, chain) in candidates {
             if challenges.is_empty()
                 || st.busy_dirs.contains(&dir)
@@ -527,7 +722,10 @@ impl Shared {
                 continue;
             }
             let track = st.tracks.entry(dir.clone()).or_default();
-            if track.given_up || track.next_attempt.is_some_and(|t| t > now) {
+            if track.pending.is_some()
+                || track.given_up
+                || track.next_attempt.is_some_and(|t| t > now)
+            {
                 continue;
             }
             if track.failures == 0 && due.is_some_and(|t| t > now) {
@@ -545,8 +743,8 @@ impl Shared {
             } else {
                 Ca::Production
             };
-            match st.limits.try_start(&names, now) {
-                Ok(()) => {}
+            let reservation = match st.limits.try_start(&names, now) {
+                Ok(r) => r,
                 Err(Refusal::Domain(_)) => {
                     if !track.deferred {
                         track.deferred = true;
@@ -558,7 +756,7 @@ impl Shared {
                 }
                 // Pacing, not a condition worth a line: the name waits its turn.
                 Err(Refusal::Hourly | Refusal::Concurrent) => continue,
-            }
+            };
             track.deferred = false;
             // `replaces` only on a renewal's first order: a CA can refuse it for good (an
             // earlier replacement it issued was never installed, or the account was
@@ -575,16 +773,20 @@ impl Shared {
                 }
                 _ => None,
             };
+            let challenge_index = track.challenge;
             st.busy_dirs.insert(dir.clone());
             st.busy_names.extend(names.iter().cloned());
             jobs.push(Job {
                 dir,
                 names,
                 challenge,
+                challenge_index,
                 challenge_count: challenges.len(),
                 ca,
                 replaces,
                 managed: meta.is_some(),
+                reservation: Some(reservation),
+                install: None,
             });
         }
 
@@ -592,6 +794,7 @@ impl Shared {
         let mut ari = Vec::new();
         for e in &entries {
             if let (Ok(Some(meta)), Some(chain)) = (&e.meta, &e.chain)
+                && relevant.contains(&e.dir)
                 && !st.busy_dirs.contains(&e.dir)
                 && st
                     .ari_checked
@@ -602,6 +805,15 @@ impl Shared {
                 ari.push((e.dir.clone(), chain.clone(), meta.not_after));
             }
         }
+
+        // Forget certificates no longer planned, except work in flight or not yet written.
+        let busy = &st.busy_dirs;
+        st.tracks
+            .retain(|d, t| relevant.contains(d) || busy.contains(d) || t.pending.is_some());
+        st.alerted.retain(|d, _| relevant.contains(d));
+        st.expired.retain(|d, _| relevant.contains(d));
+        st.ari_checked.retain(|d, _| relevant.contains(d));
+
         self.write_lines(&lines);
         (jobs, ari)
     }
@@ -612,7 +824,9 @@ impl Shared {
         let picked = tokio::task::spawn_blocking(move || {
             let now = me.clock.now();
             let entries = scan(&me.store);
-            me.select(entries, now)
+            let picked = me.select(entries, now);
+            me.save();
+            picked
         })
         .await;
         let Ok((jobs, ari)) = picked else {
@@ -630,57 +844,67 @@ impl Shared {
     }
 
     async fn run_job(self: Arc<Self>, job: Job) {
-        let result = self
-            .issuer
-            .issue(
-                job.ca,
-                &job.names,
-                job.challenge,
-                &*self.challenges,
-                job.replaces.as_deref(),
-            )
-            .await;
-        let outcome = match (job.ca, result) {
-            (Ca::Staging, Ok(_)) => Outcome::StagingPassed,
-            (Ca::Production, Ok(issued)) => {
-                let window = self.issuer.renewal_info(&issued.chain_pem).await.ok();
-                let me = self.clone();
-                let (dir, names, challenge) = (job.dir.clone(), job.names.clone(), job.challenge);
-                match tokio::task::spawn_blocking(move || {
-                    me.install(&dir, names, challenge, &issued, window)
-                })
-                .await
-                {
-                    Ok(Ok(())) => Outcome::Issued,
-                    Ok(Err(e)) => Outcome::WriteFailed(e),
-                    Err(_) => {
-                        Outcome::WriteFailed(AcmeError::Protocol("the store write task failed"))
-                    }
+        let outcome = if let Some(pending) = job.install.clone() {
+            self.install_outcome(&job.dir, pending).await
+        } else {
+            let result = self
+                .issuer
+                .issue(
+                    job.ca,
+                    &job.names,
+                    job.challenge,
+                    &*self.challenges,
+                    job.replaces.as_deref(),
+                )
+                .await;
+            match (job.ca, result) {
+                (Ca::Staging, Ok(_)) => Outcome::StagingPassed,
+                (Ca::Production, Ok(issued)) => {
+                    let window = self.issuer.renewal_info(&issued.chain_pem).await.ok();
+                    let pending = Arc::new(Pending {
+                        issued,
+                        names: job.names.clone(),
+                        challenge: job.challenge,
+                        window,
+                    });
+                    self.install_outcome(&job.dir, pending).await
                 }
+                (_, Err(e)) => Outcome::Failed(e),
             }
-            (_, Err(e)) => Outcome::Failed(e),
         };
         self.finish(job, outcome).await;
     }
 
-    /// Write an issued certificate (with its ARI window) and reload the live certificates.
-    fn install(
-        &self,
-        dir: &str,
-        names: Vec<String>,
-        challenge: Challenge,
-        issued: &Issued,
-        window: Option<RenewalWindow>,
-    ) -> Result<(), AcmeError> {
-        let info = cert_info(&issued.chain_pem)?;
+    async fn install_outcome(self: &Arc<Self>, dir: &str, pending: Arc<Pending>) -> Outcome {
+        let me = self.clone();
+        let (d, p) = (dir.to_string(), pending.clone());
+        match tokio::task::spawn_blocking(move || me.install(&d, &p)).await {
+            Ok(Ok(())) => Outcome::Issued,
+            Ok(Err(e)) => Outcome::WriteFailed(e, pending),
+            Err(_) => {
+                Outcome::WriteFailed(AcmeError::Protocol("the store write task failed"), pending)
+            }
+        }
+    }
+
+    /// Write an issued certificate (with its ARI window), check that it loads from the
+    /// store, and reload the live certificates. A pair that does not load is never handed
+    /// to `on_issued`.
+    fn install(&self, dir: &str, p: &Pending) -> Result<(), AcmeError> {
+        if !pair_matches(&p.issued.chain_pem, p.issued.key_pem.as_bytes()) {
+            return Err(AcmeError::Certificate(
+                "the issued key does not match the chain",
+            ));
+        }
+        let info = cert_info(&p.issued.chain_pem)?;
         let meta = Meta {
-            names,
+            names: p.names.clone(),
             issuer: info.issuer,
             not_before: info.not_before,
             not_after: info.not_after,
-            ari_window: window.as_ref().map(|w| (w.start, w.end)),
-            ari_explanation_url: window.and_then(|w| w.explanation_url),
-            challenge,
+            ari_window: p.window.as_ref().map(|w| (w.start, w.end)),
+            ari_explanation_url: p.window.as_ref().and_then(|w| w.explanation_url.clone()),
+            challenge: p.challenge,
             account: self.issuer.account().to_string(),
             last_error: None,
             failures: 0,
@@ -688,7 +912,12 @@ impl Shared {
         };
         let _one = lock(&self.writes);
         self.store
-            .write_cert(dir, &issued.chain_pem, &issued.key_pem, &meta)?;
+            .write_cert(dir, &p.issued.chain_pem, &p.issued.key_pem, &meta)?;
+        if load_pair(&self.store.certs_dir().join(dir)).is_none() {
+            return Err(AcmeError::Certificate(
+                "the written certificate does not load",
+            ));
+        }
         (self.on_issued)(dir);
         Ok(())
     }
@@ -701,13 +930,21 @@ impl Shared {
         {
             let mut st = lock(&self.state);
             let st = &mut *st;
-            st.limits.finish();
+            if let Some(r) = &job.reservation {
+                st.limits.finish();
+                // Only a production certificate the CA issued keeps its weekly domain slot;
+                // an issued certificate whose write failed was issued all the same.
+                let issued = matches!(outcome, Outcome::Issued | Outcome::WriteFailed(..))
+                    && job.ca == Ca::Production;
+                if !issued {
+                    st.limits.refund(r);
+                }
+            }
             st.busy_dirs.remove(&job.dir);
             for n in &job.names {
                 st.busy_names.remove(n);
             }
             let track = st.tracks.entry(job.dir.clone()).or_default();
-            let write_failed = matches!(outcome, Outcome::WriteFailed(_));
             let line = |result: &str, error: Option<&str>, next: Option<OffsetDateTime>| {
                 order_line(
                     now,
@@ -720,6 +957,42 @@ impl Shared {
                     next,
                 )
             };
+            // A round failed: count it, back off (at least until `retry_after`) or give up.
+            let mut round_failed =
+                |track: &mut Track,
+                 problem: Option<&str>,
+                 error: String,
+                 retry_after: Option<OffsetDateTime>,
+                 lines: &mut Vec<serde_json::Value>| {
+                    track.challenge = 0;
+                    track.staging_passed = false;
+                    track.failures += 1;
+                    let first = *track.first_failure.get_or_insert(now);
+                    if now - first >= GIVE_UP_AFTER {
+                        track.given_up = true;
+                        track.next_attempt = None;
+                        lines.push(line("failed", problem, None));
+                        lines.push(json!({
+                            "ts": rfc3339(now),
+                            "event": "acme_given_up",
+                            "cert": job.dir,
+                            "names": job.names,
+                            "failing_since": rfc3339(first),
+                        }));
+                    } else {
+                        let mut next = now + backoff(track.failures);
+                        if let Some(after) = retry_after
+                            && after > next
+                        {
+                            next = after;
+                        }
+                        track.next_attempt = Some(next);
+                        lines.push(line("failed", problem, Some(next)));
+                    }
+                    if job.managed {
+                        persist = Some((track.failures, track.next_attempt, error));
+                    }
+                };
             match outcome {
                 Outcome::Issued => {
                     *track = Track {
@@ -730,50 +1003,34 @@ impl Shared {
                     lines.push(line("issued", None, None));
                 }
                 Outcome::StagingPassed => {
+                    // Production starts with the challenge that passed on staging.
                     track.staging_passed = true;
-                    track.challenge = 0;
+                    track.challenge = job.challenge_index;
                     lines.push(line("issued", None, Some(now)));
                 }
-                Outcome::Failed(e) | Outcome::WriteFailed(e) => {
-                    tracing::warn!(cert = %job.dir, error = %e, "acme: order failed");
-                    let problem = e.problem_type();
-                    if !write_failed && track.challenge + 1 < job.challenge_count {
+                Outcome::WriteFailed(e, pending) => {
+                    tracing::warn!(cert = %job.dir, error = %e, "acme: issued but not stored");
+                    track.pending = Some(pending);
+                    round_failed(track, None, e.to_string(), None, &mut lines);
+                }
+                Outcome::Failed(OrderError { error, retry_after }) => {
+                    tracing::warn!(cert = %job.dir, error = %error, "acme: order failed");
+                    let problem = error.problem_type();
+                    if !error.ca_unavailable() && job.challenge_index + 1 < job.challenge_count {
                         // Fall through to the next challenge at once.
-                        track.challenge += 1;
+                        track.challenge = job.challenge_index + 1;
                         lines.push(line("failed", problem, Some(now)));
                     } else {
-                        track.challenge = 0;
-                        track.staging_passed = false;
-                        track.failures += 1;
-                        let first = *track.first_failure.get_or_insert(now);
-                        if now - first >= GIVE_UP_AFTER {
-                            track.given_up = true;
-                            track.next_attempt = None;
-                            lines.push(line("failed", problem, None));
-                            lines.push(json!({
-                                "ts": rfc3339(now),
-                                "event": "acme_given_up",
-                                "cert": job.dir,
-                                "names": job.names,
-                                "failing_since": rfc3339(first),
-                            }));
-                        } else {
-                            let next = now + backoff(track.failures);
-                            track.next_attempt = Some(next);
-                            lines.push(line("failed", problem, Some(next)));
-                        }
-                        if job.managed {
-                            persist = Some((track.failures, track.next_attempt, e.to_string()));
-                        }
+                        round_failed(track, problem, error.to_string(), retry_after, &mut lines);
                     }
                 }
             }
         }
         self.write_lines(&lines);
-        if let Some((failures, next_attempt, error)) = persist {
-            let me = self.clone();
-            let dir = job.dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+        let me = self.clone();
+        let dir = job.dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some((failures, next_attempt, error)) = persist {
                 let _one = lock(&me.writes);
                 if let Ok(Some(mut meta)) = me.store.read_meta(&dir) {
                     meta.failures = failures;
@@ -783,9 +1040,10 @@ impl Shared {
                         tracing::warn!(cert = %dir, error = %e, "acme: cannot record the failure");
                     }
                 }
-            })
-            .await;
-        }
+            }
+            me.save();
+        })
+        .await;
         self.wake.notify_one();
     }
 
@@ -868,6 +1126,8 @@ impl Scheduler {
 
     /// A scheduler that does nothing until `start` (or, in tests, `run_once`), with its
     /// issuer, clock and log given. `Scheduler` only builds; the handle is the scheduler.
+    /// Restores the saved state and counts the store's certificates of the last week
+    /// against their registered domains (reads the store).
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         cfg: AcmeSettings,
@@ -878,11 +1138,49 @@ impl Scheduler {
         clock: Arc<dyn Clock>,
         log: Box<dyn Write + Send>,
     ) -> SchedulerHandle {
-        let limits = Limits::new(
+        let now = clock.now();
+        let mut limits = Limits::new(
             cfg.orders_per_hour,
             cfg.concurrent_orders,
             cfg.per_domain_per_week,
         );
+        for e in scan(&store) {
+            if let Ok(Some(meta)) = e.meta
+                && meta.not_before > now - WEEK
+            {
+                limits.record_issued(&meta.names, meta.not_before);
+            }
+        }
+        let saved: Saved = match store.read_state() {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "acme: unreadable scheduler state, starting afresh");
+                Saved::default()
+            }),
+            Ok(None) => Saved::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "acme: unreadable scheduler state, starting afresh");
+                Saved::default()
+            }
+        };
+        let orders: Vec<OffsetDateTime> = saved.orders.into_iter().filter_map(unix).collect();
+        limits.record_orders(&orders);
+        let tracks = saved
+            .failing
+            .into_iter()
+            .map(|(dir, s)| {
+                (
+                    dir,
+                    Track {
+                        failures: s.failures,
+                        first_failure: s.first_failure.and_then(unix),
+                        next_attempt: s.next_attempt.and_then(unix),
+                        given_up: s.given_up,
+                        restored: true,
+                        ..Track::default()
+                    },
+                )
+            })
+            .collect();
         SchedulerHandle {
             shared: Arc::new(Shared {
                 settings: cfg,
@@ -894,14 +1192,17 @@ impl Scheduler {
                 log: Mutex::new(log),
                 state: Mutex::new(State {
                     plan: Vec::new(),
+                    plan_set: false,
                     limits,
                     busy_names: HashSet::new(),
                     busy_dirs: HashSet::new(),
-                    tracks: HashMap::new(),
+                    tracks,
                     alerted: HashMap::new(),
+                    expired: HashMap::new(),
                     ari_checked: HashMap::new(),
                 }),
                 writes: Mutex::new(()),
+                saved: Mutex::new(Vec::new()),
                 wake: Notify::new(),
             }),
             task: None,
@@ -932,13 +1233,16 @@ impl SchedulerHandle {
     }
 
     /// Replace the plan and tick at once. A name that left the plan is not ordered again,
-    /// but an order in flight for it finishes and its certificate is written. Names given
-    /// up after 30 days of failures are retried.
+    /// but an order in flight for it finishes and its certificate is written. On a reload
+    /// (every plan after the first), certificates given up after 30 days of failures are
+    /// retried; the first plan after a start keeps them given up, as restored. Others keep
+    /// their backoff.
     pub fn set_plan(&self, certs: Vec<CertRequest>) {
         {
             let mut st = lock(&self.shared.state);
             st.plan = certs;
-            for t in st.tracks.values_mut() {
+            let reload = std::mem::replace(&mut st.plan_set, true);
+            for t in st.tracks.values_mut().filter(|_| reload) {
                 if t.given_up {
                     t.given_up = false;
                     t.first_failure = None;
@@ -950,7 +1254,7 @@ impl SchedulerHandle {
     }
 
     /// One tick, waiting for every order and ARI check it started. Returns the number of
-    /// orders started. For tests and tools; `start` runs ticks by itself.
+    /// jobs started. For tests and tools; `start` runs ticks by itself.
     pub async fn run_once(&self) -> usize {
         let (started, handles) = self.shared.tick().await;
         for h in handles {
@@ -983,5 +1287,34 @@ mod tests {
         assert_eq!(backoff(11), m(1024));
         assert_eq!(backoff(12), Duration::days(1));
         assert_eq!(backoff(10_000), Duration::days(1));
+    }
+
+    /// Regression caught: the renewal point falls on the window's edge (its start renews
+    /// as soon as the window opens, so renewals cluster; its end leaves no margin).
+    #[test]
+    fn ari_point_strictly_inside_the_window() {
+        let start = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        for span in [2i64, 3, 60, 86_400 * 2] {
+            for i in 0..200 {
+                let meta = Meta {
+                    names: vec![],
+                    issuer: String::new(),
+                    not_before: start,
+                    not_after: start,
+                    ari_window: Some((start, start + Duration::seconds(span))),
+                    ari_explanation_url: None,
+                    challenge: Challenge::Http01,
+                    account: String::new(),
+                    last_error: None,
+                    failures: 0,
+                    next_attempt: None,
+                };
+                let at = renew_at(&format!("d{i}.example"), &meta);
+                assert!(
+                    at > start && at < start + Duration::seconds(span),
+                    "{span} {i}"
+                );
+            }
+        }
     }
 }
