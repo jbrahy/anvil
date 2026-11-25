@@ -390,3 +390,143 @@ fn mismatched_key_is_skipped() {
     assert_eq!((r.imported, r.skipped), (0, 1));
     assert!(r.lines[0].contains("not the key"));
 }
+
+/// Every path under `dir`, relative, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            out.push(p.strip_prefix(base).unwrap().display().to_string());
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                walk(base, &p, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+// Catches: a hostile renewal conf (server and account made of `..`) steering the account
+// read to a planted key outside certbot's accounts directory; a `.hidden` lineage name; a
+// live/<name> link leading outside the certbot tree. Nothing may be written outside
+// <store>/{versions,certs,accounts}.
+#[test]
+fn hostile_paths_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cb = tmp.path().join("nest/letsencrypt");
+    let store = tmp.path().join("store");
+    std::fs::create_dir_all(&cb).unwrap();
+    // `accounts/x/../..` is the certbot dir; `../..` more reaches the tempdir, where a valid
+    // account is planted.
+    std::fs::create_dir_all(cb.join("accounts/x")).unwrap();
+    let scratch = tmp.path().join("scratch");
+    ec_account(&scratch);
+    let planted = scratch
+        .join("accounts/acme-v02.api.letsencrypt.org/directory")
+        .join(ACCOUNT);
+    for f in ["regr.json", "private_key.json"] {
+        std::fs::copy(planted.join(f), tmp.path().join(f)).unwrap();
+    }
+    std::fs::remove_dir_all(&scratch).unwrap();
+
+    let good = cert(&["evil.example"], 60);
+    lineage(&cb, "evil.example", 1, &good, false);
+    write(
+        &cb.join("renewal/evil.example.conf"),
+        "[renewalparams]\nserver = https://x/../..\naccount = ../..\n",
+    );
+    lineage(&cb, ".hidden", 1, &cert(&["hidden.example"], 60), false);
+    // live/linked is a link to a directory holding a valid pair outside the tree.
+    let outside = tmp.path().join("outside");
+    let pems = cert(&["linked.example"], 60);
+    write(&outside.join("fullchain.pem"), &pems.0);
+    write(&outside.join("privkey.pem"), &pems.1);
+    std::os::unix::fs::symlink(&outside, cb.join("live/linked")).unwrap();
+
+    let outside_before: Vec<String> = listing(tmp.path())
+        .into_iter()
+        .filter(|p| !p.starts_with("store"))
+        .collect();
+    let r = import_certbot(&cb, &store, false).unwrap();
+    let all = r.lines.join("\n");
+    assert!(
+        all.contains("skipped .hidden: not a usable directory name"),
+        "{all}"
+    );
+    assert!(all.contains("skipped linked: not a directory"), "{all}");
+    assert!(all.contains("imported evil.example"), "{all}");
+    assert!(all.contains("not usable"), "{all}");
+    assert!(!all.contains("account: imported"), "{all}");
+
+    let s = ManagedStore::open(&store).unwrap();
+    assert_eq!(s.read_meta("evil.example").unwrap().unwrap().account, "");
+    assert!(s.read_meta("linked").unwrap().is_none());
+    assert_eq!(
+        std::fs::read_dir(store.join("accounts")).unwrap().count(),
+        0
+    );
+    let mut top: Vec<String> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    top.sort();
+    assert_eq!(top, ["accounts", "certs", "versions"]);
+    let outside_after: Vec<String> = listing(tmp.path())
+        .into_iter()
+        .filter(|p| !p.starts_with("store"))
+        .collect();
+    assert_eq!(outside_before, outside_after);
+}
+
+// Catches: a lineage whose name is not UTF-8 vanishing from the report instead of being
+// listed as skipped.
+#[test]
+fn non_utf8_lineage_is_reported() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_t, cb, store) = fixture();
+    let bad = cb
+        .join("live")
+        .join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    if std::fs::create_dir_all(&bad).is_err() {
+        return; // this filesystem refuses such names; nothing to test
+    }
+    let r = import_certbot(&cb, &store, false).unwrap();
+    assert_eq!((r.imported, r.skipped), (0, 1), "{:#?}", r.lines);
+    assert!(
+        r.lines[0].starts_with("skipped bad") && r.lines[0].contains("not UTF-8"),
+        "{:#?}",
+        r.lines
+    );
+}
+
+// Catches: reading an unbounded file (a huge file or a link to a device) into memory: a
+// private key, then an account registration, over 1 MiB are skipped with a reason.
+#[test]
+fn oversized_files_are_refused() {
+    let (_t, cb, store) = fixture();
+    lineage(&cb, "a.example", 1, &cert(&["a.example"], 60), true);
+    let big = "a".repeat((1 << 20) + 1);
+    write(&cb.join("archive/a.example/privkey1.pem"), &big);
+    lineage(&cb, "b.example", 1, &cert(&["b.example"], 60), true);
+    ec_account(&cb);
+    write(
+        &cb.join("accounts/acme-v02.api.letsencrypt.org/directory")
+            .join(ACCOUNT)
+            .join("regr.json"),
+        &big,
+    );
+    let r = import_certbot(&cb, &store, false).unwrap();
+    let all = r.lines.join("\n");
+    assert!(
+        all.contains("skipped a.example: privkey.pem cannot be read (or is over 1 MiB)"),
+        "{all}"
+    );
+    assert!(all.contains("imported b.example"), "{all}");
+    assert!(
+        all.contains("not imported (its registration file is missing or over 1 MiB)"),
+        "{all}"
+    );
+}

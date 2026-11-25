@@ -46,7 +46,7 @@ pub fn import_certbot(
     dry_run: bool,
 ) -> Result<ImportReport, ImportError> {
     let live = certbot_dir.join("live");
-    let mut names = Vec::new();
+    let mut names: Vec<(String, Option<&'static str>)> = Vec::new();
     for entry in std::fs::read_dir(&live).map_err(|e| ImportError::Source {
         path: live.clone(),
         kind: e.kind(),
@@ -55,12 +55,14 @@ pub fn import_certbot(
             path: live.clone(),
             kind: e.kind(),
         })?;
-        // `live/README` and stray files are not lineages.
-        if entry.path().is_dir()
-            && let Some(name) = entry.file_name().to_str()
-        {
-            names.push(name.to_string());
+        // `live/README` and stray files are not lineages. A lineage is a real directory:
+        // one that is a link could lead anywhere.
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
+        if !is_dir && !is_link {
+            continue;
         }
+        names.push(lineage_name(&entry.file_name(), is_dir));
     }
     names.sort();
 
@@ -73,8 +75,11 @@ pub fn import_certbot(
     // Read each lineage first, so the accounts are settled before any Meta names one.
     let lineages: Vec<(String, Result<Lineage, String>)> = names
         .into_iter()
-        .map(|n| {
-            let l = read_lineage(certbot_dir, &n);
+        .map(|(n, bad)| {
+            let l = match bad {
+                Some(why) => Err(why.to_string()),
+                None => read_lineage(certbot_dir, &n),
+            };
             (n, l)
         })
         .collect();
@@ -150,6 +155,38 @@ pub fn import_certbot(
     Ok(report)
 }
 
+/// A `live/` entry's display name and, when it cannot be a lineage, why. A name that is not
+/// UTF-8 is reported (lossily), never dropped.
+fn lineage_name(os: &std::ffi::OsStr, is_dir: bool) -> (String, Option<&'static str>) {
+    match os.to_str() {
+        Some(n) if is_dir => (n.to_string(), None),
+        Some(n) => (n.to_string(), Some("not a directory")),
+        None => (
+            os.to_string_lossy().into_owned(),
+            Some("the name is not UTF-8"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lineage_name;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Catches: a lineage whose name is not UTF-8 vanishing from the report (some
+    // filesystems, macOS among them, cannot even create such a name for an integration test).
+    #[test]
+    fn non_utf8_name_is_reported_not_dropped() {
+        let (shown, why) = lineage_name(std::ffi::OsStr::from_bytes(b"bad\xff"), true);
+        assert!(shown.starts_with("bad"));
+        assert_eq!(why, Some("the name is not UTF-8"));
+        assert_eq!(
+            lineage_name(std::ffi::OsStr::new("ok"), true),
+            ("ok".into(), None)
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum AccountOutcome {
     Imported,
@@ -184,8 +221,8 @@ struct Lineage {
 /// A missing or unreadable conf is an empty one.
 fn read_conf(certbot_dir: &Path, name: &str) -> Conf {
     let mut conf = Conf::default();
-    let Ok(text) =
-        std::fs::read_to_string(certbot_dir.join("renewal").join(format!("{name}.conf")))
+    let Ok(text) = read_capped(&certbot_dir.join("renewal").join(format!("{name}.conf")))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
     else {
         return conf;
     };
@@ -206,6 +243,28 @@ fn read_conf(certbot_dir: &Path, name: &str) -> Conf {
     conf
 }
 
+/// The most any file read here may hold. A certificate chain, a key, a conf or a JWK is a few
+/// KiB; a link to a device or a huge file is refused, not read into memory.
+const MAX_FILE: u64 = 1 << 20;
+
+/// Read a file of at most `MAX_FILE` bytes; a bigger one is an error.
+fn read_capped(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    let mut out = Zeroizing::new(Vec::new());
+    std::fs::File::open(path)?
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::other("too large"));
+    }
+    Ok(out)
+}
+
+fn read_capped_string(path: &Path) -> std::io::Result<String> {
+    let mut bytes = read_capped(path)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| std::io::Error::other("not UTF-8"))
+}
+
 fn leaf_der(pem: &str) -> Option<Vec<u8>> {
     let leaf = CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()?
@@ -220,11 +279,11 @@ fn read_lineage(certbot_dir: &Path, name: &str) -> Result<Lineage, String> {
         return Err("not a usable directory name".into());
     }
     let dir = certbot_dir.join("live").join(name);
-    let chain = std::fs::read_to_string(dir.join("fullchain.pem"))
-        .map_err(|_| "fullchain.pem cannot be read")?;
+    let chain = read_capped_string(&dir.join("fullchain.pem"))
+        .map_err(|_| "fullchain.pem cannot be read (or is over 1 MiB)")?;
     let key = Zeroizing::new(
-        std::fs::read_to_string(dir.join("privkey.pem"))
-            .map_err(|_| "privkey.pem cannot be read")?,
+        read_capped_string(&dir.join("privkey.pem"))
+            .map_err(|_| "privkey.pem cannot be read (or is over 1 MiB)")?,
     );
     let info = cert_info(&chain).map_err(|_| "fullchain.pem holds no usable certificate")?;
     if info.names.is_empty() {
@@ -272,7 +331,7 @@ fn import_lineage(
 ) -> Result<String, String> {
     // What the store holds now: the same leaf is nothing new; a certificate that expires
     // later than certbot's is anvil's own renewal and is kept.
-    let held = std::fs::read_to_string(store_dir.join("certs").join(name).join("fullchain.pem"))
+    let held = read_capped_string(&store_dir.join("certs").join(name).join("fullchain.pem"))
         .ok()
         .and_then(|pem| Some((leaf_der(&pem)?, cert_info(&pem).ok()?)));
     if let Some((held_leaf, held_info)) = held {
@@ -378,14 +437,14 @@ fn import_account(
     }
     dir.push(id);
 
-    let Ok(regr) = std::fs::read(dir.join("regr.json")) else {
-        return AccountOutcome::Unusable("its registration file is missing");
+    let Ok(regr) = read_capped(&dir.join("regr.json")) else {
+        return AccountOutcome::Unusable("its registration file is missing or over 1 MiB");
     };
     let Ok(Regr { uri }) = serde_json::from_slice(&regr) else {
         return AccountOutcome::Unusable("its registration file cannot be read");
     };
-    let Ok(raw) = std::fs::read(dir.join("private_key.json")).map(Zeroizing::new) else {
-        return AccountOutcome::Unusable("its key file is missing");
+    let Ok(raw) = read_capped(&dir.join("private_key.json")) else {
+        return AccountOutcome::Unusable("its key file is missing or over 1 MiB");
     };
     let Ok(jwk) = serde_json::from_slice::<Jwk>(&raw) else {
         return AccountOutcome::Unusable("its key file cannot be read");
@@ -413,9 +472,7 @@ fn import_account(
         return AccountOutcome::Unusable("its key is not a valid P-256 key");
     };
 
-    let existing = std::fs::read(store_dir.join("accounts").join(account_file_name(server)))
-        .map(Zeroizing::new)
-        .ok();
+    let existing = read_capped(&store_dir.join("accounts").join(account_file_name(server))).ok();
     if let Some(bytes) = existing {
         let same = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
