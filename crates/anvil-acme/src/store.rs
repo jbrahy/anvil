@@ -129,6 +129,9 @@ pub struct ManagedStore {
     root: PathBuf,
     #[cfg(feature = "test-hooks")]
     crash: std::sync::Mutex<Option<(CrashPoint, u32)>>,
+    /// Test hook: the next this many keys are written group-readable (so they do not load).
+    #[cfg(feature = "test-hooks")]
+    open_keys: std::sync::Mutex<u32>,
 }
 
 impl std::fmt::Debug for ManagedStore {
@@ -243,6 +246,8 @@ impl ManagedStore {
             root: dir.to_path_buf(),
             #[cfg(feature = "test-hooks")]
             crash: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            open_keys: std::sync::Mutex::new(0),
         })
     }
 
@@ -266,6 +271,25 @@ impl ManagedStore {
     #[cfg(feature = "test-hooks")]
     pub fn crash_at_for_test(&self, point: CrashPoint) {
         self.crash_times_for_test(point, u32::MAX);
+    }
+
+    /// Test hook: write the next `times` private keys mode 640, which the loader refuses.
+    #[cfg(feature = "test-hooks")]
+    pub fn open_keys_for_test(&self, times: u32) {
+        *self.open_keys.lock().unwrap() = times;
+    }
+
+    /// The mode the next private key is written with.
+    fn key_mode(&self) -> u32 {
+        #[cfg(feature = "test-hooks")]
+        {
+            let mut n = self.open_keys.lock().unwrap();
+            if *n > 0 {
+                *n -= 1;
+                return 0o640;
+            }
+        }
+        0o600
     }
 
     /// Test hook: make the next `times` writes stop at `point`.
@@ -337,7 +361,7 @@ impl ManagedStore {
             .mode(0o700)
             .create(&version)
             .map_err(io_err(&version))?;
-        write_new(&version.join(PRIVKEY), key_pem.as_bytes(), 0o600)?;
+        write_new(&version.join(PRIVKEY), key_pem.as_bytes(), self.key_mode())?;
         write_new(&version.join(FULLCHAIN), chain_pem.as_bytes(), 0o644)?;
         write_new(&version.join(META), meta_toml.as_bytes(), 0o644)?;
         fsync_dir(&version)?;
@@ -372,6 +396,49 @@ impl ManagedStore {
             }
         }
         fsync_dir(&vdir)
+    }
+
+    /// The version `certs/<dir_name>` points at now; `None` when there is no link yet.
+    pub fn current_version(&self, dir_name: &str) -> Result<Option<u64>, StoreError> {
+        check_name(dir_name)?;
+        let link = self.certs_dir().join(dir_name);
+        match std::fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => Ok(std::fs::read_link(&link)
+                .map_err(io_err(&link))?
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<u64>().ok())),
+            Ok(_) => Err(StoreError::NotManaged(dir_name.to_string())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(&link)(e)),
+        }
+    }
+
+    /// Point `certs/<dir_name>` back at `version` (one atomic rename), or remove the link
+    /// when `version` is `None` (there was no certificate before).
+    pub fn restore_version(&self, dir_name: &str, version: Option<u64>) -> Result<(), StoreError> {
+        check_name(dir_name)?;
+        let certs = self.certs_dir();
+        let link = certs.join(dir_name);
+        match version {
+            None => match std::fs::remove_file(&link) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&link)(e)),
+            },
+            Some(n) => {
+                let vdir = self.root.join("versions").join(dir_name);
+                let tmp = vdir.join(LINK_TMP);
+                let _ = std::fs::remove_file(&tmp);
+                let target = Path::new("..")
+                    .join("versions")
+                    .join(dir_name)
+                    .join(n.to_string());
+                std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
+                std::fs::rename(&tmp, &link).map_err(io_err(&link))?;
+            }
+        }
+        fsync_dir(&certs)
     }
 
     /// The scheduler's saved state, `<store>/scheduler-state.json`, if any. A file group or

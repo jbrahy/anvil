@@ -56,6 +56,8 @@ const GIVE_UP_AFTER: Duration = Duration::days(30);
 const STAGING_AFTER: u32 = 3;
 /// The window of the per-domain cap.
 const WEEK: Duration = Duration::days(7);
+/// The longest wait a CA's `Retry-After` can impose.
+const RETRY_AFTER_MAX: Duration = Duration::days(7);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -162,11 +164,17 @@ impl AcmeIssuer {
     }
 }
 
+/// A CA-supplied time as `OffsetDateTime`, or `None` when it is out of range.
+fn to_offset(t: std::time::SystemTime) -> Option<OffsetDateTime> {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    OffsetDateTime::from_unix_timestamp(i64::try_from(secs).ok()?).ok()
+}
+
 /// The error, with the `Retry-After` the account's CA sent since `since`.
 fn with_retry(account: &Account, since: std::time::SystemTime, error: AcmeError) -> OrderError {
     OrderError {
         error,
-        retry_after: account.retry_after_since(since).map(OffsetDateTime::from),
+        retry_after: account.retry_after_since(since).and_then(to_offset),
     }
 }
 
@@ -314,13 +322,42 @@ struct Job {
     install: Option<Arc<Pending>>,
 }
 
+/// A managed certificate's failure to write into its meta: dir, failures, next attempt,
+/// error.
+type Persist = Option<(String, u32, Option<OffsetDateTime>, String)>;
+
+/// Owns a running job until `finish` takes it. Dropped with the job still inside (the task
+/// panicked or was cancelled), it records the job as failed, which releases its names,
+/// its concurrency slot and its domain slots.
+struct JobGuard {
+    shared: Arc<Shared>,
+    job: Option<Job>,
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        let error = AcmeError::Internal("the order task stopped before it finished");
+        let persist = self.shared.record(job, Outcome::Failed(error.into()));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let me = self.shared.clone();
+            rt.spawn_blocking(move || me.after(persist));
+        }
+        self.shared.wake.notify_one();
+    }
+}
+
 enum Outcome {
     Issued,
     StagingPassed,
     Failed(OrderError),
     /// The CA issued but the certificate is not in the store: the write is retried after a
-    /// backoff, and no other challenge is tried (that would be a second real order).
-    WriteFailed(AcmeError, Arc<Pending>),
+    /// backoff (when the certificate is kept), and no other challenge is tried (that would
+    /// be a second real order). A certificate that can never be written (its key does not
+    /// match, or it has expired) is dropped, so a fresh order can follow.
+    WriteFailed(AcmeError, Option<Arc<Pending>>),
 }
 
 /// What the store holds for one directory.
@@ -688,7 +725,9 @@ impl Shared {
             .tracks
             .iter()
             .filter(|(dir, t)| {
-                !st.busy_dirs.contains(*dir) && t.next_attempt.is_none_or(|a| a <= now)
+                !t.given_up
+                    && !st.busy_dirs.contains(*dir)
+                    && t.next_attempt.is_none_or(|a| a <= now)
             })
             .filter_map(|(dir, t)| Some((dir.clone(), t.pending.clone()?)))
             .collect();
@@ -844,6 +883,13 @@ impl Shared {
     }
 
     async fn run_job(self: Arc<Self>, job: Job) {
+        // Until `finish` takes the job back, a panic (or a cancelled task) records the
+        // order as failed and releases its names and limits on drop.
+        let mut guard = JobGuard {
+            shared: self.clone(),
+            job: Some(job),
+        };
+        let job = guard.job.as_ref().expect("set above");
         let outcome = if let Some(pending) = job.install.clone() {
             self.install_outcome(&job.dir, pending).await
         } else {
@@ -872,6 +918,7 @@ impl Shared {
                 (_, Err(e)) => Outcome::Failed(e),
             }
         };
+        let job = guard.job.take().expect("taken once");
         self.finish(job, outcome).await;
     }
 
@@ -880,23 +927,32 @@ impl Shared {
         let (d, p) = (dir.to_string(), pending.clone());
         match tokio::task::spawn_blocking(move || me.install(&d, &p)).await {
             Ok(Ok(())) => Outcome::Issued,
-            Ok(Err(e)) => Outcome::WriteFailed(e, pending),
-            Err(_) => {
-                Outcome::WriteFailed(AcmeError::Protocol("the store write task failed"), pending)
-            }
+            Ok(Err((e, keep))) => Outcome::WriteFailed(e, keep.then_some(pending)),
+            Err(_) => Outcome::WriteFailed(
+                AcmeError::Protocol("the store write task failed"),
+                Some(pending),
+            ),
         }
     }
 
     /// Write an issued certificate (with its ARI window), check that it loads from the
     /// store, and reload the live certificates. A pair that does not load is never handed
-    /// to `on_issued`.
-    fn install(&self, dir: &str, p: &Pending) -> Result<(), AcmeError> {
+    /// to `on_issued`, and the store is switched back to the version it replaced. The error
+    /// says whether the certificate is worth another write (false: drop it).
+    fn install(&self, dir: &str, p: &Pending) -> Result<(), (AcmeError, bool)> {
         if !pair_matches(&p.issued.chain_pem, p.issued.key_pem.as_bytes()) {
-            return Err(AcmeError::Certificate(
-                "the issued key does not match the chain",
+            return Err((
+                AcmeError::Certificate("the issued key does not match the chain"),
+                false,
             ));
         }
-        let info = cert_info(&p.issued.chain_pem)?;
+        let info = cert_info(&p.issued.chain_pem).map_err(|e| (e, false))?;
+        if info.not_after <= self.clock.now() {
+            return Err((
+                AcmeError::Certificate("the issued certificate has expired"),
+                false,
+            ));
+        }
         let meta = Meta {
             names: p.names.clone(),
             issuer: info.issuer,
@@ -911,11 +967,21 @@ impl Shared {
             next_attempt: None,
         };
         let _one = lock(&self.writes);
+        let previous = self
+            .store
+            .current_version(dir)
+            .map_err(|e| (e.into(), true))?;
         self.store
-            .write_cert(dir, &p.issued.chain_pem, &p.issued.key_pem, &meta)?;
+            .write_cert(dir, &p.issued.chain_pem, &p.issued.key_pem, &meta)
+            .map_err(|e| (e.into(), true))?;
         if load_pair(&self.store.certs_dir().join(dir)).is_none() {
-            return Err(AcmeError::Certificate(
-                "the written certificate does not load",
+            // Back to the pair this replaced, so the next write cannot prune it.
+            if let Err(e) = self.store.restore_version(dir, previous) {
+                tracing::warn!(cert = %dir, error = %e, "acme: cannot restore the previous certificate");
+            }
+            return Err((
+                AcmeError::Certificate("the written certificate does not load"),
+                true,
             ));
         }
         (self.on_issued)(dir);
@@ -924,13 +990,39 @@ impl Shared {
 
     /// Record an order's outcome, log it, and release its limits and names.
     async fn finish(self: Arc<Self>, job: Job, outcome: Outcome) {
+        let persist = self.record(job, outcome);
+        let me = self.clone();
+        let _ = tokio::task::spawn_blocking(move || me.after(persist)).await;
+        self.wake.notify_one();
+    }
+
+    /// Store a failure in the certificate's meta (when managed) and save the state file.
+    /// Blocks.
+    fn after(&self, persist: Persist) {
+        if let Some((dir, failures, next_attempt, error)) = persist {
+            let _one = lock(&self.writes);
+            if let Ok(Some(mut meta)) = self.store.read_meta(&dir) {
+                meta.failures = failures;
+                meta.next_attempt = next_attempt;
+                meta.last_error = Some(error);
+                if let Err(e) = self.store.update_meta(&dir, &meta) {
+                    tracing::warn!(cert = %dir, error = %e, "acme: cannot record the failure");
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// Record a job's outcome, log it, and release its names and limits. Never blocks on
+    /// the store; returns what `after` must persist.
+    fn record(&self, mut job: Job, outcome: Outcome) -> Persist {
         let now = self.clock.now();
         let mut lines = Vec::new();
         let mut persist = None;
         {
             let mut st = lock(&self.state);
             let st = &mut *st;
-            if let Some(r) = &job.reservation {
+            if let Some(r) = job.reservation.take() {
                 st.limits.finish();
                 // Only a production certificate the CA issued keeps its weekly domain slot;
                 // an issued certificate whose write failed was issued all the same.
@@ -981,7 +1073,8 @@ impl Shared {
                         }));
                     } else {
                         let mut next = now + backoff(track.failures);
-                        if let Some(after) = retry_after
+                        // A CA's Retry-After, at most a week.
+                        if let Some(after) = retry_after.map(|a| a.min(now + RETRY_AFTER_MAX))
                             && after > next
                         {
                             next = after;
@@ -990,7 +1083,8 @@ impl Shared {
                         lines.push(line("failed", problem, Some(next)));
                     }
                     if job.managed {
-                        persist = Some((track.failures, track.next_attempt, error));
+                        persist =
+                            Some((job.dir.clone(), track.failures, track.next_attempt, error));
                     }
                 };
             match outcome {
@@ -1010,7 +1104,7 @@ impl Shared {
                 }
                 Outcome::WriteFailed(e, pending) => {
                     tracing::warn!(cert = %job.dir, error = %e, "acme: issued but not stored");
-                    track.pending = Some(pending);
+                    track.pending = pending;
                     round_failed(track, None, e.to_string(), None, &mut lines);
                 }
                 Outcome::Failed(OrderError { error, retry_after }) => {
@@ -1027,24 +1121,7 @@ impl Shared {
             }
         }
         self.write_lines(&lines);
-        let me = self.clone();
-        let dir = job.dir.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some((failures, next_attempt, error)) = persist {
-                let _one = lock(&me.writes);
-                if let Ok(Some(mut meta)) = me.store.read_meta(&dir) {
-                    meta.failures = failures;
-                    meta.next_attempt = next_attempt;
-                    meta.last_error = Some(error);
-                    if let Err(e) = me.store.update_meta(&dir, &meta) {
-                        tracing::warn!(cert = %dir, error = %e, "acme: cannot record the failure");
-                    }
-                }
-            }
-            me.save();
-        })
-        .await;
-        self.wake.notify_one();
+        persist
     }
 
     /// Fetch and store ARI windows, one certificate at a time.
@@ -1151,17 +1228,28 @@ impl Scheduler {
                 limits.record_issued(&meta.names, meta.not_before);
             }
         }
-        let saved: Saved = match store.read_state() {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "acme: unreadable scheduler state, starting afresh");
-                Saved::default()
-            }),
-            Ok(None) => Saved::default(),
+        // A missing state file is a first start. One that cannot be trusted (unreadable,
+        // corrupt, or open to group or other) may have hidden recent orders: the hourly
+        // bucket is treated as full for an hour.
+        let saved: Option<Saved> = match store.read_state() {
+            Ok(None) => Some(Saved::default()),
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes)
+                .map_err(|e| tracing::warn!(error = %e, "acme: corrupt scheduler state"))
+                .ok(),
             Err(e) => {
-                tracing::warn!(error = %e, "acme: unreadable scheduler state, starting afresh");
-                Saved::default()
+                tracing::warn!(error = %e, "acme: unreadable scheduler state");
+                None
             }
         };
+        let saved = saved.unwrap_or_else(|| {
+            eprintln!(
+                "anvil: warning: acme scheduler state unusable; no orders for an hour (see the log)"
+            );
+            Saved {
+                orders: vec![now.unix_timestamp(); cfg.orders_per_hour as usize],
+                failing: BTreeMap::new(),
+            }
+        });
         let orders: Vec<OffsetDateTime> = saved.orders.into_iter().filter_map(unix).collect();
         limits.record_orders(&orders);
         let tracks = saved

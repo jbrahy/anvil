@@ -34,6 +34,8 @@ pub enum AcmeError {
     Roots(String),
     Certificate(&'static str),
     Store(StoreError),
+    /// A failure inside anvil (for example an order task that stopped early).
+    Internal(&'static str),
 }
 
 impl AcmeError {
@@ -50,7 +52,9 @@ impl AcmeError {
 }
 
 impl AcmeError {
-    /// The CA (or the way to it) is not taking orders now: rate limited, a server error, a
+    /// The round ends here (an internal failure also ends it). The CA (or the way to it) is
+    /// not taking orders now: rate limited (a `rateLimited`
+    /// problem or a bare HTTP 429), a server error, a
     /// connection failure or a timeout. Another challenge would fail the same way, so the
     /// round ends.
     pub fn ca_unavailable(&self) -> bool {
@@ -62,9 +66,9 @@ impl AcmeError {
                 problem_type
                     .as_deref()
                     .is_some_and(|t| t.ends_with(":rateLimited"))
-                    || status.is_some_and(|s| s >= 500)
+                    || status.is_some_and(|s| s == 429 || s >= 500)
             }
-            AcmeError::Transport(_) | AcmeError::Timeout => true,
+            AcmeError::Transport(_) | AcmeError::Timeout | AcmeError::Internal(_) => true,
             _ => false,
         }
     }
@@ -108,6 +112,7 @@ impl fmt::Display for AcmeError {
             AcmeError::Roots(m) => write!(f, "trust roots: {m}"),
             AcmeError::Certificate(m) => write!(f, "issued certificate: {m}"),
             AcmeError::Store(e) => write!(f, "{e}"),
+            AcmeError::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
 }

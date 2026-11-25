@@ -25,8 +25,26 @@ pub enum Refusal {
     Domain(String),
 }
 
-/// The domain slots an order holds until it ends: refunded unless it issued.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The domain slots an order holds until it ends: refunded unless it issued. Refunding
+/// consumes it, so it cannot be refunded twice:
+///
+/// ```
+/// # use anvil_acme::limits::Limits;
+/// # let now = time::OffsetDateTime::UNIX_EPOCH;
+/// let mut l = Limits::new(10, 10, 10);
+/// let r = l.try_start(&["a.example.com".to_string()], now).unwrap();
+/// l.refund(r);
+/// ```
+///
+/// ```compile_fail
+/// # use anvil_acme::limits::Limits;
+/// # let now = time::OffsetDateTime::UNIX_EPOCH;
+/// let mut l = Limits::new(10, 10, 10);
+/// let r = l.try_start(&["a.example.com".to_string()], now).unwrap();
+/// l.refund(r);
+/// l.refund(r);
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct Reservation {
     at: OffsetDateTime,
     domains: Vec<String>,
@@ -109,7 +127,7 @@ impl Limits {
     }
 
     /// Give back the domain slots of an order that issued no production certificate.
-    pub fn refund(&mut self, r: &Reservation) {
+    pub fn refund(&mut self, r: Reservation) {
         for d in &r.domains {
             if let Some(times) = self.domains.get_mut(d)
                 && let Some(i) = times.iter().position(|t| *t == r.at)
@@ -207,7 +225,7 @@ mod tests {
         let mut l = Limits::new(100, 10, 1);
         let r = l.try_start(&v(&["a.example.com"]), t).unwrap();
         l.finish();
-        l.refund(&r);
+        l.refund(r);
         assert!(l.try_start(&v(&["b.example.com"]), t).is_ok());
         assert_eq!(
             l.try_start(&v(&["c.example.com"]), t),

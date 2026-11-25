@@ -149,13 +149,20 @@ pub(crate) struct AcmeHttp {
     retry: RetrySlot,
 }
 
-/// `Retry-After` as delay-seconds or an HTTP date.
+/// The longest wait a `Retry-After` can impose.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// `Retry-After` as delay-seconds or an HTTP date, at most `RETRY_AFTER_MAX` from `now`.
 fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
     let value = value.trim();
-    match value.parse::<u64>() {
-        Ok(secs) => now.checked_add(Duration::from_secs(secs)),
-        Err(_) => httpdate::parse_http_date(value).ok(),
-    }
+    let wait = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO),
+    };
+    now.checked_add(wait.min(RETRY_AFTER_MAX))
 }
 
 impl AcmeHttp {
@@ -342,6 +349,9 @@ mod tests {
         assert!(seen >= before);
         let wait = until.duration_since(seen).unwrap();
         assert_eq!(wait.as_secs(), 120);
+        // A huge delay is capped at a week, and converts without overflow.
+        let far = parse_retry_after("300000000000", before).unwrap();
+        assert_eq!(far.duration_since(before).unwrap(), RETRY_AFTER_MAX);
         let date = httpdate::fmt_http_date(before + Duration::from_secs(3600));
         let parsed = parse_retry_after(&date, before).unwrap();
         assert!(parsed.duration_since(before).unwrap().as_secs() >= 3599);
