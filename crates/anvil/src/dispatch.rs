@@ -1,9 +1,10 @@
 //! Per-connection request loop: policy evaluation and outcome dispatch.
 
 use crate::access_log::{Entry, Term, X402Log, millis};
+use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
-    LocalParts, Shared, UpstreamReq, decide, error_parts, fail, host_covered, local_parts,
-    log_entry, send_upstream,
+    LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail, host_covered,
+    local_parts, log_entry, send_upstream,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -25,21 +26,22 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// handshake.
 #[derive(Clone)]
 pub(crate) enum Transport {
-    Plain,
+    /// Cleartext, with the HTTP-01 challenges this listener answers (if any).
+    Plain(Option<Arc<AcmeChallenges>>),
     Tls(Arc<[String]>),
 }
 
 impl Transport {
     fn scheme(&self) -> &'static str {
         match self {
-            Transport::Plain => "http",
+            Transport::Plain(_) => "http",
             Transport::Tls(_) => "https",
         }
     }
 
     fn names(&self) -> Option<&[String]> {
         match self {
-            Transport::Plain => None,
+            Transport::Plain(_) => None,
             Transport::Tls(names) => Some(names),
         }
     }
@@ -121,6 +123,21 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         headers: &head.headers,
         peer_ip: peer,
     };
+    // An ACME HTTP-01 answer, before any policy: only a pending token, only GET and HEAD.
+    // Any other request, including another token under the same prefix, takes the normal path.
+    if let Transport::Plain(Some(c)) = transport
+        && let Some(key_auth) = acme_answer(c, head)
+    {
+        let mut entry = Entry::new(listener, peer);
+        entry.proto = proto(head.version);
+        entry.method = Some(facts.method.as_str());
+        entry.host = Some(facts.host.as_str());
+        entry.path = Some(facts.path.raw());
+        let close = !head.keep_alive || unread_body(head);
+        let close = send_parts(conn, head, acme_parts(key_auth), close, &mut entry).await;
+        shared.log.record(entry, start);
+        return close;
+    }
     if !host_covered(transport.names(), &head.valid.host) {
         let mut entry = Entry::new(listener, peer);
         entry.proto = proto(head.version);
@@ -170,6 +187,19 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     shared.log.record(entry, start);
     close
+}
+
+/// The key authorization when `head` is a GET or HEAD of a pending HTTP-01 token.
+fn acme_answer(challenges: &AcmeChallenges, head: &RequestHead) -> Option<String> {
+    if head.method != http::Method::GET && head.method != http::Method::HEAD {
+        return None;
+    }
+    let token = head
+        .valid
+        .path
+        .raw()
+        .strip_prefix("/.well-known/acme-challenge/")?;
+    challenges.http01_get(token)
 }
 
 /// 421: the Host is not covered by the connection's certificate. The connection stays open

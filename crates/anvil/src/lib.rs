@@ -4,6 +4,7 @@
 //! `dispatch` is the HTTP/1 driver and `h2` the HTTP/2 driver.
 
 mod access_log;
+mod acme_challenges;
 mod core;
 mod dispatch;
 mod h2;
@@ -12,5 +13,6 @@ mod runtime;
 mod server;
 
 pub use access_log::AccessLog;
+pub use acme_challenges::AcmeChallenges;
 pub use runtime::{ReloadHandle, reload_on};
-pub use server::{ListenerSpec, run, serve, spawn_conn};
+pub use server::{Http01, ListenerSpec, run, serve, spawn_conn};

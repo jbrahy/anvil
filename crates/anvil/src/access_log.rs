@@ -290,6 +290,8 @@ pub(crate) enum OutcomeKind {
     Respond,
     Deny,
     Error,
+    /// An ACME HTTP-01 challenge answered by anvil itself.
+    Acme,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

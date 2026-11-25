@@ -108,6 +108,7 @@ impl Srv {
             name: "http".into(),
             socket,
             tls: resolver.map(anvil_tls::server_config),
+            http01: None,
         }];
         let access = AccessLog::new(Box::new(LogBuf::default()));
         tokio::spawn(serve(handle.clone(), listeners, access));

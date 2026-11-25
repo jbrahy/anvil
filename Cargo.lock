@@ -65,6 +65,7 @@ dependencies = [
 name = "anvil"
 version = "0.1.0"
 dependencies = [
+ "anvil-acme",
  "anvil-config",
  "anvil-h1",
  "anvil-message",
@@ -95,6 +96,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
  "zeroize",
 ]
 

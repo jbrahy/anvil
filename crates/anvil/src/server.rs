@@ -1,6 +1,7 @@
 //! Accept loop, connection limits, and `anvil run`.
 
 use crate::access_log::AccessLog;
+use crate::acme_challenges::AcmeChallenges;
 use crate::core::Shared;
 use crate::dispatch::{Transport, handle_conn};
 use crate::runtime::ReloadHandle;
@@ -12,6 +13,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -31,6 +33,16 @@ pub struct ListenerSpec {
     pub name: String,
     pub socket: TcpListener,
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Answers ACME HTTP-01 on this listener when it is cleartext and its bound port is
+    /// `Http01::port`.
+    pub http01: Option<Http01>,
+}
+
+/// The pending challenges to answer and the `[acme] http_port` that gates them.
+#[derive(Clone)]
+pub struct Http01 {
+    pub challenges: Arc<AcmeChallenges>,
+    pub port: u16,
 }
 
 /// Serves already-bound listeners until the returned future is dropped. The config
@@ -67,12 +79,18 @@ pub async fn serve(
     });
     let mut loops = JoinSet::new();
     for spec in listeners {
+        // Only a cleartext listener bound to `http_port` answers HTTP-01.
+        let http01 = match (&spec.tls, spec.http01, spec.socket.local_addr()) {
+            (None, Some(h), Ok(addr)) if addr.port() == h.port => Some(h.challenges),
+            _ => None,
+        };
         loops.spawn(accept_loop(
             shared.clone(),
             gate.clone(),
             Arc::from(spec.name),
             spec.socket,
             spec.tls,
+            http01,
         ));
     }
     while loops.join_next().await.is_some() {}
@@ -131,6 +149,7 @@ async fn accept_loop(
     name: Arc<str>,
     listener: TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
+    http01: Option<Arc<AcmeChallenges>>,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -154,12 +173,13 @@ async fn accept_loop(
         let shared = shared.clone();
         let name = name.clone();
         let tls = tls.clone();
+        let http01 = http01.clone();
         spawn_conn(async move {
             let _permit = permit;
             let _slot = slot;
             let ip = peer.ip();
             let Some(config) = tls else {
-                handle_conn(shared, name, stream, ip, Transport::Plain).await;
+                handle_conn(shared, name, stream, ip, Transport::Plain(http01)).await;
                 return;
             };
             let Some((stream, names, alpn)) =
@@ -167,6 +187,12 @@ async fn accept_loop(
             else {
                 return;
             };
+            // A TLS-ALPN-01 validation ends with the handshake: no HTTP follows.
+            if alpn.as_deref() == Some(anvil_tls::ACME_TLS_ALPN) {
+                let mut stream = stream;
+                let _ = stream.shutdown().await;
+                return;
+            }
             if alpn.as_deref() == Some(b"h2".as_slice()) {
                 crate::h2::serve(shared, name, stream, ip, names).await;
                 return;
@@ -232,6 +258,7 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
                 name: l.name.clone(),
                 socket,
                 tls: l.tls.is_some().then(|| tls.clone()).flatten(),
+                http01: None,
             });
         }
     }

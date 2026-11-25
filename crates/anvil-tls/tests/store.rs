@@ -316,7 +316,11 @@ fn server_config_serves_by_sni_with_h2() {
     let der = write_cert(t.path(), "main", &["main.example"]);
     let (r, _) = resolver(t.path(), None);
     let cfg = server_config(Arc::new(r));
-    assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+    // `acme-tls/1` is last, so a client offering anything else never negotiates it.
+    assert_eq!(
+        cfg.alpn_protocols,
+        [b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()]
+    );
     assert_eq!(
         handshake(cfg.clone(), &der, "main.example", BOTH)
             .unwrap()

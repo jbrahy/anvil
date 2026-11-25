@@ -6,7 +6,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone)]
 struct Slot {
@@ -71,17 +71,40 @@ impl Index {
     }
 }
 
+/// The ALPN protocol of TLS-ALPN-01 validation (RFC 8737).
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
+/// Supplies the certificate for a TLS-ALPN-01 validation handshake. Implemented by whatever
+/// holds the pending challenges; this crate knows nothing of ACME orders.
+pub trait AlpnChallengeSource: Send + Sync {
+    /// The challenge certificate for `sni` (lowercase), or `None` when no challenge for
+    /// that name is pending.
+    fn alpn_cert(&self, sni: &str) -> Option<Arc<CertifiedKey>>;
+}
+
 /// Chooses a certificate by SNI. The store can be replaced while serving.
-#[derive(Debug)]
 pub struct SniResolver {
     index: ArcSwap<Index>,
+    alpn: RwLock<Option<Arc<dyn AlpnChallengeSource>>>,
+}
+
+impl std::fmt::Debug for SniResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SniResolver").finish_non_exhaustive()
+    }
 }
 
 impl SniResolver {
     pub fn new(store: &CertStore) -> SniResolver {
         SniResolver {
             index: ArcSwap::from_pointee(Index::build(store)),
+            alpn: RwLock::new(None),
         }
+    }
+
+    /// Answer `acme-tls/1` handshakes from `source`. Without one they fail.
+    pub fn set_alpn_source(&self, source: Arc<dyn AlpnChallengeSource>) {
+        *self.alpn.write().unwrap_or_else(|p| p.into_inner()) = Some(source);
     }
 
     /// Replace every certificate; handshakes already in flight keep the old ones.
@@ -103,6 +126,20 @@ impl SniResolver {
 
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // A ClientHello offering exactly `acme-tls/1` is a validation: only a pending
+        // challenge answers it, never a site's certificate. Anything else is a normal client.
+        let acme_only = hello
+            .alpn()
+            .is_some_and(|mut a| a.next() == Some(ACME_TLS_ALPN) && a.next().is_none());
+        if acme_only {
+            let sni = hello.server_name()?.to_ascii_lowercase();
+            let source = self
+                .alpn
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()?;
+            return source.alpn_cert(&sni);
+        }
         self.select(hello.server_name())
     }
 }
@@ -119,13 +156,16 @@ pub fn covers(dns_names: &[String], host: &Host) -> bool {
     })
 }
 
-/// TLS 1.2 and 1.3 with the aws-lc-rs provider, ALPN `h2` then `http/1.1`.
+/// TLS 1.2 and 1.3 with the aws-lc-rs provider, ALPN `h2`, `http/1.1`, then `acme-tls/1`.
+/// The server picks by its own order, so a client offering any other protocol never gets
+/// `acme-tls/1`; only a ClientHello offering nothing else can complete with it (and the
+/// resolver then answers only a pending challenge).
 pub fn server_config(resolver: Arc<SniResolver>) -> Arc<ServerConfig> {
     let mut cfg = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("aws-lc-rs supports TLS 1.2 and 1.3")
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
     Arc::new(cfg)
 }

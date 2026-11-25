@@ -4,5 +4,5 @@
 mod resolver;
 mod store;
 
-pub use resolver::{SniResolver, covers, server_config};
+pub use resolver::{ACME_TLS_ALPN, AlpnChallengeSource, SniResolver, covers, server_config};
 pub use store::{CertEntry, CertStore, LoadError, StoreError, leaf_dns_names};

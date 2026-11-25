@@ -106,6 +106,19 @@ pub(crate) fn local_parts(
     })
 }
 
+/// The HTTP-01 answer: the key authorization as `text/plain`.
+pub(crate) fn acme_parts(key_auth: String) -> LocalParts {
+    let mut headers = HeaderMap::new();
+    headers.insert(DATE, date());
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    LocalParts {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::from(key_auth),
+        outcome: OutcomeKind::Acme,
+    }
+}
+
 /// An anvil-generated error: empty body, `Date`, and only the decision's `always`
 /// set-header ops (none when there is no decision yet).
 pub(crate) fn error_parts(

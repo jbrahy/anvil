@@ -398,6 +398,7 @@ pub async fn start_with_roots(
             name: l.name.clone(),
             socket: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             tls: tls.clone(),
+            http01: None,
         });
     }
     let addr = listeners[0].socket.local_addr().unwrap();
