@@ -70,6 +70,8 @@ struct FakeIssuer {
     /// Names in orders now running; `overlap` is set when an order starts for one of them.
     active: Mutex<HashSet<String>>,
     overlap: std::sync::atomic::AtomicBool,
+    /// When set, each order signals the first and waits for the second.
+    gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl FakeIssuer {
@@ -86,6 +88,7 @@ impl FakeIssuer {
             max_in_flight: AtomicUsize::new(0),
             active: Mutex::new(HashSet::new()),
             overlap: std::sync::atomic::AtomicBool::new(false),
+            gate: Mutex::new(None),
         })
     }
     fn set_fail(&self, fail: FailRule) {
@@ -150,6 +153,11 @@ impl Issuer for FakeIssuer {
                 replaces: replaces.is_some(),
             };
             self.calls.lock().unwrap().push(call.clone());
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(n, Ordering::SeqCst);
             {
@@ -845,6 +853,144 @@ async fn no_two_orders_share_a_name() {
     assert!(
         got.contains("a.example") && got.contains("b.example"),
         "{got:?}"
+    );
+}
+
+/// Regression caught: a renewal keeps sending `replaces` after the CA refused an order
+/// carrying it, so a certificate the CA will not let be replaced is never renewed.
+#[tokio::test]
+async fn replaces_only_on_first_order() {
+    let t = t0();
+    let d = Duration::days;
+    let rig = Rig::seeded(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| {
+                    c.replaces.then(|| AcmeError::Server {
+                        problem_type: Some("urn:ietf:params:acme:error:alreadyReplaced".into()),
+                        status: Some(409),
+                    })
+                }),
+            )
+        },
+        |store| Seed::new("renew.example", &["renew.example"], t - d(61), t + d(29)).write(store),
+    );
+    rig.sched.set_plan(vec![req("renew.example")]);
+    rig.settle().await;
+    let sent: Vec<bool> = rig.issuer.calls().iter().map(|c| c.replaces).collect();
+    assert_eq!(sent, vec![true, false]);
+    assert_eq!(rig.issued(), vec!["renew.example".to_string()]);
+}
+
+/// Regression caught: a plan change while an order is in flight drops its result (a valid
+/// certificate the CA already counted), or the certificate of a name that left the plan
+/// keeps being renewed.
+#[tokio::test]
+async fn in_flight_order_finishes_after_plan_change() {
+    let name = "leaving.example";
+    let rig = Rig::new(|_| {}, FakeIssuer::new);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *rig.issuer.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    rig.sched.set_plan(vec![req(name)]);
+    let (started, ()) = tokio::join!(rig.sched.run_once(), async {
+        entered.notified().await;
+        rig.sched.set_plan(Vec::new());
+        release.notify_one();
+    });
+    assert_eq!(started, 1);
+    assert!(
+        rig.meta(name).is_some(),
+        "the issued certificate was not written"
+    );
+    assert_eq!(rig.issued(), vec![name.to_string()]);
+    *rig.issuer.gate.lock().unwrap() = None;
+    rig.clock.advance(Duration::days(80));
+    assert_eq!(
+        rig.sched.run_once().await,
+        0,
+        "renewed a name that left the plan"
+    );
+}
+
+/// Regression caught: the CA issues but the store write fails, and the scheduler falls
+/// through to the next challenge: a second real order for a certificate it already got.
+#[tokio::test]
+async fn write_failure_backs_off_without_fallthrough() {
+    let name = "nowrite.example";
+    let rig = Rig::seeded(
+        |_| {},
+        FakeIssuer::new,
+        |store| store.crash_at_for_test(anvil_acme::store::CrashPoint::BeforeSwap),
+    );
+    rig.sched.set_plan(vec![req(name)]);
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for(name).len(), 1);
+    let lines = rig.log.orders_for(name);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"], "failed");
+    assert_eq!(
+        ts(&lines[0]["next_attempt"]) - ts(&lines[0]["ts"]),
+        Duration::minutes(1)
+    );
+}
+
+/// Regression caught: staging orders use the production account (accounts are per CA
+/// directory), or the staging account is never created. Two Pebbles stand in for the
+/// production and staging CAs.
+#[tokio::test]
+async fn staging_issuer_uses_own_account() {
+    use anvil_acme::scheduler::{AcmeIssuer, StagingCa};
+    let prod = common::pebble::Pebble::start();
+    let mut staging = common::pebble::Pebble::start();
+    let responder = common::responder::TestResponder::new();
+    let _server = responder.serve_http(staging.take_http_listener());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let account = anvil_acme::account::load_or_create(
+        &store,
+        &prod.directory_url,
+        "ops@example.test",
+        &prod.api_roots(),
+    )
+    .await
+    .unwrap();
+    let issuer = AcmeIssuer::new(
+        account,
+        Some(StagingCa {
+            url: staging.directory_url.clone(),
+            email: "ops@example.test".into(),
+            roots: staging.api_roots(),
+            store: ManagedStore::open(&root).unwrap(),
+        }),
+    );
+    assert!(issuer.has_staging());
+    let names = vec!["staging.anvil.test".to_string()];
+    for _ in 0..2 {
+        issuer
+            .issue(Ca::Staging, &names, Challenge::Http01, &responder, None)
+            .await
+            .unwrap();
+    }
+    let mut files: Vec<String> = std::fs::read_dir(root.join("accounts"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    files.sort();
+    let mut want = vec![
+        anvil_acme::store::account_file_name(&prod.directory_url),
+        anvil_acme::store::account_file_name(&staging.directory_url),
+    ];
+    want.sort();
+    assert_eq!(files, want);
+    assert_ne!(
+        issuer.account(),
+        anvil_acme::store::account_file_name(&staging.directory_url)
     );
 }
 

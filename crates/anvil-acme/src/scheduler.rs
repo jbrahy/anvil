@@ -241,6 +241,9 @@ enum Outcome {
     Issued,
     StagingPassed,
     Failed(AcmeError),
+    /// The CA issued but the store write failed: no other challenge is tried (that would be
+    /// a second real order); the round fails and backs off.
+    WriteFailed(AcmeError),
 }
 
 /// What the store holds for one directory.
@@ -557,9 +560,16 @@ impl Shared {
                 Err(Refusal::Hourly | Refusal::Concurrent) => continue,
             }
             track.deferred = false;
+            // `replaces` only on a renewal's first order: a CA can refuse it for good (an
+            // earlier replacement it issued was never installed, or the account was
+            // registered again under the same file), and every later attempt then goes by
+            // identifier set.
+            let first_order = track.failures == 0 && track.challenge == 0;
             let replaces = match (&meta, chain) {
                 (Some(m), Some(chain))
-                    if ca == Ca::Production && m.account == self.issuer.account() =>
+                    if first_order
+                        && ca == Ca::Production
+                        && m.account == self.issuer.account() =>
                 {
                     Some(chain)
                 }
@@ -642,8 +652,10 @@ impl Shared {
                 .await
                 {
                     Ok(Ok(())) => Outcome::Issued,
-                    Ok(Err(e)) => Outcome::Failed(e),
-                    Err(_) => Outcome::Failed(AcmeError::Protocol("the store write task failed")),
+                    Ok(Err(e)) => Outcome::WriteFailed(e),
+                    Err(_) => {
+                        Outcome::WriteFailed(AcmeError::Protocol("the store write task failed"))
+                    }
                 }
             }
             (_, Err(e)) => Outcome::Failed(e),
@@ -695,6 +707,7 @@ impl Shared {
                 st.busy_names.remove(n);
             }
             let track = st.tracks.entry(job.dir.clone()).or_default();
+            let write_failed = matches!(outcome, Outcome::WriteFailed(_));
             let line = |result: &str, error: Option<&str>, next: Option<OffsetDateTime>| {
                 order_line(
                     now,
@@ -721,10 +734,10 @@ impl Shared {
                     track.challenge = 0;
                     lines.push(line("issued", None, Some(now)));
                 }
-                Outcome::Failed(e) => {
+                Outcome::Failed(e) | Outcome::WriteFailed(e) => {
                     tracing::warn!(cert = %job.dir, error = %e, "acme: order failed");
                     let problem = e.problem_type();
-                    if track.challenge + 1 < job.challenge_count {
+                    if !write_failed && track.challenge + 1 < job.challenge_count {
                         // Fall through to the next challenge at once.
                         track.challenge += 1;
                         lines.push(line("failed", problem, Some(now)));
