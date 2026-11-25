@@ -282,8 +282,10 @@ A stored certificate can hold a name the routes still serve but 2a cannot issue:
 (`*.example.com`, routed by a suffix matcher), or a name routed only by a suffix matcher. Renewing
 without that name would silently drop it, so anvil does not renew such a certificate at all. From
 its renewal point on, a `cannot_renew` line says so once a day (see "Log lines"), and the usual
-expiry alerts follow. Renew it outside anvil (for example keep certbot renewing that lineage) or
-wait for DNS-01 in plan 2b. `anvil import certbot` and `anvil validate -v` warn about such
+expiry alerts follow. Renew it outside anvil (for example keep certbot renewing that lineage, then
+stop anvil, re-run `anvil import certbot` and start anvil again after each certbot renewal, so anvil
+serves the new copy) or wait for DNS-01 in plan 2b. Until then, the other names on such a
+certificate are not issued separately either, so when it expires they stop being served. `anvil import certbot` and `anvil validate -v` warn about such
 certificates. A wildcard whose suffix route is gone has left the routes, and the certificate is
 renewed without it.
 
