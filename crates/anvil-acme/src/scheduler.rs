@@ -547,6 +547,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 
 fn challenge_str(c: Challenge) -> &'static str {
     match c {
+        Challenge::Dns01 => "dns-01",
         Challenge::TlsAlpn01 => "tls-alpn-01",
         Challenge::Http01 => "http-01",
     }

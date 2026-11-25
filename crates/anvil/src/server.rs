@@ -361,6 +361,38 @@ fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeSettings {
         concurrent_orders: a.concurrent_orders,
         per_domain_per_week: a.per_domain_per_week,
         alert_days: a.alert_days,
+        // `validate` has already checked these parse.
+        expect_addresses: a
+            .expect_addresses
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect(),
+        dns_resolvers: a
+            .dns_resolvers
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect(),
+        nameserver_port: a.nameserver_port,
+        dns: a
+            .dns
+            .values()
+            .map(|d| anvil_acme::DnsProviderSettings {
+                kind: match d.provider {
+                    anvil_config::schema::ProviderKind::Cloudflare => {
+                        anvil_acme::ProviderKind::Cloudflare
+                    }
+                    anvil_config::schema::ProviderKind::Route53 => {
+                        anvil_acme::ProviderKind::Route53
+                    }
+                    anvil_config::schema::ProviderKind::Oci => anvil_acme::ProviderKind::Oci,
+                },
+                credentials_file: d.credentials_file.clone(),
+                endpoint: d.endpoint.clone(),
+                compartment: d.compartment.clone(),
+                metadata_endpoint: d.metadata_endpoint.clone(),
+                auth_endpoint: d.auth_endpoint.clone(),
+            })
+            .collect(),
     }
 }
 

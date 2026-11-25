@@ -289,6 +289,10 @@ fn settings(store: &Path) -> AcmeSettings {
         concurrent_orders: 4,
         per_domain_per_week: 40,
         alert_days: 14,
+        expect_addresses: Vec::new(),
+        dns_resolvers: Vec::new(),
+        nameserver_port: 53,
+        dns: Vec::new(),
     }
 }
 
@@ -1859,7 +1863,7 @@ async fn ari_window_respected() {
     assert!(lines.iter().all(|l| l["result"] == "issued"), "{lines:?}");
 }
 
-const DNS01: &str = "needs DNS-01 (plan 2b)";
+const DNS01: &str = "needs DNS-01: no [acme.dns] provider";
 
 fn unissuable(names: &[&str]) -> Vec<(String, String)> {
     names

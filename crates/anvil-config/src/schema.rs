@@ -138,10 +138,52 @@ pub struct Acme {
     pub per_domain_per_week: u32,
     #[serde(default = "default_acme_alert_days")]
     pub alert_days: u32,
+    /// Addresses this edge answers on. When set, a name that resolves to none of them is
+    /// not ordered.
+    #[serde(default)]
+    pub expect_addresses: Vec<String>,
+    /// `ip:port` resolvers for the zone walk; empty means the system's.
+    #[serde(default)]
+    pub dns_resolvers: Vec<String>,
+    /// The port authoritative nameservers are queried on.
+    #[serde(default = "default_acme_nameserver_port")]
+    pub nameserver_port: u16,
+    /// DNS-01 providers, one section per provider, any label.
+    #[serde(default)]
+    pub dns: BTreeMap<String, DnsProviderConfig>,
+}
+
+/// A DNS provider that can publish `_acme-challenge` TXT records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Cloudflare,
+    Route53,
+    Oci,
+}
+
+/// One `[acme.dns.<label>]` section.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsProviderConfig {
+    pub provider: ProviderKind,
+    /// Cloudflare and Route53: the file holding the credentials. Forbidden for OCI.
+    pub credentials_file: Option<PathBuf>,
+    /// API base URL override; `http://` only for a loopback host.
+    pub endpoint: Option<String>,
+    /// OCI only: compartment OCID.
+    pub compartment: Option<String>,
+    /// OCI only (tests): instance metadata base URL.
+    pub metadata_endpoint: Option<String>,
+    /// OCI only (tests): token exchange base URL.
+    pub auth_endpoint: Option<String>,
 }
 
 fn default_acme_ca() -> String {
     "letsencrypt".to_string()
+}
+fn default_acme_nameserver_port() -> u16 {
+    53
 }
 fn default_acme_http_port() -> u16 {
     80

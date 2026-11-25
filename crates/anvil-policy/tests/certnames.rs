@@ -166,7 +166,7 @@ fn suffix_reported_needs_dns01() {
     .concat();
     let p = plan(&cfg("", &rules));
     assert!(p.certs.is_empty(), "{:?}", p.certs);
-    let want = "needs DNS-01 (plan 2b)";
+    let want = "needs DNS-01: no [acme.dns] provider";
     let got: Vec<(&str, &str)> = p.unissuable.iter().map(|(n, r)| (n.as_str(), *r)).collect();
     assert_eq!(
         got,
@@ -435,4 +435,173 @@ fn certificate_for_is_silent_without_acme() {
         p.certificate_for("https", &Host::parse("a.example.com").unwrap()),
         None
     );
+}
+
+const CF: &str = "[acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = \"/etc/anvil/cf\"\n";
+
+fn challenges(p: &CertPlan, dir: &str) -> Vec<Challenge> {
+    p.certs
+        .iter()
+        .find(|c| c.dir == dir)
+        .unwrap()
+        .challenges
+        .clone()
+}
+
+/// Regression caught: a suffix matcher stays unissuable even with a provider configured
+/// (wildcards never get planned).
+#[test]
+fn suffix_plans_wildcard_with_provider() {
+    let rules = site_rule("{ host = { suffix = \".example.com\" } }");
+    let p = plan(&cfg(CF, &rules));
+    assert_eq!(names(&p), ["*.example.com"]);
+    assert_eq!(p.certs[0].dir, "_wildcard.example.com");
+    assert_eq!(challenges(&p, "_wildcard.example.com"), [Challenge::Dns01]);
+    assert!(p.unissuable.is_empty(), "{:?}", p.unissuable);
+}
+
+/// Regression caught: a bare suffix plans the wildcard and the apex as two certificates (or
+/// drops the apex), instead of one certificate named for the apex.
+#[test]
+fn suffix_without_dot_shares_apex_cert() {
+    let rules = site_rule("{ host = { suffix = \"example.com\" } }");
+    let p = plan(&cfg(CF, &rules));
+    assert_eq!(p.certs.len(), 1, "{:?}", p.certs);
+    assert_eq!(p.certs[0].names, ["*.example.com", "example.com"]);
+    assert_eq!(p.certs[0].dir, "example.com");
+    assert_eq!(p.certs[0].challenges, [Challenge::Dns01]);
+    assert!(p.unissuable.is_empty());
+}
+
+/// Regression caught: an exact apex and a dotted suffix become two certificates, so the
+/// apex's 2a certificate is never reordered with the wildcard added.
+#[test]
+fn exact_apex_and_suffix_merge() {
+    let rules = [
+        site_rule("{ host = \"example.com\" }"),
+        site_rule("{ host = { suffix = \".example.com\" } }"),
+    ]
+    .concat();
+    let p = plan(&cfg(CF, &rules));
+    assert_eq!(p.certs.len(), 1, "{:?}", p.certs);
+    assert_eq!(p.certs[0].names, ["*.example.com", "example.com"]);
+    assert_eq!(p.certs[0].dir, "example.com");
+}
+
+/// Regression caught: DNS-01 is not preferred when a provider exists (or is added to
+/// every name without one).
+#[test]
+fn dns01_first_when_provider_configured() {
+    let rules = site_rule("{ host = \"a.example.com\" }");
+    let p = plan(&cfg(CF, &rules));
+    assert_eq!(
+        challenges(&p, "a.example.com"),
+        [Challenge::Dns01, Challenge::TlsAlpn01, Challenge::Http01]
+    );
+    let p = plan(&cfg("", &rules));
+    assert_eq!(
+        challenges(&p, "a.example.com"),
+        [Challenge::TlsAlpn01, Challenge::Http01]
+    );
+}
+
+/// Regression caught: with no provider a wildcard is planned, or reported with another
+/// reason.
+#[test]
+fn wildcard_unissuable_without_provider() {
+    let rules = site_rule("{ host = { suffix = \".example.com\" } }");
+    let p = plan(&cfg("", &rules));
+    assert!(p.certs.is_empty());
+    assert_eq!(
+        p.unissuable,
+        [(
+            "*.example.com".to_string(),
+            "needs DNS-01: no [acme.dns] provider"
+        )]
+    );
+}
+
+/// Regression caught: wildcard keys of a suffix map are dropped or left unissuable under a
+/// provider.
+#[test]
+fn suffix_map_keys_give_wildcards() {
+    let rules = site_rule("{ host = { map = \"sm\" } }");
+    let p = plan(&cfg(CF, &rules));
+    assert_eq!(
+        names(&p),
+        [
+            "*.dot.example.org",
+            "*.bare.example.org",
+            "bare.example.org"
+        ]
+    );
+    let dirs: Vec<&str> = p.certs.iter().map(|c| c.dir.as_str()).collect();
+    assert_eq!(dirs, ["_wildcard.dot.example.org", "bare.example.org"]);
+}
+
+fn compile_err(extra: &str) -> String {
+    let rules = site_rule("{ host = \"a.example.com\" }");
+    match compile(&cfg(extra, &rules), FILES) {
+        Ok(_) => String::new(),
+        Err(d) => d
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// Regression caught: each of these config mistakes compiles, and surfaces only at run time.
+#[test]
+fn dns_config_validation() {
+    assert_eq!(compile_err(CF), "");
+    let cases: &[(&str, &str)] = &[
+        (
+            "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\n[acme.dns.b]\nprovider = \"cloudflare\"\ncredentials_file = \"/y\"\n",
+            "already configured",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"cloudflare\"\n",
+            "credentials_file is required",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"route53\"\n",
+            "credentials_file is required",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"oci\"\ncredentials_file = \"/x\"\n",
+            "credentials_file is not used by oci",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\ncompartment = \"ocid1\"\n",
+            "compartment is only for oci",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\nendpoint = \"http://dns.example.com\"\n",
+            "only a loopback host may use http",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\nendpoint = \"ftp://127.0.0.1\"\n",
+            "must be an https URL",
+        ),
+        (
+            "[acme.dns.a]\nprovider = \"oci\"\nauth_endpoint = \"http://169.254.169.254\"\n",
+            "only a loopback host may use http",
+        ),
+        ("expect_addresses = [\"not-an-ip\"]\n", "not an IP address"),
+        ("dns_resolvers = [\"1.1.1.1\"]\n", "not ip:port"),
+    ];
+    for (extra, want) in cases {
+        let got = compile_err(extra);
+        assert!(got.contains(want), "{extra:?}: want {want:?}, got {got:?}");
+    }
+    // Accepted: loopback http, the OCI metadata address, IPv6 resolver.
+    for ok in [
+        "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\nendpoint = \"http://127.0.0.1:9\"\n",
+        "[acme.dns.a]\nprovider = \"cloudflare\"\ncredentials_file = \"/x\"\nendpoint = \"http://[::1]:9\"\n",
+        "[acme.dns.a]\nprovider = \"oci\"\nmetadata_endpoint = \"http://169.254.169.254/opc/v2\"\nauth_endpoint = \"http://localhost:9\"\ncompartment = \"ocid1\"\n",
+        "expect_addresses = [\"192.0.2.1\", \"2001:db8::1\"]\ndns_resolvers = [\"[::1]:53\", \"127.0.0.1:5353\"]\n",
+    ] {
+        assert_eq!(compile_err(ok), "", "{ok:?}");
+    }
 }

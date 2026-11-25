@@ -416,7 +416,7 @@ fn validate_prints_cert_summary() {
             "a.example.com: tls-alpn-01, http-01\n",
         ))
         .stdout(predicates::str::contains(
-            "*.wild.example.com: cannot be issued: needs DNS-01 (plan 2b)\n",
+            "*.wild.example.com: cannot be issued: needs DNS-01: no [acme.dns] provider\n",
         ));
 }
 
@@ -505,8 +505,8 @@ then = [{{ site = "a" }}]
     let internal = "warning: db.internal: its suffix is not in the Public Suffix List";
     // The apex is routed only by the suffix matcher, so it needs DNS-01 too.
     let lineage_warning = "warning: certificate wild.example.com: anvil cannot renew \
-                           wild.example.com (needs DNS-01 (plan 2b)), *.wild.example.com \
-                           (needs DNS-01 (plan 2b)); it is served until it expires";
+                           wild.example.com (needs DNS-01: no [acme.dns] provider), *.wild.example.com \
+                           (needs DNS-01: no [acme.dns] provider); it is served until it expires";
     for ca in [
         "",
         "ca = \"letsencrypt-staging\"",
@@ -539,4 +539,54 @@ then = [{{ site = "a" }}]
         !store.join("accounts").exists(),
         "validate created part of the store"
     );
+}
+
+/// Regression caught: `validate -v` omits dns-01 or the shared wildcard certificate with a
+/// provider configured.
+#[test]
+fn validate_lists_dns01_and_wildcards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.a]
+upstream = "up"
+[acme]
+email = "ops@example.com"
+store = "{}"
+[acme.dns.cf]
+provider = "cloudflare"
+credentials_file = "/nonexistent/token"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+[[listeners.rules]]
+match = {{ host = "a.example.net" }}
+then = [{{ site = "a" }}]
+[[listeners.rules]]
+match = {{ host = {{ suffix = "example.com" }} }}
+then = [{{ site = "a" }}]
+"#,
+            tmp.path().join("store").display()
+        ),
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", "-v"])
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "certificates: 3 names in 2 certificates, 0 cannot be issued\n",
+        ))
+        .stdout(predicates::str::contains(
+            "  a.example.net: dns-01, tls-alpn-01\n",
+        ))
+        .stdout(predicates::str::contains("  *.example.com: dns-01\n"))
+        .stdout(predicates::str::contains("  example.com: dns-01\n"));
 }

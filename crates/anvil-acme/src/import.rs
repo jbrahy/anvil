@@ -160,8 +160,8 @@ pub fn import_certbot(
     Ok(report)
 }
 
-/// The warning for a lineage holding names anvil cannot renew in 2a (wildcards need
-/// DNS-01): it is served and alerted on, but never renewed.
+/// The warning for a lineage holding names anvil cannot renew without a DNS provider
+/// (wildcards need DNS-01): it is served and alerted on, but never renewed.
 fn cannot_renew_warning(name: &str, names: &[String]) -> Option<String> {
     let wild: Vec<&str> = names
         .iter()
@@ -170,8 +170,8 @@ fn cannot_renew_warning(name: &str, names: &[String]) -> Option<String> {
         .collect();
     (!wild.is_empty()).then(|| {
         format!(
-            "warning: {name}: anvil cannot renew {} (needs DNS-01, plan 2b); renew it outside \
-             anvil or it expires",
+            "warning: {name}: anvil cannot renew {} (needs a [acme.dns] provider to renew); renew it \
+             outside anvil or it expires",
             wild.join(", ")
         )
     })

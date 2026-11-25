@@ -610,6 +610,7 @@ impl Compiler<'_> {
             {
                 msgs.push(format!("ca_roots_file {}: {m}", p.display()));
             }
+            acme_dns(a, &mut msgs);
             for m in msgs {
                 self.err(ctx, m);
             }
@@ -1312,6 +1313,93 @@ fn valid_caip2(n: &str) -> bool {
 }
 
 /// An https URL with a host, no user info.
+/// Why `u` is not an acceptable provider endpoint, if it is not: https, or http only for a
+/// loopback host (and, when `metadata`, the link-local instance metadata address).
+fn endpoint_problem(u: &str, metadata: bool) -> Option<String> {
+    let uri = u.parse::<http::Uri>().ok().filter(|uri| {
+        !u.contains(['?', '#'])
+            && uri
+                .authority()
+                .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+    });
+    let Some(uri) = uri else {
+        return Some(format!("{u:?} is not a URL"));
+    };
+    match uri.scheme_str() {
+        Some("https") => None,
+        Some("http") => {
+            let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                    ip.is_loopback()
+                        || (metadata && ip == std::net::Ipv4Addr::new(169, 254, 169, 254))
+                });
+            (!loopback).then(|| format!("{u:?} is http: only a loopback host may use http"))
+        }
+        _ => Some(format!("{u:?} must be an https URL")),
+    }
+}
+
+/// The `[acme]` DNS-01 fields: addresses, resolvers and the provider sections.
+fn acme_dns(a: &anvil_config::schema::Acme, msgs: &mut Vec<String>) {
+    use anvil_config::schema::ProviderKind;
+    for s in &a.expect_addresses {
+        if s.parse::<std::net::IpAddr>().is_err() {
+            msgs.push(format!("expect_addresses: {s:?} is not an IP address"));
+        }
+    }
+    for s in &a.dns_resolvers {
+        if s.parse::<std::net::SocketAddr>().is_err() {
+            msgs.push(format!(
+                "dns_resolvers: {s:?} is not ip:port (write IPv6 as [::1]:53)"
+            ));
+        }
+    }
+    if a.nameserver_port == 0 {
+        msgs.push("nameserver_port must not be 0".to_string());
+    }
+    let mut seen: Vec<(ProviderKind, &str)> = Vec::new();
+    for (label, d) in &a.dns {
+        let ctx = format!("dns.{label}");
+        if let Some((_, first)) = seen.iter().find(|(k, _)| *k == d.provider) {
+            msgs.push(format!(
+                "{ctx}: provider {:?} is already configured in dns.{first}",
+                format!("{:?}", d.provider).to_lowercase()
+            ));
+        } else {
+            seen.push((d.provider, label));
+        }
+        let oci = d.provider == ProviderKind::Oci;
+        match (&d.credentials_file, oci) {
+            (None, false) => msgs.push(format!("{ctx}: credentials_file is required")),
+            (Some(_), true) => msgs.push(format!(
+                "{ctx}: credentials_file is not used by oci (it uses the instance principal)"
+            )),
+            _ => {}
+        }
+        if !oci {
+            for (name, set) in [
+                ("compartment", d.compartment.is_some()),
+                ("metadata_endpoint", d.metadata_endpoint.is_some()),
+                ("auth_endpoint", d.auth_endpoint.is_some()),
+            ] {
+                if set {
+                    msgs.push(format!("{ctx}: {name} is only for oci"));
+                }
+            }
+        }
+        for (name, v, metadata) in [
+            ("endpoint", &d.endpoint, false),
+            ("metadata_endpoint", &d.metadata_endpoint, true),
+            ("auth_endpoint", &d.auth_endpoint, false),
+        ] {
+            if let Some(why) = v.as_deref().and_then(|u| endpoint_problem(u, metadata)) {
+                msgs.push(format!("{ctx}: {name} {why}"));
+            }
+        }
+    }
+}
+
 fn valid_https_url(u: &str) -> bool {
     !u.contains(['?', '#'])
         && u.parse::<http::Uri>().is_ok_and(|uri| {

@@ -130,6 +130,7 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
             .challenges
             .iter()
             .map(|ch| match ch {
+                Challenge::Dns01 => "dns-01",
                 Challenge::TlsAlpn01 => "tls-alpn-01",
                 Challenge::Http01 => "http-01",
             })

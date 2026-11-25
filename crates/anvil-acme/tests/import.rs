@@ -532,7 +532,7 @@ fn oversized_files_are_refused() {
 }
 
 /// Regression caught: a lineage with a wildcard name is imported silently, though anvil
-/// cannot renew it until DNS-01 (plan 2b): it would expire without the operator knowing.
+/// cannot renew it without a DNS provider: it would expire without the operator knowing.
 #[test]
 fn wildcard_lineage_warns_it_cannot_be_renewed() {
     let (_tmp, le, store) = fixture();
@@ -559,8 +559,8 @@ fn wildcard_lineage_warns_it_cannot_be_renewed() {
     assert_eq!(
         warnings,
         [
-            &"warning: example.com: anvil cannot renew *.example.com (needs DNS-01, plan 2b); \
-           renew it outside anvil or it expires"
+            &"warning: example.com: anvil cannot renew *.example.com (needs a [acme.dns] \
+           provider to renew); renew it outside anvil or it expires"
                 .to_string()
         ],
         "{:?}",

@@ -22,11 +22,14 @@ pub use order::{Issued, RenewalWindow};
 pub use scheduler::{Scheduler, SchedulerHandle};
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-/// The challenge types 2a can answer, in the order anvil prefers them.
+/// The challenge types anvil can answer, in the order it prefers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Challenge {
+    #[serde(rename = "dns-01")]
+    Dns01,
     #[serde(rename = "tls-alpn-01")]
     TlsAlpn01,
     #[serde(rename = "http-01")]
@@ -61,6 +64,25 @@ pub struct CertRequest {
     pub challenges: Vec<Challenge>,
 }
 
+/// A DNS provider anvil can publish challenge records through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderKind {
+    Cloudflare,
+    Route53,
+    Oci,
+}
+
+/// One configured DNS provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsProviderSettings {
+    pub kind: ProviderKind,
+    pub credentials_file: Option<PathBuf>,
+    pub endpoint: Option<String>,
+    pub compartment: Option<String>,
+    pub metadata_endpoint: Option<String>,
+    pub auth_endpoint: Option<String>,
+}
+
 /// Every `[acme]` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcmeSettings {
@@ -76,6 +98,11 @@ pub struct AcmeSettings {
     pub concurrent_orders: u32,
     pub per_domain_per_week: u32,
     pub alert_days: u32,
+    pub expect_addresses: Vec<IpAddr>,
+    /// Empty means the system's resolvers.
+    pub dns_resolvers: Vec<SocketAddr>,
+    pub nameserver_port: u16,
+    pub dns: Vec<DnsProviderSettings>,
 }
 
 impl AcmeSettings {
@@ -102,7 +129,7 @@ impl AcmeSettings {
     }
 }
 
-/// Why `name`, a name the routes still serve, cannot be issued in 2a, given the plan's
+/// Why `name`, a name the routes still serve, cannot be issued, given the plan's
 /// unissuable names and their reasons; `None` when nothing says so. A name under a suffix
 /// matcher (reported as `*.<base>`, needing DNS-01) counts as routed but not issuable, at
 /// any depth.
@@ -156,6 +183,10 @@ mod tests {
             concurrent_orders: 4,
             per_domain_per_week: 40,
             alert_days: 14,
+            expect_addresses: Vec::new(),
+            dns_resolvers: Vec::new(),
+            nameserver_port: 53,
+            dns: Vec::new(),
         }
     }
 
@@ -180,17 +211,17 @@ mod tests {
         let u = vec![
             (
                 "*.example.com".to_string(),
-                "needs DNS-01 (plan 2b)".to_string(),
+                "needs DNS-01: no [acme.dns] provider".to_string(),
             ),
             ("10.0.0.1".to_string(), "IP address".to_string()),
         ];
         assert_eq!(
             unissuable_reason("*.example.com", &u),
-            Some("needs DNS-01 (plan 2b)")
+            Some("needs DNS-01: no [acme.dns] provider")
         );
         assert_eq!(
             unissuable_reason("a.b.example.com", &u),
-            Some("needs DNS-01 (plan 2b)")
+            Some("needs DNS-01: no [acme.dns] provider")
         );
         assert_eq!(unissuable_reason("10.0.0.1", &u), Some("IP address"));
         assert_eq!(unissuable_reason("example.com", &u), None);

@@ -157,6 +157,7 @@ pub(crate) fn cert_requests(policy: &Policy) -> Vec<anvil_acme::CertRequest> {
                 .challenges
                 .into_iter()
                 .map(|ch| match ch {
+                    anvil_policy::Challenge::Dns01 => anvil_acme::Challenge::Dns01,
                     anvil_policy::Challenge::TlsAlpn01 => anvil_acme::Challenge::TlsAlpn01,
                     anvil_policy::Challenge::Http01 => anvil_acme::Challenge::Http01,
                 })
@@ -551,7 +552,7 @@ then = [{ site = "a" }]
             unissuable,
             [(
                 "*.example.com".to_string(),
-                "needs DNS-01 (plan 2b)".to_string()
+                "needs DNS-01: no [acme.dns] provider".to_string()
             )]
         );
     }

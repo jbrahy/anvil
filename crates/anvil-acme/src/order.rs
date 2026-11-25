@@ -86,6 +86,8 @@ pub async fn issue_replacing(
 ) -> Result<Issued, AcmeError> {
     let replaces = replaces.map(cert_id).transpose()?;
     let wanted = match challenge {
+        // Task 3 adds the DNS-01 solver; until then the order cannot answer it.
+        Challenge::Dns01 => return Err(AcmeError::ChallengeUnavailable),
         Challenge::Http01 => ChallengeType::Http01,
         Challenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
     };
@@ -113,6 +115,7 @@ pub async fn issue_replacing(
             .ok_or(AcmeError::ChallengeUnavailable)?;
         let key_auth = handle.key_authorization();
         let key = match challenge {
+            Challenge::Dns01 => return Err(AcmeError::ChallengeUnavailable),
             Challenge::Http01 => {
                 let token = handle.token.clone();
                 if !responder.http01_put(&token, key_auth.as_str()) {

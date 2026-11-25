@@ -10,6 +10,7 @@ use std::net::IpAddr;
 /// How a name's ownership can be proven, in preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Challenge {
+    Dns01,
     TlsAlpn01,
     Http01,
 }
@@ -29,7 +30,7 @@ pub struct CertPlan {
     pub unissuable: Vec<(String, &'static str)>,
 }
 
-const NEEDS_DNS01: &str = "needs DNS-01 (plan 2b)";
+const NEEDS_DNS01: &str = "needs DNS-01: no [acme.dns] provider";
 const NO_CHALLENGE: &str = "no listener on http_port or tls_port";
 
 fn store_dir(first: &str) -> String {
@@ -116,7 +117,11 @@ pub fn cert_names(policy: &Policy) -> CertPlan {
         return CertPlan::default();
     };
     let listeners = || policy.listeners.values();
+    let dns = !acme.dns.is_empty();
     let mut challenges = Vec::new();
+    if dns {
+        challenges.push(Challenge::Dns01);
+    }
     if listeners().any(|l| l.tls_auto && l.ports.contains(&acme.tls_port)) {
         challenges.push(Challenge::TlsAlpn01);
     }
@@ -139,6 +144,9 @@ pub fn cert_names(policy: &Policy) -> CertPlan {
             }
         }
     }
+    // Wildcards that will be issued, as `(base, apex)`: `apex` is whether the suffix also
+    // covers the bare name.
+    let mut wildcards: BTreeMap<String, bool> = BTreeMap::new();
     for s in &suffixes {
         // `.example.com` is subdomains only; `example.com` also covers the apex.
         let (base, apex) = match s.strip_prefix('.') {
@@ -149,20 +157,37 @@ pub fn cert_names(policy: &Policy) -> CertPlan {
             unissuable.insert(base.to_owned(), why);
             continue;
         }
+        if dns {
+            *wildcards.entry(base.to_owned()).or_default() |= apex;
+            continue;
+        }
         unissuable.insert(format!("*.{base}"), NEEDS_DNS01);
         if apex && !issue.contains(base) && !unissuable.contains_key(base) {
             unissuable.insert(base.to_owned(), NEEDS_DNS01);
         }
     }
+    let mut certs = Vec::new();
+    for (base, apex) in wildcards {
+        // The apex and its wildcard share one certificate, stored under the apex.
+        let share = apex || issue.remove(&base);
+        let mut names = vec![format!("*.{base}")];
+        if share {
+            names.push(base.clone());
+        }
+        certs.push(PlannedCert {
+            dir: if share { base } else { store_dir(&names[0]) },
+            names,
+            challenges: vec![Challenge::Dns01],
+        });
+    }
+    certs.extend(issue.into_iter().map(|n| PlannedCert {
+        dir: store_dir(&n),
+        names: vec![n],
+        challenges: challenges.clone(),
+    }));
+    certs.sort_by(|a, b| a.dir.cmp(&b.dir));
     CertPlan {
-        certs: issue
-            .into_iter()
-            .map(|n| PlannedCert {
-                dir: store_dir(&n),
-                names: vec![n],
-                challenges: challenges.clone(),
-            })
-            .collect(),
+        certs,
         unissuable: unissuable.into_iter().collect(),
     }
 }
