@@ -349,7 +349,37 @@ impl Ctx<'_> {
     }
 }
 
+/// A host matcher found in a positive position.
+#[derive(Debug, PartialEq)]
+pub(crate) enum HostRef<'a> {
+    Exact(&'a Host),
+    List(&'a str),
+    /// A normalized suffix key; a leading `.` means subdomains only.
+    Suffix(&'a str),
+    Map(&'a str),
+}
+
+fn positive_hosts<'a>(m: &'a Inner, out: &mut Vec<HostRef<'a>>) {
+    match m {
+        Inner::HostExact(h) => out.push(HostRef::Exact(h)),
+        Inner::HostList(l) => out.push(HostRef::List(l)),
+        Inner::HostSuffix(s) => out.push(HostRef::Suffix(s)),
+        Inner::HostMap(n) => out.push(HostRef::Map(n)),
+        Inner::And(v) | Inner::Or(v) => v.iter().for_each(|i| positive_hosts(i, out)),
+        // A name under `not` is one the rule excludes, never one it serves.
+        Inner::Not(_) => {}
+        _ => {}
+    }
+}
+
 impl Matcher {
+    /// Every host matcher in a positive position: the rule's own, and inside `all` and `any`.
+    pub(crate) fn positive_hosts(&self) -> Vec<HostRef<'_>> {
+        let mut out = Vec::new();
+        positive_hosts(&self.0, &mut out);
+        out
+    }
+
     /// Compile a config matcher. `ctx` (for example `listener "https" rule 3`)
     /// prefixes every diagnostic message. All errors are reported.
     pub fn compile(m: &Match, data: &Data, ctx: &str) -> Result<Matcher, Vec<Diagnostic>> {

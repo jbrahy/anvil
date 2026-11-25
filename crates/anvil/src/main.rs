@@ -1,7 +1,7 @@
 //! The `anvil` command line: validate a config, explain a routing decision, or run the server.
 
 use anvil_config::LoadedConfig;
-use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{Challenge, HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use std::net::IpAddr;
@@ -18,7 +18,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Load and compile a config, reporting every error.
-    Validate { config: PathBuf },
+    Validate {
+        config: PathBuf,
+        /// List every certificate name and why a name cannot be issued.
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM.
     Run { config: PathBuf },
     /// Show how a request would be routed.
@@ -88,10 +93,40 @@ fn run(config: &Path) -> ExitCode {
     }
 }
 
+/// The `certificates:` line, and with `-v` every name and its challenges or reason.
+fn print_cert_summary(policy: &Policy, verbose: bool) {
+    let plan = anvil_policy::cert_names(policy);
+    let names: usize = plan.certs.iter().map(|c| c.names.len()).sum();
+    println!(
+        "certificates: {names} names in {} certificates, {} cannot be issued",
+        plan.certs.len(),
+        plan.unissuable.len()
+    );
+    if !verbose {
+        return;
+    }
+    for c in &plan.certs {
+        let how: Vec<&str> = c
+            .challenges
+            .iter()
+            .map(|ch| match ch {
+                Challenge::TlsAlpn01 => "tls-alpn-01",
+                Challenge::Http01 => "http-01",
+            })
+            .collect();
+        for n in &c.names {
+            println!("  {n}: {}", how.join(", "));
+        }
+    }
+    for (n, why) in &plan.unissuable {
+        println!("  {n}: cannot be issued: {why}");
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run { config } => run(&config),
-        Command::Validate { config } => match compile(&config) {
+        Command::Validate { config, verbose } => match compile(&config) {
             Ok(policy) => {
                 let s = policy.summary();
                 println!(
@@ -104,6 +139,9 @@ fn main() -> ExitCode {
                     s.lists,
                     s.list_entries
                 );
+                if policy.has_acme() {
+                    print_cert_summary(&policy, verbose);
+                }
                 ExitCode::SUCCESS
             }
             Err(code) => code,
@@ -189,6 +227,9 @@ fn main() -> ExitCode {
                 println!("payment: x402 {} USD", pay.price);
             }
             println!("client_ip: {}", decision.client_ip);
+            if let Some(cert) = policy.certificate_for(&listener, &host) {
+                println!("certificate: {cert}");
+            }
             ExitCode::SUCCESS
         }
     }

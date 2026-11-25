@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
 use std::path::Path;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/edge-subset");
@@ -356,4 +357,88 @@ then = [{ x402 = { price = "0.10" } }]
     assert!(out.ends_with("client_ip: 203.0.113.9\n"), "{out}");
     let out = run("User-Agent: Mozilla/5.0 Safari/605");
     assert!(!out.contains("payment:"), "{out}");
+}
+
+/// Writes an `[acme]` config with one tls listener on 443 and one cleartext on 80.
+fn acme_config(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("anvil.toml");
+    std::fs::write(
+        &path,
+        r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.a]
+upstream = "up"
+[acme]
+email = "ops@example.com"
+store = "/var/lib/anvil"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+[[listeners.rules]]
+match = { host = "b.example.com" }
+then = [{ site = "a" }]
+[[listeners.rules]]
+match = { host = "a.example.com" }
+then = [{ site = "a" }]
+[[listeners.rules]]
+match = { host = { suffix = "wild.example.com" } }
+then = [{ site = "a" }]
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn validate_prints_cert_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = acme_config(tmp.path());
+    anvil()
+        .args(["validate"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "certificates: 2 names in 2 certificates, 2 cannot be issued\n",
+        ))
+        .stdout(predicates::str::contains("a.example.com").not());
+    anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "a.example.com: tls-alpn-01, http-01\n",
+        ))
+        .stdout(predicates::str::contains(
+            "*.wild.example.com: cannot be issued: needs DNS-01 (plan 2b)\n",
+        ));
+}
+
+#[test]
+fn explain_shows_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = acme_config(tmp.path());
+    let run = |listener: &str, host: &str| {
+        let out = anvil()
+            .args(["explain"])
+            .arg(&cfg)
+            .args(["--listener", listener, "--host", host, "--path", "/"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(run("https", "a.example.com").contains("certificate: a.example.com (managed)\n"));
+    assert!(run("https", "zzz.example.com").contains("certificate: (served from store)\n"));
+    assert!(run("http", "a.example.com").contains("certificate: none\n"));
+    // Without [acme] the output is unchanged.
+    assert!(!explain(&["--host", "a.example", "--path", "/"]).contains("certificate:"));
 }

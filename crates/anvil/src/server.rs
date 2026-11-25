@@ -283,14 +283,12 @@ async fn reload_signals(_reload: ReloadHandle, _hup: ()) -> io::Result<()> {
 /// Loads the certificate store into a resolver. A directory that fails to load is a
 /// warning; the default certificate failing is fatal.
 fn cert_resolver(loaded: &LoadedConfig) -> io::Result<Arc<anvil_tls::SniResolver>> {
-    let section = loaded
+    let (dir, default_cert) = loaded
         .config
-        .tls
-        .as_ref()
+        .cert_store()
         .ok_or_else(|| io::Error::other("a tls listener needs a [tls] section"))?;
     let (store, skipped) =
-        anvil_tls::CertStore::load(&section.cert_dir, section.default_cert.as_deref())
-            .map_err(io::Error::other)?;
+        anvil_tls::CertStore::load(&dir, default_cert).map_err(io::Error::other)?;
     for e in skipped {
         eprintln!("anvil: warning: skipped {e}");
     }

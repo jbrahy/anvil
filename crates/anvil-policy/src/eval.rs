@@ -123,6 +123,10 @@ pub(crate) struct CompiledSite {
 
 #[derive(Debug)]
 pub(crate) struct CompiledListener {
+    /// `tls = "auto"`.
+    pub(crate) tls_auto: bool,
+    /// Ports of the valid `bind` addresses.
+    pub(crate) ports: Vec<u16>,
     pub(crate) default_site: Option<String>,
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) response: Vec<ResponseOp>,
@@ -137,6 +141,7 @@ pub struct Policy {
     pub(crate) limits: anvil_config::schema::Limits,
     pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
     pub(crate) x402: Option<crate::compile::CompiledX402>,
+    pub(crate) acme: Option<anvil_config::schema::Acme>,
 }
 
 /// Mutable evaluation context shared by both phases.

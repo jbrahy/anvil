@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub tls: Option<Tls>,
     #[serde(default)]
+    pub acme: Option<Acme>,
+    #[serde(default)]
     pub x402: Option<X402>,
     pub listeners: Vec<Listener>,
 }
@@ -101,8 +103,79 @@ fn default_x402_timeout() -> u32 {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
-    pub cert_dir: PathBuf,
+    /// Required unless `[acme]` is present, whose `store` replaces it.
+    pub cert_dir: Option<PathBuf>,
     pub default_cert: Option<String>,
+}
+
+/// Automatic certificates. Without this section nothing is ordered.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acme {
+    /// Account contact.
+    pub email: String,
+    /// `"letsencrypt"`, `"letsencrypt-staging"` or an https directory URL.
+    #[serde(default = "default_acme_ca")]
+    pub ca: String,
+    /// Directory used for staging-first retry; defaults to Let's Encrypt staging
+    /// when `ca = "letsencrypt"`.
+    pub staging_ca: Option<String>,
+    /// Account and certificate directory; replaces `[tls] cert_dir`.
+    pub store: PathBuf,
+    /// Extra trust roots for the CA's HTTPS.
+    pub ca_roots_file: Option<PathBuf>,
+    /// A cleartext listener binding this port makes HTTP-01 available.
+    #[serde(default = "default_acme_http_port")]
+    pub http_port: u16,
+    /// A `tls = "auto"` listener binding this port makes TLS-ALPN-01 available.
+    #[serde(default = "default_acme_tls_port")]
+    pub tls_port: u16,
+    #[serde(default = "default_acme_orders_per_hour")]
+    pub orders_per_hour: u32,
+    #[serde(default = "default_acme_concurrent_orders")]
+    pub concurrent_orders: u32,
+    #[serde(default = "default_acme_per_domain_per_week")]
+    pub per_domain_per_week: u32,
+    #[serde(default = "default_acme_alert_days")]
+    pub alert_days: u32,
+}
+
+fn default_acme_ca() -> String {
+    "letsencrypt".to_string()
+}
+fn default_acme_http_port() -> u16 {
+    80
+}
+fn default_acme_tls_port() -> u16 {
+    443
+}
+fn default_acme_orders_per_hour() -> u32 {
+    30
+}
+fn default_acme_concurrent_orders() -> u32 {
+    4
+}
+fn default_acme_per_domain_per_week() -> u32 {
+    40
+}
+fn default_acme_alert_days() -> u32 {
+    14
+}
+
+impl Config {
+    /// The directory the live certificate resolver loads, and its default certificate:
+    /// `<acme.store>/certs` when `[acme]` is present, else `[tls] cert_dir`.
+    pub fn cert_store(&self) -> Option<(PathBuf, Option<&str>)> {
+        let default = self.tls.as_ref().and_then(|t| t.default_cert.as_deref());
+        match (
+            &self.acme,
+            self.tls.as_ref().and_then(|t| t.cert_dir.as_ref()),
+        ) {
+            (Some(a), _) => Some((a.store.join("certs"), default)),
+            (None, Some(dir)) => Some((dir.clone(), default)),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]

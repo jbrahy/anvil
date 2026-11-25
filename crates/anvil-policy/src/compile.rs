@@ -44,6 +44,14 @@ impl HostMap {
         self.exact.len() + self.suffix.len()
     }
 
+    /// Exact keys, then suffix keys (normalized, a leading `.` means subdomains only).
+    pub(crate) fn keys(&self) -> (impl Iterator<Item = &str>, impl Iterator<Item = &str>) {
+        (
+            self.exact.keys().map(String::as_str),
+            self.suffix.iter().map(|(k, _)| k.as_str()),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -546,6 +554,70 @@ impl Compiler<'_> {
             line: None,
             message: format!("{ctx}: {message}"),
         });
+    }
+
+    /// `[tls]` needs a `cert_dir` unless `[acme]` supplies the store, and `[acme]` fields
+    /// must be in range.
+    fn tls_and_acme(&mut self) {
+        let cfg = &self.loaded.config;
+        let cert_dir = cfg.tls.as_ref().and_then(|t| t.cert_dir.as_ref());
+        let mut msgs: Vec<String> = Vec::new();
+        match (&cfg.acme, cert_dir, &cfg.tls) {
+            (Some(_), Some(_), _) => {
+                msgs.push("store replaces [tls] cert_dir; set only one of them".to_string())
+            }
+            (None, None, Some(_)) => msgs.push("[tls] needs cert_dir".to_string()),
+            _ => {}
+        }
+        if let Some(a) = &cfg.acme {
+            let ctx = "[acme]";
+            let range = |name: &str, v: u32, max: u32, msgs: &mut Vec<String>| {
+                if !(1..=max).contains(&v) {
+                    msgs.push(format!("{name} must be from 1 to {max}, got {v}"));
+                }
+            };
+            range("orders_per_hour", a.orders_per_hour, 1000, &mut msgs);
+            range("concurrent_orders", a.concurrent_orders, 64, &mut msgs);
+            range(
+                "per_domain_per_week",
+                a.per_domain_per_week,
+                1000,
+                &mut msgs,
+            );
+            for (name, port) in [("http_port", a.http_port), ("tls_port", a.tls_port)] {
+                if port == 0 {
+                    msgs.push(format!("{name} must not be 0"));
+                }
+            }
+            if !a.email.contains('@') {
+                msgs.push("email must be an address".to_string());
+            }
+            if !matches!(a.ca.as_str(), "letsencrypt" | "letsencrypt-staging")
+                && !valid_https_url(&a.ca)
+            {
+                msgs.push(format!(
+                    "ca must be \"letsencrypt\", \"letsencrypt-staging\" or an https URL, got {:?}",
+                    a.ca
+                ));
+            }
+            if let Some(s) = &a.staging_ca
+                && !valid_https_url(s)
+            {
+                msgs.push(format!("staging_ca must be an https URL, got {s:?}"));
+            }
+            if let Some(p) = &a.ca_roots_file
+                && let Err(m) = check_ca_file(p)
+            {
+                msgs.push(format!("ca_roots_file {}: {m}", p.display()));
+            }
+            for m in msgs {
+                self.err(ctx, m);
+            }
+            return;
+        }
+        for m in msgs {
+            self.err("[tls]", m);
+        }
     }
 
     fn limits_and_upstreams(&mut self) {
@@ -1115,6 +1187,7 @@ impl Policy {
         }
         c.map_values_name_sites();
         c.limits_and_upstreams();
+        c.tls_and_acme();
         let mut sites = BTreeMap::new();
         for (name, site) in &cfg.sites {
             let owner = format!("site {name:?}");
@@ -1142,7 +1215,7 @@ impl Policy {
             }
             match l.tls.as_deref() {
                 None => {}
-                Some("auto") if cfg.tls.is_none() => {
+                Some("auto") if cfg.tls.is_none() && cfg.acme.is_none() => {
                     c.err(&owner, "tls = \"auto\" needs a [tls] section".to_string());
                 }
                 Some("auto") => {}
@@ -1156,6 +1229,13 @@ impl Policy {
                 c.err(&owner, format!("unknown default_site {d:?}"));
             }
             let compiled = CompiledListener {
+                tls_auto: l.tls.as_deref() == Some("auto"),
+                ports: l
+                    .bind
+                    .iter()
+                    .filter_map(|b| b.parse::<SocketAddr>().ok())
+                    .map(|a| a.port())
+                    .collect(),
                 default_site: l.default_site.clone(),
                 rules: c.rules(&owner, &l.rules, true),
                 response: c.response(&owner, &l.response),
@@ -1185,6 +1265,7 @@ impl Policy {
             limits: cfg.global.limits.clone(),
             upstreams: cfg.upstreams.clone(),
             x402,
+            acme: cfg.acme.clone(),
         })
     }
 }

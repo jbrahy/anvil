@@ -240,25 +240,23 @@ impl Inner {
         let policy = Policy::compile(&loaded).map_err(text);
         let store = match &self.resolver {
             None => None,
-            Some(_) => match &loaded.config.tls {
+            Some(_) => match loaded.config.cert_store() {
                 None => {
                     errors.push("a tls listener needs a [tls] section".to_string());
                     None
                 }
-                Some(section) => {
-                    match CertStore::load(&section.cert_dir, section.default_cert.as_deref()) {
-                        Ok((store, skipped)) => {
-                            for e in skipped {
-                                eprintln!("anvil: warning: skipped {e}");
-                            }
-                            Some(store)
+                Some((dir, default_cert)) => match CertStore::load(&dir, default_cert) {
+                    Ok((store, skipped)) => {
+                        for e in skipped {
+                            eprintln!("anvil: warning: skipped {e}");
                         }
-                        Err(e) => {
-                            errors.push(e.to_string());
-                            None
-                        }
+                        Some(store)
                     }
-                }
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        None
+                    }
+                },
             },
         };
         let policy = match policy {

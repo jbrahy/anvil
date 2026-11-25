@@ -2,6 +2,7 @@
 //! matchers and normalized map and list data.
 
 mod bots;
+mod certnames;
 mod compile;
 mod eval;
 mod host;
@@ -10,6 +11,7 @@ mod path;
 mod template;
 
 pub use bots::BotTokens;
+pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{CompiledList, CompiledX402, Data, HostMap, X402Auth, compile_data};
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use host::{Host, HostError};
