@@ -1,0 +1,643 @@
+# Anvil
+
+Anvil is a security-focused reverse proxy and edge router written in Rust. It terminates HTTP and HTTPS, applies ordered routing policies, and forwards requests to explicitly configured HTTP/1.1 upstreams.
+
+The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
+
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. The current x402 support is a configuration and routing preview, not an enforced payment gate. See [Current limitations](#current-limitations).
+
+## Features
+
+- HTTP/1.0 and HTTP/1.1 clients on cleartext listeners.
+- HTTPS with TLS 1.2 and 1.3, SNI certificate selection, and ALPN negotiation of HTTP/2 or HTTP/1.1.
+- A custom strict HTTP/1 codec that rejects ambiguous framing instead of normalizing it.
+- Typed TOML configuration with unknown-field rejection and aggregated diagnostics.
+- Listener-level and site-level ordered rules for routing, local responses, redirects, denial, variables, and header changes.
+- Exact, suffix, map, list, regex, header, query, method, source-IP, variable, and bot matchers, composable with `all`, `any`, and `not`.
+- Exact and longest-suffix host maps loaded from external files.
+- Trusted-proxy client IP extraction guarded by a source CIDR list.
+- Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, active health checks, and passive connect-failure handling.
+- Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
+- Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
+- One JSON access-log object per handled request on stdout; diagnostics on stderr.
+- Atomic SIGHUP reloads of policy, maps, lists, upstreams, and certificates on Unix.
+- `validate` and `explain` commands for checking configuration and tracing routing without starting listeners.
+
+## Requirements
+
+- Rust **1.100 or newer**, as declared by the workspace.
+- A C toolchain suitable for the `aws-lc-rs` TLS dependency.
+- Unix is required for SIGHUP reloads and Unix file-permission checks. Windows support is not a project goal.
+
+## Build
+
+From the repository root:
+
+```sh
+cargo build --release -p anvil
+```
+
+The binary is written to `target/release/anvil`. During development, `cargo run -p anvil -- <command>` builds and runs it without a separate installation step.
+
+To install the binary into Cargo's binary directory:
+
+```sh
+cargo install --path crates/anvil --locked
+```
+
+## Quick start
+
+The included loopback demo listens on `127.0.0.1:18088` and proxies unmatched requests to `127.0.0.1:9099`.
+
+Validate it first:
+
+```sh
+cargo run -p anvil -- validate examples/local-demo/anvil.toml
+```
+
+Start a simple backend in one terminal:
+
+```sh
+python3 -m http.server 9099 --bind 127.0.0.1
+```
+
+Start Anvil in another:
+
+```sh
+cargo run -p anvil -- run examples/local-demo/anvil.toml
+```
+
+Then exercise the local rules and the proxy:
+
+```sh
+curl -si http://127.0.0.1:18088/old | head -1      # 301 Moved Permanently
+curl -si http://127.0.0.1:18088/healthz | head -1  # 200 OK, body "ok"
+curl -si http://127.0.0.1:18088/admin | head -1    # 403 Forbidden
+curl -si http://127.0.0.1:18088/ | head -1         # Proxied to port 9099
+```
+
+Access logs are JSON on stdout, so they are separate from startup and error messages on stderr. To save them independently:
+
+```sh
+./target/release/anvil run examples/local-demo/anvil.toml \
+  >access.jsonl 2>anvil.stderr
+```
+
+`examples/edge-subset` is a larger routing fixture with example hostnames and real example upstream addresses. Use it only with `validate` and `explain`; **do not run it as a server**.
+
+## Command line
+
+```text
+anvil validate <CONFIG>
+anvil run <CONFIG>
+anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
+```
+
+### `validate`
+
+Loads TOML and every referenced map and list, compiles the policy, and reports all discovered errors. A valid configuration prints a summary:
+
+```text
+ok: 1 listeners, 1 sites, 1 upstreams, 0 maps (0 entries), 0 lists (0 entries)
+```
+
+Configuration errors exit with status 1. `run` performs the same validation before binding any socket.
+
+### `explain`
+
+Traces each rule considered for a synthetic request, prints the final decision, request and response operations, and the effective client IP:
+
+```sh
+cargo run -p anvil -- explain examples/edge-subset/anvil.toml \
+  --listener https \
+  --host parked-one.example \
+  --path '/'
+```
+
+The relevant output includes:
+
+```text
+decision: redirect 301 https://parking.example.net/?domain=parked-one.example
+client_ip: 203.0.113.9
+```
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--listener <NAME>` | Required listener name from `[[listeners]]`. |
+| `--host <HOST>` | Required Host value; an optional port is accepted for parsing but removed for routing. |
+| `--path <PATH>` | Required path, optionally followed by `?query`. |
+| `--method <METHOD>` | HTTP method, default `GET`. |
+| `--header 'Name: value'` | Add a request header; repeat for multiple headers. |
+| `--peer-ip <IP>` | TCP peer address, default `203.0.113.9`. |
+
+Invalid CLI input, an unknown listener, or an invalid synthetic host/path exits with status 2. Configuration errors exit with status 1. `explain` evaluates policy only: it does not bind sockets, contact upstreams, check TLS certificate coverage, or perform payment operations.
+
+Use `anvil --help`, `anvil <command> --help`, and `anvil --version` for built-in command information.
+
+## Configuration model
+
+Configuration is strict TOML. Unknown keys are errors, as are invalid references, malformed map/list entries, unreachable rules, and actions after a terminal action. Durations are nonzero strings such as `"250ms"`, `"5s"`, `"2m"`, or `"1h"`, with a maximum of 24 hours unless a field has a tighter limit.
+
+A minimal configuration has an upstream, a site, and a listener:
+
+```toml
+[upstreams.app]
+servers = ["127.0.0.1:8080"]
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:8081"]
+default_site = "app"
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+
+[[listeners.rules]]
+match = { path = { prefix = "/old/" } }
+then = [{ redirect = { status = 301, location = "https://example.com/" } }]
+
+[[listeners.response]]
+set_header = { name = "X-Content-Type-Options", value = "nosniff", always = true }
+```
+
+The main sections are:
+
+| Section | Purpose |
+|---|---|
+| `[global]` | Process settings. `user` is accepted but not currently used to drop privileges. |
+| `[global.limits]` | Client connection, header, body, and timeout limits. |
+| `[trusted_proxies.<name>]` | Named CIDR list and header used by `set_real_ip`. |
+| `[maps.<name>]` | External host-to-site map, exact or suffix matching. |
+| `[lists.<name>]` | External `host`, `cidr`, or `string` list. |
+| `[upstreams.<name>]` | Servers, pooling cap, timeouts, health check, and optional upstream TLS. |
+| `[sites.<name>]` | Default upstream, ordered site rules, and response operations. |
+| `[tls]` | Static certificate store for HTTPS listeners. |
+| `[x402]` | x402 policy metadata and bot-list customization; payment serving is not yet implemented. |
+| `[[listeners]]` | Named bind addresses, optional TLS, default site, ordered listener rules, and response operations. |
+
+Map, list, bot-list, and x402 credential paths are resolved relative to the configuration file. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
+
+## Routing and rules
+
+A listener evaluates its rules in order. All conditions in one `match` table must pass; an omitted `match` matches every request. Non-terminal actions update the evaluation state and processing continues. A terminal `site`, `proxy`, `redirect`, `respond`, or `deny` action ends that phase.
+
+A selected site then evaluates its own ordered rules. If no listener rule selects a site, `default_site` is used. If no site rule produces an outcome, the site's default `upstream` is used. If neither a site nor an upstream can be selected, Anvil returns an empty 404 response.
+
+`site` is valid only in listener rules; `proxy` is valid only in site rules. A `site = { from_map = "..." }` miss rolls back that rule's changes and continues with the next listener rule. Listener response operations run before site response operations.
+
+### Matchers
+
+| Matcher | TOML form and behavior |
+|---|---|
+| Host | `host = "www.example.com"`, `host = "@host_list"`, `host = { suffix = "example.com" }`, or `host = { map = "host_map" }`. Hosts are lowercased, trailing dots and ports removed. A leading-dot suffix matches subdomains only. |
+| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed. |
+| Method | `method = "GET"` or `method = ["GET", "HEAD"]`. Methods must be uppercase. |
+| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Contains tests are case-insensitive; exact and regex tests are case-sensitive. `present = false` tests absence. |
+| Query | `query = { param = "preview", present = true }` or `query = { param = "mode", exact = "full" }`. Names and values are form-decoded once; every repeated value is tested. |
+| Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
+| Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
+| Bot | `bot = true` or `bot = false`, using case-insensitive User-Agent substring matching. |
+| Composition | `all = [{ ... }, { ... }]`, `any = [{ ... }, { ... }]`, and `not = { ... }`. |
+
+Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 characters and a 1 MiB compiled-size budget, and do not support backreferences.
+
+### Actions
+
+| Action | Example and behavior |
+|---|---|
+| Set request header | `{ set_header = { name = "Host", value = "app.internal" } }`. Applies when proxying. |
+| Delete request header | `{ del_header = "X-Internal" }`. Applies when proxying. |
+| Set variable | `{ set_var = { name = "route", value = "internal" } }`, for later `var` matchers. |
+| Set client IP | `{ set_real_ip = "cloudflare" }`, using a named trusted proxy. |
+| Select site | `{ site = "app" }` or `{ site = { from_map = "app_backends" } }`. |
+| Proxy | `{ proxy = "app" }`, selecting a declared upstream from a site rule. |
+| Redirect | `{ redirect = { status = 301, location = "https://example.com{path}" } }`. Allowed statuses are 301, 302, 303, 307, and 308. |
+| Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
+| Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
+| Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal and currently visible only in policy/`explain`; see [x402 preview](#x402-policy-preview). |
+
+Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
+
+### Templates
+
+Header values, redirect locations, and `set_var` values support these placeholders:
+
+| Placeholder | Value |
+|---|---|
+| `{host}` | Normalized host, lowercase with no port or trailing dot. |
+| `{path}` | Original request path without the query string. |
+| `{query}` | Raw query string without `?`, or empty when absent. |
+| `{src_ip}` | Effective client IP at the point the action runs. |
+| `{method}` | Request method. |
+
+Use `{{` and `}}` for literal braces. Templates expand exactly once and are never parsed again, and they cannot construct an upstream address. Response regex replacements are separate and use capture syntax such as `${1}`.
+
+## Maps, lists, and host-based site selection
+
+A map file has exactly two whitespace-separated fields per line: host key and site name. Keys are normalized while loading. A list file has one field per line. Blank lines and lines beginning with `#` are ignored; inline comments and values containing whitespace are not supported.
+
+```toml
+[maps.app_backends]
+file = "app-backends.map"
+
+[maps.app_backends_suffix]
+file = "app-backends-suffix.map"
+match = "suffix"
+
+[lists.parked_hosts]
+file = "parked-hosts.list"
+kind = "host"
+
+[lists.cloudflare_ips]
+file = "cloudflare-ips.list"
+kind = "cidr"
+```
+
+```text
+# app-backends.map
+www.example.com app
+api.example.com api
+
+# app-backends-suffix.map
+example.org app
+.internal-only.example api
+```
+
+Select sites through maps with ordered fallback rules:
+
+```toml
+[[listeners.rules]]
+then = [{ site = { from_map = "app_backends" } }]
+
+[[listeners.rules]]
+then = [{ site = { from_map = "app_backends_suffix" } }]
+```
+
+Exact maps match the complete normalized host. Suffix maps choose the longest matching suffix; `example.org` also matches its subdomains, while `.internal-only.example` matches subdomains but not the bare name. Every map value must name a declared site. Host lists are exact sets, CIDR lists accept networks or individual IPs, and string lists preserve their entries literally. String lists currently have no direct request matcher.
+
+## Response operations
+
+Both listeners and sites accept an array of response operations:
+
+```toml
+[[listeners.response]]
+set_header = { name = "Strict-Transport-Security", value = "max-age=63072000", always = true }
+
+[[sites.app.response]]
+del_header = "Server"
+
+[[sites.app.response]]
+replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https://${1}" }
+```
+
+- `set_header` replaces all existing values. `always = false` is the default.
+- `del_header` removes all values.
+- `replace_header` applies a regular-expression replacement to every value of the named header.
+- On proxied responses, all operations apply.
+- On local redirects, responses, denials, and Anvil-generated errors after policy evaluation, only `set_header` operations with `always = true` apply. Errors rejected before policy evaluation have no configured response operations.
+
+Invalid values produced at runtime are skipped while retaining the original response where possible; a warning names only the affected header.
+
+## Trusted proxies and client IPs
+
+Declare the proxy networks separately from the header they are allowed to set:
+
+```toml
+[lists.cloudflare_ips]
+file = "cloudflare-ips.list"
+kind = "cidr"
+
+[trusted_proxies.cloudflare]
+list = "cloudflare_ips"
+header = "CF-Connecting-IP"
+
+[[listeners.rules]]
+match = { src_ip = "@cloudflare_ips" }
+then = [{ set_real_ip = "cloudflare" }]
+```
+
+`set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address.
+
+Before proxying, Anvil removes client-supplied `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, and `CF-Connecting-IP`. It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward and can deliberately override them.
+
+## HTTPS listeners
+
+Enable TLS on a listener with `tls = "auto"` and configure the static certificate store:
+
+```toml
+[tls]
+cert_dir = "/var/lib/anvil/certs"
+default_cert = "default.example"
+
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443", "[::]:443"]
+tls = "auto"
+default_site = "app"
+```
+
+The store layout is one subdirectory per certificate:
+
+```text
+/var/lib/anvil/certs/
+├── default.example/
+│   ├── fullchain.pem
+│   └── privkey.pem
+└── www.example.com/
+    ├── fullchain.pem
+    └── privkey.pem
+```
+
+Requirements and behavior:
+
+- `fullchain.pem` starts with the leaf certificate, which must contain at least one DNS subjectAltName.
+- `privkey.pem` must match the leaf and must not be readable by group or other users on Unix. `chmod 600 privkey.pem` is recommended.
+- Exact SNI names are selected first, then one-label wildcards such as `*.example.com`, then `default_cert`.
+- Unknown SNI without a usable default fails the TLS handshake.
+- Every request Host must be covered by the certificate selected for that connection. A mismatch returns 421 Misdirected Request; without SNI, the default certificate's names are used.
+- A broken non-default certificate directory is skipped with a warning. An unusable configured default prevents startup and aborts reload.
+- The TLS handshake is bounded by `header_timeout`.
+- ALPN offers HTTP/2 and HTTP/1.1. Cleartext listeners serve HTTP/1 only.
+- TLS uses rustls with TLS 1.2 and 1.3. Certificates are loaded from disk; `auto` does **not** mean automatic ACME issuance.
+
+For a complete local HTTPS example, including a throwaway certificate and curl commands, see [`docs/running.md`](docs/running.md#https-demo). Never commit private keys.
+
+## Upstreams
+
+Upstreams are explicit `host:port` server addresses. Request data can select a site and its declared upstream but can never become a socket address. Upstream traffic is HTTP/1.1, including requests received from HTTP/2 clients.
+
+```toml
+[upstreams.api]
+servers = ["10.0.0.5:8443", "10.0.0.6:8443"]
+connect_timeout = "3s"
+timeout = "60s"
+max_connections = 512
+
+[upstreams.api.tls]
+verify = true
+sni = "api.internal"
+ca_file = "/etc/anvil/internal-ca.pem"
+
+[upstreams.api.health]
+path = "/healthz"
+host = "api.internal"
+interval = "5s"
+timeout = "2s"
+method = "GET"
+expect_status = "200,204"
+rise = 2
+fall = 3
+```
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `servers` | Required | DNS name, IPv4, or bracketed IPv6 with a nonzero port; at most 1000 entries. |
+| `connect_timeout` | `3s` | Bounds TCP connection and upstream TLS handshake. |
+| `timeout` | `60s` | Bounds the exchange through receipt of response headers, then each gap between response body frames. Maximum 3600 seconds. |
+| `max_connections` | `1024` | Live connections per upstream, including idle pooled connections. Range 1 to 100000. |
+| `tls` | Absent | Absence means cleartext HTTP; presence enables TLS 1.2 or 1.3. |
+| `tls.verify` | `true` | Verifies certificate chain and server name. `false` still uses TLS but accepts any certificate. |
+| `tls.sni` | `"host"` | Uses the original request Host for SNI and pooling, or a fixed valid DNS name. |
+| `tls.ca_file` | None | Adds PEM roots to the operating system's roots; valid only with verification enabled. |
+
+Prefer a private CA over `verify = false`. With `sni = "host"`, each distinct request Host gets a separate connection-pool key and can consume connections up to the upstream-wide cap. The original validated Host is used even if a request operation rewrites the Host header.
+
+### Balancing, pooling, and failures
+
+Servers start healthy and are selected round-robin per request, skipping servers marked down. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
+
+| Condition | Client result | Access-log `term` |
+|---|---|---|
+| Connect or TLS failure | 502 | `upstream_connect` |
+| Connection cap reached | 502 | `upstream_limit` |
+| Exchange timeout before response headers | 504 | `upstream_timeout` |
+| Upstream protocol error or stalled response body | 502 before headers; aborted response afterward | `upstream_abort` |
+| Every server is down | 503 | `no_server` |
+
+### Health checks
+
+An optional `[upstreams.<name>.health]` table starts one active HTTP check per server, immediately and then at each interval:
+
+| Setting | Default | Validation and behavior |
+|---|---|---|
+| `path` | Required | Origin-form path such as `/healthz`. |
+| `interval` | `5s` | At least 100ms. |
+| `timeout` | `2s` | Greater than zero and less than `interval`; covers connect through the status line. |
+| `method` | `GET` | Uppercase letters only. |
+| `host` | Server address | Probe Host header and, with `sni = "host"`, its TLS server name. Required for verified TLS with `sni = "host"`. |
+| `expect_status` | `2xx` | Comma-separated status codes or classes, for example `200,204` or `2xx,3xx`. |
+| `rise` | `2` | Consecutive successes needed to recover a server downed by active checks; range 1 to 100. |
+| `fall` | `3` | Consecutive failures that mark a server down; range 1 to 100. |
+
+Passive health handling is always enabled. Three consecutive server-side TCP connect failures or timeouts mark a server down; DNS and TLS failures do not count. With active checks, one success recovers a passively downed server, while a server downed by active `fall` failures needs `rise` successes. Without active checks, passive recovery occurs after 10 seconds. Anvil does not dial servers currently marked down.
+
+## Client and protocol limits
+
+Configure process-wide limits under `[global.limits]`. Changes require a restart, not SIGHUP.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `header_timeout` | `5s` | Time to receive a complete request head; also bounds the client TLS handshake. |
+| `idle_timeout` | `15s` | Idle keep-alive timeout. |
+| `body_timeout` | `30s` | Maximum gap while reading a client body; also bounds HTTP/2 response writes to a stalled client. |
+| `body_min_rate` | `1024` | Minimum average client-body rate in bytes/second; `0` disables this check. |
+| `body_rate_grace` | `10s` | Grace period before minimum body rate is enforced. |
+| `max_body` | `10485760` | Maximum request-body bytes; excess declared or streamed bodies receive 413. |
+| `max_header_bytes` | `16384` | Maximum request-head bytes, and HTTP/2 header-list limit. Range 1024 to 1048576. |
+| `max_headers` | `100` | Maximum header fields, range 1 to 1000. |
+| `max_connections` | `8000` | Global accepted-connection cap, maximum 1000000. Excess connections are closed without a response. |
+| `max_connections_per_ip` | Unlimited | Optional per-peer cap, no greater than the global cap. Excess connections are closed without a response. |
+
+HTTP/2 also has fixed limits, including 100 concurrent streams per connection, a 4096-byte HPACK table, reset-stream budgets, a 16 KiB maximum frame size, fixed flow-control windows, and 20-second keep-alive intervals and timeouts. The implementation explicitly configures these rather than relying on library defaults.
+
+## HTTP validation and proxy safety
+
+Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages rather than forwarding ambiguous raw framing.
+
+- Allowed methods are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, and `PATCH`; other methods receive 501.
+- Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
+- The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
+- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. The original path and query are forwarded upstream.
+- Hop-by-hop headers and fields named by `Connection` are stripped in both directions. Upstream informational responses, including 101 upgrades, are rejected. HTTP trailers are not forwarded.
+- Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
+- Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
+- Anvil answers HTTP/1 `Expect: 100-continue`; unsupported or repeated expectations receive 417. HTTP/2 accepts the expectation but does not emit an interim 100 response, so clients must not wait for one.
+- Each connection runs in its own task. Release builds retain overflow checks, and unsafe Rust is forbidden throughout the workspace.
+
+Some malformed HTTP/2 requests are rejected by the protocol library before reaching Anvil's handler. Those rejections do not produce application access-log entries.
+
+## Access logs and diagnostics
+
+Stdout receives newline-delimited JSON, one entry per handled request. Startup, listener, reload, certificate, and runtime diagnostics go to stderr. Query strings, request headers, and bodies are never included in access logs.
+
+Example:
+
+```json
+{"ts":"2026-11-23T18:04:05.123Z","listener":"http","peer_ip":"127.0.0.1","proto":"http/1.1","client_ip":"127.0.0.1","method":"GET","host":"127.0.0.1","path":"/healthz","status":200,"bytes":2,"outcome":"respond","upstream":null,"term":"ok","dur_ms":0,"upstream_ms":null}
+```
+
+| Field | Meaning |
+|---|---|
+| `ts` | Completion time, RFC 3339 UTC with milliseconds. |
+| `listener` | Listener name. |
+| `peer_ip` | Immediate TCP peer. |
+| `proto` | `http/1.0`, `http/1.1`, or `h2`. |
+| `client_ip` | Effective client after `set_real_ip`, or the peer. |
+| `method`, `host`, `path` | Parsed request values; path excludes the query. Fields can be null when parsing failed early. |
+| `status` | Status written to the client, or null if no response was written. |
+| `bytes` | Response body bytes sent. |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, or `error`. |
+| `upstream` | Selected upstream name or null. |
+| `term` | Termination reason; see below. |
+| `dur_ms` | Time from the end of the request head to the end of handling. |
+| `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
+
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, or `no_server`.
+
+Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
+
+## Reloads and shutdown
+
+On Unix, reload the original configuration path and certificate store with:
+
+```sh
+kill -HUP <anvil-pid>
+```
+
+A successful reload prints `anvil: reloaded` to stderr. A failed reload prints every diagnostic and keeps both the running policy and certificates unchanged.
+
+Reload can change:
+
+- Sites and their rules and response operations.
+- Listener rules and response operations.
+- Maps, lists, trusted-proxy references, and x402 policy metadata.
+- Upstream definitions, health checks, timeouts, TLS settings, and connection caps.
+- The certificate store and default certificate.
+
+Reload **cannot** change listener names, bind addresses, listener order, TLS on/off state, or `[global.limits]`; restart for those changes. Reordering listeners or bind addresses counts as a change.
+
+Each request keeps the configuration snapshot it started with. The next HTTP/1 keep-alive request or HTTP/2 stream sees the new snapshot. Existing TLS connections retain the certificate selected during their handshake. Old upstream pools and health checks remain alive until in-flight responses finish and old pooled connections expire.
+
+Stop with Ctrl-C or SIGTERM. Before sending SIGHUP during scripted startup, wait for the listener-ready message on stderr; installing the handler is part of server startup. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
+
+## x402 policy preview
+
+The `bot` matcher works independently as a normal request matcher. Built-in, case-insensitive User-Agent substrings are:
+
+```text
+bot crawler spider slurp scraper headlesschrome phantomjs
+chatgpt-user claude-user claude-web anthropic-ai perplexity-user
+ccbot bytespider diffbot timpibot meta-externalagent
+facebookexternalhit cohere-ai
+```
+
+A missing User-Agent is not a bot. General HTTP libraries such as curl, wget, python-requests, Go's HTTP client, and OkHttp are deliberately not in the default list.
+
+Bot lists can be replaced or extended through `[x402]`. This complete policy-preview configuration also shows the non-terminal `x402` action:
+
+```toml
+[upstreams.app]
+servers = ["127.0.0.1:8080"]
+
+[sites.app]
+upstream = "app"
+
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+facilitator = "https://facilitator.example.com"
+price = "0.25"
+network = "eip155:8453"
+asset = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+asset_decimals = 6
+asset_name = "USD Coin"
+asset_version = "2"
+max_timeout_seconds = 60
+# bot_list = "lists/bots.list"              # Optional replacement
+# bot_list_extra = "lists/bots-extra.list" # Optional additions
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:8081"]
+default_site = "app"
+
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }]
+```
+
+Each bot-list file uses the one-token-per-line list format. Other `[x402]` options are:
+
+| Option | Default | Validation |
+|---|---|---|
+| `price` | `0.25` | Plain decimal greater than 0 and at most 100, with no more than `asset_decimals` fractional digits. A rule can override it. |
+| `network` | `eip155:8453` | CAIP-2 chain identifier. |
+| `asset` | Base USDC address shown above | `0x` followed by 40 hex digits. |
+| `asset_decimals` | `6` | At most 18. |
+| `asset_name` | `USD Coin` | EIP-712 domain metadata. |
+| `asset_version` | `2` | EIP-712 domain metadata. |
+| `pay_to` | Required | Receiving address, `0x` plus 40 hex digits. |
+| `facilitator` | Required | HTTPS URL with a host and no embedded credentials. |
+| `max_timeout_seconds` | `60` | Must be nonzero. |
+| `auth` | `none` | `none` or `cdp`. |
+| `credentials_file` | None | Required for `auth = "cdp"`; mode exactly 0600 on Unix, with whitespace-separated `key_id` and `key_secret` lines. |
+
+An `x402` action requires a valid `[x402]` section. A later deny cancels its payment marker. `anvil explain` prints a selected marker as:
+
+```text
+payment: x402 0.25 USD
+```
+
+> **Important:** in this checkout, the HTTP/1 and HTTP/2 serving paths do not consume that marker. Anvil does not yet send 402 challenges, validate payment signatures, call a facilitator, settle payments, or add payment access-log fields. Do not rely on this feature to protect paid content. The approved exchange design is in [`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](docs/superpowers/specs/2026-11-24-anvil-x402-design.md).
+
+## Development and verification
+
+Run the main checks from the repository root:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+`scripts/check.sh` runs those commands and `cargo-deny check`. Install `cargo-deny` separately if it is not already available:
+
+```sh
+PATH="$HOME/.cargo/bin:$PATH" ./scripts/check.sh
+```
+
+The test suites cover configuration and policy evaluation, HTTP/1 framing and request smuggling, HTTP/2 abuse and end-to-end proxying, TLS, upstream health and TLS, live reload, signals, CLI behavior, and stalled access logs.
+
+Five optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, and chunked bodies. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
+
+### Workspace layout
+
+| Crate | Responsibility |
+|---|---|
+| `anvil` | CLI, listeners, HTTP/1 and HTTP/2 drivers, runtime snapshots, reloads, and access logs. |
+| `anvil-config` | Strict TOML schema, diagnostics, durations, and map/list loading. |
+| `anvil-policy` | Host/path normalization, compiled matchers and actions, templates, bot detection, and `explain`. |
+| `anvil-message` | Protocol-neutral request validation and hop-by-hop header handling. |
+| `anvil-h1` | Strict HTTP/1 request codec, body streaming, and response framing. |
+| `anvil-proxy` | Upstream pools, round-robin selection, health checks, TLS connector, and header operations. |
+| `anvil-tls` | Static certificate store, SNI resolver, wildcard matching, and server TLS configuration. |
+
+## Current limitations
+
+The design documents describe a broader roadmap. The following are **not implemented** in the current server:
+
+- Automatic certificate issuance or renewal through ACME.
+- Enforced x402 payment challenges, verification, or settlement.
+- Static files, FastCGI, response caching, compression, and authentication subrequests.
+- Stick-table rate limiting, Prometheus metrics, and an admin API.
+- WebSocket or generic HTTP upgrade tunneling.
+- Least-connections, weighted, or hash-based balancing.
+- Sandboxing, privilege dropping, systemd socket activation, and zero-downtime binary handoff. Run Anvil with only the OS privileges it needs.
+- HTTP/3, raw TCP proxying, and PROXY protocol support.
+
+The long-term design and phased roadmap live in [`docs/superpowers/specs/2026-11-23-anvil-design.md`](docs/superpowers/specs/2026-11-23-anvil-design.md). Operational details and additional runnable examples are in [`docs/running.md`](docs/running.md).
