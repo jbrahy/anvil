@@ -235,14 +235,7 @@ pub(crate) async fn settle(
             };
         }
         Ok(s) => s,
-        // The facilitator may have settled on chain before failing to answer.
-        Err(_) => SettleResponse {
-            success: false,
-            error_reason: Some("settle_outcome_unknown".to_owned()),
-            payer: None,
-            transaction: String::new(),
-            network: paid.offered.network.clone(),
-        },
+        Err(e) => unanswered(e, &paid.offered.network),
     };
     let reason = answer
         .error_reason
@@ -257,6 +250,23 @@ pub(crate) async fn settle(
         &reason,
     );
     Settled::Failed { parts, payer }
+}
+
+/// The failed settlement to report when the facilitator gave no answer. Only `Busy` is known
+/// not to have settled, because no call was made; for any other error the facilitator may
+/// have settled on chain before failing to answer.
+fn unanswered(error: anvil_x402::FacError, network: &str) -> SettleResponse {
+    let reason = match error {
+        anvil_x402::FacError::Busy => "facilitator_busy",
+        _ => "settle_outcome_unknown",
+    };
+    SettleResponse {
+        success: false,
+        error_reason: Some(reason.to_owned()),
+        payer: None,
+        transaction: String::new(),
+        network: network.to_owned(),
+    }
 }
 
 /// `settle` for a locally generated answer: the parts to send, the log value and the payer.
@@ -278,4 +288,27 @@ pub(crate) async fn settle_local(
         Settled::Skipped => {}
     }
     (parts, log, payer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_x402::FacError;
+
+    /// Regression caught: a settle refused for the in-flight cap is reported as
+    /// `settle_outcome_unknown`, telling the payer a payment may have gone through when no
+    /// call was made; or a real transport failure is reported as safe.
+    #[test]
+    fn unanswered_reasons() {
+        let busy = unanswered(FacError::Busy, "eip155:8453");
+        assert!(!busy.success);
+        assert_eq!(busy.error_reason.as_deref(), Some("facilitator_busy"));
+        assert_eq!(busy.network, "eip155:8453");
+        for e in [FacError::Timeout, FacError::Transport, FacError::Bad] {
+            assert_eq!(
+                unanswered(e, "n").error_reason.as_deref(),
+                Some("settle_outcome_unknown")
+            );
+        }
+    }
 }

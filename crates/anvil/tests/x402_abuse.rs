@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
+/// Verify calls in flight at most: the shared permits less the ones kept for settle.
+const VERIFY_CAP: usize = anvil_x402::MAX_IN_FLIGHT - anvil_x402::SETTLE_RESERVE;
+
 /// Points the running anvil at facilitator `url` (a reload of the edited config).
 async fn repoint(t: &T, url: &str) {
     let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
@@ -91,8 +94,8 @@ async fn facilitator_down_or_slow_bounded() {
 
 /// Regression: no bound on concurrent facilitator calls, so a flood of paid retries against a
 /// hanging facilitator ties up unbounded connections and tasks; or a flood starving
-/// people. 200 concurrent bot retries keep at most 64 facilitator calls in flight (the fake
-/// sees exactly 64), the other 136 get 402 at once, and a browser request in the middle of it
+/// people. 200 concurrent bot retries keep at most 56 facilitator calls in flight (the fake
+/// sees exactly 56), the other 144 get 402 at once, and a browser request in the middle of it
 /// is served normally. Guard: the shared semaphore of `MAX_IN_FLIGHT`; with it raised to 1000
 /// this test fails (recorded in the task report).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -117,7 +120,7 @@ async fn flood_bounded_and_browsers_served() {
             }));
         }
         let deadline = Instant::now() + WAIT;
-        while t.fake.verifies() < anvil_x402::MAX_IN_FLIGHT {
+        while t.fake.verifies() < VERIFY_CAP {
             assert!(
                 Instant::now() < deadline,
                 "{proto:?}: calls never in flight"
@@ -139,8 +142,8 @@ async fn flood_bounded_and_browsers_served() {
                 fast += 1;
             }
         }
-        assert_eq!(fast, FLOOD - anvil_x402::MAX_IN_FLIGHT, "{proto:?}");
-        assert_eq!(t.fake.verifies(), anvil_x402::MAX_IN_FLIGHT, "{proto:?}");
+        assert_eq!(fast, FLOOD - VERIFY_CAP, "{proto:?}");
+        assert_eq!(t.fake.verifies(), VERIFY_CAP, "{proto:?}");
         assert_eq!(t.fake.settles(), 0, "{proto:?}");
         assert_eq!(t.up.seen().len(), 1, "{proto:?}: only the browser's");
     }
@@ -356,7 +359,11 @@ then = [{{ x402 = {{}} }}]
     let stdout = out_thread.join().unwrap();
     let stderr = err_thread.join().unwrap();
     assert!(stdout.contains("\"facilitator_error\""), "{stdout}");
-    for needle in forbidden(&secret, &seed, &[offer_sig.clone(), marker.clone()]) {
+    for needle in forbidden(
+        &secret,
+        &seed,
+        &[offer_sig.clone(), marker.clone(), "eyJ".to_owned()],
+    ) {
         assert!(!stdout.contains(&needle), "stdout has {needle:?}");
         assert!(!stderr.contains(&needle), "stderr has {needle:?}");
     }

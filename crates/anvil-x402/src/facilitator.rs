@@ -33,6 +33,11 @@ pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Facilitator calls in flight per client.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Permits kept back from `verify` so a settle can always get through: verify uses at most
+/// `MAX_IN_FLIGHT - SETTLE_RESERVE` of the shared permits, settle may use all of them.
+pub const SETTLE_RESERVE: usize = 8;
+/// The longest `invalidReason`, `errorReason` or `payer` that is passed on.
+pub const MAX_FIELD_BYTES: usize = 256;
 /// The largest facilitator response body that is read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -204,8 +209,12 @@ impl Facilitator {
         payment: &Value,
         requirements: &PaymentRequirements,
     ) -> Result<VerifyResponse, FacError> {
-        self.call("/verify", self.verify_timeout, payment, requirements)
-            .await
+        let mut v: VerifyResponse = self
+            .call("/verify", self.verify_timeout, payment, requirements, true)
+            .await?;
+        clean(&mut v.invalid_reason);
+        clean(&mut v.payer);
+        Ok(v)
     }
 
     /// `payment` is the client's original decoded JSON, forwarded unchanged.
@@ -214,8 +223,12 @@ impl Facilitator {
         payment: &Value,
         requirements: &PaymentRequirements,
     ) -> Result<SettleResponse, FacError> {
-        self.call("/settle", self.settle_timeout, payment, requirements)
-            .await
+        let mut s: SettleResponse = self
+            .call("/settle", self.settle_timeout, payment, requirements, false)
+            .await?;
+        clean(&mut s.error_reason);
+        clean(&mut s.payer);
+        Ok(s)
     }
 
     async fn call<T: DeserializeOwned>(
@@ -224,12 +237,17 @@ impl Facilitator {
         timeout: Duration,
         payment: &Value,
         requirements: &PaymentRequirements,
+        is_verify: bool,
     ) -> Result<T, FacError> {
         let _permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| FacError::Busy)?;
+        // Checked after acquiring, so concurrent verifies cannot all slip past the reserve.
+        if is_verify && self.permits.available_permits() < SETTLE_RESERVE {
+            return Err(FacError::Busy);
+        }
         let url = format!("{}{path}", self.base);
         let body = serde_json::to_vec(&json!({
             "x402Version": 2,
@@ -269,6 +287,19 @@ impl Facilitator {
             .map_err(|_| FacError::Timeout)??;
         serde_json::from_slice(&bytes).map_err(|_| FacError::Bad)
     }
+}
+
+/// Bounds a facilitator-supplied string before it reaches a header, a body or a log: more than
+/// `MAX_FIELD_BYTES` is cut on a char boundary, and anything with a character that cannot sit
+/// in a header value (control characters, non-ASCII) is replaced with `invalid`.
+fn clean(field: &mut Option<String>) {
+    let Some(text) = field else { return };
+    if !text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        *text = "invalid".to_owned();
+        return;
+    }
+    // ASCII only from here, so any byte index is a char boundary.
+    text.truncate(MAX_FIELD_BYTES);
 }
 
 /// Reads at most `MAX_RESPONSE_BYTES`; anything longer is `Bad`.

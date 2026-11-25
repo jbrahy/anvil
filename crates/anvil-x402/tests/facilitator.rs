@@ -2,8 +2,8 @@
 //! throwaway rcgen test CA. Nothing here contacts a real facilitator, chain, wallet or API.
 
 use anvil_x402::{
-    FacError, Facilitator, FacilitatorAuth, FacilitatorConfig, Jwt, MAX_IN_FLIGHT,
-    PaymentRequirements,
+    FacError, Facilitator, FacilitatorAuth, FacilitatorConfig, Jwt, MAX_FIELD_BYTES, MAX_IN_FLIGHT,
+    PaymentRequirements, SETTLE_RESERVE,
 };
 use base64::{
     Engine as _, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD,
@@ -411,7 +411,7 @@ async fn busy_when_64_in_flight() {
     for _ in 0..MAX_IN_FLIGHT {
         let fac = fac.clone();
         calls.push(tokio::spawn(async move {
-            fac.verify(&client_payment(), &requirements()).await
+            fac.settle(&client_payment(), &requirements()).await
         }));
     }
     while f.seen().len() < MAX_IN_FLIGHT {
@@ -419,7 +419,7 @@ async fn busy_when_64_in_flight() {
     }
     let extra = tokio::time::timeout(
         Duration::from_millis(500),
-        fac.verify(&client_payment(), &requirements()),
+        fac.settle(&client_payment(), &requirements()),
     )
     .await
     .expect("the 65th call must fail at once, not wait");
@@ -432,13 +432,85 @@ async fn busy_when_64_in_flight() {
 
     f.gate.add_permits(MAX_IN_FLIGHT);
     for call in calls {
-        assert!(call.await.unwrap().unwrap().is_valid);
+        assert!(call.await.unwrap().unwrap().success);
     }
     f.gate.add_permits(1);
     assert!(
         fac.verify(&client_payment(), &requirements()).await.is_ok(),
         "permits are released"
     );
+}
+
+/// Regression caught: forged but well-formed payloads fill every shared permit with verify
+/// calls, so an honest settle gets Busy and a paid request is served unsettled. Verify stops
+/// at `MAX_IN_FLIGHT - SETTLE_RESERVE`; a settle still gets through.
+#[tokio::test]
+async fn verify_leaves_permits_for_settle() {
+    let f = fake(Mode::Gated).await;
+    let fac = Arc::new(f.facilitator(FacilitatorAuth::None));
+    let cap = MAX_IN_FLIGHT - SETTLE_RESERVE;
+    let mut calls = Vec::new();
+    for _ in 0..cap {
+        let fac = fac.clone();
+        calls.push(tokio::spawn(async move {
+            fac.verify(&client_payment(), &requirements()).await
+        }));
+    }
+    while f.seen().len() < cap {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let extra = tokio::time::timeout(
+        Duration::from_millis(500),
+        fac.verify(&client_payment(), &requirements()),
+    )
+    .await
+    .expect("a verify past the cap must fail at once");
+    assert_eq!(extra.unwrap_err(), FacError::Busy);
+    assert_eq!(f.seen().len(), cap, "the refused verify made no request");
+
+    let settle = {
+        let fac = fac.clone();
+        tokio::spawn(async move { fac.settle(&client_payment(), &requirements()).await })
+    };
+    while !f.seen().iter().any(|s| s.path.ends_with("/settle")) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.gate.add_permits(MAX_IN_FLIGHT);
+    assert!(settle.await.unwrap().unwrap().success);
+    for call in calls {
+        assert!(call.await.unwrap().unwrap().is_valid);
+    }
+}
+
+/// Regression caught: a facilitator that returns a huge or non-header-safe reason or payer has
+/// it copied into the response header, body and log.
+#[tokio::test]
+async fn oversized_or_unsafe_strings_are_bounded() {
+    let long = "r".repeat(5000);
+    let body: &'static str = Box::leak(
+        format!(r#"{{"isValid":false,"invalidReason":"{long}","payer":"bad\u0001payer"}}"#)
+            .into_boxed_str(),
+    );
+    let f = fake(Mode::Json(body)).await;
+    let v = f
+        .facilitator(FacilitatorAuth::None)
+        .verify(&client_payment(), &requirements())
+        .await
+        .unwrap();
+    assert_eq!(v.invalid_reason.unwrap().len(), MAX_FIELD_BYTES);
+    assert_eq!(v.payer.as_deref(), Some("invalid"));
+
+    let body: &'static str = Box::leak(
+        format!(r#"{{"success":false,"errorReason":"{long}","payer":"0xabc"}}"#).into_boxed_str(),
+    );
+    let f = fake(Mode::Json(body)).await;
+    let s = f
+        .facilitator(FacilitatorAuth::None)
+        .settle(&client_payment(), &requirements())
+        .await
+        .unwrap();
+    assert_eq!(s.error_reason.unwrap().len(), MAX_FIELD_BYTES);
+    assert_eq!(s.payer.as_deref(), Some("0xabc"));
 }
 
 /// Regression caught: each client keeping its own cap, so a client rebuilt on reload adds a
@@ -455,16 +527,16 @@ async fn shared_permits_cap_both_clients() {
     let new = f.facilitator(FacilitatorAuth::None).with_permits(permits);
     let held = {
         let old = old.clone();
-        tokio::spawn(async move { old.verify(&client_payment(), &requirements()).await })
+        tokio::spawn(async move { old.settle(&client_payment(), &requirements()).await })
     };
     while f.seen().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let extra = new.verify(&client_payment(), &requirements()).await;
+    let extra = new.settle(&client_payment(), &requirements()).await;
     assert_eq!(extra.unwrap_err(), FacError::Busy);
     assert_eq!(f.seen().len(), 1);
     f.gate.add_permits(1);
-    assert!(held.await.unwrap().unwrap().is_valid);
+    assert!(held.await.unwrap().unwrap().success);
 }
 
 /// Regression caught: a hostile or broken facilitator streams a huge body into memory.
