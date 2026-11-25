@@ -30,14 +30,22 @@ pub enum Challenge {
 }
 
 /// Where a pending challenge's answer is published. The order code calls `*_put` before it
-/// tells the CA to validate and `remove` afterwards, on success and on failure.
+/// tells the CA to validate and the matching `remove_*` afterwards, on success and on failure.
+///
+/// A `*_put` returns false when the entry was refused (for example a full table); the order
+/// then stops before the CA is asked to validate. A TLS-ALPN-01 entry is removed only while it
+/// still holds the digest that was put, so one order's cleanup never removes the entry a later
+/// put for the same name replaced.
 pub trait Challenges: Send + Sync {
     /// Serve `key_auth` at `/.well-known/acme-challenge/<token>`.
-    fn http01_put(&self, token: &str, key_auth: &str);
-    /// Answer an `acme-tls/1` handshake for `name` with a certificate carrying `digest`.
-    fn tls_alpn01_put(&self, name: &str, digest: [u8; 32]);
-    /// Stop answering: the token (HTTP-01) or the name (TLS-ALPN-01).
-    fn remove(&self, token_or_name: &str);
+    fn http01_put(&self, token: &str, key_auth: &str) -> bool;
+    /// Answer an `acme-tls/1` handshake for `name` with a certificate carrying `digest`. A
+    /// later put for the same name replaces this one.
+    fn tls_alpn01_put(&self, name: &str, digest: [u8; 32]) -> bool;
+    /// Stop answering an HTTP-01 token.
+    fn remove_http01(&self, token: &str);
+    /// Stop answering `name`, but only while its entry still carries `digest`.
+    fn remove_tls_alpn01(&self, name: &str, digest: &[u8; 32]);
 }
 
 /// One certificate to keep: its store directory, its names, and the challenges that can

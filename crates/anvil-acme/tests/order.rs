@@ -323,3 +323,24 @@ async fn cancelled_order_removes_its_challenge() {
     );
     assert_eq!(responder.outstanding(), 0);
 }
+
+/// Regression caught: a refused put is ignored and the CA is asked to validate an answer that
+/// is not being served, spending validation budget (and failing later with a CA error instead
+/// of a local one).
+#[tokio::test]
+async fn refused_put_stops_before_validation() {
+    for challenge in [Challenge::Http01, Challenge::TlsAlpn01] {
+        let p = Pebble::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let acct = account(&p, &tmp.path().join("store")).await;
+        let responder = TestResponder::refusing();
+        let err = issue(&acct, &names(&["refused.example"]), challenge, &responder)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AcmeError::ChallengeRefused),
+            "{challenge:?}: {err}"
+        );
+        assert_eq!(responder.outstanding(), 0);
+    }
+}

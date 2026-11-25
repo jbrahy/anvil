@@ -19,6 +19,9 @@ pub enum AcmeError {
     OrderInvalid,
     /// An authorization offers no challenge of the type asked for.
     ChallengeUnavailable,
+    /// The challenge responder refused to publish the answer, so the CA was never asked to
+    /// validate.
+    ChallengeRefused,
     /// A connection, TLS or request failure, or an unreadable response.
     Transport(String),
     Timeout,
@@ -72,6 +75,9 @@ impl fmt::Display for AcmeError {
             AcmeError::OrderInvalid => write!(f, "the order became invalid"),
             AcmeError::ChallengeUnavailable => {
                 write!(f, "the CA offers no challenge of the requested type")
+            }
+            AcmeError::ChallengeRefused => {
+                write!(f, "the challenge responder refused to publish the answer")
             }
             AcmeError::Transport(m) => write!(f, "ACME request failed: {m}"),
             AcmeError::Timeout => write!(f, "timed out waiting for the CA"),

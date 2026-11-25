@@ -23,7 +23,7 @@ pub enum Event {
 #[derive(Default)]
 struct State {
     http: HashMap<String, String>,
-    alpn: HashMap<String, Arc<CertifiedKey>>,
+    alpn: HashMap<String, (Arc<CertifiedKey>, [u8; 32])>,
     log: Vec<Event>,
 }
 
@@ -32,6 +32,8 @@ pub struct TestResponder {
     state: Arc<Mutex<State>>,
     /// When set, HTTP-01 answers are corrupted so the CA's validation fails.
     sabotage: bool,
+    /// When set, every put is refused.
+    refuse: bool,
     /// Notified after every HTTP-01 put.
     put_signal: Option<Arc<tokio::sync::Notify>>,
 }
@@ -47,7 +49,12 @@ struct ResolverImpl(Arc<Mutex<State>>);
 impl ResolvesServerCert for ResolverImpl {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name()?.to_ascii_lowercase();
-        self.0.lock().unwrap().alpn.get(&name).cloned()
+        self.0
+            .lock()
+            .unwrap()
+            .alpn
+            .get(&name)
+            .map(|(c, _)| c.clone())
     }
 }
 
@@ -60,6 +67,14 @@ impl TestResponder {
     pub fn sabotaged() -> Self {
         Self {
             sabotage: true,
+            ..Self::default()
+        }
+    }
+
+    /// A responder that refuses every put.
+    pub fn refusing() -> Self {
+        Self {
+            refuse: true,
             ..Self::default()
         }
     }
@@ -156,7 +171,10 @@ impl TestResponder {
 }
 
 impl Challenges for TestResponder {
-    fn http01_put(&self, token: &str, key_auth: &str) {
+    fn http01_put(&self, token: &str, key_auth: &str) -> bool {
+        if self.refuse {
+            return false;
+        }
         let mut s = self.state.lock().unwrap();
         s.log.push(Event::PutHttp {
             token: token.to_string(),
@@ -171,9 +189,13 @@ impl Challenges for TestResponder {
         if let Some(n) = &self.put_signal {
             n.notify_one();
         }
+        true
     }
 
-    fn tls_alpn01_put(&self, name: &str, digest: [u8; 32]) {
+    fn tls_alpn01_put(&self, name: &str, digest: [u8; 32]) -> bool {
+        if self.refuse {
+            return false;
+        }
         let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
         params
             .custom_extensions
@@ -187,13 +209,23 @@ impl Challenges for TestResponder {
         s.log.push(Event::PutAlpn {
             name: name.to_string(),
         });
-        s.alpn.insert(name.to_ascii_lowercase(), certified);
+        s.alpn
+            .insert(name.to_ascii_lowercase(), (certified, digest));
+        true
     }
 
-    fn remove(&self, token_or_name: &str) {
+    fn remove_http01(&self, token: &str) {
         let mut s = self.state.lock().unwrap();
-        s.log.push(Event::Remove(token_or_name.to_string()));
-        s.http.remove(token_or_name);
-        s.alpn.remove(&token_or_name.to_ascii_lowercase());
+        s.log.push(Event::Remove(token.to_string()));
+        s.http.remove(token);
+    }
+
+    fn remove_tls_alpn01(&self, name: &str, digest: &[u8; 32]) {
+        let mut s = self.state.lock().unwrap();
+        s.log.push(Event::Remove(name.to_string()));
+        let name = name.to_ascii_lowercase();
+        if s.alpn.get(&name).is_some_and(|(_, d)| d == digest) {
+            s.alpn.remove(&name);
+        }
     }
 }

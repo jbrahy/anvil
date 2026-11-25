@@ -25,13 +25,23 @@ impl std::fmt::Debug for Issued {
 /// future is cancelled.
 struct Cleanup<'a> {
     responder: &'a dyn Challenges,
-    published: Vec<String>,
+    published: Vec<Published>,
+}
+
+enum Published {
+    Http01(String),
+    TlsAlpn01(String, [u8; 32]),
 }
 
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
-        for key in &self.published {
-            self.responder.remove(key);
+        for p in &self.published {
+            match p {
+                Published::Http01(token) => self.responder.remove_http01(token),
+                Published::TlsAlpn01(name, digest) => {
+                    self.responder.remove_tls_alpn01(name, digest);
+                }
+            }
         }
     }
 }
@@ -78,8 +88,10 @@ pub async fn issue(
         let key = match challenge {
             Challenge::Http01 => {
                 let token = handle.token.clone();
-                responder.http01_put(&token, key_auth.as_str());
-                token
+                if !responder.http01_put(&token, key_auth.as_str()) {
+                    return Err(AcmeError::ChallengeRefused);
+                }
+                Published::Http01(token)
             }
             Challenge::TlsAlpn01 => {
                 let name = handle.identifier().to_string();
@@ -88,8 +100,10 @@ pub async fn issue(
                     .as_ref()
                     .try_into()
                     .map_err(|_| AcmeError::Protocol("unexpected key authorization digest"))?;
-                responder.tls_alpn01_put(&name, digest);
-                name
+                if !responder.tls_alpn01_put(&name, digest) {
+                    return Err(AcmeError::ChallengeRefused);
+                }
+                Published::TlsAlpn01(name, digest)
             }
         };
         cleanup.published.push(key);

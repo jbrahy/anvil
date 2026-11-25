@@ -132,7 +132,8 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         entry.proto = proto(head.version);
         entry.method = Some(facts.method.as_str());
         entry.host = Some(facts.host.as_str());
-        entry.path = Some(facts.path.raw());
+        // The token is a secret of the order: never logged.
+        entry.path = Some("/.well-known/acme-challenge/");
         let close = !head.keep_alive || unread_body(head);
         let close = send_parts(conn, head, acme_parts(key_auth), close, &mut entry).await;
         shared.log.record(entry, start);

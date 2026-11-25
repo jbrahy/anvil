@@ -154,11 +154,24 @@ async fn http01_answers_pending_token() {
     assert_eq!(lines[0]["outcome"], "acme");
     assert_eq!(lines[0]["status"], 200);
     assert_eq!(lines[1]["outcome"], "acme");
+    // Regression caught: the token (a secret of the order) reaches the access log.
+    assert!(
+        !p.log.text().contains(TOKEN),
+        "token in the log: {}",
+        p.log.text()
+    );
+    assert_eq!(lines[0]["path"], "/.well-known/acme-challenge/");
+    // Regression caught: a cacheable challenge answer is replayed by an intermediary.
+    assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
+    // The query string is not part of the token: the path alone is matched.
+    let q = get(&p, "GET", &format!("{}?x=1", challenge_path(TOKEN))).await;
+    assert_eq!(q.status, 200);
+    assert_eq!(q.body, KEY_AUTH.as_bytes());
     // Answered before policy: the upstream never saw either request.
     assert!(p.up.seen().is_empty());
 
     // Once removed the token is gone.
-    ch.remove(TOKEN);
+    ch.remove_http01(TOKEN);
     let r = get(&p, "GET", &challenge_path(TOKEN)).await;
     assert_eq!(r.body, b"from-upstream");
 }
@@ -176,7 +189,7 @@ async fn challenge_endpoints_answer_only_own_tokens() {
     // Unknown token: the rules answer.
     let r = get(&p, "GET", &challenge_path("other")).await;
     assert_eq!(r.body, b"from-upstream");
-    // A pending token is not a prefix match, and the query is not part of the token.
+    // A pending token is matched whole, not as a prefix.
     let r = get(&p, "GET", &challenge_path(&format!("{TOKEN}x"))).await;
     assert_eq!(r.body, b"from-upstream");
     // POST of a pending token falls through.
@@ -291,7 +304,7 @@ async fn tls_alpn01_cert_has_acme_identifier() {
     assert!(rest.is_empty());
 
     // Removed: the same name fails.
-    ch.remove("chal.test");
+    ch.remove_tls_alpn01("chal.test", &digest);
     assert!(
         tls_connect(tls.addr, "chal.test", &[b"acme-tls/1"])
             .await
@@ -340,20 +353,44 @@ async fn normal_alpn_unchanged() {
 fn pending_challenges_are_bounded_and_keyed() {
     let ch = AcmeChallenges::new();
     for i in 0..5000 {
-        ch.http01_put(&format!("t{i}"), "ka");
-        ch.tls_alpn01_put(&format!("n{i}.test"), [0u8; 32]);
+        let (h, a) = (
+            ch.http01_put(&format!("t{i}"), "ka"),
+            ch.tls_alpn01_put(&format!("n{i}.test"), [0u8; 32]),
+        );
+        // Refused exactly beyond the cap, and the caller is told.
+        assert_eq!((h, a), (i < 1024, i < 1024), "put {i}");
         assert!(ch.pending() <= 2048);
     }
     assert!(ch.pending() <= 2048);
     // Entries admitted before the cap stay; the overflow was refused, not evicted.
     assert!(ch.http01_get("t0").is_some());
-    ch.remove("t0");
+    ch.remove_http01("t0");
     assert!(ch.http01_get("t0").is_none());
     assert!(ch.http01_get("t1").is_some());
     assert!(ch.alpn_cert("n1.test").is_some());
     // Re-putting an existing key at the cap replaces it.
     ch.http01_put("t1", "new");
     assert_eq!(ch.http01_get("t1").as_deref(), Some("new"));
+}
+
+/// Regression caught: two orders that share a name (a retry overlapping its predecessor)
+/// collide on the name key, and the first order's cleanup removes the entry the CA is about to
+/// validate for the second.
+#[test]
+fn alpn_removal_is_digest_aware() {
+    let ch = AcmeChallenges::new();
+    assert!(ch.tls_alpn01_put("x.test", [1u8; 32])); // order A
+    let a = ch.alpn_cert("x.test").unwrap();
+    assert!(ch.tls_alpn01_put("x.test", [2u8; 32])); // order B replaces A's entry
+    let b = ch.alpn_cert("x.test").unwrap();
+    assert!(!Arc::ptr_eq(&a, &b), "the newest put must win");
+    ch.remove_tls_alpn01("X.test", &[1u8; 32]); // A's cleanup
+    assert!(
+        Arc::ptr_eq(&ch.alpn_cert("x.test").unwrap(), &b),
+        "A's cleanup removed B's entry"
+    );
+    ch.remove_tls_alpn01("x.test", &[2u8; 32]); // B's cleanup
+    assert!(ch.alpn_cert("x.test").is_none());
 }
 
 /// A full order through anvil's own listeners on Pebble's validation ports.

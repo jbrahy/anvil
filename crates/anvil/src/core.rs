@@ -11,7 +11,7 @@ use anvil_proxy::{
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -111,6 +111,7 @@ pub(crate) fn acme_parts(key_auth: String) -> LocalParts {
     let mut headers = HeaderMap::new();
     headers.insert(DATE, date());
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     LocalParts {
         status: StatusCode::OK,
         headers,
