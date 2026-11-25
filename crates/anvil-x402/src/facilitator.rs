@@ -1,0 +1,300 @@
+//! HTTPS client for an x402 facilitator: `POST /verify` and `POST /settle`.
+//!
+//! Every call is bounded: a timeout, an in-flight cap that never waits, and a capped read of
+//! the response. Nothing in any error or `Debug` output includes a token, a key or a payload.
+
+use crate::cdp::Jwt;
+use crate::types::{PaymentRequirements, SettleResponse, VerifyResponse};
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Uri, header::AUTHORIZATION};
+use http_body_util::{BodyExt, Full};
+use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Facilitator calls in flight per client.
+pub const MAX_IN_FLIGHT: usize = 64;
+/// The largest facilitator response body that is read.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// How the client authenticates to the facilitator.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FacilitatorAuth {
+    None,
+    Cdp { key_id: String, key_secret: String },
+}
+
+impl fmt::Debug for FacilitatorAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Cdp { .. } => f.write_str("Cdp { .. }"),
+        }
+    }
+}
+
+/// Facilitator settings. `url` is the base, such as `https://host/path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacilitatorConfig {
+    pub url: String,
+    pub auth: FacilitatorAuth,
+}
+
+/// Why a facilitator call produced no usable answer. Fixed text only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FacError {
+    /// The in-flight cap was reached; no call was made.
+    Busy,
+    Timeout,
+    /// Could not connect, handshake or exchange HTTP.
+    Transport,
+    /// A non-2xx status, an oversized body or a body that is not the expected JSON.
+    Bad,
+}
+
+impl fmt::Display for FacError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "facilitator calls in flight limit reached",
+            Self::Timeout => "facilitator call timed out",
+            Self::Transport => "facilitator connection failed",
+            Self::Bad => "facilitator returned an unusable response",
+        })
+    }
+}
+
+impl std::error::Error for FacError {}
+
+/// The system trust roots, for `Facilitator::new`.
+pub fn system_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    roots
+}
+
+pub struct Facilitator {
+    client: Client<Connector, Full<Bytes>>,
+    base: String,
+    jwt: Option<Jwt>,
+    permits: Arc<Semaphore>,
+    verify_timeout: Duration,
+    settle_timeout: Duration,
+}
+
+impl fmt::Debug for Facilitator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Facilitator { .. }")
+    }
+}
+
+impl Facilitator {
+    /// `roots` is the set of trusted CAs, normally `system_roots()`. The URL must be https.
+    pub fn new(cfg: &FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
+        let uri: Uri = cfg
+            .url
+            .parse()
+            .map_err(|_| "facilitator url is not valid".to_owned())?;
+        if uri.scheme_str() != Some("https") || uri.host().is_none() || uri.query().is_some() {
+            return Err("facilitator url must be https with a host and no query".to_owned());
+        }
+        let jwt = match &cfg.auth {
+            FacilitatorAuth::None => None,
+            FacilitatorAuth::Cdp { key_id, key_secret } => Some(Jwt::new(key_id, key_secret)?),
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "TLS protocol setup failed".to_owned())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = Connector(TlsConnector::from(Arc::new(tls)));
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .build(connector);
+        Ok(Facilitator {
+            client,
+            base: cfg.url.trim_end_matches('/').to_owned(),
+            jwt,
+            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            verify_timeout: VERIFY_TIMEOUT,
+            settle_timeout: SETTLE_TIMEOUT,
+        })
+    }
+
+    /// Overrides the per-call timeouts (tests use short ones).
+    #[must_use]
+    pub fn with_timeouts(mut self, verify: Duration, settle: Duration) -> Facilitator {
+        self.verify_timeout = verify;
+        self.settle_timeout = settle;
+        self
+    }
+
+    /// `payment` is the client's original decoded JSON, forwarded unchanged.
+    pub async fn verify(
+        &self,
+        payment: &Value,
+        requirements: &PaymentRequirements,
+    ) -> Result<VerifyResponse, FacError> {
+        self.call("/verify", self.verify_timeout, payment, requirements)
+            .await
+    }
+
+    /// `payment` is the client's original decoded JSON, forwarded unchanged.
+    pub async fn settle(
+        &self,
+        payment: &Value,
+        requirements: &PaymentRequirements,
+    ) -> Result<SettleResponse, FacError> {
+        self.call("/settle", self.settle_timeout, payment, requirements)
+            .await
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        payment: &Value,
+        requirements: &PaymentRequirements,
+    ) -> Result<T, FacError> {
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FacError::Busy)?;
+        let url = format!("{}{path}", self.base);
+        let body = serde_json::to_vec(&json!({
+            "x402Version": 2,
+            "paymentPayload": payment,
+            "paymentRequirements": requirements,
+        }))
+        .map_err(|_| FacError::Bad)?;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(&url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| FacError::Bad)?;
+        if let Some(jwt) = &self.jwt {
+            let token = jwt.sign("POST", &url, SystemTime::now());
+            let mut value =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| FacError::Bad)?;
+            value.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        let exchange = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| FacError::Transport)?;
+            if !response.status().is_success() {
+                return Err(FacError::Bad);
+            }
+            read_capped(response.into_body()).await
+        };
+        let bytes = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| FacError::Timeout)??;
+        serde_json::from_slice(&bytes).map_err(|_| FacError::Bad)
+    }
+}
+
+/// Reads at most `MAX_RESPONSE_BYTES`; anything longer is `Bad`.
+async fn read_capped(mut body: hyper::body::Incoming) -> Result<Vec<u8>, FacError> {
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| FacError::Transport)?;
+        if let Some(data) = frame.data_ref() {
+            if out.len() + data.len() > MAX_RESPONSE_BYTES {
+                return Err(FacError::Bad);
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct Connector(TlsConnector);
+
+impl tower_service::Service<Uri> for Connector {
+    type Response = Conn;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Conn>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls = self.0.clone();
+        Box::pin(async move {
+            let host = uri.host().unwrap_or_default().to_owned();
+            let port = uri.port_u16().unwrap_or(443);
+            let name = ServerName::try_from(host.clone())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
+            let tcp = TcpStream::connect((host.as_str(), port)).await?;
+            let stream = tls.connect(name, tcp).await?;
+            Ok(Conn(TokioIo::new(stream)))
+        })
+    }
+}
+
+struct Conn(TokioIo<TlsStream<TcpStream>>);
+
+impl Read for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl Write for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl Connection for Conn {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
