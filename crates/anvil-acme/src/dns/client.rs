@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const ZONE_TTL: Duration = Duration::from_secs(3600);
@@ -109,12 +109,14 @@ impl Resolver {
         name: &str,
     ) -> Vec<(String, Result<Vec<String>, DnsError>)> {
         let name = normalize(name);
-        let mut set = JoinSet::new();
-        for (index, ns) in zone.nameservers.iter().enumerate() {
+        let mut handles = Vec::new();
+        let mut hosts = Vec::new();
+        for ns in &zone.nameservers {
             let this = self.clone();
             let ns = ns.clone();
             let name = name.clone();
-            set.spawn(async move {
+            let host = ns.host.clone();
+            handles.push(tokio::spawn(async move {
                 let mut values = None;
                 let mut error = DnsError::NoAddress;
                 for addr in &ns.addrs {
@@ -127,17 +129,11 @@ impl Resolver {
                         Err(e) => error = e,
                     }
                 }
-                (index, ns.host, values.ok_or(error))
-            });
+                values.ok_or(error)
+            }));
+            hosts.push(host);
         }
-        let mut out = Vec::new();
-        while let Some(done) = set.join_next().await {
-            if let Ok(entry) = done {
-                out.push(entry);
-            }
-        }
-        out.sort_by_key(|(index, _, _)| *index);
-        out.into_iter().map(|(_, host, r)| (host, r)).collect()
+        join_per_host(hosts, handles).await
     }
 
     /// A and AAAA of `name` from its zone's nameservers, following CNAMEs (at most 8) across
@@ -426,4 +422,43 @@ fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
             Some(SocketAddr::new(ip, 53))
         })
         .collect()
+}
+
+/// One entry per host, in order. A task that panicked or was cancelled still gets its entry, as
+/// an error, so a caller checking "every host serves the value" can never skip a host.
+async fn join_per_host(
+    hosts: Vec<String>,
+    handles: Vec<JoinHandle<Result<Vec<String>, DnsError>>>,
+) -> Vec<(String, Result<Vec<String>, DnsError>)> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for (host, handle) in hosts.into_iter().zip(handles) {
+        let result = handle.await.unwrap_or(Err(DnsError::Io {
+            qtype: "TXT",
+            kind: io::ErrorKind::Other,
+        }));
+        out.push((host, result));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression that fails it: dropping a host whose task failed to join, which would let an
+    // "all nameservers serve the value" check pass without that host.
+    #[tokio::test]
+    async fn failed_task_still_gets_an_entry() {
+        let hosts = vec!["ns1".to_string(), "ns2".to_string(), "ns3".to_string()];
+        let handles = vec![
+            tokio::spawn(async { Ok(vec!["v".to_string()]) }),
+            tokio::spawn(async { panic!("task failure") }),
+            tokio::spawn(async { Err(DnsError::NoAddress) }),
+        ];
+        let out = join_per_host(hosts, handles).await;
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], ("ns1".to_string(), Ok(vec!["v".to_string()])));
+        assert!(out[1].0 == "ns2" && out[1].1.is_err());
+        assert_eq!(out[2], ("ns3".to_string(), Err(DnsError::NoAddress)));
+    }
 }
