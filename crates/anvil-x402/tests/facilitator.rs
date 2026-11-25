@@ -436,6 +436,32 @@ async fn busy_when_64_in_flight() {
     );
 }
 
+/// Regression caught: each client keeping its own cap, so a client rebuilt on reload adds a
+/// second set of in-flight calls on top of the old one's. Two clients given one semaphore
+/// share it.
+#[tokio::test]
+async fn shared_permits_cap_both_clients() {
+    let f = fake(Mode::Gated).await;
+    let permits = Arc::new(Semaphore::new(1));
+    let old = Arc::new(
+        f.facilitator(FacilitatorAuth::None)
+            .with_permits(permits.clone()),
+    );
+    let new = f.facilitator(FacilitatorAuth::None).with_permits(permits);
+    let held = {
+        let old = old.clone();
+        tokio::spawn(async move { old.verify(&client_payment(), &requirements()).await })
+    };
+    while f.seen().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let extra = new.verify(&client_payment(), &requirements()).await;
+    assert_eq!(extra.unwrap_err(), FacError::Busy);
+    assert_eq!(f.seen().len(), 1);
+    f.gate.add_permits(1);
+    assert!(held.await.unwrap().unwrap().is_valid);
+}
+
 /// Regression caught: a hostile or broken facilitator streams a huge body into memory.
 #[tokio::test]
 async fn oversized_response_rejected() {

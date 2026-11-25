@@ -135,10 +135,13 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     let decision = decide(&rt, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
-    let paid = match payment::gate(&rt, &decision, &facts, transport.scheme()).await {
+    let scheme = transport.scheme();
+    let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402) => {
             entry.x402 = Some(x402);
+            // The upstream was never contacted.
+            entry.upstream = None;
             // A body the client may still send is never read: close after answering.
             let close = !head.keep_alive || unread_body(head);
             let close = send_parts(conn, head, parts, close, &mut entry).await;
@@ -401,6 +404,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     let mut resp = resp;
     if let Some(v) = paid {
+        payment::strip_upstream(&mut resp.headers);
         let settled = payment::settle(rt, v, resp.status, decision, facts).await;
         let (x402, payer) = (settled.log(), settled.payer().map(str::to_owned));
         note_settled(entry, x402, payer);

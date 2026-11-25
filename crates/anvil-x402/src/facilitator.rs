@@ -129,8 +129,17 @@ impl fmt::Debug for Facilitator {
 
 impl Facilitator {
     /// `roots` is the set of trusted CAs, normally `system_roots()`. The URL must be https.
-    /// The config is taken by value so the caller does not keep the credentials.
+    /// The config is taken by value so the caller does not keep the credentials; the secret
+    /// is zeroized on every exit, success or error.
     pub fn new(mut cfg: FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
+        let built = Facilitator::build(&mut cfg, roots);
+        if let FacilitatorAuth::Cdp { key_secret, .. } = &mut cfg.auth {
+            key_secret.zeroize();
+        }
+        built
+    }
+
+    fn build(cfg: &mut FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
         let uri: Uri = cfg
             .url
             .parse()
@@ -164,6 +173,14 @@ impl Facilitator {
             verify_timeout: VERIFY_TIMEOUT,
             settle_timeout: SETTLE_TIMEOUT,
         })
+    }
+
+    /// Shares `permits` as the in-flight cap, so clients rebuilt on a config reload count
+    /// against one per-process limit (normally `MAX_IN_FLIGHT` permits).
+    #[must_use]
+    pub fn with_permits(mut self, permits: Arc<Semaphore>) -> Facilitator {
+        self.permits = permits;
+        self
     }
 
     /// Overrides the per-call timeouts (tests use short ones).

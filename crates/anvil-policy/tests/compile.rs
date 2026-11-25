@@ -1099,6 +1099,25 @@ fn x402_without_section_rejected() {
 }
 
 #[test]
+fn x402_facilitator_url_with_query_or_fragment_rejected() {
+    // Regression: a facilitator URL with a query or fragment compiling, then failing only
+    // when the facilitator client is built (or, with a fragment, being sent as part of the
+    // request path).
+    for url in [
+        "https://f.invalid/base?key=v",
+        "https://f.invalid/base#frag",
+    ] {
+        let section = X402_OK.replace("https://facilitator.invalid", url);
+        let e = errs(&x402_src(&section, X402_RULE));
+        assert_eq!(e.len(), 1, "{url}: {e:?}");
+        assert!(
+            e[0].message.contains("no credentials, query or fragment"),
+            "{e:?}"
+        );
+    }
+}
+
+#[test]
 fn x402_section_fields_validated_and_collected() {
     // Regression: skipping the address, network or URL check, or stopping at
     // the first error.

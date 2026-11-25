@@ -486,7 +486,7 @@ impl Compiler<'_> {
             self.err(
                 ctx,
                 format!(
-                    "facilitator {:?} must be an https URL with a host and no credentials",
+                    "facilitator {:?} must be an https URL with a host and no credentials, query or fragment",
                     x.facilitator
                 ),
             );
@@ -1218,12 +1218,13 @@ fn valid_caip2(n: &str) -> bool {
 
 /// An https URL with a host, no user info.
 fn valid_https_url(u: &str) -> bool {
-    u.parse::<http::Uri>().is_ok_and(|uri| {
-        uri.scheme_str() == Some("https")
-            && uri
-                .authority()
-                .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-    })
+    !u.contains(['?', '#'])
+        && u.parse::<http::Uri>().is_ok_and(|uri| {
+            uri.scheme_str() == Some("https")
+                && uri
+                    .authority()
+                    .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+        })
 }
 
 /// The credentials file must exist, be mode 600 and hold `key_id` and `key_secret` lines.

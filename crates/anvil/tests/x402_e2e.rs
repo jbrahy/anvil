@@ -34,6 +34,8 @@ enum Answer {
     Json(Value),
     /// Close the connection without answering.
     Drop,
+    /// Never answer (the call stays in flight until anvil's timeout).
+    Hang,
 }
 
 fn valid() -> Answer {
@@ -148,8 +150,13 @@ async fn fake(ca: &Ca) -> Fake {
                     } else {
                         next(&s)
                     };
-                    let Answer::Json(body) = answer else {
-                        return;
+                    let body = match answer {
+                        Answer::Json(body) => body,
+                        Answer::Drop => return,
+                        Answer::Hang => {
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            return;
+                        }
                     };
                     let body = body.to_string();
                     let resp = format!(
@@ -225,7 +232,11 @@ bind = ["127.0.0.1:0"]
 default_site = "app"
 
 [[listeners.rules]]
-match = {{ bot = true, method = "GET" }}
+match = {{ bot = true, method = ["GET", "HEAD"] }}
+then = [{{ x402 = {{}} }}]
+
+[[listeners.rules]]
+match = {{ bot = true, path = {{ prefix = "/any" }} }}
 then = [{{ x402 = {{}} }}]
 
 [[listeners.rules]]
@@ -243,10 +254,26 @@ async fn setup(proto: Proto) -> T {
     let ca = Ca::new();
     let fake = fake(&ca).await;
     let up = upstream(|r| {
-        if r.request_line().contains("/broken") {
-            vec![Step::Write(
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops".to_vec(),
-            )]
+        let line = r.request_line();
+        // Payment headers no upstream may set on a gated response.
+        let forged = "Payment-Response: forged\r\nPayment-Required: forged\r\n";
+        let write = |s: String| vec![Step::Write(s.into_bytes())];
+        if line.contains("/broken") {
+            write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops".into())
+        } else if line.contains("/forged-500") {
+            write(format!(
+                "HTTP/1.1 500 Internal Server Error\r\n{forged}Content-Length: 4\r\n\r\noops"
+            ))
+        } else if line.contains("/forged") {
+            write(format!(
+                "HTTP/1.1 200 OK\r\n{forged}Content-Length: {}\r\n\r\n{UPSTREAM_BODY}",
+                UPSTREAM_BODY.len()
+            ))
+        } else if line.starts_with("HEAD ") {
+            write(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                UPSTREAM_BODY.len()
+            ))
         } else {
             ok(UPSTREAM_BODY)
         }
@@ -301,10 +328,21 @@ impl Resp {
 impl T {
     /// One request on a new connection, Host `a.test`.
     async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
+        self.send_to("a.test", method, path, headers).await
+    }
+
+    /// One request on a new connection with Host (or `:authority`) `host`.
+    async fn send_to(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Resp {
         match self.proto {
             Proto::H1 => {
                 let mut req =
-                    format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n");
+                    format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
                 for (n, v) in headers {
                     req.push_str(&format!("{n}: {v}\r\n"));
                 }
@@ -338,7 +376,7 @@ impl T {
                 tokio::spawn(conn);
                 let mut b = Request::builder()
                     .method(method)
-                    .uri(format!("https://a.test{path}"));
+                    .uri(format!("https://{host}{path}"));
                 for (n, v) in headers {
                     b = b.header(*n, *v);
                 }
@@ -481,6 +519,11 @@ async fn bot_gets_402_with_offer() {
         assert_eq!(offer["network"], "eip155:8453");
         assert!(t.up.seen().is_empty(), "{proto:?}");
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+        // Regression: the challenge logged as if the upstream had been contacted.
+        let line = t.line(1).await;
+        assert_eq!(line["outcome"], "proxy", "{line}");
+        assert!(line["upstream"].is_null(), "{proto:?}: {line}");
+        assert!(line["upstream_ms"].is_null(), "{line}");
     }
 }
 
@@ -501,6 +544,24 @@ async fn paid_bot_gets_page_and_payment_response() {
         assert_eq!(t.fake.verifies(), 1, "{proto:?}");
         assert_eq!(t.fake.settles(), 1, "{proto:?}");
         assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+        // Regression: the bearer payment authorization forwarded upstream, where the
+        // upstream (or its logs) could submit it first and make anvil's settle fail.
+        let seen = &t.up.seen()[0];
+        assert!(
+            seen.header("payment-signature").is_none(),
+            "{proto:?}: {seen:?}"
+        );
+        // An ungated request keeps the header (nothing to protect).
+        let r = t
+            .send(
+                "GET",
+                "/a",
+                &[("user-agent", BROWSER), ("payment-signature", "kept")],
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        let seen = &t.up.seen()[1];
+        assert_eq!(seen.header("payment-signature").as_deref(), Some("kept"));
         // A paid local answer is settled the same way.
         let r = t.pay("/local").await;
         assert_eq!(r.status, 200, "{proto:?}: {r:?}");
@@ -572,6 +633,22 @@ async fn no_body_without_settled_payment() {
             r.decoded("payment-response")["errorReason"],
             "insufficient_funds"
         );
+
+        // Settle itself fails (the facilitator drops the connection): the outcome on chain
+        // is unknown, and the body is still withheld.
+        t.fake.script(vec![valid()], vec![Answer::Drop]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}: {r:?}");
+        let receipt = r.decoded("payment-response");
+        assert_eq!(receipt["success"], false);
+        assert_eq!(
+            receipt["errorReason"], "settle_outcome_unknown",
+            "{receipt}"
+        );
+        let line = t.line(8).await;
+        assert_eq!(line["x402"], "settle_failed", "{proto:?}: {line}");
+        assert_eq!(line["status"], 402);
     }
 }
 
@@ -670,10 +747,12 @@ async fn log_fields_x402_and_payer() {
         check(1, Value::Null, Value::Null).await;
         let sig = signature(&t.challenge("/a").await);
         check(2, json!("challenged"), Value::Null).await;
+        assert!(t.line(2).await["upstream"].is_null());
         t.paid_get("/a", "!!!not-base64").await;
         check(3, json!("invalid"), Value::Null).await;
         t.paid_get("/a", &sig).await;
         check(4, json!("paid"), json!(PAYER)).await;
+        assert_eq!(t.line(4).await["upstream"], "app");
         t.fake.script(vec![Answer::Drop], vec![settled()]);
         t.paid_get("/a", &sig).await;
         check(5, json!("facilitator_error"), Value::Null).await;
@@ -779,4 +858,137 @@ async fn startup_fails_on_unusable_credentials() {
         .expect("startup must fail");
     assert!(err.starts_with("x402 facilitator"), "{err}");
     assert!(!err.contains(secret), "{err}");
+}
+
+/// Regression: a rule that marks every method charging a bot's POST (spec 4.2: only GET and
+/// HEAD are ever charged). The `/any` rule matches bots with no method test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_get_and_head_are_charged() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let r = t.send("POST", "/any/x", &[("user-agent", BOT)]).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(r.text(), UPSTREAM_BODY);
+        assert!(r.header("payment-required").is_none());
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+        // The same rule does gate a GET.
+        assert_eq!(
+            t.challenge("/any/x").await["accepts"][0]["amount"],
+            "250000"
+        );
+    }
+}
+
+/// Regression: HEAD left ungated (a free peek at the paid headers) or settled with a body.
+/// An unpaid HEAD gets 402; a paid one gets 200 with a receipt, no body, and is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_is_gated_and_settled() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let r = t.send("HEAD", "/a", &[("user-agent", BOT)]).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(r.body.is_empty());
+        let required = r.decoded("payment-required");
+        let r = t
+            .send(
+                "HEAD",
+                "/a",
+                &[
+                    ("user-agent", BOT),
+                    ("payment-signature", &signature(&required)),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert!(r.body.is_empty(), "{proto:?}: {r:?}");
+        assert_eq!(r.decoded("payment-response")["success"], true);
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+    }
+}
+
+/// Regression: the offer's resource URL dropping a non-default port (the client then pays
+/// for a different resource), or naming the default one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offer_url_keeps_non_default_port() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let (other, default) = match proto {
+            Proto::H1 => ("8080", "80"),
+            Proto::H2 => ("8443", "443"),
+        };
+        let s = scheme(proto);
+        for (port, want) in [
+            (other, format!("{s}://a.test:{other}/p")),
+            (default, format!("{s}://a.test/p")),
+        ] {
+            let host = format!("a.test:{port}");
+            let r = t
+                .send_to(&host, "GET", "/p?q=1", &[("user-agent", BOT)])
+                .await;
+            assert_eq!(r.status, 402, "{proto:?} {host}: {r:?}");
+            assert_eq!(
+                r.decoded("payment-required")["resource"]["url"],
+                want.as_str()
+            );
+        }
+    }
+}
+
+/// Regression: an upstream's own `PAYMENT-RESPONSE` or `PAYMENT-REQUIRED` reaching the client
+/// of a gated request (a forged receipt), whether anvil settled or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_payment_headers_stripped() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let r = t.pay("/forged").await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(r.headers.get_all("payment-response").iter().count(), 1);
+        assert_eq!(r.decoded("payment-response")["success"], true, "{r:?}");
+        assert!(r.header("payment-required").is_none(), "{proto:?}: {r:?}");
+        let r = t.pay("/forged-500").await;
+        assert_eq!(r.status, 500, "{proto:?}: {r:?}");
+        assert!(r.header("payment-response").is_none(), "{proto:?}: {r:?}");
+        assert!(r.header("payment-required").is_none(), "{proto:?}: {r:?}");
+    }
+}
+
+/// Regression: the facilitator in-flight cap kept per config snapshot, so a reload opens a
+/// second set of 64 calls on top of the old snapshot's. With 64 calls hanging on the old
+/// facilitator, a paid request after a reload gets 402 at once and never reaches the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_cap_spans_reloads() {
+    for proto in PROTOS {
+        let t = Arc::new(setup(proto).await);
+        let sig = signature(&t.challenge("/a").await);
+        t.fake.script(vec![Answer::Hang], vec![settled()]);
+        let mut held = Vec::new();
+        for _ in 0..anvil_x402::MAX_IN_FLIGHT {
+            let (t, sig) = (t.clone(), sig.clone());
+            held.push(tokio::spawn(
+                async move { t.paid_get("/a", &sig).await.status },
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while t.fake.verifies() < anvil_x402::MAX_IN_FLIGHT {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{proto:?}: calls never in flight"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = fake(&t.ca).await;
+        let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
+        std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            "facilitator calls in flight limit reached"
+        );
+        assert!(second.calls.lock().unwrap().is_empty(), "{proto:?}");
+        for h in held {
+            assert_eq!(h.await.unwrap(), 402);
+        }
+    }
 }

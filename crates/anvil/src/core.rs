@@ -217,6 +217,11 @@ impl<'a> UpstreamReq<'a> {
             .map_err(|r| UpstreamError::Reject(r.status, Term::BadRequest))?;
         // anvil answers `Expect` itself, so the upstream never sees it.
         headers.remove(EXPECT);
+        // A payment authorization is a bearer instrument: on a gated request only anvil may
+        // submit it, so the upstream (and its logs) never sees it.
+        if decision.payment.is_some() {
+            headers.remove(crate::payment::PAYMENT_SIGNATURE);
+        }
         let target = match &valid.query {
             Some(q) => format!("{}?{q}", valid.path.raw()),
             None => valid.path.raw().to_owned(),

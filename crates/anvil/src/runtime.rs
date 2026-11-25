@@ -16,6 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,12 +34,17 @@ pub struct Runtime {
 impl Runtime {
     /// Builds the facilitator client (reading the credentials file when `auth = "cdp"`),
     /// then the upstream clients, and starts their health checks (needs a tokio runtime).
-    /// `roots` overrides the system trust roots for the facilitator. Nothing starts when
+    /// `roots` overrides the system trust roots for the facilitator; `permits` is the
+    /// process's facilitator in-flight cap, shared by every snapshot. Nothing starts when
     /// the facilitator cannot be built.
-    fn new(policy: Policy, roots: Option<&RootCertStore>) -> Result<Runtime, String> {
+    fn new(
+        policy: Policy,
+        roots: Option<&RootCertStore>,
+        permits: &Arc<Semaphore>,
+    ) -> Result<Runtime, String> {
         let facilitator = match policy.x402() {
             None => None,
-            Some(x) => Some(facilitator(x, roots)?),
+            Some(x) => Some(facilitator(x, roots)?.with_permits(permits.clone())),
         };
         let upstreams = Upstreams::from_config(policy.upstreams());
         let body_gap = policy
@@ -114,6 +120,8 @@ struct Inner {
     resolver: Option<Arc<SniResolver>>,
     /// Trust roots for the x402 facilitator; `None` means the system roots.
     facilitator_roots: Option<RootCertStore>,
+    /// Facilitator calls in flight, across every snapshot: a reload never adds a second cap.
+    facilitator_permits: Arc<Semaphore>,
     /// One reload at a time.
     lock: tokio::sync::Mutex<()>,
 }
@@ -156,7 +164,8 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
     ) -> Result<ReloadHandle, String> {
         let limits = policy.limits().clone();
-        let runtime = Runtime::new(policy, facilitator_roots.as_ref())?;
+        let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
+        let runtime = Runtime::new(policy, facilitator_roots.as_ref(), &facilitator_permits)?;
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
@@ -165,6 +174,7 @@ impl ReloadHandle {
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 resolver,
                 facilitator_roots,
+                facilitator_permits,
                 lock: tokio::sync::Mutex::new(()),
             }),
         })
@@ -191,8 +201,12 @@ impl ReloadHandle {
         // nothing failed.
         let (runtime, store) = tokio::task::spawn_blocking(move || {
             let (policy, store) = inner.prepare()?;
-            let runtime =
-                Runtime::new(policy, inner.facilitator_roots.as_ref()).map_err(|e| vec![e])?;
+            let runtime = Runtime::new(
+                policy,
+                inner.facilitator_roots.as_ref(),
+                &inner.facilitator_permits,
+            )
+            .map_err(|e| vec![e])?;
             Ok::<_, Vec<String>>((Arc::new(runtime), store))
         })
         .await

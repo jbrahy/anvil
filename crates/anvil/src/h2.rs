@@ -367,10 +367,12 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         log.upstream = Some(upstream.clone());
     }
     // The payment gate, before anything is sent upstream.
-    let paid = match payment::gate(&rt, &decision, &facts, "https").await {
+    let paid = match payment::gate(&rt, &decision, &facts, "https", &valid.host_header).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402) => {
             log.x402 = Some(x402);
+            // The upstream was never contacted.
+            log.upstream = None;
             log.outcome = parts.outcome;
             return Ok(local(parts, &method, log, limit));
         }
@@ -580,6 +582,7 @@ async fn proxy(
         ..
     } = resp;
     if let Some(v) = paid {
+        payment::strip_upstream(&mut headers);
         let settled = payment::settle(rt, v, status, decision, facts).await;
         log.settled(settled.log(), settled.payer().map(str::to_owned));
         match settled {

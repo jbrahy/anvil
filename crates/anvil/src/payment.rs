@@ -17,7 +17,7 @@ use anvil_x402::{
 };
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::time::SystemTime;
 
@@ -84,17 +84,48 @@ fn payment_parts(
     parts
 }
 
-/// Checks the request's payment. `scheme` is the client-facing `http` or `https`; the offer
-/// is for `scheme://host/path`, with no query. `Deny` never reaches here with a payment.
+/// The port in a validated Host value (`name:port` or `[v6]:port`), if any.
+fn port(host_header: &HeaderValue) -> Option<&str> {
+    let raw = host_header.to_str().ok()?;
+    let (_, port) = raw.rsplit_once(':')?;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(port)
+}
+
+/// `scheme://host[:port]/path`: the port only when it is not the scheme's default.
+fn resource_url(scheme: &str, facts: &RequestFacts<'_>, host_header: &HeaderValue) -> String {
+    let default = if scheme == "https" { "443" } else { "80" };
+    let host = facts.host.as_str();
+    let path = facts.path.raw();
+    match port(host_header) {
+        Some(p) if p != default => format!("{scheme}://{host}:{p}{path}"),
+        _ => format!("{scheme}://{host}{path}"),
+    }
+}
+
+/// Drops payment headers an upstream set on a gated request's response; only anvil writes
+/// them.
+pub(crate) fn strip_upstream(headers: &mut HeaderMap) {
+    headers.remove(PAYMENT_REQUIRED);
+    headers.remove(PAYMENT_RESPONSE);
+}
+
+/// Checks the request's payment. `scheme` is the client-facing `http` or `https` and
+/// `host_header` the request's validated Host (or `:authority`); the offer is for
+/// `scheme://host[:port]/path`, with no query. Only GET and HEAD are ever charged, whatever
+/// the rule says. `Deny` never reaches here with a payment.
 pub(crate) async fn gate(
     rt: &Runtime,
     decision: &Decision,
     facts: &RequestFacts<'_>,
     scheme: &str,
+    host_header: &HeaderValue,
 ) -> Gate {
     let Some(payment) = &decision.payment else {
         return Gate::Free;
     };
+    if facts.method != Method::GET && facts.method != Method::HEAD {
+        return Gate::Free;
+    }
     let (Some(x), Some(facilitator)) = (rt.policy.x402(), rt.facilitator.as_ref()) else {
         // A payment is only ever set with an `[x402]` section, which always builds a
         // facilitator. Fail closed rather than serve the resource.
@@ -106,7 +137,7 @@ pub(crate) async fn gate(
         parts.outcome = decided(&decision.outcome);
         return Gate::Challenge(parts, X402Log::FacilitatorError);
     };
-    let url = format!("{scheme}://{}{}", facts.host.as_str(), facts.path.raw());
+    let url = resource_url(scheme, facts, host_header);
     let mut terms = offer(&settings(x), payment.amount_atomic, &url);
     let offered = terms.accepts[0].clone();
     let mut challenge = |error: Option<String>, log: X402Log| {
@@ -204,9 +235,10 @@ pub(crate) async fn settle(
             };
         }
         Ok(s) => s,
-        Err(e) => SettleResponse {
+        // The facilitator may have settled on chain before failing to answer.
+        Err(_) => SettleResponse {
             success: false,
-            error_reason: Some(e.to_string()),
+            error_reason: Some("settle_outcome_unknown".to_owned()),
             payer: None,
             transaction: String::new(),
             network: paid.offered.network.clone(),
