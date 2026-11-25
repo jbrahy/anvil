@@ -1,0 +1,279 @@
+use anvil_x402::{
+    LocalReject, OfferSettings, PaymentPayload, PaymentRequirements, SettleResponse,
+    VerifyResponse, decode_signature, encode_header, local_check, offer,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::HeaderValue;
+use serde_json::json;
+use std::time::{Duration, SystemTime};
+
+const NOW_SECONDS: u64 = 1_700_000_100;
+const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const PAY_TO: &str = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
+fn settings() -> OfferSettings {
+    OfferSettings {
+        network: "eip155:8453".to_owned(),
+        asset: ASSET.to_owned(),
+        pay_to: PAY_TO.to_owned(),
+        max_timeout_seconds: 60,
+        asset_name: "USD Coin".to_owned(),
+        asset_version: "2".to_owned(),
+    }
+}
+
+fn requirements() -> PaymentRequirements {
+    PaymentRequirements {
+        scheme: "exact".to_owned(),
+        network: "eip155:8453".to_owned(),
+        amount: "250000".to_owned(),
+        asset: ASSET.to_owned(),
+        pay_to: PAY_TO.to_owned(),
+        max_timeout_seconds: 60,
+        extra: json!({"name": "USD Coin", "version": "2"}),
+    }
+}
+
+fn payment() -> PaymentPayload {
+    PaymentPayload {
+        x402_version: 2,
+        resource: None,
+        accepted: requirements(),
+        payload: json!({
+            "authorization": {
+                "from": "0x1111111111111111111111111111111111111111",
+                "to": PAY_TO,
+                "value": "250000",
+                "validAfter": (NOW_SECONDS - 10).to_string(),
+                "validBefore": (NOW_SECONDS + 10).to_string(),
+                "nonce": "0x01"
+            },
+            "signature": "0x02"
+        }),
+    }
+}
+
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW_SECONDS)
+}
+
+/// Regression caught: Rust field names or an incorrect offer layout leak onto the x402 wire.
+#[test]
+fn offer_shape_matches_spec() {
+    let offered = offer(&settings(), 250_000, "https://example.test/resources/item");
+    assert_eq!(
+        serde_json::to_value(offered).unwrap(),
+        json!({
+            "x402Version": 2,
+            "error": null,
+            "resource": {"url": "https://example.test/resources/item"},
+            "accepts": [{
+                "scheme": "exact",
+                "network": "eip155:8453",
+                "amount": "250000",
+                "asset": ASSET,
+                "payTo": PAY_TO,
+                "maxTimeoutSeconds": 60,
+                "extra": {"name": "USD Coin", "version": "2"}
+            }]
+        })
+    );
+}
+
+/// Regression caught: a valid payment cannot make the base64 JSON header round trip.
+#[test]
+fn header_roundtrip() {
+    let payment = payment();
+    let encoded = encode_header(&payment);
+    let decoded_json = STANDARD.decode(encoded.as_bytes()).unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(&decoded_json).unwrap();
+    assert_eq!(wire["x402Version"], 2);
+    assert_eq!(wire["accepted"]["payTo"], PAY_TO);
+    assert_eq!(decode_signature(&encoded).unwrap(), payment);
+}
+
+/// Regression caught: an attacker sends an unbounded header into base64 and JSON parsing.
+#[test]
+fn oversized_signature_rejected() {
+    let oversized = HeaderValue::from_bytes(&vec![b'A'; 8193]).unwrap();
+    assert_eq!(
+        decode_signature(&oversized),
+        Err(LocalReject::HeaderTooLarge)
+    );
+
+    let at_cap = HeaderValue::from_bytes(&vec![b'A'; 8192]).unwrap();
+    assert_eq!(decode_signature(&at_cap), Err(LocalReject::InvalidJson));
+}
+
+/// Regression caught: malformed base64 is treated as a payment instead of rejected locally.
+#[test]
+fn bad_base64_rejected() {
+    let header = HeaderValue::from_static("not!base64");
+    assert_eq!(decode_signature(&header), Err(LocalReject::InvalidBase64));
+}
+
+/// Regression caught: decoded garbage reaches the facilitator instead of failing closed locally.
+#[test]
+fn bad_json_rejected() {
+    let header = HeaderValue::from_str(&STANDARD.encode(b"{not-json")).unwrap();
+    assert_eq!(decode_signature(&header), Err(LocalReject::InvalidJson));
+}
+
+/// Regression caught: a v1 or future-version payload bypasses the v2 validation rules.
+#[test]
+fn wrong_version_rejected() {
+    let mut payment = payment();
+    payment.x402_version = 1;
+    assert_eq!(
+        decode_signature(&encode_header(&payment)),
+        Err(LocalReject::WrongVersion)
+    );
+    assert_eq!(
+        local_check(&payment, &requirements(), now()),
+        Err(LocalReject::WrongVersion)
+    );
+}
+
+/// Regression caught: a client changes the offered terms and gets a different payment verified.
+#[test]
+fn accepted_must_equal_offer() {
+    for (field, expected) in [
+        ("scheme", LocalReject::SchemeMismatch),
+        ("network", LocalReject::NetworkMismatch),
+        ("amount", LocalReject::AmountMismatch),
+        ("asset", LocalReject::AssetMismatch),
+        ("payTo", LocalReject::PayToMismatch),
+    ] {
+        let mut payment = payment();
+        match field {
+            "scheme" => payment.accepted.scheme = "upto".to_owned(),
+            "network" => payment.accepted.network = "eip155:1".to_owned(),
+            "amount" => payment.accepted.amount = "1".to_owned(),
+            "asset" => {
+                payment.accepted.asset = "0x0000000000000000000000000000000000000000".to_owned();
+            }
+            "payTo" => {
+                payment.accepted.pay_to = "0x0000000000000000000000000000000000000000".to_owned();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            local_check(&payment, &requirements(), now()),
+            Err(expected),
+            "changed field: {field}"
+        );
+    }
+}
+
+/// Regression caught: future, expired, or malformed authorizations pass the cheap local gate.
+#[test]
+fn time_window_enforced() {
+    let offered = requirements();
+    let mut payment = payment();
+    let valid_after = NOW_SECONDS - 10;
+    let valid_before = NOW_SECONDS + 10;
+
+    assert_eq!(
+        local_check(
+            &payment,
+            &offered,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after - 1)
+        ),
+        Err(LocalReject::NotYetValid)
+    );
+    assert!(
+        local_check(
+            &payment,
+            &offered,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after)
+        )
+        .is_ok()
+    );
+    assert!(local_check(&payment, &offered, now()).is_ok());
+    assert_eq!(
+        local_check(
+            &payment,
+            &offered,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_before)
+        ),
+        Err(LocalReject::Expired)
+    );
+
+    payment.payload["authorization"]["validAfter"] = json!("not-a-number");
+    assert_eq!(
+        local_check(&payment, &offered, now()),
+        Err(LocalReject::MalformedAuthorization)
+    );
+}
+
+/// Regression caught: matching metadata hides an authorization that underpays or pays another wallet.
+#[test]
+fn value_and_to_checked() {
+    let offered = requirements();
+    let mut underpaid = payment();
+    underpaid.payload["authorization"]["value"] = json!("249999");
+    assert_eq!(
+        local_check(&underpaid, &offered, now()),
+        Err(LocalReject::ValueMismatch)
+    );
+
+    let mut wrong_recipient = payment();
+    wrong_recipient.payload["authorization"]["to"] =
+        json!("0x0000000000000000000000000000000000000000");
+    assert_eq!(
+        local_check(&wrong_recipient, &offered, now()),
+        Err(LocalReject::ToMismatch)
+    );
+
+    let mut case_insensitive = payment();
+    case_insensitive.payload["authorization"]["to"] = json!(PAY_TO.to_uppercase());
+    assert!(local_check(&case_insensitive, &offered, now()).is_ok());
+}
+
+/// Regression caught: missing or wrongly typed authorization fields cause a panic or accidental acceptance.
+#[test]
+fn malformed_authorization_rejected() {
+    for value in [
+        json!({}),
+        json!({"authorization": {}}),
+        json!({"authorization": {
+            "validAfter": NOW_SECONDS.to_string(),
+            "validBefore": (NOW_SECONDS + 1).to_string(),
+            "value": 250000,
+            "to": PAY_TO
+        }}),
+    ] {
+        let mut payment = payment();
+        payment.payload = value;
+        assert_eq!(
+            local_check(&payment, &requirements(), now()),
+            Err(LocalReject::MalformedAuthorization)
+        );
+    }
+}
+
+/// Regression caught: a facilitator's forward-compatible response extension breaks deserialization.
+#[test]
+fn unknown_response_fields_ignored() {
+    let verify: VerifyResponse = serde_json::from_value(json!({
+        "isValid": true,
+        "invalidReason": null,
+        "payer": "0x1111111111111111111111111111111111111111",
+        "futureField": {"anything": [1, 2, 3]}
+    }))
+    .unwrap();
+    assert!(verify.is_valid);
+    assert_eq!(verify.invalid_reason, None);
+
+    let settle: SettleResponse = serde_json::from_value(json!({
+        "success": true,
+        "errorReason": null,
+        "payer": "0x1111111111111111111111111111111111111111",
+        "transaction": "0xabc",
+        "network": "eip155:8453",
+        "anotherFutureField": true
+    }))
+    .unwrap();
+    assert!(settle.success);
+    assert_eq!(settle.transaction, "0xabc");
+}

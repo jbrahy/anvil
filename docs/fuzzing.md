@@ -1,6 +1,6 @@
 # Fuzzing
 
-Five libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member, so
+Six libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member, so
 `scripts/check.sh` never builds it).
 
 | Target | What it checks |
@@ -10,6 +10,7 @@ Five libFuzzer targets live in `fuzz/` (a separate crate, not a workspace member
 | `config_parse` | Arbitrary UTF-8 into `anvil_config::parse_str` never panics. |
 | `h1_head` | `anvil_h1::parse_head` on arbitrary bytes with default limits; on `Ok` the consumed length is at most the input length. |
 | `h1_chunked` | Arbitrary bytes fed to `ChunkedDecoder` in pieces of a fuzz-chosen size; total `Data` length never exceeds `max_body`. |
+| `x402_decode` | Arbitrary header bytes passed to `anvil_x402::decode_signature` never panic; parsing is capped at 8 KiB. |
 
 ## Running
 
@@ -25,6 +26,7 @@ export PATH="$(dirname "$(rustup which --toolchain nightly cargo)"):$PATH"
 ~/.cargo/bin/cargo-fuzz run config_parse -- -max_total_time=120
 ~/.cargo/bin/cargo-fuzz run h1_head -- -max_total_time=120
 ~/.cargo/bin/cargo-fuzz run h1_chunked -- -max_total_time=120
+~/.cargo/bin/cargo-fuzz run x402_decode -- -max_total_time=120
 ```
 
 With a rustup-proxy `cargo`, `cargo +nightly fuzz run <target> -- -max_total_time=120` works.

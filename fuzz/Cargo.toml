@@ -13,6 +13,8 @@ anvil-config = { path = "../crates/anvil-config" }
 anvil-policy = { path = "../crates/anvil-policy" }
 bytes = "1.12.2"
 anvil-h1 = { version = "0.1.0", path = "../crates/anvil-h1" }
+anvil-x402 = { version = "0.1.0", path = "../crates/anvil-x402" }
+http = "1.5.0"
 
 [workspace]
 
@@ -47,6 +49,13 @@ bench = false
 [[bin]]
 name = "h1_chunked"
 path = "fuzz_targets/h1_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x402_decode"
+path = "fuzz_targets/x402_decode.rs"
 test = false
 doc = false
 bench = false

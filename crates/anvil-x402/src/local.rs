@@ -1,0 +1,159 @@
+use crate::types::{PaymentPayload, PaymentRequirements};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::HeaderValue;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_SIGNATURE_HEADER_BYTES: usize = 8192;
+
+/// A fixed, non-sensitive reason for rejecting a payment locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalReject {
+    HeaderTooLarge,
+    InvalidBase64,
+    InvalidJson,
+    WrongVersion,
+    SchemeMismatch,
+    NetworkMismatch,
+    AmountMismatch,
+    AssetMismatch,
+    PayToMismatch,
+    MalformedAuthorization,
+    ValueMismatch,
+    ToMismatch,
+    InvalidTime,
+    NotYetValid,
+    Expired,
+}
+
+impl fmt::Display for LocalReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            Self::HeaderTooLarge => "payment header too large",
+            Self::InvalidBase64 => "invalid payment base64",
+            Self::InvalidJson => "invalid payment JSON",
+            Self::WrongVersion => "unsupported x402 version",
+            Self::SchemeMismatch => "payment scheme differs from offer",
+            Self::NetworkMismatch => "payment network differs from offer",
+            Self::AmountMismatch => "payment amount differs from offer",
+            Self::AssetMismatch => "payment asset differs from offer",
+            Self::PayToMismatch => "payment recipient differs from offer",
+            Self::MalformedAuthorization => "malformed payment authorization",
+            Self::ValueMismatch => "authorization value differs from offer",
+            Self::ToMismatch => "authorization recipient differs from offer",
+            Self::InvalidTime => "local time is before the Unix epoch",
+            Self::NotYetValid => "payment authorization is not yet valid",
+            Self::Expired => "payment authorization has expired",
+        };
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for LocalReject {}
+
+/// Encodes a protocol value as base64 JSON for an x402 HTTP header.
+pub fn encode_header<T: Serialize>(value: &T) -> HeaderValue {
+    let json = serde_json::to_vec(value).expect("x402 header JSON serialization failed");
+    let encoded = STANDARD.encode(json);
+    HeaderValue::from_bytes(encoded.as_bytes()).expect("base64 is always a valid header value")
+}
+
+/// Decodes a `PAYMENT-SIGNATURE` header with an 8 KiB encoded-size limit.
+pub fn decode_signature(header: &HeaderValue) -> Result<PaymentPayload, LocalReject> {
+    if header.as_bytes().len() > MAX_SIGNATURE_HEADER_BYTES {
+        return Err(LocalReject::HeaderTooLarge);
+    }
+    let decoded = STANDARD
+        .decode(header.as_bytes())
+        .map_err(|_| LocalReject::InvalidBase64)?;
+    let payment: PaymentPayload =
+        serde_json::from_slice(&decoded).map_err(|_| LocalReject::InvalidJson)?;
+    if payment.x402_version != 2 {
+        return Err(LocalReject::WrongVersion);
+    }
+    Ok(payment)
+}
+
+/// Checks the signed authorization against the exact terms Anvil offered.
+pub fn local_check(
+    payment: &PaymentPayload,
+    offered: &PaymentRequirements,
+    now: SystemTime,
+) -> Result<(), LocalReject> {
+    if payment.x402_version != 2 {
+        return Err(LocalReject::WrongVersion);
+    }
+    let accepted = &payment.accepted;
+    if accepted.scheme != offered.scheme {
+        return Err(LocalReject::SchemeMismatch);
+    }
+    if accepted.network != offered.network {
+        return Err(LocalReject::NetworkMismatch);
+    }
+    if accepted.amount != offered.amount {
+        return Err(LocalReject::AmountMismatch);
+    }
+    if accepted.asset != offered.asset {
+        return Err(LocalReject::AssetMismatch);
+    }
+    if accepted.pay_to != offered.pay_to {
+        return Err(LocalReject::PayToMismatch);
+    }
+
+    let authorization = Authorization::parse(&payment.payload)?;
+    if authorization.value != offered.amount {
+        return Err(LocalReject::ValueMismatch);
+    }
+    if !authorization.to.eq_ignore_ascii_case(&offered.pay_to) {
+        return Err(LocalReject::ToMismatch);
+    }
+
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| LocalReject::InvalidTime)?
+        .as_secs();
+    if authorization.valid_after > now {
+        return Err(LocalReject::NotYetValid);
+    }
+    if authorization.valid_before <= now {
+        return Err(LocalReject::Expired);
+    }
+    Ok(())
+}
+
+struct Authorization<'a> {
+    valid_after: u64,
+    valid_before: u64,
+    value: &'a str,
+    to: &'a str,
+}
+
+impl<'a> Authorization<'a> {
+    fn parse(payload: &'a Value) -> Result<Self, LocalReject> {
+        let object = payload
+            .get("authorization")
+            .and_then(Value::as_object)
+            .ok_or(LocalReject::MalformedAuthorization)?;
+        Ok(Self {
+            valid_after: timestamp(object, "validAfter")?,
+            valid_before: timestamp(object, "validBefore")?,
+            value: string(object, "value")?,
+            to: string(object, "to")?,
+        })
+    }
+}
+
+fn string<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, LocalReject> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(LocalReject::MalformedAuthorization)
+}
+
+fn timestamp(object: &Map<String, Value>, key: &str) -> Result<u64, LocalReject> {
+    string(object, key)?
+        .parse()
+        .map_err(|_| LocalReject::MalformedAuthorization)
+}
