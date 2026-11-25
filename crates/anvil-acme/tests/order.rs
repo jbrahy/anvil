@@ -1,0 +1,250 @@
+//! Accounts and orders against Pebble on loopback. Nothing here contacts a real CA.
+
+mod common;
+
+use anvil_acme::account::load_or_create;
+use anvil_acme::order::issue;
+use anvil_acme::store::ManagedStore;
+use anvil_acme::{AcmeError, Challenge};
+use common::pebble::Pebble;
+use common::responder::{Event, TestResponder};
+use rustls::RootCertStore;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+use rustls::sign::CertifiedKey;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+
+const EMAIL: &str = "ops@example.test";
+
+fn names(n: &[&str]) -> Vec<String> {
+    n.iter().map(|s| s.to_string()).collect()
+}
+
+/// The chain verifies to Pebble's issuing root for each name, and the key matches it.
+fn assert_valid_issue(issued: &anvil_acme::Issued, root: RootCertStore, names: &[&str]) {
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(issued.chain_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert!(chain.len() >= 2, "expected leaf and intermediate");
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root),
+        Arc::new(aws_lc_rs::default_provider()),
+    )
+    .build()
+    .unwrap();
+    for n in names {
+        verifier
+            .verify_server_cert(
+                &chain[0],
+                &chain[1..],
+                &ServerName::try_from(n.to_string()).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(issued.key_pem.as_bytes()).unwrap();
+    let signer = aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    CertifiedKey::new(chain, signer).keys_match().unwrap();
+    assert!(issued.not_after > time::OffsetDateTime::now_utc());
+}
+
+async fn account(p: &Pebble, dir: &std::path::Path) -> anvil_acme::Account {
+    let store = ManagedStore::open(dir).unwrap();
+    load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await
+        .unwrap()
+}
+
+/// Regression caught: a new ACME account is registered on every start (rate limits, lost
+/// order history), or an `account.json` for another CA is silently reused, sending a
+/// staging or test call to the stored production CA.
+#[tokio::test]
+async fn account_created_once_and_reloaded() {
+    let p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+
+    let first = load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await
+        .unwrap();
+    let path = root.join("account.json");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = std::fs::read(&path).unwrap();
+
+    let second = load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await
+        .unwrap();
+    assert_eq!(first.id(), second.id());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        saved,
+        "account.json was rewritten"
+    );
+
+    let other = load_or_create(&store, "https://localhost:9/dir", EMAIL, &p.api_roots())
+        .await
+        .unwrap_err();
+    assert!(matches!(other, AcmeError::AccountDirectory), "{other}");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn issue_over_http01_with_test_responder() {
+    let mut p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let acct = account(&p, &tmp.path().join("store")).await;
+    let responder = TestResponder::new();
+    let _server = responder.serve_http(p.take_http_listener());
+
+    let want = ["a.http.example", "b.http.example"];
+    let issued = issue(&acct, &names(&want), Challenge::Http01, &responder)
+        .await
+        .unwrap();
+    assert_valid_issue(&issued, p.issuing_root().await, &want);
+
+    // Every token that was put is removed, and nothing is left served.
+    let log = responder.log();
+    let puts: Vec<_> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::PutHttp { token, .. } => Some(token.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(puts.len(), 2);
+    for t in &puts {
+        assert!(
+            log.contains(&Event::Remove(t.clone())),
+            "token not removed: {log:?}"
+        );
+    }
+    assert_eq!(responder.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn issue_over_tls_alpn01_with_test_responder() {
+    let mut p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let acct = account(&p, &tmp.path().join("store")).await;
+    let responder = TestResponder::new();
+    let _server = responder.serve_alpn(p.take_tls_listener());
+
+    let want = ["a.alpn.example", "b.alpn.example"];
+    let issued = issue(&acct, &names(&want), Challenge::TlsAlpn01, &responder)
+        .await
+        .unwrap();
+    assert_valid_issue(&issued, p.issuing_root().await, &want);
+
+    // The name (not a token) is what is put and removed for TLS-ALPN-01.
+    let log = responder.log();
+    for n in want {
+        assert!(log.contains(&Event::PutAlpn { name: n.into() }), "{log:?}");
+        assert!(
+            log.contains(&Event::Remove(n.into())),
+            "name not removed: {log:?}"
+        );
+    }
+    assert_eq!(responder.outstanding(), 0);
+}
+
+/// Regression caught: a CA error message (which can echo the challenge URL, token or key
+/// authorization), the account key or the issued private key reaches an error's Display,
+/// Debug or source chain, or a failed order leaves its challenge being served.
+#[tokio::test]
+async fn secrets_not_in_errors() {
+    let mut p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let acct = account(&p, &root).await;
+    let responder = TestResponder::sabotaged();
+    let _server = responder.serve_http(p.take_http_listener());
+
+    let err = issue(
+        &acct,
+        &names(&["fail.example"]),
+        Challenge::Http01,
+        &responder,
+    )
+    .await
+    .unwrap_err();
+    let ptype = err.problem_type().expect("a CA problem type");
+    assert!(ptype.starts_with("urn:ietf:params:acme:error:"), "{ptype}");
+
+    let log = responder.log();
+    let (token, key_auth) = log
+        .iter()
+        .find_map(|e| match e {
+            Event::PutHttp { token, key_auth } => Some((token.clone(), key_auth.clone())),
+            _ => None,
+        })
+        .expect("a challenge was put");
+    assert!(
+        log.contains(&Event::Remove(token.clone())),
+        "removal missing on failure"
+    );
+    assert_eq!(responder.outstanding(), 0);
+
+    // The account key as stored, and its pieces.
+    let account_json = std::fs::read_to_string(root.join("account.json")).unwrap();
+    let creds: serde_json::Value = serde_json::from_str(&account_json).unwrap();
+    let key_b64 = creds["key_pkcs8"].as_str().expect("stored key").to_string();
+
+    let mut texts = vec![err.to_string(), format!("{err:?}"), format!("{err:#?}")];
+    let mut src = std::error::Error::source(&err);
+    while let Some(s) = src {
+        texts.push(s.to_string());
+        texts.push(format!("{s:?}"));
+        src = s.source();
+    }
+    texts.push(format!("{acct:?}"));
+    for t in &texts {
+        for secret in [&token, &key_auth, &key_b64] {
+            assert!(!t.contains(secret.as_str()), "secret leaked into: {t}");
+        }
+        assert!(!t.contains("PRIVATE KEY"), "key leaked into: {t}");
+    }
+}
+
+/// Regression caught: the problem document the CA sends (detail and subproblems are
+/// attacker- and CA-controlled text) is carried into the error instead of only its type.
+#[test]
+fn ca_problem_detail_is_dropped() {
+    let problem: instant_acme::Problem = serde_json::from_str(
+        r#"{"type":"urn:ietf:params:acme:error:unauthorized","status":403,
+            "detail":"Invalid response from http://x/.well-known/acme-challenge/TOKEN123: KEYAUTH456",
+            "subproblems":[{"type":"urn:ietf:params:acme:error:dns","detail":"SUBSECRET789"}]}"#,
+    )
+    .unwrap();
+    let err = AcmeError::from(instant_acme::Error::Api(problem));
+    assert_eq!(
+        err.problem_type(),
+        Some("urn:ietf:params:acme:error:unauthorized")
+    );
+    for t in [err.to_string(), format!("{err:?}")] {
+        for secret in ["TOKEN123", "KEYAUTH456", "SUBSECRET789"] {
+            assert!(!t.contains(secret), "{secret} leaked into: {t}");
+        }
+    }
+}
+
+/// Regression caught: `Issued` derives Debug and a `{:?}` in a log line prints the key.
+#[test]
+fn issued_debug_hides_the_key() {
+    let issued = anvil_acme::Issued {
+        chain_pem: "CHAIN".into(),
+        key_pem: zeroize::Zeroizing::new("-----BEGIN PRIVATE KEY-----SECRET".into()),
+        not_after: time::OffsetDateTime::now_utc(),
+    };
+    for t in [format!("{issued:?}"), format!("{issued:#?}")] {
+        assert!(!t.contains("SECRET") && !t.contains("PRIVATE"), "{t}");
+    }
+}
