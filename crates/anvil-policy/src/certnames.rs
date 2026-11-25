@@ -49,9 +49,10 @@ fn name_problem(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a rule's outcome serves the request: its first terminal action (evaluation
-/// stops there) is a site, a proxy, a redirect or a response. A rule that ends in a deny,
-/// or has no terminal action at all, earns no certificate, whatever headers it sets.
+/// Whether a rule's host is served: unless its first terminal action (evaluation stops
+/// there) is a deny. A rule with no terminal action does not end routing (the request goes
+/// on to later rules or the default site), so its host still earns a certificate; a
+/// deny-terminated rule earns none, whatever headers it sets first.
 fn serves(actions: &[CompiledAction]) -> bool {
     actions
         .iter()
@@ -68,7 +69,7 @@ fn serves(actions: &[CompiledAction]) -> bool {
             | CompiledAction::SetRealIp { .. }
             | CompiledAction::X402(_) => None,
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// The names the rules of every `tls = "auto"` listener ask for, and the wildcard names

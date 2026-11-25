@@ -135,9 +135,10 @@ What does not count:
 - Only listeners with `tls = "auto"` count. Cleartext listeners earn nothing.
 - Only positive positions count: a rule's own `match`, and inside `all` and `any`. A host inside
   `not` never earns a certificate.
-- A rule earns a certificate only when it routes the request: its first terminal action is
-  `site`, `proxy`, `redirect` or `respond`. A rule whose terminal action is `deny`, or that has
-  no terminal action at all (only `set_header` and the like), earns none.
+- A rule earns a certificate unless its terminal action is `deny`. A deny-terminated rule earns
+  none, whatever actions (`set_header` and the like) come before the deny. A rule with no
+  terminal action earns one: routing goes on to later rules or the default site, so its host is
+  served.
 - Rules with no `host` matcher contribute nothing.
 - IP literals (`192.0.2.1`, `[::1]`), names containing `_`, and names with no dot are skipped and
   reported as "cannot be issued" with the reason.

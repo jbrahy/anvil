@@ -135,19 +135,24 @@ fn excluded_positions_get_no_cert() {
 }
 
 #[test]
-fn only_a_serving_terminal_earns_a_certificate() {
+fn deny_terminated_rules_earn_none_others_do() {
     // Regression caught: a rule that sets a header and then denies would earn a certificate
     // (its only terminal action is the deny; the header changes nothing).
     let deny = "[[listeners.rules]]\nmatch = { host = \"mix.example.com\" }\nthen = [{ set_header = { name = \"x\", value = \"1\" } }, { deny = 403 }]\n";
     // A header and then a routing outcome still earns one, as do redirect and respond.
     let site = "[[listeners.rules]]\nmatch = { host = \"routed.example.com\" }\nthen = [{ set_header = { name = \"x\", value = \"1\" } }, { site = \"a\" }]\n";
     let redirect = "[[listeners.rules]]\nmatch = { host = \"redir.example.com\" }\nthen = [{ redirect = { status = 301, location = \"https://routed.example.com/\" } }]\n";
-    // Regression caught: a rule with no terminal action at all earned a certificate.
+    // Regression caught: a rule with no terminal action (routing goes on to later rules or
+    // the default site, so the host is served) earned no certificate.
     let none = "[[listeners.rules]]\nmatch = { host = \"header-only.example.com\" }\nthen = [{ set_header = { name = \"x\", value = \"1\" } }]\n";
     let rules = [deny, site, redirect, none].concat();
     assert_eq!(
         names(&plan(&cfg("", &rules))),
-        ["redir.example.com", "routed.example.com"]
+        [
+            "header-only.example.com",
+            "redir.example.com",
+            "routed.example.com"
+        ]
     );
 }
 
