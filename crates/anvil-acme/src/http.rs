@@ -4,6 +4,7 @@
 
 use crate::AcmeError;
 use bytes::Bytes;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
@@ -22,7 +23,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
+/// Bounds a whole request: connect, headers and body.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// No ACME response is larger than this; an endless body must not exhaust memory.
+const MAX_BODY: usize = 1 << 20;
 
 /// The operating system's trust roots.
 pub fn system_roots() -> RootCertStore {
@@ -137,10 +141,15 @@ impl Connection for Conn {
 
 pub(crate) struct AcmeHttp {
     client: Client<Connector, BodyWrapper<Bytes>>,
+    timeout: Duration,
 }
 
 impl AcmeHttp {
     pub(crate) fn new(roots: &RootCertStore) -> Self {
+        Self::with_timeout(roots, REQUEST_TIMEOUT)
+    }
+
+    fn with_timeout(roots: &RootCertStore, timeout: Duration) -> Self {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -156,6 +165,7 @@ impl AcmeHttp {
         };
         AcmeHttp {
             client: Client::builder(TokioExecutor::new()).build(connector),
+            timeout,
         }
     }
 }
@@ -177,12 +187,156 @@ impl HttpClient for AcmeHttp {
         req: http::Request<BodyWrapper<Bytes>>,
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
         let fut = self.client.request(req);
+        let timeout = self.timeout;
         Box::pin(async move {
-            match tokio::time::timeout(REQUEST_TIMEOUT, fut).await {
+            // One deadline covers headers and body, and the body is read here, bounded,
+            // so instant-acme only ever sees a fully buffered response.
+            let work = async {
+                let rsp = fut.await.map_err(|e| chain(&e))?;
+                let (parts, body) = rsp.into_parts();
+                let bytes = Limited::new(body, MAX_BODY)
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        if e.downcast_ref::<LengthLimitError>().is_some() {
+                            "the response body is larger than 1 MiB".to_string()
+                        } else {
+                            format!("reading the response: {e}")
+                        }
+                    })?
+                    .to_bytes();
+                Ok::<_, String>(http::Response::from_parts(parts, Full::new(bytes)))
+            };
+            match tokio::time::timeout(timeout, work).await {
                 Ok(Ok(rsp)) => Ok(BytesResponse::from(rsp)),
-                Ok(Err(e)) => Err(instant_acme::Error::Other(chain(&e).into())),
+                Ok(Err(m)) => Err(instant_acme::Error::Other(m.into())),
                 Err(_) => Err(instant_acme::Error::Other("request timed out".into())),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A loopback https server with a throwaway certificate; `serve` gets each connection
+    /// after the request head was read.
+    async fn server<F, Fut>(serve: F) -> (u16, RootCertStore)
+    where
+        F: Fn(tokio_rustls::server::TlsStream<TcpStream>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = Arc::new(serve);
+        tokio::spawn(async move {
+            loop {
+                let Ok((conn, _)) = listener.accept().await else {
+                    return;
+                };
+                let (acceptor, serve) = (acceptor.clone(), serve.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(conn).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut b).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    }
+                    serve(tls).await;
+                });
+            }
+        });
+        (port, roots)
+    }
+
+    async fn get(
+        port: u16,
+        roots: &RootCertStore,
+        timeout: Duration,
+    ) -> Result<Bytes, instant_acme::Error> {
+        let client = AcmeHttp::with_timeout(roots, timeout);
+        let req = http::Request::get(format!("https://localhost:{port}/dir"))
+            .body(BodyWrapper::default())
+            .unwrap();
+        let mut rsp = client.request(req).await?;
+        rsp.body
+            .into_bytes()
+            .await
+            .map_err(instant_acme::Error::Other)
+    }
+
+    #[tokio::test]
+    async fn a_small_response_is_returned() {
+        let (port, roots) = server(|mut tls| async move {
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = tls.shutdown().await;
+        })
+        .await;
+        let body = get(port, &roots, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(&body[..], b"ok");
+    }
+
+    /// Regression caught: the deadline covers only the headers, so a CA that sends them and
+    /// then stalls hangs the order forever.
+    #[tokio::test]
+    async fn a_stall_after_headers_times_out() {
+        let (port, roots) = server(|mut tls| async move {
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let err = get(port, &roots, Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Regression caught: the body is read without a bound, so an endless response from a
+    /// misbehaving CA exhausts memory.
+    #[tokio::test]
+    async fn an_endless_body_is_cut_off() {
+        let (port, roots) = server(|mut tls| async move {
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let mut chunk = b"10000\r\n".to_vec();
+            chunk.extend(std::iter::repeat_n(b'x', 0x10000));
+            chunk.extend_from_slice(b"\r\n");
+            while tls.write_all(&chunk).await.is_ok() {}
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let err = get(port, &roots, Duration::from_secs(20))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

@@ -76,16 +76,46 @@ fn find_bin(env: &str, name: &str) -> PathBuf {
     p
 }
 
-fn wait_for_tcp(port: u16, what: &str) {
+/// Wait for `child` to listen on `port`. A child that exits first fails the test at once,
+/// with whatever it printed to stderr.
+fn wait_for_tcp(port: u16, what: &str, child: &mut Guard, log: &std::path::Path) {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + Duration::from_secs(20);
+    let output = || std::fs::read_to_string(log).unwrap_or_default();
     while Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!(
+                "{what} exited during startup ({status}). Its stderr:\n{}",
+                output()
+            );
+        }
         if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("{what} did not start listening on {addr}");
+    panic!(
+        "{what} did not listen on {addr} within 20s. Its stderr:\n{}",
+        output()
+    );
+}
+
+fn spawn(
+    bin: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    log: &std::path::Path,
+) -> Guard {
+    let stderr = std::fs::File::create(log).unwrap();
+    let child = Command::new(bin)
+        .args(args)
+        .envs(envs.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot start {}: {e}", bin.display()));
+    Guard(child)
 }
 
 impl Pebble {
@@ -112,8 +142,10 @@ impl Pebble {
 
         let dns_port = free_udp_port();
         let challtest_mgmt = free_port();
-        let challtest = Command::new(challtest_bin)
-            .args([
+        let challtest_log = tmp.path().join("challtestsrv.log");
+        let mut challtest = spawn(
+            &challtest_bin,
+            &[
                 "-defaultIPv4",
                 "127.0.0.1",
                 "-defaultIPv6",
@@ -130,14 +162,16 @@ impl Pebble {
                 "",
                 "-doh",
                 "",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start pebble-challtestsrv");
-        let challtest = Guard(challtest);
-        wait_for_tcp(challtest_mgmt, "pebble-challtestsrv");
+            ],
+            &[],
+            &challtest_log,
+        );
+        wait_for_tcp(
+            challtest_mgmt,
+            "pebble-challtestsrv",
+            &mut challtest,
+            &challtest_log,
+        );
 
         let http = free_listener();
         let tls = free_listener();
@@ -166,24 +200,24 @@ impl Pebble {
             .unwrap()
             .write_all(config.to_string().as_bytes())
             .unwrap();
-        let pebble = Command::new(pebble_bin)
-            .args([
+        let pebble_log = tmp.path().join("pebble.log");
+        let mut pebble = spawn(
+            &pebble_bin,
+            &[
                 "-config",
                 config_path.to_str().unwrap(),
                 "-dnsserver",
                 &format!("127.0.0.1:{dns_port}"),
-            ])
-            .env("PEBBLE_VA_NOSLEEP", "1")
-            .env("PEBBLE_WFE_NONCEREJECT", "0")
-            .env("PEBBLE_AUTHZREUSE", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start pebble");
-        let pebble = Guard(pebble);
-        wait_for_tcp(api_port, "pebble");
-        wait_for_tcp(mgmt_port, "pebble management");
+            ],
+            &[
+                ("PEBBLE_VA_NOSLEEP", "1"),
+                ("PEBBLE_WFE_NONCEREJECT", "0"),
+                ("PEBBLE_AUTHZREUSE", "0"),
+            ],
+            &pebble_log,
+        );
+        wait_for_tcp(api_port, "pebble", &mut pebble, &pebble_log);
+        wait_for_tcp(mgmt_port, "pebble management", &mut pebble, &pebble_log);
 
         Pebble {
             directory_url: format!("https://localhost:{api_port}/dir"),

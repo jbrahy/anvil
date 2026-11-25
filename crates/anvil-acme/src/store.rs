@@ -1,34 +1,31 @@
 //! The managed certificate store.
 //!
 //! ```text
-//! <store>/                      mode 700
-//!   account.json                mode 600
-//!   certs/                      mode 700, read by anvil_tls::CertStore::load
-//!     <dir>/{fullchain.pem, privkey.pem (600), meta.toml}
+//! <store>/                          mode 700
+//!   accounts/<sha256 of CA url>.json  mode 600, one account per CA directory
+//!   versions/<dir>/<n>/             mode 700; fullchain.pem, privkey.pem (600), meta.toml
+//!   certs/<dir>  ->  ../versions/<dir>/<n>   a relative symlink; certs/ is what
+//!                                   anvil_tls::CertStore::load reads
 //! ```
 //!
-//! A write stages every file as a dot-file in the target directory and fsyncs it, hard
-//! links the current pair to `.*.old`, then renames key, chain and meta (in that order)
-//! into place and fsyncs the directory. The only window where chain and key disagree is
-//! between the key rename and the chain rename. `open` closes it after a crash: a `.old`
-//! pair beside a mismatched current pair is put back.
+//! A write puts key, chain and meta (last) into a new numbered version directory, fsyncs
+//! them, then renames a temporary symlink over `certs/<dir>`. That one rename is the whole
+//! swap, so a reader sees the old pair or the new pair and a crash leaves one of them. The
+//! previous version is kept; older ones are pruned.
 
 use crate::Challenge;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
 const META: &str = "meta.toml";
-const ACCOUNT: &str = "account.json";
+const LINK_TMP: &str = ".link.tmp";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -41,16 +38,20 @@ pub enum StoreError {
     #[error("{} is not a directory", .0.display())]
     NotDirectory(PathBuf),
     #[error(
-        "{} has mode {mode:04o}; group and other must have no access (chmod 700)",
+        "{} has mode {mode:04o}; group and other must have no access (chmod 700 or 600)",
         path.display()
     )]
     OpenPermissions { path: PathBuf, mode: u32 },
     #[error("{0:?} is not a usable certificate directory name")]
     BadName(String),
+    /// `certs/<dir>` exists and is not a link this store made.
+    #[error("certs/{0} exists and is not managed by anvil")]
+    NotManaged(String),
     #[error("meta.toml for {name}: {reason}")]
     Meta { name: String, reason: String },
-    /// A failure injected by `fail_rename_for_test`.
-    #[error("injected rename failure")]
+    /// A failure injected by `crash_at_for_test`.
+    #[cfg(feature = "test-hooks")]
+    #[error("injected failure")]
     Injected,
 }
 
@@ -113,17 +114,20 @@ mod ari_window {
     }
 }
 
-/// A rename failure to inject: fail the `at`th rename of the next `write_cert`; with
-/// `crash` set, leave everything exactly as a kill would (no cleanup, no recovery).
-#[derive(Clone, Copy)]
-struct Injection {
-    at: usize,
-    crash: bool,
+/// Where `write_cert` stops, as if the process were killed there.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// The new version is written and fsynced; the link has not been swapped.
+    BeforeSwap,
+    /// The link is swapped; nothing was pruned.
+    AfterSwap,
 }
 
 pub struct ManagedStore {
     root: PathBuf,
-    inject: Mutex<Option<Injection>>,
+    #[cfg(feature = "test-hooks")]
+    crash: std::sync::Mutex<Option<CrashPoint>>,
 }
 
 impl std::fmt::Debug for ManagedStore {
@@ -134,9 +138,10 @@ impl std::fmt::Debug for ManagedStore {
     }
 }
 
-fn check_private_dir(path: &Path) -> Result<(), StoreError> {
+/// The mode of an existing directory or secret file must leave group and other out.
+fn check_private(path: &Path, want_dir: bool) -> Result<(), StoreError> {
     let meta = std::fs::metadata(path).map_err(io_err(path))?;
-    if !meta.is_dir() {
+    if want_dir && !meta.is_dir() {
         return Err(StoreError::NotDirectory(path.to_path_buf()));
     }
     let mode = meta.permissions().mode() & 0o777;
@@ -147,6 +152,10 @@ fn check_private_dir(path: &Path) -> Result<(), StoreError> {
         });
     }
     Ok(())
+}
+
+pub(crate) fn check_private_file(path: &Path) -> Result<(), StoreError> {
+    check_private(path, false)
 }
 
 fn create_private_dir(path: &Path) -> Result<(), StoreError> {
@@ -167,70 +176,18 @@ fn fsync_dir(dir: &Path) -> Result<(), StoreError> {
         .map_err(io_err(dir))
 }
 
-/// Create a fresh dot-file at `dir/.<name>.tmp` with `mode` from the start, write, fsync.
-fn stage(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<PathBuf, StoreError> {
-    let path = dir.join(format!(".{name}.tmp"));
-    let _ = std::fs::remove_file(&path);
+/// Create `path` (which must not exist) with `mode` from the start, write, fsync.
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let write = || -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(&path)?;
+            .open(path)?;
         f.write_all(bytes)?;
         f.sync_all()
     };
-    write().map_err(io_err(&path))?;
-    Ok(path)
-}
-
-fn old_name(name: &str) -> String {
-    format!(".{name}.old")
-}
-
-fn leftovers() -> [String; 5] {
-    [
-        format!(".{FULLCHAIN}.tmp"),
-        format!(".{PRIVKEY}.tmp"),
-        format!(".{META}.tmp"),
-        old_name(FULLCHAIN),
-        old_name(PRIVKEY),
-    ]
-}
-
-/// The chain's leaf and the key belong together.
-fn pair_matches(dir: &Path) -> bool {
-    let chain: Result<Vec<CertificateDer<'static>>, _> =
-        CertificateDer::pem_file_iter(dir.join(FULLCHAIN))
-            .and_then(|it| it.collect::<Result<Vec<_>, _>>());
-    let Ok(chain) = chain else { return false };
-    let Ok(key) = PrivateKeyDer::from_pem_file(dir.join(PRIVKEY)) else {
-        return false;
-    };
-    let Ok(signer) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key) else {
-        return false;
-    };
-    CertifiedKey::new(chain, signer).keys_match().is_ok()
-}
-
-/// Settle a directory after an interrupted write: put the old pair back if the current
-/// one is mismatched, then remove every temp and backup.
-fn recover_dir(dir: &Path) -> Result<(), StoreError> {
-    let old_chain = dir.join(old_name(FULLCHAIN));
-    let old_key = dir.join(old_name(PRIVKEY));
-    if old_chain.exists() && old_key.exists() && !pair_matches(dir) {
-        // Key first, as the write did: the pair is whole again after the second rename.
-        std::fs::rename(&old_key, dir.join(PRIVKEY)).map_err(io_err(&old_key))?;
-        std::fs::rename(&old_chain, dir.join(FULLCHAIN)).map_err(io_err(&old_chain))?;
-    }
-    for name in leftovers() {
-        match std::fs::remove_file(dir.join(&name)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(&dir.join(&name))(e)),
-        }
-    }
-    fsync_dir(dir)
+    write().map_err(io_err(path))
 }
 
 fn check_name(name: &str) -> Result<(), StoreError> {
@@ -241,29 +198,50 @@ fn check_name(name: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The numbered version directories under `versions/<dir>`.
+fn version_numbers(vdir: &Path) -> Result<Vec<u64>, StoreError> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(vdir).map_err(io_err(vdir))? {
+        let entry = entry.map_err(io_err(vdir))?;
+        if let Some(n) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// The file name (`<sha256 of the CA directory URL, hex>.json`) of the account for
+/// `directory_url`. One trailing slash is ignored. `Meta::account` records this name.
+pub fn account_file_name(directory_url: &str) -> String {
+    let url = directory_url.strip_suffix('/').unwrap_or(directory_url);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, url.as_bytes());
+    let mut name = String::with_capacity(70);
+    for b in digest.as_ref() {
+        name.push_str(&format!("{b:02x}"));
+    }
+    name.push_str(".json");
+    name
+}
+
 impl ManagedStore {
     /// Open (creating mode 700 if absent) the store at `dir`. An existing directory that
-    /// group or other can access is refused, not repaired. Interrupted writes are settled.
+    /// group or other can access is refused, not repaired.
     pub fn open(dir: &Path) -> Result<ManagedStore, StoreError> {
         create_private_dir(dir)?;
-        check_private_dir(dir)?;
-        let certs = dir.join("certs");
-        create_private_dir(&certs)?;
-        check_private_dir(&certs)?;
-        let read = || std::fs::read_dir(&certs).map_err(io_err(&certs));
-        for entry in read()? {
-            let path = entry.map_err(io_err(&certs))?.path();
-            if path.is_dir()
-                && !path
-                    .file_name()
-                    .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
-            {
-                recover_dir(&path)?;
-            }
+        check_private(dir, true)?;
+        for sub in ["certs", "versions", "accounts"] {
+            let path = dir.join(sub);
+            create_private_dir(&path)?;
+            check_private(&path, true)?;
         }
         Ok(ManagedStore {
             root: dir.to_path_buf(),
-            inject: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            crash: std::sync::Mutex::new(None),
         })
     }
 
@@ -271,30 +249,46 @@ impl ManagedStore {
         &self.root
     }
 
+    /// What the live resolver loads.
     pub fn certs_dir(&self) -> PathBuf {
         self.root.join("certs")
     }
 
-    pub fn account_path(&self) -> PathBuf {
-        self.root.join(ACCOUNT)
+    pub fn account_path(&self, directory_url: &str) -> PathBuf {
+        self.root
+            .join("accounts")
+            .join(account_file_name(directory_url))
     }
 
-    /// Test hook: fail the `nth` (1-based) rename of the next `write_cert`. The renames
-    /// are key, chain, meta. With `crash`, nothing is cleaned up, as if the process died.
-    #[doc(hidden)]
-    pub fn fail_rename_for_test(&self, nth: usize, crash: bool) {
-        *self.inject.lock().unwrap() = Some(Injection { at: nth, crash });
+    /// Test hook: make the next `write_cert` stop at `point`, leaving the disk as a kill
+    /// there would.
+    #[cfg(feature = "test-hooks")]
+    pub fn crash_at_for_test(&self, point: CrashPoint) {
+        *self.crash.lock().unwrap() = Some(point);
     }
 
-    /// Write `<store>/account.json`, mode 600, atomically.
-    pub fn write_account(&self, json: &Zeroizing<Vec<u8>>) -> Result<(), StoreError> {
-        let tmp = stage(&self.root, ACCOUNT, json, 0o600)?;
-        let dest = self.account_path();
+    #[cfg(feature = "test-hooks")]
+    fn crashes_at(&self, point: CrashPoint) -> bool {
+        *self.crash.lock().unwrap() == Some(point)
+    }
+
+    /// Write the account for `directory_url`, mode 600, atomically.
+    pub fn write_account(
+        &self,
+        directory_url: &str,
+        json: &Zeroizing<Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        let dest = self.account_path(directory_url);
+        let dir = dest.parent().expect("account files live in accounts/");
+        let tmp = dir.join(".account.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        write_new(&tmp, json, 0o600)?;
         std::fs::rename(&tmp, &dest).map_err(io_err(&dest))?;
-        fsync_dir(&self.root)
+        fsync_dir(dir)
     }
 
-    /// Write a certificate directory: chain, key (mode 600) and `meta.toml`, last.
+    /// Write a certificate: a new version directory (key mode 600, chain, `meta.toml` last),
+    /// then one atomic swap of `certs/<dir_name>`.
     pub fn write_cert(
         &self,
         dir_name: &str,
@@ -303,59 +297,68 @@ impl ManagedStore {
         meta: &Meta,
     ) -> Result<(), StoreError> {
         check_name(dir_name)?;
-        let dir = self.certs_dir().join(dir_name);
-        create_private_dir(&dir)?;
-        recover_dir(&dir)?;
         let meta_toml = toml::to_string_pretty(meta).map_err(|e| StoreError::Meta {
             name: dir_name.to_string(),
             reason: e.to_string(),
         })?;
-        let injection = self.inject.lock().unwrap().take();
-        match self.swap_in(&dir, chain_pem, key_pem, &meta_toml, injection) {
-            Err(StoreError::Injected) if injection.is_some_and(|i| i.crash) => {
-                Err(StoreError::Injected)
-            }
-            Err(e) => {
-                // Not a crash: settle the directory now. A failure here is secondary.
-                let _ = recover_dir(&dir);
-                Err(e)
-            }
-            Ok(()) => Ok(()),
-        }
-    }
+        let certs = self.certs_dir();
+        let link = certs.join(dir_name);
+        let vdir = self.root.join("versions").join(dir_name);
+        create_private_dir(&vdir)?;
 
-    fn swap_in(
-        &self,
-        dir: &Path,
-        chain_pem: &str,
-        key_pem: &Zeroizing<String>,
-        meta_toml: &str,
-        injection: Option<Injection>,
-    ) -> Result<(), StoreError> {
-        let chain_tmp = stage(dir, FULLCHAIN, chain_pem.as_bytes(), 0o644)?;
-        let key_tmp = stage(dir, PRIVKEY, key_pem.as_bytes(), 0o600)?;
-        let meta_tmp = stage(dir, META, meta_toml.as_bytes(), 0o644)?;
-        fsync_dir(dir)?;
-        for name in [FULLCHAIN, PRIVKEY] {
-            let current = dir.join(name);
-            if current.exists() {
-                let old = dir.join(old_name(name));
-                std::fs::hard_link(&current, &old).map_err(io_err(&old))?;
+        // The version the link points at now, if any. A real directory is not ours.
+        let previous = match std::fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&link)
+                .map_err(io_err(&link))?
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<u64>().ok()),
+            Ok(_) => return Err(StoreError::NotManaged(dir_name.to_string())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_err(&link)(e)),
+        };
+
+        let n = version_numbers(&vdir)?.into_iter().max().unwrap_or(0) + 1;
+        let version = vdir.join(n.to_string());
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&version)
+            .map_err(io_err(&version))?;
+        write_new(&version.join(PRIVKEY), key_pem.as_bytes(), 0o600)?;
+        write_new(&version.join(FULLCHAIN), chain_pem.as_bytes(), 0o644)?;
+        write_new(&version.join(META), meta_toml.as_bytes(), 0o644)?;
+        fsync_dir(&version)?;
+        fsync_dir(&vdir)?;
+
+        #[cfg(feature = "test-hooks")]
+        if self.crashes_at(CrashPoint::BeforeSwap) {
+            return Err(StoreError::Injected);
+        }
+
+        let tmp = vdir.join(LINK_TMP);
+        let _ = std::fs::remove_file(&tmp);
+        let target = Path::new("..")
+            .join("versions")
+            .join(dir_name)
+            .join(n.to_string());
+        std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
+        std::fs::rename(&tmp, &link).map_err(io_err(&link))?;
+        fsync_dir(&certs)?;
+
+        #[cfg(feature = "test-hooks")]
+        if self.crashes_at(CrashPoint::AfterSwap) {
+            return Err(StoreError::Injected);
+        }
+
+        // Keep the new version and the one it replaced; drop the rest, including versions
+        // a killed write left behind.
+        for old in version_numbers(&vdir)? {
+            if old != n && Some(old) != previous {
+                let doomed = vdir.join(old.to_string());
+                std::fs::remove_dir_all(&doomed).map_err(io_err(&doomed))?;
             }
         }
-        let renames = [(key_tmp, PRIVKEY), (chain_tmp, FULLCHAIN), (meta_tmp, META)];
-        for (n, (from, name)) in renames.into_iter().enumerate() {
-            let renames = n + 1;
-            if injection.is_some_and(|i| i.at == renames) {
-                return Err(StoreError::Injected);
-            }
-            let to = dir.join(name);
-            std::fs::rename(&from, &to).map_err(io_err(&to))?;
-        }
-        for name in [old_name(FULLCHAIN), old_name(PRIVKEY)] {
-            let _ = std::fs::remove_file(dir.join(name));
-        }
-        fsync_dir(dir)
+        fsync_dir(&vdir)
     }
 
     /// The certificate's metadata, or `None` when the directory has no `meta.toml`

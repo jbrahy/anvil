@@ -24,10 +24,10 @@ pub enum AcmeError {
     Timeout,
     /// A malformed or unsupported exchange, or a cryptographic failure.
     Protocol(&'static str),
-    /// `account.json` belongs to a different CA directory than the one asked for.
-    AccountDirectory,
-    /// `account.json` exists but cannot be used.
+    /// The account file exists but cannot be used.
     Credentials(&'static str),
+    /// The account file could not be read.
+    AccountIo(std::io::ErrorKind),
     Roots(String),
     Certificate(&'static str),
     Store(StoreError),
@@ -76,10 +76,7 @@ impl fmt::Display for AcmeError {
             AcmeError::Transport(m) => write!(f, "ACME request failed: {m}"),
             AcmeError::Timeout => write!(f, "timed out waiting for the CA"),
             AcmeError::Protocol(m) => write!(f, "ACME protocol error: {m}"),
-            AcmeError::AccountDirectory => write!(
-                f,
-                "the stored ACME account belongs to a different CA directory"
-            ),
+            AcmeError::AccountIo(k) => write!(f, "ACME account file: {k}"),
             AcmeError::Credentials(m) => write!(f, "ACME account file: {m}"),
             AcmeError::Roots(m) => write!(f, "trust roots: {m}"),
             AcmeError::Certificate(m) => write!(f, "issued certificate: {m}"),

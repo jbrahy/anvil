@@ -32,6 +32,8 @@ pub struct TestResponder {
     state: Arc<Mutex<State>>,
     /// When set, HTTP-01 answers are corrupted so the CA's validation fails.
     sabotage: bool,
+    /// Notified after every HTTP-01 put.
+    put_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl std::fmt::Debug for ResolverImpl {
@@ -58,6 +60,14 @@ impl TestResponder {
     pub fn sabotaged() -> Self {
         Self {
             sabotage: true,
+            ..Self::default()
+        }
+    }
+
+    /// A responder that notifies `signal` each time an HTTP-01 challenge is put.
+    pub fn with_put_signal(signal: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            put_signal: Some(signal),
             ..Self::default()
         }
     }
@@ -158,6 +168,9 @@ impl Challenges for TestResponder {
             key_auth.to_string()
         };
         s.http.insert(token.to_string(), served);
+        if let Some(n) = &self.put_signal {
+            n.notify_one();
+        }
     }
 
     fn tls_alpn01_put(&self, name: &str, digest: [u8; 32]) {

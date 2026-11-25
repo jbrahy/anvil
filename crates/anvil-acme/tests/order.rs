@@ -61,11 +61,12 @@ async fn account(p: &Pebble, dir: &std::path::Path) -> anvil_acme::Account {
 }
 
 /// Regression caught: a new ACME account is registered on every start (rate limits, lost
-/// order history), or an `account.json` for another CA is silently reused, sending a
-/// staging or test call to the stored production CA.
+/// order history), one CA's account is used for another (a staging call sent to the stored
+/// production CA), or an account file other users can read is accepted.
 #[tokio::test]
 async fn account_created_once_and_reloaded() {
     let p = Pebble::start();
+    let other = Pebble::start();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("store");
     let store = ManagedStore::open(&root).unwrap();
@@ -73,10 +74,15 @@ async fn account_created_once_and_reloaded() {
     let first = load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
         .await
         .unwrap();
-    let path = root.join("account.json");
+    let path = store.account_path(&p.directory_url);
+    assert_eq!(path.parent().unwrap(), root.join("accounts"));
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+    assert_eq!(
+        first.file_name(),
+        path.file_name().unwrap().to_str().unwrap()
     );
     let saved = std::fs::read(&path).unwrap();
 
@@ -87,14 +93,46 @@ async fn account_created_once_and_reloaded() {
     assert_eq!(
         std::fs::read(&path).unwrap(),
         saved,
-        "account.json was rewritten"
+        "the account file was rewritten"
     );
 
-    let other = load_or_create(&store, "https://localhost:9/dir", EMAIL, &p.api_roots())
+    // Another CA directory gets its own account and its own file.
+    let third = load_or_create(&store, &other.directory_url, EMAIL, &other.api_roots())
+        .await
+        .unwrap();
+    assert_ne!(third.file_name(), first.file_name());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(std::fs::read_dir(root.join("accounts")).unwrap().count(), 2);
+    // A trailing slash names the same file.
+    assert_eq!(
+        store.account_path(&format!("{}/", p.directory_url)),
+        store.account_path(&p.directory_url)
+    );
+
+    // A file group or other can read is refused, not used.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
         .await
         .unwrap_err();
-    assert!(matches!(other, AcmeError::AccountDirectory), "{other}");
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert!(matches!(err, AcmeError::Store(_)), "{err}");
+}
+
+/// Regression caught: a read error on the account file is reported as "not found" or with
+/// its kind dropped, so a permissions problem looks like a corrupt file.
+#[tokio::test]
+async fn account_io_error_keeps_its_kind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ManagedStore::open(&tmp.path().join("store")).unwrap();
+    let url = "https://localhost:9/dir";
+    // A directory where the file should be: reading it fails, and it is not "not found".
+    std::fs::create_dir(store.account_path(url)).unwrap();
+    let err = load_or_create(&store, url, EMAIL, &RootCertStore::empty())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AcmeError::AccountIo(k) if k != std::io::ErrorKind::NotFound),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -194,7 +232,12 @@ async fn secrets_not_in_errors() {
     assert_eq!(responder.outstanding(), 0);
 
     // The account key as stored, and its pieces.
-    let account_json = std::fs::read_to_string(root.join("account.json")).unwrap();
+    let account_json = std::fs::read_to_string(
+        ManagedStore::open(&root)
+            .unwrap()
+            .account_path(&p.directory_url),
+    )
+    .unwrap();
     let creds: serde_json::Value = serde_json::from_str(&account_json).unwrap();
     let key_b64 = creds["key_pkcs8"].as_str().expect("stored key").to_string();
 
@@ -247,4 +290,36 @@ fn issued_debug_hides_the_key() {
     for t in [format!("{issued:?}"), format!("{issued:#?}")] {
         assert!(!t.contains("SECRET") && !t.contains("PRIVATE"), "{t}");
     }
+}
+
+/// Regression caught: cancelling an order (the future dropped, as on shutdown or a timeout)
+/// leaves its challenge being answered, because cleanup ran only on return.
+#[tokio::test]
+async fn cancelled_order_removes_its_challenge() {
+    let mut p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let acct = account(&p, &tmp.path().join("store")).await;
+    let put = std::sync::Arc::new(tokio::sync::Notify::new());
+    let responder = TestResponder::with_put_signal(put.clone());
+    let _server = responder.serve_http(p.take_http_listener());
+
+    let n = names(&["cancel.example"]);
+    tokio::select! {
+        _ = issue(&acct, &n, Challenge::Http01, &responder) => panic!("the order finished before it was cancelled"),
+        _ = put.notified() => {}
+    }
+    // The order future is dropped here, mid-order, right after the put.
+    let log = responder.log();
+    let token = log
+        .iter()
+        .find_map(|e| match e {
+            Event::PutHttp { token, .. } => Some(token.clone()),
+            _ => None,
+        })
+        .expect("a challenge was put");
+    assert!(
+        log.contains(&Event::Remove(token)),
+        "challenge left behind: {log:?}"
+    );
+    assert_eq!(responder.outstanding(), 0);
 }

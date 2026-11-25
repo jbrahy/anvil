@@ -102,9 +102,12 @@ dependencies = [
 name = "anvil-acme"
 version = "0.1.0"
 dependencies = [
+ "anvil-acme",
  "anvil-tls",
+ "aws-lc-rs",
  "bytes",
  "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "instant-acme",

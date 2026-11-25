@@ -73,7 +73,11 @@ impl CertStore {
                 .unwrap_or_default();
             // metadata() follows symlinks, so certbot-style link layouts load.
             let loaded = match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => load_entry(&path, &name),
+                // Resolve links once: every file is then read from the same directory, so a
+                // link swapped mid-load (a renewal) cannot pair a new chain with an old key.
+                Ok(m) if m.is_dir() => std::fs::canonicalize(&path)
+                    .map_err(|e| format!("cannot be resolved: {e}"))
+                    .and_then(|real| load_entry(&real, &name)),
                 Ok(_) => Err("not a directory".to_string()),
                 Err(e) => Err(format!("cannot be read: {e}")),
             };

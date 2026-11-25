@@ -103,11 +103,29 @@ pub async fn issue(
     let key_pem = Zeroizing::new(order.finalize().await?);
     let chain_pem = order.poll_certificate(&retry).await?;
     let info = cert_info(&chain_pem)?;
+    check_names(&info.names, names)?;
     Ok(Issued {
         chain_pem,
         key_pem,
         not_after: info.not_after,
     })
+}
+
+/// The leaf must cover exactly the names that were ordered, no more and no fewer.
+fn check_names(issued: &[String], requested: &[String]) -> Result<(), AcmeError> {
+    let norm = |names: &[String]| {
+        let mut v: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if norm(issued) == norm(requested) {
+        Ok(())
+    } else {
+        Err(AcmeError::Certificate(
+            "the issued names differ from the requested names",
+        ))
+    }
 }
 
 /// Why an order went invalid: the problem type on the first failed challenge.
@@ -125,4 +143,33 @@ async fn invalid_reason(order: &mut instant_acme::Order) -> AcmeError {
         }
     }
     AcmeError::OrderInvalid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf_names(names: &[&str]) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let ck = rcgen::generate_simple_self_signed(names).unwrap();
+        cert_info(&ck.cert.pem()).unwrap().names
+    }
+
+    fn v(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Regression caught: a CA (or a bug) hands back a certificate for other names than
+    /// ordered, and it is installed and served as if it covered the order.
+    #[test]
+    fn issued_names_must_equal_requested() {
+        let issued = leaf_names(&["a.example", "b.example"]);
+        assert!(check_names(&issued, &v(&["B.example", "a.example"])).is_ok());
+        assert!(
+            check_names(&issued, &v(&["a.example"])).is_err(),
+            "extra name"
+        );
+        assert!(check_names(&issued, &v(&["a.example", "b.example", "c.example"])).is_err());
+        assert!(check_names(&leaf_names(&["a.example"]), &v(&["x.example"])).is_err());
+    }
 }

@@ -2,7 +2,7 @@
 //! would run (`ManagedStore::open`, then the live resolver's `CertStore::load`).
 
 use anvil_acme::Challenge;
-use anvil_acme::store::{ManagedStore, Meta, StoreError};
+use anvil_acme::store::{CrashPoint, ManagedStore, Meta, StoreError};
 use anvil_tls::CertStore;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -39,14 +39,6 @@ fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
-fn dot_files(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with('.'))
-        .collect()
-}
-
 fn load_ok(store_root: &Path, name: &str) -> std::sync::Arc<anvil_tls::CertEntry> {
     let (loaded, errors) = CertStore::load(&store_root.join("certs"), None).unwrap();
     assert!(errors.is_empty(), "load errors: {errors:?}");
@@ -68,32 +60,37 @@ fn write_then_live_load_reads_it() {
         .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
         .unwrap();
 
-    let dir = root.join("certs/a.example");
     assert_eq!(mode(&root), 0o700);
-    assert_eq!(mode(&dir.join("privkey.pem")), 0o600);
+    for sub in ["certs", "versions", "accounts"] {
+        assert_eq!(mode(&root.join(sub)), 0o700, "{sub}");
+    }
+    let link = root.join("certs/a.example");
     assert_eq!(
-        std::fs::read_to_string(dir.join("fullchain.pem")).unwrap(),
-        chain
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../versions/a.example/1"),
+        "a relative link"
     );
-    assert!(
-        dot_files(&dir).is_empty(),
-        "stray files: {:?}",
-        dot_files(&dir)
+    let version = root.join("versions/a.example/1");
+    assert_eq!(mode(&version.join("privkey.pem")), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain
     );
     let m = store.read_meta("a.example").unwrap().unwrap();
     assert_eq!(m.names, ["a.example"]);
-    assert_eq!(m.account, "acct-1");
     assert!(store.read_meta("missing.example").unwrap().is_none());
     assert_eq!(load_ok(&root, "a.example").dns_names, ["a.example"]);
 }
 
-/// Regression caught: a kill or failure partway through a write leaves a new chain beside
-/// an old key (or a half-written file), so the restart cannot load the name and the site
-/// goes dark. Every rename position (key, chain, meta) is cut and the restart is judged
-/// by `CertStore::load`.
+/// Regression caught: a crash before the swap leaves anything but the old certificate
+/// served, or a crash after it leaves the new certificate without its own meta.toml. Each
+/// crash point is cut and the restart is judged by `CertStore::load`.
 #[test]
 fn atomic_store_write() {
-    for (cut, new_cert_is_live) in [(1, false), (2, false), (3, true)] {
+    for (point, new_is_live) in [
+        (CrashPoint::BeforeSwap, false),
+        (CrashPoint::AfterSwap, true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("store");
         let store = ManagedStore::open(&root).unwrap();
@@ -103,7 +100,7 @@ fn atomic_store_write() {
             .unwrap();
 
         let (chain2, key2) = pair("a.example");
-        store.fail_rename_for_test(cut, true);
+        store.crash_at_for_test(point);
         let err = store
             .write_cert(
                 "a.example",
@@ -112,71 +109,165 @@ fn atomic_store_write() {
                 &meta(&["a.example", "b.example"]),
             )
             .unwrap_err();
-        assert!(matches!(err, StoreError::Injected), "cut {cut}: {err}");
+        assert!(matches!(err, StoreError::Injected), "{point:?}: {err}");
         drop(store);
 
         // The restart.
-        let _store = ManagedStore::open(&root).unwrap();
+        let store = ManagedStore::open(&root).unwrap();
         let live = load_ok(&root, "a.example");
         let on_disk = std::fs::read_to_string(root.join("certs/a.example/fullchain.pem")).unwrap();
-        let want = if new_cert_is_live { &chain2 } else { &chain1 };
-        assert_eq!(&on_disk, want, "cut {cut}: wrong certificate live");
+        let (want, names): (&String, &[&str]) = if new_is_live {
+            (&chain2, &["a.example", "b.example"])
+        } else {
+            (&chain1, &["a.example"])
+        };
+        assert_eq!(&on_disk, want, "{point:?}: wrong certificate live");
         assert_eq!(live.dns_names, ["a.example"]);
         assert_eq!(mode(&root.join("certs/a.example/privkey.pem")), 0o600);
-        assert!(
-            dot_files(&root.join("certs/a.example")).is_empty(),
-            "cut {cut}: leftovers {:?}",
-            dot_files(&root.join("certs/a.example"))
+        assert_eq!(
+            store.read_meta("a.example").unwrap().unwrap().names,
+            names,
+            "{point:?}"
         );
     }
 }
 
-/// Regression caught: a failed write (not a crash) leaves temp files or the half-swapped
-/// pair behind, or leftovers from a killed run make the next write fail.
+/// Regression caught: a crash during the very first write leaves a half-made certificate
+/// that the loader reports as an error or serves.
 #[test]
-fn failed_write_cleans_up_and_next_write_succeeds() {
+fn first_ever_write_crash_leaves_nothing_live() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("store");
     let store = ManagedStore::open(&root).unwrap();
-    let (chain1, key1) = pair("a.example");
+    let (chain, key) = pair("a.example");
+    store.crash_at_for_test(CrashPoint::BeforeSwap);
     store
-        .write_cert("a.example", &chain1, &key1, &meta(&["a.example"]))
-        .unwrap();
-    let dir = root.join("certs/a.example");
-
-    let (chain2, key2) = pair("a.example");
-    store.fail_rename_for_test(2, false);
-    store
-        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
         .unwrap_err();
-    assert!(
-        dot_files(&dir).is_empty(),
-        "leftovers {:?}",
-        dot_files(&dir)
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("fullchain.pem")).unwrap(),
-        chain1
-    );
-    load_ok(&root, "a.example");
+    drop(store);
 
-    // A killed run leaves temp files and backups behind; the next write still works.
-    std::fs::write(dir.join(".fullchain.pem.tmp"), "junk").unwrap();
-    std::fs::write(dir.join(".privkey.pem.tmp"), "junk").unwrap();
-    std::fs::write(dir.join(".meta.toml.tmp"), "junk").unwrap();
+    let store = ManagedStore::open(&root).unwrap();
+    let (loaded, errors) = CertStore::load(&root.join("certs"), None).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(loaded.entries().is_empty());
+    assert!(store.read_meta("a.example").unwrap().is_none());
+    // The next write works, and the orphaned version is gone afterwards.
     store
-        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dir.join("fullchain.pem")).unwrap(),
-        chain2
-    );
-    assert!(
-        dot_files(&dir).is_empty(),
-        "leftovers {:?}",
-        dot_files(&dir)
-    );
     load_ok(&root, "a.example");
+    assert_eq!(versions(&root, "a.example"), [2]);
+}
+
+fn versions(root: &Path, dir: &str) -> Vec<u64> {
+    let mut v: Vec<u64> = std::fs::read_dir(root.join("versions").join(dir))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Regression caught: versions pile up forever (every renewal keeps a private key on
+/// disk), or pruning removes the version still being served.
+#[test]
+fn old_versions_are_pruned_keeping_the_previous() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    for i in 1..=5u64 {
+        let (chain, key) = pair("a.example");
+        store
+            .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+            .unwrap();
+        let want: Vec<u64> = if i == 1 { vec![1] } else { vec![i - 1, i] };
+        assert_eq!(versions(&root, "a.example"), want);
+        assert_eq!(
+            std::fs::read_link(root.join("certs/a.example")).unwrap(),
+            Path::new(&format!("../versions/a.example/{i}"))
+        );
+        load_ok(&root, "a.example");
+    }
+}
+
+/// A leftover temp link from a killed run does not block the next write.
+#[test]
+fn leftover_temp_link_does_not_block_a_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain, key) = pair("a.example");
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("versions/a.example/.link.tmp")).unwrap();
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+    load_ok(&root, "a.example");
+}
+
+/// A real directory at certs/<dir> (an imported or hand-made certificate) is not ours to
+/// replace.
+#[test]
+fn an_unmanaged_directory_is_not_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    std::fs::create_dir(root.join("certs/a.example")).unwrap();
+    let (chain, key) = pair("a.example");
+    let err = store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotManaged(_)), "{err}");
+}
+
+/// Regression caught: the swap is not one atomic step (files replaced one by one), so a
+/// reader loading while a renewal lands sees a new chain beside the old key. A reader
+/// loops over `CertStore::load` while the writer swaps many times.
+#[test]
+fn live_load_never_sees_a_mismatched_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain, key) = pair("a.example");
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let (stop, certs) = (stop.clone(), root.join("certs"));
+        std::thread::spawn(move || {
+            let (mut loads, mut bad) = (0u32, Vec::new());
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (loaded, errors) = CertStore::load(&certs, None).unwrap();
+                loads += 1;
+                for e in errors {
+                    bad.push(format!("{e:?}"));
+                }
+                if loaded.entries().is_empty() {
+                    bad.push("a.example vanished".into());
+                }
+            }
+            (loads, bad)
+        })
+    };
+    for _ in 0..150 {
+        let (chain, key) = pair("a.example");
+        store
+            .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+            .unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (loads, bad) = reader.join().unwrap();
+    assert!(loads > 20, "reader barely ran: {loads} loads");
+    assert!(
+        bad.is_empty(),
+        "{} bad loads of {loads}: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(3)]
+    );
 }
 
 /// Regression caught: a directory name from a name list escapes the store (`..`, a slash)
@@ -214,7 +305,5 @@ fn store_refuses_open_permissions() {
     let ok = tmp.path().join("fresh/nested");
     let _store = ManagedStore::open(&ok).unwrap();
     assert_eq!(mode(&ok), 0o700);
-    assert_eq!(mode(&ok.join("certs")), 0o700);
-    // Reopening a store it created is fine.
     ManagedStore::open(&ok).unwrap();
 }
