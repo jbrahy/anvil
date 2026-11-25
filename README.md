@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01 and TLS-ALPN-01 (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). DNS-01 and wildcard certificates, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -364,7 +364,7 @@ Requirements and behavior:
 - A broken non-default certificate directory is skipped with a warning. An unusable configured default prevents startup and aborts reload.
 - The TLS handshake is bounded by `header_timeout`.
 - ALPN offers HTTP/2 and HTTP/1.1. Cleartext listeners serve HTTP/1 only.
-- TLS uses rustls with TLS 1.2 and 1.3. Certificates are loaded from disk; `auto` does **not** mean automatic ACME issuance.
+- TLS uses rustls with TLS 1.2 and 1.3. Certificates are loaded from disk; `auto` means automatic ACME issuance only when an `[acme]` section is present (see [`docs/running.md`](docs/running.md#automatic-certificates)), and otherwise serves the certificates in `cert_dir`.
 
 For a complete local HTTPS example, including a throwaway certificate and curl commands, see [`docs/running.md`](docs/running.md#https-demo). Never commit private keys.
 
@@ -634,7 +634,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
-- Automatic certificate issuance or renewal through ACME.
+- DNS-01 and wildcard certificates (plan 2b). HTTP-01 and TLS-ALPN-01 issuance is implemented but has not been run against a real CA.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
 - Stick-table rate limiting, Prometheus metrics, and an admin API.
 - WebSocket or generic HTTP upgrade tunneling.

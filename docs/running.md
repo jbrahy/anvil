@@ -102,6 +102,231 @@ target="$scratch"
 case "$target" in /tmp/anvil-https-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
 
+## Automatic certificates
+
+With an `[acme]` section anvil orders, installs and renews its own certificates from an ACME CA
+(Let's Encrypt by default). Without one nothing is ordered and `tls = "auto"` serves what is in
+`[tls] cert_dir`, as before (see "Shadow-run mode" below). A local walkthrough against Pebble is
+in [`acme-demo.md`](acme-demo.md).
+
+Plan 2a covers names that can be proven over HTTP: HTTP-01 and TLS-ALPN-01. Wildcards and DNS-01
+are plan 2b (see "What plan 2b adds").
+
+### Which names get certificates
+
+Anvil derives the names offline, from the compiled config. `anvil validate` and a reload never
+touch the network. For every listener with `tls = "auto"`, it reads the `host` matchers of the
+listener's own rules:
+
+| Host matcher | Certificate |
+|---|---|
+| `host = "shop.example.com"` | that name |
+| `host = "@list"` | every name in the list file |
+| `host = { map = "m" }` | every key of the map file |
+| `host = { suffix = ".example.com" }` | `*.example.com`; needs DNS-01, so it is reported as "cannot be issued" in 2a. It covers one label only. |
+
+A suffix without a leading dot (`suffix = "example.com"`) also names the apex, so it reports both
+`example.com` and `*.example.com` as needing DNS-01 (unless `example.com` is also an exact name,
+which is issued). A map whose keys are suffixes reports a wildcard per key under the same rules.
+
+What does not count:
+
+- Only listener rules count. A site's own matchers do not.
+- Only listeners with `tls = "auto"` count. Cleartext listeners earn nothing.
+- Only positive positions count: a rule's own `match`, and inside `all` and `any`. A host inside
+  `not` never earns a certificate.
+- A rule whose actions are all `deny` does not earn one. `respond`, `redirect`, `proxy` and the rest do.
+- Rules with no `host` matcher contribute nothing.
+- IP literals (`192.0.2.1`, `[::1]`), names containing `_`, and names with no dot are skipped and
+  reported as "cannot be issued" with the reason.
+- With no usable challenge (see below) every exact name is reported as "no listener on http_port
+  or tls_port".
+
+Each name gets its own certificate, so one failing name never blocks the others. The store
+directory is named for the name (a `*.` would be written `_wildcard.`). `anvil validate` prints a
+`certificates: N names in M certificates, K cannot be issued` line when `[acme]` is present, and
+`anvil validate -v` lists each name with its challenges or its reason. `anvil explain` prints
+`certificate:` with the store directory (`managed`), `(served from store)` or `none`.
+
+Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
+served from the store.
+
+### How a name is proven
+
+Per certificate, in this order, skipping any that does not apply:
+
+1. **TLS-ALPN-01**, when a `tls = "auto"` listener binds `[acme] tls_port` (443 by default).
+2. **HTTP-01**, when a cleartext listener binds `[acme] http_port` (80 by default). Anvil answers
+   `GET` and `HEAD` of `/.well-known/acme-challenge/<token>` itself, before any rule, but only for
+   a token it has pending. Any other request takes the normal route. Tokens are never logged.
+
+When no challenge applies, the name is reported as "cannot be issued" and the rest proceed.
+
+When a challenge fails, the next one is tried at once, in the same round. A failure that says the
+CA (or the way to it) is not taking orders ends the round instead, because another challenge would
+fail the same way: a `rateLimited` problem or a bare HTTP 429, any 5xx, a transport failure, and a
+timeout. The name then backs off. When the CA sent a `Retry-After`, the next attempt waits at
+least that long, capped at 7 days, and never less than the backoff below.
+
+### `[acme]` fields
+
+All fields are checked by `anvil validate` and `anvil run`. Unknown fields are an error.
+
+| Field | Default | Bounds and notes |
+|---|---|---|
+| `email` | required | Account contact; must contain `@`. |
+| `ca` | `"letsencrypt"` | `"letsencrypt"`, `"letsencrypt-staging"`, or an `https://` directory URL. |
+| `staging_ca` | Let's Encrypt staging when `ca = "letsencrypt"`, else none | An `https://` directory URL. Used for the staging-first retry. |
+| `store` | required | The store directory. Replaces `[tls] cert_dir`: setting both is a config error. |
+| `ca_roots_file` | none | PEM file of extra trust roots for the CA's HTTPS (the system roots stay trusted). Must exist and hold a certificate. |
+| `http_port` | `80` | 1 to 65535. A cleartext listener bound to this port makes HTTP-01 available and answers it. |
+| `tls_port` | `443` | 1 to 65535. A `tls = "auto"` listener bound to this port makes TLS-ALPN-01 available. |
+| `orders_per_hour` | `30` | 1 to 1000. |
+| `concurrent_orders` | `4` | 1 to 64. |
+| `per_domain_per_week` | `40` | 1 to 1000. Per registered domain (Public Suffix List). |
+| `alert_days` | `14` | A `cert_expiring` line is logged for a certificate this close to expiry. No bound is checked. |
+
+The ports are for deployments behind port forwarding and for tests: they say which of anvil's
+own listener ports the CA reaches. They do not open a port.
+
+### Limits
+
+- **Orders per hour.** Every order sent to a CA counts, a failed one and a fall-through to the
+  next challenge included. This is a rolling hour, not a refilling rate.
+- **Per registered domain per week.** Only issuances count. A slot is held while an order runs
+  and is given back unless the order issued a production certificate (a failed order, and a
+  staging order, spend nothing). At start the counts are rebuilt from the certificates in the
+  store issued in the last 7 days, so a restart does not forget them. A name over its domain's cap
+  waits for the next week's room, and one `skipped` line is logged when it starts waiting.
+- **Concurrent orders.** At most `concurrent_orders` run at once, and no two orders ever share a
+  name.
+
+A name held back by the hourly or concurrent limit simply waits its turn (no log line).
+
+### Backoff, giving up and staging-first
+
+A failed round backs a certificate off 1 minute, then 2, 4, and so on, never more than 1 day.
+Failures of a managed certificate are saved in its `meta.toml` and, with the hourly order times,
+in `scheduler-state.json`, so a restart keeps them.
+
+- **Give-up.** A certificate that has failed continuously for 30 days is given up: an
+  `acme_given_up` line is logged (`cert`, `names`, `failing_since`) and it is not ordered again.
+  A reload (SIGHUP) retries it. A restart keeps it given up.
+- **Staging-first.** From the third consecutive failed round, a round starts against the staging
+  CA (`staging_ca`, or Let's Encrypt staging when `ca = "letsencrypt"`; none for other CAs, which
+  skips this). Staging certificates are never installed. A staging order that passes logs
+  `"result":"issued"` with `"ca":"staging"` and `next_attempt` set to now, and the production order
+  follows at once, using the challenge that passed on staging. A staging failure counts as the
+  round's failure.
+
+Renewal happens inside the CA's ACME Renewal Information window (checked daily, a point in the
+window fixed per certificate), or at two thirds of the certificate's life when the CA gives no
+window. The renewal's first order tells the CA which certificate it replaces, when the same
+account issued it.
+
+### The store
+
+```
+<store>/                       mode 700
+  accounts/<sha256 of CA directory URL>.json    mode 600, one account per CA directory
+  versions/<dir>/<n>/          mode 700: fullchain.pem, privkey.pem (600), meta.toml
+  certs/<dir>  ->  ../versions/<dir>/<n>        a relative symlink
+  scheduler-state.json         mode 600
+```
+
+`certs/` is what the live resolver loads. A write puts key, chain and `meta.toml` into a new
+numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
+the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
+to start when the store or one of its directories is open to group or other, and does not repair
+the mode (`chmod 700`). A key group or other can read is not loaded.
+
+Only certificates anvil manages are renewed: every directory with a `meta.toml`. A directory
+without one is served but never renewed. A renewal keeps the stored names that are still in the
+plan; with none left it stops.
+
+`scheduler-state.json` holds the last hour's order times and each failing certificate. A missing
+file is a first start. A corrupt, unreadable or open-mode (group or other can access) file may have
+hidden recent orders, so anvil treats the hourly bucket as full for one hour: no orders for an
+hour, with a warning on stderr. Fix the mode or delete the file.
+
+### Log lines
+
+Order outcomes and alerts are JSON lines on stderr. Nothing logged carries a key, a token, a key
+authorization or account credentials, and the CA's free-text `detail` is dropped.
+
+One `acme_order` line per order outcome, with exactly these keys:
+
+```json
+{"ts":"2026-11-25T14:15:13.933Z","event":"acme_order","cert":"demo.test","names":["demo.test"],"challenge":"tls-alpn-01","ca":"production","result":"issued","error":null,"next_attempt":null}
+```
+
+- `cert` is the store directory name; `names` the order's names.
+- `challenge` is `tls-alpn-01` or `http-01`; `ca` is `production` or `staging`.
+- `result` is `issued`, `failed` or `skipped`. A fall-through to the next challenge is a `failed`
+  line with `next_attempt` set to now. `skipped` means the per-domain cap held the name back.
+- `error` is the CA's problem type (for example `urn:ietf:params:acme:error:rateLimited`), or null
+  when there is none (a connection failure, for one).
+- `next_attempt` is RFC 3339, or null after success or when given up.
+
+Other lines:
+
+- `cert_expiring`: `cert`, `names`, `not_after`; once per day for each certificate that serves a
+  planned name and is within `alert_days` of expiry.
+- `cert_expired`: the same keys; once when a certificate that serves a planned name has expired.
+- `acme_given_up`: see above.
+
+Warnings (a store write that failed and is being retried, an unreadable `meta.toml`, an account
+that cannot be loaded) go to the ordinary stderr log. The account is loaded in the background and
+retried (5 seconds, doubling, at most an hour), so a CA outage never stops anvil from serving.
+
+A `default_cert` that is not in the store yet, but is in the plan, is a warning under `[acme]`:
+anvil starts without a default certificate until it is issued. A default that is present but does
+not load stays an error.
+
+### Reloading
+
+A reload recomputes the plan and swaps the live certificates. A change to `[acme]` is refused
+(`[acme] changed; an [acme] change takes a restart`), as are listener and `[global.limits]`
+changes. A reload also retries certificates given up after 30 days.
+
+### Importing from certbot
+
+```sh
+anvil import certbot /etc/letsencrypt --store /var/lib/anvil/acme --dry-run
+anvil import certbot /etc/letsencrypt --store /var/lib/anvil/acme
+```
+
+`--store` is the `[acme] store` directory; `--dry-run` reports and writes nothing (not even the
+store directory). Stop anvil's renewals from fighting certbot by turning certbot's renewal off
+once the import is done.
+
+- Imports every lineage under `live/` (its `fullchain.pem` and `privkey.pem`) into the store under
+  certbot's lineage name, with its full set of names. A lineage that is expired, whose key does not
+  match, or that is over 1 MiB per file is skipped with a reason. One that is already in the store,
+  or whose store certificate expires later, is skipped too, so the import is safe to run again.
+- Imported certificates are renewed like any other, by their set of names (minus names that left
+  the plan).
+- The account (`accounts/` and the `server` and `account` of `renewal/<lineage>.conf`) is imported
+  only when its key is ECDSA P-256. certbot's default RSA account keys cannot be used: anvil
+  registers a new account and the report says so. An account the store already has for that CA is
+  kept.
+- The certbot directory is only read, never written.
+
+### Shadow-run mode
+
+Without `[acme]` anvil never orders a certificate and answers no challenge. Run it beside
+certbot (or another client) on a copy of production: `tls = "auto"` serves the certificates in
+`[tls] cert_dir`, and `anvil validate` prints no `certificates:` line. Add `[acme]` when ready to
+cut over; `anvil import certbot` brings the existing certificates.
+
+### What plan 2b adds
+
+DNS-01 with provider support for Cloudflare, Route53 and OCI; wildcard certificates and suffix
+maps (today reported as "needs DNS-01 (plan 2b)"); the optional `expect_addresses` check that
+skips names not yet pointed at anvil; and on-demand TLS is later still. Until a manual Let's
+Encrypt staging run (one domain per challenge type) has been done, treat 2a as tested only against
+Pebble.
+
 ## Upstreams
 
 ```toml

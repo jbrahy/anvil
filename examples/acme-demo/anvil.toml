@@ -1,0 +1,35 @@
+# Automatic certificates against a local Pebble CA, on loopback only. Nothing here contacts a
+# real CA. See docs/acme-demo.md, which starts Pebble and pebble-challtestsrv first and runs
+# anvil from the repository root (ca_roots_file is relative to it).
+#
+# Pebble validates on its httpPort (5002) and tlsPort (5001), so anvil binds those ports on
+# loopback and says so in http_port and tls_port.
+
+[acme]
+email = "demo@example.test"
+ca = "https://localhost:14000/dir"
+# The demo replaces this line with a scratch directory (mode 700 once anvil creates it).
+store = "/tmp/anvil-acme-demo/store"
+# Pebble's own test CA, which signed its API certificate (a public certificate, no key).
+ca_roots_file = "examples/acme-demo/pebble.minica.pem"
+http_port = 5002
+tls_port = 5001
+
+# A name on a tls = "auto" listener earns a certificate: demo.test, over TLS-ALPN-01 first,
+# then HTTP-01 through the cleartext listener below.
+[[listeners]]
+name = "https"
+bind = ["127.0.0.1:5001"]
+tls = "auto"
+
+[[listeners.rules]]
+match = { host = "demo.test" }
+then = [{ respond = { status = 200, content_type = "text/plain", body = "hello from anvil\n" } }]
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:5002"]
+
+[[listeners.rules]]
+match = { host = "demo.test" }
+then = [{ redirect = { status = 301, location = "https://demo.test:5001/" } }]
