@@ -185,6 +185,9 @@ fn main() -> ExitCode {
                     } => println!("response: replace {name} {regex} -> {replace}"),
                 }
             }
+            if let Some(pay) = &decision.payment {
+                println!("payment: x402 {} USD", pay.price);
+            }
             println!("client_ip: {}", decision.client_ip);
             ExitCode::SUCCESS
         }

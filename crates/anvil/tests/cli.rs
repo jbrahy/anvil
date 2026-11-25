@@ -314,3 +314,46 @@ fn bad_regex_is_one_stderr_line() {
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.starts_with("error: "), "{stderr}");
 }
+
+#[test]
+fn explain_shows_payment() {
+    // Regression: explain dropping the payment line hides that a request is gated.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[upstreams.up]
+servers = ["127.0.0.1:9"]
+[sites.a]
+upstream = "up"
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+facilitator = "https://facilitator.invalid"
+[[listeners]]
+name = "https"
+bind = ["127.0.0.1:0"]
+default_site = "a"
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = { price = "0.10" } }]
+"#,
+    )
+    .unwrap();
+    let run = |ua: &str| {
+        let out = anvil()
+            .args(["explain", cfg.to_str().unwrap(), "--listener", "https"])
+            .args(["--host", "a.example", "--path", "/", "--header", ua])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    let out = run("User-Agent: GPTBot/1.1");
+    assert!(out.contains("\npayment: x402 0.10 USD\n"), "{out}");
+    assert!(out.ends_with("client_ip: 203.0.113.9\n"), "{out}");
+    let out = run("User-Agent: Mozilla/5.0 Safari/605");
+    assert!(!out.contains("payment:"), "{out}");
+}

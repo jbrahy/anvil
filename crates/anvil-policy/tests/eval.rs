@@ -644,3 +644,87 @@ then = [{{ deny = 403 }}]
         );
     }
 }
+
+// ---- x402 ----
+
+const X402_SECTION: &str = r#"
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+facilitator = "https://facilitator.invalid"
+"#;
+
+fn x402_policy(rules: &str, site_rules: &str) -> Policy {
+    let src = format!(
+        r#"{BASE}{X402_SECTION}{site_rules}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+{rules}
+"#
+    );
+    policy(&src, &[])
+}
+
+const BOT: &str = "Mozilla/5.0 (compatible; GPTBot/1.1)";
+
+#[test]
+fn x402_action_sets_payment() {
+    // Regression: the x402 action ending the walk (terminal) would stop
+    // routing, or failing to record the payment would let bots through free.
+    let p = x402_policy(
+        "[[listeners.rules]]\nmatch = { bot = true, method = [\"GET\", \"HEAD\"] }\nthen = [{ x402 = {} }]",
+        "",
+    );
+    let d = req("a.example", "/")
+        .header("user-agent", BOT)
+        .eval(&p, "https");
+    let pay = d.payment.expect("payment");
+    assert_eq!((pay.amount_atomic, pay.price.as_str()), (250_000, "0.25"));
+    // Non-terminal: routing still decides the outcome.
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+    // A browser is not gated.
+    let d = req("a.example", "/")
+        .header("user-agent", "Mozilla/5.0 Safari/605")
+        .eval(&p, "https");
+    assert!(d.payment.is_none());
+    let d = req("a.example", "/").eval(&p, "https");
+    assert!(d.payment.is_none());
+}
+
+#[test]
+fn site_price_override() {
+    // Regression: a per-rule price ignored, or applied to the wrong request.
+    let p = x402_policy(
+        "[[listeners.rules]]\nmatch = { bot = true }\nthen = [{ x402 = {} }, { site = \"x402\" }]",
+        "[[sites.x402.rules]]\nmatch = { path = { prefix = \"/premium\" } }\nthen = [{ x402 = { price = \"0.10\" } }]",
+    );
+    let d = req("a.example", "/premium/a")
+        .header("user-agent", BOT)
+        .eval(&p, "https");
+    let pay = d.payment.unwrap();
+    assert_eq!((pay.amount_atomic, pay.price.as_str()), (100_000, "0.10"));
+    let d = req("a.example", "/free")
+        .header("user-agent", BOT)
+        .eval(&p, "https");
+    assert_eq!(d.payment.unwrap().amount_atomic, 250_000);
+}
+
+#[test]
+fn deny_clears_payment() {
+    // Regression: charging a request that is then denied.
+    let p = x402_policy(
+        "[[listeners.rules]]\nmatch = { bot = true }\nthen = [{ x402 = {} }]\n[[listeners.rules]]\nmatch = { bot = true }\nthen = [{ deny = 403 }]",
+        "",
+    );
+    let d = req("a.example", "/")
+        .header("user-agent", BOT)
+        .eval(&p, "https");
+    assert_eq!(
+        d.outcome,
+        Outcome::Deny {
+            status: StatusCode::FORBIDDEN
+        }
+    );
+    assert!(d.payment.is_none());
+}

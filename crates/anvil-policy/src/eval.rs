@@ -63,9 +63,20 @@ impl fmt::Display for Outcome {
     }
 }
 
+/// A request gated by the `x402` action: what it costs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payment {
+    /// Price in the asset's smallest unit.
+    pub amount_atomic: u64,
+    /// The USD decimal price as written in the config.
+    pub price: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Decision {
     pub outcome: Outcome,
+    /// Set by the `x402` action; always `None` when the outcome is `Deny`.
+    pub payment: Option<Payment>,
     pub client_ip: IpAddr,
     pub request_ops: Vec<HeaderOp>,
     pub response_ops: Vec<ResponseOp>,
@@ -94,6 +105,7 @@ pub(crate) enum CompiledAction {
     Redirect(StatusCode, Template),
     Respond(StatusCode, Option<String>, String),
     Deny(StatusCode),
+    X402(Payment),
 }
 
 #[derive(Debug)]
@@ -124,12 +136,14 @@ pub struct Policy {
     pub(crate) summary: Summary,
     pub(crate) limits: anvil_config::schema::Limits,
     pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
+    pub(crate) x402: Option<crate::compile::CompiledX402>,
 }
 
 /// Mutable evaluation context shared by both phases.
 struct Walk<'t> {
     state: EvalState,
     ops: Vec<HeaderOp>,
+    payment: Option<Payment>,
     trace: Option<&'t mut Vec<String>>,
 }
 
@@ -155,6 +169,11 @@ impl Policy {
 
     pub fn upstreams(&self) -> &BTreeMap<String, anvil_config::schema::Upstream> {
         &self.upstreams
+    }
+
+    /// The compiled `[x402]` section, when the config has one.
+    pub fn x402(&self) -> Option<&crate::compile::CompiledX402> {
+        self.x402.as_ref()
     }
 
     pub fn summary(&self) -> Summary {
@@ -185,6 +204,7 @@ impl Policy {
                 vars: BTreeMap::new(),
             },
             ops: Vec::new(),
+            payment: None,
             trace,
         };
         let Some(l) = self.listeners.get(listener) else {
@@ -196,6 +216,7 @@ impl Policy {
             }
             return Decision {
                 outcome,
+                payment: None,
                 client_ip: w.state.client_ip,
                 request_ops: w.ops,
                 response_ops: Vec::new(),
@@ -243,8 +264,14 @@ impl Policy {
         if let Some(t) = w.trace.as_deref_mut() {
             t.push(format!("decision: {outcome}"));
         }
+        // A denied request is denied, not charged.
+        let payment = match outcome {
+            Outcome::Deny { .. } => None,
+            _ => w.payment,
+        };
         Decision {
             outcome,
+            payment,
             client_ip: w.state.client_ip,
             request_ops: w.ops,
             response_ops,
@@ -269,8 +296,13 @@ impl Policy {
                 continue;
             }
             // Effects of a rule that turns out not to apply are rolled back.
-            let saved = (w.state.client_ip, w.state.vars.clone(), w.ops.len());
-            let result = self.apply(rule, req, &mut w.state, &mut w.ops, listener_phase);
+            let saved = (
+                w.state.client_ip,
+                w.state.vars.clone(),
+                w.ops.len(),
+                w.payment.clone(),
+            );
+            let result = self.apply(rule, req, w, listener_phase);
             if let Some(t) = w.trace.as_deref_mut() {
                 let verdict = match result {
                     RuleResult::Skipped => "matched, map miss, skipped",
@@ -285,6 +317,7 @@ impl Policy {
                     w.state.client_ip = saved.0;
                     w.state.vars = saved.1;
                     w.ops.truncate(saved.2);
+                    w.payment = saved.3;
                 }
             }
         }
@@ -295,10 +328,10 @@ impl Policy {
         &self,
         rule: &CompiledRule,
         req: &RequestFacts,
-        state: &mut EvalState,
-        ops: &mut Vec<HeaderOp>,
+        w: &mut Walk,
         listener_phase: bool,
     ) -> RuleResult {
+        let (state, ops) = (&mut w.state, &mut w.ops);
         for a in &rule.actions {
             match a {
                 CompiledAction::SetHeader(n, t) => {
@@ -313,6 +346,7 @@ impl Policy {
                     let v = t.render(req, state);
                     state.vars.insert(n.clone(), v);
                 }
+                CompiledAction::X402(p) => w.payment = Some(p.clone()),
                 CompiledAction::SetRealIp { list, header } => {
                     self.real_ip(list, header, req, state)
                 }

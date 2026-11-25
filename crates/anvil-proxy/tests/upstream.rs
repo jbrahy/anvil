@@ -146,6 +146,7 @@ async fn client_content_length_not_forwarded() {
             site: "s".into(),
             upstream: "u".into(),
         },
+        payment: None,
         client_ip: "127.0.0.1".parse().unwrap(),
         request_ops: vec![],
         response_ops: vec![],

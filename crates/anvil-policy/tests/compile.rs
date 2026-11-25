@@ -1015,3 +1015,160 @@ fn upstream_server_count_capped() {
     assert!(compile(&src(1000), &[]).is_ok());
     one(&src(1001), "at most 1000 servers");
 }
+
+// ---- x402 ----
+
+use std::os::unix::fs::PermissionsExt;
+
+const X402_OK: &str = "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\nfacilitator = \"https://facilitator.invalid\"\n";
+const X402_RULE: &str =
+    "[[listeners.rules]]\nmatch = { bot = true }\nthen = [{ x402 = {} }, { site = \"a\" }]";
+
+fn x402_src(section: &str, rules: &str) -> String {
+    format!("{section}\n{}", listener(rules))
+}
+
+/// Writes a credentials file with the given mode into `dir`; the content is a placeholder.
+fn creds(dir: &tempfile::TempDir, mode: u32) -> PathBuf {
+    let p = dir.path().join("creds");
+    std::fs::write(
+        &p,
+        "key_id 00000000-0000-0000-0000-000000000000\nkey_secret PLACEHOLDERSECRET\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p
+}
+
+fn price_err(price: &str) -> String {
+    let src = x402_src(&format!("{X402_OK}price = \"{price}\"\n"), X402_RULE);
+    let e = errs(&src);
+    assert_eq!(e.len(), 1, "{price}: {e:?}");
+    e[0].message.clone()
+}
+
+#[test]
+fn price_to_atomic() {
+    // Regression: converting with float math or rounding turns 0.0000001 into
+    // 0 or 1 atomic unit, or 0.25 into 249999.
+    let ok = |price: &str| {
+        let src = x402_src(&format!("{X402_OK}price = \"{price}\"\n"), X402_RULE);
+        compile(&src, FILES)
+            .unwrap_or_else(|e| panic!("{price}: {e:?}"))
+            .x402()
+            .unwrap()
+            .amount_atomic
+    };
+    assert_eq!(ok("0.25"), 250_000);
+    assert_eq!(ok("1"), 1_000_000);
+    assert_eq!(ok("0.000001"), 1);
+    assert_eq!(ok("100"), 100_000_000);
+    assert_eq!(ok("100.000000"), 100_000_000);
+    for bad in [
+        "0.0000001",
+        "0",
+        "0.000000",
+        "-1",
+        "100.000001",
+        "101",
+        "1e3",
+        "0x10",
+        "",
+        ".5",
+        "1.",
+        " 1",
+        "1 ",
+        "+1",
+        "1,5",
+        "1_0",
+    ] {
+        let m = price_err(bad);
+        assert!(m.contains("price"), "{bad}: {m}");
+    }
+    // The compiled default is 0.25 USD.
+    let p = compile(&x402_src(X402_OK, X402_RULE), FILES).unwrap();
+    let x = p.x402().unwrap();
+    assert_eq!((x.amount_atomic, x.price.as_str()), (250_000, "0.25"));
+}
+
+#[test]
+fn x402_without_section_rejected() {
+    // Regression: letting an x402 action through with no [x402] section would
+    // gate requests with nothing to offer.
+    one(&listener(X402_RULE), "x402 action needs an [x402] section");
+}
+
+#[test]
+fn x402_section_fields_validated_and_collected() {
+    // Regression: skipping the address, network or URL check, or stopping at
+    // the first error.
+    let section = "[x402]\npay_to = \"0x12\"\nfacilitator = \"http://f.invalid\"\nnetwork = \"base\"\nasset = \"USDC\"\nprice = \"0\"\n";
+    let e = errs(&x402_src(section, X402_RULE));
+    let all = e
+        .iter()
+        .map(|d| d.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for needle in ["pay_to", "facilitator", "network", "asset", "price"] {
+        assert!(all.contains(needle), "{needle} missing from {all}");
+    }
+    assert_eq!(e.len(), 5, "{all}");
+    // Defaults compile with just pay_to and facilitator.
+    assert!(compile(&x402_src(X402_OK, ""), FILES).is_ok());
+}
+
+#[test]
+fn cdp_needs_credentials_mode_600() {
+    // Regression: accepting a group- or world-readable credentials file, a
+    // missing one, or auth = "cdp" with no file at all.
+    let dir = tempfile::tempdir().unwrap();
+    let cdp = |file: Option<&PathBuf>| {
+        let mut s = format!("{X402_OK}auth = \"cdp\"\n");
+        if let Some(f) = file {
+            s += &format!("credentials_file = \"{}\"\n", f.display());
+        }
+        x402_src(&s, X402_RULE)
+    };
+    let good = creds(&dir, 0o600);
+    assert!(compile(&cdp(Some(&good)), FILES).is_ok());
+
+    one(&cdp(None), "credentials_file");
+
+    let loose_dir = tempfile::tempdir().unwrap();
+    let loose = creds(&loose_dir, 0o644);
+    let m = errs(&cdp(Some(&loose)))[0].message.clone();
+    assert!(m.contains("mode 600"), "{m}");
+    assert!(!m.contains("PLACEHOLDERSECRET"), "{m}");
+
+    let gone = dir.path().join("nope");
+    let m = errs(&cdp(Some(&gone)))[0].message.clone();
+    assert!(m.contains("credentials_file"), "{m}");
+
+    // Content: both lines required, and the secret never appears in a message.
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad = bad_dir.path().join("creds");
+    std::fs::write(&bad, "key_id 00000000-0000-0000-0000-000000000000\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let m = errs(&cdp(Some(&bad)))[0].message.clone();
+    assert!(m.contains("key_secret"), "{m}");
+
+    // auth = "none" ignores the file entirely.
+    assert!(
+        compile(
+            &x402_src(
+                &format!("{X402_OK}credentials_file = \"/nonexistent\"\n"),
+                X402_RULE
+            ),
+            FILES
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn unreadable_bot_list_reported() {
+    // Regression: a bot_list named in config but with no loaded data compiles
+    // silently to the built-in list.
+    let src = x402_src(&format!("{X402_OK}bot_list = \"b.list\"\n"), X402_RULE);
+    one(&src, "bot_list");
+}

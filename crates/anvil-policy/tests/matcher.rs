@@ -510,3 +510,105 @@ fn header_and_query_need_exactly_one_test() {
         assert!(msg.contains("X-Admin") || msg.contains("\"a\""), "{msg}");
     }
 }
+
+// ---- bot matcher ----
+
+fn bot_req(ua: Option<&str>) -> Req {
+    let mut r = Req::new("GET", "/");
+    if let Some(ua) = ua {
+        r.headers
+            .insert("user-agent", HeaderValue::from_str(ua).unwrap());
+    }
+    r
+}
+
+/// Data compiled from a config whose `[x402]` points at the given bot list files.
+fn bot_data(replace: Option<&[&str]>, extra: Option<&[&str]>) -> Data {
+    let mut toml = String::from(
+        "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\nfacilitator = \"https://facilitator.invalid\"\n",
+    );
+    let mut ds = DataSet::default();
+    if let Some(keys) = replace {
+        toml += "bot_list = \"bots.list\"\n";
+        let lines: Vec<_> = keys.iter().map(|k| (*k, None)).collect();
+        ds.bot_list = Some(raw(&lines));
+    }
+    if let Some(keys) = extra {
+        toml += "bot_list_extra = \"extra.list\"\n";
+        let lines: Vec<_> = keys.iter().map(|k| (*k, None)).collect();
+        ds.bot_list_extra = Some(raw(&lines));
+    }
+    toml += "[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n";
+    let cfg = parse_str(&toml, Path::new("t.toml")).unwrap();
+    compile_data(&cfg, &ds).unwrap()
+}
+
+#[test]
+fn bot_matches_builtin_tokens() {
+    // Regression: dropping a named token from the built-in list in bots.rs
+    // (for example "facebookexternalhit", "chatgpt-user" or "bytespider", which
+    // the generic "bot" token does not cover) makes that agent pass as a person.
+    let data = build(&[], &[]).unwrap();
+    let mt = compile("bot = true", &data).unwrap();
+    for ua in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.1)",
+        "Mozilla/5.0 (compatible; ClaudeBot/1.0)",
+        "CCBot/2.0 (https://commoncrawl.org/faq/)",
+        "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/120.0 Safari/537.36",
+        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        "Mozilla/5.0 (compatible; ChatGPT-User/1.0)",
+        "Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 Bytespider",
+        "Mozilla/5.0 (compatible; Meta-ExternalAgent/1.1)",
+    ] {
+        assert!(bot_req(Some(ua)).eval(&mt, &data), "{ua}");
+    }
+    let not = compile("bot = false", &data).unwrap();
+    assert!(!bot_req(Some("GPTBot/1.1")).eval(&not, &data));
+    assert!(bot_req(Some("Mozilla/5.0 Safari")).eval(&not, &data));
+}
+
+#[test]
+fn bot_ignores_browsers_and_libraries() {
+    // Regression: adding "curl", "python" or "go-http-client" to the built-in
+    // list charges internal integrations (design 4.1).
+    let data = build(&[], &[]).unwrap();
+    let mt = compile("bot = true", &data).unwrap();
+    for ua in [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "curl/8.4.0",
+        "python-requests/2.31.0",
+        "Go-http-client/1.1",
+        "okhttp/4.12.0",
+        "Wget/1.21",
+    ] {
+        assert!(!bot_req(Some(ua)).eval(&mt, &data), "{ua}");
+    }
+}
+
+#[test]
+fn no_user_agent_not_bot() {
+    // Regression: treating a missing User-Agent as a bot charges health checks
+    // and bare clients.
+    let data = build(&[], &[]).unwrap();
+    let mt = compile("bot = true", &data).unwrap();
+    assert!(!bot_req(None).eval(&mt, &data));
+    let not = compile("bot = false", &data).unwrap();
+    assert!(bot_req(None).eval(&not, &data));
+}
+
+#[test]
+fn bot_list_replace_and_extra() {
+    // Regression: bot_list ignored (built-ins still match) or bot_list_extra
+    // replacing instead of adding.
+    let replaced = bot_data(Some(&["MyCrawl"]), None);
+    let mt = compile("bot = true", &replaced).unwrap();
+    assert!(bot_req(Some("xx MYCRAWL/1")).eval(&mt, &replaced));
+    assert!(!bot_req(Some("GPTBot/1.1")).eval(&mt, &replaced));
+
+    let extended = bot_data(None, Some(&["MyCrawl"]));
+    let mt = compile("bot = true", &extended).unwrap();
+    assert!(bot_req(Some("xx mycrawl/1")).eval(&mt, &extended));
+    assert!(bot_req(Some("GPTBot/1.1")).eval(&mt, &extended));
+}

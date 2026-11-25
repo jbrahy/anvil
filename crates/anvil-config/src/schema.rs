@@ -20,7 +20,81 @@ pub struct Config {
     pub sites: BTreeMap<String, Site>,
     #[serde(default)]
     pub tls: Option<Tls>,
+    #[serde(default)]
+    pub x402: Option<X402>,
     pub listeners: Vec<Listener>,
+}
+
+/// Settings for the `x402` action: what a payment-gated request is offered.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct X402 {
+    /// USD decimal string, at most `asset_decimals` places, above 0 and at most 100.
+    #[serde(default = "default_x402_price")]
+    pub price: String,
+    /// CAIP-2 chain id.
+    #[serde(default = "default_x402_network")]
+    pub network: String,
+    /// Token contract: `0x` plus 40 hex digits.
+    #[serde(default = "default_x402_asset")]
+    pub asset: String,
+    #[serde(default = "default_x402_decimals")]
+    pub asset_decimals: u8,
+    /// EIP-712 domain name and version of the token, sent to clients in `extra`.
+    #[serde(default = "default_x402_asset_name")]
+    pub asset_name: String,
+    #[serde(default = "default_x402_asset_version")]
+    pub asset_version: String,
+    /// Receiving address: `0x` plus 40 hex digits.
+    pub pay_to: String,
+    /// https URL of the facilitator.
+    pub facilitator: String,
+    #[serde(default)]
+    pub auth: X402Auth,
+    /// Required when `auth = "cdp"`: a mode 600 file with `key_id` and `key_secret` lines.
+    pub credentials_file: Option<PathBuf>,
+    #[serde(default = "default_x402_timeout")]
+    pub max_timeout_seconds: u32,
+    /// List file that replaces the built-in bot list.
+    pub bot_list: Option<PathBuf>,
+    /// List file whose tokens are added to the bot list.
+    pub bot_list_extra: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum X402Auth {
+    #[default]
+    None,
+    Cdp,
+}
+
+fn default_x402_price() -> String {
+    "0.25".to_string()
+}
+
+fn default_x402_network() -> String {
+    "eip155:8453".to_string()
+}
+
+fn default_x402_asset() -> String {
+    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string()
+}
+
+fn default_x402_decimals() -> u8 {
+    6
+}
+
+fn default_x402_asset_name() -> String {
+    "USD Coin".to_string()
+}
+
+fn default_x402_asset_version() -> String {
+    "2".to_string()
+}
+
+fn default_x402_timeout() -> u32 {
+    60
 }
 
 /// Certificate store for listeners with `tls = "auto"`.
@@ -289,6 +363,8 @@ pub struct Match {
     pub query: Option<QueryMatch>,
     pub src_ip: Option<IpMatch>,
     pub var: Option<VarMatch>,
+    /// True when the User-Agent contains a bot token; false when it does not.
+    pub bot: Option<bool>,
     pub all: Option<Vec<Match>>,
     pub any: Option<Vec<Match>>,
     pub not: Option<Box<Match>>,
@@ -383,6 +459,15 @@ pub enum Action {
         body: String,
     },
     Deny(u16),
+    /// Marks the request as payment-gated; routing still picks the outcome.
+    X402(X402Action),
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct X402Action {
+    /// Overrides `[x402].price` for this rule.
+    pub price: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -93,6 +93,7 @@ enum Inner {
     SrcList(String),
     SrcCidrs(Vec<IpNet>),
     Var(String, String),
+    Bot(bool),
     And(Vec<Inner>),
     Or(Vec<Inner>),
     Not(Box<Inner>),
@@ -328,6 +329,9 @@ impl Ctx<'_> {
         if let Some(VarMatch { name, equals }) = &m.var {
             parts.push(Inner::Var(name.clone(), equals.clone()));
         }
+        if let Some(b) = m.bot {
+            parts.push(Inner::Bot(b));
+        }
         if let Some(all) = &m.all {
             parts.push(Inner::And(all.iter().map(|c| self.compile(c)).collect()));
         }
@@ -392,6 +396,7 @@ fn reads_state(i: &Inner) -> bool {
         | Inner::PathRegex(_)
         | Inner::Method(_)
         | Inner::Header(..)
+        | Inner::Bot(_)
         | Inner::Query(..) => false,
     }
 }
@@ -430,6 +435,7 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
         ),
         Inner::SrcCidrs(nets) => in_nets(nets, state.client_ip),
         Inner::Var(n, v) => state.vars.get(n).is_some_and(|x| x == v),
+        Inner::Bot(want) => data.bots.is_bot(req.headers) == *want,
         Inner::And(v) => v.iter().all(|c| eval(c, req, state, data)),
         Inner::Or(v) => v.iter().any(|c| eval(c, req, state, data)),
         Inner::Not(c) => !eval(c, req, state, data),

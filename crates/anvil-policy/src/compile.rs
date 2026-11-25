@@ -1,13 +1,15 @@
 //! Normalization of raw map and list data into lookup structures.
 
 use crate::Host;
+use crate::bots::BotTokens;
 use crate::eval::{
-    CompiledAction, CompiledListener, CompiledRule, CompiledSite, Policy, ResponseOp, Summary,
+    CompiledAction, CompiledListener, CompiledRule, CompiledSite, Payment, Policy, ResponseOp,
+    Summary,
 };
 use crate::matcher::{Matcher, build_regex};
 use crate::template::Template;
 use anvil_config::LoadedConfig;
-use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy};
+use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth};
 use anvil_config::schema::{ListKind, MapMatch};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::{HeaderName, HeaderValue, StatusCode};
@@ -15,6 +17,7 @@ use ipnet::{IpNet, Ipv4Net};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 /// Host to site-name map. Values are site names.
 #[derive(Debug, Clone, Default)]
@@ -92,6 +95,71 @@ pub enum CompiledList {
 pub struct Data {
     pub maps: BTreeMap<String, HostMap>,
     pub lists: BTreeMap<String, CompiledList>,
+    /// User-Agent tokens for `bot`: the built-ins unless `[x402].bot_list` replaces them.
+    pub bots: BotTokens,
+}
+
+/// How anvil authenticates to the facilitator. Holds the path only; the secret is read where
+/// the runtime is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X402Auth {
+    None,
+    Cdp { credentials_file: PathBuf },
+}
+
+/// The validated `[x402]` section. The default price is already in atomic units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledX402 {
+    /// Default price in the asset's smallest unit.
+    pub amount_atomic: u64,
+    /// Default price as written.
+    pub price: String,
+    pub network: String,
+    pub asset: String,
+    pub asset_decimals: u8,
+    pub asset_name: String,
+    pub asset_version: String,
+    pub pay_to: String,
+    pub facilitator: String,
+    pub auth: X402Auth,
+    pub max_timeout_seconds: u32,
+}
+
+/// Convert a USD decimal string to atomic units without rounding. At most `decimals` places,
+/// above 0 and at most 100.
+pub(crate) fn price_to_atomic(price: &str, decimals: u8) -> Result<u64, String> {
+    let bad = |why: &str| format!("price {price:?} {why}");
+    let (whole, frac) = price.split_once('.').unwrap_or((price, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty()
+        || !digits(whole)
+        || !digits(frac)
+        || (price.contains('.') && frac.is_empty())
+    {
+        return Err(bad("is not a plain decimal number such as \"0.25\""));
+    }
+    if frac.len() > usize::from(decimals) {
+        return Err(bad(&format!("has more than {decimals} decimal places")));
+    }
+    let scale = 10u128.pow(u32::from(decimals));
+    // Past three significant digits it is above 100; this keeps the arithmetic from overflowing.
+    if whole.trim_start_matches('0').len() > 3 {
+        return Err(bad("is above 100"));
+    }
+    let w: u128 = whole.parse().map_err(|_| bad("is not a number"))?;
+    let f: u128 = if frac.is_empty() {
+        0
+    } else {
+        frac.parse().map_err(|_| bad("is not a number"))?
+    };
+    let atomic = w * scale + f * 10u128.pow((usize::from(decimals) - frac.len()) as u32);
+    if atomic == 0 {
+        return Err(bad("must be above 0"));
+    }
+    if atomic > 100 * scale {
+        return Err(bad("is above 100"));
+    }
+    u64::try_from(atomic).map_err(|_| bad("does not fit the asset's amount"))
 }
 
 /// Parse a CIDR or bare IP. An IPv4-mapped IPv6 network becomes the equivalent
@@ -241,6 +309,39 @@ fn compile_data_all(cfg: &Config, data: &DataSet) -> (Data, Vec<Diagnostic>) {
         };
         out.lists.insert(name.clone(), list);
     }
+    if let Some(x) = &cfg.x402 {
+        let tokens = |name: &str,
+                      path: &Option<PathBuf>,
+                      raw: &Option<RawFile>,
+                      errors: &mut Vec<Diagnostic>| {
+            let path = path.as_ref()?;
+            match raw {
+                Some(f) => Some(BotTokens::from_keys(
+                    f.entries.iter().map(|e| e.key.as_str()),
+                )),
+                None => {
+                    errors.push(missing(
+                        &path.display().to_string(),
+                        &format!("x402 {name}"),
+                    ));
+                    None
+                }
+            }
+        };
+        let replace = tokens("bot_list", &x.bot_list, &data.bot_list, &mut errors);
+        let extra = tokens(
+            "bot_list_extra",
+            &x.bot_list_extra,
+            &data.bot_list_extra,
+            &mut errors,
+        );
+        if let Some(r) = replace {
+            out.bots = r;
+        }
+        if let Some(e) = extra {
+            out.bots.extend(e);
+        }
+    }
     (out, errors)
 }
 
@@ -274,6 +375,10 @@ struct Compiler<'a> {
     /// Trusted proxies that validated: list name and header. `None` once reported.
     proxies: BTreeMap<String, Option<(String, HeaderName)>>,
     errors: Vec<Diagnostic>,
+    /// The `[x402]` section is present (valid or not).
+    x402_declared: bool,
+    /// The `[x402]` section, when present and valid.
+    x402: Option<CompiledX402>,
 }
 
 impl Compiler<'_> {
@@ -343,6 +448,82 @@ impl Compiler<'_> {
                 ),
             );
         }
+    }
+
+    /// Validate `[x402]`, reporting every problem. `None` when anything is wrong.
+    fn x402_section(&mut self, x: &X402) -> Option<CompiledX402> {
+        let before = self.errors.len();
+        let ctx = "x402";
+        let decimals_ok = x.asset_decimals <= 18;
+        if !decimals_ok {
+            self.err(ctx, "asset_decimals must be at most 18".to_string());
+        }
+        let mut amount = 0;
+        if decimals_ok {
+            match price_to_atomic(&x.price, x.asset_decimals) {
+                Ok(a) => amount = a,
+                Err(m) => self.err(ctx, m),
+            }
+        }
+        for (name, v) in [("pay_to", &x.pay_to), ("asset", &x.asset)] {
+            if !valid_address(v) {
+                self.err(
+                    ctx,
+                    format!("{name} {v:?} must be 0x followed by 40 hex digits"),
+                );
+            }
+        }
+        if !valid_caip2(&x.network) {
+            self.err(
+                ctx,
+                format!(
+                    "network {:?} is not a CAIP-2 id such as \"eip155:8453\"",
+                    x.network
+                ),
+            );
+        }
+        if !valid_https_url(&x.facilitator) {
+            self.err(
+                ctx,
+                format!(
+                    "facilitator {:?} must be an https URL with a host and no credentials",
+                    x.facilitator
+                ),
+            );
+        }
+        if x.max_timeout_seconds == 0 {
+            self.err(ctx, "max_timeout_seconds must not be 0".to_string());
+        }
+        let base = self.loaded.config_path.parent().unwrap_or(Path::new(""));
+        let auth = match (x.auth, &x.credentials_file) {
+            (CfgAuth::None, _) => X402Auth::None,
+            (CfgAuth::Cdp, None) => {
+                self.err(ctx, "auth = \"cdp\" needs credentials_file".to_string());
+                X402Auth::None
+            }
+            (CfgAuth::Cdp, Some(f)) => {
+                let path = base.join(f);
+                if let Err(m) = check_credentials(&path) {
+                    self.err(ctx, format!("credentials_file {}: {m}", path.display()));
+                }
+                X402Auth::Cdp {
+                    credentials_file: path,
+                }
+            }
+        };
+        (self.errors.len() == before).then(|| CompiledX402 {
+            amount_atomic: amount,
+            price: x.price.clone(),
+            network: x.network.clone(),
+            asset: x.asset.clone(),
+            asset_decimals: x.asset_decimals,
+            asset_name: x.asset_name.clone(),
+            asset_version: x.asset_version.clone(),
+            pay_to: x.pay_to.clone(),
+            facilitator: x.facilitator.clone(),
+            auth,
+            max_timeout_seconds: x.max_timeout_seconds,
+        })
     }
 
     fn err(&mut self, ctx: &str, message: String) {
@@ -606,6 +787,30 @@ impl Compiler<'_> {
                     return None;
                 }
                 CompiledAction::Respond(s?, content_type.clone(), body.clone())
+            }
+            Action::X402(a) => {
+                if !self.x402_declared {
+                    self.err(ctx, "x402 action needs an [x402] section".to_string());
+                    return None;
+                }
+                // An invalid section was reported where it is declared.
+                let x = self.x402.as_ref()?;
+                match &a.price {
+                    None => CompiledAction::X402(Payment {
+                        amount_atomic: x.amount_atomic,
+                        price: x.price.clone(),
+                    }),
+                    Some(p) => match price_to_atomic(p, x.asset_decimals) {
+                        Ok(amount_atomic) => CompiledAction::X402(Payment {
+                            amount_atomic,
+                            price: p.clone(),
+                        }),
+                        Err(m) => {
+                            self.err(ctx, m);
+                            return None;
+                        }
+                    },
+                }
             }
             Action::Deny(status) => CompiledAction::Deny(self.status(
                 ctx,
@@ -884,7 +1089,12 @@ impl Policy {
             data: &data,
             proxies: BTreeMap::new(),
             errors: data_errors,
+            x402_declared: cfg.x402.is_some(),
+            x402: None,
         };
+        if let Some(x) = &cfg.x402 {
+            c.x402 = c.x402_section(x);
+        }
         for (name, tp) in &cfg.trusted_proxies {
             let v = c.trusted_proxy(name, tp);
             c.proxies.insert(name.clone(), v);
@@ -943,6 +1153,7 @@ impl Policy {
         if !c.errors.is_empty() {
             return Err(c.errors);
         }
+        let x402 = c.x402;
         let summary = Summary {
             listeners: cfg.listeners.len(),
             sites: cfg.sites.len(),
@@ -959,6 +1170,7 @@ impl Policy {
             summary,
             limits: cfg.global.limits.clone(),
             upstreams: cfg.upstreams.clone(),
+            x402,
         })
     }
 }
@@ -982,4 +1194,59 @@ fn valid_check_host(h: &str) -> bool {
         .and_then(|n| n.strip_suffix(']'))
         .unwrap_or(name);
     name.parse::<std::net::IpAddr>().is_ok() || rustls_pki_types::DnsName::try_from(name).is_ok()
+}
+
+/// `0x` followed by 40 hex digits.
+fn valid_address(a: &str) -> bool {
+    a.strip_prefix("0x")
+        .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// CAIP-2: `namespace:reference`, namespace 3 to 8 of `[-a-z0-9]`, reference 1 to 32 of `[-_a-zA-Z0-9]`.
+fn valid_caip2(n: &str) -> bool {
+    let Some((ns, r)) = n.split_once(':') else {
+        return false;
+    };
+    (3..=8).contains(&ns.len())
+        && ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && (1..=32).contains(&r.len())
+        && r.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// An https URL with a host, no user info.
+fn valid_https_url(u: &str) -> bool {
+    u.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri
+                .authority()
+                .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+    })
+}
+
+/// The credentials file must exist, be mode 600 and hold `key_id` and `key_secret` lines.
+/// The returned message never contains file content.
+fn check_credentials(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read file: {}", e.kind()))?;
+    if !meta.is_file() {
+        return Err("is not a file".to_string());
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err("must be mode 600 (owner read and write only)".to_string());
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {}", e.kind()))?;
+    for key in ["key_id", "key_secret"] {
+        let has = text.lines().any(|l| {
+            let mut f = l.split_whitespace();
+            f.next() == Some(key) && f.next().is_some()
+        });
+        if !has {
+            return Err(format!("has no {key} line"));
+        }
+    }
+    Ok(())
 }

@@ -182,3 +182,29 @@ fn expect_status_matching() {
         assert!(ExpectStatus::parse(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn x402_section_defaults_and_strictness() {
+    let base = "[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n";
+    let ok = format!(
+        "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\nfacilitator = \"https://f.invalid\"\n{base}"
+    );
+    let x = anvil_config::parse_str(&ok, Path::new("t.toml"))
+        .unwrap()
+        .x402
+        .unwrap();
+    assert_eq!(x.price, "0.25");
+    assert_eq!(x.network, "eip155:8453");
+    assert_eq!(x.asset, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    assert_eq!((x.asset_decimals, x.max_timeout_seconds), (6, 60));
+    assert_eq!(
+        (x.asset_name.as_str(), x.asset_version.as_str()),
+        ("USD Coin", "2")
+    );
+    assert_eq!(x.auth, anvil_config::schema::X402Auth::None);
+    // pay_to and facilitator are required; unknown keys are refused.
+    assert!(anvil_config::parse_str(&format!("[x402]\n{base}"), Path::new("t.toml")).is_err());
+    assert!(anvil_config::parse_str(&ok, Path::new("t.toml")).is_ok());
+    let unknown = ok.replace("[x402]\n", "[x402]\nbogus = 1\n");
+    assert!(anvil_config::parse_str(&unknown, Path::new("t.toml")).is_err());
+}

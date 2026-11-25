@@ -23,6 +23,10 @@ pub struct RawFile {
 pub struct DataSet {
     pub maps: BTreeMap<String, RawFile>,
     pub lists: BTreeMap<String, RawFile>,
+    /// `[x402].bot_list`, when set.
+    pub bot_list: Option<RawFile>,
+    /// `[x402].bot_list_extra`, when set.
+    pub bot_list_extra: Option<RawFile>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +118,19 @@ pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
                 data.lists.insert(name.clone(), f);
             }
             Err(e) => errors.extend(e),
+        }
+    }
+    if let Some(x) = &config.x402 {
+        for (path, slot) in [
+            (&x.bot_list, &mut data.bot_list),
+            (&x.bot_list_extra, &mut data.bot_list_extra),
+        ] {
+            if let Some(p) = path {
+                match read_list_file(&base.join(p)) {
+                    Ok(f) => *slot = Some(f),
+                    Err(e) => errors.extend(e),
+                }
+            }
         }
     }
     if errors.is_empty() {

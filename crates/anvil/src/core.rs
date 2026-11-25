@@ -420,6 +420,7 @@ mod tests {
             outcome: Outcome::Deny {
                 status: StatusCode::FORBIDDEN,
             },
+            payment: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: vec![],
             response_ops: vec![
