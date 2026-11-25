@@ -283,6 +283,8 @@ Idle keep-alive connections that close without a request are not logged.
 Anvil can answer a detected bot with `402 Payment Required` and serve it only after an
 [x402](https://www.x402.org) payment, checked with a facilitator. The design is in
 [`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](superpowers/specs/2026-11-24-anvil-x402-design.md).
+Before any real use, run the one manual check against a real facilitator on a test network:
+[`docs/x402-testnet.md`](x402-testnet.md).
 Nothing is charged unless a rule says so, and no test or demo here contacts a real facilitator.
 
 ### What is charged

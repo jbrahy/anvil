@@ -1,0 +1,80 @@
+# x402 test-network check
+
+One manual run before any real use of anvil's x402 gate. A real wallet signs a real payment, a real
+facilitator verifies and settles it on Base Sepolia, and no real money moves. It confirms what the
+automated tests cannot: the facilitator's actual reply shapes and error reasons, and (stage 2) that
+Coinbase accepts anvil's CDP login.
+
+Everything runs on loopback on the machine you test from, like the local demo in `docs/running.md`.
+It is a test, not a deployment.
+
+## What you need
+
+- A throwaway payer wallet that only ever holds test USDC. Step 2 makes one.
+- A receiving address you control (`pay_to`). A fresh test address is fine.
+- For stage 2 only: a Coinbase Developer Platform secret API key (Ed25519), created for anvil alone.
+
+## Stage 1: public facilitator, no account
+
+1. Build anvil and the test client:
+   ```bash
+   cargo build -p anvil
+   (cd tools/x402-payclient && go build -o ../../target/x402-payclient .)
+   ```
+2. Make a payer wallet. The key file is written mode 600 and only the address is printed:
+   ```bash
+   target/x402-payclient -new-key /tmp/payer.key
+   ```
+3. Fund it with test USDC: open https://faucet.circle.com, pick Base Sepolia, paste the address.
+   The payer needs no test ETH; the facilitator pays the gas.
+4. Edit `examples/x402-testnet/anvil.toml`: set `pay_to` to your receiving address. Then check it:
+   ```bash
+   target/debug/anvil validate examples/x402-testnet/anvil.toml
+   ```
+5. Start a page to sell and anvil, each in its own terminal:
+   ```bash
+   python3 -m http.server 9099 --bind 127.0.0.1
+   target/debug/anvil run examples/x402-testnet/anvil.toml
+   ```
+6. Check that people are not charged (expect 200 and the page):
+   ```bash
+   curl -si http://127.0.0.1:18088/ | head -1
+   ```
+7. See the offer (expect `402 Payment Required` and a `Payment-Required` header for 10000 atomic
+   units, which is $0.01):
+   ```bash
+   target/x402-payclient -no-pay -url http://127.0.0.1:18088/
+   ```
+8. Pay (expect `200 OK`, a `Payment-Response` with `"success":true` and a `transaction` hash, and the
+   page body):
+   ```bash
+   target/x402-payclient -key /tmp/payer.key -url http://127.0.0.1:18088/
+   ```
+9. Confirm on-chain: open `https://sepolia.basescan.org/tx/<transaction>`. It shows 0.01 USDC from the
+   payer to `pay_to`. The anvil access log line shows `"x402":"paid"` and the payer address.
+
+## Stage 2: Coinbase CDP facilitator
+
+1. Check that CDP settles on Base Sepolia: in the CDP portal's x402 docs, `eip155:84532` must be in the
+   supported networks for `exact`. If it is not, skip to the note at the end.
+2. Write the credentials file next to the config, owner-only. Do not commit it:
+   ```
+   key_id <the key ID, a UUID>
+   key_secret <the base64 secret from the portal>
+   ```
+   ```bash
+   chmod 600 examples/x402-testnet/cdp.key
+   ```
+3. In `examples/x402-testnet/anvil.toml`, comment out the stage 1 `facilitator` and `auth` lines and
+   uncomment the stage 2 lines. Validate, restart anvil, and repeat stage 1 steps 7 to 9.
+4. A `facilitator_error` on every paid request with a 401 from CDP means Coinbase refused the login.
+   Report it before changing anything: the JWT claim layout (`uris`) is the first suspect.
+
+## Afterwards
+
+- Delete `/tmp/payer.key` and `examples/x402-testnet/cdp.key`, or keep them outside the repo.
+- Record the date, the commit, both stages' results and the settle transaction hashes in the
+  follow-ups doc, and tick "test run against a real facilitator".
+
+If CDP does not support Base Sepolia, the only way to test stage 2 is on Base mainnet with real USDC.
+Do that with `price = "0.01"` and a payer wallet holding a dollar or two, and only after stage 1 passes.

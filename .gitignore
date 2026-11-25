@@ -4,3 +4,7 @@
 fuzz/corpus
 fuzz/artifacts
 fuzz/target
+
+# x402 testnet check: credentials and keys never committed
+examples/x402-testnet/cdp.key
+*.key

@@ -1,0 +1,35 @@
+# x402 test-network check: anvil on 127.0.0.1:18088 in front of any HTTP server on 127.0.0.1:9099,
+# charging bots in test USDC on Base Sepolia. See docs/x402-testnet.md. Never use real funds here.
+
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"   # replace: your test receiving address
+price = "0.01"                                          # one test cent per fetch
+network = "eip155:84532"                                # Base Sepolia
+asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"    # USDC on Base Sepolia
+asset_decimals = 6
+asset_name = "USDC"                                     # EIP-712 domain on Base Sepolia (x402 Go library 2.22.0)
+asset_version = "2"
+
+# Stage 1: the public x402.org facilitator, no account needed.
+facilitator = "https://x402.org/facilitator"
+auth = "none"
+
+# Stage 2: the Coinbase CDP facilitator. Comment out the two lines above and uncomment these.
+# facilitator = "https://api.cdp.coinbase.com/platform/v2/x402"
+# auth = "cdp"
+# credentials_file = "cdp.key"                          # two lines: key_id, key_secret; owner-only
+
+[upstreams.demo]
+servers = ["127.0.0.1:9099"]
+
+[sites.demo]
+upstream = "demo"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:18088"]
+default_site = "demo"
+
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }]
