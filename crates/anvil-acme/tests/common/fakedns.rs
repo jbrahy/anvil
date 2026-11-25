@@ -28,6 +28,8 @@ pub struct Seen {
     pub qtype: RecordType,
     pub recursion_desired: bool,
     pub tcp: bool,
+    /// When the query arrived.
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -311,6 +313,7 @@ impl Shared {
             qtype,
             recursion_desired: rd,
             tcp,
+            at: Instant::now(),
         });
 
         let mut reply = Message::response(req.id, OpCode::Query);

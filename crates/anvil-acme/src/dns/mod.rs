@@ -2,8 +2,11 @@
 //! own nameservers.
 
 mod client;
+mod solver;
 
 pub use client::Resolver;
+pub(crate) use solver::TxtCleanup;
+pub use solver::{DnsProvider, DnsSolver, TXT_TTL};
 
 use crate::ProviderKind;
 use std::fmt;
@@ -55,6 +58,11 @@ pub enum DnsError {
     NoAddress,
     /// More than 8 CNAMEs in a chain.
     CnameChain,
+    /// A DNS provider's API refused or failed a record change. Carries the HTTP status when
+    /// there was one, never a response body.
+    Provider {
+        status: Option<u16>,
+    },
 }
 
 impl fmt::Display for DnsError {
@@ -70,6 +78,10 @@ impl fmt::Display for DnsError {
             Self::NoZone => write!(f, "no zone found"),
             Self::NoAddress => write!(f, "nameserver has no address"),
             Self::CnameChain => write!(f, "CNAME chain too long"),
+            Self::Provider { status: Some(s) } => {
+                write!(f, "DNS provider request failed (HTTP {s})")
+            }
+            Self::Provider { status: None } => write!(f, "DNS provider request failed"),
         }
     }
 }

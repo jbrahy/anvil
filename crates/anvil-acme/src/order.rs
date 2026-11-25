@@ -1,9 +1,12 @@
+use crate::dns::{DnsProvider, DnsSolver, TxtCleanup, Zone};
 use crate::{Account, AcmeError, Challenge, Challenges, cert_info};
 use instant_acme::{
     AuthorizationStatus, CertificateIdentifier, ChallengeType, Identifier, NewOrder, OrderStatus,
     RetryPolicy,
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -54,14 +57,16 @@ fn retry_policy() -> RetryPolicy {
         .timeout(Duration::from_secs(90))
 }
 
-/// Order one certificate for `names` and answer `challenge` through `responder`.
+/// Order one certificate for `names` and answer `challenge` through `responder` (HTTP-01,
+/// TLS-ALPN-01) or `dns` (DNS-01).
 pub async fn issue(
     account: &Account,
     names: &[String],
     challenge: Challenge,
     responder: &dyn Challenges,
+    dns: Option<&DnsSolver>,
 ) -> Result<Issued, AcmeError> {
-    issue_replacing(account, names, challenge, responder, None).await
+    issue_replacing(account, names, challenge, responder, dns, None).await
 }
 
 /// The ARI identifier (RFC 9773) of the leaf of `chain_pem`.
@@ -77,19 +82,77 @@ fn cert_id(chain_pem: &str) -> Result<CertificateIdentifier<'static>, AcmeError>
 
 /// Like `issue`, and when `replaces` holds the chain of the certificate this order renews,
 /// tell the CA so (the ARI `replaces` field). Only pass a chain this account was issued.
+///
+/// DNS-01 records are removed once the order ends, on success and on failure; when the
+/// future is dropped first, removal tasks are spawned on the current runtime.
 pub async fn issue_replacing(
     account: &Account,
     names: &[String],
     challenge: Challenge,
     responder: &dyn Challenges,
+    dns: Option<&DnsSolver>,
     replaces: Option<&str>,
+) -> Result<Issued, AcmeError> {
+    let mut txt = dns.map(DnsSolver::cleanup).unwrap_or_default();
+    let result = order(
+        account, names, challenge, responder, dns, replaces, &mut txt,
+    )
+    .await;
+    txt.finish().await;
+    result
+}
+
+/// The name a DNS-01 record for `name` goes at: a wildcard uses its base name.
+fn challenge_fqdn(name: &str) -> String {
+    let base = name.strip_prefix("*.").unwrap_or(name);
+    format!(
+        "_acme-challenge.{}",
+        base.trim_end_matches('.').to_ascii_lowercase()
+    )
+}
+
+/// The zone and provider for every DNS-01 record name of `names`, found before any CA order
+/// is placed.
+async fn dns_providers(
+    dns: Option<&DnsSolver>,
+    names: &[String],
+) -> Result<HashMap<String, (Zone, Arc<dyn DnsProvider>)>, AcmeError> {
+    let mut found = HashMap::new();
+    for name in names {
+        let fqdn = challenge_fqdn(name);
+        if found.contains_key(&fqdn) {
+            continue;
+        }
+        let no_provider = || AcmeError::NoDnsProvider { name: name.clone() };
+        let solver = dns.ok_or_else(no_provider)?;
+        let hit = solver
+            .provider_for_name(&fqdn)
+            .await
+            .map_err(AcmeError::DnsDiscovery)?
+            .ok_or_else(no_provider)?;
+        found.insert(fqdn, hit);
+    }
+    Ok(found)
+}
+
+async fn order(
+    account: &Account,
+    names: &[String],
+    challenge: Challenge,
+    responder: &dyn Challenges,
+    dns: Option<&DnsSolver>,
+    replaces: Option<&str>,
+    txt: &mut TxtCleanup,
 ) -> Result<Issued, AcmeError> {
     let replaces = replaces.map(cert_id).transpose()?;
     let wanted = match challenge {
-        // Task 3 adds the DNS-01 solver; until then the order cannot answer it.
-        Challenge::Dns01 => return Err(AcmeError::ChallengeUnavailable),
+        Challenge::Dns01 => ChallengeType::Dns01,
         Challenge::Http01 => ChallengeType::Http01,
         Challenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
+    };
+    let providers = match challenge {
+        Challenge::Dns01 => dns_providers(dns, names).await?,
+        _ => HashMap::new(),
     };
     let identifiers: Vec<Identifier> = names.iter().map(|n| Identifier::Dns(n.clone())).collect();
     let mut new_order = NewOrder::new(&identifiers);
@@ -101,6 +164,8 @@ pub async fn issue_replacing(
         responder,
         published: Vec::new(),
     };
+    // DNS-01 records published, as (zone, name, value), for the propagation wait.
+    let mut records: Vec<(Zone, String, String)> = Vec::new();
 
     let mut authorizations = order.authorizations();
     while let Some(result) = authorizations.next().await {
@@ -115,7 +180,28 @@ pub async fn issue_replacing(
             .ok_or(AcmeError::ChallengeUnavailable)?;
         let key_auth = handle.key_authorization();
         let key = match challenge {
-            Challenge::Dns01 => return Err(AcmeError::ChallengeUnavailable),
+            Challenge::Dns01 => {
+                // The identifier without its wildcard: `Display` would put `*.` back.
+                let Identifier::Dns(base) = handle.identifier().identifier else {
+                    return Err(AcmeError::Protocol(
+                        "a DNS-01 identifier that is not a name",
+                    ));
+                };
+                let fqdn = challenge_fqdn(base);
+                let (zone, provider) = providers
+                    .get(&fqdn)
+                    .ok_or(AcmeError::Protocol("the CA asked for a name not ordered"))?;
+                let value = key_auth.dns_value();
+                // Registered before the add, so a cancel during it still removes the value.
+                txt.push(provider.clone(), &zone.name, &fqdn, &value);
+                provider
+                    .add_txt(&zone.name, &fqdn, &value)
+                    .await
+                    .map_err(AcmeError::DnsProvider)?;
+                records.push((zone.clone(), fqdn, value));
+                // Validation waits until every record is on every nameserver.
+                continue;
+            }
             Challenge::Http01 => {
                 let token = handle.token.clone();
                 if !responder.http01_put(&token, key_auth.as_str()) {
@@ -138,6 +224,24 @@ pub async fn issue_replacing(
         };
         cleanup.published.push(key);
         handle.set_ready().await?;
+    }
+
+    if challenge == Challenge::Dns01 && !records.is_empty() {
+        let solver = dns.ok_or(AcmeError::Internal("DNS-01 without a solver"))?;
+        solver.wait_propagated(&records).await?;
+        // Every record is on every nameserver: now ask the CA to validate.
+        let mut authorizations = order.authorizations();
+        while let Some(result) = authorizations.next().await {
+            let mut authz = result?;
+            if authz.status != AuthorizationStatus::Pending {
+                continue;
+            }
+            authz
+                .challenge(ChallengeType::Dns01)
+                .ok_or(AcmeError::ChallengeUnavailable)?
+                .set_ready()
+                .await?;
+        }
     }
 
     let retry = retry_policy();

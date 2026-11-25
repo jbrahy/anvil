@@ -1,3 +1,4 @@
+use crate::dns::DnsError;
 use crate::store::StoreError;
 use std::fmt;
 
@@ -36,16 +37,36 @@ pub enum AcmeError {
     Store(StoreError),
     /// A failure inside anvil (for example an order task that stopped early).
     Internal(&'static str),
+    /// DNS-01: no configured DNS provider serves the zone of `name` (or none is configured).
+    /// No CA order was placed.
+    NoDnsProvider {
+        name: String,
+    },
+    /// DNS-01: the zone of a name could not be found. No CA order was placed.
+    DnsDiscovery(DnsError),
+    /// DNS-01: the provider failed to publish a challenge record.
+    DnsProvider(DnsError),
+    /// DNS-01: the records were not served by every authoritative nameserver in time; the CA
+    /// was not asked to validate. `lagging` names the nameserver hosts of the last poll that
+    /// did not serve them.
+    Propagation {
+        lagging: Vec<String>,
+    },
 }
 
 impl AcmeError {
     /// The CA's problem type URN (for example `urn:ietf:params:acme:error:rateLimited`),
-    /// when the CA gave one.
+    /// when the CA gave one, or anvil's own for a DNS-01 failure before validation
+    /// (`no_dns_provider`, `dns_discovery`, `dns_provider`, `dns_propagation`).
     pub fn problem_type(&self) -> Option<&str> {
         match self {
             AcmeError::Server { problem_type, .. } | AcmeError::Challenge { problem_type } => {
                 problem_type.as_deref()
             }
+            AcmeError::NoDnsProvider { .. } => Some("no_dns_provider"),
+            AcmeError::DnsDiscovery(_) => Some("dns_discovery"),
+            AcmeError::DnsProvider(_) => Some("dns_provider"),
+            AcmeError::Propagation { .. } => Some("dns_propagation"),
             _ => None,
         }
     }
@@ -113,6 +134,17 @@ impl fmt::Display for AcmeError {
             AcmeError::Certificate(m) => write!(f, "issued certificate: {m}"),
             AcmeError::Store(e) => write!(f, "{e}"),
             AcmeError::Internal(m) => write!(f, "internal error: {m}"),
+            AcmeError::NoDnsProvider { name } => {
+                write!(f, "no configured DNS provider serves the zone of {name}")
+            }
+            AcmeError::DnsDiscovery(e) => write!(f, "DNS zone discovery failed: {e}"),
+            AcmeError::DnsProvider(e) => write!(f, "publishing the DNS-01 record failed: {e}"),
+            AcmeError::Propagation { lagging } => write!(
+                f,
+                "the DNS-01 records did not reach every authoritative nameserver in time \
+                 (not serving: {})",
+                lagging.join(", ")
+            ),
         }
     }
 }

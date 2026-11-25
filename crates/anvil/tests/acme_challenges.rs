@@ -453,7 +453,7 @@ async fn issue_end_to_end_through_anvil() {
         (Challenge::Http01, "h.e2e.example"),
         (Challenge::TlsAlpn01, "t.e2e.example"),
     ] {
-        let issued = issue(&acct, &[name.to_string()], challenge, ch.as_ref())
+        let issued = issue(&acct, &[name.to_string()], challenge, ch.as_ref(), None)
             .await
             .unwrap_or_else(|e| panic!("{challenge:?}: {e}"));
         assert!(issued.chain_pem.contains("BEGIN CERTIFICATE"));

@@ -144,7 +144,7 @@ async fn issue_over_http01_with_test_responder() {
     let _server = responder.serve_http(p.take_http_listener());
 
     let want = ["a.http.example", "b.http.example"];
-    let issued = issue(&acct, &names(&want), Challenge::Http01, &responder)
+    let issued = issue(&acct, &names(&want), Challenge::Http01, &responder, None)
         .await
         .unwrap();
     assert_valid_issue(&issued, p.issuing_root().await, &want);
@@ -177,7 +177,7 @@ async fn issue_over_tls_alpn01_with_test_responder() {
     let _server = responder.serve_alpn(p.take_tls_listener());
 
     let want = ["a.alpn.example", "b.alpn.example"];
-    let issued = issue(&acct, &names(&want), Challenge::TlsAlpn01, &responder)
+    let issued = issue(&acct, &names(&want), Challenge::TlsAlpn01, &responder, None)
         .await
         .unwrap();
     assert_valid_issue(&issued, p.issuing_root().await, &want);
@@ -211,6 +211,7 @@ async fn secrets_not_in_errors() {
         &names(&["fail.example"]),
         Challenge::Http01,
         &responder,
+        None,
     )
     .await
     .unwrap_err();
@@ -305,7 +306,7 @@ async fn cancelled_order_removes_its_challenge() {
 
     let n = names(&["cancel.example"]);
     tokio::select! {
-        _ = issue(&acct, &n, Challenge::Http01, &responder) => panic!("the order finished before it was cancelled"),
+        _ = issue(&acct, &n, Challenge::Http01, &responder, None) => panic!("the order finished before it was cancelled"),
         _ = put.notified() => {}
     }
     // The order future is dropped here, mid-order, right after the put.
@@ -334,9 +335,15 @@ async fn refused_put_stops_before_validation() {
         let tmp = tempfile::tempdir().unwrap();
         let acct = account(&p, &tmp.path().join("store")).await;
         let responder = TestResponder::refusing();
-        let err = issue(&acct, &names(&["refused.example"]), challenge, &responder)
-            .await
-            .unwrap_err();
+        let err = issue(
+            &acct,
+            &names(&["refused.example"]),
+            challenge,
+            &responder,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, AcmeError::ChallengeRefused),
             "{challenge:?}: {err}"
@@ -378,4 +385,405 @@ async fn unsaved_account_is_saved_on_retry_not_registered_again() {
         registered,
         "the saved account is not the registered one"
     );
+}
+
+// DNS-01 against Pebble, the fake DNS server (Pebble's resolver and the zone's authoritative
+// nameservers) and the in-memory provider. Everything is on loopback.
+
+mod dns01 {
+    use super::*;
+    use anvil_acme::ProviderKind;
+    use anvil_acme::dns::{DnsProvider, DnsSolver, Resolver};
+    use common::fakedns::FakeDns;
+    use common::memprovider::{Call, MemProvider};
+    use hickory_proto::rr::RecordType;
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const AMY: &str = "amy.ns.cloudflare.com";
+    const BOB: &str = "bob.ns.cloudflare.com";
+
+    /// Log lines written by the solver.
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    struct Rig {
+        fake: Arc<FakeDns>,
+        provider: Arc<MemProvider>,
+        pebble: Pebble,
+        acct: anvil_acme::Account,
+        log: Buf,
+        _tmp: tempfile::TempDir,
+    }
+
+    /// `example.test` served by two Cloudflare-named nameserver hosts (127.0.0.1 and ::1),
+    /// Pebble resolving through the same fake, and an account.
+    async fn rig() -> Rig {
+        let fake = Arc::new(FakeDns::start().await);
+        // A zone over the nameserver host names, so their addresses resolve recursively.
+        fake.set_ns("ns.cloudflare.com", &[]);
+        for host in [AMY, BOB] {
+            fake.add_nameserver("example.test", host).await;
+        }
+        let pebble = Pebble::start_with_dns(fake.addr());
+        let tmp = tempfile::tempdir().unwrap();
+        let acct = account(&pebble, &tmp.path().join("store")).await;
+        let provider = MemProvider::new(fake.clone(), ProviderKind::Cloudflare);
+        Rig {
+            fake,
+            provider,
+            pebble,
+            acct,
+            log: Buf::default(),
+            _tmp: tmp,
+        }
+    }
+
+    impl Rig {
+        fn solver(&self, timeout: Duration) -> DnsSolver {
+            let resolver = Resolver::new(vec![self.fake.addr()], self.fake.port())
+                .with_query_timeout(Duration::from_millis(300));
+            let providers: Vec<Arc<dyn DnsProvider>> = vec![self.provider.clone()];
+            DnsSolver::new(resolver, providers)
+                .with_timing(timeout, Duration::from_millis(200))
+                .with_log(Box::new(self.log.clone()))
+        }
+
+        async fn issue(
+            &self,
+            solver: &DnsSolver,
+            n: &[&str],
+        ) -> Result<anvil_acme::Issued, AcmeError> {
+            issue(
+                &self.acct,
+                &names(n),
+                Challenge::Dns01,
+                &TestResponder::new(),
+                Some(solver),
+            )
+            .await
+        }
+
+        /// When Pebble asked for TXT at `fqdn` (its queries are the recursive ones; the
+        /// solver's are not).
+        fn pebble_lookups(&self, fqdn: &str) -> Vec<Instant> {
+            self.fake
+                .seen()
+                .into_iter()
+                .filter(|s| s.recursion_desired && s.qtype == RecordType::TXT && s.name == fqdn)
+                .map(|s| s.at)
+                .collect()
+        }
+
+        /// Every added value was removed, and the provider removed nothing else.
+        fn assert_all_removed(&self) {
+            let calls = self.provider.calls();
+            let mut added: Vec<_> = calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Add { zone, fqdn, value } => Some((zone, fqdn, value)),
+                    _ => None,
+                })
+                .collect();
+            let mut removed: Vec<_> = calls
+                .iter()
+                .filter_map(|c| match c {
+                    Call::Remove { zone, fqdn, value } => Some((zone, fqdn, value)),
+                    _ => None,
+                })
+                .collect();
+            assert!(!added.is_empty(), "nothing was added: {calls:?}");
+            added.sort();
+            removed.sort();
+            assert_eq!(added, removed, "{calls:?}");
+            for (_, fqdn, value) in added {
+                assert!(
+                    !self.fake.txt_values(fqdn).contains(value),
+                    "{fqdn} still holds an order's value"
+                );
+            }
+        }
+    }
+
+    /// Wait (up to 5 s) until `check` holds.
+    async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        check()
+    }
+
+    /// Regression caught: the wildcard's record goes at `_acme-challenge.*.<base>` (the
+    /// identifier printed with its `*.`), or the second value at `_acme-challenge.<base>`
+    /// replaces the first, so one of the two authorizations fails.
+    #[tokio::test]
+    async fn issue_wildcard_and_apex_over_dns01() {
+        let r = rig().await;
+        let solver = r.solver(Duration::from_secs(30));
+        let issued = r
+            .issue(&solver, &["*.example.test", "example.test"])
+            .await
+            .unwrap();
+        assert_valid_issue(
+            &issued,
+            r.pebble.issuing_root().await,
+            &["example.test", "any.example.test"],
+        );
+        let fqdn = "_acme-challenge.example.test";
+        let calls = r.provider.calls();
+        let adds: Vec<_> = calls
+            .iter()
+            .filter(|c| matches!(c, Call::Add { fqdn: f, zone, .. } if f == fqdn && zone == "example.test"))
+            .collect();
+        assert_eq!(adds.len(), 2, "{calls:?}");
+        assert_eq!(
+            r.provider.most_at_once(fqdn),
+            2,
+            "the two values never coexisted"
+        );
+        r.assert_all_removed();
+        assert!(r.fake.txt_values(fqdn).is_empty());
+    }
+
+    /// Regression caught: the CA is told to validate once any nameserver (or the first one)
+    /// serves the value, or before the propagation check, so a lagging nameserver fails the
+    /// authorization. Pebble's resolver sees the value at once, so the order would still
+    /// issue; the check is that Pebble's first lookup (made only after `set_ready`) comes
+    /// after the lagging nameserver began serving.
+    #[tokio::test]
+    async fn ready_only_after_all_nameservers() {
+        let r = rig().await;
+        let lag = Duration::from_secs(3);
+        r.fake.set_txt_lag(BOB, lag);
+        let solver = r.solver(Duration::from_secs(30));
+        r.issue(&solver, &["lag.example.test"]).await.unwrap();
+
+        let fqdn = "_acme-challenge.lag.example.test";
+        let (added_at, _) = r
+            .provider
+            .timed_calls()
+            .into_iter()
+            .find(|(_, c)| matches!(c, Call::Add { .. }))
+            .expect("an add");
+        let first = *r
+            .pebble_lookups(fqdn)
+            .iter()
+            .min()
+            .expect("Pebble looked the record up");
+        assert!(
+            first >= added_at + lag,
+            "the CA validated {:?} after the add, before {BOB} served it",
+            first - added_at
+        );
+        let polls_of_bob = r
+            .fake
+            .seen()
+            .iter()
+            .filter(|s| !s.recursion_desired && s.host.as_deref() == Some(BOB) && s.name == fqdn)
+            .count();
+        assert!(polls_of_bob >= 2, "{BOB} polled {polls_of_bob} times");
+        r.assert_all_removed();
+    }
+
+    /// Regression caught: a propagation timeout still sends `set_ready` (burning a failed
+    /// authorization at the CA), or the wait never ends.
+    #[tokio::test]
+    async fn propagation_timeout_fails_without_ready() {
+        let r = rig().await;
+        r.fake.set_txt_lag(BOB, Duration::MAX);
+        let solver = r.solver(Duration::from_millis(1500));
+        let started = Instant::now();
+        let err = r.issue(&solver, &["slow.example.test"]).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        match &err {
+            AcmeError::Propagation { lagging } => assert_eq!(lagging, &vec![BOB.to_string()]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(err.problem_type(), Some("dns_propagation"));
+        assert!(!err.ca_unavailable());
+        assert!(
+            r.pebble_lookups("_acme-challenge.slow.example.test")
+                .is_empty(),
+            "the CA was asked to validate"
+        );
+        r.assert_all_removed();
+    }
+
+    /// Regression caught: a record is left in the zone after the order succeeds, fails, or is
+    /// cancelled (the future dropped mid-propagation, as on shutdown), because removal ran
+    /// only on one path or only synchronously on return.
+    #[tokio::test]
+    async fn txt_removed_on_success_failure_and_cancel() {
+        let r = rig().await;
+        let solver = r.solver(Duration::from_secs(30));
+
+        // Success.
+        r.issue(&solver, &["ok.example.test"]).await.unwrap();
+        r.assert_all_removed();
+
+        // Failure: propagation never completes.
+        r.fake.set_txt_lag(BOB, Duration::MAX);
+        let short = r.solver(Duration::from_millis(800));
+        r.issue(&short, &["fail.example.test"]).await.unwrap_err();
+        r.assert_all_removed();
+
+        // Cancel: drop the order future while it waits for propagation.
+        let added = r.provider.added();
+        let fqdn = "_acme-challenge.cancel.example.test";
+        tokio::select! {
+            _ = r.issue(&solver, &["cancel.example.test"]) => panic!("the order finished before it was cancelled"),
+            _ = async {
+                added.notified().await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            } => {}
+        }
+        assert!(
+            r.provider
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Add { fqdn: f, .. } if f == fqdn)),
+            "the cancelled order published nothing"
+        );
+        let fake = r.fake.clone();
+        assert!(
+            eventually(|| fake.txt_values(fqdn).is_empty()).await,
+            "the cancelled order's record was left behind"
+        );
+        r.assert_all_removed();
+    }
+
+    /// Regression caught: cleanup removes every value at the record name (or a provider's
+    /// remove replaces the record set) instead of only the value the order added, deleting a
+    /// record a second order or someone else put there.
+    #[tokio::test]
+    async fn other_values_at_name_kept() {
+        let r = rig().await;
+        let fqdn = "_acme-challenge.keep.example.test";
+        r.fake.add_txt(fqdn, "someone-else");
+        let solver = r.solver(Duration::from_secs(30));
+        r.issue(&solver, &["keep.example.test"]).await.unwrap();
+        r.assert_all_removed();
+        assert_eq!(r.fake.txt_values(fqdn), vec!["someone-else".to_string()]);
+    }
+
+    /// Regression caught: the TXT value (the key authorization's digest) is carried into an
+    /// error's Display or Debug, or into the `dns_cleanup_failed` log line.
+    #[tokio::test]
+    async fn dns01_secrets_not_in_errors() {
+        let r = rig().await;
+
+        // A propagation timeout whose cleanup also fails (so the log line is written).
+        r.fake.set_txt_lag(BOB, Duration::MAX);
+        r.provider.fail_remove(true);
+        let short = r.solver(Duration::from_millis(800));
+        let timeout_err = r.issue(&short, &["secret.example.test"]).await.unwrap_err();
+        assert!(matches!(timeout_err, AcmeError::Propagation { .. }));
+        let line = r.log.text();
+        assert!(line.contains("\"event\":\"dns_cleanup_failed\""), "{line}");
+        assert!(line.contains("\"provider\":\"cloudflare\""), "{line}");
+        assert!(
+            line.contains("\"name\":\"_acme-challenge.secret.example.test\""),
+            "{line}"
+        );
+
+        // A provider that refuses the add.
+        r.provider.fail_remove(false);
+        r.provider.fail_add(true);
+        let add_err = r
+            .issue(&short, &["refused.example.test"])
+            .await
+            .unwrap_err();
+        assert!(matches!(add_err, AcmeError::DnsProvider(_)), "{add_err:?}");
+        assert_eq!(add_err.problem_type(), Some("dns_provider"));
+
+        let values = r.provider.added_values();
+        assert_eq!(values.len(), 2);
+        let mut texts = vec![line];
+        for err in [&timeout_err, &add_err] {
+            texts.push(err.to_string());
+            texts.push(format!("{err:?}"));
+            texts.push(format!("{err:#?}"));
+        }
+        for t in &texts {
+            for v in &values {
+                assert!(!t.contains(v.as_str()), "TXT value leaked into: {t}");
+            }
+        }
+    }
+
+    /// Regression caught: a name whose zone no configured provider serves (or whose zone
+    /// cannot be found) places a CA order first and fails afterwards, spending CA budget.
+    /// The CA here is stopped before the order: placing one would give a transport error.
+    #[tokio::test]
+    async fn dns01_unserved_zone_places_no_order() {
+        let fake = Arc::new(FakeDns::start().await);
+        fake.add_nameserver("other.test", "ns1.other.test").await;
+        let p = Pebble::start_with_dns(fake.addr());
+        let tmp = tempfile::tempdir().unwrap();
+        let acct = account(&p, &tmp.path().join("store")).await;
+        drop(p);
+        let provider = MemProvider::new(fake.clone(), ProviderKind::Cloudflare);
+        let resolver = Resolver::new(vec![fake.addr()], fake.port())
+            .with_query_timeout(Duration::from_millis(300));
+        let providers: Vec<Arc<dyn DnsProvider>> = vec![provider.clone()];
+        let solver = DnsSolver::new(resolver, providers);
+        let responder = TestResponder::new();
+
+        let err = issue(
+            &acct,
+            &names(&["a.other.test"]),
+            Challenge::Dns01,
+            &responder,
+            Some(&solver),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AcmeError::NoDnsProvider { .. }), "{err:?}");
+        assert_eq!(err.problem_type(), Some("no_dns_provider"));
+
+        let err = issue(
+            &acct,
+            &names(&["a.nozone.invalid"]),
+            Challenge::Dns01,
+            &responder,
+            Some(&solver),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AcmeError::DnsDiscovery(_)), "{err:?}");
+        assert_eq!(err.problem_type(), Some("dns_discovery"));
+
+        let err = issue(
+            &acct,
+            &names(&["a.other.test"]),
+            Challenge::Dns01,
+            &responder,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AcmeError::NoDnsProvider { .. }), "{err:?}");
+        assert!(provider.calls().is_empty());
+    }
 }

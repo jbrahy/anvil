@@ -156,6 +156,7 @@ impl Issuer for FakeIssuer {
         names: &'a [String],
         challenge: Challenge,
         _responder: &'a dyn Challenges,
+        _dns: Option<&'a anvil_acme::dns::DnsSolver>,
         replaces: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Issued, OrderError>> {
         Box::pin(async move {
@@ -1531,7 +1532,14 @@ async fn staging_issuer_uses_own_account() {
     let names = vec!["staging.anvil.test".to_string()];
     for _ in 0..2 {
         issuer
-            .issue(Ca::Staging, &names, Challenge::Http01, &responder, None)
+            .issue(
+                Ca::Staging,
+                &names,
+                Challenge::Http01,
+                &responder,
+                None,
+                None,
+            )
             .await
             .unwrap();
     }

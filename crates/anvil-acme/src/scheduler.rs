@@ -32,6 +32,7 @@
 //! `<store>/scheduler-state.json`; the weekly per-domain counts are rebuilt at start from the
 //! certificates in the store that were not same-names renewals.
 
+use crate::dns::DnsSolver;
 use crate::limits::{Limits, OrderKind, Refusal, Reservation};
 use crate::order;
 use crate::store::{ManagedStore, Meta};
@@ -126,13 +127,14 @@ pub trait Issuer: Send + Sync {
     /// Whether a staging CA is configured.
     fn has_staging(&self) -> bool;
     /// Order a certificate. `replaces` is the chain of the certificate this renews, given
-    /// only for a production order by the account that issued it.
+    /// only for a production order by the account that issued it. `dns` answers DNS-01.
     fn issue<'a>(
         &'a self,
         ca: Ca,
         names: &'a [String],
         challenge: Challenge,
         responder: &'a dyn Challenges,
+        dns: Option<&'a DnsSolver>,
         replaces: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Issued, OrderError>>;
     /// The production CA's renewal window for the leaf of `chain_pem`.
@@ -206,19 +208,25 @@ impl Issuer for AcmeIssuer {
         names: &'a [String],
         challenge: Challenge,
         responder: &'a dyn Challenges,
+        dns: Option<&'a DnsSolver>,
         replaces: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Issued, OrderError>> {
         Box::pin(async move {
             let since = std::time::SystemTime::now();
             match ca {
-                Ca::Production => {
-                    order::issue_replacing(&self.production, names, challenge, responder, replaces)
-                        .await
-                        .map_err(|e| with_retry(&self.production, since, e))
-                }
+                Ca::Production => order::issue_replacing(
+                    &self.production,
+                    names,
+                    challenge,
+                    responder,
+                    dns,
+                    replaces,
+                )
+                .await
+                .map_err(|e| with_retry(&self.production, since, e)),
                 Ca::Staging => {
                     let account = self.staging_account().await?;
-                    order::issue(account, names, challenge, responder)
+                    order::issue(account, names, challenge, responder, dns)
                         .await
                         .map_err(|e| with_retry(account, since, e))
                 }
@@ -1054,6 +1062,8 @@ impl Shared {
                     &job.names,
                     job.challenge,
                     &*self.challenges,
+                    // Task 6 wires the DNS-01 solver through the scheduler.
+                    None,
                     job.replaces.as_deref(),
                 )
                 .await;

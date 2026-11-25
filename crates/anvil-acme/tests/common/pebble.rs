@@ -33,7 +33,7 @@ pub struct Pebble {
     tls: Option<std::net::TcpListener>,
     // Drop order: Pebble first, then challtestsrv, then the config directory.
     _pebble: Guard,
-    _challtest: Guard,
+    _challtest: Option<Guard>,
     _tmp: tempfile::TempDir,
 }
 
@@ -100,6 +100,44 @@ fn wait_for_tcp(port: u16, what: &str, child: &mut Guard, log: &std::path::Path)
     );
 }
 
+/// pebble-challtestsrv on a free port, answering DNS only.
+fn start_challtestsrv(tmp: &tempfile::TempDir) -> (SocketAddr, Guard) {
+    let challtest_bin = find_bin("CHALLTESTSRV_BIN", "pebble-challtestsrv");
+    let dns_port = free_udp_port();
+    let challtest_mgmt = free_port();
+    let challtest_log = tmp.path().join("challtestsrv.log");
+    let mut challtest = spawn(
+        &challtest_bin,
+        &[
+            "-defaultIPv4",
+            "127.0.0.1",
+            "-defaultIPv6",
+            "",
+            "-dnsserver",
+            &format!("127.0.0.1:{dns_port}"),
+            "-management",
+            &format!("127.0.0.1:{challtest_mgmt}"),
+            "-http01",
+            "",
+            "-https01",
+            "",
+            "-tlsalpn01",
+            "",
+            "-doh",
+            "",
+        ],
+        &[],
+        &challtest_log,
+    );
+    wait_for_tcp(
+        challtest_mgmt,
+        "pebble-challtestsrv",
+        &mut challtest,
+        &challtest_log,
+    );
+    (SocketAddr::from(([127, 0, 0, 1], dns_port)), challtest)
+}
+
 fn spawn(
     bin: &std::path::Path,
     args: &[&str],
@@ -119,9 +157,19 @@ fn spawn(
 }
 
 impl Pebble {
+    /// Pebble with pebble-challtestsrv as its DNS server.
     pub fn start() -> Pebble {
+        Pebble::start_inner(None)
+    }
+
+    /// Pebble resolving through `dns` (the fake DNS server), without challtestsrv. Pebble's VA
+    /// reads DNS-01 TXT records from it, over TCP with recursion desired.
+    pub fn start_with_dns(dns: SocketAddr) -> Pebble {
+        Pebble::start_inner(Some(dns))
+    }
+
+    fn start_inner(dns: Option<SocketAddr>) -> Pebble {
         let pebble_bin = find_bin("PEBBLE_BIN", "pebble");
-        let challtest_bin = find_bin("CHALLTESTSRV_BIN", "pebble-challtestsrv");
         let tmp = tempfile::tempdir().unwrap();
 
         // Pebble's HTTPS certificate: a throwaway CA and a localhost leaf.
@@ -140,38 +188,13 @@ impl Pebble {
         std::fs::write(&cert_path, leaf.pem()).unwrap();
         std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
 
-        let dns_port = free_udp_port();
-        let challtest_mgmt = free_port();
-        let challtest_log = tmp.path().join("challtestsrv.log");
-        let mut challtest = spawn(
-            &challtest_bin,
-            &[
-                "-defaultIPv4",
-                "127.0.0.1",
-                "-defaultIPv6",
-                "",
-                "-dnsserver",
-                &format!("127.0.0.1:{dns_port}"),
-                "-management",
-                &format!("127.0.0.1:{challtest_mgmt}"),
-                "-http01",
-                "",
-                "-https01",
-                "",
-                "-tlsalpn01",
-                "",
-                "-doh",
-                "",
-            ],
-            &[],
-            &challtest_log,
-        );
-        wait_for_tcp(
-            challtest_mgmt,
-            "pebble-challtestsrv",
-            &mut challtest,
-            &challtest_log,
-        );
+        let (dns_addr, challtest) = match dns {
+            Some(addr) => (addr, None),
+            None => {
+                let (addr, guard) = start_challtestsrv(&tmp);
+                (addr, Some(guard))
+            }
+        };
 
         let http = free_listener();
         let tls = free_listener();
@@ -207,7 +230,7 @@ impl Pebble {
                 "-config",
                 config_path.to_str().unwrap(),
                 "-dnsserver",
-                &format!("127.0.0.1:{dns_port}"),
+                &dns_addr.to_string(),
             ],
             &[
                 ("PEBBLE_VA_NOSLEEP", "1"),
