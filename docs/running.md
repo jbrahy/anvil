@@ -218,8 +218,9 @@ own listener ports the CA reaches. They do not open a port.
   name.
 
 A name held back by the hourly or concurrent limit simply waits its turn (no log line). Due work
-starts in this order: renewals, soonest expiry first; then names never ordered; then retries. A
-failing name therefore never holds up a healthy one.
+starts in this order: renewals, soonest expiry first; then names never ordered; then the rest
+(the next challenge of a name whose first one failed, and retries). A failing name therefore
+never holds up a healthy one.
 
 ### Backoff, giving up and staging-first
 
@@ -327,7 +328,8 @@ Warnings (a store write that failed and is being retried, an unreadable `meta.to
 that cannot be loaded) go to the ordinary stderr log. The account is loaded in the background and
 retried (5 seconds, doubling, at most an hour), so a CA outage never stops anvil from serving.
 
-A `default_cert` that is not in the store yet, but is in the plan, is a warning under `[acme]`:
+A `default_cert` that is not in the store yet (or whose directory holds no certificate: empty,
+or a link that leads nowhere), but is in the plan, is a warning under `[acme]`:
 anvil starts without a default certificate until it is issued. A default that is present but does
 not load stays an error.
 

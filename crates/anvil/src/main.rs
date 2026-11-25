@@ -166,10 +166,16 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
         .iter()
         .map(|(n, why)| (n.clone(), why.to_string()))
         .collect();
+    let planned: std::collections::HashSet<&str> = plan
+        .certs
+        .iter()
+        .flat_map(|c| c.names.iter().map(String::as_str))
+        .collect();
     for (dir, meta) in anvil_acme::store::read_metas(&acme.store) {
         let stuck: Vec<String> = meta
             .names
             .iter()
+            .filter(|n| !planned.contains(n.as_str()))
             .filter_map(|n| {
                 anvil_acme::unissuable_reason(n, &unissuable).map(|why| format!("{n} ({why})"))
             })

@@ -1894,6 +1894,14 @@ async fn wildcard_lineage_is_not_narrowed() {
             x.account = "";
             x.write(store);
             Seed::new("a.sub.example", &["a.sub.example"], t - d(61), t + d(29)).write(store);
+            // Under the suffix too, but planned (an exact rule): renewed.
+            Seed::new(
+                "www.example.com",
+                &["www.example.com"],
+                t - d(61),
+                t + d(29),
+            )
+            .write(store);
             Seed::new(
                 "gone.example",
                 &["gone.example", "*.gone.example"],
@@ -1904,7 +1912,11 @@ async fn wildcard_lineage_is_not_narrowed() {
         },
     );
     rig.sched.set_routes(
-        vec![req("example.com"), req("gone.example")],
+        vec![
+            req("example.com"),
+            req("www.example.com"),
+            req("gone.example"),
+        ],
         unissuable(&["*.example.com", "*.only.example", "*.sub.example"]),
     );
     rig.settle().await;
@@ -1915,6 +1927,7 @@ async fn wildcard_lineage_is_not_narrowed() {
         rig.meta("example.com").unwrap().names,
         s(&["example.com", "*.example.com"])
     );
+    assert_eq!(rig.issuer.calls_for("www.example.com").len(), 1);
     let gone = rig.issuer.calls_for("gone.example");
     assert_eq!(gone.len(), 1);
     assert_eq!(gone[0].names, s(&["gone.example"]));
@@ -2014,6 +2027,43 @@ async fn healthy_names_go_before_retries() {
     assert_eq!(retries, 15);
 }
 
+/// Regression caught: with 40 new names that always fail sorting before `z.example`, their
+/// fall-throughs and retries go first and `z.example` waits hours. Every name never ordered
+/// gets its first order (here, z.example's issues) before any failing name's second.
+#[tokio::test]
+async fn new_names_go_before_fall_throughs() {
+    let rig = Rig::new(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| (c.names[0] != "z.example").then(challenge_failed)),
+            )
+        },
+    );
+    let mut plan: Vec<CertRequest> = (0..40).map(|i| req(&format!("a{i:02}.example"))).collect();
+    plan.push(req("z.example"));
+    rig.sched.set_plan(plan);
+    for _ in 0..(3 * 60) {
+        rig.settle().await;
+        rig.clock.advance(Duration::minutes(1));
+        if rig.meta("z.example").is_some() {
+            break;
+        }
+    }
+    let calls = rig.issuer.calls();
+    let z = calls
+        .iter()
+        .position(|c| c.names[0] == "z.example")
+        .expect("z.example was never ordered");
+    assert_eq!(
+        z, 40,
+        "z.example's order came after a failing name's second"
+    );
+    assert!(rig.meta("z.example").is_some());
+}
+
 /// Regression caught: a renewal for the same names spends (or is refused by) its domain's
 /// weekly cap, so renewals and new names compete for it; or the counts rebuilt at start
 /// include such renewals.
@@ -2084,6 +2134,16 @@ async fn empty_store_directory_is_absent() {
         assert_eq!(rig.issuer.calls_for(n).len(), 1, "{n} not ordered");
         assert!(rig.meta(n).is_some(), "{n} not stored");
     }
+    // A directory holding something else (another tool's file names) is not the store's
+    // to replace: no order, which could never be written.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(certs.join("other.example"))
+        .unwrap();
+    std::fs::write(certs.join("other.example").join("cert.crt"), "x").unwrap();
+    rig.sched.set_plan(vec![req("other.example")]);
+    rig.settle().await;
+    assert!(rig.issuer.calls_for("other.example").is_empty());
     // An unmanaged directory with a certificate in it is not touched.
     unmanaged(
         &rig.root,

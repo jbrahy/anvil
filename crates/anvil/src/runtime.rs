@@ -113,15 +113,18 @@ fn listener_keys(listeners: &[Listener]) -> Vec<ListenerKey> {
 
 /// Loads the certificate store. With `[acme]`, a default certificate that is absent from
 /// the store and in the plan (`planned` dirs) is not an error: the store loads without a
-/// default (a warning) until the scheduler issues it. A default that is present but does
-/// not load stays an error.
+/// default (a warning) until the scheduler issues it. Absent includes a directory that holds
+/// no certificate (empty, or a link that leads nowhere), which the scheduler fills. A
+/// default that is present but does not load stays an error.
 pub(crate) fn load_certs(
     dir: &Path,
     default: Option<&str>,
     planned: &[String],
 ) -> Result<(CertStore, Vec<anvil_tls::LoadError>), String> {
     let pending_default = default.filter(|d| {
-        planned.iter().any(|p| p == d) && std::fs::symlink_metadata(dir.join(d)).is_err()
+        planned.iter().any(|p| p == d)
+            && (std::fs::symlink_metadata(dir.join(d)).is_err()
+                || anvil_acme::store::holds_no_certificate(&dir.join(d)))
     });
     if let Some(d) = pending_default {
         eprintln!(
@@ -499,5 +502,72 @@ where
             let _ = writeln!(out, "{line}");
         }
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(src: &str) -> Policy {
+        let config = anvil_config::parse_str(src, Path::new("t.toml")).unwrap();
+        Policy::compile(&LoadedConfig {
+            config,
+            config_path: PathBuf::from("t.toml"),
+            data: Default::default(),
+        })
+        .unwrap()
+    }
+
+    const ACME: &str = r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.a]
+upstream = "up"
+[acme]
+email = "ops@example.com"
+store = "/var/lib/anvil"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+[[listeners.rules]]
+match = { host = "example.com" }
+then = [{ site = "a" }]
+[[listeners.rules]]
+match = { host = { suffix = "example.com" } }
+then = [{ site = "a" }]
+"#;
+
+    /// Regression caught: the scheduler gets the certificates but not the routed names that
+    /// cannot be issued, so it renews a stored `[example.com, *.example.com]` as
+    /// `[example.com]`.
+    #[test]
+    fn acme_plan_carries_unissuable_names() {
+        let (certs, unissuable) = acme_plan(&policy(ACME));
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].names, ["example.com"]);
+        assert_eq!(
+            unissuable,
+            [(
+                "*.example.com".to_string(),
+                "needs DNS-01 (plan 2b)".to_string()
+            )]
+        );
+    }
+
+    /// Regression caught: a planned default certificate whose directory is empty (or a link
+    /// that leads nowhere) stops startup, though the scheduler would issue into it.
+    #[test]
+    fn empty_planned_default_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("example.com")).unwrap();
+        std::os::unix::fs::symlink("nowhere", tmp.path().join("b.example.com")).unwrap();
+        let planned = vec!["example.com".to_string(), "b.example.com".to_string()];
+        let (store, _) = load_certs(tmp.path(), Some("example.com"), &planned).unwrap();
+        assert!(store.default_entry().is_none());
+        assert!(load_certs(tmp.path(), Some("b.example.com"), &planned).is_ok());
+        // Not planned: still an error.
+        assert!(load_certs(tmp.path(), Some("example.com"), &[]).is_err());
     }
 }

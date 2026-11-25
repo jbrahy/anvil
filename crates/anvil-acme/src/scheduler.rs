@@ -268,6 +268,9 @@ struct Track {
     restored: bool,
     /// The CA issued; the store write is retried, the order never.
     pending: Option<Arc<Pending>>,
+    /// An order for it has ended since it was last issued: it is no longer a name never
+    /// ordered (a fall-through to the next challenge waits behind those).
+    attempted: bool,
 }
 
 /// What `<store>/scheduler-state.json` holds.
@@ -398,8 +401,7 @@ struct Entry {
     meta: Result<Option<Meta>, String>,
     /// The chain, when the pair loads.
     chain: Option<String>,
-    /// Neither `fullchain.pem` nor `privkey.pem` is there (an empty directory, or a link
-    /// that leads nowhere).
+    /// It holds no certificate: an empty directory, or a link that leads nowhere.
     empty: bool,
 }
 
@@ -468,7 +470,7 @@ fn scan(store: &ManagedStore) -> Vec<Entry> {
             Entry {
                 meta: store.read_meta(&dir).map_err(|e| e.to_string()),
                 chain: load_pair(&path),
-                empty: !path.join("fullchain.pem").exists() && !path.join("privkey.pem").exists(),
+                empty: crate::store::holds_no_certificate(&path),
                 dir,
             }
         })
@@ -829,11 +831,15 @@ impl Shared {
                 chain: None,
             });
         }
-        // Renewals by expiry, then names never ordered, then retries: a name whose last
-        // round failed never holds up the others.
-        let failing = |dir: &str| st.tracks.get(dir).is_some_and(|t| t.failures > 0);
+        // Renewals by expiry, then names never ordered, then the rest (a fall-through, a
+        // retry): a failing name never holds up the others.
+        let attempted = |dir: &str| {
+            st.tracks
+                .get(dir)
+                .is_some_and(|t| t.failures > 0 || t.attempted)
+        };
         candidates.sort_by_cached_key(|c| {
-            let class = if failing(&c.dir) {
+            let class = if attempted(&c.dir) {
                 2
             } else if c.meta.is_some() {
                 0
@@ -1191,6 +1197,7 @@ impl Shared {
                 st.busy_names.remove(n);
             }
             let track = st.tracks.entry(job.dir.clone()).or_default();
+            track.attempted = true;
             let line = |result: &str, error: Option<&str>, next: Option<OffsetDateTime>| {
                 order_line(
                     now,

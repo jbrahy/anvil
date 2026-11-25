@@ -460,6 +460,16 @@ fn validate_warns_about_private_suffixes_and_unrenewable_lineages() {
          challenge = \"http-01\"\naccount = \"\"\n",
     )
     .unwrap();
+    // A planned name under the suffix: anvil renews it, so no warning.
+    let planned = store.join("certs").join("www.wild.example.com");
+    std::fs::create_dir_all(&planned).unwrap();
+    std::fs::write(
+        planned.join("meta.toml"),
+        "names = [\"www.wild.example.com\"]\nissuer = \"x\"\n\
+         not_before = \"2026-01-01T00:00:00Z\"\nnot_after = \"2026-04-01T00:00:00Z\"\n\
+         challenge = \"http-01\"\naccount = \"\"\n",
+    )
+    .unwrap();
     let write = |ca: &str| {
         let path = tmp.path().join("anvil.toml");
         std::fs::write(
@@ -479,7 +489,7 @@ name = "https"
 bind = ["0.0.0.0:443"]
 tls = "auto"
 [[listeners.rules]]
-match = {{ any = [{{ host = "a.example.com" }}, {{ host = "nas.lan" }}, {{ host = "db.internal" }}] }}
+match = {{ any = [{{ host = "a.example.com" }}, {{ host = "nas.lan" }}, {{ host = "db.internal" }}, {{ host = "www.wild.example.com" }}] }}
 then = [{{ site = "a" }}]
 [[listeners.rules]]
 match = {{ host = {{ suffix = "wild.example.com" }} }}
@@ -523,7 +533,8 @@ then = [{{ site = "a" }}]
         .arg(write(""))
         .assert()
         .success()
-        .stderr(predicates::str::contains(lineage_warning));
+        .stderr(predicates::str::contains(lineage_warning))
+        .stderr(predicates::str::contains("certificate www.wild.example.com").not());
     assert!(
         !store.join("accounts").exists(),
         "validate created part of the store"

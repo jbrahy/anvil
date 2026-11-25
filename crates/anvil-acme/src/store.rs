@@ -517,6 +517,17 @@ fn is_empty_dir(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none())
 }
 
+/// Whether `certs/<dir>` at `path` holds no certificate in a shape a write may replace: a
+/// link that leads nowhere, or an empty directory. Anything else there (a file of any name)
+/// is left alone.
+pub fn holds_no_certificate(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::metadata(path).is_err(),
+        Ok(m) if m.is_dir() => is_empty_dir(path),
+        _ => false,
+    }
+}
+
 /// Every managed certificate under `<root>/certs` (directory name and meta), read without
 /// creating or changing anything. Directories without a readable `meta.toml` are left out.
 pub fn read_metas(root: &Path) -> Vec<(String, Meta)> {
