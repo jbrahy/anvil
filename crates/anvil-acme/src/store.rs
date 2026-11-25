@@ -89,6 +89,11 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub next_attempt: Option<OffsetDateTime>,
+    /// Issued by anvil as a renewal for the same names as the certificate it replaced. Such
+    /// a certificate is not counted against its domain's weekly cap when the counts are
+    /// rebuilt at start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renewal: bool,
 }
 
 mod ari_window {
@@ -343,13 +348,15 @@ impl ManagedStore {
         let vdir = self.root.join("versions").join(dir_name);
         create_private_dir(&vdir)?;
 
-        // The version the link points at now, if any. A real directory is not ours.
+        // The version the link points at now, if any. A real directory is not ours, unless it
+        // is empty (it holds nothing to lose).
         let previous = match std::fs::symlink_metadata(&link) {
             Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&link)
                 .map_err(io_err(&link))?
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.parse::<u64>().ok()),
+            Ok(m) if m.is_dir() && std::fs::remove_dir(&link).is_ok() => None,
             Ok(_) => return Err(StoreError::NotManaged(dir_name.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_err(&link)(e)),
@@ -408,6 +415,7 @@ impl ManagedStore {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.parse::<u64>().ok())),
+            Ok(m) if m.is_dir() && is_empty_dir(&link) => Ok(None),
             Ok(_) => Err(StoreError::NotManaged(dir_name.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_err(&link)(e)),
@@ -503,4 +511,26 @@ impl ManagedStore {
                 reason: e.to_string(),
             })
     }
+}
+
+fn is_empty_dir(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none())
+}
+
+/// Every managed certificate under `<root>/certs` (directory name and meta), read without
+/// creating or changing anything. Directories without a readable `meta.toml` are left out.
+pub fn read_metas(root: &Path) -> Vec<(String, Meta)> {
+    let Ok(read) = std::fs::read_dir(root.join("certs")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Meta)> = read
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .filter_map(|n| {
+            let text = std::fs::read_to_string(root.join("certs").join(&n).join(META)).ok()?;
+            Some((n, toml::from_str(&text).ok()?))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }

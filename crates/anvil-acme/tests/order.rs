@@ -344,3 +344,38 @@ async fn refused_put_stops_before_validation() {
         assert_eq!(responder.outstanding(), 0);
     }
 }
+
+/// Regression caught: the CA registers an account, saving it fails, and the retry registers
+/// a second account (the first is lost with its order history and rate-limit standing).
+#[tokio::test]
+async fn unsaved_account_is_saved_on_retry_not_registered_again() {
+    let p = Pebble::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let accounts = root.join("accounts");
+    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let mut loader = anvil_acme::account::AccountLoader::default();
+    let first = loader
+        .load(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await;
+    assert!(first.is_err(), "the account file could not be written");
+    let registered = loader.unsaved_id().expect("the registered account is kept");
+
+    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let account = loader
+        .load(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await
+        .unwrap();
+    assert_eq!(account.id(), registered, "a second account was registered");
+    assert!(loader.unsaved_id().is_none());
+    let reloaded = load_or_create(&store, &p.directory_url, EMAIL, &p.api_roots())
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded.id(),
+        registered,
+        "the saved account is not the registered one"
+    );
+}

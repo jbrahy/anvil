@@ -80,6 +80,8 @@ struct FakeIssuer {
     panic_on: Mutex<HashSet<String>>,
     /// How long issued certificates are valid.
     validity: Mutex<Duration>,
+    /// The renewal window `renewal_info` answers with; none: an error.
+    window: Mutex<Option<(OffsetDateTime, OffsetDateTime)>>,
 }
 
 impl FakeIssuer {
@@ -101,6 +103,7 @@ impl FakeIssuer {
             bad_key: Mutex::new(HashSet::new()),
             panic_on: Mutex::new(HashSet::new()),
             validity: Mutex::new(Duration::days(90)),
+            window: Mutex::new(None),
         })
     }
     fn set_fail(&self, fail: FailRule) {
@@ -213,7 +216,17 @@ impl Issuer for FakeIssuer {
         &'a self,
         _chain_pem: &'a str,
     ) -> BoxFuture<'a, Result<RenewalWindow, AcmeError>> {
-        Box::pin(async { Err(AcmeError::Protocol("no ARI in the fake")) })
+        let window = *self.window.lock().unwrap();
+        Box::pin(async move {
+            match window {
+                Some((start, end)) => Ok(RenewalWindow {
+                    start,
+                    end,
+                    explanation_url: None,
+                }),
+                None => Err(AcmeError::Protocol("no ARI in the fake")),
+            }
+        })
     }
 }
 
@@ -437,6 +450,7 @@ impl Seed<'_> {
             last_error: None,
             failures: self.failures,
             next_attempt: self.next_attempt,
+            renewal: false,
         };
         store
             .write_cert(self.dir, &p.chain_pem, &p.key_pem, &meta)
@@ -728,9 +742,10 @@ async fn fallthrough_then_backoff() {
     assert_eq!(rig.issuer.calls_for("both.example").len(), 4);
 }
 
-/// Regression caught: after three failed rounds production is hammered again, the staging
-/// certificate is installed, production is tried although staging failed, or staging is
-/// never used.
+/// Regression caught: after three failed production orders production is hammered again,
+/// staging is waited for until three whole rounds failed (each round can spend two
+/// production authorizations), the staging certificate is installed, production is tried
+/// although staging failed, or staging is never used.
 #[tokio::test]
 async fn staging_first_after_three_failures() {
     let name = "flaky.example";
@@ -744,49 +759,46 @@ async fn staging_first_after_three_failures() {
             )
         },
     );
+    let round = |from: usize| -> Vec<(Ca, Challenge)> {
+        rig.issuer.calls()[from..]
+            .iter()
+            .map(|c| (c.ca, c.challenge))
+            .collect()
+    };
+    use Ca::{Production as P, Staging as S};
+    use Challenge::{Http01 as H, TlsAlpn01 as A};
     rig.sched.set_plan(vec![req(name)]);
-    // Rounds 1 to 3: production only, each round both challenges.
-    for wait in [0, 1, 2] {
-        rig.clock.advance(Duration::minutes(wait));
-        rig.settle().await;
-    }
-    let cas: Vec<Ca> = rig.issuer.calls().iter().map(|c| c.ca).collect();
-    assert_eq!(cas, vec![Ca::Production; 6]);
-
-    // Round 4: staging first (succeeds, not installed), then production (fails).
-    rig.clock.advance(Duration::minutes(4));
+    // Round 1: production, both challenges: two failed production orders.
     rig.settle().await;
+    assert_eq!(round(0), vec![(P, A), (P, H)]);
+
+    // Round 2: the third production failure, then staging first (succeeds, not installed)
+    // and production again (fails).
+    rig.clock.advance(Duration::minutes(1));
+    rig.settle().await;
+    assert_eq!(round(2), vec![(P, A), (S, H), (P, H)]);
     assert!(
         rig.meta(name).is_none(),
         "the staging certificate was installed"
     );
     assert!(rig.issued().is_empty());
-    let round4: Vec<(Ca, Challenge)> = rig.issuer.calls()[6..]
-        .iter()
-        .map(|c| (c.ca, c.challenge))
-        .collect();
-    assert_eq!(
-        round4,
-        vec![
-            (Ca::Staging, Challenge::TlsAlpn01),
-            (Ca::Production, Challenge::TlsAlpn01),
-            (Ca::Production, Challenge::Http01),
-        ]
-    );
 
-    // Round 5: staging fails both challenges, so production is not tried.
+    // Round 3: staging first from the start.
+    rig.clock.advance(Duration::minutes(2));
+    rig.settle().await;
+    assert_eq!(round(5), vec![(S, A), (P, A), (P, H)]);
+
+    // Round 4: staging fails both challenges, so production is not tried.
     rig.issuer.set_fail(Box::new(|_| Some(challenge_failed())));
+    rig.clock.advance(Duration::minutes(4));
+    rig.settle().await;
+    assert_eq!(round(8), vec![(S, A), (S, H)]);
+
+    // Round 5: staging passes, production passes; the production certificate is installed.
+    rig.issuer.set_fail(Box::new(|_| None));
     rig.clock.advance(Duration::minutes(8));
     rig.settle().await;
-    let round5: Vec<Ca> = rig.issuer.calls()[9..].iter().map(|c| c.ca).collect();
-    assert_eq!(round5, vec![Ca::Staging, Ca::Staging]);
-
-    // Round 6: staging passes, production passes; the production certificate is installed.
-    rig.issuer.set_fail(Box::new(|_| None));
-    rig.clock.advance(Duration::minutes(16));
-    rig.settle().await;
-    let round6: Vec<Ca> = rig.issuer.calls()[11..].iter().map(|c| c.ca).collect();
-    assert_eq!(round6, vec![Ca::Staging, Ca::Production]);
+    assert_eq!(round(10), vec![(S, A), (P, A)]);
     let meta = rig.meta(name).unwrap();
     assert!(meta.issuer.contains("fake production"), "{}", meta.issuer);
     assert_eq!(meta.failures, 0);
@@ -811,16 +823,16 @@ async fn production_starts_with_the_challenge_staging_passed() {
         },
     );
     rig.sched.set_plan(vec![req(name)]);
-    for wait in [0, 1, 2, 4] {
+    for wait in [0, 1, 2] {
         rig.clock.advance(Duration::minutes(wait));
         rig.settle().await;
     }
-    let round4: Vec<(Ca, Challenge)> = rig.issuer.calls()[6..]
+    let round3: Vec<(Ca, Challenge)> = rig.issuer.calls()[5..]
         .iter()
         .map(|c| (c.ca, c.challenge))
         .collect();
     assert_eq!(
-        round4,
+        round3,
         vec![
             (Ca::Staging, Challenge::TlsAlpn01),
             (Ca::Staging, Challenge::Http01),
@@ -1658,10 +1670,13 @@ async fn expiry_alert_once_per_day() {
         .iter()
         .map(|l| l["cert"].as_str().unwrap().to_string())
         .collect();
+    // Every managed certificate is reported, its names planned or not; an unmanaged one
+    // only while it serves a planned name.
     assert_eq!(
         certs,
-        ["soon.example", "manual.example"].map(String::from).into(),
-        "left.example's names left the plan"
+        ["soon.example", "manual.example", "left.example"]
+            .map(String::from)
+            .into(),
     );
     for l in &first {
         let keys: HashSet<&str> = l.as_object().unwrap().keys().map(String::as_str).collect();
@@ -1675,12 +1690,12 @@ async fn expiry_alert_once_per_day() {
     rig.sched.run_once().await;
     assert_eq!(
         events(&rig, "cert_expiring").len(),
-        2,
+        3,
         "alerted twice inside a day"
     );
     rig.clock.advance(Duration::hours(1));
     rig.sched.run_once().await;
-    assert_eq!(events(&rig, "cert_expiring").len(), 4);
+    assert_eq!(events(&rig, "cert_expiring").len(), 6);
 
     // manual.example expires: one cert_expired line, then nothing more about it.
     rig.clock.set(t + d(3) + Duration::seconds(1));
@@ -1699,23 +1714,21 @@ async fn expiry_alert_once_per_day() {
         "an expired certificate was reported as expiring"
     );
 
-    // Its names leave the plan and return within the day: the alert state was forgotten,
-    // so it is reported at once again.
-    let before = events(&rig, "cert_expiring").len();
+    // The plan drops every name but later.example: the managed certificates are still
+    // reported, the unmanaged one is not.
     rig.sched.set_plan(vec![req("later.example")]);
+    let before = events(&rig, "cert_expiring").len();
+    rig.clock.advance(d(1));
     rig.sched.run_once().await;
+    let after: HashSet<String> = events(&rig, "cert_expiring")[before..]
+        .iter()
+        .map(|l| l["cert"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(
-        events(&rig, "cert_expiring").len(),
-        before,
-        "left the plan, still alerted"
-    );
-    rig.sched.set_plan(plan());
-    rig.sched.run_once().await;
-    assert!(
-        events(&rig, "cert_expiring")[before..]
-            .iter()
-            .any(|l| l["cert"] == "soon.example"),
-        "alert state of a name that left the plan was kept"
+        after,
+        ["soon.example", "left.example", "later.example"]
+            .map(String::from)
+            .into()
     );
 }
 
@@ -1844,4 +1857,283 @@ async fn ari_window_respected() {
     let lines = log.orders_for(name);
     assert_eq!(lines.len(), 2);
     assert!(lines.iter().all(|l| l["result"] == "issued"), "{lines:?}");
+}
+
+const DNS01: &str = "needs DNS-01 (plan 2b)";
+
+fn unissuable(names: &[&str]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), DNS01.to_string()))
+        .collect()
+}
+
+/// Regression caught: an imported certbot lineage `[example.com, *.example.com]` is renewed
+/// as `[example.com]` (the wildcard silently lost); a name routed only by a suffix matcher
+/// is dropped the same way; a wildcard-only certificate expires without an alert; and
+/// nothing says why such a certificate is not renewed. A wildcard whose suffix route is gone
+/// left the routes, and the certificate is renewed without it.
+#[tokio::test]
+async fn wildcard_lineage_is_not_narrowed() {
+    let t = t0();
+    let d = Duration::days;
+    let rig = Rig::seeded(
+        |_| {},
+        FakeIssuer::new,
+        |store| {
+            // As `anvil import certbot` writes them: no account of anvil's.
+            let mut x = Seed::new(
+                "example.com",
+                &["example.com", "*.example.com"],
+                t - d(61),
+                t + d(29),
+            );
+            x.account = "";
+            x.write(store);
+            let mut x = Seed::new("only.example", &["*.only.example"], t - d(80), t + d(10));
+            x.account = "";
+            x.write(store);
+            Seed::new("a.sub.example", &["a.sub.example"], t - d(61), t + d(29)).write(store);
+            Seed::new(
+                "gone.example",
+                &["gone.example", "*.gone.example"],
+                t - d(61),
+                t + d(29),
+            )
+            .write(store);
+        },
+    );
+    rig.sched.set_routes(
+        vec![req("example.com"), req("gone.example")],
+        unissuable(&["*.example.com", "*.only.example", "*.sub.example"]),
+    );
+    rig.settle().await;
+
+    assert!(rig.issuer.calls_for("example.com").is_empty(), "narrowed");
+    assert!(rig.issuer.calls_for("a.sub.example").is_empty(), "narrowed");
+    assert_eq!(
+        rig.meta("example.com").unwrap().names,
+        s(&["example.com", "*.example.com"])
+    );
+    let gone = rig.issuer.calls_for("gone.example");
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].names, s(&["gone.example"]));
+
+    let events = |event: &str| -> Vec<serde_json::Value> {
+        rig.log
+            .lines()
+            .into_iter()
+            .filter(|l| l["event"] == event)
+            .collect()
+    };
+    let cannot = events("cannot_renew");
+    let certs: Vec<&str> = cannot.iter().map(|l| l["cert"].as_str().unwrap()).collect();
+    assert_eq!(
+        certs,
+        ["a.sub.example", "example.com", "only.example"],
+        "{cannot:?}"
+    );
+    let l = &cannot[1];
+    let keys: HashSet<&str> = l.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["ts", "event", "cert", "names", "reason", "not_after"].into()
+    );
+    assert_eq!(
+        l["names"],
+        serde_json::json!(["example.com", "*.example.com"])
+    );
+    assert_eq!(l["reason"], format!("*.example.com: {DNS01}"));
+    assert_eq!(ts(&l["not_after"]), t + d(29));
+
+    // The wildcard-only certificate gets its expiry alert too.
+    let expiring = events("cert_expiring");
+    assert!(
+        expiring.iter().any(|l| l["cert"] == "only.example"),
+        "{expiring:?}"
+    );
+
+    // Once a day.
+    rig.clock.advance(Duration::hours(23));
+    rig.settle().await;
+    assert_eq!(events("cannot_renew").len(), 3);
+    rig.clock.advance(Duration::hours(1));
+    rig.settle().await;
+    assert_eq!(events("cannot_renew").len(), 6);
+    assert!(rig.issuer.calls_for("example.com").is_empty());
+}
+
+/// Regression caught: names whose last round failed sort first and take every order slot
+/// and hourly token, so a healthy new name waits behind them (here, 40 failing names before
+/// `z.example` at the default limits).
+#[tokio::test]
+async fn healthy_names_go_before_retries() {
+    let t = t0();
+    let failing: Vec<String> = (0..40).map(|i| format!("a{i:02}.example")).collect();
+    let seeded = failing.clone();
+    let rig = Rig::seeded(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(|c: &Call| (c.names[0] != "z.example").then(challenge_failed)),
+            )
+        },
+        move |store| {
+            for n in &seeded {
+                let names = [n.as_str()];
+                let mut x = Seed::new(n, &names, t - Duration::days(61), t + Duration::days(29));
+                x.failures = 1;
+                x.next_attempt = Some(t - Duration::minutes(1));
+                x.write(store);
+            }
+        },
+    );
+    let mut plan: Vec<CertRequest> = failing.iter().map(|n| req(n)).collect();
+    plan.push(req("z.example"));
+    rig.sched.set_plan(plan);
+    rig.sched.run_once().await;
+    assert_eq!(
+        rig.issuer.calls_for("z.example").len(),
+        1,
+        "z.example did not go first"
+    );
+    assert!(rig.meta("z.example").is_some());
+    // Within the hour the retries spend at most half the hourly cap (30).
+    for _ in 0..60 {
+        rig.settle().await;
+        rig.clock.advance(Duration::minutes(1));
+    }
+    let retries = rig
+        .issuer
+        .calls()
+        .iter()
+        .filter(|c| c.names[0] != "z.example" && c.at < t + Duration::hours(1))
+        .count();
+    assert_eq!(retries, 15);
+}
+
+/// Regression caught: a renewal for the same names spends (or is refused by) its domain's
+/// weekly cap, so renewals and new names compete for it; or the counts rebuilt at start
+/// include such renewals.
+#[tokio::test]
+async fn same_names_renewal_exempt_from_domain_cap() {
+    let t = t0();
+    let mut rig = Rig::seeded(
+        |c| c.per_domain_per_week = 1,
+        FakeIssuer::new,
+        |store| {
+            Seed::new(
+                "a.example.com",
+                &["a.example.com"],
+                t - Duration::days(61),
+                t + Duration::days(29),
+            )
+            .write(store);
+        },
+    );
+    rig.sched
+        .set_plan(vec![req("a.example.com"), req("b.example.com")]);
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for("a.example.com").len(), 1);
+    assert_eq!(
+        rig.issuer.calls_for("b.example.com").len(),
+        1,
+        "the renewal took the domain's only slot"
+    );
+    assert!(rig.meta("a.example.com").unwrap().renewal);
+    assert!(!rig.meta("b.example.com").unwrap().renewal);
+
+    // After a restart only b.example.com counts: with a cap of two, c.example.com fits.
+    rig.settings.per_domain_per_week = 2;
+    rig.restart();
+    rig.sched.set_plan(vec![
+        req("a.example.com"),
+        req("b.example.com"),
+        req("c.example.com"),
+    ]);
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls_for("c.example.com").len(),
+        1,
+        "the renewal was counted at start"
+    );
+}
+
+/// Regression caught: a planned name whose store directory holds no certificate (an empty
+/// directory, or a link that leads nowhere) counts as present and is never issued.
+#[tokio::test]
+async fn empty_store_directory_is_absent() {
+    use std::os::unix::fs::DirBuilderExt;
+    let rig = Rig::new(|_| {}, FakeIssuer::new);
+    let certs = rig.root.join("certs");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(certs.join("empty.example"))
+        .unwrap();
+    std::os::unix::fs::symlink(
+        "../versions/dangling.example/7",
+        certs.join("dangling.example"),
+    )
+    .unwrap();
+    rig.sched
+        .set_plan(vec![req("empty.example"), req("dangling.example")]);
+    rig.settle().await;
+    for n in ["empty.example", "dangling.example"] {
+        assert_eq!(rig.issuer.calls_for(n).len(), 1, "{n} not ordered");
+        assert!(rig.meta(n).is_some(), "{n} not stored");
+    }
+    // An unmanaged directory with a certificate in it is not touched.
+    unmanaged(
+        &rig.root,
+        "manual.example",
+        &["manual.example"],
+        t0() + Duration::days(60),
+    );
+    rig.sched.set_plan(vec![req("manual.example")]);
+    rig.settle().await;
+    assert!(rig.issuer.calls_for("manual.example").is_empty());
+}
+
+/// Regression caught: a renewal window that opens after the certificate expires is
+/// followed (the certificate expires first), or a window that already closed, fetched for a
+/// certificate just issued, makes it renew at once, every tick.
+#[tokio::test]
+async fn implausible_renewal_windows_ignored() {
+    let t = t0();
+    let d = Duration::days;
+    let rig = Rig::seeded(
+        |_| {},
+        FakeIssuer::new,
+        |store| {
+            let mut x = Seed::new("late.example", &["late.example"], t - d(61), t + d(29));
+            x.ari = Some((t + d(30), t + d(31)));
+            x.write(store);
+        },
+    );
+    rig.sched.set_plan(vec![req("late.example")]);
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls_for("late.example").len(),
+        1,
+        "two thirds of the lifetime passed: due"
+    );
+
+    // The CA answers every renewal-window query with a window that closed yesterday.
+    *rig.issuer.window.lock().unwrap() = Some((t - d(2), t - d(1)));
+    rig.sched
+        .set_plan(vec![req("late.example"), req("fresh.example")]);
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for("fresh.example").len(), 1);
+    assert_eq!(rig.meta("fresh.example").unwrap().ari_window, None);
+    for _ in 0..5 {
+        rig.clock.advance(Duration::minutes(1));
+        rig.settle().await;
+    }
+    assert_eq!(
+        rig.issuer.calls_for("fresh.example").len(),
+        1,
+        "renewed at once after issuance"
+    );
 }

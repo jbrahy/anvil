@@ -530,3 +530,40 @@ fn oversized_files_are_refused() {
         "{all}"
     );
 }
+
+/// Regression caught: a lineage with a wildcard name is imported silently, though anvil
+/// cannot renew it until DNS-01 (plan 2b): it would expire without the operator knowing.
+#[test]
+fn wildcard_lineage_warns_it_cannot_be_renewed() {
+    let (_tmp, le, store) = fixture();
+    lineage(
+        &le,
+        "example.com",
+        1,
+        &cert(&["example.com", "*.example.com"], 60),
+        false,
+    );
+    lineage(
+        &le,
+        "plain.example",
+        1,
+        &cert(&["plain.example"], 60),
+        false,
+    );
+    let report = import_certbot(&le, &store, false).unwrap();
+    let warnings: Vec<&String> = report
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("warning:"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            &"warning: example.com: anvil cannot renew *.example.com (needs DNS-01, plan 2b); \
+           renew it outside anvil or it expires"
+                .to_string()
+        ],
+        "{:?}",
+        report.lines
+    );
+}

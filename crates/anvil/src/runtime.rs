@@ -162,21 +162,37 @@ pub(crate) fn cert_requests(policy: &Policy) -> Vec<anvil_acme::CertRequest> {
         .collect()
 }
 
+/// The names the routes serve that cannot be issued, with the reason, as the ACME scheduler
+/// takes them.
+pub(crate) fn unissuable(policy: &Policy) -> Vec<(String, String)> {
+    anvil_policy::cert_names(policy)
+        .unissuable
+        .into_iter()
+        .map(|(n, why)| (n, why.to_string()))
+        .collect()
+}
+
+/// The plan as the scheduler takes it: the certificates to keep, and the routed names that
+/// cannot be issued.
+pub(crate) type AcmePlan = (Vec<anvil_acme::CertRequest>, Vec<(String, String)>);
+
+/// The plan of `policy`.
+pub(crate) fn acme_plan(policy: &Policy) -> AcmePlan {
+    (cert_requests(policy), unissuable(policy))
+}
+
 /// The ACME scheduler, once its account is loaded, and the latest plan. A plan set before
 /// the scheduler exists is handed to it when it starts.
 #[derive(Default)]
 pub(crate) struct AcmeControl {
-    slot: Mutex<(
-        Option<anvil_acme::SchedulerHandle>,
-        Vec<anvil_acme::CertRequest>,
-    )>,
+    slot: Mutex<(Option<anvil_acme::SchedulerHandle>, AcmePlan)>,
 }
 
 impl AcmeControl {
-    pub(crate) fn set_plan(&self, plan: Vec<anvil_acme::CertRequest>) {
+    pub(crate) fn set_plan(&self, plan: AcmePlan) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(h) = &slot.0 {
-            h.set_plan(plan.clone());
+            h.set_routes(plan.0.clone(), plan.1.clone());
         }
         slot.1 = plan;
     }
@@ -184,12 +200,12 @@ impl AcmeControl {
     /// The store directories of the latest plan.
     pub(crate) fn planned_dirs(&self) -> Vec<String> {
         let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
-        slot.1.iter().map(|c| c.dir.clone()).collect()
+        slot.1.0.iter().map(|c| c.dir.clone()).collect()
     }
 
     pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
-        handle.set_plan(slot.1.clone());
+        handle.set_routes(slot.1.0.clone(), slot.1.1.clone());
         slot.0 = Some(handle);
     }
 }
@@ -380,7 +396,7 @@ impl ReloadHandle {
         }
         *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
         if let Some(acme) = self.inner.acme.get() {
-            acme.set_plan(cert_requests(&runtime.policy));
+            acme.set_plan(acme_plan(&runtime.policy));
         }
         self.inner.runtime.store(runtime);
         Ok(())

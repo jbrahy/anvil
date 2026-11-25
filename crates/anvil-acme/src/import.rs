@@ -113,6 +113,11 @@ pub fn import_certbot(
             Ok(text) => {
                 report.imported += 1;
                 report.lines.push(text);
+                if let Ok(l) = l {
+                    report
+                        .lines
+                        .extend(cannot_renew_warning(name, &l.info.names));
+                }
             }
             Err(reason) => {
                 report.skipped += 1;
@@ -153,6 +158,23 @@ pub fn import_certbot(
         });
     }
     Ok(report)
+}
+
+/// The warning for a lineage holding names anvil cannot renew in 2a (wildcards need
+/// DNS-01): it is served and alerted on, but never renewed.
+fn cannot_renew_warning(name: &str, names: &[String]) -> Option<String> {
+    let wild: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.starts_with("*."))
+        .collect();
+    (!wild.is_empty()).then(|| {
+        format!(
+            "warning: {name}: anvil cannot renew {} (needs DNS-01, plan 2b); renew it outside \
+             anvil or it expires",
+            wild.join(", ")
+        )
+    })
 }
 
 /// A `live/` entry's display name and, when it cannot be a lineage, why. A name that is not
@@ -368,6 +390,7 @@ fn import_lineage(
             last_error: None,
             failures: 0,
             next_attempt: None,
+            renewal: false,
         };
         store
             .write_cert(name, &l.chain, &l.key, &meta)

@@ -15,15 +15,24 @@
 //! - a failed certificate whose `next_attempt` has passed;
 //! - an issued certificate whose store write failed: the write is retried, never the order.
 //!
-//! A directory without `meta.toml` is served but never renewed. A managed certificate is
-//! renewed for its stored names that are still planned; with none left it is not renewed.
-//! No two orders sharing a name ever run at once.
+//! A directory without `meta.toml` is served but never renewed; one that holds no
+//! certificate at all (an empty directory or a dangling link) for a planned name is treated
+//! as absent, and the name is issued. A managed certificate is renewed for its stored names
+//! minus the names that left the routes; with none left it is not renewed. When a name it
+//! keeps cannot be issued in 2a (a wildcard, or a name routed only by a suffix matcher,
+//! needs DNS-01) it is not renewed at all, so it never loses that name: from its renewal
+//! point a `cannot_renew` line says so once a day. Expiry alerts cover every managed
+//! certificate. No two orders sharing a name ever run at once.
+//!
+//! Due work is started in this order: renewals by expiry, then names never ordered, then
+//! retries of certificates whose last round failed; retries spend at most half the hourly
+//! cap. A renewal for the same names takes no per-domain slot.
 //!
 //! The hourly order times and every failing certificate's backoff survive a restart in
 //! `<store>/scheduler-state.json`; the weekly per-domain counts are rebuilt at start from the
-//! certificates in the store.
+//! certificates in the store that were not same-names renewals.
 
-use crate::limits::{Limits, Refusal, Reservation};
+use crate::limits::{Limits, OrderKind, Refusal, Reservation};
 use crate::order;
 use crate::store::{ManagedStore, Meta};
 use crate::{
@@ -52,8 +61,12 @@ const BACKOFF_FIRST: Duration = Duration::minutes(1);
 const BACKOFF_MAX: Duration = Duration::days(1);
 /// A certificate failing this long is given up until the next `set_plan`.
 const GIVE_UP_AFTER: Duration = Duration::days(30);
-/// From this many consecutive failed rounds, a round starts against the staging CA.
+/// From this many failed production orders (each challenge counts), the next order goes to
+/// the staging CA first.
 const STAGING_AFTER: u32 = 3;
+/// A renewal window fetched for a certificate issued less than this long ago that has
+/// already closed is a CA error, and is ignored.
+const FRESH: Duration = Duration::days(1);
 /// The window of the per-domain cap.
 const WEEK: Duration = Duration::days(7);
 /// The longest wait a CA's `Retry-After` can impose.
@@ -231,12 +244,17 @@ struct Pending {
     names: Vec<String>,
     challenge: Challenge,
     window: Option<RenewalWindow>,
+    /// A renewal for the same names as the certificate it replaces.
+    renewal: bool,
 }
 
 /// One certificate's order history.
 #[derive(Default)]
 struct Track {
     failures: u32,
+    /// Failed production orders since the last issuance; from `STAGING_AFTER` on, orders
+    /// go to the staging CA first.
+    prod_failures: u32,
     next_attempt: Option<OffsetDateTime>,
     first_failure: Option<OffsetDateTime>,
     /// The challenge (index into the certificate's challenges) of the round's next order.
@@ -258,6 +276,9 @@ struct Track {
 struct Saved {
     /// Order times within the last hour, unix seconds.
     orders: Vec<i64>,
+    /// The retry orders among them.
+    #[serde(default)]
+    retry_orders: Vec<i64>,
     /// Per failing certificate directory.
     failing: BTreeMap<String, SavedTrack>,
 }
@@ -266,6 +287,8 @@ struct Saved {
 #[serde(deny_unknown_fields)]
 struct SavedTrack {
     failures: u32,
+    #[serde(default)]
+    prod_failures: u32,
     first_failure: Option<i64>,
     next_attempt: Option<i64>,
     given_up: bool,
@@ -273,6 +296,8 @@ struct SavedTrack {
 
 struct State {
     plan: Vec<CertRequest>,
+    /// Names the routes serve that cannot be issued, with the reason.
+    unissuable: Vec<(String, String)>,
     /// No work is picked before the first plan.
     plan_set: bool,
     limits: Limits,
@@ -283,6 +308,10 @@ struct State {
     /// Certificates reported expired, with the `not_after` reported.
     expired: HashMap<String, OffsetDateTime>,
     ari_checked: HashMap<String, OffsetDateTime>,
+    /// When a `cannot_renew` line was last written, per certificate.
+    cannot_renew: HashMap<String, OffsetDateTime>,
+    /// Planned directories found holding no certificate, already logged.
+    absent: HashSet<String>,
 }
 
 struct Shared {
@@ -316,6 +345,8 @@ struct Job {
     ca: Ca,
     replaces: Option<String>,
     managed: bool,
+    /// A renewal for the same names as the stored certificate.
+    renewal: bool,
     /// Set for an order: its limits are released when it ends.
     reservation: Option<Reservation>,
     /// Set for a write retry.
@@ -367,6 +398,9 @@ struct Entry {
     meta: Result<Option<Meta>, String>,
     /// The chain, when the pair loads.
     chain: Option<String>,
+    /// Neither `fullchain.pem` nor `privkey.pem` is there (an empty directory, or a link
+    /// that leads nowhere).
+    empty: bool,
 }
 
 impl Entry {
@@ -429,10 +463,14 @@ fn scan(store: &ManagedStore) -> Vec<Entry> {
         .collect();
     dirs.sort();
     dirs.into_iter()
-        .map(|dir| Entry {
-            meta: store.read_meta(&dir).map_err(|e| e.to_string()),
-            chain: load_pair(&certs.join(&dir)),
-            dir,
+        .map(|dir| {
+            let path = certs.join(&dir);
+            Entry {
+                meta: store.read_meta(&dir).map_err(|e| e.to_string()),
+                chain: load_pair(&path),
+                empty: !path.join("fullchain.pem").exists() && !path.join("privkey.pem").exists(),
+                dir,
+            }
         })
         .collect()
 }
@@ -451,9 +489,12 @@ fn backoff(failures: u32) -> Duration {
 
 /// When a managed certificate is due: a point strictly inside its ARI window, fixed for
 /// that window (derived from the directory name and the window, so a restart keeps it and
-/// certificates spread across the window), or two thirds of its lifetime without ARI.
+/// certificates spread across the window), or two thirds of its lifetime without ARI. A
+/// window that opens after the certificate expires is ignored.
 fn renew_at(dir: &str, meta: &Meta) -> OffsetDateTime {
+    let two_thirds = meta.not_before + (meta.not_after - meta.not_before) * 2 / 3;
     match meta.ari_window {
+        Some((start, _)) if start > meta.not_after => two_thirds,
         Some((start, end)) if (end - start).whole_seconds() >= 2 => {
             let seed = format!("{dir}|{start}|{end}");
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, seed.as_bytes());
@@ -463,8 +504,28 @@ fn renew_at(dir: &str, meta: &Meta) -> OffsetDateTime {
             start + Duration::seconds(1 + (u64::from_be_bytes(b) % inner) as i64)
         }
         Some((start, _)) => start,
-        None => meta.not_before + (meta.not_after - meta.not_before) * 2 / 3,
+        None => two_thirds,
     }
+}
+
+/// Whether a renewal window the CA sent is worth keeping for a certificate valid from
+/// `not_before` to `not_after`: not one that opens after the certificate expires, nor one
+/// that has already closed while the certificate is fresh (issued less than a day ago).
+/// Without it, renewal falls back to two thirds of the lifetime.
+fn window_usable(
+    (start, end): (OffsetDateTime, OffsetDateTime),
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+    now: OffsetDateTime,
+) -> bool {
+    start <= not_after && !(end < now && now - not_before < FRESH)
+}
+
+/// Whether `a` and `b` hold the same names.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    let a: HashSet<&String> = a.iter().collect();
+    let b: HashSet<&String> = b.iter().collect();
+    a == b
 }
 
 /// RFC 3339 with milliseconds, as the access log writes it.
@@ -528,15 +589,22 @@ impl State {
                 .iter()
                 .map(|t| t.unix_timestamp())
                 .collect(),
+            retry_orders: self
+                .limits
+                .retry_orders(now)
+                .iter()
+                .map(|t| t.unix_timestamp())
+                .collect(),
             failing: self
                 .tracks
                 .iter()
-                .filter(|(_, t)| t.failures > 0 || t.given_up)
+                .filter(|(_, t)| t.failures > 0 || t.prod_failures > 0 || t.given_up)
                 .map(|(dir, t)| {
                     (
                         dir.clone(),
                         SavedTrack {
                             failures: t.failures,
+                            prod_failures: t.prod_failures,
                             first_failure: t.first_failure.map(|t| t.unix_timestamp()),
                             next_attempt: t.next_attempt.map(|t| t.unix_timestamp()),
                             given_up: t.given_up,
@@ -588,13 +656,18 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    /// Pick due work at `now` and reserve it; log skips and expiry alerts. Returns the jobs
-    /// to start and the ARI checks (directory, chain, not_after) to run.
+    /// Pick due work at `now` and reserve it; log skips, expiry alerts and certificates that
+    /// cannot be renewed. Returns the jobs to start and the ARI checks (directory, chain,
+    /// not_before, not_after) to run.
+    #[allow(clippy::type_complexity)]
     fn select(
         &self,
         entries: Vec<Entry>,
         now: OffsetDateTime,
-    ) -> (Vec<Job>, Vec<(String, String, OffsetDateTime)>) {
+    ) -> (
+        Vec<Job>,
+        Vec<(String, String, OffsetDateTime, OffsetDateTime)>,
+    ) {
         let mut lines = Vec::new();
         let mut st = lock(&self.state);
         let st = &mut *st;
@@ -607,27 +680,41 @@ impl Shared {
             .flat_map(|c| c.names.iter().map(String::as_str))
             .collect();
 
-        // (dir, names, challenges, due time (None: now), managed meta, loadable chain)
-        type Candidate = (
-            String,
-            Vec<String>,
-            Vec<Challenge>,
-            Option<OffsetDateTime>,
-            Option<Meta>,
-            Option<String>,
-        );
+        struct Candidate {
+            dir: String,
+            names: Vec<String>,
+            challenges: Vec<Challenge>,
+            /// None: due now.
+            due: Option<OffsetDateTime>,
+            /// The managed certificate this renews.
+            meta: Option<Meta>,
+            /// Its chain, when the pair loads.
+            chain: Option<String>,
+        }
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
         let mut in_store: HashSet<String> = HashSet::new();
         // Directories whose state is kept; the rest is pruned.
         let mut relevant: HashSet<String> = st.plan.iter().map(|c| c.dir.clone()).collect();
+        // Managed certificates anvil renews: their ARI windows are fetched.
+        let mut renewable: HashSet<String> = HashSet::new();
         let alert_within = Duration::days(i64::from(self.settings.alert_days));
 
         for e in &entries {
+            let managed = matches!(e.meta, Ok(Some(_)));
+            // A planned directory holding no certificate at all is absent: issue it.
+            if matches!(e.meta, Ok(None)) && e.empty && st.plan.iter().any(|c| c.dir == e.dir) {
+                if st.absent.insert(e.dir.clone()) {
+                    tracing::warn!(cert = %e.dir, "acme: the store directory holds no certificate; issuing it");
+                }
+                continue;
+            }
+            st.absent.remove(&e.dir);
             in_store.insert(e.dir.clone());
-            // Alerts only for certificates still serving a planned name.
+            // Alerts for every managed certificate, and for any other still serving a
+            // planned name.
             if let Some((names, not_after)) = e.expiry()
-                && names.iter().any(|n| planned.contains(n.as_str()))
+                && (managed || names.iter().any(|n| planned.contains(n.as_str())))
             {
                 relevant.insert(e.dir.clone());
                 if not_after <= now {
@@ -663,43 +750,69 @@ impl Shared {
                     // A managed directory whose meta cannot be read: reissue it when planned.
                     if let Some(c) = st.plan.iter().find(|c| c.dir == e.dir) {
                         tracing::warn!(cert = %e.dir, %reason, "acme: unreadable meta.toml");
-                        candidates.push((
-                            e.dir.clone(),
-                            c.names.clone(),
-                            c.challenges.clone(),
-                            None,
-                            None,
-                            None,
-                        ));
+                        candidates.push(Candidate {
+                            dir: e.dir.clone(),
+                            names: c.names.clone(),
+                            challenges: c.challenges.clone(),
+                            due: None,
+                            meta: None,
+                            chain: None,
+                        });
                     }
                 }
                 Ok(Some(meta)) => {
-                    let names: Vec<String> = meta
-                        .names
-                        .iter()
-                        .filter(|n| planned.contains(n.as_str()))
-                        .cloned()
-                        .collect();
-                    if names.is_empty() {
+                    // The stored names minus those that left the routes. A routed name that
+                    // cannot be issued in 2a stops the renewal: renewing without it would
+                    // drop it from the certificate.
+                    let mut names = Vec::new();
+                    let mut stuck = Vec::new();
+                    for n in &meta.names {
+                        if planned.contains(n.as_str()) {
+                            names.push(n.clone());
+                        } else if let Some(why) = crate::unissuable_reason(n, &st.unissuable) {
+                            stuck.push(format!("{n}: {why}"));
+                        }
+                    }
+                    if names.is_empty() && stuck.is_empty() {
                         continue;
                     }
                     covered.extend(names.iter().cloned());
+                    let due = e.chain.as_ref().map(|_| renew_at(&e.dir, meta));
+                    if !stuck.is_empty() {
+                        if due.is_none_or(|t| t <= now)
+                            && st
+                                .cannot_renew
+                                .get(&e.dir)
+                                .is_none_or(|last| now - *last >= Duration::days(1))
+                        {
+                            st.cannot_renew.insert(e.dir.clone(), now);
+                            lines.push(json!({
+                                "ts": rfc3339(now),
+                                "event": "cannot_renew",
+                                "cert": e.dir,
+                                "names": meta.names,
+                                "reason": stuck.join("; "),
+                                "not_after": rfc3339(meta.not_after),
+                            }));
+                        }
+                        continue;
+                    }
                     let track = st.tracks.entry(e.dir.clone()).or_default();
                     if !track.restored {
                         track.restored = true;
                         track.failures = meta.failures;
                         track.next_attempt = meta.next_attempt;
                     }
-                    let due = e.chain.as_ref().map(|_| renew_at(&e.dir, meta));
+                    renewable.insert(e.dir.clone());
                     let challenges = Shared::challenges_for(&st.plan, &names);
-                    candidates.push((
-                        e.dir.clone(),
+                    candidates.push(Candidate {
+                        dir: e.dir.clone(),
                         names,
                         challenges,
                         due,
-                        Some(meta.clone()),
-                        e.chain.clone(),
-                    ));
+                        meta: Some(meta.clone()),
+                        chain: e.chain.clone(),
+                    });
                 }
             }
         }
@@ -707,16 +820,29 @@ impl Shared {
             if in_store.contains(&c.dir) || c.names.iter().all(|n| covered.contains(n)) {
                 continue;
             }
-            candidates.push((
-                c.dir.clone(),
-                c.names.clone(),
-                c.challenges.clone(),
-                None,
-                None,
-                None,
-            ));
+            candidates.push(Candidate {
+                dir: c.dir.clone(),
+                names: c.names.clone(),
+                challenges: c.challenges.clone(),
+                due: None,
+                meta: None,
+                chain: None,
+            });
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        // Renewals by expiry, then names never ordered, then retries: a name whose last
+        // round failed never holds up the others.
+        let failing = |dir: &str| st.tracks.get(dir).is_some_and(|t| t.failures > 0);
+        candidates.sort_by_cached_key(|c| {
+            let class = if failing(&c.dir) {
+                2
+            } else if c.meta.is_some() {
+                0
+            } else {
+                1
+            };
+            let expiry = c.meta.as_ref().filter(|_| class == 0).map(|m| m.not_after);
+            (class, expiry, c.dir.clone())
+        });
 
         let mut jobs = Vec::new();
         // Issued certificates whose write failed: retry the write, never the order. A
@@ -748,12 +874,21 @@ impl Shared {
                 ca: Ca::Production,
                 replaces: None,
                 managed,
+                renewal: pending.renewal,
                 reservation: None,
                 install: Some(pending),
             });
         }
 
-        for (dir, names, challenges, due, meta, chain) in candidates {
+        for c in candidates {
+            let Candidate {
+                dir,
+                names,
+                challenges,
+                due,
+                meta,
+                chain,
+            } = c;
             if challenges.is_empty()
                 || st.busy_dirs.contains(&dir)
                 || names.iter().any(|n| st.busy_names.contains(n))
@@ -774,7 +909,7 @@ impl Shared {
                 track.challenge = 0;
             }
             let challenge = challenges[track.challenge];
-            let ca = if track.failures >= STAGING_AFTER
+            let ca = if track.prod_failures >= STAGING_AFTER
                 && !track.staging_passed
                 && self.issuer.has_staging()
             {
@@ -782,7 +917,11 @@ impl Shared {
             } else {
                 Ca::Production
             };
-            let reservation = match st.limits.try_start(&names, now) {
+            let kind = OrderKind {
+                retry: track.failures > 0,
+                renewal: meta.as_ref().is_some_and(|m| same_names(&m.names, &names)),
+            };
+            let reservation = match st.limits.try_start_as(&names, now, kind) {
                 Ok(r) => r,
                 Err(Refusal::Domain(_)) => {
                     if !track.deferred {
@@ -824,16 +963,18 @@ impl Shared {
                 ca,
                 replaces,
                 managed: meta.is_some(),
+                renewal: kind.renewal,
                 reservation: Some(reservation),
                 install: None,
             });
         }
 
-        // ARI: daily per managed certificate whose pair loads, not while it is being ordered.
+        // ARI: daily per renewable certificate whose pair loads, not while it is being
+        // ordered.
         let mut ari = Vec::new();
         for e in &entries {
             if let (Ok(Some(meta)), Some(chain)) = (&e.meta, &e.chain)
-                && relevant.contains(&e.dir)
+                && renewable.contains(&e.dir)
                 && !st.busy_dirs.contains(&e.dir)
                 && st
                     .ari_checked
@@ -841,7 +982,12 @@ impl Shared {
                     .is_none_or(|t| now - *t >= ARI_EVERY)
             {
                 st.ari_checked.insert(e.dir.clone(), now);
-                ari.push((e.dir.clone(), chain.clone(), meta.not_after));
+                ari.push((
+                    e.dir.clone(),
+                    chain.clone(),
+                    meta.not_before,
+                    meta.not_after,
+                ));
             }
         }
 
@@ -852,6 +998,7 @@ impl Shared {
         st.alerted.retain(|d, _| relevant.contains(d));
         st.expired.retain(|d, _| relevant.contains(d));
         st.ari_checked.retain(|d, _| relevant.contains(d));
+        st.cannot_renew.retain(|d, _| relevant.contains(d));
 
         self.write_lines(&lines);
         (jobs, ari)
@@ -912,6 +1059,7 @@ impl Shared {
                         names: job.names.clone(),
                         challenge: job.challenge,
                         window,
+                        renewal: job.renewal,
                     });
                     self.install_outcome(&job.dir, pending).await
                 }
@@ -953,18 +1101,24 @@ impl Shared {
                 false,
             ));
         }
+        let now = self.clock.now();
+        let window = p
+            .window
+            .as_ref()
+            .filter(|w| window_usable((w.start, w.end), info.not_before, info.not_after, now));
         let meta = Meta {
             names: p.names.clone(),
             issuer: info.issuer,
             not_before: info.not_before,
             not_after: info.not_after,
-            ari_window: p.window.as_ref().map(|w| (w.start, w.end)),
-            ari_explanation_url: p.window.as_ref().and_then(|w| w.explanation_url.clone()),
+            ari_window: window.map(|w| (w.start, w.end)),
+            ari_explanation_url: window.and_then(|w| w.explanation_url.clone()),
             challenge: p.challenge,
             account: self.issuer.account().to_string(),
             last_error: None,
             failures: 0,
             next_attempt: None,
+            renewal: p.renewal,
         };
         let _one = lock(&self.writes);
         let previous = self
@@ -1109,6 +1263,9 @@ impl Shared {
                 }
                 Outcome::Failed(OrderError { error, retry_after }) => {
                     tracing::warn!(cert = %job.dir, error = %error, "acme: order failed");
+                    if job.ca == Ca::Production {
+                        track.prod_failures += 1;
+                    }
                     let problem = error.problem_type();
                     if !error.ca_unavailable() && job.challenge_index + 1 < job.challenge_count {
                         // Fall through to the next challenge at once.
@@ -1125,8 +1282,11 @@ impl Shared {
     }
 
     /// Fetch and store ARI windows, one certificate at a time.
-    async fn check_ari(self: Arc<Self>, list: Vec<(String, String, OffsetDateTime)>) {
-        for (dir, chain, not_after) in list {
+    async fn check_ari(
+        self: Arc<Self>,
+        list: Vec<(String, String, OffsetDateTime, OffsetDateTime)>,
+    ) {
+        for (dir, chain, not_before, not_after) in list {
             let window = match self.issuer.renewal_info(&chain).await {
                 Ok(w) => w,
                 Err(e) => {
@@ -1134,6 +1294,15 @@ impl Shared {
                     continue;
                 }
             };
+            if !window_usable(
+                (window.start, window.end),
+                not_before,
+                not_after,
+                self.clock.now(),
+            ) {
+                tracing::warn!(cert = %dir, "acme: ignoring a renewal window outside the certificate's life");
+                continue;
+            }
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _one = lock(&me.writes);
@@ -1222,7 +1391,9 @@ impl Scheduler {
             cfg.per_domain_per_week,
         );
         for e in scan(&store) {
+            // Same-names renewals took no domain slot.
             if let Ok(Some(meta)) = e.meta
+                && !meta.renewal
                 && meta.not_before > now - WEEK
             {
                 limits.record_issued(&meta.names, meta.not_before);
@@ -1247,11 +1418,15 @@ impl Scheduler {
             );
             Saved {
                 orders: vec![now.unix_timestamp(); cfg.orders_per_hour as usize],
+                retry_orders: Vec::new(),
                 failing: BTreeMap::new(),
             }
         });
         let orders: Vec<OffsetDateTime> = saved.orders.into_iter().filter_map(unix).collect();
         limits.record_orders(&orders);
+        let retry_orders: Vec<OffsetDateTime> =
+            saved.retry_orders.into_iter().filter_map(unix).collect();
+        limits.record_retries(&retry_orders);
         let tracks = saved
             .failing
             .into_iter()
@@ -1260,6 +1435,7 @@ impl Scheduler {
                     dir,
                     Track {
                         failures: s.failures,
+                        prod_failures: s.prod_failures,
                         first_failure: s.first_failure.and_then(unix),
                         next_attempt: s.next_attempt.and_then(unix),
                         given_up: s.given_up,
@@ -1280,6 +1456,7 @@ impl Scheduler {
                 log: Mutex::new(log),
                 state: Mutex::new(State {
                     plan: Vec::new(),
+                    unissuable: Vec::new(),
                     plan_set: false,
                     limits,
                     busy_names: HashSet::new(),
@@ -1288,6 +1465,8 @@ impl Scheduler {
                     alerted: HashMap::new(),
                     expired: HashMap::new(),
                     ari_checked: HashMap::new(),
+                    cannot_renew: HashMap::new(),
+                    absent: HashSet::new(),
                 }),
                 writes: Mutex::new(()),
                 saved: Mutex::new(Vec::new()),
@@ -1326,9 +1505,17 @@ impl SchedulerHandle {
     /// retried; the first plan after a start keeps them given up, as restored. Others keep
     /// their backoff.
     pub fn set_plan(&self, certs: Vec<CertRequest>) {
+        self.set_routes(certs, Vec::new());
+    }
+
+    /// `set_plan`, with the names the routes serve that cannot be issued (name, reason). A
+    /// managed certificate holding one of them is never renewed (renewing would drop it);
+    /// a `cannot_renew` line reports it daily instead.
+    pub fn set_routes(&self, certs: Vec<CertRequest>, unissuable: Vec<(String, String)>) {
         {
             let mut st = lock(&self.shared.state);
             st.plan = certs;
+            st.unissuable = unissuable;
             let reload = std::mem::replace(&mut st.plan_set, true);
             for t in st.tracks.values_mut().filter(|_| reload) {
                 if t.given_up {
@@ -1396,6 +1583,7 @@ mod tests {
                     last_error: None,
                     failures: 0,
                     next_attempt: None,
+                    renewal: false,
                 };
                 let at = renew_at(&format!("d{i}.example"), &meta);
                 assert!(

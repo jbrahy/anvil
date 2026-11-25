@@ -23,6 +23,7 @@ fn meta(names: &[&str]) -> Meta {
         last_error: None,
         failures: 0,
         next_attempt: None,
+        renewal: false,
     }
 }
 
@@ -208,18 +209,33 @@ fn leftover_temp_link_does_not_block_a_write() {
 }
 
 /// A real directory at certs/<dir> (an imported or hand-made certificate) is not ours to
-/// replace.
+/// replace; an empty one holds nothing and is replaced.
 #[test]
 fn an_unmanaged_directory_is_not_replaced() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("store");
     let store = ManagedStore::open(&root).unwrap();
     std::fs::create_dir(root.join("certs/a.example")).unwrap();
+    std::fs::write(root.join("certs/a.example/fullchain.pem"), "x").unwrap();
     let (chain, key) = pair("a.example");
     let err = store
         .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
         .unwrap_err();
     assert!(matches!(err, StoreError::NotManaged(_)), "{err}");
+
+    std::fs::create_dir(root.join("certs/b.example")).unwrap();
+    assert_eq!(store.current_version("b.example").unwrap(), None);
+    let (chain, key) = pair("b.example");
+    store
+        .write_cert("b.example", &chain, &key, &meta(&["b.example"]))
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(root.join("certs/b.example"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(store.read_meta("b.example").unwrap().is_some());
 }
 
 /// Regression caught: the swap is not one atomic step (files replaced one by one), so a

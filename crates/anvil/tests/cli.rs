@@ -442,3 +442,90 @@ fn explain_shows_certificate() {
     // Without [acme] the output is unchanged.
     assert!(!explain(&["--host", "a.example", "--path", "/"]).contains("certificate:"));
 }
+
+/// Regression caught: `validate` stays silent about planned names Let's Encrypt refuses
+/// (a suffix outside the Public Suffix List), warns for a private CA that may issue them,
+/// or `validate -v` says nothing about a managed certificate holding a wildcard anvil
+/// cannot renew in 2a (it would expire unnoticed). Warnings never fail validation.
+#[test]
+fn validate_warns_about_private_suffixes_and_unrenewable_lineages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let lineage = store.join("certs").join("wild.example.com");
+    std::fs::create_dir_all(&lineage).unwrap();
+    std::fs::write(
+        lineage.join("meta.toml"),
+        "names = [\"wild.example.com\", \"*.wild.example.com\"]\nissuer = \"x\"\n\
+         not_before = \"2026-01-01T00:00:00Z\"\nnot_after = \"2026-04-01T00:00:00Z\"\n\
+         challenge = \"http-01\"\naccount = \"\"\n",
+    )
+    .unwrap();
+    let write = |ca: &str| {
+        let path = tmp.path().join("anvil.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.a]
+upstream = "up"
+[acme]
+email = "ops@example.com"
+store = "{}"
+{ca}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+[[listeners.rules]]
+match = {{ any = [{{ host = "a.example.com" }}, {{ host = "nas.lan" }}, {{ host = "db.internal" }}] }}
+then = [{{ site = "a" }}]
+[[listeners.rules]]
+match = {{ host = {{ suffix = "wild.example.com" }} }}
+then = [{{ site = "a" }}]
+"#,
+                store.display()
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let lan = "warning: nas.lan: its suffix is not in the Public Suffix List";
+    let internal = "warning: db.internal: its suffix is not in the Public Suffix List";
+    // The apex is routed only by the suffix matcher, so it needs DNS-01 too.
+    let lineage_warning = "warning: certificate wild.example.com: anvil cannot renew \
+                           wild.example.com (needs DNS-01 (plan 2b)), *.wild.example.com \
+                           (needs DNS-01 (plan 2b)); it is served until it expires";
+    for ca in [
+        "",
+        "ca = \"letsencrypt-staging\"",
+        "ca = \"https://acme-v02.api.letsencrypt.org/directory\"",
+    ] {
+        anvil()
+            .args(["validate"])
+            .arg(write(ca))
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(lan))
+            .stderr(predicates::str::contains(internal))
+            .stderr(predicates::str::contains("a.example.com").not())
+            .stderr(predicates::str::contains(lineage_warning).not());
+    }
+    anvil()
+        .args(["validate"])
+        .arg(write("ca = \"https://ca.internal/dir\""))
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Public Suffix List").not());
+    anvil()
+        .args(["validate", "-v"])
+        .arg(write(""))
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(lineage_warning));
+    assert!(
+        !store.join("accounts").exists(),
+        "validate created part of the store"
+    );
+}

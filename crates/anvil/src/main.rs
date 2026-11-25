@@ -143,6 +143,47 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
     }
 }
 
+/// Warnings to stderr: planned names Let's Encrypt refuses (their suffix is not in the
+/// Public Suffix List) and, with `-v`, managed certificates holding names anvil cannot renew
+/// in 2a. Reads the store; never creates or changes it.
+fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bool) {
+    let plan = anvil_policy::cert_names(policy);
+    if anvil_acme::is_lets_encrypt(&acme.ca) {
+        for n in plan.certs.iter().flat_map(|c| &c.names) {
+            if !anvil_acme::limits::public_suffix_known(n) {
+                eprintln!(
+                    "warning: {n}: its suffix is not in the Public Suffix List; Let's Encrypt \
+                     will refuse it"
+                );
+            }
+        }
+    }
+    if !verbose {
+        return;
+    }
+    let unissuable: Vec<(String, String)> = plan
+        .unissuable
+        .iter()
+        .map(|(n, why)| (n.clone(), why.to_string()))
+        .collect();
+    for (dir, meta) in anvil_acme::store::read_metas(&acme.store) {
+        let stuck: Vec<String> = meta
+            .names
+            .iter()
+            .filter_map(|n| {
+                anvil_acme::unissuable_reason(n, &unissuable).map(|why| format!("{n} ({why})"))
+            })
+            .collect();
+        if !stuck.is_empty() {
+            eprintln!(
+                "warning: certificate {dir}: anvil cannot renew {}; it is served until it \
+                 expires",
+                stuck.join(", ")
+            );
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run { config } => run(&config),
@@ -165,8 +206,8 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Command::Validate { config, verbose } => match compile(&config) {
-            Ok(policy) => {
+        Command::Validate { config, verbose } => match load_and_compile(&config) {
+            Ok((loaded, policy)) => {
                 let s = policy.summary();
                 println!(
                     "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
@@ -180,6 +221,9 @@ fn main() -> ExitCode {
                 );
                 if policy.has_acme() {
                     print_cert_summary(&policy, verbose);
+                }
+                if let Some(acme) = &loaded.config.acme {
+                    cert_warnings(acme, &policy, verbose);
                 }
                 ExitCode::SUCCESS
             }

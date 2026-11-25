@@ -89,12 +89,111 @@ impl AcmeSettings {
     }
 
     /// The staging CA used for staging-first retries: `staging_ca`, else Let's Encrypt's
-    /// staging directory when `ca = "letsencrypt"`, else none.
+    /// staging directory when `ca` is Let's Encrypt's production directory (by name or by
+    /// URL), else none.
     pub fn staging_url(&self) -> Option<String> {
-        match (&self.staging_ca, self.ca.as_str()) {
-            (Some(url), _) => Some(url.clone()),
-            (None, "letsencrypt") => Some(instant_acme::LetsEncrypt::Staging.url().to_string()),
-            (None, _) => None,
+        match &self.staging_ca {
+            Some(url) => Some(url.clone()),
+            None if is_lets_encrypt_production(&self.ca) => {
+                Some(instant_acme::LetsEncrypt::Staging.url().to_string())
+            }
+            None => None,
         }
+    }
+}
+
+/// Why `name`, a name the routes still serve, cannot be issued in 2a, given the plan's
+/// unissuable names and their reasons; `None` when nothing says so. A name under a suffix
+/// matcher (reported as `*.<base>`, needing DNS-01) counts as routed but not issuable, at
+/// any depth.
+pub fn unissuable_reason<'a>(name: &str, unissuable: &'a [(String, String)]) -> Option<&'a str> {
+    unissuable
+        .iter()
+        .find(|(n, _)| n == name)
+        .or_else(|| {
+            unissuable.iter().find(|(n, _)| {
+                n.strip_prefix("*.").is_some_and(|base| {
+                    name.strip_suffix(base)
+                        .is_some_and(|head| head.len() > 1 && head.ends_with('.'))
+                })
+            })
+        })
+        .map(|(_, why)| why.as_str())
+}
+
+/// `ca` names a directory URL the same as `url`, ignoring a trailing slash.
+fn same_url(ca: &str, url: &str) -> bool {
+    ca.trim_end_matches('/') == url.trim_end_matches('/')
+}
+
+/// Whether `ca` (an `[acme] ca` value) is Let's Encrypt's production directory, by name or
+/// written out as its URL.
+pub fn is_lets_encrypt_production(ca: &str) -> bool {
+    ca == "letsencrypt" || same_url(ca, instant_acme::LetsEncrypt::Production.url())
+}
+
+/// Whether `ca` is Let's Encrypt, production or staging, by name or by URL.
+pub fn is_lets_encrypt(ca: &str) -> bool {
+    is_lets_encrypt_production(ca)
+        || ca == "letsencrypt-staging"
+        || same_url(ca, instant_acme::LetsEncrypt::Staging.url())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_ca(ca: &str) -> AcmeSettings {
+        AcmeSettings {
+            email: "ops@example.com".into(),
+            ca: ca.into(),
+            staging_ca: None,
+            store: PathBuf::from("/var/lib/anvil"),
+            ca_roots_file: None,
+            http_port: 80,
+            tls_port: 443,
+            orders_per_hour: 30,
+            concurrent_orders: 4,
+            per_domain_per_week: 40,
+            alert_days: 14,
+        }
+    }
+
+    /// Regression caught: `ca` written as Let's Encrypt's production URL (instead of the
+    /// `letsencrypt` keyword) gets no staging CA, so staging-first retries go to production.
+    #[test]
+    fn staging_for_lets_encrypt_by_name_or_url() {
+        let staging = Some(instant_acme::LetsEncrypt::Staging.url().to_string());
+        let prod = instant_acme::LetsEncrypt::Production.url();
+        assert_eq!(with_ca("letsencrypt").staging_url(), staging);
+        assert_eq!(with_ca(prod).staging_url(), staging);
+        assert_eq!(with_ca(&format!("{prod}/")).staging_url(), staging);
+        assert_eq!(with_ca("https://ca.example/dir").staging_url(), None);
+        assert_eq!(with_ca("letsencrypt-staging").staging_url(), None);
+        assert!(is_lets_encrypt(instant_acme::LetsEncrypt::Staging.url()));
+        assert!(is_lets_encrypt("letsencrypt-staging"));
+        assert!(!is_lets_encrypt("https://ca.example/dir"));
+    }
+
+    #[test]
+    fn unissuable_reason_covers_suffix_names() {
+        let u = vec![
+            (
+                "*.example.com".to_string(),
+                "needs DNS-01 (plan 2b)".to_string(),
+            ),
+            ("10.0.0.1".to_string(), "IP address".to_string()),
+        ];
+        assert_eq!(
+            unissuable_reason("*.example.com", &u),
+            Some("needs DNS-01 (plan 2b)")
+        );
+        assert_eq!(
+            unissuable_reason("a.b.example.com", &u),
+            Some("needs DNS-01 (plan 2b)")
+        );
+        assert_eq!(unissuable_reason("10.0.0.1", &u), Some("IP address"));
+        assert_eq!(unissuable_reason("example.com", &u), None);
+        assert_eq!(unissuable_reason("xexample.com", &u), None);
     }
 }

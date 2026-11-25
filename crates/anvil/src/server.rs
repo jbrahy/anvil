@@ -336,7 +336,7 @@ pub fn prepare(
             }
         })
         .collect();
-    let plan = crate::runtime::cert_requests(&policy);
+    let plan = crate::runtime::acme_plan(&policy);
     let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
     if let (Some(settings), Some(store), Some(challenges)) = (acme, store, challenges) {
         let control = Arc::new(AcmeControl::default());
@@ -378,8 +378,11 @@ fn start_acme(
     tokio::spawn(async move {
         let url = settings.directory_url();
         let mut wait = Duration::from_secs(5);
+        // Keeps an account the CA registered but that could not be saved, so a retry saves
+        // it instead of registering another.
+        let mut loader = anvil_acme::account::AccountLoader::default();
         let account = loop {
-            match anvil_acme::account::load_or_create(&store, &url, &settings.email, &roots).await {
+            match loader.load(&store, &url, &settings.email, &roots).await {
                 Ok(a) => break a,
                 Err(e) => {
                     eprintln!(
