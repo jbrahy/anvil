@@ -6,6 +6,7 @@
 
 pub mod account;
 mod cert;
+pub mod dns;
 mod error;
 mod http;
 pub mod import;
