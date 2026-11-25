@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
@@ -33,7 +32,6 @@ pub struct MemProvider {
     most_at_once: Mutex<HashMap<String, usize>>,
     fail_add: AtomicBool,
     fail_remove: AtomicBool,
-    added: Arc<Notify>,
 }
 
 impl MemProvider {
@@ -45,7 +43,6 @@ impl MemProvider {
             most_at_once: Mutex::new(HashMap::new()),
             fail_add: AtomicBool::new(false),
             fail_remove: AtomicBool::new(false),
-            added: Arc::new(Notify::new()),
         })
     }
 
@@ -55,11 +52,6 @@ impl MemProvider {
 
     pub fn fail_remove(&self, on: bool) {
         self.fail_remove.store(on, Ordering::SeqCst);
-    }
-
-    /// Notified after each successful add.
-    pub fn added(&self) -> Arc<Notify> {
-        self.added.clone()
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -124,8 +116,6 @@ impl DnsProvider for MemProvider {
             let mut most = self.most_at_once.lock().unwrap();
             let entry = most.entry(fqdn.to_string()).or_default();
             *entry = (*entry).max(now);
-            drop(most);
-            self.added.notify_one();
             Ok(())
         })
     }

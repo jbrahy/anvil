@@ -648,13 +648,22 @@ mod dns01 {
         r.issue(&short, &["fail.example.test"]).await.unwrap_err();
         r.assert_all_removed();
 
-        // Cancel: drop the order future while it waits for propagation.
-        let added = r.provider.added();
+        // Cancel: drop the order future while it waits for propagation, shortly after this
+        // order's own add (not an earlier order's).
         let fqdn = "_acme-challenge.cancel.example.test";
+        let provider = r.provider.clone();
+        let this_add = || {
+            provider
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Add { fqdn: f, .. } if f == fqdn))
+        };
         tokio::select! {
             _ = r.issue(&solver, &["cancel.example.test"]) => panic!("the order finished before it was cancelled"),
             _ = async {
-                added.notified().await;
+                while !this_add() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             } => {}
         }

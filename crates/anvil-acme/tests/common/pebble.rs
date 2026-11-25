@@ -79,18 +79,28 @@ fn find_bin(env: &str, name: &str) -> PathBuf {
 /// Wait for `child` to listen on `port`. A child that exits first fails the test at once,
 /// with whatever it printed to stderr.
 fn wait_for_tcp(port: u16, what: &str, child: &mut Guard, log: &std::path::Path) {
+    try_wait_for_tcp(port, what, child, log).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Like `wait_for_tcp`, but a child that exits first is an `Err` with its stderr.
+fn try_wait_for_tcp(
+    port: u16,
+    what: &str,
+    child: &mut Guard,
+    log: &std::path::Path,
+) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + Duration::from_secs(20);
     let output = || std::fs::read_to_string(log).unwrap_or_default();
     while Instant::now() < deadline {
         if let Some(status) = child.0.try_wait().unwrap() {
-            panic!(
+            return Err(format!(
                 "{what} exited during startup ({status}). Its stderr:\n{}",
                 output()
-            );
+            ));
         }
         if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -198,49 +208,62 @@ impl Pebble {
 
         let http = free_listener();
         let tls = free_listener();
-        let api_port = free_port();
-        let mgmt_port = free_port();
-        let config = serde_json::json!({
-            "pebble": {
-                "listenAddress": format!("127.0.0.1:{api_port}"),
-                "managementListenAddress": format!("127.0.0.1:{mgmt_port}"),
-                "certificate": cert_path,
-                "privateKey": key_path,
-                "httpPort": http.local_addr().unwrap().port(),
-                "tlsPort": tls.local_addr().unwrap().port(),
-                "ocspResponderURL": "",
-                "externalAccountBindingRequired": false,
-                "domainBlocklist": ["blocked-domain.example"],
-                "retryAfter": { "authz": 1, "order": 1 },
-                "keyAlgorithm": "ecdsa",
-                "profiles": {
-                    "default": { "description": "default", "validityPeriod": 7776000 }
+        // A free port can be taken by another process before Pebble binds it; start again
+        // with fresh ports when that happens.
+        let mut attempt = 0;
+        let (pebble, api_port, mgmt_port) = loop {
+            attempt += 1;
+            let api_port = free_port();
+            let mgmt_port = free_port();
+            let config = serde_json::json!({
+                "pebble": {
+                    "listenAddress": format!("127.0.0.1:{api_port}"),
+                    "managementListenAddress": format!("127.0.0.1:{mgmt_port}"),
+                    "certificate": cert_path,
+                    "privateKey": key_path,
+                    "httpPort": http.local_addr().unwrap().port(),
+                    "tlsPort": tls.local_addr().unwrap().port(),
+                    "ocspResponderURL": "",
+                    "externalAccountBindingRequired": false,
+                    "domainBlocklist": ["blocked-domain.example"],
+                    "retryAfter": { "authz": 1, "order": 1 },
+                    "keyAlgorithm": "ecdsa",
+                    "profiles": {
+                        "default": { "description": "default", "validityPeriod": 7776000 }
+                    }
                 }
+            });
+            let config_path = tmp.path().join("pebble-config.json");
+            std::fs::File::create(&config_path)
+                .unwrap()
+                .write_all(config.to_string().as_bytes())
+                .unwrap();
+            let pebble_log = tmp.path().join("pebble.log");
+            let mut pebble = spawn(
+                &pebble_bin,
+                &[
+                    "-config",
+                    config_path.to_str().unwrap(),
+                    "-dnsserver",
+                    &dns_addr.to_string(),
+                ],
+                &[
+                    ("PEBBLE_VA_NOSLEEP", "1"),
+                    ("PEBBLE_WFE_NONCEREJECT", "0"),
+                    ("PEBBLE_AUTHZREUSE", "0"),
+                ],
+                &pebble_log,
+            );
+            let started =
+                try_wait_for_tcp(api_port, "pebble", &mut pebble, &pebble_log).and_then(|()| {
+                    try_wait_for_tcp(mgmt_port, "pebble management", &mut pebble, &pebble_log)
+                });
+            match started {
+                Ok(()) => break (pebble, api_port, mgmt_port),
+                Err(e) if attempt < 5 && e.contains("address already in use") => continue,
+                Err(e) => panic!("{e}"),
             }
-        });
-        let config_path = tmp.path().join("pebble-config.json");
-        std::fs::File::create(&config_path)
-            .unwrap()
-            .write_all(config.to_string().as_bytes())
-            .unwrap();
-        let pebble_log = tmp.path().join("pebble.log");
-        let mut pebble = spawn(
-            &pebble_bin,
-            &[
-                "-config",
-                config_path.to_str().unwrap(),
-                "-dnsserver",
-                &dns_addr.to_string(),
-            ],
-            &[
-                ("PEBBLE_VA_NOSLEEP", "1"),
-                ("PEBBLE_WFE_NONCEREJECT", "0"),
-                ("PEBBLE_AUTHZREUSE", "0"),
-            ],
-            &pebble_log,
-        );
-        wait_for_tcp(api_port, "pebble", &mut pebble, &pebble_log);
-        wait_for_tcp(mgmt_port, "pebble management", &mut pebble, &pebble_log);
+        };
 
         Pebble {
             directory_url: format!("https://localhost:{api_port}/dir"),
