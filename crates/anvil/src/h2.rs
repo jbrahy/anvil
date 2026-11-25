@@ -3,11 +3,12 @@
 //! validated, checked against the certificate's names, evaluated, and answered locally or
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
-use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, millis};
+use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
 use crate::core::{FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
 };
+use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
@@ -227,6 +228,8 @@ struct StreamLog {
     outcome: OutcomeKind,
     term: Term,
     upstream_ms: Option<u64>,
+    x402: Option<X402Log>,
+    payer: Option<String>,
     /// A response was handed to hyper.
     responded: bool,
     _open: OpenGuard,
@@ -249,6 +252,8 @@ impl StreamLog {
             outcome: OutcomeKind::Error,
             term: Term::Ok,
             upstream_ms: None,
+            x402: None,
+            payer: None,
             responded: false,
             _open: ctx.open.enter(),
         }
@@ -257,6 +262,14 @@ impl StreamLog {
     fn fail(&mut self, term: Term) {
         self.outcome = OutcomeKind::Error;
         self.term = term;
+    }
+
+    /// Records a settle result.
+    fn settled(&mut self, x402: X402Log, payer: Option<String>) {
+        self.x402 = Some(x402);
+        if payer.is_some() {
+            self.payer = payer;
+        }
     }
 }
 
@@ -277,6 +290,8 @@ impl Drop for StreamLog {
         entry.outcome = self.outcome;
         entry.term = self.term;
         entry.upstream_ms = self.upstream_ms;
+        entry.x402 = self.x402;
+        entry.payer = self.payer.take();
         self.log.record(entry, self.start);
     }
 }
@@ -347,20 +362,44 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     }
     let decision = decide(&rt, &ctx.listener, &facts);
     log.client_ip = decision.client_ip;
+    if let Outcome::Proxy { upstream, .. } = &decision.outcome {
+        log.outcome = OutcomeKind::Proxy;
+        log.upstream = Some(upstream.clone());
+    }
+    // The payment gate, before anything is sent upstream.
+    let paid = match payment::gate(&rt, &decision, &facts, "https").await {
+        Gate::Free => None,
+        Gate::Challenge(parts, x402) => {
+            log.x402 = Some(x402);
+            log.outcome = parts.outcome;
+            return Ok(local(parts, &method, log, limit));
+        }
+        Gate::Verified(v) => {
+            // Replaced once the response is settled; an error answer keeps it.
+            log.x402 = Some(X402Log::NotSettled);
+            log.payer.clone_from(&v.payer);
+            Some(v)
+        }
+    };
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
-            log.outcome = OutcomeKind::Proxy;
-            log.upstream = Some(upstream.clone());
             let req = Proxied {
                 valid: &valid,
                 facts: &facts,
                 decision: &decision,
                 upstream,
+                paid: paid.as_ref(),
             };
             proxy(&ctx.shared, &rt, req, body, log).await
         }
         _ => match local_parts(&decision, &facts) {
-            Ok(p) => {
+            Ok(mut p) => {
+                if let Some(v) = &paid {
+                    let (settled, x402, payer) =
+                        payment::settle_local(&rt, v, p, &decision, &facts).await;
+                    log.settled(x402, payer);
+                    p = settled;
+                }
                 log.outcome = p.outcome;
                 Ok(local(p, &method, log, limit))
             }
@@ -467,6 +506,8 @@ struct Proxied<'a, 'f> {
     facts: &'a RequestFacts<'f>,
     decision: &'a Decision,
     upstream: &'a str,
+    /// A verified payment, settled before the response head is handed to hyper.
+    paid: Option<&'a Verified>,
 }
 
 /// Sends the stream upstream as HTTP/1.1. The client body is limited by `max_body` (413,
@@ -486,6 +527,7 @@ async fn proxy(
         facts,
         decision,
         upstream,
+        paid,
     } = req;
     let method = facts.method;
     let limits = &shared.limits;
@@ -533,10 +575,25 @@ async fn proxy(
     };
     let UpstreamResp {
         status,
-        headers,
+        mut headers,
         body,
         ..
     } = resp;
+    if let Some(v) = paid {
+        let settled = payment::settle(rt, v, status, decision, facts).await;
+        log.settled(settled.log(), settled.payer().map(str::to_owned));
+        match settled {
+            Settled::Paid { header, .. } => {
+                headers.insert(PAYMENT_RESPONSE, header);
+            }
+            Settled::Failed { parts, .. } => {
+                // The upstream answer is discarded unsent (its connection is dropped).
+                drop(body);
+                return Ok(local(parts, method, log, limits.body_timeout));
+            }
+            Settled::Skipped => {}
+        }
+    }
     // The upstream's Content-Length is kept (none on a 204, removed in core); HEAD and 304
     // send none of the body it describes.
     let inner = if bodyless(method, status) {

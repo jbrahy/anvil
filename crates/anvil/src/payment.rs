@@ -1,0 +1,249 @@
+//! The x402 payment gate, shared by the HTTP/1 and HTTP/2 drivers.
+//!
+//! `gate` runs right after the decision and before anything goes upstream: a request the
+//! `x402` action marked must carry a payment that passes the local checks and the
+//! facilitator's verify, or it gets a 402 with the offer. A verified request runs as usual;
+//! the driver calls `settle` once the response status is known and before the response head
+//! is written. Only a 2xx or 3xx is settled, and a failed settle replaces the response with
+//! a 402, so the resource is never sent unpaid. Payloads and signatures are never logged.
+
+use crate::access_log::{OutcomeKind, X402Log};
+use crate::core::{LocalParts, error_parts};
+use crate::runtime::Runtime;
+use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
+use anvil_x402::{
+    OfferSettings, PaymentRequirements, SettleResponse, decode_signature, encode_header,
+    local_check, offer,
+};
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use http::{HeaderName, HeaderValue, StatusCode};
+use serde_json::Value;
+use std::time::SystemTime;
+
+pub(crate) const PAYMENT_REQUIRED: HeaderName = HeaderName::from_static("payment-required");
+pub(crate) const PAYMENT_RESPONSE: HeaderName = HeaderName::from_static("payment-response");
+pub(crate) const PAYMENT_SIGNATURE: HeaderName = HeaderName::from_static("payment-signature");
+
+/// A payment the facilitator verified, waiting for the response status.
+pub(crate) struct Verified {
+    /// The client's decoded payment JSON, forwarded unchanged to settle.
+    payload: Value,
+    /// The terms anvil offered for this request (never the client's copy).
+    offered: PaymentRequirements,
+    /// The payer address verify reported.
+    pub payer: Option<String>,
+}
+
+/// What the gate decided for one request.
+pub(crate) enum Gate {
+    /// No payment requirement.
+    Free,
+    /// A 402 with `PAYMENT-REQUIRED`, and the log value.
+    Challenge(LocalParts, X402Log),
+    Verified(Verified),
+}
+
+/// The access log's outcome for the decided outcome, kept on a 402 the gate writes.
+fn decided(outcome: &Outcome) -> OutcomeKind {
+    match outcome {
+        Outcome::Proxy { .. } => OutcomeKind::Proxy,
+        Outcome::Redirect { .. } => OutcomeKind::Redirect,
+        Outcome::Respond { .. } => OutcomeKind::Respond,
+        Outcome::Deny { .. } => OutcomeKind::Deny,
+    }
+}
+
+fn settings(x: &CompiledX402) -> OfferSettings {
+    OfferSettings {
+        network: x.network.clone(),
+        asset: x.asset.clone(),
+        pay_to: x.pay_to.clone(),
+        max_timeout_seconds: u64::from(x.max_timeout_seconds),
+        asset_name: x.asset_name.clone(),
+        asset_version: x.asset_version.clone(),
+    }
+}
+
+/// A 402 built like any anvil-generated answer (`Date`, only the `always` set-header ops),
+/// plus `name: value`, a JSON content type and `{"error": note}`. Never the resource.
+fn payment_parts(
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+    name: HeaderName,
+    value: HeaderValue,
+    note: &str,
+) -> LocalParts {
+    let mut parts = error_parts(StatusCode::PAYMENT_REQUIRED, Some(decision), Some(facts));
+    parts.headers.insert(name, value);
+    parts
+        .headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    parts.body = Bytes::from(serde_json::json!({ "error": note }).to_string());
+    parts.outcome = decided(&decision.outcome);
+    parts
+}
+
+/// Checks the request's payment. `scheme` is the client-facing `http` or `https`; the offer
+/// is for `scheme://host/path`, with no query. `Deny` never reaches here with a payment.
+pub(crate) async fn gate(
+    rt: &Runtime,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+    scheme: &str,
+) -> Gate {
+    let Some(payment) = &decision.payment else {
+        return Gate::Free;
+    };
+    let (Some(x), Some(facilitator)) = (rt.policy.x402(), rt.facilitator.as_ref()) else {
+        // A payment is only ever set with an `[x402]` section, which always builds a
+        // facilitator. Fail closed rather than serve the resource.
+        let mut parts = error_parts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(decision),
+            Some(facts),
+        );
+        parts.outcome = decided(&decision.outcome);
+        return Gate::Challenge(parts, X402Log::FacilitatorError);
+    };
+    let url = format!("{scheme}://{}{}", facts.host.as_str(), facts.path.raw());
+    let mut terms = offer(&settings(x), payment.amount_atomic, &url);
+    let offered = terms.accepts[0].clone();
+    let mut challenge = |error: Option<String>, log: X402Log| {
+        let note = error
+            .clone()
+            .unwrap_or_else(|| "payment required".to_owned());
+        terms.error = error;
+        let value = encode_header(&terms);
+        Gate::Challenge(
+            payment_parts(decision, facts, PAYMENT_REQUIRED, value, &note),
+            log,
+        )
+    };
+    let Some(header) = facts.headers.get(PAYMENT_SIGNATURE) else {
+        return challenge(None, X402Log::Challenged);
+    };
+    let (payload, raw) = match decode_signature(header) {
+        Ok(p) => p,
+        Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
+    };
+    if let Err(r) = local_check(&payload, &offered, SystemTime::now()) {
+        return challenge(Some(r.to_string()), X402Log::Invalid);
+    }
+    match facilitator.verify(&raw, &offered).await {
+        Err(e) => challenge(Some(e.to_string()), X402Log::FacilitatorError),
+        Ok(v) if !v.is_valid => {
+            let reason = v
+                .invalid_reason
+                .unwrap_or_else(|| "payment invalid".to_owned());
+            challenge(Some(reason), X402Log::Invalid)
+        }
+        Ok(v) => Gate::Verified(Verified {
+            payload: raw,
+            offered,
+            payer: v.payer,
+        }),
+    }
+}
+
+/// The result of settling a verified payment once the response status is known.
+pub(crate) enum Settled {
+    /// Send the response with this `PAYMENT-RESPONSE`.
+    Paid {
+        header: HeaderValue,
+        payer: Option<String>,
+    },
+    /// Discard the response and send this 402 instead.
+    Failed {
+        parts: LocalParts,
+        payer: Option<String>,
+    },
+    /// Not a 2xx or 3xx: sent as is, nothing charged.
+    Skipped,
+}
+
+impl Settled {
+    pub(crate) fn log(&self) -> X402Log {
+        match self {
+            Settled::Paid { .. } => X402Log::Paid,
+            Settled::Failed { .. } => X402Log::SettleFailed,
+            Settled::Skipped => X402Log::NotSettled,
+        }
+    }
+
+    /// The payer to log: settle's, else verify's.
+    pub(crate) fn payer(&self) -> Option<&str> {
+        match self {
+            Settled::Paid { payer, .. } | Settled::Failed { payer, .. } => payer.as_deref(),
+            Settled::Skipped => None,
+        }
+    }
+}
+
+/// Settles `paid` for a response with `status`. Call before the response head is written.
+pub(crate) async fn settle(
+    rt: &Runtime,
+    paid: &Verified,
+    status: StatusCode,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> Settled {
+    if !(status.is_success() || status.is_redirection()) {
+        return Settled::Skipped;
+    }
+    let result = match rt.facilitator.as_ref() {
+        Some(f) => f.settle(&paid.payload, &paid.offered).await,
+        None => Err(anvil_x402::FacError::Transport),
+    };
+    let mut answer = match result {
+        Ok(s) if s.success => {
+            let payer = s.payer.clone().or_else(|| paid.payer.clone());
+            return Settled::Paid {
+                header: encode_header(&s),
+                payer,
+            };
+        }
+        Ok(s) => s,
+        Err(e) => SettleResponse {
+            success: false,
+            error_reason: Some(e.to_string()),
+            payer: None,
+            transaction: String::new(),
+            network: paid.offered.network.clone(),
+        },
+    };
+    let reason = answer
+        .error_reason
+        .get_or_insert_with(|| "settle failed".to_owned())
+        .clone();
+    let payer = answer.payer.clone().or_else(|| paid.payer.clone());
+    let parts = payment_parts(
+        decision,
+        facts,
+        PAYMENT_RESPONSE,
+        encode_header(&answer),
+        &reason,
+    );
+    Settled::Failed { parts, payer }
+}
+
+/// `settle` for a locally generated answer: the parts to send, the log value and the payer.
+pub(crate) async fn settle_local(
+    rt: &Runtime,
+    paid: &Verified,
+    mut parts: LocalParts,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> (LocalParts, X402Log, Option<String>) {
+    let settled = settle(rt, paid, parts.status, decision, facts).await;
+    let log = settled.log();
+    let payer = settled.payer().map(str::to_owned);
+    match settled {
+        Settled::Paid { header, .. } => {
+            parts.headers.insert(PAYMENT_RESPONSE, header);
+        }
+        Settled::Failed { parts: p, .. } => parts = p,
+        Settled::Skipped => {}
+    }
+    (parts, log, payer)
+}

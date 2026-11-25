@@ -307,6 +307,24 @@ pub(crate) enum Term {
     NoServer,
 }
 
+/// What the x402 payment gate did with a request (null in the log when it was not gated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum X402Log {
+    /// No payment header: 402 with the offer.
+    Challenged,
+    /// The payment failed the local checks or verify said it is invalid: 402.
+    Invalid,
+    /// The facilitator failed, timed out or was at its in-flight cap: 402.
+    FacilitatorError,
+    /// Verified, the response was 2xx or 3xx, and settle succeeded.
+    Paid,
+    /// Verified, settle failed: 402, the response was discarded.
+    SettleFailed,
+    /// Verified, the response was not 2xx or 3xx: sent without settling.
+    NotSettled,
+}
+
 /// One request. `status` is null when no response was written; `method`, `host` and
 /// `path` are null when the request was rejected before they were parsed.
 #[derive(Debug, Serialize)]
@@ -327,6 +345,10 @@ pub(crate) struct Entry<'a> {
     pub term: Term,
     pub dur_ms: u64,
     pub upstream_ms: Option<u64>,
+    /// The payment gate's result; null when the request was not payment-gated.
+    pub x402: Option<X402Log>,
+    /// The payer address the facilitator reported (verify or settle); null otherwise.
+    pub payer: Option<String>,
 }
 
 impl<'a> Entry<'a> {
@@ -347,6 +369,8 @@ impl<'a> Entry<'a> {
             term: Term::Ok,
             dur_ms: 0,
             upstream_ms: None,
+            x402: None,
+            payer: None,
         }
     }
 }

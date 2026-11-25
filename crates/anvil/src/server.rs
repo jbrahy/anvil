@@ -235,7 +235,7 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
             });
         }
     }
-    let reload = ReloadHandle::new(loaded, policy, resolver);
+    let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
     let reloads = reload_signals(reload.clone(), hangups);
     let log = AccessLog::new(Box::new(io::stdout()));
     let result = tokio::select! {

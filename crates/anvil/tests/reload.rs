@@ -101,7 +101,7 @@ impl Srv {
             assert!(skipped.is_empty(), "{skipped:?}");
             Arc::new(anvil_tls::SniResolver::new(&store))
         });
-        let handle = ReloadHandle::new(&loaded, policy, resolver.clone());
+        let handle = ReloadHandle::new(&loaded, policy, resolver.clone()).unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let listeners = vec![ListenerSpec {

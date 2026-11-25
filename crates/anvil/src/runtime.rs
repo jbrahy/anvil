@@ -1,16 +1,19 @@
-//! The reloadable part of the server: policy, upstreams and body gaps behind an `ArcSwap`,
+//! The reloadable part of the server: policy, upstreams, body gaps and the x402
+//! facilitator client behind an `ArcSwap`,
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
-use anvil_policy::Policy;
+use anvil_policy::{CompiledX402, Policy, X402Auth};
 use anvil_proxy::Upstreams;
 use anvil_tls::{CertStore, SniResolver};
+use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig};
 use arc_swap::ArcSwap;
+use rustls::RootCertStore;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,11 +26,20 @@ pub struct Runtime {
     pub(crate) upstreams: Upstreams,
     /// Per upstream: the longest gap allowed between response body frames.
     pub(crate) body_gap: BTreeMap<String, Duration>,
+    /// The facilitator client; set exactly when the config has an `[x402]` section.
+    pub(crate) facilitator: Option<Facilitator>,
 }
 
 impl Runtime {
-    /// Builds the upstream clients and starts their health checks (needs a tokio runtime).
-    fn new(policy: Policy) -> Runtime {
+    /// Builds the facilitator client (reading the credentials file when `auth = "cdp"`),
+    /// then the upstream clients, and starts their health checks (needs a tokio runtime).
+    /// `roots` overrides the system trust roots for the facilitator. Nothing starts when
+    /// the facilitator cannot be built.
+    fn new(policy: Policy, roots: Option<&RootCertStore>) -> Result<Runtime, String> {
+        let facilitator = match policy.x402() {
+            None => None,
+            Some(x) => Some(facilitator(x, roots)?),
+        };
         let upstreams = Upstreams::from_config(policy.upstreams());
         let body_gap = policy
             .upstreams()
@@ -37,12 +49,50 @@ impl Runtime {
                 (name.clone(), t)
             })
             .collect();
-        Runtime {
+        Ok(Runtime {
             policy,
             upstreams,
             body_gap,
-        }
+            facilitator,
+        })
     }
+}
+
+/// The facilitator client for `[x402]`. The CDP secret is read here, handed to the client
+/// (which keeps only the signing key and zeroizes the string) and never stored or printed;
+/// the file's text is zeroized when dropped.
+fn facilitator(x: &CompiledX402, roots: Option<&RootCertStore>) -> Result<Facilitator, String> {
+    let auth = match &x.auth {
+        X402Auth::None => FacilitatorAuth::None,
+        X402Auth::Cdp { credentials_file } => read_credentials(credentials_file)?,
+    };
+    let roots = roots.cloned().unwrap_or_else(anvil_x402::system_roots);
+    let cfg = FacilitatorConfig {
+        url: x.facilitator.clone(),
+        auth,
+    };
+    Facilitator::new(cfg, roots).map_err(|e| format!("x402 facilitator: {e}"))
+}
+
+/// Reads `key_id <id>` and `key_secret <secret>` lines. Messages never hold file content.
+fn read_credentials(path: &Path) -> Result<FacilitatorAuth, String> {
+    let fail = |m: &str| format!("x402 credentials_file {}: {m}", path.display());
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| fail(&format!("cannot read file: {}", e.kind())))?,
+    );
+    let field = |key: &str| {
+        text.lines().find_map(|l| {
+            let mut f = l.split_whitespace();
+            (f.next() == Some(key)).then(|| f.next()).flatten()
+        })
+    };
+    let key_id = field("key_id").ok_or_else(|| fail("has no key_id line"))?;
+    let key_secret = field("key_secret").ok_or_else(|| fail("has no key_secret line"))?;
+    Ok(FacilitatorAuth::Cdp {
+        key_id: key_id.to_owned(),
+        key_secret: key_secret.to_owned(),
+    })
 }
 
 /// What a reload may not change: listener names, binds and TLS on or off, in order.
@@ -62,6 +112,8 @@ struct Inner {
     runtime: Arc<ArcSwap<Runtime>>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
     resolver: Option<Arc<SniResolver>>,
+    /// Trust roots for the x402 facilitator; `None` means the system roots.
+    facilitator_roots: Option<RootCertStore>,
     /// One reload at a time.
     lock: tokio::sync::Mutex<()>,
 }
@@ -75,23 +127,47 @@ pub struct ReloadHandle {
 impl ReloadHandle {
     /// The running snapshot built from `policy` (compiled from `loaded`); `resolver` is
     /// what the TLS listeners use, reloaded from the config's `[tls]`. Must run inside a
-    /// tokio runtime (health checks start here).
+    /// tokio runtime (health checks start here). Fails when the x402 facilitator client
+    /// cannot be built (for example an unreadable credentials file).
     pub fn new(
         loaded: &LoadedConfig,
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
-    ) -> ReloadHandle {
+    ) -> Result<ReloadHandle, String> {
+        ReloadHandle::build(loaded, policy, resolver, None)
+    }
+
+    /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
+    /// reload (tests use a throwaway CA).
+    #[doc(hidden)]
+    pub fn with_facilitator_roots(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        roots: RootCertStore,
+    ) -> Result<ReloadHandle, String> {
+        ReloadHandle::build(loaded, policy, resolver, Some(roots))
+    }
+
+    fn build(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        facilitator_roots: Option<RootCertStore>,
+    ) -> Result<ReloadHandle, String> {
         let limits = policy.limits().clone();
-        ReloadHandle {
+        let runtime = Runtime::new(policy, facilitator_roots.as_ref())?;
+        Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
                 listeners: listener_keys(&loaded.config.listeners),
                 limits,
-                runtime: Arc::new(ArcSwap::from_pointee(Runtime::new(policy))),
+                runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 resolver,
+                facilitator_roots,
                 lock: tokio::sync::Mutex::new(()),
             }),
-        }
+        })
     }
 
     pub(crate) fn runtime(&self) -> Arc<ArcSwap<Runtime>> {
@@ -110,12 +186,14 @@ impl ReloadHandle {
     pub async fn reload(&self) -> Result<(), Vec<String>> {
         let _one = self.inner.lock.lock().await;
         let inner = self.inner.clone();
-        // Off the async workers: file reads, compiling, and the upstream clients' trust
-        // roots. The new runtime (and its health checks) exists only once nothing failed.
+        // Off the async workers: file reads, compiling, and the upstream and facilitator
+        // clients' trust roots. The new runtime (and its health checks) exists only once
+        // nothing failed.
         let (runtime, store) = tokio::task::spawn_blocking(move || {
-            inner
-                .prepare()
-                .map(|(policy, store)| (Arc::new(Runtime::new(policy)), store))
+            let (policy, store) = inner.prepare()?;
+            let runtime =
+                Runtime::new(policy, inner.facilitator_roots.as_ref()).map_err(|e| vec![e])?;
+            Ok::<_, Vec<String>>((Arc::new(runtime), store))
         })
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;

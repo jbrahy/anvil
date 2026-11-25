@@ -613,13 +613,15 @@ async fn access_log_line_has_no_query() {
             "method",
             "outcome",
             "path",
+            "payer",
             "peer_ip",
             "proto",
             "status",
             "term",
             "ts",
             "upstream",
-            "upstream_ms"
+            "upstream_ms",
+            "x402"
         ]
     );
     assert_eq!(line["listener"], "http");
@@ -634,6 +636,8 @@ async fn access_log_line_has_no_query() {
     assert_eq!(line["upstream"], "app");
     assert_eq!(line["term"], "ok");
     assert!(line["upstream_ms"].is_u64());
+    assert!(line["x402"].is_null());
+    assert!(line["payer"].is_null());
     let ts = line["ts"].as_str().unwrap();
     assert_eq!(ts.len(), "2026-11-23T10:00:00.000Z".len(), "{ts}");
     assert!(ts.ends_with('Z'), "{ts}");

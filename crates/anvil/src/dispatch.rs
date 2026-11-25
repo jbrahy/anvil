@@ -1,10 +1,11 @@
 //! Per-connection request loop: policy evaluation and outcome dispatch.
 
-use crate::access_log::{Entry, Term, millis};
+use crate::access_log::{Entry, Term, X402Log, millis};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, fail, host_covered, local_parts,
     log_entry, send_upstream,
 };
+use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
@@ -133,25 +134,36 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     }
     let decision = decide(&rt, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
+    // The payment gate, before anything is sent upstream or `100 Continue` is written.
+    let paid = match payment::gate(&rt, &decision, &facts, transport.scheme()).await {
+        Gate::Free => None,
+        Gate::Challenge(parts, x402) => {
+            entry.x402 = Some(x402);
+            // A body the client may still send is never read: close after answering.
+            let close = !head.keep_alive || unread_body(head);
+            let close = send_parts(conn, head, parts, close, &mut entry).await;
+            shared.log.record(entry, start);
+            return close;
+        }
+        Gate::Verified(v) => {
+            // Replaced once the response is settled; an error answer keeps it.
+            entry.x402 = Some(X402Log::NotSettled);
+            entry.payer.clone_from(&v.payer);
+            Some(v)
+        }
+    };
+    let req = Req {
+        conn,
+        head,
+        facts: &facts,
+        decision: &decision,
+        paid: paid.as_ref(),
+    };
     let close = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
-            let req = Req {
-                conn,
-                head,
-                facts: &facts,
-                decision: &decision,
-            };
             proxy(&rt, req, upstream, transport.scheme(), &mut entry).await
         }
-        _ => {
-            let req = Req {
-                conn,
-                head,
-                facts: &facts,
-                decision: &decision,
-            };
-            local(req, &mut entry).await
-        }
+        _ => local(&rt, req, &mut entry).await,
     };
     shared.log.record(entry, start);
     close
@@ -187,10 +199,25 @@ struct Req<'a, 'f, IO> {
     head: &'a RequestHead,
     facts: &'a RequestFacts<'f>,
     decision: &'a Decision,
+    /// A verified payment, settled before the response head is written.
+    paid: Option<&'a Verified>,
+}
+
+fn unread_body(head: &RequestHead) -> bool {
+    !matches!(head.framing, BodyFraming::None | BodyFraming::Length(0))
+}
+
+/// Records a settle result in the log entry.
+fn note_settled(entry: &mut Entry<'_>, x402: X402Log, payer: Option<String>) {
+    entry.x402 = Some(x402);
+    if payer.is_some() {
+        entry.payer = payer;
+    }
 }
 
 /// Redirect, respond or deny. The decision's ops are already only the `always` ones.
 async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    rt: &Runtime,
     req: Req<'_, '_, IO>,
     entry: &mut Entry<'_>,
 ) -> bool {
@@ -199,23 +226,41 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         head,
         facts,
         decision,
+        paid,
     } = req;
-    let LocalParts {
-        status,
-        headers,
-        body,
-        outcome,
-    } = match local_parts(decision, facts) {
+    let mut parts = match local_parts(decision, facts) {
         Ok(p) => p,
         Err(status) => {
             fail(entry, Term::Internal);
             return error_response(conn, status, decision, facts, entry).await;
         }
     };
-    entry.outcome = outcome;
+    if let Some(v) = paid {
+        let (settled, x402, payer) = payment::settle_local(rt, v, parts, decision, facts).await;
+        note_settled(entry, x402, payer);
+        parts = settled;
+    }
     // A body the client may still send is never read: close after answering.
-    let unread_body = !matches!(head.framing, BodyFraming::None | BodyFraming::Length(0));
-    let close = !head.keep_alive || unread_body;
+    let close = !head.keep_alive || unread_body(head);
+    send_parts(conn, head, parts, close, entry).await
+}
+
+/// Writes a locally generated answer and records it. Returns true when the connection
+/// must close.
+async fn send_parts<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    conn: &mut H1Conn<IO>,
+    head: &RequestHead,
+    parts: LocalParts,
+    close: bool,
+    entry: &mut Entry<'_>,
+) -> bool {
+    let LocalParts {
+        status,
+        headers,
+        body,
+        outcome,
+    } = parts;
+    entry.outcome = outcome;
     let len = body.len() as u64;
     let written = match response_framing(&head.method, head.version, status, Some(len)) {
         ResponseFraming::Empty => {
@@ -272,6 +317,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         head,
         facts,
         decision,
+        paid,
     } = req;
     let upstream_req = match UpstreamReq::new(&head.valid, facts, decision, scheme) {
         Ok(r) => r,
@@ -353,6 +399,26 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }
         Some(Ok(resp)) => resp,
     };
+    let mut resp = resp;
+    if let Some(v) = paid {
+        let settled = payment::settle(rt, v, resp.status, decision, facts).await;
+        let (x402, payer) = (settled.log(), settled.payer().map(str::to_owned));
+        note_settled(entry, x402, payer);
+        match settled {
+            Settled::Paid { header, .. } => {
+                resp.headers.insert(PAYMENT_RESPONSE, header);
+            }
+            Settled::Failed { parts, .. } => {
+                // The upstream answer is discarded unsent (its connection is dropped).
+                drop(resp);
+                let close = !head.keep_alive || !body_complete;
+                let close = send_parts(conn, head, parts, close, entry).await;
+                drop(tx);
+                return close;
+            }
+            Settled::Skipped => {}
+        }
+    }
     let status = resp.status;
     let framing = response_framing(&head.method, head.version, status, resp.content_length);
     // A body the upstream answered before reading is left unread: close after answering.

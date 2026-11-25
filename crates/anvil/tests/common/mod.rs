@@ -300,6 +300,9 @@ pub struct Anvil {
     pub addr: SocketAddr,
     pub log: LogBuf,
     pub access: AccessLog,
+    pub reload: ReloadHandle,
+    /// The config file the server was started from (and reloads).
+    pub config_path: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -366,12 +369,27 @@ pub async fn start_with_tls(
     log: LogBuf,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Anvil {
+    start_with_roots(config, access, log, tls, None).await
+}
+
+/// Like `start_with_tls`; the x402 facilitator trusts only `roots` when it is set.
+pub async fn start_with_roots(
+    config: &str,
+    access: AccessLog,
+    log: LogBuf,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    roots: Option<rustls::RootCertStore>,
+) -> Anvil {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anvil.toml");
     std::fs::write(&path, config).unwrap();
     let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
     let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
-    let reload = ReloadHandle::new(&loaded, policy, None);
+    let reload = match roots {
+        None => ReloadHandle::new(&loaded, policy, None),
+        Some(roots) => ReloadHandle::with_facilitator_roots(&loaded, policy, None, roots),
+    }
+    .unwrap();
     let mut listeners = Vec::new();
     for l in &loaded.config.listeners {
         listeners.push(ListenerSpec {
@@ -381,11 +399,13 @@ pub async fn start_with_tls(
         });
     }
     let addr = listeners[0].socket.local_addr().unwrap();
-    tokio::spawn(serve(reload, listeners, access.clone()));
+    tokio::spawn(serve(reload.clone(), listeners, access.clone()));
     Anvil {
         addr,
         log,
         access,
+        reload,
+        config_path: path,
         _dir: dir,
     }
 }
@@ -455,6 +475,34 @@ impl Ca {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    /// A leaf certificate for `sans` (IP addresses) and its key, in memory only.
+    pub fn leaf_der(
+        &self,
+        sans: &[&str],
+    ) -> (
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = sans
+            .iter()
+            .map(|s| rcgen::SanType::IpAddress(s.parse().unwrap()))
+            .collect();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+        );
+        (cert.der().clone(), key)
+    }
+
+    /// A trust store holding only this CA.
+    pub fn roots(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.der.clone()).unwrap();
+        roots
     }
 
     /// A TLS client config that trusts this CA, offering `alpn`.

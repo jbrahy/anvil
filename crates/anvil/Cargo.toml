@@ -12,6 +12,7 @@ anvil-message = { version = "0.1.0", path = "../anvil-message" }
 anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
 anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
 anvil-tls = { version = "0.1.0", path = "../anvil-tls" }
+anvil-x402 = { version = "0.1.0", path = "../anvil-x402" }
 arc-swap = "1.9.5"
 bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -29,12 +30,14 @@ tokio = { version = "1.54.1", features = ["net", "signal", "macros", "rt-multi-t
 tokio-rustls = "0.26.6"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+zeroize = "1.9.2"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+base64 = "0.22.1"
 h2 = "0.4.20"
 predicates = "3.1.4"
 rcgen = "0.14.10"

@@ -7,6 +7,7 @@ mod access_log;
 mod core;
 mod dispatch;
 mod h2;
+mod payment;
 mod runtime;
 mod server;
 
