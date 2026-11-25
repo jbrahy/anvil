@@ -26,6 +26,11 @@ enum Command {
     },
     /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM.
     Run { config: PathBuf },
+    /// Bring certificates from another tool into anvil's store.
+    Import {
+        #[command(subcommand)]
+        from: ImportFrom,
+    },
     /// Show how a request would be routed.
     Explain {
         config: PathBuf,
@@ -43,6 +48,21 @@ enum Command {
         headers: Vec<(HeaderName, HeaderValue)>,
         #[arg(long, default_value = "203.0.113.9")]
         peer_ip: IpAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportFrom {
+    /// Copy certbot's lineages (and its account, when it is ECDSA P-256) into an anvil store.
+    Certbot {
+        /// certbot's directory, usually /etc/letsencrypt. It is only read.
+        letsencrypt_dir: PathBuf,
+        /// The `[acme] store` directory to import into.
+        #[arg(long)]
+        store: PathBuf,
+        /// Report what would be imported and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -126,6 +146,25 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run { config } => run(&config),
+        Command::Import {
+            from:
+                ImportFrom::Certbot {
+                    letsencrypt_dir,
+                    store,
+                    dry_run,
+                },
+        } => match anvil_acme::import::import_certbot(&letsencrypt_dir, &store, dry_run) {
+            Ok(report) => {
+                for line in report.lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
         Command::Validate { config, verbose } => match compile(&config) {
             Ok(policy) => {
                 let s = policy.summary();

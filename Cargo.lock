@@ -107,6 +107,7 @@ dependencies = [
  "anvil-acme",
  "anvil-tls",
  "aws-lc-rs",
+ "base64 0.23.1",
  "bytes",
  "http",
  "http-body-util",

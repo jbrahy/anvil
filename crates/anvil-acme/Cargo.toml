@@ -14,6 +14,7 @@ test-hooks = []
 
 [dependencies]
 aws-lc-rs = "1.19.0"
+base64 = "0.23.1"
 bytes = "1.12.2"
 http = "1.5.0"
 http-body-util = "0.1.5"
