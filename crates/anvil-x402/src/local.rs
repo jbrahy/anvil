@@ -61,19 +61,23 @@ pub fn encode_header<T: Serialize>(value: &T) -> HeaderValue {
 }
 
 /// Decodes a `PAYMENT-SIGNATURE` header with an 8 KiB encoded-size limit.
-pub fn decode_signature(header: &HeaderValue) -> Result<PaymentPayload, LocalReject> {
+///
+/// Returns the typed payment and the client's original JSON, so the facilitator can be sent
+/// exactly what the client signed, including fields this crate does not model.
+pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value), LocalReject> {
     if header.as_bytes().len() > MAX_SIGNATURE_HEADER_BYTES {
         return Err(LocalReject::HeaderTooLarge);
     }
     let decoded = STANDARD
         .decode(header.as_bytes())
         .map_err(|_| LocalReject::InvalidBase64)?;
+    let raw: Value = serde_json::from_slice(&decoded).map_err(|_| LocalReject::InvalidJson)?;
     let payment: PaymentPayload =
-        serde_json::from_slice(&decoded).map_err(|_| LocalReject::InvalidJson)?;
+        serde_json::from_value(raw.clone()).map_err(|_| LocalReject::InvalidJson)?;
     if payment.x402_version != 2 {
         return Err(LocalReject::WrongVersion);
     }
-    Ok(payment)
+    Ok((payment, raw))
 }
 
 /// Checks the signed authorization against the exact terms Anvil offered.
@@ -95,10 +99,10 @@ pub fn local_check(
     if accepted.amount != offered.amount {
         return Err(LocalReject::AmountMismatch);
     }
-    if accepted.asset != offered.asset {
+    if !accepted.asset.eq_ignore_ascii_case(&offered.asset) {
         return Err(LocalReject::AssetMismatch);
     }
-    if accepted.pay_to != offered.pay_to {
+    if !accepted.pay_to.eq_ignore_ascii_case(&offered.pay_to) {
         return Err(LocalReject::PayToMismatch);
     }
 

@@ -37,6 +37,7 @@ pub struct PaymentRequirements {
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequired {
     pub x402_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub resource: ResourceInfo,
     pub accepts: Vec<PaymentRequirements>,
@@ -47,6 +48,7 @@ pub struct PaymentRequired {
 #[serde(rename_all = "camelCase")]
 pub struct PaymentPayload {
     pub x402_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<ResourceInfo>,
     pub accepted: PaymentRequirements,
     pub payload: Value,
@@ -57,7 +59,9 @@ pub struct PaymentPayload {
 #[serde(rename_all = "camelCase")]
 pub struct VerifyResponse {
     pub is_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
 }
 
@@ -66,7 +70,9 @@ pub struct VerifyResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SettleResponse {
     pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
     pub transaction: String,
     pub network: String,
@@ -78,7 +84,7 @@ pub fn offer(settings: &OfferSettings, amount_atomic: u64, url: &str) -> Payment
         x402_version: 2,
         error: None,
         resource: ResourceInfo {
-            url: url.to_owned(),
+            url: url.split(['?', '#']).next().unwrap_or_default().to_owned(),
         },
         accepts: vec![PaymentRequirements {
             scheme: "exact".to_owned(),

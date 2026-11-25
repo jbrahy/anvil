@@ -65,7 +65,6 @@ fn offer_shape_matches_spec() {
         serde_json::to_value(offered).unwrap(),
         json!({
             "x402Version": 2,
-            "error": null,
             "resource": {"url": "https://example.test/resources/item"},
             "accepts": [{
                 "scheme": "exact",
@@ -89,7 +88,9 @@ fn header_roundtrip() {
     let wire: serde_json::Value = serde_json::from_slice(&decoded_json).unwrap();
     assert_eq!(wire["x402Version"], 2);
     assert_eq!(wire["accepted"]["payTo"], PAY_TO);
-    assert_eq!(decode_signature(&encoded).unwrap(), payment);
+    let (typed, raw) = decode_signature(&encoded).unwrap();
+    assert_eq!(typed, payment);
+    assert_eq!(raw, wire);
 }
 
 /// Regression caught: an attacker sends an unbounded header into base64 and JSON parsing.
@@ -276,4 +277,62 @@ fn unknown_response_fields_ignored() {
     .unwrap();
     assert!(settle.success);
     assert_eq!(settle.transaction, "0xabc");
+}
+
+/// Regression caught: an address that differs only in hex case is wrongly rejected (checksummed
+/// versus lowercase), while a different address must still be rejected.
+#[test]
+fn asset_and_pay_to_compare_case_insensitively() {
+    let mut p = payment();
+    p.accepted.asset = ASSET.to_ascii_lowercase();
+    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    p.accepted.asset = ASSET.to_ascii_uppercase().replace("0X", "0x");
+    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+
+    let mut p = payment();
+    p.accepted.pay_to = PAY_TO.to_ascii_uppercase().replace("0X", "0x");
+    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+
+    let mut p = payment();
+    p.accepted.asset = "0x0000000000000000000000000000000000000001".to_owned();
+    assert_eq!(
+        local_check(&p, &requirements(), now()),
+        Err(LocalReject::AssetMismatch)
+    );
+}
+
+/// Regression caught: a query string (which may carry secrets or tracking ids) or a fragment is
+/// published in the resource URL of the 402 offer.
+#[test]
+fn offer_strips_query_and_fragment() {
+    for url in [
+        "https://example.test/a/b?token=secret&x=1",
+        "https://example.test/a/b#frag",
+        "https://example.test/a/b?q=1#frag",
+        "https://example.test/a/b",
+    ] {
+        let offered = offer(&settings(), 1, url);
+        assert_eq!(offered.resource.url, "https://example.test/a/b", "{url}");
+    }
+}
+
+/// Regression caught: unset optional fields are sent as explicit nulls on the wire.
+#[test]
+fn absent_optionals_are_omitted() {
+    let offered = serde_json::to_value(offer(&settings(), 1, "https://e.test/")).unwrap();
+    assert!(offered.get("error").is_none());
+    let payment = serde_json::to_value(payment()).unwrap();
+    assert!(payment.get("resource").is_none());
+}
+
+/// Regression caught: decode_signature returns only a re-serializable typed view, so fields this
+/// crate does not model (extensions) are lost before the facilitator sees them.
+#[test]
+fn decode_returns_raw_value_with_unknown_fields() {
+    let mut wire = serde_json::to_value(payment()).unwrap();
+    wire["extensions"] = json!({"future": {"a": [1, 2]}});
+    let header =
+        HeaderValue::from_str(&STANDARD.encode(serde_json::to_vec(&wire).unwrap())).unwrap();
+    let (_typed, raw) = decode_signature(&header).unwrap();
+    assert_eq!(raw, wire);
 }
