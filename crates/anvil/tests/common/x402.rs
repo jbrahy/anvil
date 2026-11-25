@@ -15,6 +15,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+/// Verify calls in flight at most: the shared permits less the ones kept for settle.
+pub const VERIFY_CAP: usize = anvil_x402::MAX_IN_FLIGHT - anvil_x402::SETTLE_RESERVE;
+
 pub const PAY_TO: &str = "0x0000000000000000000000000000000000000001";
 pub const PAYER: &str = "0x0000000000000000000000000000000000000002";
 pub const UPSTREAM_BODY: &str = "the paid article";

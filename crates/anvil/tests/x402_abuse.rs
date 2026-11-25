@@ -15,9 +15,6 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
-/// Verify calls in flight at most: the shared permits less the ones kept for settle.
-const VERIFY_CAP: usize = anvil_x402::MAX_IN_FLIGHT - anvil_x402::SETTLE_RESERVE;
-
 /// Points the running anvil at facilitator `url` (a reload of the edited config).
 async fn repoint(t: &T, url: &str) {
     let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();

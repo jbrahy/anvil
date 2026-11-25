@@ -498,7 +498,7 @@ async fn upstream_payment_headers_stripped() {
 }
 
 /// Regression: the facilitator in-flight cap kept per config snapshot, so a reload opens a
-/// second set of 64 calls on top of the old snapshot's. With 64 calls hanging on the old
+/// second set of calls on top of the old snapshot's. With the verify cap (56) of calls hanging on the old
 /// facilitator, a paid request after a reload gets 402 at once and never reaches the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_flight_cap_spans_reloads() {
@@ -507,14 +507,14 @@ async fn in_flight_cap_spans_reloads() {
         let sig = signature(&t.challenge("/a").await);
         t.fake.script(vec![Answer::Hang], vec![settled()]);
         let mut held = Vec::new();
-        for _ in 0..anvil_x402::MAX_IN_FLIGHT {
+        for _ in 0..VERIFY_CAP {
             let (t, sig) = (t.clone(), sig.clone());
             held.push(tokio::spawn(
                 async move { t.paid_get("/a", &sig).await.status },
             ));
         }
         let deadline = tokio::time::Instant::now() + WAIT;
-        while t.fake.verifies() < anvil_x402::MAX_IN_FLIGHT {
+        while t.fake.verifies() < VERIFY_CAP {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "{proto:?}: calls never in flight"
