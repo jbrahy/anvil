@@ -297,7 +297,7 @@ fn cdp_jwt_fields_and_signature() {
             "aud": ["cdp_service"],
             "nbf": 1_700_000_000u64,
             "exp": 1_700_000_120u64,
-            "uri": "POST api.example.test/platform/v2/x402/verify",
+            "uris": ["POST api.example.test/platform/v2/x402/verify"],
         })
     );
 
@@ -342,7 +342,12 @@ async fn cdp_jwt_sent_as_bearer() {
             .strip_prefix("Bearer ")
             .unwrap();
         let claims = part(token, 1);
-        assert_eq!(claims["uri"], format!("POST 127.0.0.1{path}"));
+        assert_eq!(
+            claims["uris"].as_array().unwrap(),
+            &vec![json!(format!("POST 127.0.0.1{path}"))],
+            "uris is an array of exactly one entry"
+        );
+        assert!(claims.get("uri").is_none(), "no singular uri claim");
         let (input, sig) = token.rsplit_once('.').unwrap();
         let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(sig).unwrap()).unwrap();
         public.verify(input.as_bytes(), &sig).unwrap();

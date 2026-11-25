@@ -53,8 +53,8 @@ impl Jwt {
         })
     }
 
-    /// Signs a token for `<method> <url>`. The `uri` claim is the method, the host and the
-    /// path, with no scheme, port or query.
+    /// Signs a token for `<method> <url>`. The `uris` claim is an array of one entry, the
+    /// method, the host and the path, with no scheme, port or query. There is no `uri` claim.
     ///
     /// Fails, with fixed text, if `uri` has no host or the operating system cannot supply
     /// random bytes.
@@ -76,7 +76,7 @@ impl Jwt {
             "aud": ["cdp_service"],
             "nbf": now,
             "exp": now + LIFETIME_SECONDS,
-            "uri": target,
+            "uris": [target],
         });
         let signing_input = format!(
             "{}.{}",
