@@ -17,6 +17,16 @@ servers = ["127.0.0.1:9099"]
 # interval = "5s"
 # expect_status = "2xx"
 
+# Charge bots with x402 (off here). Placeholders only: use your own wallet and facilitator, and
+# see "x402 payment gate" in docs/running.md before enabling. To turn it on, uncomment this
+# section and the first listener rule below.
+# [x402]
+# pay_to = "0x0000000000000000000000000000000000000001"
+# facilitator = "https://facilitator.example.test"
+# price = "0.25"           # default; USD
+# network = "eip155:8453"  # default; Base
+# auth = "none"            # or "cdp" with credentials_file = "creds" (mode 600)
+
 [sites.demo]
 upstream = "demo"
 
@@ -24,6 +34,10 @@ upstream = "demo"
 name = "http"
 bind = ["127.0.0.1:18088"]
 default_site = "demo"
+
+# [[listeners.rules]]
+# match = { bot = true, method = ["GET", "HEAD"] }
+# then = [{ x402 = {} }]
 
 [[listeners.rules]]
 match = { path = "/old" }

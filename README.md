@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. The current x402 support is a configuration and routing preview, not an enforced payment gate. See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 policy preview](#x402-policy-preview) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -178,7 +178,7 @@ The main sections are:
 | `[upstreams.<name>]` | Servers, pooling cap, timeouts, health check, and optional upstream TLS. |
 | `[sites.<name>]` | Default upstream, ordered site rules, and response operations. |
 | `[tls]` | Static certificate store for HTTPS listeners. |
-| `[x402]` | x402 policy metadata and bot-list customization; payment serving is not yet implemented. |
+| `[x402]` | x402 payment gate settings (price, wallet, facilitator, credentials) and bot-list customization. |
 | `[[listeners]]` | Named bind addresses, optional TLS, default site, ordered listener rules, and response operations. |
 
 Map, list, bot-list, and x402 credential paths are resolved relative to the configuration file. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
@@ -220,7 +220,7 @@ Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 ch
 | Redirect | `{ redirect = { status = 301, location = "https://example.com{path}" } }`. Allowed statuses are 301, 302, 303, 307, and 308. |
 | Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
 | Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
-| Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal and currently visible only in policy/`explain`; see [x402 preview](#x402-policy-preview). |
+| Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 preview](#x402-policy-preview). |
 
 Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
 
@@ -593,7 +593,7 @@ An `x402` action requires a valid `[x402]` section. A later deny cancels its pay
 payment: x402 0.25 USD
 ```
 
-> **Important:** in this checkout, the HTTP/1 and HTTP/2 serving paths do not consume that marker. Anvil does not yet send 402 challenges, validate payment signatures, call a facilitator, settle payments, or add payment access-log fields. Do not rely on this feature to protect paid content. The approved exchange design is in [`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](docs/superpowers/specs/2026-11-24-anvil-x402-design.md).
+> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. The flow, statuses and the new `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). It has been tested only against a fake facilitator; run it against a real facilitator on a test network before any real use. The approved exchange design is in [`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](docs/superpowers/specs/2026-11-24-anvil-x402-design.md).
 
 ## Development and verification
 
@@ -632,7 +632,6 @@ Five optional cargo-fuzz targets cover path normalization, host parsing, TOML pa
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
 - Automatic certificate issuance or renewal through ACME.
-- Enforced x402 payment challenges, verification, or settlement.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
 - Stick-table rate limiting, Prometheus metrics, and an admin API.
 - WebSocket or generic HTTP upgrade tunneling.

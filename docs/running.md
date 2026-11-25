@@ -263,6 +263,8 @@ frames; when a gap runs out the client connection is closed and the log says
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
 | `dur_ms` | From the end of the request head to the end of the response. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
+| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
+| `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 
 Idle keep-alive connections that close without a request are not logged.
 
@@ -275,3 +277,126 @@ Idle keep-alive connections that close without a request are not logged.
 - `Expect: 100-continue` is accepted but no `100 Continue` is sent (hyper's HTTP/2 server
   has no support for it), so a client that waits for the 100 before sending its body waits
   out its own timeout. Clients that send the body anyway are served normally.
+
+## x402 payment gate
+
+Anvil can answer a detected bot with `402 Payment Required` and serve it only after an
+[x402](https://www.x402.org) payment, checked with a facilitator. The design is in
+[`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](superpowers/specs/2026-11-24-anvil-x402-design.md).
+Nothing is charged unless a rule says so, and no test or demo here contacts a real facilitator.
+
+### What is charged
+
+- An ordinary rule marks a request with the non-terminal action `{ x402 = {} }`, or
+  `{ x402 = { price = "0.10" } }` for a different price. Routing then goes on and chooses the
+  outcome (proxy, redirect or a synthetic response); the gate wraps whichever it is.
+- The `bot` matcher decides who is a bot: a case-insensitive User-Agent substring match against the
+  built-in list (or `bot_list`, plus `bot_list_extra`). A request with no User-Agent is not a bot,
+  and HTTP libraries such as curl are not on the built-in list.
+- Only `GET` and `HEAD` are ever charged, whatever the rule says. A bot's `POST` is served as usual.
+- `deny` is never charged: a denied request is denied, and a later deny cancels the marker.
+- The usual rule, at the top of a listener's rules:
+
+```toml
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }]
+```
+
+### The `[x402]` section
+
+Every field is checked at startup and on reload; an invalid section stops startup or keeps the old
+config on reload. Unknown fields are errors. An `x402` action with no `[x402]` section is an error.
+
+| Field | Default | Validation |
+|---|---|---|
+| `price` | `"0.25"` | USD decimal string greater than 0 and at most 100, with at most 6 decimal places (and no more than `asset_decimals`). A rule's `price` overrides it. |
+| `network` | `"eip155:8453"` | CAIP-2 chain id. |
+| `asset` | `"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"` (USDC on Base) | `0x` plus 40 hex digits. |
+| `asset_decimals` | `6` | At most 18. |
+| `asset_name` | `"USD Coin"` | EIP-712 domain name, sent to the client in `extra`. |
+| `asset_version` | `"2"` | EIP-712 domain version, sent in `extra`. |
+| `pay_to` | required | Receiving address, `0x` plus 40 hex digits. |
+| `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
+| `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
+| `credentials_file` | none | Required when `auth = "cdp"`; see below. |
+| `max_timeout_seconds` | `60` | Nonzero. Offered to the client. |
+| `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
+| `bot_list_extra` | none | List file whose tokens are added to the bot list. |
+
+### The CDP credentials file
+
+Two lines, space separated:
+
+```text
+key_id <uuid>
+key_secret <base64>
+```
+
+The secret is base64 of 64 bytes (the Ed25519 seed, then its public key). The file must exist and be
+mode exactly 600 today (a looser or tighter mode is refused). It is read at startup and on reload, never
+printed, logged or put in a diagnostic, and not kept in the compiled policy. Relative paths (this
+one, `bot_list`, `bot_list_extra`) resolve against the directory of the config file, not the working
+directory.
+
+### The gate flow
+
+1. A bot's `GET` or `HEAD` with no `PAYMENT-SIGNATURE`: `402` with a `PAYMENT-REQUIRED` header (base64
+   JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is
+   not contacted. Log `x402 = "challenged"`.
+2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
+   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, and the authorization
+   window is current. A failure is a fresh `402` with `error` set. Log `invalid`.
+3. Verify: `POST /verify` at the facilitator (2s timeout). Invalid is a `402` with `error` (log
+   `invalid`). A facilitator error, a timeout, a refused or stalled connection, or the in-flight cap
+   below is a `402` with `error` (log `facilitator_error`). The upstream is not contacted in any of these.
+4. Verified: the request is routed and served as usual, then, before the response head is sent and only
+   for a 2xx or 3xx, `POST /settle` (5s timeout).
+   - Settle succeeds: the response goes out with `PAYMENT-RESPONSE` (log `paid`).
+   - Settle fails: the response is discarded and the bot gets `402` with `PAYMENT-RESPONSE` holding
+     `errorReason` (log `settle_failed`). If the facilitator itself errors or times out at settle, the
+     reason is `settle_outcome_unknown`, because the payment may have settled on chain.
+   - A 4xx or 5xx response is sent as is, with no settle and no charge (log `not_settled`).
+5. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
+   request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
+   so the upstream never sees a bearer payment authorization.
+
+| Condition | Status | `x402` log |
+|---|---|---|
+| Bot, no payment header | 402 | `challenged` |
+| Local check fails, or verify says invalid | 402 | `invalid` |
+| Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |
+| Verified, 2xx or 3xx, settle succeeded | the response | `paid` |
+| Verified, settle failed | 402 | `settle_failed` |
+| Verified, 4xx or 5xx | the response | `not_settled` |
+
+The access log never holds a payment header, a payload, a signature, a token or a credential.
+
+### Limits
+
+- At most 64 facilitator calls are in flight per process, one cap shared across reloads. Past it a
+  request gets a fresh `402` at once (`facilitator_error`) with no call, so a hung facilitator cannot
+  hold more than 64 connections and browsers are unaffected.
+- Facilitator response bodies are read up to 64 KiB.
+- Per-IP limits on repeated unpaid retries are not implemented yet (see the follow-ups).
+
+### Consequences of charging every bot
+
+These apply wherever the usual rule above is enabled (design spec section 7). Each is undone by an
+exemption rule, with no code change.
+
+- **Search engines.** Googlebot, Bingbot and Applebot get 402, do not pay, and pages drop out of their
+  indexes over time. Ad landing-page checkers (for example AdsBot-Google) also get 402, which can get
+  ads disapproved.
+- **Link previews.** iMessage, Slack, Facebook, X and LinkedIn fetch previews with bot user agents, so
+  shared links show no preview.
+- **Uptime monitors.** A monitor whose user agent says "bot" gets 402 and its checks fail.
+
+To exempt any of them, put an earlier rule that selects the site and so ends that phase before the
+rule that marks payment (the user agent tokens are examples; use your own):
+
+```toml
+[[listeners.rules]]
+match = { header = { name = "User-Agent", contains_any = ["googlebot", "bingbot", "applebot", "slackbot", "uptimerobot"] } }
+then = [{ site = "app" }]
+```
