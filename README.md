@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 policy preview](#x402-policy-preview) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented; ACME, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -220,7 +220,7 @@ Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 ch
 | Redirect | `{ redirect = { status = 301, location = "https://example.com{path}" } }`. Allowed statuses are 301, 302, 303, 307, and 308. |
 | Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
 | Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
-| Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 preview](#x402-policy-preview). |
+| Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 payment gate](#x402-payment-gate). |
 
 Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
 
@@ -479,7 +479,7 @@ Stdout receives newline-delimited JSON, one entry per handled request. Startup, 
 Example:
 
 ```json
-{"ts":"2026-11-23T18:04:05.123Z","listener":"http","peer_ip":"127.0.0.1","proto":"http/1.1","client_ip":"127.0.0.1","method":"GET","host":"127.0.0.1","path":"/healthz","status":200,"bytes":2,"outcome":"respond","upstream":null,"term":"ok","dur_ms":0,"upstream_ms":null}
+{"ts":"2026-11-23T18:04:05.123Z","listener":"http","peer_ip":"127.0.0.1","proto":"http/1.1","client_ip":"127.0.0.1","method":"GET","host":"127.0.0.1","path":"/healthz","status":200,"bytes":2,"outcome":"respond","upstream":null,"term":"ok","dur_ms":0,"upstream_ms":null,"x402":null,"payer":null}
 ```
 
 | Field | Meaning |
@@ -497,6 +497,8 @@ Example:
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling. |
 | `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
+| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
+| `payer` | The payer address the facilitator reported, or null. |
 
 `term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, or `no_server`.
 
@@ -516,7 +518,7 @@ Reload can change:
 
 - Sites and their rules and response operations.
 - Listener rules and response operations.
-- Maps, lists, trusted-proxy references, and x402 policy metadata.
+- Maps, lists, trusted-proxy references, and x402 policy metadata. A reload also rebuilds the facilitator client and rereads the credentials file.
 - Upstream definitions, health checks, timeouts, TLS settings, and connection caps.
 - The certificate store and default certificate.
 
@@ -526,7 +528,7 @@ Each request keeps the configuration snapshot it started with. The next HTTP/1 k
 
 Stop with Ctrl-C or SIGTERM. Before sending SIGHUP during scripted startup, wait for the listener-ready message on stderr; installing the handler is part of server startup. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
 
-## x402 policy preview
+## x402 payment gate
 
 The `bot` matcher works independently as a normal request matcher. Built-in, case-insensitive User-Agent substrings are:
 
@@ -582,10 +584,10 @@ Each bot-list file uses the one-token-per-line list format. Other `[x402]` optio
 | `asset_name` | `USD Coin` | EIP-712 domain metadata. |
 | `asset_version` | `2` | EIP-712 domain metadata. |
 | `pay_to` | Required | Receiving address, `0x` plus 40 hex digits. |
-| `facilitator` | Required | HTTPS URL with a host and no embedded credentials. |
+| `facilitator` | Required | HTTPS URL with a host; no query, no fragment and no user info. |
 | `max_timeout_seconds` | `60` | Must be nonzero. |
 | `auth` | `none` | `none` or `cdp`. |
-| `credentials_file` | None | Required for `auth = "cdp"`; mode exactly 0600 on Unix, with whitespace-separated `key_id` and `key_secret` lines. |
+| `credentials_file` | None | Required for `auth = "cdp"`; no group or other permission bits on Unix (0600 or 0400), with whitespace-separated `key_id` and `key_secret` lines. |
 
 An `x402` action requires a valid `[x402]` section. A later deny cancels its payment marker. `anvil explain` prints a selected marker as:
 
@@ -613,7 +615,7 @@ PATH="$HOME/.cargo/bin:$PATH" ./scripts/check.sh
 
 The test suites cover configuration and policy evaluation, HTTP/1 framing and request smuggling, HTTP/2 abuse and end-to-end proxying, TLS, upstream health and TLS, live reload, signals, CLI behavior, and stalled access logs.
 
-Five optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, and chunked bodies. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
+Six optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, and x402 payment-header decoding. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
 
 ### Workspace layout
 
@@ -625,6 +627,7 @@ Five optional cargo-fuzz targets cover path normalization, host parsing, TOML pa
 | `anvil-message` | Protocol-neutral request validation and hop-by-hop header handling. |
 | `anvil-h1` | Strict HTTP/1 request codec, body streaming, and response framing. |
 | `anvil-proxy` | Upstream pools, round-robin selection, health checks, TLS connector, and header operations. |
+| `anvil-x402` | x402 payment types, local payment checks, the facilitator client, and CDP token signing. |
 | `anvil-tls` | Static certificate store, SNI resolver, wildcard matching, and server TLS configuration. |
 
 ## Current limitations

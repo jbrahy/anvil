@@ -310,7 +310,7 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 
 | Field | Default | Validation |
 |---|---|---|
-| `price` | `"0.25"` | USD decimal string greater than 0 and at most 100, with at most 6 decimal places (and no more than `asset_decimals`). A rule's `price` overrides it. |
+| `price` | `"0.25"` | USD decimal string greater than 0 and at most 100, with at most `asset_decimals` decimal places (6 by default). A rule's `price` overrides it. |
 | `network` | `"eip155:8453"` | CAIP-2 chain id. |
 | `asset` | `"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"` (USDC on Base) | `0x` plus 40 hex digits. |
 | `asset_decimals` | `6` | At most 18. |
@@ -333,8 +333,8 @@ key_id <uuid>
 key_secret <base64>
 ```
 
-The secret is base64 of 64 bytes (the Ed25519 seed, then its public key). The file must exist and be
-mode exactly 600 today (a looser or tighter mode is refused). It is read at startup and on reload, never
+The secret is base64 of 64 bytes (the Ed25519 seed, then its public key). The file must exist and have no
+group or other permission bits (mode 600 or 400 both pass; 640 or 644 is refused). It is read at startup and on reload, never
 printed, logged or put in a diagnostic, and not kept in the compiled policy. Relative paths (this
 one, `bot_list`, `bot_list_extra`) resolve against the directory of the config file, not the working
 directory.
@@ -355,7 +355,11 @@ directory.
    - Settle succeeds: the response goes out with `PAYMENT-RESPONSE` (log `paid`).
    - Settle fails: the response is discarded and the bot gets `402` with `PAYMENT-RESPONSE` holding
      `errorReason` (log `settle_failed`). If the facilitator itself errors or times out at settle, the
-     reason is `settle_outcome_unknown`, because the payment may have settled on chain.
+     reason is `settle_outcome_unknown`, because the payment may have settled on chain. If the
+     in-flight cap refused the settle, no call was made and the reason is `facilitator_busy`.
+   - The facilitator's `invalidReason`, `errorReason` and `payer` are cut to 256 bytes, and replaced
+     with `invalid` if they hold anything that cannot sit in a header (control or non-ASCII characters),
+     before they reach a header, a body or the log.
    - A 4xx or 5xx response is sent as is, with no settle and no charge (log `not_settled`).
 5. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
@@ -377,6 +381,9 @@ The access log never holds a payment header, a payload, a signature, a token or 
 - At most 64 facilitator calls are in flight per process, one cap shared across reloads. Past it a
   request gets a fresh `402` at once (`facilitator_error`) with no call, so a hung facilitator cannot
   hold more than 64 connections and browsers are unaffected.
+- Verify may use at most 56 of those 64. The other 8 are kept for settle, so forged but well-formed
+  payloads cannot fill every permit with verify calls and leave a paid request unable to settle. A
+  settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
 - Per-IP limits on repeated unpaid retries are not implemented yet (see the follow-ups).
 
@@ -392,11 +399,20 @@ exemption rule, with no code change.
   shared links show no preview.
 - **Uptime monitors.** A monitor whose user agent says "bot" gets 402 and its checks fail.
 
-To exempt any of them, put an earlier rule that selects the site and so ends that phase before the
-rule that marks payment (the user agent tokens are examples; use your own):
+To exempt any of them, add the exemption as a condition in the match of the rule that marks payment,
+so a matching agent is simply not marked and routing serves it as usual (the user agent tokens are
+examples; use your own):
 
 ```toml
 [[listeners.rules]]
-match = { header = { name = "User-Agent", contains_any = ["googlebot", "bingbot", "applebot", "slackbot", "uptimerobot"] } }
-then = [{ site = "app" }]
+match = { all = [
+  { bot = true },
+  { method = ["GET", "HEAD"] },
+  { not = { header = { name = "User-Agent", contains_any = ["googlebot", "bingbot", "applebot", "slackbot", "uptimerobot"] } } },
+] }
+then = [{ x402 = {} }]
 ```
+
+The `bot` matcher is a plain substring test, so the generic `bot` token also matches some phone model
+names in browser User-Agent strings (for example CUBOT). Scrapy, GoogleOther and ia_archiver are not in
+the built-in list; add them with `bot_list_extra` if you want them charged.
