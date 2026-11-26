@@ -105,6 +105,8 @@ pub struct Data {
     pub lists: BTreeMap<String, CompiledList>,
     /// User-Agent tokens for `bot`: the built-ins unless `[x402].bot_list` replaces them.
     pub bots: BotTokens,
+    /// Compiled `[stick_tables]`.
+    pub tables: BTreeMap<String, crate::stick::StickSpec>,
 }
 
 /// How anvil authenticates to the facilitator. Holds the path only; the secret is read where
@@ -316,6 +318,28 @@ fn compile_data_all(cfg: &Config, data: &DataSet) -> (Data, Vec<Diagnostic>) {
             }
         };
         out.lists.insert(name.clone(), list);
+    }
+    for (name, t) in &cfg.stick_tables {
+        let problems = t.problems();
+        for m in &problems {
+            errors.push(Diagnostic {
+                file: Default::default(),
+                line: None,
+                message: format!("stick_table {name:?}: {m}"),
+            });
+        }
+        if problems.is_empty() {
+            match crate::stick::StickSpec::from_config(t) {
+                Some(spec) => {
+                    out.tables.insert(name.clone(), spec);
+                }
+                None => errors.push(Diagnostic {
+                    file: Default::default(),
+                    line: None,
+                    message: format!("stick_table {name:?}: key header is not a valid header name"),
+                }),
+            }
+        }
     }
     if let Some(x) = &cfg.x402 {
         let tokens = |name: &str,
@@ -647,6 +671,9 @@ impl Compiler<'_> {
         if l.max_headers > 1000 {
             msgs.push("max_headers must be at most 1000".to_string());
         }
+        if l.max_tarpit > 100_000 {
+            msgs.push("max_tarpit must be at most 100000".to_string());
+        }
         if l.max_connections > 1_000_000 {
             msgs.push("max_connections must be at most 1000000".to_string());
         }
@@ -899,6 +926,46 @@ impl Compiler<'_> {
                     },
                 }
             }
+            Action::Track(table) => {
+                if !self.data.tables.contains_key(table) {
+                    self.err(ctx, format!("track: unknown stick table {table:?}"));
+                    return None;
+                }
+                CompiledAction::Track(table.clone())
+            }
+            Action::IncGpc { table, index } => {
+                let Some(spec) = self.data.tables.get(table) else {
+                    self.err(ctx, format!("inc_gpc: unknown stick table {table:?}"));
+                    return None;
+                };
+                if !spec.stores(crate::stick::RateCounter::Gpc(*index)) {
+                    self.err(
+                        ctx,
+                        format!("inc_gpc: table {table:?} has no general-purpose counter {index}"),
+                    );
+                    return None;
+                }
+                CompiledAction::IncGpc {
+                    table: table.clone(),
+                    index: *index,
+                }
+            }
+            Action::Tarpit(t) => {
+                let status = self.status(
+                    ctx,
+                    t.status.unwrap_or(429),
+                    |c| (400..=599).contains(&c),
+                    "400 to 599",
+                )?;
+                let delay = t.delay.map_or(std::time::Duration::from_secs(10), |d| d.0);
+                if !(1..=60).contains(&delay.as_secs())
+                    || (delay.as_secs() == 60 && delay.subsec_nanos() > 0)
+                {
+                    self.err(ctx, "tarpit delay must be from 1s to 60s".to_string());
+                    return None;
+                }
+                CompiledAction::Tarpit { status, delay }
+            }
             Action::Deny(status) => CompiledAction::Deny(self.status(
                 ctx,
                 *status,
@@ -952,11 +1019,15 @@ impl Compiler<'_> {
             }
             // Later rules see the state these actions leave, so an earlier
             // rule that read a var or the client IP no longer shadows them.
-            if rule
-                .then
-                .iter()
-                .any(|a| matches!(a, Action::SetVar { .. } | Action::SetRealIp(_)))
-            {
+            if rule.then.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::SetVar { .. }
+                        | Action::SetRealIp(_)
+                        | Action::Track(_)
+                        | Action::IncGpc { .. }
+                )
+            }) {
                 terminal.retain(|(_, t)| !t.reads_state());
             }
             if let Some(m) = &matcher {
@@ -1133,6 +1204,7 @@ fn is_terminal(a: &Action) -> bool {
             | Action::Redirect { .. }
             | Action::Respond { .. }
             | Action::Deny(_)
+            | Action::Tarpit(_)
     )
 }
 

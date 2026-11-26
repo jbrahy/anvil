@@ -64,11 +64,13 @@ fn serves(actions: &[CompiledAction]) -> bool {
             | CompiledAction::Proxy(_)
             | CompiledAction::Redirect(..)
             | CompiledAction::Respond(..) => Some(true),
-            CompiledAction::Deny(_) => Some(false),
+            CompiledAction::Deny(_) | CompiledAction::Tarpit { .. } => Some(false),
             CompiledAction::SetHeader(..)
             | CompiledAction::DelHeader(_)
             | CompiledAction::SetVar(..)
             | CompiledAction::SetRealIp { .. }
+            | CompiledAction::Track(_)
+            | CompiledAction::IncGpc { .. }
             | CompiledAction::X402(_) => None,
         })
         .unwrap_or(true)

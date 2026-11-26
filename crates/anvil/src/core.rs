@@ -32,7 +32,8 @@ pub(crate) struct Shared {
 
 /// Evaluates the policy for one request.
 pub(crate) fn decide(rt: &Runtime, listener: &str, facts: &RequestFacts<'_>) -> Decision {
-    rt.policy.evaluate(listener, facts)
+    rt.policy
+        .evaluate(listener, facts, &anvil_policy::NoCounters)
 }
 
 /// On a TLS connection every request's Host must be a name the connection's certificate
@@ -85,6 +86,8 @@ pub(crate) fn local_parts(
             (*status, Bytes::from(body.clone()), OutcomeKind::Respond)
         }
         Outcome::Deny { status } => (*status, Bytes::new(), OutcomeKind::Deny),
+        // The hold arrives with the tarpit task; until then answer at once, logged as a deny.
+        Outcome::Tarpit { status, .. } => (*status, Bytes::new(), OutcomeKind::Deny),
         Outcome::Proxy { .. } => unreachable!("proxy outcomes are sent upstream"),
     };
     apply_response_ops(
@@ -442,6 +445,8 @@ mod tests {
             payment: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: vec![],
+            tracks: vec![],
+            limited: None,
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),

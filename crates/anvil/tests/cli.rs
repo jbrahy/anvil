@@ -595,3 +595,33 @@ then = [{{ site = "a" }}]
         .stdout(predicates::str::contains("  *.example.com: dns-01\n"))
         .stdout(predicates::str::contains("  example.com: dns-01\n"));
 }
+
+/// `validate -v` prints each table's worst-case memory from a fixed per-entry estimate;
+/// plain `validate` keeps the `ok:` line alone. Regression: printing table lines without
+/// `-v` would change the line scripts parse.
+#[test]
+fn validate_prints_table_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let mut src = std::fs::read_to_string(&cfg).unwrap();
+    src.push_str(
+        "\n[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\", \"conn_cur\"]\nsize = 1000\nexpire = \"2m\"\n",
+    );
+    std::fs::write(&cfg, src).unwrap();
+    let plain = anvil().arg("validate").arg(&cfg).assert().success();
+    let plain = String::from_utf8(plain.get_output().stdout.clone()).unwrap();
+    assert!(!plain.contains("table "), "{plain}");
+    assert_eq!(plain.lines().count(), 1, "{plain}");
+    let verbose = anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success();
+    let verbose = String::from_utf8(verbose.get_output().stdout.clone()).unwrap();
+    // 1000 entries of (128 base + 16 key + 24 rate + 8 conn) bytes.
+    assert!(
+        verbose.contains("table per_ip: up to 1000 entries, about 176000 bytes\n"),
+        "{verbose}"
+    );
+}

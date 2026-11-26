@@ -50,7 +50,7 @@ fn decided(outcome: &Outcome) -> OutcomeKind {
         Outcome::Proxy { .. } => OutcomeKind::Proxy,
         Outcome::Redirect { .. } => OutcomeKind::Redirect,
         Outcome::Respond { .. } => OutcomeKind::Respond,
-        Outcome::Deny { .. } => OutcomeKind::Deny,
+        Outcome::Deny { .. } | Outcome::Tarpit { .. } => OutcomeKind::Deny,
     }
 }
 

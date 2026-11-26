@@ -9,7 +9,7 @@ use std::path::Path;
 
 pub use data::{DataSet, LoadedConfig, RawEntry, RawFile, load, read_list_file, read_map_file};
 pub use diag::Diagnostic;
-pub use duration::Duration;
+pub use duration::{Duration, LongDuration};
 pub use schema::Config;
 
 /// Parse a TOML config. On a syntax or schema error the diagnostic carries the

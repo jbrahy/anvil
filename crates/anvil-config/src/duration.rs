@@ -8,6 +8,11 @@ pub struct Duration(pub std::time::Duration);
 const MAX_SECS: u64 = 24 * 3600;
 
 fn parse(s: &str) -> Result<std::time::Duration, String> {
+    parse_within(s, MAX_SECS, "24h")
+}
+
+/// Like `Duration`'s syntax, with a caller-chosen cap (`label` names it in the error).
+pub fn parse_within(s: &str, max_secs: u64, label: &str) -> Result<std::time::Duration, String> {
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     let (num, unit) = s.split_at(digits);
     if num.is_empty() {
@@ -30,10 +35,23 @@ fn parse(s: &str) -> Result<std::time::Duration, String> {
     if d.is_zero() {
         return Err(format!("duration {s:?} must not be zero"));
     }
-    if d.as_secs() > MAX_SECS || (d.as_secs() == MAX_SECS && d.subsec_nanos() > 0) {
-        return Err(format!("duration {s:?} is over 24h"));
+    if d.as_secs() > max_secs || (d.as_secs() == max_secs && d.subsec_nanos() > 0) {
+        return Err(format!("duration {s:?} is over {label}"));
     }
     Ok(d)
+}
+
+/// A duration of the same syntax as `Duration` but up to 7 days (`expire` of a stick table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongDuration(pub std::time::Duration);
+
+impl<'de> Deserialize<'de> for LongDuration {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        parse_within(&s, 7 * 24 * 3600, "7 days")
+            .map(LongDuration)
+            .map_err(de::Error::custom)
+    }
 }
 
 impl<'de> Deserialize<'de> for Duration {

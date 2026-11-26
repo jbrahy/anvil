@@ -1,10 +1,11 @@
 //! Compiled request matchers.
 
 use crate::compile::{parse_cidr, parse_suffix_key, suffix_matches};
+use crate::stick::{NoRate, RateCounter, RateEnv};
 use crate::{CompiledList, Data, Host, NormalizedPath};
 use anvil_config::Diagnostic;
 use anvil_config::schema::{
-    HeaderMatch, HostMatch, IpMatch, Match, OneOrMany, PathMatch, QueryMatch, VarMatch,
+    HeaderMatch, HostMatch, IpMatch, Match, OneOrMany, PathMatch, QueryMatch, RateMatch, VarMatch,
 };
 use http::header::HeaderName;
 use ipnet::IpNet;
@@ -94,6 +95,7 @@ enum Inner {
     SrcCidrs(Vec<IpNet>),
     Var(String, String),
     Bot(bool),
+    Rate(String, RateCounter, u64),
     And(Vec<Inner>),
     Or(Vec<Inner>),
     Not(Box<Inner>),
@@ -306,6 +308,29 @@ impl Ctx<'_> {
         }
     }
 
+    fn rate(&mut self, r: &RateMatch, out: &mut Vec<Inner>) {
+        let Some(spec) = self.data.tables.get(&r.table) else {
+            self.err(format!("rate: unknown stick table {:?}", r.table));
+            return;
+        };
+        let Some(c) = RateCounter::parse(&r.counter) else {
+            self.err(format!(
+                "rate: counter {:?} is not http_req_rate, http_err_rate, conn_cur or gpc[<i>]",
+                r.counter
+            ));
+            return;
+        };
+        if !spec.stores(c) {
+            self.err(format!(
+                "rate: table {:?} does not store {}",
+                r.table,
+                c.label()
+            ));
+            return;
+        }
+        out.push(Inner::Rate(r.table.clone(), c, r.above));
+    }
+
     fn compile(&mut self, m: &Match) -> Inner {
         let mut parts = Vec::new();
         if let Some(h) = &m.host {
@@ -331,6 +356,9 @@ impl Ctx<'_> {
         }
         if let Some(b) = m.bot {
             parts.push(Inner::Bot(b));
+        }
+        if let Some(r) = &m.rate {
+            self.rate(r, &mut parts);
         }
         if let Some(all) = &m.all {
             parts.push(Inner::And(all.iter().map(|c| self.compile(c)).collect()));
@@ -396,8 +424,19 @@ impl Matcher {
         }
     }
 
+    /// Evaluate with no stick tables read: a `rate` matcher is false.
     pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
-        eval(&self.0, req, state, data)
+        eval(&self.0, req, state, data, &NoRate)
+    }
+
+    pub(crate) fn matches_with(
+        &self,
+        req: &RequestFacts,
+        state: &EvalState,
+        data: &Data,
+        env: &dyn RateEnv,
+    ) -> bool {
+        eval(&self.0, req, state, data, env)
     }
 
     /// True when the matcher accepts every request (an empty `Match`).
@@ -414,7 +453,7 @@ impl Matcher {
 
 fn reads_state(i: &Inner) -> bool {
     match i {
-        Inner::Var(..) | Inner::SrcList(_) | Inner::SrcCidrs(_) => true,
+        Inner::Var(..) | Inner::SrcList(_) | Inner::SrcCidrs(_) | Inner::Rate(..) => true,
         Inner::And(v) | Inner::Or(v) => v.iter().any(reads_state),
         Inner::Not(c) => reads_state(c),
         Inner::HostExact(_)
@@ -435,7 +474,7 @@ fn match_all(i: &Inner) -> bool {
     matches!(i, Inner::And(v) if v.iter().all(match_all))
 }
 
-fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
+fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data, env: &dyn RateEnv) -> bool {
     match i {
         Inner::HostExact(h) => req.host == h,
         Inner::HostList(n) => matches!(
@@ -466,9 +505,38 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
         Inner::SrcCidrs(nets) => in_nets(nets, state.client_ip),
         Inner::Var(n, v) => state.vars.get(n).is_some_and(|x| x == v),
         Inner::Bot(want) => data.bots.is_bot(req.headers) == *want,
-        Inner::And(v) => v.iter().all(|c| eval(c, req, state, data)),
-        Inner::Or(v) => v.iter().any(|c| eval(c, req, state, data)),
-        Inner::Not(c) => !eval(c, req, state, data),
+        Inner::Rate(table, counter, above) => {
+            let hit = env.rate(table, *counter).is_some_and(|v| v > *above);
+            if hit {
+                env.hit(table, *counter);
+            }
+            hit
+        }
+        // Rate hits are kept only for the branches that made the matcher true.
+        Inner::And(v) => {
+            let mark = env.mark();
+            let ok = v.iter().all(|c| eval(c, req, state, data, env));
+            if !ok {
+                env.reset(mark);
+            }
+            ok
+        }
+        Inner::Or(v) => {
+            let mark = env.mark();
+            for c in v {
+                if eval(c, req, state, data, env) {
+                    return true;
+                }
+                env.reset(mark);
+            }
+            false
+        }
+        Inner::Not(c) => {
+            let mark = env.mark();
+            let ok = eval(c, req, state, data, env);
+            env.reset(mark);
+            !ok
+        }
     }
 }
 

@@ -229,6 +229,15 @@ fn main() -> ExitCode {
                     s.lists,
                     s.list_entries
                 );
+                if verbose {
+                    for (name, spec) in policy.stick_tables() {
+                        println!(
+                            "table {name}: up to {} entries, about {} bytes",
+                            spec.table.size,
+                            spec.estimated_bytes()
+                        );
+                    }
+                }
                 if policy.has_acme() {
                     print_cert_summary(&policy, verbose);
                 }
@@ -286,7 +295,7 @@ fn main() -> ExitCode {
                 headers: &map,
                 peer_ip,
             };
-            let (decision, trace) = policy.explain(&listener, &facts);
+            let (decision, trace) = policy.explain(&listener, &facts, &anvil_policy::NoCounters);
             for line in trace {
                 println!("{line}");
             }

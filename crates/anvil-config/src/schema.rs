@@ -1,4 +1,4 @@
-use crate::duration::Duration;
+use crate::duration::{Duration, LongDuration};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +10,8 @@ pub struct Config {
     pub global: Global,
     #[serde(default)]
     pub trusted_proxies: BTreeMap<String, TrustedProxy>,
+    #[serde(default)]
+    pub stick_tables: BTreeMap<String, StickTable>,
     #[serde(default)]
     pub maps: BTreeMap<String, MapDef>,
     #[serde(default)]
@@ -242,6 +244,8 @@ pub struct Limits {
     pub max_headers: usize,
     pub max_connections: usize,
     pub max_connections_per_ip: Option<usize>,
+    /// Most requests the `tarpit` action holds at once; 0 answers at once.
+    pub max_tarpit: usize,
 }
 
 impl Default for Limits {
@@ -258,7 +262,176 @@ impl Default for Limits {
             max_headers: 100,
             max_connections: 8000,
             max_connections_per_ip: None,
+            max_tarpit: 1024,
         }
+    }
+}
+
+/// One `[stick_tables.<name>]`: per-key counters kept in memory.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StickTable {
+    pub key: StickKey,
+    pub store: Vec<StoreItem>,
+    /// Most entries; the least recently used one is evicted when full.
+    pub size: usize,
+    /// An entry untouched for this long is dropped.
+    pub expire: LongDuration,
+    /// `src_ip` keys only; default 64.
+    pub ipv6_prefix: Option<u8>,
+}
+
+/// What a table's entries are keyed by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StickKey {
+    SrcIp,
+    Header(String),
+    Var(String),
+}
+
+impl<'de> Deserialize<'de> for StickKey {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HeaderKey {
+            header: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct VarKey {
+            var: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Name(String),
+            Header(HeaderKey),
+            Var(VarKey),
+        }
+        match Raw::deserialize(de)? {
+            Raw::Name(n) if n == "src_ip" => Ok(StickKey::SrcIp),
+            Raw::Name(n) => Err(serde::de::Error::custom(format!(
+                "key {n:?} is not \"src_ip\", {{ header = \"<name>\" }} or {{ var = \"<name>\" }}"
+            ))),
+            Raw::Header(HeaderKey { header }) => Ok(StickKey::Header(header)),
+            Raw::Var(VarKey { var }) => Ok(StickKey::Var(var)),
+        }
+    }
+}
+
+/// One entry of a table's `store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreItem {
+    ReqRate(std::time::Duration),
+    ErrRate(std::time::Duration),
+    ConnCur,
+    /// `n` general-purpose counters, 1 to 8.
+    Gpc(u8),
+}
+
+impl StoreItem {
+    /// `http_req_rate(<window>)`, `http_err_rate(<window>)`, `conn_cur` or `gpc(<n>)`.
+    pub fn parse(s: &str) -> Result<StoreItem, String> {
+        let bad = || {
+            format!(
+                "store item {s:?} is not http_req_rate(<window>), http_err_rate(<window>), conn_cur or gpc(<n>)"
+            )
+        };
+        if s == "conn_cur" {
+            return Ok(StoreItem::ConnCur);
+        }
+        let (name, rest) = s.split_once('(').ok_or_else(bad)?;
+        let arg = rest.strip_suffix(')').ok_or_else(bad)?;
+        let window = || {
+            let d = crate::duration::parse_within(arg, 24 * 3600, "24h")
+                .map_err(|e| format!("store item {s:?}: {e}"))?;
+            if d < std::time::Duration::from_secs(1) {
+                return Err(format!("store item {s:?}: window must be at least 1s"));
+            }
+            Ok(d)
+        };
+        match name {
+            "http_req_rate" => Ok(StoreItem::ReqRate(window()?)),
+            "http_err_rate" => Ok(StoreItem::ErrRate(window()?)),
+            "gpc" => match arg.parse::<u8>() {
+                Ok(n) if (1..=8).contains(&n) => Ok(StoreItem::Gpc(n)),
+                _ => Err(format!("store item {s:?}: gpc(<n>) takes n from 1 to 8")),
+            },
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoreItem {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        StoreItem::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+impl StickTable {
+    /// The longest rate window the table stores, if it stores any.
+    pub fn longest_window(&self) -> Option<std::time::Duration> {
+        self.store
+            .iter()
+            .filter_map(|i| match i {
+                StoreItem::ReqRate(w) | StoreItem::ErrRate(w) => Some(*w),
+                _ => None,
+            })
+            .max()
+    }
+
+    /// Every bound violation, one message each. Messages never contain a key.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.store.is_empty() {
+            out.push("store must list at least one counter".to_string());
+        }
+        let (mut req, mut err, mut conn, mut gpc) = (0, 0, 0, 0);
+        for i in &self.store {
+            match i {
+                StoreItem::ReqRate(_) => req += 1,
+                StoreItem::ErrRate(_) => err += 1,
+                StoreItem::ConnCur => conn += 1,
+                StoreItem::Gpc(_) => gpc += 1,
+            }
+        }
+        for (n, kind) in [
+            (req, "http_req_rate"),
+            (err, "http_err_rate"),
+            (conn, "conn_cur"),
+            (gpc, "gpc"),
+        ] {
+            if n > 1 {
+                out.push(format!("store lists {kind} more than once"));
+            }
+        }
+        if gpc > 0 && req == 0 && err == 0 {
+            out.push(
+                "store has gpc but no http_req_rate or http_err_rate (gpc counters use the longest window)"
+                    .to_string(),
+            );
+        }
+        if !(1..=10_000_000).contains(&self.size) {
+            out.push("size must be from 1 to 10000000".to_string());
+        }
+        let expire = self.expire.0;
+        if expire < std::time::Duration::from_secs(1) {
+            out.push("expire must be at least 1s".to_string());
+        }
+        if let Some(w) = self.longest_window()
+            && expire < w
+        {
+            out.push("expire must be at least the longest window".to_string());
+        }
+        if let Some(p) = self.ipv6_prefix {
+            if self.key != StickKey::SrcIp {
+                out.push("ipv6_prefix applies to src_ip keys only".to_string());
+            } else if !(32..=128).contains(&p) {
+                out.push("ipv6_prefix must be from 32 to 128".to_string());
+            }
+        }
+        out
     }
 }
 
@@ -480,6 +653,7 @@ pub struct Match {
     pub var: Option<VarMatch>,
     /// True when the User-Agent contains a bot token; false when it does not.
     pub bot: Option<bool>,
+    pub rate: Option<RateMatch>,
     pub all: Option<Vec<Match>>,
     pub any: Option<Vec<Match>>,
     pub not: Option<Box<Match>>,
@@ -540,6 +714,16 @@ pub enum IpMatch {
     Cidrs(Vec<String>),
 }
 
+/// True when a table's counter, for this request's key, is above `above`.
+/// `counter` is `http_req_rate`, `http_err_rate`, `conn_cur` or `gpc[<i>]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateMatch {
+    pub table: String,
+    pub counter: String,
+    pub above: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VarMatch {
@@ -574,8 +758,25 @@ pub enum Action {
         body: String,
     },
     Deny(u16),
+    /// Count this request in a stick table (non-terminal).
+    Track(String),
+    /// Raise a general-purpose counter of a table for this request's key (non-terminal).
+    IncGpc {
+        table: String,
+        index: u8,
+    },
+    /// Hold the request, then answer with a status (terminal).
+    Tarpit(TarpitAction),
     /// Marks the request as payment-gated; routing still picks the outcome.
     X402(X402Action),
+}
+
+/// Defaults: status 429, delay 10s.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TarpitAction {
+    pub status: Option<u16>,
+    pub delay: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]

@@ -2,7 +2,9 @@
 
 use crate::compile::{CompiledList, Data};
 use crate::matcher::{EvalState, Matcher, RequestFacts, in_nets};
+use crate::stick::{Counters, LiveRate, RateCounter, StickSpec, Track, TrackKind, retry_after};
 use crate::template::Template;
+use anvil_stick::Key;
 use http::{HeaderName, StatusCode};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -48,6 +50,11 @@ pub enum Outcome {
     Deny {
         status: StatusCode,
     },
+    /// Hold the request for `delay`, then answer with `status`.
+    Tarpit {
+        status: StatusCode,
+        delay: std::time::Duration,
+    },
 }
 
 impl fmt::Display for Outcome {
@@ -59,6 +66,9 @@ impl fmt::Display for Outcome {
             }
             Outcome::Respond { status, .. } => write!(f, "respond {}", status.as_u16()),
             Outcome::Deny { status } => write!(f, "deny {}", status.as_u16()),
+            Outcome::Tarpit { status, delay } => {
+                write!(f, "tarpit {} {}s", status.as_u16(), delay.as_secs())
+            }
         }
     }
 }
@@ -80,6 +90,11 @@ pub struct Decision {
     pub client_ip: IpAddr,
     pub request_ops: Vec<HeaderOp>,
     pub response_ops: Vec<ResponseOp>,
+    /// Pending stick table updates, in the order the rules recorded them. Evaluation
+    /// applies none of them; the server does.
+    pub tracks: Vec<Track>,
+    /// Set when the outcome is a deny or tarpit reached through a `rate` match.
+    pub limited: Option<crate::stick::Limited>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,13 +113,25 @@ pub(crate) enum CompiledAction {
     SetHeader(HeaderName, Template),
     DelHeader(HeaderName),
     SetVar(String, Template),
-    SetRealIp { list: String, header: HeaderName },
+    SetRealIp {
+        list: String,
+        header: HeaderName,
+    },
     Site(String),
     SiteFromMap(String),
     Proxy(String),
     Redirect(StatusCode, Template),
     Respond(StatusCode, Option<String>, String),
     Deny(StatusCode),
+    Track(String),
+    IncGpc {
+        table: String,
+        index: u8,
+    },
+    Tarpit {
+        status: StatusCode,
+        delay: std::time::Duration,
+    },
     X402(Payment),
 }
 
@@ -149,6 +176,12 @@ struct Walk<'t> {
     state: EvalState,
     ops: Vec<HeaderOp>,
     payment: Option<Payment>,
+    counters: &'t dyn Counters,
+    tracks: Vec<Track>,
+    /// Tables this request tracked, with the key `track` fixed.
+    tracked: BTreeMap<String, Key>,
+    /// The last `rate` matcher that matched on the way to the current rule.
+    limit: Option<(String, RateCounter)>,
     trace: Option<&'t mut Vec<String>>,
 }
 
@@ -190,19 +223,40 @@ impl Policy {
         self.listeners.contains_key(name)
     }
 
-    pub fn evaluate(&self, listener: &str, req: &RequestFacts) -> Decision {
-        self.run(listener, req, None)
+    /// The compiled `[stick_tables]`.
+    pub fn stick_tables(&self) -> &BTreeMap<String, StickSpec> {
+        &self.data.tables
+    }
+
+    pub fn evaluate(
+        &self,
+        listener: &str,
+        req: &RequestFacts,
+        counters: &dyn Counters,
+    ) -> Decision {
+        self.run(listener, req, counters, None)
     }
 
     /// Like `evaluate`, with one trace line per rule evaluated and a final
     /// `decision:` line.
-    pub fn explain(&self, listener: &str, req: &RequestFacts) -> (Decision, Vec<String>) {
+    pub fn explain(
+        &self,
+        listener: &str,
+        req: &RequestFacts,
+        counters: &dyn Counters,
+    ) -> (Decision, Vec<String>) {
         let mut trace = Vec::new();
-        let d = self.run(listener, req, Some(&mut trace));
+        let d = self.run(listener, req, counters, Some(&mut trace));
         (d, trace)
     }
 
-    fn run(&self, listener: &str, req: &RequestFacts, trace: Option<&mut Vec<String>>) -> Decision {
+    fn run(
+        &self,
+        listener: &str,
+        req: &RequestFacts,
+        counters: &dyn Counters,
+        trace: Option<&mut Vec<String>>,
+    ) -> Decision {
         let mut w = Walk {
             state: EvalState {
                 client_ip: req.peer_ip,
@@ -210,6 +264,10 @@ impl Policy {
             },
             ops: Vec::new(),
             payment: None,
+            counters,
+            tracks: Vec::new(),
+            tracked: BTreeMap::new(),
+            limit: None,
             trace,
         };
         let Some(l) = self.listeners.get(listener) else {
@@ -225,6 +283,8 @@ impl Policy {
                 client_ip: w.state.client_ip,
                 request_ops: w.ops,
                 response_ops: Vec::new(),
+                tracks: Vec::new(),
+                limited: None,
             };
         };
 
@@ -271,8 +331,20 @@ impl Policy {
         }
         // A denied request is denied, not charged.
         let payment = match outcome {
-            Outcome::Deny { .. } => None,
+            Outcome::Deny { .. } | Outcome::Tarpit { .. } => None,
             _ => w.payment,
+        };
+        let limited = match (&outcome, &w.limit) {
+            (Outcome::Deny { .. } | Outcome::Tarpit { .. }, Some((table, counter))) => self
+                .data
+                .tables
+                .get(table)
+                .map(|spec| crate::stick::Limited {
+                    table: table.clone(),
+                    counter_label: counter.label(),
+                    retry_after: Some(retry_after(spec, *counter)),
+                }),
+            _ => None,
         };
         Decision {
             outcome,
@@ -280,6 +352,8 @@ impl Policy {
             client_ip: w.state.client_ip,
             request_ops: w.ops,
             response_ops,
+            tracks: w.tracks,
+            limited,
         }
     }
 
@@ -293,7 +367,17 @@ impl Policy {
         listener_phase: bool,
     ) -> Option<Terminal> {
         for (i, rule) in rules.iter().enumerate() {
-            let hit = rule.matcher.matches(req, &w.state, &self.data);
+            let env = LiveRate {
+                tables: &self.data.tables,
+                counters: w.counters,
+                headers: req.headers,
+                state: &w.state,
+                tracks: &w.tracks,
+                tracked: &w.tracked,
+                hits: Default::default(),
+            };
+            let hit = rule.matcher.matches_with(req, &w.state, &self.data, &env);
+            let last_hit = env.hits.into_inner().pop();
             if !hit {
                 if let Some(t) = w.trace.as_deref_mut() {
                     t.push(format!("{label} rule {}: no match", i + 1));
@@ -306,7 +390,13 @@ impl Policy {
                 w.state.vars.clone(),
                 w.ops.len(),
                 w.payment.clone(),
+                w.tracks.len(),
+                w.tracked.clone(),
+                w.limit.clone(),
             );
+            if last_hit.is_some() {
+                w.limit = last_hit;
+            }
             let result = self.apply(rule, req, w, listener_phase);
             if let Some(t) = w.trace.as_deref_mut() {
                 let verdict = match result {
@@ -323,6 +413,9 @@ impl Policy {
                     w.state.vars = saved.1;
                     w.ops.truncate(saved.2);
                     w.payment = saved.3;
+                    w.tracks.truncate(saved.4);
+                    w.tracked = saved.5;
+                    w.limit = saved.6;
                 }
             }
         }
@@ -337,6 +430,7 @@ impl Policy {
         listener_phase: bool,
     ) -> RuleResult {
         let (state, ops) = (&mut w.state, &mut w.ops);
+        let tables = &self.data.tables;
         for a in &rule.actions {
             match a {
                 CompiledAction::SetHeader(n, t) => {
@@ -352,6 +446,40 @@ impl Policy {
                     state.vars.insert(n.clone(), v);
                 }
                 CompiledAction::X402(p) => w.payment = Some(p.clone()),
+                CompiledAction::Track(table) => {
+                    if !w.tracked.contains_key(table)
+                        && let Some(key) = tables
+                            .get(table)
+                            .and_then(|spec| spec.build_key(req.headers, state))
+                    {
+                        w.tracked.insert(table.clone(), key.clone());
+                        w.tracks.push(Track {
+                            table: table.clone(),
+                            key,
+                            kind: TrackKind::Request,
+                        });
+                    }
+                }
+                CompiledAction::IncGpc { table, index } => {
+                    let key = w.tracked.get(table).cloned().or_else(|| {
+                        tables
+                            .get(table)
+                            .and_then(|spec| spec.build_key(req.headers, state))
+                    });
+                    if let Some(key) = key {
+                        w.tracks.push(Track {
+                            table: table.clone(),
+                            key,
+                            kind: TrackKind::Gpc(*index),
+                        });
+                    }
+                }
+                CompiledAction::Tarpit { status, delay } => {
+                    return RuleResult::Done(Terminal::Outcome(Outcome::Tarpit {
+                        status: *status,
+                        delay: *delay,
+                    }));
+                }
                 CompiledAction::SetRealIp { list, header } => {
                     self.real_ip(list, header, req, state)
                 }

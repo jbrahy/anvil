@@ -1,7 +1,7 @@
 use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile, parse_str};
 use anvil_policy::{
-    Decision, EvalState, HeaderOp, Host, NormalizedPath, Outcome, Policy, RequestFacts, ResponseOp,
-    Template,
+    Decision, EvalState, HeaderOp, Host, NoCounters, NormalizedPath, Outcome, Policy, RequestFacts,
+    ResponseOp, Template,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::net::IpAddr;
@@ -80,7 +80,7 @@ impl Req {
         }
     }
     fn eval(&self, p: &Policy, listener: &str) -> Decision {
-        p.evaluate(listener, &self.facts(&Method::GET))
+        p.evaluate(listener, &self.facts(&Method::GET), &NoCounters)
     }
 }
 
@@ -375,7 +375,7 @@ then = [{{ site = "sms" }}]
     );
     let p = policy(&src, &[]);
     let r = req("a.example", "/");
-    let (d, trace) = p.explain("https", &r.facts(&Method::GET));
+    let (d, trace) = p.explain("https", &r.facts(&Method::GET), &NoCounters);
     assert_eq!(d.outcome.to_string(), "proxy site=sms upstream=sms_up");
     assert_eq!(
         trace,
