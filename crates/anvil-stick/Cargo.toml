@@ -1,0 +1,12 @@
+[package]
+name = "anvil-stick"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+parking_lot = "0.13.0"
+
+[lints]
+workspace = true
