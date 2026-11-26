@@ -2279,7 +2279,8 @@ mod dns01 {
     /// Regression caught: a zone that no configured provider serves still costs an order
     /// (DNS-01 placed at the CA and failed, or `no_dns_provider` from the order counted as
     /// a failed order): two hourly tokens, a failure line or a backoff for a name that then
-    /// issues over TLS-ALPN-01. Also when the order itself reports `no_dns_provider` (the
+    /// issues over TLS-ALPN-01; or a renewal loses its ARI `replaces` because the skip counted
+    /// as its round's first order. Also when the order itself reports `no_dns_provider` (the
     /// zone moved after the check): its token is given back.
     #[tokio::test]
     async fn unserved_zone_falls_through_free() {
@@ -2300,12 +2301,23 @@ mod dns01 {
                     }),
                 )
             },
-            |_| {},
+            |store| {
+                let t = t0();
+                // Due for renewal by anvil's own account.
+                Seed::new(
+                    "old.other.test",
+                    &["old.other.test"],
+                    t - Duration::days(61),
+                    t + Duration::days(29),
+                )
+                .write(store);
+            },
             Some(solver),
         );
         rig.sched.set_plan(vec![
             cert("www.other.test", &["www.other.test"], &ALL),
             cert("race.example.test", &["race.example.test"], &ALL),
+            cert("old.other.test", &["old.other.test"], &ALL),
         ]);
         rig.settle().await;
 
@@ -2319,9 +2331,16 @@ mod dns01 {
             .map(|c| c.challenge)
             .collect();
         assert_eq!(race, [Challenge::Dns01, Challenge::TlsAlpn01]);
+        let renewal = rig.issuer.calls_for("old.other.test");
+        assert_eq!(renewal.len(), 1, "{renewal:?}");
+        assert_eq!(renewal[0].challenge, Challenge::TlsAlpn01);
+        assert!(
+            renewal[0].replaces,
+            "the renewal after a DNS-01 skip lost `replaces`"
+        );
         // One order each in the hourly bucket, no failure anywhere.
         let (orders, failing) = state(&rig);
-        assert_eq!(orders, 2, "the free DNS-01 attempts took hourly tokens");
+        assert_eq!(orders, 3, "the free DNS-01 attempts took hourly tokens");
         assert_eq!(failing, serde_json::json!({}));
         for dir in ["www.other.test", "race.example.test"] {
             let lines = rig.log.orders_for(dir);
@@ -2603,7 +2622,8 @@ mod dns01 {
     /// Regression caught: shutdown while an order waits for propagation leaves its TXT
     /// record in the zone: the order task is dropped with the runtime, and the removal its
     /// cleanup spawns never runs (shutdown does not cancel orders first, or does not wait
-    /// for the removals before the runtime exits).
+    /// for the removals before the runtime exits); or the cancelled order is recorded as a
+    /// failed one (a backoff, and toward staging-first, for every restart mid-order).
     #[test]
     fn shutdown_mid_propagation_removes_txt() {
         use anvil_acme::scheduler::{AcmeIssuer, SystemClock};
@@ -2614,6 +2634,7 @@ mod dns01 {
             .build()
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let log = LogBuf::default();
         let (fake, provider, _pebble) = rt.block_on(async {
             let fake = Arc::new(FakeDns::start().await);
             fake.set_ns("ns.cloudflare.com", &[]);
@@ -2648,7 +2669,7 @@ mod dns01 {
                 Arc::new(NoChallenges),
                 Box::new(|_: &str| {}),
                 Arc::new(SystemClock),
-                Box::new(LogBuf::default()),
+                Box::new(log.clone()),
                 Some(Arc::new(solver)),
                 Vec::new(),
             );
@@ -2672,5 +2693,26 @@ mod dns01 {
             "the record outlived the runtime: {:?}",
             provider.calls()
         );
+        let failed: Vec<_> = log
+            .lines()
+            .into_iter()
+            .filter(|l| l["result"] == "failed")
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "shutdown counted as a failure: {failed:?}"
+        );
+        assert!(
+            !rig_state_failing(&tmp.path().join("store")),
+            "shutdown persisted a failure"
+        );
+    }
+
+    /// Whether the state file lists a failing certificate.
+    fn rig_state_failing(root: &std::path::Path) -> bool {
+        std::fs::read(root.join("scheduler-state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["failing"].as_object().is_some_and(|m| !m.is_empty()))
     }
 }

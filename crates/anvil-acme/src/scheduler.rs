@@ -23,7 +23,7 @@
 //! once with them. When a name it keeps has no possible challenge (a wildcard with no
 //! `[acme.dns]` provider, an IP address) it is not renewed at all while it is served, so it
 //! never loses that name: from its renewal point a `cannot_renew` line says so once a day.
-//! Once it has expired or no longer loads, its other names are ordered without it. Expiry
+//! Once it has expired, its other names are ordered without it. Expiry
 //! alerts cover every managed certificate. No two orders sharing a name ever run at once.
 //!
 //! Before an order is reserved, two DNS checks run (in the tick, between two selections):
@@ -912,9 +912,10 @@ impl Shared {
                             }
                         }
                     }
-                    // Expired or not loading, it serves nothing: its other names are
-                    // ordered without the stuck ones.
-                    let served = e.chain.is_some() && meta.not_after > now;
+                    // Expired, it serves nothing: its other names are ordered without the
+                    // stuck ones. (One that only fails to load, a key mode for example, may
+                    // be fixed, so it stays whole.)
+                    let served = meta.not_after > now;
                     if !served {
                         stuck.clear();
                     }

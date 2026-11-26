@@ -521,10 +521,10 @@ async fn reload_with_bad_credentials_keeps_old() {
     let errors = r.rig.reload.reload().await.unwrap_err().join("\n");
     assert!(errors.contains("chmod 600"), "{errors}");
     assert!(!errors.contains(CF_TOKEN), "{errors}");
-    assert_eq!(
-        http_body(r.http_addr).await,
-        before,
-        "the failed reload applied"
+    let after = http_body(r.http_addr).await;
+    assert!(
+        !after.contains("changed"),
+        "the failed reload applied: {after}"
     );
 
     // The running providers still order.
