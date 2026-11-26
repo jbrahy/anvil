@@ -616,6 +616,187 @@ then = [{ site = "a" }]
         );
     }
 
+    /// Records every order and issues nothing.
+    struct NoIssue(Mutex<Vec<Vec<String>>>);
+
+    impl anvil_acme::scheduler::Issuer for NoIssue {
+        fn account(&self) -> &str {
+            "account.json"
+        }
+        fn has_staging(&self) -> bool {
+            false
+        }
+        fn issue<'a>(
+            &'a self,
+            _ca: anvil_acme::scheduler::Ca,
+            names: &'a [String],
+            _challenge: anvil_acme::Challenge,
+            _responder: &'a dyn anvil_acme::Challenges,
+            _dns: Option<&'a anvil_acme::dns::DnsSolver>,
+            _replaces: Option<&'a str>,
+        ) -> anvil_acme::scheduler::BoxFuture<
+            'a,
+            Result<anvil_acme::Issued, anvil_acme::scheduler::OrderError>,
+        > {
+            self.0.lock().unwrap().push(names.to_vec());
+            Box::pin(async { Err(anvil_acme::AcmeError::OrderInvalid.into()) })
+        }
+        fn renewal_info<'a>(
+            &'a self,
+            _chain_pem: &'a str,
+        ) -> anvil_acme::scheduler::BoxFuture<
+            'a,
+            Result<anvil_acme::RenewalWindow, anvil_acme::AcmeError>,
+        > {
+            Box::pin(async { Err(anvil_acme::AcmeError::OrderInvalid) })
+        }
+    }
+
+    struct NoChallenges;
+
+    impl anvil_acme::Challenges for NoChallenges {
+        fn http01_put(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn tls_alpn01_put(&self, _: &str, _: [u8; 32]) -> bool {
+            true
+        }
+        fn remove_http01(&self, _: &str) {}
+        fn remove_tls_alpn01(&self, _: &str, _: &[u8; 32]) {}
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writes a due, managed certificate for `names` into `store`'s directory `dir`.
+    fn seed(store: &anvil_acme::store::ManagedStore, dir: &str, names: &[&str]) {
+        let now = time::OffsetDateTime::now_utc();
+        let (nb, na) = (
+            now - time::Duration::days(61),
+            now + time::Duration::days(29),
+        );
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let mut params = rcgen::CertificateParams::new(names.clone()).unwrap();
+        params.not_before = nb;
+        params.not_after = na;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let meta = anvil_acme::store::Meta {
+            names,
+            issuer: "seed".into(),
+            not_before: nb,
+            not_after: na,
+            ari_window: None,
+            ari_explanation_url: None,
+            challenge: anvil_acme::Challenge::Http01,
+            account: String::new(),
+            last_error: None,
+            failures: 0,
+            next_attempt: None,
+            renewal: false,
+        };
+        store
+            .write_cert(
+                dir,
+                &cert.pem(),
+                &zeroize::Zeroizing::new(key.serialize_pem()),
+                &meta,
+            )
+            .unwrap();
+    }
+
+    /// Regression caught: with `[acme.dns]` set, the plan stops reporting names two or more
+    /// labels under a suffix as routed but unissuable, so an imported lineage
+    /// `[*.example.com, x.y.example.com]` (route `suffix = ".example.com"`) is renewed as
+    /// `[*.example.com]` at its renewal point and `x.y.example.com` silently loses its
+    /// certificate. Also: a lineage whose deep name a nested suffix's wildcard covers
+    /// (`*.y.example.org`) is renewed, not stuck.
+    #[tokio::test]
+    async fn deep_suffix_name_not_dropped_with_provider() {
+        let rule = |suffix: &str| {
+            format!(
+                "[[listeners.rules]]\nmatch = {{ host = {{ suffix = \"{suffix}\" }} }}\n\
+                 then = [{{ site = \"a\" }}]\n"
+            )
+        };
+        let src = format!(
+            "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\n[sites.a]\nupstream = \"up\"\n\
+             [acme]\nemail = \"ops@example.com\"\nstore = \"/var/lib/anvil\"\n\
+             [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = \"/etc/anvil/cf\"\n\
+             [[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\ntls = \"auto\"\n{}{}{}",
+            rule(".example.com"),
+            rule(".example.org"),
+            rule(".y.example.org"),
+        );
+        let (certs, unissuable) = acme_plan(&policy(&src));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let store = anvil_acme::store::ManagedStore::open(&root).unwrap();
+        seed(&store, "example.com", &["*.example.com", "x.y.example.com"]);
+        seed(&store, "nested", &["*.y.example.org", "x.y.example.org"]);
+        let config = anvil_config::parse_str(&src, Path::new("t.toml")).unwrap();
+        let mut settings = crate::server::acme_settings(config.acme.as_ref().unwrap());
+        settings.store = root;
+        let issuer = Arc::new(NoIssue(Mutex::new(Vec::new())));
+        let log = Lines::default();
+        let sched = anvil_acme::scheduler::Scheduler::new(
+            settings,
+            store,
+            issuer.clone(),
+            Arc::new(NoChallenges),
+            Box::new(|_: &str| {}),
+            Arc::new(anvil_acme::scheduler::SystemClock),
+            Box::new(log.clone()),
+            None,
+            Vec::new(),
+        );
+        sched.set_routes(certs, unissuable);
+        sched.run_once().await;
+
+        // No solver here, so a DNS-01 attempt fails before any order; its line still
+        // names what would be ordered.
+        assert!(issuer.0.lock().unwrap().is_empty());
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let orders = |cert: &str| -> Vec<&serde_json::Value> {
+            lines
+                .iter()
+                .filter(|l| l["event"] == "acme_order" && l["cert"] == cert)
+                .collect()
+        };
+        assert!(orders("example.com").is_empty(), "narrowed: {text}");
+        let nested = orders("nested");
+        assert_eq!(
+            nested.len(),
+            1,
+            "the nested lineage was not renewed: {text}"
+        );
+        assert_eq!(nested[0]["names"], serde_json::json!(["*.y.example.org"]));
+        let cannot: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|l| l["event"] == "cannot_renew")
+            .collect();
+        assert_eq!(cannot.len(), 1, "{text}");
+        assert_eq!(cannot[0]["cert"], "example.com");
+        assert_eq!(
+            cannot[0]["reason"],
+            "x.y.example.com: two or more labels under a wildcard: no wildcard covers it"
+        );
+    }
+
     /// Regression caught: a planned default certificate whose directory is empty (or a link
     /// that leads nowhere) stops startup, though the scheduler would issue into it.
     #[test]

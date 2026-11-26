@@ -449,7 +449,8 @@ fn challenges(p: &CertPlan, dir: &str) -> Vec<Challenge> {
 }
 
 /// Regression caught: a suffix matcher stays unissuable even with a provider configured
-/// (wildcards never get planned).
+/// (wildcards never get planned), or the names two or more labels under it are no longer
+/// reported as routed but unissuable.
 #[test]
 fn suffix_plans_wildcard_with_provider() {
     let rules = site_rule("{ host = { suffix = \".example.com\" } }");
@@ -457,7 +458,14 @@ fn suffix_plans_wildcard_with_provider() {
     assert_eq!(names(&p), ["*.example.com"]);
     assert_eq!(p.certs[0].dir, "_wildcard.example.com");
     assert_eq!(challenges(&p, "_wildcard.example.com"), [Challenge::Dns01]);
-    assert!(p.unissuable.is_empty(), "{:?}", p.unissuable);
+    // Names two or more labels down stay routed but unissuable: no wildcard covers them.
+    assert_eq!(
+        p.unissuable,
+        [(
+            "*.*.example.com".to_string(),
+            "two or more labels under a wildcard: no wildcard covers it"
+        )]
+    );
 }
 
 /// Regression caught: a bare suffix plans the wildcard and the apex as two certificates (or
@@ -470,7 +478,13 @@ fn suffix_without_dot_shares_apex_cert() {
     assert_eq!(p.certs[0].names, ["*.example.com", "example.com"]);
     assert_eq!(p.certs[0].dir, "example.com");
     assert_eq!(p.certs[0].challenges, [Challenge::Dns01]);
-    assert!(p.unissuable.is_empty());
+    assert_eq!(
+        p.unissuable,
+        [(
+            "*.*.example.com".to_string(),
+            "two or more labels under a wildcard: no wildcard covers it"
+        )]
+    );
 }
 
 /// Regression caught: an exact apex and a dotted suffix become two certificates, so the

@@ -765,3 +765,159 @@ async fn oci_secrets_not_in_errors() {
         }
     }
 }
+
+// ---- Whether the account holds the zone ----
+
+/// Regression caught: a provider says it holds a zone its account does not (so a CA order is
+/// placed and fails at the record write), says it does not hold one it does, or turns an
+/// auth failure into "not held" (a revoked token would then look like a zone moved away).
+/// A missing zone at write time has its own error code.
+#[tokio::test]
+async fn has_zone_answers_by_account() {
+    let dns = FakeDns::start().await;
+
+    let api = FakeCloudflare::start(&dns, TOKEN).await;
+    api.set_zones(&["example.com"]);
+    let cf = cloudflare(&api, TOKEN);
+    assert!(cf.has_zone("example.com").await.unwrap());
+    assert!(!cf.has_zone("other.com").await.unwrap());
+    let err = cf
+        .add_txt("other.com", "_acme-challenge.other.com", "v")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DnsError::Provider {
+            provider: ProviderKind::Cloudflare,
+            status: None,
+            code: Some("zone_not_found".into()),
+        }
+    );
+    assert!(err.to_string().contains("zone_not_found"), "{err}");
+    let err = cloudflare(&api, "a-wrong-token")
+        .has_zone("example.com")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DnsError::Provider {
+                status: Some(403),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let api = FakeRoute53::start(&dns, KEY_ID, SECRET).await;
+    api.add_zone("example.com", false);
+    api.add_zone("private.com", true);
+    let r53 = route53(&api, SECRET);
+    assert!(r53.has_zone("example.com").await.unwrap());
+    assert!(!r53.has_zone("other.com").await.unwrap());
+    assert!(!r53.has_zone("private.com").await.unwrap());
+    let err = route53(&api, "a-wrong-secret")
+        .has_zone("example.com")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DnsError::Provider {
+                status: Some(403),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let api = FakeOci::start(&dns).await;
+    api.set_zones(&["example.com"]);
+    let p = oci(&api, Some("ocid1.compartment.oc1..aaaazone"));
+    assert!(p.has_zone("example.com").await.unwrap());
+    assert!(!p.has_zone("other.com").await.unwrap());
+    let gets: Vec<String> = api
+        .requests()
+        .into_iter()
+        .filter(|r| r.starts_with("GET /dns/"))
+        .collect();
+    assert_eq!(
+        gets,
+        [
+            "GET /dns/20180115/zones/example.com?compartmentId=ocid1.compartment.oc1..aaaazone",
+            "GET /dns/20180115/zones/other.com?compartmentId=ocid1.compartment.oc1..aaaazone",
+        ]
+    );
+    api.set_refuse_federation(true);
+    let err = oci(&api, None).has_zone("example.com").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DnsError::Provider {
+                status: Some(401),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// Regression caught: `provider_for_name` calls a zone served by its nameserver names alone
+/// (the account's answer ignored), asks the provider on every lookup, or keeps an auth
+/// failure for an hour as if the zone were not held.
+#[tokio::test]
+async fn provider_for_name_asks_the_account_once_an_hour() {
+    use anvil_acme::dns::{DnsSolver, Resolver, ZoneProvider};
+    use std::sync::Arc;
+    let dns = Arc::new(FakeDns::start().await);
+    dns.set_ns("ns.cloudflare.com", &[]);
+    dns.add_nameserver("example.test", "amy.ns.cloudflare.com")
+        .await;
+    dns.set_ns("other.test", &["amy.ns.cloudflare.com"]);
+    let api = FakeCloudflare::start(&dns, TOKEN).await;
+    api.set_zones(&["example.test"]);
+    let resolver = || {
+        Resolver::new(vec![dns.addr()], dns.port())
+            .with_query_timeout(std::time::Duration::from_millis(300))
+    };
+    let lookups = |api: &FakeCloudflare| {
+        api.requests()
+            .iter()
+            .filter(|r| *r == "GET /client/v4/zones")
+            .count()
+    };
+
+    let providers: Vec<Arc<dyn DnsProvider>> = vec![Arc::new(cloudflare(&api, TOKEN))];
+    let solver = DnsSolver::new(resolver(), providers);
+    let found = solver
+        .provider_for_name("_acme-challenge.www.example.test")
+        .await
+        .unwrap();
+    assert!(
+        matches!(&found, ZoneProvider::Served(z, _) if z.name == "example.test"),
+        "not served"
+    );
+    for _ in 0..2 {
+        let found = solver
+            .provider_for_name("_acme-challenge.www.other.test")
+            .await
+            .unwrap();
+        assert!(
+            matches!(found, ZoneProvider::ZoneNotFound),
+            "not zone_not_found"
+        );
+    }
+    assert_eq!(lookups(&api), 2, "{:?}", api.requests());
+
+    let providers: Vec<Arc<dyn DnsProvider>> = vec![Arc::new(cloudflare(&api, "a-wrong-token"))];
+    let solver = DnsSolver::new(resolver(), providers);
+    for _ in 0..2 {
+        assert!(
+            solver
+                .provider_for_name("_acme-challenge.www.other.test")
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(lookups(&api), 4, "an auth failure was cached");
+}

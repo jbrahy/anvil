@@ -542,7 +542,8 @@ then = [{{ site = "a" }}]
 }
 
 /// Regression caught: `validate -v` omits dns-01 or the shared wildcard certificate with a
-/// provider configured.
+/// provider configured, or does not say that names two labels under the suffix are not
+/// covered.
 #[test]
 fn validate_lists_dns01_and_wildcards() {
     let tmp = tempfile::tempdir().unwrap();
@@ -582,7 +583,11 @@ then = [{{ site = "a" }}]
         .assert()
         .success()
         .stdout(predicates::str::contains(
-            "certificates: 3 names in 2 certificates, 0 cannot be issued\n",
+            "certificates: 3 names in 2 certificates, 1 cannot be issued\n",
+        ))
+        .stdout(predicates::str::contains(
+            "  *.*.example.com: cannot be issued: two or more labels under a wildcard: no \
+             wildcard covers it\n",
         ))
         .stdout(predicates::str::contains(
             "  a.example.net: dns-01, tls-alpn-01\n",

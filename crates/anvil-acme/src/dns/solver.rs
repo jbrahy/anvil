@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 pub const TXT_TTL: u32 = 60;
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a provider's answer to "does the account hold this zone" is reused.
+const ZONE_HELD_TTL: Duration = Duration::from_secs(3600);
 
 /// A DNS hosting API that can publish challenge TXT records.
 ///
@@ -24,6 +26,9 @@ const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(600);
 /// `zone` is the zone apex (lowercase, no trailing dot); `fqdn` has no trailing dot.
 pub trait DnsProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
+    /// Whether the configured account holds `zone`. `Ok(false)` only when the provider
+    /// answered that it does not; an auth or transport failure is an error.
+    fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>>;
     fn add_txt<'a>(
         &'a self,
         zone: &'a str,
@@ -84,6 +89,16 @@ struct Sink {
     pending: Arc<PendingRemovals>,
 }
 
+/// The configured provider that can write a name's zone, as `provider_for_name` finds it.
+pub enum ZoneProvider {
+    Served(Zone, Arc<dyn DnsProvider>),
+    /// The zone's nameservers name no configured provider.
+    NoProvider,
+    /// The zone is on the nameservers of a configured provider, but that provider's account
+    /// does not hold it.
+    ZoneNotFound,
+}
+
 /// Answers DNS-01 challenges: finds the provider for a name, waits until every authoritative
 /// nameserver serves the published values, and removes them afterwards.
 pub struct DnsSolver {
@@ -92,6 +107,8 @@ pub struct DnsSolver {
     timeout: Duration,
     interval: Duration,
     sink: Mutex<Sink>,
+    /// `has_zone` answers by provider and zone, with when they were given.
+    held: Mutex<BTreeMap<(ProviderKind, String), (std::time::Instant, bool)>>,
 }
 
 impl DnsSolver {
@@ -105,6 +122,7 @@ impl DnsSolver {
                 log: Arc::new(Mutex::new(Box::new(std::io::stderr()))),
                 pending: Arc::default(),
             }),
+            held: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -139,18 +157,45 @@ impl DnsSolver {
     }
 
     /// The zone holding `name` (a leading `*.` is ignored) and the configured provider that
-    /// serves it; `None` when no configured provider serves that zone.
-    pub async fn provider_for_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<(Zone, Arc<dyn DnsProvider>)>, DnsError> {
+    /// can write it: the provider its nameservers name, and only when that provider's account
+    /// holds the zone. Whether the account holds it is asked once an hour per zone; a failed
+    /// question is an error and is asked again next time.
+    pub async fn provider_for_name(&self, name: &str) -> Result<ZoneProvider, DnsError> {
         let name = name.strip_prefix("*.").unwrap_or(name);
         let zone = self.resolver.zone_of(name).await?;
         let Some(kind) = provider_for(&zone) else {
-            return Ok(None);
+            return Ok(ZoneProvider::NoProvider);
         };
-        let provider = self.providers.iter().find(|p| p.kind() == kind).cloned();
-        Ok(provider.map(|p| (zone, p)))
+        let Some(provider) = self.providers.iter().find(|p| p.kind() == kind).cloned() else {
+            return Ok(ZoneProvider::NoProvider);
+        };
+        let key = (kind, zone.name.clone());
+        let cached = self
+            .held_lock()
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < ZONE_HELD_TTL)
+            .map(|(_, held)| *held);
+        let held = match cached {
+            Some(held) => held,
+            None => {
+                let held = provider.has_zone(&zone.name).await?;
+                self.held_lock()
+                    .insert(key, (std::time::Instant::now(), held));
+                held
+            }
+        };
+        Ok(if held {
+            ZoneProvider::Served(zone, provider)
+        } else {
+            ZoneProvider::ZoneNotFound
+        })
+    }
+
+    fn held_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<(ProviderKind, String), (std::time::Instant, bool)>>
+    {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Wait until every nameserver host of each record's zone serves each record's value

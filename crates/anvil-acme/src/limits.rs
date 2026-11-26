@@ -251,6 +251,15 @@ impl Limits {
         self.spent.iter().copied().collect()
     }
 
+    /// How many more orders could start at `now` by the hourly cap and the order slots
+    /// (the retry share and the per-domain cap aside).
+    pub fn room(&mut self, now: OffsetDateTime) -> usize {
+        self.prune(now);
+        self.concurrent
+            .saturating_sub(self.running)
+            .min(self.per_hour.saturating_sub(self.spent.len()))
+    }
+
     /// An order started by `try_start` has ended.
     pub fn finish(&mut self) {
         self.running = self.running.saturating_sub(1);

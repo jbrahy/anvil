@@ -42,6 +42,11 @@ pub enum AcmeError {
     NoDnsProvider {
         name: String,
     },
+    /// DNS-01: the zone of `name` is on a configured provider's nameservers, but that
+    /// provider's account does not hold it. No CA order was placed.
+    ZoneNotFound {
+        name: String,
+    },
     /// DNS-01: the zone of a name could not be found. No CA order was placed.
     DnsDiscovery(DnsError),
     /// DNS-01: the provider failed to publish a challenge record.
@@ -57,13 +62,15 @@ pub enum AcmeError {
 impl AcmeError {
     /// The CA's problem type URN (for example `urn:ietf:params:acme:error:rateLimited`),
     /// when the CA gave one, or anvil's own for a DNS-01 failure before validation
-    /// (`no_dns_provider`, `dns_discovery`, `dns_provider`, `dns_propagation`).
+    /// (`no_dns_provider`, `zone_not_found`, `dns_discovery`, `dns_provider`,
+    /// `dns_propagation`).
     pub fn problem_type(&self) -> Option<&str> {
         match self {
             AcmeError::Server { problem_type, .. } | AcmeError::Challenge { problem_type } => {
                 problem_type.as_deref()
             }
             AcmeError::NoDnsProvider { .. } => Some("no_dns_provider"),
+            AcmeError::ZoneNotFound { .. } => Some("zone_not_found"),
             AcmeError::DnsDiscovery(_) => Some("dns_discovery"),
             AcmeError::DnsProvider(_) => Some("dns_provider"),
             AcmeError::Propagation { .. } => Some("dns_propagation"),
@@ -137,6 +144,10 @@ impl fmt::Display for AcmeError {
             AcmeError::NoDnsProvider { name } => {
                 write!(f, "no configured DNS provider serves the zone of {name}")
             }
+            AcmeError::ZoneNotFound { name } => write!(
+                f,
+                "the DNS provider of the zone of {name} does not hold that zone in its account"
+            ),
             AcmeError::DnsDiscovery(e) => write!(f, "DNS zone discovery failed: {e}"),
             AcmeError::DnsProvider(e) => write!(f, "publishing the DNS-01 record failed: {e}"),
             AcmeError::Propagation { lagging } => write!(

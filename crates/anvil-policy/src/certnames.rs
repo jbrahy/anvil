@@ -32,6 +32,7 @@ pub struct CertPlan {
 
 const NEEDS_DNS01: &str = "needs DNS-01: no [acme.dns] provider";
 const NO_CHALLENGE: &str = "no listener on http_port or tls_port";
+const TOO_DEEP: &str = "two or more labels under a wildcard: no wildcard covers it";
 
 fn store_dir(first: &str) -> String {
     first.replacen("*.", "_wildcard.", 1)
@@ -159,6 +160,10 @@ pub fn cert_names(policy: &Policy) -> CertPlan {
         }
         if dns {
             *wildcards.entry(base.to_owned()).or_default() |= apex;
+            // The suffix also routes names two or more labels down, which `*.<base>` does
+            // not cover: recorded as `*.*.<base>` so a stored certificate holding one is not
+            // renewed without it.
+            unissuable.insert(format!("*.*.{base}"), TOO_DEEP);
             continue;
         }
         unissuable.insert(format!("*.{base}"), NEEDS_DNS01);

@@ -132,21 +132,36 @@ impl AcmeSettings {
 
 /// Why `name`, a name the routes still serve, cannot be issued, given the plan's
 /// unissuable names and their reasons; `None` when nothing says so. A name under a suffix
-/// matcher (reported as `*.<base>`, needing DNS-01) counts as routed but not issuable, at
-/// any depth.
+/// matcher with no wildcard possible (reported as `*.<base>`, needing DNS-01) counts as routed
+/// but not issuable at any depth; one reported as `*.*.<base>` (the wildcard is planned but
+/// covers one label only) counts at two labels or more under `<base>`.
 pub fn unissuable_reason<'a>(name: &str, unissuable: &'a [(String, String)]) -> Option<&'a str> {
+    // `head` is what `name` has before `.<base>`, when it is under it.
+    let under = |base: &str| {
+        name.strip_suffix(base)
+            .and_then(|h| h.strip_suffix('.'))
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned)
+    };
     unissuable
         .iter()
         .find(|(n, _)| n == name)
         .or_else(|| {
-            unissuable.iter().find(|(n, _)| {
-                n.strip_prefix("*.").is_some_and(|base| {
-                    name.strip_suffix(base)
-                        .is_some_and(|head| head.len() > 1 && head.ends_with('.'))
+            unissuable
+                .iter()
+                .find(|(n, _)| match n.strip_prefix("*.*.") {
+                    Some(base) => under(base).is_some_and(|head| head.contains('.')),
+                    None => n.strip_prefix("*.").and_then(under).is_some(),
                 })
-            })
         })
         .map(|(_, why)| why.as_str())
+}
+
+/// The wildcard that covers `name` (one label replaced by `*`): `*.example.com` for
+/// `a.example.com`. `None` for a name with fewer than three labels.
+pub fn covering_wildcard(name: &str) -> Option<String> {
+    let (_, parent) = name.split_once('.')?;
+    parent.contains('.').then(|| format!("*.{parent}"))
 }
 
 /// `ca` names a directory URL the same as `url`, ignoring a trailing slash.
@@ -227,5 +242,34 @@ mod tests {
         assert_eq!(unissuable_reason("10.0.0.1", &u), Some("IP address"));
         assert_eq!(unissuable_reason("example.com", &u), None);
         assert_eq!(unissuable_reason("xexample.com", &u), None);
+    }
+
+    /// Regression caught: with a provider (the wildcard planned), a name two labels under the
+    /// suffix is not matched, so a renewal drops it; or a name one label down (covered by the
+    /// planned wildcard) or the wildcard itself is matched, so it is never renewed.
+    #[test]
+    fn unissuable_reason_deep_entry_matches_two_labels_or_more() {
+        let why = "two or more labels under a wildcard: no wildcard covers it";
+        let u = vec![("*.*.example.com".to_string(), why.to_string())];
+        assert_eq!(unissuable_reason("x.y.example.com", &u), Some(why));
+        assert_eq!(unissuable_reason("a.x.y.example.com", &u), Some(why));
+        assert_eq!(unissuable_reason("*.y.example.com", &u), Some(why));
+        assert_eq!(unissuable_reason("y.example.com", &u), None);
+        assert_eq!(unissuable_reason("*.example.com", &u), None);
+        assert_eq!(unissuable_reason("example.com", &u), None);
+        assert_eq!(unissuable_reason("x.yexample.com", &u), None);
+    }
+
+    #[test]
+    fn covering_wildcard_replaces_the_first_label() {
+        assert_eq!(
+            covering_wildcard("x.y.example.com").as_deref(),
+            Some("*.y.example.com")
+        );
+        assert_eq!(
+            covering_wildcard("a.example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(covering_wildcard("example.com"), None);
     }
 }

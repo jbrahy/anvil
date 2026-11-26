@@ -11,7 +11,7 @@ pub mod sigv4;
 mod solver;
 
 pub use client::Resolver;
-pub use solver::{DnsProvider, DnsSolver, TXT_TTL};
+pub use solver::{DnsProvider, DnsSolver, TXT_TTL, ZoneProvider};
 pub(crate) use solver::{Log, PendingRemovals, TxtCleanup};
 
 use crate::{AcmeSettings, DnsProviderSettings, ProviderKind};
@@ -102,7 +102,8 @@ impl fmt::Display for DnsError {
                 match (status, code) {
                     (Some(s), Some(c)) => write!(f, " (HTTP {s}, code {c})"),
                     (Some(s), None) => write!(f, " (HTTP {s})"),
-                    (None, _) => Ok(()),
+                    (None, Some(c)) => write!(f, " (code {c})"),
+                    (None, None) => Ok(()),
                 }
             }
         }

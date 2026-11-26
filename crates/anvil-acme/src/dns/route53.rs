@@ -105,15 +105,16 @@ impl Route53 {
         Ok(text)
     }
 
-    /// The id of the public hosted zone named exactly `zone`.
-    async fn zone_id(&self, zone: &str) -> Result<String, DnsError> {
+    /// The id of the public hosted zone named exactly `zone`, or `None` when the account has
+    /// no such zone.
+    async fn find_zone(&self, zone: &str) -> Result<Option<String>, DnsError> {
         if let Some(id) = self
             .zones
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(zone)
         {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
         }
         let mut url = endpoint_url(&self.endpoint, &[API, "hostedzonesbyname"]);
         url.query_pairs_mut()
@@ -121,23 +122,27 @@ impl Route53 {
             .append_pair("maxitems", "100");
         let xml = self.call("GET", url, None).await?;
         let want = format!("{zone}.");
-        let id = elements(&xml, "HostedZone")
-            .into_iter()
-            .filter(|z| {
-                first(z, "Name").is_some_and(|n| unescape(n).eq_ignore_ascii_case(&want))
-                    && first(z, "PrivateZone").is_none_or(|p| p.trim() != "true")
-            })
-            .find_map(|z| {
-                let id = unescape(first(z, "Id")?);
-                let id = id.rsplit('/').next()?.to_string();
-                safe_id(&id).map(str::to_string)
-            })
+        let Some(found) = elements(&xml, "HostedZone").into_iter().find(|z| {
+            first(z, "Name").is_some_and(|n| unescape(n).eq_ignore_ascii_case(&want))
+                && first(z, "PrivateZone").is_none_or(|p| p.trim() != "true")
+        }) else {
+            return Ok(None);
+        };
+        let id = first(found, "Id")
+            .map(unescape)
+            .and_then(|id| id.rsplit('/').next().and_then(safe_id).map(str::to_string))
             .ok_or_else(|| Self::fail(None, None))?;
         self.zones
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(zone.to_string(), id.clone());
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    async fn zone_id(&self, zone: &str) -> Result<String, DnsError> {
+        self.find_zone(zone)
+            .await?
+            .ok_or_else(|| Self::fail(None, Some("zone_not_found".into())))
     }
 
     async fn read_set(&self, zone_id: &str, fqdn: &str) -> Result<Option<RrSet>, DnsError> {
@@ -204,6 +209,10 @@ impl Route53 {
 impl DnsProvider for Route53 {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Route53
+    }
+
+    fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        Box::pin(async move { Ok(self.find_zone(zone).await?.is_some()) })
     }
 
     fn add_txt<'a>(

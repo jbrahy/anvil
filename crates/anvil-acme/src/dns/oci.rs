@@ -425,6 +425,18 @@ impl DnsProvider for Oci {
         ProviderKind::Oci
     }
 
+    fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        Box::pin(async move {
+            match self.dns_call("GET", &[API, "zones", zone], &[], None).await {
+                Ok(_) => Ok(true),
+                Err(DnsError::Provider {
+                    status: Some(404), ..
+                }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
     fn add_txt<'a>(
         &'a self,
         zone: &'a str,

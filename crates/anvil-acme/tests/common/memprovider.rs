@@ -5,7 +5,7 @@ use super::fakedns::FakeDns;
 use anvil_acme::ProviderKind;
 use anvil_acme::dns::{DnsError, DnsProvider};
 use anvil_acme::scheduler::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -32,6 +32,8 @@ pub struct MemProvider {
     most_at_once: Mutex<HashMap<String, usize>>,
     fail_add: AtomicBool,
     fail_remove: AtomicBool,
+    /// The zones the account holds; `None`: every zone.
+    zones: Mutex<Option<HashSet<String>>>,
 }
 
 impl MemProvider {
@@ -43,7 +45,13 @@ impl MemProvider {
             most_at_once: Mutex::new(HashMap::new()),
             fail_add: AtomicBool::new(false),
             fail_remove: AtomicBool::new(false),
+            zones: Mutex::new(None),
         })
+    }
+
+    /// Hold only `zones` (by default every zone is held).
+    pub fn set_zones(&self, zones: &[&str]) {
+        *self.zones.lock().unwrap() = Some(zones.iter().map(|z| z.to_string()).collect());
     }
 
     pub fn fail_add(&self, on: bool) {
@@ -91,6 +99,16 @@ impl MemProvider {
 impl DnsProvider for MemProvider {
     fn kind(&self) -> ProviderKind {
         self.kind
+    }
+
+    fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        let held = self
+            .zones
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|z| z.contains(zone));
+        Box::pin(async move { Ok(held) })
     }
 
     fn add_txt<'a>(

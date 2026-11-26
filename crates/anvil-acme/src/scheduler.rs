@@ -27,15 +27,22 @@
 //! alerts cover every managed certificate. No two orders sharing a name ever run at once.
 //!
 //! Before an order is reserved, two DNS checks run (in the tick, between two selections):
-//! - DNS-01: the zone of every name must be served by a configured provider. When one is
-//!   not (or its zone cannot be found), DNS-01 is skipped for the attempt at no cost (no
-//!   order, no failure, no hourly token, no domain slot) and the next challenge is tried;
-//!   a certificate with no other challenge (a wildcard) fails and backs off. A zone answer
-//!   is reused for an hour.
+//! - DNS-01: the zone of every name must be served by a configured provider whose account
+//!   holds the zone. When one is not (or its zone cannot be found), DNS-01 is skipped for
+//!   the attempt at no cost (no order, no failure, no hourly token, no domain slot) and the
+//!   next challenge is tried; a certificate with no other challenge (a wildcard) fails and
+//!   backs off (`no_dns_provider`, `zone_not_found` or `dns_discovery`). A zone answer is
+//!   reused for an hour.
 //! - The address check (`expect_addresses`): every name but a wildcard must resolve, at its
 //!   authoritative nameservers, to one of the expected addresses. A name that does not is
-//!   logged once (`skipped`, `address_mismatch`), costs nothing and is checked again after
-//!   a day.
+//!   logged once per daily recheck (`skipped`, `address_mismatch`), costs nothing and is
+//!   checked again after a day. A DNS failure during the check is not a mismatch: the name
+//!   is checked again after 5 minutes, and logged once per run of failures (`skipped`,
+//!   `address_check_failed`).
+//!
+//! The checks run at most 16 at a time, for at most a minute per tick, and only while an
+//! order could start (a free hourly token and order slot). A check not answered by then is
+//! not recorded, and runs again on the next tick.
 //!
 //! Due work is started in this order: renewals by expiry, then names never ordered, then
 //! retries of certificates whose last round failed; retries spend at most half the hourly
@@ -45,7 +52,7 @@
 //! `<store>/scheduler-state.json`; the weekly per-domain counts are rebuilt at start from the
 //! certificates in the store that were not same-names renewals.
 
-use crate::dns::{DnsError, DnsSolver, Log, PendingRemovals};
+use crate::dns::{DnsError, DnsSolver, Log, PendingRemovals, ZoneProvider};
 use crate::limits::{Limits, OrderKind, Refusal, Reservation};
 use crate::order;
 use crate::store::{ManagedStore, Meta};
@@ -92,9 +99,13 @@ const RETRY_AFTER_MAX: Duration = Duration::days(7);
 const DNS_VERDICT_TTL: Duration = Duration::hours(1);
 /// A name that failed the address check is checked again after this long.
 const ADDRESS_RECHECK: Duration = Duration::days(1);
-/// The longest a tick waits for its zone and address checks; one not answered by then
-/// counts as a DNS failure.
+/// A name whose address check met a DNS failure is checked again after this long.
+const ADDRESS_RETRY: Duration = Duration::minutes(5);
+/// The longest a tick waits for its zone and address checks; one not answered by then is
+/// not recorded and runs again next tick.
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most zone and address checks that run at once.
+const PROBE_CONCURRENCY: usize = 16;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -312,14 +323,26 @@ struct Track {
 enum ZoneVerdict {
     Served,
     NoProvider,
+    /// The zone is on a configured provider's nameservers but not in its account.
+    ZoneNotFound,
     Discovery(DnsError),
+}
+
+/// What an address check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressCheck {
+    Pass,
+    /// The name resolves, to none of the expected addresses.
+    Mismatch,
+    /// The lookup failed.
+    Error,
 }
 
 /// One address check of a name.
 struct AddressVerdict {
     at: OffsetDateTime,
-    pass: bool,
-    /// The mismatch was logged.
+    check: AddressCheck,
+    /// A mismatch or failure was logged (a failure stays logged while failures repeat).
     logged: bool,
 }
 
@@ -327,6 +350,7 @@ struct AddressVerdict {
 /// challenge).
 enum Preflight {
     NoProvider(String),
+    ZoneNotFound(String),
     Discovery(DnsError),
 }
 
@@ -334,6 +358,7 @@ impl Preflight {
     fn error(&self) -> AcmeError {
         match self {
             Preflight::NoProvider(name) => AcmeError::NoDnsProvider { name: name.clone() },
+            Preflight::ZoneNotFound(name) => AcmeError::ZoneNotFound { name: name.clone() },
             Preflight::Discovery(e) => AcmeError::DnsDiscovery(e.clone()),
         }
     }
@@ -415,6 +440,8 @@ struct Shared {
     expect: Vec<IpAddr>,
     /// Challenge record removals spawned by cancelled orders, still running.
     pending: Arc<PendingRemovals>,
+    /// How long a tick waits for its DNS checks, in milliseconds (`PROBE_DEADLINE`).
+    probe_deadline_ms: std::sync::atomic::AtomicU64,
     /// Order and ARI tasks started by the tick loop, for `shutdown`.
     tasks: Mutex<Vec<AbortHandle>>,
     /// `shutdown` has begun: nothing new starts, and a cancelled order is not a failure.
@@ -897,6 +924,10 @@ impl Shared {
                     for n in &meta.names {
                         if planned.contains(n.as_str()) {
                             names.push(n.clone());
+                        } else if crate::covering_wildcard(n)
+                            .is_some_and(|w| planned.contains(w.as_str()))
+                        {
+                            // A planned wildcard serves it: left out, not stuck.
                         } else if let Some(why) = crate::unissuable_reason(n, &st.unissuable) {
                             stuck.push(format!("{n}: {why}"));
                         }
@@ -1072,20 +1103,34 @@ impl Shared {
                 Ca::Production
             };
             let mut wait = false;
+            // DNS checks run only while an order could start: with no hourly token or order
+            // slot free, the name waits unprobed.
+            let may_probe = st.limits.room(now) > 0;
 
-            // The address check: every name but a wildcard.
+            // The address check: every name but a wildcard. A mismatch waits a day, a DNS
+            // failure five minutes.
             if !self.expect.is_empty() {
                 let checked: Vec<&String> = names.iter().filter(|n| !n.starts_with("*.")).collect();
                 let mut recheck: Option<OffsetDateTime> = None;
+                let mut mismatch = false;
                 for n in &checked {
+                    let held = |v: &AddressVerdict| match v.check {
+                        AddressCheck::Pass => DNS_VERDICT_TTL,
+                        AddressCheck::Mismatch => ADDRESS_RECHECK,
+                        AddressCheck::Error => ADDRESS_RETRY,
+                    };
                     match st.addresses.get(*n) {
-                        Some(v) if v.pass && now - v.at < DNS_VERDICT_TTL => {}
-                        Some(v) if !v.pass && now - v.at < ADDRESS_RECHECK => {
-                            let at = v.at + ADDRESS_RECHECK;
-                            recheck = Some(recheck.map_or(at, |r| r.min(at)));
+                        Some(v) if now - v.at < held(v) => {
+                            if v.check != AddressCheck::Pass {
+                                mismatch |= v.check == AddressCheck::Mismatch;
+                                let at = v.at + held(v);
+                                recheck = Some(recheck.map_or(at, |r| r.min(at)));
+                            }
                         }
                         _ => {
-                            probes.addresses.insert((*n).clone());
+                            if may_probe {
+                                probes.addresses.insert((*n).clone());
+                            }
                             wait = true;
                         }
                     }
@@ -1094,7 +1139,7 @@ impl Shared {
                     let mut fresh = false;
                     for n in &checked {
                         if let Some(v) = st.addresses.get_mut(*n)
-                            && !v.pass
+                            && v.check != AddressCheck::Pass
                             && !v.logged
                         {
                             v.logged = true;
@@ -1102,6 +1147,11 @@ impl Shared {
                         }
                     }
                     if fresh {
+                        let error = if mismatch {
+                            "address_mismatch"
+                        } else {
+                            "address_check_failed"
+                        };
                         lines.push(order_line(
                             now,
                             &dir,
@@ -1109,7 +1159,7 @@ impl Shared {
                             challenges[track.challenge],
                             ca,
                             "skipped",
-                            Some("address_mismatch"),
+                            Some(error),
                             recheck,
                         ));
                     }
@@ -1141,11 +1191,16 @@ impl Shared {
                                         (_, ZoneVerdict::NoProvider) => {
                                             Some(ZoneVerdict::NoProvider)
                                         }
+                                        (_, ZoneVerdict::ZoneNotFound) => {
+                                            Some(ZoneVerdict::ZoneNotFound)
+                                        }
                                         (f, ZoneVerdict::Served) => f,
                                     };
                                 }
                                 _ => {
-                                    probes.zones.insert(n.clone());
+                                    if may_probe {
+                                        probes.zones.insert(n.clone());
+                                    }
                                     missing = true;
                                 }
                             }
@@ -1175,11 +1230,19 @@ impl Shared {
                                 st.dns.is_none()
                                     || matches!(
                                         st.zones.get(*n),
-                                        Some((_, ZoneVerdict::NoProvider))
+                                        Some((
+                                            _,
+                                            ZoneVerdict::NoProvider | ZoneVerdict::ZoneNotFound
+                                        ))
                                     )
                             })
                             .unwrap_or(&names[0]);
-                        preflight = Some(Preflight::NoProvider(name.clone()));
+                        preflight = Some(match st.zones.get(name) {
+                            Some((_, ZoneVerdict::ZoneNotFound)) if st.dns.is_some() => {
+                                Preflight::ZoneNotFound(name.clone())
+                            }
+                            _ => Preflight::NoProvider(name.clone()),
+                        });
                         break;
                     }
                 }
@@ -1350,50 +1413,58 @@ impl Shared {
         (started, handles, probes)
     }
 
-    /// Run the DNS checks, all at once and for at most `PROBE_DEADLINE`, and store the
-    /// answers. A check not answered in time counts as a DNS failure: a zone as a discovery
-    /// error, an address as a mismatch.
+    /// Run the DNS checks, at most `PROBE_CONCURRENCY` at a time and for at most the probe
+    /// deadline in total, and store the answers. A check not answered in time is not
+    /// recorded: it runs again on the next tick.
     async fn probe(self: &Arc<Self>, probes: Probes) {
         enum Answer {
             Zone(String, ZoneVerdict),
-            Address(String, bool),
+            Address(String, AddressCheck),
         }
         let dns = lock(&self.state).dns.clone();
+        let permits = Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY));
         let mut set = tokio::task::JoinSet::new();
         for name in probes.zones.iter().cloned() {
             let dns = dns.clone();
+            let permits = permits.clone();
             set.spawn(async move {
+                let _permit = permits.acquire_owned().await.ok()?;
                 let verdict = match &dns {
                     None => ZoneVerdict::NoProvider,
                     // The record name DNS-01 publishes at, as the order looks it up.
                     Some(d) => match d.provider_for_name(&order::challenge_fqdn(&name)).await {
-                        Ok(Some(_)) => ZoneVerdict::Served,
-                        Ok(None) => ZoneVerdict::NoProvider,
+                        Ok(ZoneProvider::Served(..)) => ZoneVerdict::Served,
+                        Ok(ZoneProvider::NoProvider) => ZoneVerdict::NoProvider,
+                        Ok(ZoneProvider::ZoneNotFound) => ZoneVerdict::ZoneNotFound,
                         Err(e) => ZoneVerdict::Discovery(e),
                     },
                 };
-                Answer::Zone(name, verdict)
+                Some(Answer::Zone(name, verdict))
             });
         }
         for name in probes.addresses.iter().cloned() {
             let dns = dns.clone();
             let expect = self.expect.clone();
+            let permits = permits.clone();
             set.spawn(async move {
-                // A DNS error is a mismatch for this attempt.
-                let pass = match &dns {
-                    None => false,
-                    Some(d) => d
-                        .addresses(&name)
-                        .await
-                        .is_ok_and(|found| found.iter().any(|a| expect.contains(a))),
+                let _permit = permits.acquire_owned().await.ok()?;
+                let check = match &dns {
+                    None => AddressCheck::Error,
+                    Some(d) => match d.addresses(&name).await {
+                        Ok(found) if found.iter().any(|a| expect.contains(a)) => AddressCheck::Pass,
+                        Ok(_) => AddressCheck::Mismatch,
+                        Err(_) => AddressCheck::Error,
+                    },
                 };
-                Answer::Address(name, pass)
+                Some(Answer::Address(name, check))
             });
         }
+        let deadline =
+            std::time::Duration::from_millis(self.probe_deadline_ms.load(Ordering::Relaxed));
         let mut answers = Vec::new();
-        let _ = tokio::time::timeout(PROBE_DEADLINE, async {
+        let _ = tokio::time::timeout(deadline, async {
             while let Some(answer) = set.join_next().await {
-                if let Ok(a) = answer {
+                if let Ok(Some(a)) = answer {
                     answers.push(a);
                 }
             }
@@ -1402,34 +1473,28 @@ impl Shared {
         set.abort_all();
         let now = self.clock.now();
         let mut st = lock(&self.state);
-        let mut zones: HashMap<String, ZoneVerdict> = HashMap::new();
-        let mut addresses: HashMap<String, bool> = HashMap::new();
         for a in answers {
             match a {
                 Answer::Zone(n, v) => {
-                    zones.insert(n, v);
+                    st.zones.insert(n, (now, v));
                 }
-                Answer::Address(n, pass) => {
-                    addresses.insert(n, pass);
+                Answer::Address(n, check) => {
+                    // A failure after a failure already logged stays logged: once per run.
+                    let logged = check == AddressCheck::Error
+                        && st
+                            .addresses
+                            .get(&n)
+                            .is_some_and(|v| v.check == AddressCheck::Error && v.logged);
+                    st.addresses.insert(
+                        n,
+                        AddressVerdict {
+                            at: now,
+                            check,
+                            logged,
+                        },
+                    );
                 }
             }
-        }
-        for name in probes.zones {
-            let verdict = zones
-                .remove(&name)
-                .unwrap_or(ZoneVerdict::Discovery(DnsError::Timeout { qtype: "NS" }));
-            st.zones.insert(name, (now, verdict));
-        }
-        for name in probes.addresses {
-            let pass = addresses.remove(&name).unwrap_or(false);
-            st.addresses.insert(
-                name,
-                AddressVerdict {
-                    at: now,
-                    pass,
-                    logged: false,
-                },
-            );
         }
     }
 
@@ -1586,7 +1651,9 @@ impl Shared {
         let free = matches!(
             &outcome,
             Outcome::Failed(OrderError {
-                error: AcmeError::NoDnsProvider { .. } | AcmeError::DnsDiscovery(_),
+                error: AcmeError::NoDnsProvider { .. }
+                    | AcmeError::ZoneNotFound { .. }
+                    | AcmeError::DnsDiscovery(_),
                 ..
             })
         );
@@ -1898,6 +1965,9 @@ impl Scheduler {
                 log,
                 expect: expect_addresses,
                 pending,
+                probe_deadline_ms: std::sync::atomic::AtomicU64::new(
+                    PROBE_DEADLINE.as_millis() as u64
+                ),
                 tasks: Mutex::new(Vec::new()),
                 stopping: AtomicBool::new(false),
                 state: Mutex::new(State {
@@ -1975,6 +2045,14 @@ impl SchedulerHandle {
             }
         }
         self.shared.wake.notify_one();
+    }
+
+    /// How long a tick waits for its DNS checks (a minute by default). For tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_probe_deadline(&self, deadline: std::time::Duration) {
+        self.shared
+            .probe_deadline_ms
+            .store(deadline.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Replace the DNS-01 solver (a reload re-reads the provider credentials). Orders in

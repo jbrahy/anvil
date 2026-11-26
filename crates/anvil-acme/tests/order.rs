@@ -742,12 +742,16 @@ mod dns01 {
     }
 
     /// Regression caught: a name whose zone no configured provider serves (or whose zone
-    /// cannot be found) places a CA order first and fails afterwards, spending CA budget.
+    /// cannot be found, or whose zone is on the provider's nameservers but not in its
+    /// account) places a CA order first and fails afterwards, spending CA budget.
     /// The CA here is stopped before the order: placing one would give a transport error.
     #[tokio::test]
     async fn dns01_unserved_zone_places_no_order() {
         let fake = Arc::new(FakeDns::start().await);
         fake.add_nameserver("other.test", "ns1.other.test").await;
+        fake.set_ns("ns.cloudflare.com", &[]);
+        fake.add_nameserver("cf.test", "amy.ns.cloudflare.com")
+            .await;
         let p = Pebble::start_with_dns(fake.addr());
         let tmp = tempfile::tempdir().unwrap();
         let acct = account(&p, &tmp.path().join("store")).await;
@@ -758,6 +762,19 @@ mod dns01 {
         let providers: Vec<Arc<dyn DnsProvider>> = vec![provider.clone()];
         let solver = DnsSolver::new(resolver, providers);
         let responder = TestResponder::new();
+        provider.set_zones(&["other.test"]);
+
+        let err = issue(
+            &acct,
+            &names(&["a.cf.test"]),
+            Challenge::Dns01,
+            &responder,
+            Some(&solver),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AcmeError::ZoneNotFound { .. }), "{err:?}");
+        assert_eq!(err.problem_type(), Some("zone_not_found"));
 
         let err = issue(
             &acct,

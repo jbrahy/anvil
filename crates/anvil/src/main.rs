@@ -177,6 +177,9 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
             .names
             .iter()
             .filter(|n| !planned.contains(n.as_str()))
+            .filter(|n| {
+                anvil_acme::covering_wildcard(n).is_none_or(|w| !planned.contains(w.as_str()))
+            })
             .filter_map(|n| {
                 anvil_acme::unissuable_reason(n, &unissuable).map(|why| format!("{n} ({why})"))
             })

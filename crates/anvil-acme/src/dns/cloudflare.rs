@@ -86,28 +86,28 @@ impl Cloudflare {
         Ok(json.map(|mut j| j["result"].take()).unwrap_or(Value::Null))
     }
 
-    async fn zone_id(&self, zone: &str) -> Result<String, DnsError> {
+    /// The id of the zone named `zone`, or `None` when the account holds no such zone.
+    async fn find_zone(&self, zone: &str) -> Result<Option<String>, DnsError> {
         if let Some(id) = self
             .zones
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(zone)
         {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
         }
         let mut url = endpoint_url(&self.endpoint, &["zones"]);
         url.query_pairs_mut().append_pair("name", zone);
         let result = self.call("GET", url, None).await?;
-        let id = result
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|z| {
-                z["name"]
-                    .as_str()
-                    .is_some_and(|n| n.trim_end_matches('.').eq_ignore_ascii_case(zone))
-            })
-            .and_then(|z| z["id"].as_str())
+        let Some(found) = result.as_array().into_iter().flatten().find(|z| {
+            z["name"]
+                .as_str()
+                .is_some_and(|n| n.trim_end_matches('.').eq_ignore_ascii_case(zone))
+        }) else {
+            return Ok(None);
+        };
+        let id = found["id"]
+            .as_str()
             .and_then(safe_id)
             .map(str::to_string)
             .ok_or_else(|| Self::fail(None, None))?;
@@ -115,7 +115,13 @@ impl Cloudflare {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(zone.to_string(), id.clone());
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    async fn zone_id(&self, zone: &str) -> Result<String, DnsError> {
+        self.find_zone(zone)
+            .await?
+            .ok_or_else(|| Self::fail(None, Some("zone_not_found".into())))
     }
 }
 
@@ -130,6 +136,10 @@ fn unquote(content: &str) -> &str {
 impl DnsProvider for Cloudflare {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Cloudflare
+    }
+
+    fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+        Box::pin(async move { Ok(self.find_zone(zone).await?.is_some()) })
     }
 
     fn add_txt<'a>(

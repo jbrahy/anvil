@@ -143,6 +143,9 @@ async fn read_request(conn: &mut tokio::net::TcpStream) -> Option<Req> {
 #[derive(Default)]
 struct CfState {
     zones: Vec<String>,
+    /// When set, only these zones exist; a lookup of another finds nothing, as the real
+    /// API answers for a zone outside the account.
+    only: Option<Vec<String>>,
     /// (record id, zone id, fqdn, content)
     records: Vec<(String, String, String, String)>,
     next: u32,
@@ -151,7 +154,8 @@ struct CfState {
     log: Vec<String>,
 }
 
-/// A fake Cloudflare v4 API. Any zone name is served; a zone's id is assigned on first lookup.
+/// A fake Cloudflare v4 API. Any zone name is served (unless `set_zones` limits them); a zone's
+/// id is assigned on first lookup.
 pub struct FakeCloudflare {
     addr: SocketAddr,
     state: Arc<Mutex<CfState>>,
@@ -175,6 +179,11 @@ impl FakeCloudflare {
     /// Answer every refusal with a body that echoes the request's `Authorization` header.
     pub fn set_echo_auth(&self, on: bool) {
         self.state.lock().unwrap().echo_auth = on;
+    }
+
+    /// Hold only `zones`: a lookup of any other zone answers an empty list.
+    pub fn set_zones(&self, zones: &[&str]) {
+        self.state.lock().unwrap().only = Some(zones.iter().map(|z| z.to_string()).collect());
     }
 
     /// Return TXT record contents wrapped in double quotes, as some API versions do.
@@ -245,6 +254,9 @@ fn cf_handle(state: &Mutex<CfState>, dns: &TxtHandle, token: &str, req: Req) -> 
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["zones"]) => {
             let name = query("name").unwrap_or_default();
+            if st.only.as_ref().is_some_and(|z| !z.contains(&name)) {
+                return ok(serde_json::json!([]));
+            }
             let at = match st.zones.iter().position(|z| *z == name) {
                 Some(at) => at,
                 None => {
@@ -685,6 +697,8 @@ struct OciState {
     metadata_unauthorized: u32,
     refuse_federation: bool,
     federations: u32,
+    /// When set, only these zones exist (`GET zones/<zone>` answers 404 for another).
+    zones: Option<Vec<String>>,
     /// Every request seen, as `METHOD target`.
     log: Vec<String>,
 }
@@ -880,6 +894,7 @@ impl FakeOci {
             metadata_unauthorized: 0,
             refuse_federation: false,
             federations: 0,
+            zones: None,
             log: Vec::new(),
         }));
         let cert_pem = leaf.pem();
@@ -937,6 +952,11 @@ impl FakeOci {
     /// Answer every refusal with a message echoing the request's `Authorization` header.
     pub fn set_echo_auth(&self, on: bool) {
         self.state.lock().unwrap().echo_auth = on;
+    }
+
+    /// Hold only `zones`: `GET zones/<zone>` answers 404 for any other.
+    pub fn set_zones(&self, zones: &[&str]) {
+        self.state.lock().unwrap().zones = Some(zones.iter().map(|z| z.to_string()).collect());
     }
 
     /// Put a TXT value at `fqdn` as if someone else made it, and publish it in the DNS too.
@@ -1091,6 +1111,18 @@ fn oci_handle(
         return deny(&st, 401, "NotAuthenticated", "token expired");
     }
     let segs: Vec<String> = rest.split('/').map(percent_decode).collect();
+    if let [zone] = segs.as_slice() {
+        if req.method != "GET" {
+            return oci_error(405, "MethodNotAllowed", "method");
+        }
+        if st.zones.as_ref().is_some_and(|z| !z.contains(zone)) {
+            return oci_error(404, "NotAuthorizedOrNotFound", "zone not found");
+        }
+        return Resp::json(
+            200,
+            serde_json::json!({"name": zone, "zoneType": "PRIMARY"}),
+        );
+    }
     let [_zone, records, fqdn] = segs.as_slice() else {
         return oci_error(404, "NotFound", "no route");
     };

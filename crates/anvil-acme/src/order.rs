@@ -1,4 +1,4 @@
-use crate::dns::{DnsProvider, DnsSolver, TxtCleanup, Zone};
+use crate::dns::{DnsProvider, DnsSolver, TxtCleanup, Zone, ZoneProvider};
 use crate::{Account, AcmeError, Challenge, Challenges, cert_info};
 use instant_acme::{
     AuthorizationStatus, CertificateIdentifier, ChallengeType, Identifier, NewOrder, OrderStatus,
@@ -125,11 +125,17 @@ async fn dns_providers(
         }
         let no_provider = || AcmeError::NoDnsProvider { name: name.clone() };
         let solver = dns.ok_or_else(no_provider)?;
-        let hit = solver
+        let hit = match solver
             .provider_for_name(&fqdn)
             .await
             .map_err(AcmeError::DnsDiscovery)?
-            .ok_or_else(no_provider)?;
+        {
+            ZoneProvider::Served(zone, provider) => (zone, provider),
+            ZoneProvider::NoProvider => return Err(no_provider()),
+            ZoneProvider::ZoneNotFound => {
+                return Err(AcmeError::ZoneNotFound { name: name.clone() });
+            }
+        };
         found.insert(fqdn, hit);
     }
     Ok(found)

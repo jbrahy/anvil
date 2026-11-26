@@ -2351,6 +2351,63 @@ mod dns01 {
         }
     }
 
+    /// Regression caught: a zone on a configured provider's nameservers but not in its
+    /// account counts as served, so each round spends an hourly token and a CA order on
+    /// DNS-01 that then fails at the record write (a production failure, toward
+    /// staging-first) before TLS-ALPN-01 is tried; or a wildcard there is ordered at the CA,
+    /// or fails without saying why (`zone_not_found`).
+    #[tokio::test]
+    async fn zone_outside_account_falls_through_free() {
+        use anvil_acme::dns::cloudflare::Cloudflare;
+        use common::fakeapis::FakeCloudflare;
+        let fake = Arc::new(FakeDns::start().await);
+        fake.set_ns("ns.cloudflare.com", &[]);
+        fake.add_nameserver("example.test", AMY).await;
+        let api = FakeCloudflare::start(&fake, "cf-token").await;
+        // The token's account holds another zone only.
+        api.set_zones(&["mine.test"]);
+        let cf = Cloudflare::new(
+            Zeroizing::new("cf-token".to_string()),
+            url::Url::parse(&api.endpoint()).unwrap(),
+        );
+        let resolver = Resolver::new(vec![fake.addr()], fake.port())
+            .with_query_timeout(std::time::Duration::from_millis(300));
+        let providers: Vec<Arc<dyn DnsProvider>> = vec![Arc::new(cf)];
+        let solver = Arc::new(DnsSolver::new(resolver, providers));
+        let rig = Rig::with_dns(|_| {}, FakeIssuer::new, |_| {}, Some(solver));
+        rig.sched.set_plan(vec![
+            cert("www.example.test", &["www.example.test"], &ALL),
+            cert(
+                "_wildcard.example.test",
+                &["*.example.test"],
+                &[Challenge::Dns01],
+            ),
+        ]);
+        rig.sched.run_once().await;
+
+        // In the same round: no DNS-01 order, one TLS-ALPN-01 order.
+        let calls = rig.issuer.calls_for("www.example.test");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].challenge, Challenge::TlsAlpn01);
+        assert!(rig.issuer.calls_for("*.example.test").is_empty());
+        assert!(
+            !api.requests().iter().any(|r| r.starts_with("POST")),
+            "{:?}",
+            api.requests()
+        );
+        let lines = rig.log.orders_for("www.example.test");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["result"], "issued");
+        let lines = rig.log.orders_for("_wildcard.example.test");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["result"], "failed");
+        assert_eq!(lines[0]["error"], "zone_not_found");
+        let (orders, failing) = state(&rig);
+        assert_eq!(orders, 1, "the DNS-01 attempts took hourly tokens");
+        assert_eq!(failing["_wildcard.example.test"]["prod_failures"], 0);
+        assert!(failing.get("www.example.test").is_none(), "{failing}");
+    }
+
     /// Regression caught: a wildcard (DNS-01 its only challenge) whose zone no provider
     /// serves, or whose zone cannot be found, is retried every tick without backoff, is
     /// silently never ordered, or is sent to the CA (spending an order) to fail there.
@@ -2478,6 +2535,170 @@ mod dns01 {
         assert_eq!(lines[1]["result"], "issued");
     }
 
+    /// Regression caught: every due name is probed at once (hundreds of NS walks and
+    /// address lookups in flight, the self-inflicted load that makes probes miss the tick's
+    /// deadline), or a probe still unanswered at the deadline is stored as a failed check, so
+    /// a correctly pointed name waits a day (logged as `address_mismatch`) instead of being
+    /// checked again on the next tick.
+    #[tokio::test]
+    async fn slow_probes_are_capped_and_retried_next_tick() {
+        let (fake, _provider, solver) = dns_rig().await;
+        let mine: IpAddr = "192.0.2.10".parse().unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("n{i:03}.example.test")).collect();
+        for n in &names {
+            fake.set_addrs(n, &[mine]);
+        }
+        // Every answer from the one nameserver host (recursive and authoritative) is slow.
+        let delay = std::time::Duration::from_millis(50);
+        fake.set_response_delay(AMY, delay);
+        let rig = Rig::with_dns(
+            |c| {
+                c.expect_addresses = vec![mine];
+                c.concurrent_orders = 1000;
+                c.orders_per_hour = 1000;
+                c.per_domain_per_week = 1000;
+            },
+            FakeIssuer::new,
+            |_| {},
+            Some(solver),
+        );
+        rig.sched
+            .set_probe_deadline(std::time::Duration::from_secs(1));
+        rig.sched.set_plan(names.iter().map(|n| req(n)).collect());
+        rig.sched.run_once().await;
+
+        // At most 16 probes at once: a probe takes at least one slow answer, so no more than
+        // 16 names can be first asked about within one delay of the first.
+        let seen = fake.seen();
+        let mut first: Vec<std::time::Instant> = names
+            .iter()
+            .filter_map(|n| seen.iter().filter(|q| q.name == *n).map(|q| q.at).min())
+            .collect();
+        first.sort();
+        let start = first[0];
+        let early = first
+            .iter()
+            .filter(|t| t.duration_since(start) < delay * 3 / 2)
+            .count();
+        assert!(early <= 16, "{early} probes started at once");
+        // The deadline cut the tick short: some names are not checked yet.
+        let ordered = names_ordered(&rig.issuer).len();
+        assert!(ordered < 200, "the deadline was never reached");
+
+        // The rest are checked on the next ticks, without the clock moving.
+        for _ in 0..30 {
+            if names_ordered(&rig.issuer).len() == 200 {
+                break;
+            }
+            rig.sched.run_once().await;
+        }
+        assert_eq!(names_ordered(&rig.issuer).len(), 200);
+        assert_eq!(rig.issuer.calls().len(), 200);
+        let skipped: Vec<_> = rig
+            .log
+            .lines()
+            .into_iter()
+            .filter(|l| l["result"] == "skipped")
+            .collect();
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    /// Regression caught: a DNS failure during the address check is treated as a mismatch
+    /// (the name waits a day and the log blames its DNS records), or is logged on every
+    /// retry, or the name is never ordered once the lookups work.
+    #[tokio::test]
+    async fn address_check_error_retries_after_five_minutes() {
+        let (fake, _provider, solver) = dns_rig().await;
+        let mine: IpAddr = "192.0.2.10".parse().unwrap();
+        fake.set_addrs("www.example.test", &[mine]);
+        // Authoritative answers without `aa`: every address lookup fails.
+        fake.set_aa(false);
+        let rig = Rig::with_dns(
+            |c| c.expect_addresses = vec![mine],
+            FakeIssuer::new,
+            |_| {},
+            Some(solver),
+        );
+        rig.sched.set_plan(vec![req("www.example.test")]);
+        rig.settle().await;
+
+        assert!(rig.issuer.calls().is_empty());
+        let lines = rig.log.orders_for("www.example.test");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["result"], "skipped");
+        assert_eq!(lines[0]["error"], "address_check_failed");
+        assert_eq!(ts(&lines[0]["next_attempt"]), t0() + Duration::minutes(5));
+        let (orders, failing) = state(&rig);
+        assert_eq!(orders, 0);
+        assert_eq!(failing, serde_json::json!({}));
+
+        let a_queries = || {
+            fake.seen()
+                .iter()
+                .filter(|q| {
+                    !q.recursion_desired && q.qtype == RecordType::A && q.name == "www.example.test"
+                })
+                .count()
+        };
+        let asked = a_queries();
+        rig.clock.advance(Duration::minutes(4));
+        rig.settle().await;
+        assert_eq!(a_queries(), asked, "rechecked before 5 minutes");
+        // Checked again at 5 minutes; still failing, and not logged again.
+        rig.clock.advance(Duration::minutes(1));
+        rig.settle().await;
+        assert!(a_queries() > asked, "not rechecked after 5 minutes");
+        assert_eq!(rig.log.orders_for("www.example.test").len(), 1);
+
+        fake.set_aa(true);
+        rig.clock.advance(Duration::minutes(5));
+        rig.settle().await;
+        assert_eq!(rig.issuer.calls_for("www.example.test").len(), 1);
+        let lines = rig.log.orders_for("www.example.test");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1]["result"], "issued");
+    }
+
+    /// Regression caught: names are probed while no order could start (the hourly cap is
+    /// spent), so DNS checks run for names that cannot be ordered this tick.
+    #[tokio::test]
+    async fn probes_wait_for_a_free_order() {
+        let (fake, _provider, solver) = dns_rig().await;
+        let mine: IpAddr = "192.0.2.10".parse().unwrap();
+        fake.set_addrs("a.example.test", &[mine]);
+        fake.set_addrs("b.example.test", &[mine]);
+        let rig = Rig::with_dns(
+            |c| {
+                c.expect_addresses = vec![mine];
+                c.orders_per_hour = 1;
+            },
+            FakeIssuer::new,
+            |_| {},
+            Some(solver),
+        );
+        rig.sched.set_plan(vec![req("a.example.test")]);
+        rig.settle().await;
+        assert_eq!(rig.issuer.calls_for("a.example.test").len(), 1);
+
+        let asked_b = || {
+            fake.seen()
+                .iter()
+                .filter(|q| q.name == "b.example.test")
+                .count()
+        };
+        rig.sched
+            .set_plan(vec![req("a.example.test"), req("b.example.test")]);
+        rig.clock.advance(Duration::minutes(1));
+        rig.settle().await;
+        assert_eq!(asked_b(), 0, "probed with the hourly cap spent");
+        assert!(rig.issuer.calls_for("b.example.test").is_empty());
+
+        rig.clock.advance(Duration::hours(1));
+        rig.settle().await;
+        assert!(asked_b() > 0);
+        assert_eq!(rig.issuer.calls_for("b.example.test").len(), 1);
+    }
+
     /// Regression caught: a stored certificate holding a wildcard is never renewed (as in
     /// 2a), a 2a certificate for an apex is not reordered with the wildcard the plan now
     /// puts beside it, or a certificate holding a wildcard falls through to TLS-ALPN-01
@@ -2597,6 +2818,9 @@ mod dns01 {
     impl DnsProvider for SlowRemove {
         fn kind(&self) -> ProviderKind {
             self.0.kind()
+        }
+        fn has_zone<'a>(&'a self, zone: &'a str) -> BoxFuture<'a, Result<bool, DnsError>> {
+            self.0.has_zone(zone)
         }
         fn add_txt<'a>(
             &'a self,
