@@ -15,8 +15,23 @@ use std::net::{IpAddr, Ipv6Addr};
 /// Longest string key kept as is; a longer value is replaced by its SHA-256.
 pub(crate) const MAX_KEY_BYTES: usize = 256;
 
-/// Fixed per-entry memory estimate used by `validate -v` (not a measurement).
-const ENTRY_BASE_BYTES: u64 = 128;
+/// Fixed per-entry memory estimate used by `validate -v`: a conservative upper
+/// estimate from `anvil_stick`'s layout (crates/anvil-stick/src/table.rs), not a
+/// measurement. The base covers what every entry costs whatever it stores:
+/// - a `Node` of 120 bytes (an `Arc<[u8]>` key pointer 16, an `Entry` of 80 that always
+///   carries the `req` and `err` windows, `conn` and the `gpc` box pointer, the LRU links
+///   16, a flag and padding), in a `Vec` that grows by doubling, so up to 240;
+/// - the shard's hash map slot (`Arc<[u8]>` 16 + index 8 + a control byte), at most
+///   about 57 bytes once the 7/8 load factor and power-of-two growth are counted;
+/// - the free list, up to 16 bytes.
+///
+/// That sum (about 313) is rounded up to 320. The key is stored once, as an `Arc<[u8]>` shared by the map and the
+/// node, so it adds its bytes plus the `Arc` header. Counters are added on top: the
+/// `req`/`err` windows are already in the base (counting them again is slack), and `gpc`
+/// windows are a separate allocation.
+const ENTRY_BASE_BYTES: u64 = 320;
+/// The `Arc` header (strong and weak counts) in front of each stored key.
+const KEY_HEADER_BYTES: u64 = 16;
 const WINDOW_BYTES: u64 = 24;
 const CONN_BYTES: u64 = 8;
 
@@ -226,12 +241,14 @@ impl StickSpec {
         })
     }
 
-    /// Worst-case memory of the table from a fixed per-entry estimate.
+    /// Estimated memory of the full table from a fixed, conservative per-entry figure
+    /// (see `ENTRY_BASE_BYTES`); an estimate, not a measurement.
     pub fn estimated_bytes(&self) -> u64 {
-        let key = match self.key {
-            KeyKind::SrcIp => 16,
-            _ => MAX_KEY_BYTES as u64,
-        };
+        let key = KEY_HEADER_BYTES
+            + match self.key {
+                KeyKind::SrcIp => 16,
+                _ => MAX_KEY_BYTES as u64,
+            };
         let counters: u64 = self
             .table
             .counters

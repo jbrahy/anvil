@@ -619,9 +619,9 @@ fn validate_prints_table_memory() {
         .assert()
         .success();
     let verbose = String::from_utf8(verbose.get_output().stdout.clone()).unwrap();
-    // 1000 entries of (128 base + 16 key + 24 rate + 8 conn) bytes.
+    // 1000 entries of (320 base + 16 key header + 16 key + 24 rate + 8 conn) bytes.
     assert!(
-        verbose.contains("table per_ip: up to 1000 entries, about 176000 bytes\n"),
+        verbose.contains("table per_ip: up to 1000 entries, about 384000 bytes\n"),
         "{verbose}"
     );
 }

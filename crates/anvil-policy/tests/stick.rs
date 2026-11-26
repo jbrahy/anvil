@@ -775,13 +775,18 @@ fn explain_never_applies_tracks_and_counts_nothing() {
 }
 
 #[test]
-fn estimated_bytes_is_fixed_per_entry() {
+fn estimated_bytes_is_a_conservative_fixed_per_entry_figure() {
     let p = compile("", "");
     let a = &p.stick_tables()["per_ip"];
     let b = &p.stick_tables()["by_key"];
-    assert!(a.estimated_bytes() > 0);
-    // by_key keys can be 256 bytes, so an entry costs more than a 16-byte IP key's.
-    assert!(b.estimated_bytes() / 100 > 256);
+    // per_ip: 1000 x (320 base + 16 key header + 16 key + 24 req + 24 err + 8 conn
+    // + 3 x 24 gpc). Regression caught: the old 128-byte base underestimated real use
+    // (about 246 allocator bytes per entry measured at 100k entries for one rate counter
+    // and a 4-byte key), so the figure must stay above that.
+    assert_eq!(a.estimated_bytes(), 1000 * 480);
+    assert!(a.estimated_bytes() / 1000 > 246);
+    // by_key keys can be 256 bytes: 100 x (320 + 16 + 256 + 24 req + 24 gpc).
+    assert_eq!(b.estimated_bytes(), 100 * 640);
 }
 
 #[test]
@@ -807,6 +812,35 @@ then = [{ deny = 403 }]
     let d = req().eval_with(&p, &c);
     assert!(denied(&d));
     assert!(d.limited.is_none());
+}
+
+#[test]
+fn limited_is_the_last_rate_match_even_in_an_earlier_non_terminal_rule() {
+    // Pins today's behaviour (spec 4.7: `limited` is "the last rate match before the
+    // terminal action"): a rate hit in an earlier rule that only raises a gpc still
+    // labels a later, unrelated deny. Regression caught: clearing `limited` when a
+    // non-terminal rule finishes (or keeping only a rate match in the terminal rule)
+    // makes `limited` None here. Break-and-prove: remove `w.limit = last_hit;` in
+    // eval.rs `walk` and this test fails.
+    let p = compile(
+        "",
+        r#"
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }
+then = [{ inc_gpc = { table = "per_ip", index = 0 } }]
+[[listeners.rules]]
+then = [{ deny = 403 }]
+"#,
+    );
+    let c = Fixed {
+        value: 9,
+        held: false,
+    };
+    let d = req().eval_with(&p, &c);
+    assert!(denied(&d));
+    let l = d.limited.expect("limited is set by the earlier rate match");
+    assert_eq!(l.table, "per_ip");
+    assert_eq!(l.counter_label, "http_req_rate");
 }
 
 #[test]

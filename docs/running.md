@@ -777,7 +777,7 @@ previous bucket weighted by the part of it still inside the window, rounded down
 
 `anvil explain` and `anvil validate` read tables the same way but never create, raise or touch an entry.
 `validate` rejects an unknown table, a counter the table does not store, and a `gpc` index out of range.
-`anvil validate -v` also prints each table's worst-case memory; the plain `ok:` line is unchanged.
+`anvil validate -v` also prints an estimate of each table's memory; the plain `ok:` line is unchanged.
 
 ### Counting rules
 
@@ -796,11 +796,14 @@ previous bucket weighted by the part of it still inside the window, rounded down
 The hold starts after the request head is read; the body is not read. On HTTP/1 the connection is closed
 after the answer. On HTTP/2 one stream is held and the connection stays open. `idle_timeout` and
 `body_timeout` do not apply during the hold. If the client leaves, the hold ends and the log line says
-`tarpit` with term `client_abort`.
+`tarpit` with term `client_abort`. On HTTP/1 a client that half-closes its sending side (a TCP FIN) during
+the hold counts as gone: it gets no answer, even if it is still reading.
 
 At most `[global.limits] max_tarpit` requests are held at once (default 1024, at most 100000). Past that, a request is
-answered at once without holding, and with `max_tarpit = 0` every tarpit answers at once. On shutdown held
-requests are answered at once, and `run` waits at most about a second for those answers.
+answered at once without holding, and with `max_tarpit = 0` every tarpit answers at once. The cap is global,
+with no per-client share: one client can fill it, after which other tarpitted requests are answered at once
+(it fails safe to an immediate answer, never to a queue). On shutdown held requests are answered at once,
+and `run` waits at most about a second for those answers.
 
 ### Memory and eviction
 
@@ -811,9 +814,11 @@ connection (`conn_cur` above 0) are never evicted: if a shard is full of them, a
 it is not tracked until one closes, and a `rate` matcher on it reads false (that key is not limited). Size
 tables well above your expected concurrent connections. For `src_ip` keys, evicting someone
 means sending from many addresses, one per /64 for IPv6. Memory is bounded: `size` entries at most, and
-`anvil validate -v` prints each table's worst case, a fixed per-entry estimate rather than a measurement
-(header and var keys are costed at 256 bytes), for example `table per_ip: up to 100000 entries, about
-16800000 bytes` for one request-rate counter.
+`anvil validate -v` prints an estimate for each full table, a fixed per-entry figure rather than a
+measurement. The figure is meant to be conservative: a 320-byte base per entry (bookkeeping, both rate windows,
+and room for the table's storage growing in doubling steps), plus the key and its 16-byte header (header and
+var keys are costed at 256 bytes), plus the counters. For example `table per_ip: up to 100000 entries, about
+37600000 bytes` for one request-rate counter; real use is usually lower.
 
 ### Reload
 
@@ -826,7 +831,9 @@ dropped, and a new one starts empty. A request already in flight keeps the table
 
 The access log has a `limited` key: null, or `"<table>.<counter>"` (for example `per_ip.http_req_rate` or
 `by_key.gpc[0]`) for a `deny` or `tarpit` reached through a `rate` match (the last `rate` match before the
-terminal action). The log carries table and counter names only, never a key. A tarpit answer has outcome
+terminal action). That match need not be in the rule that denies: a `rate` match in an earlier rule that went
+on (for example one that only ran `inc_gpc`) still labels a later, unrelated `deny` or `tarpit`. The log
+carries table and counter names only, never a key. A tarpit answer has outcome
 `tarpit`.
 
 ```json
