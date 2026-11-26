@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01 and TLS-ALPN-01 (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). DNS-01 and wildcard certificates, static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -634,7 +634,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
-- DNS-01 and wildcard certificates (plan 2b). HTTP-01 and TLS-ALPN-01 issuance is implemented but has not been run against a real CA.
+- On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
 - Stick-table rate limiting, Prometheus metrics, and an admin API.
 - WebSocket or generic HTTP upgrade tunneling.

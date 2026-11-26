@@ -109,8 +109,8 @@ With an `[acme]` section anvil orders, installs and renews its own certificates 
 `[tls] cert_dir`, as before (see "Shadow-run mode" below). A local walkthrough against Pebble is
 in [`acme-demo.md`](acme-demo.md).
 
-Plan 2a covers names that can be proven over HTTP: HTTP-01 and TLS-ALPN-01. Wildcards and DNS-01
-are plan 2b (see "What plan 2b adds").
+Names are proven over TLS-ALPN-01, HTTP-01 or DNS-01. Wildcards need DNS-01, which needs a DNS
+provider section (`[acme.dns.<label>]`, see "DNS-01 and wildcards").
 
 ### Which names get certificates
 
@@ -123,11 +123,13 @@ listener's own rules:
 | `host = "shop.example.com"` | that name |
 | `host = "@list"` | every name in the list file |
 | `host = { map = "m" }` | every key of the map file |
-| `host = { suffix = ".example.com" }` | `*.example.com`; needs DNS-01, so it is reported as "cannot be issued" in 2a. It covers one label only. |
+| `host = { suffix = ".example.com" }` | `*.example.com`; needs DNS-01. It covers one label only. Without any `[acme.dns]` provider it is reported as "cannot be issued" (`needs DNS-01: no [acme.dns] provider`). |
 
-A suffix without a leading dot (`suffix = "example.com"`) also names the apex, so it reports both
-`example.com` and `*.example.com` as needing DNS-01 (unless `example.com` is also an exact name,
-which is issued). A map whose keys are suffixes reports a wildcard per key under the same rules.
+A suffix without a leading dot (`suffix = "example.com"`) also names the apex, so it plans both
+`example.com` and `*.example.com`. A map whose keys are suffixes plans a wildcard per key under the
+same rules. Whenever a base name and its wildcard are both in the set (from one suffix, or from an
+exact name plus a suffix), they share one certificate, stored under the base name's directory (see
+"DNS-01 and wildcards").
 
 What does not count:
 
@@ -145,8 +147,9 @@ What does not count:
 - With no usable challenge (see below) every exact name is reported as "no listener on http_port
   or tls_port".
 
-Each name gets its own certificate, so one failing name never blocks the others. The store
-directory is named for the name (a `*.` would be written `_wildcard.`). `anvil validate` prints a
+Each name gets its own certificate, so one failing name never blocks the others, except that a base
+name and its wildcard share one. The store directory is named for the name (a wildcard alone is
+written `_wildcard.example.com`; a base name with its wildcard uses the base name, `example.com`). `anvil validate` prints a
 `certificates: N names in M certificates, K cannot be issued` line when `[acme]` is present, and
 `anvil validate -v` lists each name with its challenges or its reason. `anvil explain` prints
 `certificate:` with the store directory (`managed`), `(served from store)` or `none`.
@@ -156,7 +159,7 @@ directory is named for the name (a `*.` would be written `_wildcard.`). `anvil v
 - when `ca` is Let's Encrypt (production or staging, by keyword or URL) and a planned name's
   suffix is not in the Public Suffix List (`.internal`, `.lan`, `.local`, `.test` and the like):
   Let's Encrypt refuses such names;
-- with `-v`, for each managed certificate in the store holding a name anvil cannot renew in 2a
+- with `-v`, for each managed certificate in the store holding a name anvil cannot renew
   (see "Certificates anvil cannot renew" below). It only reads the store.
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
@@ -168,10 +171,18 @@ directory to stop serving it.
 
 Per certificate, in this order, skipping any that does not apply:
 
+0. **DNS-01**, when at least one `[acme.dns.<label>]` section exists (see "DNS-01 and wildcards").
+   It is the only challenge for a certificate holding a wildcard.
 1. **TLS-ALPN-01**, when a `tls = "auto"` listener binds `[acme] tls_port` (443 by default).
 2. **HTTP-01**, when a cleartext listener binds `[acme] http_port` (80 by default). Anvil answers
    `GET` and `HEAD` of `/.well-known/acme-challenge/<token>` itself, before any rule, but only for
    a token it has pending. Any other request takes the normal route. Tokens are never logged.
+
+`anvil validate` stays offline, so it lists DNS-01 first for every name whenever any `[acme.dns]`
+section exists. The decision is made again at order time: when no configured provider serves the
+name's zone, DNS-01 is skipped with no order, no failure and no CA budget, and the name goes on to
+TLS-ALPN-01 and HTTP-01 in the same round. A certificate with no other challenge (a wildcard, or a
+base name sharing its certificate) cannot skip: see "DNS-01 and wildcards".
 
 When no challenge applies, the name is reported as "cannot be issued" and the rest proceed.
 
@@ -198,6 +209,10 @@ All fields are checked by `anvil validate` and `anvil run`. Unknown fields are a
 | `concurrent_orders` | `4` | 1 to 64. |
 | `per_domain_per_week` | `40` | 1 to 1000. Per registered domain (Public Suffix List). |
 | `alert_days` | `14` | A `cert_expiring` line is logged for a certificate this close to expiry. No bound is checked. |
+| `expect_addresses` | none | IPv4 and IPv6 addresses. When set, the address check runs (see "The address check"). |
+| `dns_resolvers` | the `nameserver` lines of `/etc/resolv.conf`, port 53 | `ip:port` list (IPv6 as `[::1]:53`). Used to find a zone's nameservers and to resolve their host names. |
+| `nameserver_port` | `53` | 1 to 65535. The port authoritative nameservers are queried on. For tests; leave it at 53. |
+| `dns.<label>` | none | A DNS provider section, any label, at most one per provider (see "DNS-01 and wildcards"). |
 
 The ports are for deployments behind port forwarding and for tests: they say which of anvil's
 own listener ports the CA reaches. They do not open a port.
@@ -278,16 +293,23 @@ routes; with none left it stops.
 
 #### Certificates anvil cannot renew
 
-A stored certificate can hold a name the routes still serve but 2a cannot issue: a wildcard
-(`*.example.com`, routed by a suffix matcher), or a name routed only by a suffix matcher. Renewing
-without that name would silently drop it, so anvil does not renew such a certificate at all. From
+A wildcard (`*.example.com`, routed by a suffix matcher) is renewed whenever a configured
+`[acme.dns]` provider serves its zone. With no `[acme.dns]` section at all, a stored certificate
+that holds a wildcard, or a name with no possible challenge (an IP address), cannot be renewed:
+renewing without that name would silently drop it, so anvil does not renew such a certificate. From
 its renewal point on, a `cannot_renew` line says so once a day (see "Log lines"), and the usual
-expiry alerts follow. Renew it outside anvil (for example keep certbot renewing that lineage, then
-stop anvil, re-run `anvil import certbot` and start anvil again after each certbot renewal, so anvil
-serves the new copy) or wait for DNS-01 in plan 2b. Until then, the other names on such a
-certificate are not issued separately either, so when it expires they stop being served. `anvil import certbot` and `anvil validate -v` warn about such
-certificates. A wildcard whose suffix route is gone has left the routes, and the certificate is
-renewed without it.
+expiry alerts follow. Add a provider section for the zone, or renew the certificate outside anvil
+(see "Importing from certbot"). A wildcard whose suffix route is gone has left the routes, and the
+certificate is renewed without it.
+
+Once such a certificate has expired, it no longer holds back its other names: they
+are ordered on their own, without the stuck names. While it is unexpired and loads, the other names
+on it wait, so they keep being served from it. A certificate that is unexpired but does not load
+(for example a key file readable by others) stays whole, because fixing the file fixes it.
+
+A wildcard that has a provider configured, but whose zone no configured provider serves, is not a
+`cannot_renew` case: its order fails with `no_dns_provider` and backs off (see "DNS-01 and
+wildcards").
 
 `scheduler-state.json` holds the last hour's order times and each failing certificate. A missing
 file is a first start. A corrupt, unreadable or open-mode (group or other can access) file may have
@@ -306,11 +328,13 @@ One `acme_order` line per order outcome, with exactly these keys:
 ```
 
 - `cert` is the store directory name; `names` the order's names.
-- `challenge` is `tls-alpn-01` or `http-01`; `ca` is `production` or `staging`.
+- `challenge` is `tls-alpn-01`, `http-01` or `dns-01`; `ca` is `production` or `staging`.
 - `result` is `issued`, `failed` or `skipped`. A fall-through to the next challenge is a `failed`
   line with `next_attempt` set to now. `skipped` means the per-domain cap held the name back.
 - `error` is the CA's problem type (for example `urn:ietf:params:acme:error:rateLimited`), or null
-  when there is none (a connection failure, for one).
+  when there is none (a connection failure, for one). DNS-01 failures before the CA is asked to
+  validate use anvil's own values: `no_dns_provider`, `dns_discovery`, `dns_provider` and
+  `dns_propagation`. The address check uses `address_mismatch`.
 - `next_attempt` is RFC 3339, or null after success or when given up.
 
 Other lines:
@@ -322,6 +346,9 @@ Other lines:
 - `cannot_renew`: `ts`, `cert`, `names` (the stored names), `reason` (each name that cannot be
   issued, with why, `; `-separated), `not_after`; once per day for a certificate past its renewal
   point that anvil will not renew (see "Certificates anvil cannot renew").
+- `dns_cleanup_failed`: `event`, `provider` (`cloudflare`, `route53` or `oci`) and `name` (the
+  `_acme-challenge` record); a TXT record anvil published could not be removed. Remove it by hand
+  (see "TXT records left behind"). The value is never logged.
 - `acme_given_up`: see above.
 
 Which alerts were already sent is held in memory only: after a restart each one is sent again at
@@ -361,13 +388,24 @@ cannot renew (below).
   or whose store certificate expires later, is skipped too, so the import is safe to run again.
 - Imported certificates are renewed like any other, by their set of names (minus names that left
   the routes). A lineage holding a wildcard is imported with a `warning:` line: anvil serves it
-  but cannot renew it until DNS-01 (see "Certificates anvil cannot renew"), so leave certbot
-  renewing it.
+  but renews it only when an `[acme.dns]` provider serves its zone (see "Certificates anvil cannot
+  renew"); without one, leave certbot renewing it.
 - The account (`accounts/` and the `server` and `account` of `renewal/<lineage>.conf`) is imported
   only when its key is ECDSA P-256. certbot's default RSA account keys cannot be used: anvil
   registers a new account and the report says so. An account the store already has for that CA is
   kept.
 - The certbot directory is only read, never written.
+
+Importing again after anvil has issued into the same store (read from the import code, not run
+against a real CA): a lineage is imported under certbot's lineage name, so it only touches the
+directory of that name. If the store already holds the same leaf, or a certificate that expires
+later (anvil's own renewal), the lineage is skipped with a reason and the store is left as it was.
+A lineage whose certificate expires later than the stored one replaces it, and its `meta.toml` is
+rewritten fresh (no failure history; anvil renews it by its names as usual). When certbot's lineage
+name differs from anvil's directory (anvil keeps a wildcard with its apex in `example.com`, or a
+lone wildcard in `_wildcard.example.com`), both directories exist and the one with the latest
+expiry is served. So re-importing is safe, but with a DNS provider configured it is no longer needed
+for wildcards: let anvil renew them and turn certbot off for that lineage.
 
 ### Shadow-run mode
 
@@ -376,13 +414,133 @@ certbot (or another client) on a copy of production: `tls = "auto"` serves the c
 `[tls] cert_dir`, and `anvil validate` prints no `certificates:` line. Add `[acme]` when ready to
 cut over; `anvil import certbot` brings the existing certificates.
 
-### What plan 2b adds
+### DNS-01 and wildcards
 
-DNS-01 with provider support for Cloudflare, Route53 and OCI; wildcard certificates and suffix
-maps (today reported as "needs DNS-01 (plan 2b)"); the optional `expect_addresses` check that
-skips names not yet pointed at anvil; and on-demand TLS is later still. Until a manual Let's
-Encrypt staging run (one domain per challenge type) has been done, treat 2a as tested only against
-Pebble.
+DNS-01 proves a name by publishing a TXT record at `_acme-challenge.<name>`. It is the only way to
+get a wildcard. Anvil does it through a provider's API: Cloudflare, Route53 or OCI.
+
+#### How a provider is picked
+
+For a name, anvil asks the recursive resolvers (`dns_resolvers`) for the NS records of the zone
+that holds it, walking up from `_acme-challenge.<name>`. Only NS answers count. It then picks the
+provider from the nameserver host names (lowercased, trailing dot removed):
+
+| Nameserver host | Provider |
+|---|---|
+| a label starting `awsdns-` | Route53 |
+| ends `.ns.cloudflare.com` | Cloudflare |
+| ends `.dns.oraclecloud.net` or `.dns.oraclecloud.com` | OCI |
+
+All the zone's nameserver hosts must agree. A mixed or unknown set has no provider. The provider
+must also have a section in `[acme.dns]`. The zone answer is cached for an hour.
+
+#### `[acme.dns.<label>]`
+
+The label is any name. At most one section per provider. Unknown fields are an error.
+
+| Field | Cloudflare | Route53 | OCI |
+|---|---|---|---|
+| `provider` | `"cloudflare"` | `"route53"` | `"oci"` |
+| `credentials_file` | required | required | forbidden (instance principal) |
+| `endpoint` | `https://api.cloudflare.com/client/v4` | `https://route53.amazonaws.com` | `https://dns.<region>.oraclecloud.com` |
+| `compartment` | forbidden | forbidden | optional compartment OCID |
+| `metadata_endpoint` | forbidden | forbidden | `http://169.254.169.254/opc/v2` (for tests) |
+| `auth_endpoint` | forbidden | forbidden | `https://auth.<region>.oraclecloud.com` (for tests) |
+
+`endpoint` is for tests and private gateways; HTTPS is required except for a loopback host.
+Provider HTTPS trusts the system roots.
+
+Credentials files must be owner-only (`chmod 600`: no group or other bits; a symlink counts by its
+target). Anything else is a config error at start and on reload; the error names the file, never its
+content. The files are read at start and on reload, so a reload picks up a rotated credential. A
+reload whose credentials fail keeps the old config and providers.
+
+- **Cloudflare.** The file holds one line: an API token. Give it Zone Read and DNS Edit on the zone.
+- **Route53.** The file has two lines:
+
+  ```
+  access_key_id <id>
+  secret_access_key <secret>
+  ```
+
+  Allow `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets` and
+  `route53:ChangeResourceRecordSets` on the hosted zone. Requests are signed with SigV4 in
+  `us-east-1`. Session tokens are not supported.
+- **OCI.** Instance principal only, so there is no credentials file. Put the instance in a dynamic
+  group and allow it to `manage dns-records` in the zone's compartment. Anvil reads the region and
+  the instance certificate from the metadata service and exchanges them for a security token,
+  refreshed at half its lifetime. Set `compartment` when the zone is not in the instance's own
+  compartment. API-key auth is not supported.
+
+```toml
+[acme.dns.cf]
+provider = "cloudflare"
+credentials_file = "/etc/anvil/cloudflare.token"
+
+[acme.dns.aws]
+provider = "route53"
+credentials_file = "/etc/anvil/route53.keys"
+
+[acme.dns.oci]
+provider = "oci"
+compartment = "ocid1.compartment.oc1..example"
+```
+
+#### Wildcards and the apex
+
+A suffix matcher plans `*.<base>`, proven with DNS-01 only. A wildcard covers one label. When the
+base name is in the set as well (a suffix without a leading dot, or an exact name beside the
+suffix), the two share one certificate stored in the base name's directory, and both TXT values are
+published at the same time at `_acme-challenge.<base>`. A 2a certificate already in `example.com`
+is reordered in place with the wildcard added; that order counts as a new issuance for the
+domain's weekly cap. A wildcard alone is stored as `_wildcard.<base>`.
+
+An apex that shares a certificate with its wildcard is therefore DNS-01 only. When no configured
+provider serves the zone, the whole certificate fails with `no_dns_provider` and backs off, and the
+apex is not issued separately over HTTP-01 or TLS-ALPN-01. Sharing happens whenever the base
+name and its wildcard are both planned, however they got there, so the only way to keep the apex on
+HTTP-01 or TLS-ALPN-01 is to not plan the wildcard.
+
+With no `[acme.dns]` section at all, a wildcard is "cannot be issued" and
+`anvil validate` says why. With a provider configured but a zone none of them serves, a wildcard
+fails with `no_dns_provider` (or `dns_discovery` when the zone cannot be found) and backs off; no
+CA order is placed.
+
+#### What happens in an order
+
+1. The TXT record is published, TTL 60 seconds.
+2. Anvil asks every authoritative nameserver of the zone, directly, with recursion off, until each
+   nameserver host returns the value from at least one of its addresses. Only answers with the `aa`
+   flag count. It polls every 5 seconds and gives up after 10 minutes (`dns_propagation`, naming
+   the hosts that did not serve it). Each query times out after 3 seconds, with up to 2 retries.
+   An unreachable IPv6 address on a host that answers over IPv4 does not hold up the order.
+3. Only then is the CA told to validate. Answering earlier would burn a failed authorization.
+4. The record is removed after the order succeeds or fails, and when the order is cancelled (a
+   shutdown waits up to 10 seconds for removals). Only the value anvil wrote is removed; another
+   value at the same name stays. Route53 reads, merges and writes whole record sets, one order at
+   a time per name.
+
+#### TXT records left behind
+
+Cleanup runs in the background, so a failed removal (`dns_cleanup_failed`) or a crash or kill during an
+order can leave a TXT record at `_acme-challenge.<name>`. Anvil does not clean those up at start.
+They are harmless to issuance (any number of values may sit at the name) but untidy: delete them at
+the provider.
+
+#### The address check
+
+With `expect_addresses` set, every name is resolved before its order, from its authoritative
+nameservers (A and AAAA, following up to 8 CNAMEs across zones). The name passes when any resolved
+address is in the list. A name that fails is logged once as an `acme_order` line with `result`
+`"skipped"` and `error` `"address_mismatch"`, places no order, costs no CA budget and is not
+counted as a failure; it is checked again after 24 hours. A DNS error during the check counts as a
+mismatch for that attempt. A passed check is reused for an hour. Wildcards are not checked (they
+have no single address); the apex on a shared certificate is.
+
+A first manual run against the staging CA, one name per challenge type and one wildcard per
+provider, is in [`acme-staging-run.md`](acme-staging-run.md). Until it has been done, treat issuance
+as tested only against Pebble and a fake DNS server on loopback. On-demand TLS, External Account
+Binding and API-key auth for OCI are not built (see the follow-ups doc).
 
 ## Upstreams
 
