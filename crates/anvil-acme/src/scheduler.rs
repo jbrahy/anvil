@@ -21,7 +21,8 @@
 //! minus the names that left the routes; with none left it is not renewed. When the plan
 //! puts more names in its directory (a wildcard beside its apex), it is ordered again at
 //! once with them. When a name it keeps has no possible challenge (a wildcard with no
-//! `[acme.dns]` provider, an IP address) it is not renewed at all while it is served, so it
+//! `[acme.dns]` provider, a name two or more labels under a suffix whose wildcard covers one
+//! label only, an IP address) it is not renewed at all while it is served, so it
 //! never loses that name: from its renewal point a `cannot_renew` line says so once a day.
 //! Once it has expired, its other names are ordered without it. Expiry
 //! alerts cover every managed certificate. No two orders sharing a name ever run at once.

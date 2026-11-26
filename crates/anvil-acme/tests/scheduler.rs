@@ -2603,6 +2603,35 @@ mod dns01 {
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
+    /// Regression caught: a zone probe still unanswered at the tick's deadline is stored as a
+    /// discovery failure, so a wildcard (DNS-01 its only challenge) fails a round and backs
+    /// off because the probe was slow, instead of being probed again next tick.
+    #[tokio::test]
+    async fn slow_zone_probe_is_not_a_failure() {
+        let (fake, _provider, solver) = dns_rig().await;
+        fake.set_response_delay(AMY, std::time::Duration::from_millis(500));
+        let rig = Rig::with_dns(|_| {}, FakeIssuer::new, |_| {}, Some(solver));
+        rig.sched
+            .set_probe_deadline(std::time::Duration::from_millis(200));
+        rig.sched.set_plan(vec![cert(
+            "_wildcard.example.test",
+            &["*.example.test"],
+            &[Challenge::Dns01],
+        )]);
+        rig.sched.run_once().await;
+        assert!(rig.issuer.calls().is_empty());
+        let lines = rig.log.orders_for("_wildcard.example.test");
+        assert!(lines.is_empty(), "{lines:?}");
+        let (_, failing) = state(&rig);
+        assert_eq!(failing, serde_json::json!({}));
+
+        fake.set_response_delay(AMY, std::time::Duration::ZERO);
+        rig.sched.run_once().await;
+        let calls = rig.issuer.calls_for("*.example.test");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].challenge, Challenge::Dns01);
+    }
+
     /// Regression caught: a DNS failure during the address check is treated as a mismatch
     /// (the name waits a day and the log blames its DNS records), or is logged on every
     /// retry, or the name is never ordered once the lookups work.
