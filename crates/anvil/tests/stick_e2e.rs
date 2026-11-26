@@ -111,16 +111,20 @@ async fn limit_denies_after_threshold() {
     assert_eq!(r.header("retry-after").as_deref(), Some("60"));
     let lines = anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4);
-    for l in &lines[..3] {
+    // Lines are recorded after the answer is written, so their order is not the
+    // request order: select by content.
+    let proxied: Vec<_> = lines.iter().filter(|l| l["outcome"] == "proxy").collect();
+    assert_eq!(proxied.len(), 3);
+    for l in proxied {
         assert!(
             l["limited"].is_null(),
             "limited is set on a request no limit answered"
         );
-        assert_eq!(l["outcome"], "proxy");
     }
-    assert_eq!(lines[3]["limited"], "per_ip.http_req_rate");
-    assert_eq!(lines[3]["outcome"], "deny");
-    assert_eq!(lines[3]["status"], 429);
+    let denied: Vec<_> = lines.iter().filter(|l| l["outcome"] == "deny").collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["limited"], "per_ip.http_req_rate");
+    assert_eq!(denied[0]["status"], 429);
 }
 
 /// Regression caught: the immediate tarpit answer is logged as a deny, or loses
@@ -144,8 +148,10 @@ async fn tarpit_answers_at_once_and_logs_tarpit() {
     assert_eq!(r.status, 429);
     assert_eq!(r.header("retry-after").as_deref(), Some("60"));
     let lines = anvil.log.lines(2).await;
-    assert_eq!(lines[1]["outcome"], "tarpit");
-    assert_eq!(lines[1]["limited"], "per_ip.http_req_rate");
+    // Select by content: the two lines can be recorded in either order.
+    let tarpits: Vec<_> = lines.iter().filter(|l| l["outcome"] == "tarpit").collect();
+    assert_eq!(tarpits.len(), 1);
+    assert_eq!(tarpits[0]["limited"], "per_ip.http_req_rate");
 }
 
 /// Regression caught: an exempt client is tracked and limited anyway.
@@ -263,12 +269,9 @@ async fn own_429_not_an_error() {
         let r = anvil.roundtrip(&get("/", "")).await;
         assert_eq!(r.status, 429, "limited request {}", i + 1);
     }
-    assert_eq!(
-        anvil
-            .reload
-            .stick_read_for_tests("per_ip", &loopback(), Counter::ErrRate),
-        0
-    );
+    // Errors are counted just after the head is written: let a wrong count land.
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(read_err(&anvil), 0);
 }
 
 /// Regression caught: upstream 5xx answers are not counted, so an error limit never
@@ -282,19 +285,25 @@ async fn upstream_5xx_counts_as_error() {
         let r = anvil.roundtrip(&get("/boom", "")).await;
         assert_eq!(r.status, 500, "request {}", i + 1);
     }
-    assert_eq!(
-        anvil
-            .reload
-            .stick_read_for_tests("per_ip", &loopback(), Counter::ErrRate),
-        3
+    // The count lands just after the client sees the answer: wait for it.
+    assert!(
+        within(WAIT, || read_err(&anvil) == 3).await,
+        "errors not counted"
     );
     let r = anvil.roundtrip(&get("/", "")).await;
     assert_eq!(r.status, 429);
     let lines = anvil.log.lines(4).await;
-    assert_eq!(lines[3]["limited"], "per_ip.http_err_rate");
+    let limited = lines
+        .iter()
+        .filter(|l| l["limited"] == "per_ip.http_err_rate")
+        .count();
+    assert_eq!(limited, 1);
 }
 
 /// Waits until `f` holds, at most `d`.
+/// Time for a wrong late count to land before a "stays zero" assertion.
+const SETTLE: Duration = Duration::from_millis(100);
+
 async fn within(d: Duration, mut f: impl FnMut() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + d;
     while tokio::time::Instant::now() < deadline {
@@ -356,6 +365,7 @@ async fn client_gone_before_answer_counts_nothing() {
             .stick_read_for_tests("per_ip", &loopback(), Counter::ReqRate),
         1
     );
+    tokio::time::sleep(SETTLE).await;
     assert_eq!(read_err(&anvil), 0);
 }
 
@@ -373,6 +383,12 @@ async fn plain_deny_counts_as_error() {
         assert_eq!(anvil.roundtrip(&get("/nope", "")).await.status, 403);
     }
     assert_eq!(anvil.roundtrip(&get("/", "")).await.status, 200);
+    assert!(
+        within(WAIT, || read_err(&anvil) == 2).await,
+        "plain denies not counted as errors"
+    );
+    // The 200 must not add one.
+    tokio::time::sleep(SETTLE).await;
     assert_eq!(read_err(&anvil), 2);
 }
 
@@ -403,6 +419,7 @@ expire = "1m"
     // The connection is still open.
     assert_eq!(read(Counter::Gpc(0)), 2);
     assert_eq!(read(Counter::ConnCur), 0, "inc_gpc opened conn_cur");
+    tokio::time::sleep(SETTLE).await;
     assert_eq!(read(Counter::ErrRate), 0, "inc_gpc counted an error");
 }
 
@@ -478,14 +495,21 @@ async fn h2_errors_limit_and_log() {
     for i in 0..3 {
         assert_eq!(h2_req(&send, "/boom").await.0, 500, "request {}", i + 1);
     }
-    assert_eq!(read_err(&anvil), 3);
+    assert!(
+        within(WAIT, || read_err(&anvil) == 3).await,
+        "errors not counted"
+    );
     let (status, retry) = h2_req(&send, "/").await;
     assert_eq!(status, 429);
     assert_eq!(retry.as_deref(), Some("60"));
     let lines = anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[3]["proto"], "h2");
-    assert_eq!(lines[3]["limited"], "per_ip.http_err_rate");
+    let limited: Vec<_> = lines
+        .iter()
+        .filter(|l| l["limited"] == "per_ip.http_err_rate")
+        .collect();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0]["proto"], "h2");
 }
 
 /// Regression caught: `conn_cur` raised once per request or per stream (an h2 client
@@ -733,9 +757,14 @@ then = [{ deny = 429 }]
             "a header key is in the access log"
         );
     }
+    // Log lines are recorded after each answer is written, so a closed
+    // connection's line can land after the next request's line: compare
+    // the labels and outcomes without relying on their order.
+    seen.sort();
     assert_eq!(
         seen,
-        ["per_ip.http_req_rate", "by_key.gpc[0]", "by_key.gpc[0]"]
+        ["by_key.gpc[0]", "by_key.gpc[0]", "per_ip.http_req_rate"]
     );
-    assert_eq!(lines[4]["outcome"], "tarpit");
+    let tarpits = lines.iter().filter(|l| l["outcome"] == "tarpit").count();
+    assert_eq!(tarpits, 2);
 }

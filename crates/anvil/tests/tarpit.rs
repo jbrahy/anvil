@@ -99,8 +99,10 @@ async fn tarpit_holds_then_answers() {
     assert!(held < Duration::from_secs(6), "answered after {held:?}");
     assert_eq!(r.header("retry-after").as_deref(), Some("60"));
     let lines = anvil.log.lines(2).await;
-    assert_eq!(lines[1]["outcome"], "tarpit");
-    assert_eq!(lines[1]["status"], 429);
+    // Select by content: the two lines can be recorded in either order.
+    let tarpits: Vec<_> = lines.iter().filter(|l| l["outcome"] == "tarpit").collect();
+    assert_eq!(tarpits.len(), 1);
+    assert_eq!(tarpits[0]["status"], 429);
     assert_eq!(anvil.reload.tarpit_held_for_tests(), 0);
 }
 
