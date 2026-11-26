@@ -123,7 +123,7 @@ listener's own rules:
 | `host = "shop.example.com"` | that name |
 | `host = "@list"` | every name in the list file |
 | `host = { map = "m" }` | every key of the map file |
-| `host = { suffix = ".example.com" }` | `*.example.com`; needs DNS-01. It covers one label only. Without any `[acme.dns]` provider it is reported as "cannot be issued" (`needs DNS-01: no [acme.dns] provider`). |
+| `host = { suffix = ".example.com" }` | `*.example.com`; needs DNS-01. It covers one label only, so names two or more labels down (`a.b.example.com`) are reported as "cannot be issued" under `*.*.example.com`. Without any `[acme.dns]` provider the wildcard itself is reported as "cannot be issued" (`needs DNS-01: no [acme.dns] provider`). |
 
 A suffix without a leading dot (`suffix = "example.com"`) also names the apex, so it plans both
 `example.com` and `*.example.com`. A map whose keys are suffixes plans a wildcard per key under the
@@ -333,8 +333,9 @@ One `acme_order` line per order outcome, with exactly these keys:
   line with `next_attempt` set to now. `skipped` means the per-domain cap held the name back.
 - `error` is the CA's problem type (for example `urn:ietf:params:acme:error:rateLimited`), or null
   when there is none (a connection failure, for one). DNS-01 failures before the CA is asked to
-  validate use anvil's own values: `no_dns_provider`, `dns_discovery`, `dns_provider` and
-  `dns_propagation`. The address check uses `address_mismatch`.
+  validate use anvil's own values: `no_dns_provider`, `zone_not_found`, `dns_discovery`,
+  `dns_provider` and `dns_propagation`. The address check uses `address_mismatch` and
+  `address_check_failed`.
 - `next_attempt` is RFC 3339, or null after success or when given up.
 
 Other lines:
@@ -432,7 +433,12 @@ provider from the nameserver host names (lowercased, trailing dot removed):
 | ends `.dns.oraclecloud.net` or `.dns.oraclecloud.com` | OCI |
 
 All the zone's nameserver hosts must agree. A mixed or unknown set has no provider. The provider
-must also have a section in `[acme.dns]`. The zone answer is cached for an hour.
+must also have a section in `[acme.dns]`, and its account must hold the zone: anvil asks the
+provider's API before any CA order. A zone on a provider's nameservers but not in the configured
+account (another customer's Cloudflare zone, for example) has no provider: DNS-01 is skipped at no
+cost and the name falls through to the other challenges, and a wildcard there fails with
+`zone_not_found` and backs off. An auth or connection failure on that question counts as
+`dns_discovery`. The zone answer and the account's answer are each cached for an hour.
 
 #### `[acme.dns.<label>]`
 
@@ -463,11 +469,14 @@ reload whose credentials fail keeps the old config and providers.
   secret_access_key <secret>
   ```
 
-  Allow `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets` and
-  `route53:ChangeResourceRecordSets` on the hosted zone. Requests are signed with SigV4 in
+  Allow `route53:ListHostedZonesByName` on `Resource "*"` (it cannot be scoped to a zone), and
+  `route53:ListResourceRecordSets` and `route53:ChangeResourceRecordSets` on
+  `arn:aws:route53:::hostedzone/<id>`. Requests are signed with SigV4 in
   `us-east-1`. Session tokens are not supported.
 - **OCI.** Instance principal only, so there is no credentials file. Put the instance in a dynamic
-  group and allow it to `manage dns-records` in the zone's compartment. Anvil reads the region and
+  group and allow it to `read dns-zones` and `manage dns-records` in the zone's compartment
+  (without `read dns-zones` the zone looks absent and DNS-01 falls through with
+  `zone_not_found`). Anvil reads the region and
   the instance certificate from the metadata service and exchanges them for a security token,
   refreshed at half its lifetime. Set `compartment` when the zone is not in the instance's own
   compartment. API-key auth is not supported.
@@ -503,8 +512,9 @@ HTTP-01 or TLS-ALPN-01 is to not plan the wildcard.
 
 With no `[acme.dns]` section at all, a wildcard is "cannot be issued" and
 `anvil validate` says why. With a provider configured but a zone none of them serves, a wildcard
-fails with `no_dns_provider` (or `dns_discovery` when the zone cannot be found) and backs off; no
-CA order is placed.
+fails with `no_dns_provider` (`zone_not_found` when the zone is on a provider's nameservers but not
+in its account, `dns_discovery` when the zone cannot be found) and backs off; no CA order is
+placed.
 
 #### What happens in an order
 
@@ -531,11 +541,17 @@ the provider.
 
 With `expect_addresses` set, every name is resolved before its order, from its authoritative
 nameservers (A and AAAA, following up to 8 CNAMEs across zones). The name passes when any resolved
-address is in the list. A name that fails is logged once as an `acme_order` line with `result`
-`"skipped"` and `error` `"address_mismatch"`, places no order, costs no CA budget and is not
-counted as a failure; it is checked again after 24 hours. A DNS error during the check counts as a
-mismatch for that attempt. A passed check is reused for an hour. Wildcards are not checked (they
+address is in the list. A name that fails is logged once per daily recheck as an `acme_order`
+line with `result` `"skipped"` and `error` `"address_mismatch"`, places no order, costs no CA
+budget and is not counted as a failure; it is checked again after 24 hours. A DNS error during the
+check (a timeout, SERVFAIL, an answer without `aa`) is not a mismatch: the name is checked again
+after 5 minutes, and logged once per run of errors with `result` `"skipped"` and `error`
+`"address_check_failed"`. A passed check is reused for an hour. Wildcards are not checked (they
 have no single address); the apex on a shared certificate is.
+
+The address and zone checks run at most 16 at a time, for at most a minute per tick, and only
+while an order could start (an hourly token and an order slot are free). A check not answered
+within the minute is not recorded and runs again on the next tick.
 
 A first manual run against the staging CA, one name per challenge type and one wildcard per
 provider, is in [`acme-staging-run.md`](acme-staging-run.md). Until it has been done, treat issuance

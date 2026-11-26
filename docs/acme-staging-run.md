@@ -27,7 +27,8 @@ intercept DNS and cannot be the target of the CA's validation, so it is no place
 - The credentials for each provider you test, with the minimum permissions in
   [Automatic certificates](running.md#dns-01-and-wildcards): a Cloudflare token (Zone Read, DNS Edit)
   in a mode-600 file, a Route53 key file in a mode-600 file, and for OCI an instance in a dynamic
-  group allowed to `manage dns-records`. OCI needs anvil to run on that instance.
+  group allowed to `read dns-zones` and `manage dns-records`. OCI needs anvil to run on that
+  instance.
 - `dig`, `curl` and `openssl` on the server.
 
 Use your own names for the placeholders. Do not reuse names a real site depends on: an order, or a
@@ -80,8 +81,7 @@ bind = ["0.0.0.0:80"]
 
 **1b. HTTP-01.** The same config with the name `http.anvil-test.example.com` and one added line,
 `tls_port = 8443`, in `[acme]`. No `tls = "auto"` listener binds 8443, so TLS-ALPN-01 is not
-available and HTTP-01 is the only challenge. Use a fresh store (or remove `certs/` entries of the
-first run) so the name is ordered again.
+available and HTTP-01 is the only challenge. Use a fresh store so the name is ordered again.
 
 Check each config first: `anvil validate staging-run.toml` prints a `certificates:` line, and
 `anvil validate -v staging-run.toml` lists the name with its challenges (`tls-alpn-01` then
@@ -175,7 +175,10 @@ TTL and anvil polls every 5 seconds for up to 10 minutes before telling the CA t
   - `no_dns_provider`: no section serves the zone. Check the zone's nameservers: Route53 is an
     `awsdns-` host, Cloudflare ends `.ns.cloudflare.com`, OCI ends `.dns.oraclecloud.net`, and every
     nameserver of the zone must agree.
-  - `dns_discovery`: the zone's nameservers could not be found through `dns_resolvers`.
+  - `zone_not_found`: the zone is on the provider's nameservers but its account does not hold it
+    (or, on OCI, the policy lacks `read dns-zones`).
+  - `dns_discovery`: the zone's nameservers could not be found through `dns_resolvers`, or the
+    provider refused the question whether it holds the zone.
   - `dns_provider`: the provider's API refused or failed. This is where a wrong token scope, a bad
     key or an OCI policy problem shows. The log carries no secret; read the provider's own audit log.
   - `dns_propagation`: a nameserver never served the TXT value within 10 minutes. The error text names
