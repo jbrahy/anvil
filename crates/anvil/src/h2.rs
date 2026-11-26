@@ -243,6 +243,8 @@ struct StreamLog {
     /// A response was handed to hyper.
     responded: bool,
     _open: OpenGuard,
+    /// The tarpit permit, dropped after this entry is logged (field drops follow `drop`).
+    tarpit: Option<crate::tarpit::Guard>,
 }
 
 impl StreamLog {
@@ -268,6 +270,7 @@ impl StreamLog {
             applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
+            tarpit: None,
         }
     }
 
@@ -288,7 +291,12 @@ impl StreamLog {
 impl Drop for StreamLog {
     fn drop(&mut self) {
         if !self.responded && self.term == Term::Ok {
-            self.fail(Term::ClientAbort);
+            // A tarpit the client left keeps its outcome; only the term says it was cut.
+            if self.outcome == OutcomeKind::Tarpit {
+                self.term = Term::ClientAbort;
+            } else {
+                self.fail(Term::ClientAbort);
+            }
         }
         let mut entry = Entry::new(&self.listener, self.peer);
         entry.proto = "h2";
@@ -408,7 +416,12 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     // status. Only this stream waits; the connection's other streams proceed.
     if let Some(delay) = tarpit_delay(&decision) {
         log.outcome = OutcomeKind::Tarpit;
-        ctx.shared.tarpit.hold(delay, std::future::pending()).await;
+        log.tarpit = ctx
+            .shared
+            .tarpit
+            .hold(delay, std::future::pending())
+            .await
+            .1;
     }
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {

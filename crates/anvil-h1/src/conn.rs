@@ -255,10 +255,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         if self.peer_eof {
             return;
         }
-        let mut sink = [0u8; READ_CHUNK];
+        // Small: this lives in the connection's future.
+        let mut sink = [0u8; 1024];
         loop {
             match self.io.read(&mut sink).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) => {
+                    self.peer_eof = true;
+                    return;
+                }
+                Err(_) => return,
                 Ok(_) => {}
             }
         }

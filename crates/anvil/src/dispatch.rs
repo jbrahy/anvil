@@ -200,9 +200,13 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     // connection closes after the answer. The hold is its own timer: no idle or body
     // watchdog runs here.
     let mut held = false;
+    // Kept until the answer is written and logged, so shutdown waits for it.
+    let mut _guard = None;
     if let Some(delay) = tarpit_delay(&decision) {
         entry.outcome = OutcomeKind::Tarpit;
-        if shared.tarpit.hold(delay, conn.peer_gone()).await == Held::Gone {
+        let (how, guard) = shared.tarpit.hold(delay, conn.peer_gone()).await;
+        _guard = guard;
+        if how == Held::Gone {
             // Nothing is written: no status, the client left.
             entry.term = Term::ClientAbort;
             shared.log.record(entry, start);

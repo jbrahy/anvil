@@ -89,14 +89,14 @@ async fn tarpit_holds_then_answers() {
     let global = format!(
         "{PER_IP}\n[global.limits]\nidle_timeout = \"1s\"\nheader_timeout = \"1s\"\nbody_timeout = \"1s\"\n"
     );
-    let anvil = start(&config(up.addr, "5s", &global, &rate("1s"))).await;
+    let anvil = start(&config(up.addr, "5s", &global, &rate("3s"))).await;
     assert_eq!(anvil.roundtrip(&get("/")).await.status, 200);
     let start = Instant::now();
     let r = anvil.roundtrip(&get("/")).await;
     let held = start.elapsed();
     assert_eq!(r.status, 429);
-    assert!(held >= Duration::from_secs(1), "answered after {held:?}");
-    assert!(held < Duration::from_secs(4), "answered after {held:?}");
+    assert!(held >= Duration::from_secs(3), "answered after {held:?}");
+    assert!(held < Duration::from_secs(6), "answered after {held:?}");
     assert_eq!(r.header("retry-after").as_deref(), Some("60"));
     let lines = anvil.log.lines(2).await;
     assert_eq!(lines[1]["outcome"], "tarpit");
@@ -165,6 +165,51 @@ async fn tarpit_h1_closes_connection() {
     let conn = r.header("connection").unwrap_or_default().to_lowercase();
     assert_eq!(conn, "close");
     assert!(c.closed().await);
+}
+
+/// Regression caught: the permit is dropped when the hold ends, before the answer is
+/// written and logged, so `run` stops the access log (or returns) with answers in flight.
+/// The answers carry a large header, so writing them takes real time while the clients
+/// read. Break used to prove it: drop the guard inside `hold`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_answers_and_logs() {
+    const N: usize = 20;
+    let up = app().await;
+    let pad = "a".repeat(2_000_000);
+    let extra = format!(
+        "{}\n[[listeners.response]]\nset_header = {{ name = \"X-Pad\", value = \"{pad}\", always = true }}\n",
+        all("30s")
+    );
+    let anvil = start(&config(up.addr, "5s", &limits(N), &extra)).await;
+    let mut clients = Vec::new();
+    for _ in 0..N {
+        let mut c = anvil.connect().await;
+        c.stream.write_all(get("/").as_bytes()).await.unwrap();
+        clients.push(c);
+    }
+    assert!(eventually(|| anvil.reload.tarpit_held_for_tests() == N).await);
+    // Read the answers while shutdown runs.
+    let readers: Vec<_> = clients
+        .into_iter()
+        .map(|mut c| tokio::spawn(async move { c.read_to_end().await }))
+        .collect();
+    anvil.reload.shutdown_tarpits().await;
+    // As `run` does next: the writer stops. Every line must already be queued.
+    let access = anvil.access.clone();
+    let drained = tokio::task::spawn_blocking(move || access.shutdown(WAIT))
+        .await
+        .unwrap();
+    assert!(drained);
+    assert_eq!(
+        anvil.log.text().lines().count(),
+        N,
+        "tarpit lines lost at shutdown"
+    );
+    for r in readers {
+        let bytes = tokio::time::timeout(WAIT, r).await.unwrap().unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 429"));
+        assert!(bytes.len() > 2_000_000, "answer cut short");
+    }
 }
 
 // ---- HTTP/2 ----
@@ -245,7 +290,11 @@ async fn tarpit_h2_holds_one_stream() {
         "held stream answered early"
     );
     let lines = t.anvil.log.lines(2).await;
-    assert!(lines.iter().any(|l| l["outcome"] == "tarpit"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["outcome"] == "tarpit" && l["status"] == 429)
+    );
 }
 
 /// Regression caught: an HTTP/2 hold outlives shutdown.
@@ -283,6 +332,7 @@ async fn client_gone_ends_hold() {
     let lines = anvil.log.lines(1).await;
     assert_eq!(lines[0]["outcome"], "tarpit");
     assert!(lines[0]["status"].is_null());
+    assert_eq!(lines[0]["term"], "client_abort");
 
     // HTTP/2: a reset stream drops the handler's future.
     let t = start_h2(&limits(1), &hold_path("30s")).await;
@@ -296,6 +346,11 @@ async fn client_gone_ends_hold() {
         eventually(|| t.anvil.reload.tarpit_held_for_tests() == 0).await,
         "the h2 permit was not released"
     );
+    // The dropped stream is logged as a tarpit that was never answered.
+    let lines = t.anvil.log.lines(1).await;
+    assert_eq!(lines[0]["outcome"], "tarpit");
+    assert!(lines[0]["status"].is_null());
+    assert_eq!(lines[0]["term"], "client_abort");
 }
 
 /// Regression caught: a reload changes `max_tarpit` (the semaphore is built once).
