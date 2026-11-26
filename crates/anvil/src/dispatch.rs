@@ -16,10 +16,13 @@ use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
 use bytes::Bytes;
 use http::{StatusCode, Version};
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -128,8 +131,6 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     start: Instant,
 ) -> bool {
     let rt = shared.runtime.load_full();
-    // After the config: a reload stores the tables first.
-    let tables = shared.tables.load_full();
     let facts = RequestFacts {
         method: &head.method,
         host: &head.valid.host,
@@ -165,7 +166,12 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         shared.log.record(entry, start);
         return close;
     }
-    let (decision, mut applied) = decide(&rt, &tables, conn_tables, listener, &facts);
+    // After the config: a reload stores the tables first. The map is only read here;
+    // `Applied` and the guard keep the table `Arc`s they need.
+    let (decision, mut applied) = {
+        let tables = shared.tables.load();
+        decide(&rt, &tables, conn_tables, listener, &facts)
+    };
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let scheme = transport.scheme();
@@ -198,7 +204,15 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     let close = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
-            proxy(&rt, req, upstream, transport.scheme(), &mut entry).await
+            proxy(
+                &rt,
+                req,
+                upstream,
+                transport.scheme(),
+                &mut entry,
+                &mut applied,
+            )
+            .await
         }
         _ => local(&rt, req, &mut entry).await,
     };
@@ -207,8 +221,10 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     close
 }
 
-/// Error accounting once the request is done: the status the client was sent (`None`
-/// when no answer went out, so a client that left first counts nothing).
+/// Error accounting for an answer written whole (a local answer, or a proxied one whose
+/// body was never polled): the status the client was sent (`None` when no answer went
+/// out, so a client that left first counts nothing). A no-op when a streamed answer was
+/// already counted at its head.
 fn answered(applied: &mut Applied, entry: &Entry<'_>) {
     if let Some(status) = entry.status {
         applied.answered(status);
@@ -370,6 +386,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     upstream: &str,
     scheme: &'static str,
     entry: &mut Entry<'_>,
+    applied: &mut Applied,
 ) -> bool {
     let Req {
         conn,
@@ -490,7 +507,10 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             framing,
             resp.content_length,
             close,
-            resp.body,
+            HeadWritten {
+                inner: resp.body,
+                owed: Some((applied, status.as_u16())),
+            },
         )
         .await;
     // Only now may the upstream request body end (in error, if it was not complete).
@@ -513,5 +533,37 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             };
             true
         }
+    }
+}
+
+/// The upstream body, counting the request's errors on its first poll: `write_response`
+/// polls the body only after the head is written, so the status is known to the client
+/// from then on and a long body does not delay the count.
+struct HeadWritten<'a, B> {
+    inner: B,
+    owed: Option<(&'a mut Applied, u16)>,
+}
+
+impl<B: Body + Unpin> Body for HeadWritten<'_, B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<B::Data>, B::Error>>> {
+        let this = self.get_mut();
+        if let Some((applied, status)) = this.owed.take() {
+            applied.answered(status);
+        }
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }

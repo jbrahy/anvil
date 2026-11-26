@@ -373,8 +373,11 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         return Ok(local(parts, &method, log, limit));
     }
     // After the config: a reload stores the tables first.
-    let tables = ctx.shared.tables.load_full();
-    let (decision, applied) = decide(&rt, &tables, &ctx.conn_tables, &ctx.listener, &facts);
+    // The map is only read here; `Applied` and the guard keep the table `Arc`s they need.
+    let (decision, applied) = {
+        let tables = ctx.shared.tables.load();
+        decide(&rt, &tables, &ctx.conn_tables, &ctx.listener, &facts)
+    };
     log.applied = applied;
     log.limited = crate::stick::limited_label(&decision);
     log.client_ip = decision.client_ip;

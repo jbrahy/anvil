@@ -45,10 +45,22 @@ fn loopback() -> Key {
     Key::from(vec![127, 0, 0, 1])
 }
 
-/// A recording upstream: 500 for `/boom`, otherwise 200.
+/// How long `/slow` holds the rest of its body.
+const SLOW: Duration = Duration::from_secs(4);
+
+/// A recording upstream: 500 for `/boom`; for `/slow` a 500 head and half its body, the
+/// rest after `SLOW`; otherwise 200.
 async fn app() -> Upstream {
     upstream(|r| {
-        if r.request_line().contains("/boom") {
+        if r.request_line().contains("/slow") {
+            vec![
+                Step::Write(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nab".to_vec(),
+                ),
+                Step::Sleep(SLOW),
+                Step::Write(b"cd".to_vec()),
+            ]
+        } else if r.request_line().contains("/boom") {
             vec![Step::Write(
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
             )]
@@ -100,7 +112,10 @@ async fn limit_denies_after_threshold() {
     let lines = anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4);
     for l in &lines[..3] {
-        assert!(l["limited"].is_null(), "{l}");
+        assert!(
+            l["limited"].is_null(),
+            "limited is set on a request no limit answered"
+        );
         assert_eq!(l["outcome"], "proxy");
     }
     assert_eq!(lines[3]["limited"], "per_ip.http_req_rate");
@@ -132,6 +147,7 @@ async fn tarpit_answers_at_once_and_logs_tarpit() {
 }
 
 /// Regression caught: an exempt client is tracked and limited anyway.
+/// Break used to prove it: make the `src_ip` list match never match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exempt_list_not_limited() {
     let up = app().await;
@@ -276,6 +292,118 @@ async fn upstream_5xx_counts_as_error() {
     assert_eq!(lines[3]["limited"], "per_ip.http_err_rate");
 }
 
+/// Waits until `f` holds, at most `d`.
+async fn within(d: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + d;
+    while tokio::time::Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f()
+}
+
+fn read_err(anvil: &Anvil) -> u64 {
+    anvil
+        .reload
+        .stick_read_for_tests("per_ip", &loopback(), Counter::ErrRate)
+}
+
+/// Regression caught: HTTP/1 counts an error only once the whole body is written, so a
+/// client that holds a slow error response open is not counted until it ends.
+/// Break used to prove it: count only at the end of the request (no count at the head).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h1_error_counted_when_head_written() {
+    let up = app().await;
+    let anvil = start(&config(up.addr, "10s", PER_IP, TRACK)).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(get("/slow", "").as_bytes())
+        .await
+        .unwrap();
+    let head = c.read_head().await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 500"), "not the slow 500");
+    // The body is still open (its rest comes after `SLOW`), yet the error is counted.
+    assert!(
+        within(SLOW / 2, || read_err(&anvil) == 1).await,
+        "the error was not counted at the head"
+    );
+}
+
+/// Regression caught: a request the client abandoned before any answer counts as an
+/// error (a status is assumed where none was sent).
+/// Break used to prove it: count a request with no status as a 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_gone_before_answer_counts_nothing() {
+    let up = app().await;
+    let anvil = start(&config(up.addr, "5s", PER_IP, TRACK)).await;
+    let mut c = anvil.connect().await;
+    // The upstream waits for the whole body, which never comes: no answer is ever sent.
+    c.stream
+        .write_all(b"POST /boom HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nab")
+        .await
+        .unwrap();
+    drop(c);
+    let lines = anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]["status"].is_null(), "an answer was logged");
+    assert_eq!(
+        anvil
+            .reload
+            .stick_read_for_tests("per_ip", &loopback(), Counter::ReqRate),
+        1
+    );
+    assert_eq!(read_err(&anvil), 0);
+}
+
+/// Regression caught: a 4xx that no limit produced (a plain deny) is not counted, so an
+/// error limit misses clients probing forbidden paths.
+/// Break used to prove it: treat every deny as a limit's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_deny_counts_as_error() {
+    let up = app().await;
+    let extra = format!(
+        "{TRACK}\n[[listeners.rules]]\nmatch = {{ path = \"/nope\" }}\nthen = [{{ deny = 403 }}]\n"
+    );
+    let anvil = start(&config(up.addr, "5s", PER_IP, &extra)).await;
+    for _ in 0..2 {
+        assert_eq!(anvil.roundtrip(&get("/nope", "")).await.status, 403);
+    }
+    assert_eq!(anvil.roundtrip(&get("/", "")).await.status, 200);
+    assert_eq!(read_err(&anvil), 2);
+}
+
+/// Regression caught: an `inc_gpc` (not a `track`) opens `conn_cur` or registers the
+/// request for `http_err_rate` (ruling P9).
+/// Breaks used to prove it: open `conn_cur` on a gpc track; register it for errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpc_track_opens_no_conn_and_counts_no_error() {
+    let up = app().await;
+    let global = r#"
+[stick_tables.g]
+key = "src_ip"
+store = ["gpc(1)", "http_err_rate(1m)", "conn_cur"]
+size = 10
+expire = "1m"
+"#;
+    let extra = "\n[[listeners.rules]]\nthen = [{ inc_gpc = { table = \"g\", index = 0 } }]\n";
+    let anvil = start(&config(up.addr, "5s", global, extra)).await;
+    let read = |c: Counter| anvil.reload.stick_read_for_tests("g", &loopback(), c);
+    let mut c = anvil.connect().await;
+    for _ in 0..2 {
+        c.stream
+            .write_all(b"GET /boom HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut c, false).await.unwrap().status, 500);
+    }
+    // The connection is still open.
+    assert_eq!(read(Counter::Gpc(0)), 2);
+    assert_eq!(read(Counter::ConnCur), 0, "inc_gpc opened conn_cur");
+    assert_eq!(read(Counter::ErrRate), 0, "inc_gpc counted an error");
+}
+
 /// An h2 client connection (SNI a.test) and the task driving it.
 async fn h2_connect(
     anvil: &Anvil,
@@ -292,16 +420,70 @@ async fn h2_connect(
 }
 
 async fn h2_get(send: &h2::client::SendRequest<Bytes>) -> u16 {
-    let req = Request::builder().uri("https://a.test/").body(()).unwrap();
+    h2_req(send, "/").await.0
+}
+
+/// An h2 GET of `path`: its status and `Retry-After`.
+async fn h2_req(send: &h2::client::SendRequest<Bytes>, path: &str) -> (u16, Option<String>) {
+    let req = Request::builder()
+        .uri(format!("https://a.test{path}"))
+        .body(())
+        .unwrap();
     let mut send = send.clone().ready().await.unwrap();
     let (resp, _) = send.send_request(req, true).unwrap();
     let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
     let status = resp.status().as_u16();
+    let retry = resp
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_owned());
     let mut body = resp.into_body();
     while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.unwrap() {
         chunk.unwrap();
     }
-    status
+    (status, retry)
+}
+
+/// An h2 (TLS, `a.test`) server for `up` with `PER_IP` and the listener rules `extra`.
+async fn start_h2(up: &Upstream, extra: &str) -> (Anvil, Ca, tempfile::TempDir) {
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let global = format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n{PER_IP}",
+        certs.display()
+    );
+    let cfg = config(up.addr, "5s", &global, extra).replace(
+        "bind = [\"127.0.0.1:0\"]",
+        "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+    );
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let anvil = start_with_tls(&cfg, access, log, Some(server_tls(&certs, Some("a")))).await;
+    (anvil, ca, dir)
+}
+
+/// Regression caught: HTTP/2 never counts errors, or its limit answer lacks
+/// `Retry-After`, or its log line lacks `limited` (h2 has its own code for each).
+/// Breaks used to prove it: drop the h2 error count in `respond`; drop `log.limited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_errors_limit_and_log() {
+    let up = app().await;
+    let extra = format!("{TRACK}{}", limit("http_err_rate", 2, "{ deny = 429 }"));
+    let (anvil, ca, _dir) = start_h2(&up, &extra).await;
+    let (send, _task) = h2_connect(&anvil, &ca).await;
+    for i in 0..3 {
+        assert_eq!(h2_req(&send, "/boom").await.0, 500, "request {}", i + 1);
+    }
+    assert_eq!(read_err(&anvil), 3);
+    let (status, retry) = h2_req(&send, "/").await;
+    assert_eq!(status, 429);
+    assert_eq!(retry.as_deref(), Some("60"));
+    let lines = anvil.log.lines(4).await;
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[3]["proto"], "h2");
+    assert_eq!(lines[3]["limited"], "per_ip.http_err_rate");
 }
 
 /// Regression caught: `conn_cur` raised once per request or per stream (an h2 client
@@ -341,21 +523,7 @@ async fn conn_cur_one_per_connection_h1_and_h2() {
     );
 
     // HTTP/2: ten concurrent streams on one connection count 1.
-    let ca = Ca::new();
-    let dir = tempfile::tempdir().unwrap();
-    let certs = dir.path().join("certs");
-    ca.write_leaf(&certs, "a", &["a.test"]);
-    let global = format!(
-        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n{PER_IP}",
-        certs.display()
-    );
-    let cfg = config(up.addr, "5s", &global, TRACK).replace(
-        "bind = [\"127.0.0.1:0\"]",
-        "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
-    );
-    let log = LogBuf::default();
-    let access = AccessLog::new(Box::new(log.clone()));
-    let anvil = start_with_tls(&cfg, access, log, Some(server_tls(&certs, Some("a")))).await;
+    let (anvil, ca, _dir) = start_h2(&up, TRACK).await;
     let (send, task) = h2_connect(&anvil, &ca).await;
     let mut streams = tokio::task::JoinSet::new();
     for _ in 0..10 {
@@ -481,7 +649,9 @@ async fn explain_does_not_track() {
                 peer_ip: peer.parse().unwrap(),
             };
             let (decision, trace) = anvil.reload.explain_for_tests("http", &facts);
-            assert_eq!(decision.tracks.len(), 2, "{trace:?}");
+            // The trace is not printed: it may name the client address.
+            let _ = trace;
+            assert_eq!(decision.tracks.len(), 2, "explain lost a track");
         }
     }
     let after = (
