@@ -260,6 +260,10 @@ struct Inner {
     /// successful start or reload.
     certs: Mutex<Option<(PathBuf, Option<String>)>>,
     runtime: Arc<ArcSwap<Runtime>>,
+    /// The live stick tables, rebuilt on every successful reload (kept by identity).
+    tables: crate::stick::LiveTables,
+    /// The clock every table counts with.
+    clock: Arc<dyn anvil_stick::Clock>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
     resolver: Option<Arc<SniResolver>>,
     /// Trust roots for the x402 facilitator; `None` means the system roots.
@@ -309,6 +313,8 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
     ) -> Result<ReloadHandle, String> {
         let limits = policy.limits().clone();
+        let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
+        let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
         let runtime = Runtime::new(policy, facilitator_roots.as_ref(), &facilitator_permits)?;
         let certs = loaded
@@ -324,6 +330,8 @@ impl ReloadHandle {
                 acme: OnceLock::new(),
                 certs: Mutex::new(certs),
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
+                tables: Arc::new(ArcSwap::from_pointee(tables)),
+                clock,
                 resolver,
                 facilitator_roots,
                 facilitator_permits,
@@ -334,6 +342,53 @@ impl ReloadHandle {
 
     pub(crate) fn runtime(&self) -> Arc<ArcSwap<Runtime>> {
         self.inner.runtime.clone()
+    }
+
+    pub(crate) fn tables(&self) -> crate::stick::LiveTables {
+        self.inner.tables.clone()
+    }
+
+    /// Entries held by live table `table` (none when it does not exist).
+    #[doc(hidden)]
+    pub fn stick_len_for_tests(&self, table: &str) -> Option<usize> {
+        self.inner.tables.load().get(table).map(|t| t.len())
+    }
+
+    /// A counter of live table `table` for `key`, read without touching it.
+    #[doc(hidden)]
+    pub fn stick_read_for_tests(
+        &self,
+        table: &str,
+        key: &anvil_stick::Key,
+        counter: anvil_stick::Counter,
+    ) -> u64 {
+        let tables = self.inner.tables.load();
+        anvil_policy::Counters::read(
+            &crate::stick::View {
+                tables: &tables,
+                conn: None,
+            },
+            table,
+            key,
+            counter,
+        )
+    }
+
+    /// `Policy::explain` over the running config with the server's read-only view of the
+    /// live tables (no connection).
+    #[doc(hidden)]
+    pub fn explain_for_tests(
+        &self,
+        listener: &str,
+        facts: &anvil_policy::RequestFacts<'_>,
+    ) -> (anvil_policy::Decision, Vec<String>) {
+        let rt = self.inner.runtime.load_full();
+        let tables = self.inner.tables.load_full();
+        let view = crate::stick::View {
+            tables: &tables,
+            conn: None,
+        };
+        rt.policy.explain(listener, facts, &view)
     }
 
     pub(crate) fn limits(&self) -> &Limits {
@@ -447,6 +502,15 @@ impl ReloadHandle {
             acme.set_plan(acme_plan(&runtime.policy));
             acme.set_dns(dns);
         }
+        // The tables first: a request that loads the new config then finds its tables.
+        let old_runtime = self.inner.runtime.load_full();
+        let tables = crate::stick::rebuild(
+            &self.inner.tables.load(),
+            old_runtime.policy.stick_tables(),
+            runtime.policy.stick_tables(),
+            &self.inner.clock,
+        );
+        self.inner.tables.store(Arc::new(tables));
         self.inner.runtime.store(runtime);
         Ok(())
     }

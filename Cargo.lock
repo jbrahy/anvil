@@ -71,6 +71,7 @@ dependencies = [
  "anvil-message",
  "anvil-policy",
  "anvil-proxy",
+ "anvil-stick",
  "anvil-tls",
  "anvil-x402",
  "arc-swap",

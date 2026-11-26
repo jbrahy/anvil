@@ -292,6 +292,8 @@ pub(crate) enum OutcomeKind {
     Error,
     /// An ACME HTTP-01 challenge answered by anvil itself.
     Acme,
+    /// A `tarpit` action's answer.
+    Tarpit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -351,6 +353,9 @@ pub(crate) struct Entry<'a> {
     pub x402: Option<X402Log>,
     /// The payer address the facilitator reported (verify or settle); null otherwise.
     pub payer: Option<String>,
+    /// `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null
+    /// otherwise. Names only: never a key.
+    pub limited: Option<String>,
 }
 
 impl<'a> Entry<'a> {
@@ -373,6 +378,7 @@ impl<'a> Entry<'a> {
             upstream_ms: None,
             x402: None,
             payer: None,
+            limited: None,
         }
     }
 }

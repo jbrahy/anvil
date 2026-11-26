@@ -3,6 +3,7 @@
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
+use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
@@ -11,7 +12,9 @@ use anvil_proxy::{
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION};
+use http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, DATE, EXPECT, LOCATION, RETRY_AFTER,
+};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -28,12 +31,27 @@ pub(crate) struct Shared {
     pub runtime: Arc<ArcSwap<Runtime>>,
     pub log: AccessLog,
     pub limits: ConnLimits,
+    /// The live stick tables, kept across reloads.
+    pub tables: LiveTables,
 }
 
-/// Evaluates the policy for one request.
-pub(crate) fn decide(rt: &Runtime, listener: &str, facts: &RequestFacts<'_>) -> Decision {
-    rt.policy
-        .evaluate(listener, facts, &anvil_policy::NoCounters)
+/// Evaluates the policy for one request with the live tables' read-only view, then
+/// applies the decision's tracks (`conn` is the connection's guard). The returned
+/// `Applied` must be told the final status once it is known.
+pub(crate) fn decide(
+    rt: &Runtime,
+    tables: &TableMap,
+    conn: &ConnTables,
+    listener: &str,
+    facts: &RequestFacts<'_>,
+) -> (Decision, Applied) {
+    let view = View {
+        tables,
+        conn: Some(conn),
+    };
+    let decision = rt.policy.evaluate(listener, facts, &view);
+    let applied = crate::stick::apply(tables, &rt.policy, &decision, conn);
+    (decision, applied)
 }
 
 /// On a TLS connection every request's Host must be a name the connection's certificate
@@ -86,10 +104,16 @@ pub(crate) fn local_parts(
             (*status, Bytes::from(body.clone()), OutcomeKind::Respond)
         }
         Outcome::Deny { status } => (*status, Bytes::new(), OutcomeKind::Deny),
-        // The hold arrives with the tarpit task; until then answer at once, logged as a deny.
-        Outcome::Tarpit { status, .. } => (*status, Bytes::new(), OutcomeKind::Deny),
+        // The hold arrives with the tarpit task; until then answer at once.
+        Outcome::Tarpit { status, .. } => (*status, Bytes::new(), OutcomeKind::Tarpit),
         Outcome::Proxy { .. } => unreachable!("proxy outcomes are sent upstream"),
     };
+    // A limit's 429 says when to come back: only a 429 reached through a `rate` match.
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && let Some(secs) = decision.limited.as_ref().and_then(|l| l.retry_after)
+    {
+        headers.insert(RETRY_AFTER, HeaderValue::from(secs));
+    }
     apply_response_ops(
         &mut headers,
         &decision.response_ops,
@@ -163,6 +187,7 @@ pub(crate) fn log_entry<'a>(
     entry.method = Some(facts.method.as_str());
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
+    entry.limited = crate::stick::limited_label(decision);
     if let Outcome::Proxy { upstream, .. } = &decision.outcome {
         entry.outcome = OutcomeKind::Proxy;
         entry.upstream = Some(upstream);

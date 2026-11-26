@@ -8,6 +8,7 @@ use crate::core::{
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
+use crate::stick::{Applied, ConnTables};
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
@@ -64,6 +65,9 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     transport: Transport,
 ) {
     let mut conn = H1Conn::new(stream, shared.limits);
+    // The `conn_cur` keys this connection holds; closed when it is dropped, on every way
+    // out of this function (or when the task is dropped).
+    let conn_tables = ConnTables::default();
     loop {
         let head = match conn.next_request().await {
             Ok(Some(head)) => head,
@@ -92,7 +96,14 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         };
         let start = Instant::now();
         let close = request(
-            &shared, &listener, &mut conn, &head, peer, &transport, start,
+            &shared,
+            &listener,
+            &mut conn,
+            &head,
+            peer,
+            &transport,
+            &conn_tables,
+            start,
         )
         .await;
         if close {
@@ -105,6 +116,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
 /// Handles one request and logs it. Returns true when the connection must close. The
 /// config snapshot is loaded here, once per request, so the next request on a keep-alive
 /// connection sees a reload.
+#[allow(clippy::too_many_arguments)]
 async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
     listener: &str,
@@ -112,9 +124,12 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     head: &RequestHead,
     peer: IpAddr,
     transport: &Transport,
+    conn_tables: &ConnTables,
     start: Instant,
 ) -> bool {
     let rt = shared.runtime.load_full();
+    // After the config: a reload stores the tables first.
+    let tables = shared.tables.load_full();
     let facts = RequestFacts {
         method: &head.method,
         host: &head.valid.host,
@@ -150,7 +165,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         shared.log.record(entry, start);
         return close;
     }
-    let decision = decide(&rt, listener, &facts);
+    let (decision, mut applied) = decide(&rt, &tables, conn_tables, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let scheme = transport.scheme();
@@ -163,6 +178,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             // A body the client may still send is never read: close after answering.
             let close = !head.keep_alive || unread_body(head);
             let close = send_parts(conn, head, parts, close, &mut entry).await;
+            answered(&mut applied, &entry);
             shared.log.record(entry, start);
             return close;
         }
@@ -186,8 +202,17 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }
         _ => local(&rt, req, &mut entry).await,
     };
+    answered(&mut applied, &entry);
     shared.log.record(entry, start);
     close
+}
+
+/// Error accounting once the request is done: the status the client was sent (`None`
+/// when no answer went out, so a client that left first counts nothing).
+fn answered(applied: &mut Applied, entry: &Entry<'_>) {
+    if let Some(status) = entry.status {
+        applied.answered(status);
+    }
 }
 
 /// The key authorization when `head` is a GET or HEAD of a pending HTTP-01 token.

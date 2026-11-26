@@ -76,6 +76,7 @@ pub async fn serve(
         runtime: reload.runtime(),
         log,
         limits: conn_limits,
+        tables: reload.tables(),
     });
     let mut loops = JoinSet::new();
     for spec in listeners {

@@ -12,6 +12,7 @@ anvil-h1 = { version = "0.1.0", path = "../anvil-h1" }
 anvil-message = { version = "0.1.0", path = "../anvil-message" }
 anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
 anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
+anvil-stick = { version = "0.1.0", path = "../anvil-stick" }
 anvil-tls = { version = "0.1.0", path = "../anvil-tls" }
 anvil-x402 = { version = "0.1.0", path = "../anvil-x402" }
 arc-swap = "1.9.5"

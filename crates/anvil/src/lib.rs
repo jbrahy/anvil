@@ -11,6 +11,7 @@ mod h2;
 mod payment;
 mod runtime;
 mod server;
+mod stick;
 
 pub use access_log::AccessLog;
 pub use acme_challenges::AcmeChallenges;

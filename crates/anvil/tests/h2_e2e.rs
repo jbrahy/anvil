@@ -1068,7 +1068,7 @@ async fn h2_expect_other_417() {
     assert_eq!(line["term"], "bad_request");
 }
 
-/// The access log gets one line per stream with `proto = "h2"`, the same 17 keys, and no
+/// The access log gets one line per stream with `proto = "h2"`, the same 18 keys, and no
 /// query string. Regression caught: h2 streams logged as http/1.1, or not logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h2_log_proto() {
@@ -1078,7 +1078,7 @@ async fn h2_log_proto() {
     let line = &t.anvil.log.lines(1).await[0];
     let text = t.anvil.log.text();
     assert!(!text.contains("email"), "{text}");
-    assert_eq!(line.as_object().unwrap().len(), 17);
+    assert_eq!(line.as_object().unwrap().len(), 18);
     assert_eq!(line["proto"], "h2");
     assert_eq!(line["method"], "GET");
     assert_eq!(line["host"], "a.test");

@@ -10,6 +10,7 @@ use crate::core::{
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
+use crate::stick::{Applied, ConnTables};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
 use anvil_policy::{Decision, Outcome, RequestFacts};
@@ -73,6 +74,9 @@ struct Ctx {
     /// DNS names of the certificate served on this connection.
     names: Arc<[String]>,
     open: Arc<Open>,
+    /// The `conn_cur` keys this connection holds, shared by its streams: closed when the
+    /// last stream handler and the connection are gone.
+    conn_tables: ConnTables,
 }
 
 /// Serves one HTTP/2 connection until it closes. A connection with no open streams for
@@ -96,6 +100,7 @@ pub(crate) async fn serve<IO>(
         peer,
         names,
         open: open.clone(),
+        conn_tables: ConnTables::default(),
     });
     let service = service_fn(move |req| stream(ctx.clone(), req));
     let conn = builder.serve_connection(TokioIo::new(io), service);
@@ -230,6 +235,10 @@ struct StreamLog {
     upstream_ms: Option<u64>,
     x402: Option<X402Log>,
     payer: Option<String>,
+    /// `"<table>.<counter>"` of the limit that answered; never a key.
+    limited: Option<String>,
+    /// Error accounting owed once the status is known.
+    applied: Applied,
     /// A response was handed to hyper.
     responded: bool,
     _open: OpenGuard,
@@ -254,6 +263,8 @@ impl StreamLog {
             upstream_ms: None,
             x402: None,
             payer: None,
+            limited: None,
+            applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
         }
@@ -292,6 +303,7 @@ impl Drop for StreamLog {
         entry.upstream_ms = self.upstream_ms;
         entry.x402 = self.x402;
         entry.payer = self.payer.take();
+        entry.limited = self.limited.take();
         self.log.record(entry, self.start);
     }
 }
@@ -360,7 +372,11 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
         return Ok(local(parts, &method, log, limit));
     }
-    let decision = decide(&rt, &ctx.listener, &facts);
+    // After the config: a reload stores the tables first.
+    let tables = ctx.shared.tables.load_full();
+    let (decision, applied) = decide(&rt, &tables, &ctx.conn_tables, &ctx.listener, &facts);
+    log.applied = applied;
+    log.limited = crate::stick::limited_label(&decision);
     log.client_ip = decision.client_ip;
     if let Outcome::Proxy { upstream, .. } = &decision.outcome {
         log.outcome = OutcomeKind::Proxy;
@@ -475,6 +491,8 @@ fn respond(
 ) -> Response<RespBody> {
     strip_hop_by_hop(&mut headers);
     log.status = Some(status.as_u16());
+    // The final status is known: error accounting for the request's tracked tables.
+    log.applied.answered(status.as_u16());
     log.responded = true;
     let open = log._open.0.clone();
     let watch = Arc::new(Watch {
