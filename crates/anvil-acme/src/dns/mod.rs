@@ -4,6 +4,8 @@
 mod client;
 pub mod cloudflare;
 pub mod credentials;
+pub mod oci;
+pub mod oci_sign;
 pub mod route53;
 pub mod sigv4;
 mod solver;

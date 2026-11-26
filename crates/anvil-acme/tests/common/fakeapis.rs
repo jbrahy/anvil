@@ -657,3 +657,516 @@ fn r53_handle(
         _ => r53_error(404, "NoSuchResource", "no route"),
     }
 }
+
+// ---- OCI ----
+
+/// The tenancy the fake instance belongs to.
+pub const OCI_TENANCY: &str = "ocid1.tenancy.oc1..aaaafaketenancy0001";
+
+/// A held TXT record: its fqdn and rdata as the fake stores it.
+type OciRecord = (String, String);
+
+struct OciState {
+    /// Lowercase hex SHA-1 fingerprint parts, uppercase colon form, of the leaf.
+    fingerprint: String,
+    leaf_der: Vec<u8>,
+    inter_der: Vec<u8>,
+    /// PKCS#1 `RSAPublicKey` of the instance key.
+    instance_public: Vec<u8>,
+    /// Issued tokens and the PKCS#1 session public key each is bound to.
+    tokens: Vec<(String, Vec<u8>)>,
+    token_lifetime: u64,
+    /// Answer the next this-many signed DNS requests 401, whatever their token.
+    fail_dns: u32,
+    records: Vec<OciRecord>,
+    quote_rdata: bool,
+    echo_auth: bool,
+    /// Metadata requests that lacked `Authorization: Bearer Oracle`.
+    metadata_unauthorized: u32,
+    refuse_federation: bool,
+    federations: u32,
+    /// Every request seen, as `METHOD target`.
+    log: Vec<String>,
+}
+
+/// A fake OCI: instance metadata under `/opc/v2`, the auth service under `/auth` and the DNS
+/// API under `/dns`, all on one loopback port. Federation and DNS signatures are verified with
+/// the instance's and the session's public keys, from a signing string the fake builds itself.
+pub struct FakeOci {
+    addr: SocketAddr,
+    state: Arc<Mutex<OciState>>,
+    task: JoinHandle<()>,
+    key_pem: String,
+}
+
+/// The `RSAPrivateKey` inside a PKCS#8 `PrivateKeyInfo`: SEQUENCE { INTEGER, SEQUENCE,
+/// OCTET STRING <key> }.
+fn pkcs8_to_pkcs1(der: &[u8]) -> Vec<u8> {
+    fn tlv(b: &[u8]) -> (u8, &[u8], &[u8]) {
+        let tag = b[0];
+        let (len, at) = if b[1] < 0x80 {
+            (b[1] as usize, 2)
+        } else {
+            let n = (b[1] & 0x7f) as usize;
+            let len = b[2..2 + n]
+                .iter()
+                .fold(0usize, |a, x| (a << 8) | *x as usize);
+            (len, 2 + n)
+        };
+        (tag, &b[at..at + len], &b[at + len..])
+    }
+    let (_, inner, _) = tlv(der);
+    let (_, _, rest) = tlv(inner); // version
+    let (_, _, rest) = tlv(rest); // algorithm
+    let (tag, key, _) = tlv(rest);
+    assert_eq!(tag, 0x04);
+    key.to_vec()
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+/// The PKCS#1 key inside a DER `SubjectPublicKeyInfo`.
+fn spki_to_pkcs1(spki: &[u8]) -> Option<Vec<u8>> {
+    use x509_parser::prelude::FromDer;
+    let (_, info) = x509_parser::x509::SubjectPublicKeyInfo::from_der(spki).ok()?;
+    Some(info.subject_public_key.data.to_vec())
+}
+
+/// The parts of an OCI `Signature` authorization header.
+fn oci_auth_params(auth: &str) -> Option<BTreeMap<String, String>> {
+    let rest = auth.strip_prefix("Signature ")?;
+    let mut out = BTreeMap::new();
+    for part in rest.split(',') {
+        let (k, v) = part.split_once('=')?;
+        out.insert(
+            k.trim().to_string(),
+            v.trim().strip_prefix('"')?.strip_suffix('"')?.to_string(),
+        );
+    }
+    Some(out)
+}
+
+/// Verify an OCI v1 signature: the signing string is rebuilt here from the request as
+/// received. Returns the key id when the signature is good for `public` (PKCS#1), or the
+/// reason it is not.
+fn oci_verify(
+    req: &Req,
+    public_for: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<String, &'static str> {
+    use aws_lc_rs::{digest, signature};
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let auth = req.header("authorization").ok_or("no authorization")?;
+    let p = oci_auth_params(auth).ok_or("malformed authorization")?;
+    if p.get("version").map(String::as_str) != Some("1")
+        || p.get("algorithm").map(String::as_str) != Some("rsa-sha256")
+    {
+        return Err("wrong version or algorithm");
+    }
+    let names = p.get("headers").ok_or("no headers")?;
+    let want = if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
+        "date (request-target) host content-length content-type x-content-sha256"
+    } else {
+        "date (request-target) host"
+    };
+    if names != want {
+        return Err("wrong signed headers");
+    }
+    let mut lines = Vec::new();
+    for name in names.split(' ') {
+        if name == "(request-target)" {
+            lines.push(format!(
+                "(request-target): {} {}",
+                req.method.to_ascii_lowercase(),
+                req.target
+            ));
+        } else {
+            lines.push(format!(
+                "{name}: {}",
+                req.header(name).ok_or("missing header")?
+            ));
+        }
+    }
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
+        let hash = b64.encode(digest::digest(&digest::SHA256, &req.body));
+        if req.header("x-content-sha256") != Some(hash.as_str()) {
+            return Err("body hash mismatch");
+        }
+        if req.header("content-length") != Some(req.body.len().to_string().as_str()) {
+            return Err("content length mismatch");
+        }
+    }
+    let date = req.header("date").ok_or("no date")?;
+    let date = httpdate::parse_http_date(date).map_err(|_| "bad date")?;
+    let skew = match std::time::SystemTime::now().duration_since(date) {
+        Ok(d) => d,
+        Err(e) => e.duration(),
+    };
+    if skew > std::time::Duration::from_secs(300) {
+        return Err("date skew");
+    }
+    let key_id = p.get("keyId").ok_or("no key id")?;
+    let public = public_for(key_id).ok_or("unknown key id")?;
+    let sig = b64
+        .decode(p.get("signature").ok_or("no signature")?)
+        .map_err(|_| "bad signature encoding")?;
+    signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &public)
+        .verify(lines.join("\n").as_bytes(), &sig)
+        .map_err(|_| "bad signature")?;
+    Ok(key_id.clone())
+}
+
+impl FakeOci {
+    pub async fn start(dns: &FakeDns) -> FakeOci {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::KeyPair as _;
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+
+        // The instance key is RSA, served in PKCS#1 form like OCI's.
+        let rsa = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+        let pkcs8 = rsa.as_der().unwrap();
+        let instance_public = rsa.public_key().as_ref().to_vec();
+        let leaf_key = KeyPair::try_from(pkcs8.as_ref()).unwrap();
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Fake OCI intermediate");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let mut leaf_params = CertificateParams::new(Vec::new()).unwrap();
+        let dn = &mut leaf_params.distinguished_name;
+        dn.push(DnType::CommonName, "ocid1.instance.oc1.iad.fakeinstance");
+        dn.push(DnType::OrganizationalUnitName, "opc-certtype:instance");
+        dn.push(
+            DnType::OrganizationalUnitName,
+            format!("opc-tenant:{OCI_TENANCY}"),
+        );
+        let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let fingerprint =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, leaf.der())
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":");
+
+        let state = Arc::new(Mutex::new(OciState {
+            fingerprint,
+            leaf_der: leaf.der().to_vec(),
+            inter_der: ca.der().to_vec(),
+            instance_public,
+            tokens: Vec::new(),
+            token_lifetime: 3600,
+            fail_dns: 0,
+            records: Vec::new(),
+            quote_rdata: true,
+            echo_auth: false,
+            metadata_unauthorized: 0,
+            refuse_federation: false,
+            federations: 0,
+            log: Vec::new(),
+        }));
+        let cert_pem = leaf.pem();
+        let key_pem = pem("RSA PRIVATE KEY", &pkcs8_to_pkcs1(pkcs8.as_ref()));
+        let inter_pem = ca.pem();
+        let (txt, st) = (dns.txt_handle(), state.clone());
+        let docs = (cert_pem.clone(), key_pem.clone(), inter_pem.clone());
+        let (addr, task) = serve(move |req| oci_handle(&st, &txt, &docs, req)).await;
+        FakeOci {
+            addr,
+            state,
+            task,
+            key_pem,
+        }
+    }
+
+    pub fn metadata(&self) -> Url {
+        Url::parse(&format!("http://{}/opc/v2", self.addr)).unwrap()
+    }
+
+    pub fn auth(&self) -> Url {
+        Url::parse(&format!("http://{}/auth", self.addr)).unwrap()
+    }
+
+    pub fn dns(&self) -> Url {
+        Url::parse(&format!("http://{}/dns", self.addr)).unwrap()
+    }
+
+    /// The instance private key PEM the fake serves.
+    pub fn instance_key_pem(&self) -> &str {
+        &self.key_pem
+    }
+
+    /// Lifetime of the tokens issued from now on.
+    pub fn set_token_lifetime(&self, secs: u64) {
+        self.state.lock().unwrap().token_lifetime = secs;
+    }
+
+    /// Answer the next `n` DNS requests 401 whatever their token.
+    pub fn fail_next_dns(&self, n: u32) {
+        self.state.lock().unwrap().fail_dns = n;
+    }
+
+    /// Hold TXT rdata quoted (as OCI does; the default) or bare.
+    pub fn set_quote_rdata(&self, on: bool) {
+        self.state.lock().unwrap().quote_rdata = on;
+    }
+
+    /// Refuse every federation request (after checking it), as for an instance outside any
+    /// dynamic group.
+    pub fn set_refuse_federation(&self, on: bool) {
+        self.state.lock().unwrap().refuse_federation = on;
+    }
+
+    /// Answer every refusal with a message echoing the request's `Authorization` header.
+    pub fn set_echo_auth(&self, on: bool) {
+        self.state.lock().unwrap().echo_auth = on;
+    }
+
+    /// Put a TXT value at `fqdn` as if someone else made it, and publish it in the DNS too.
+    pub fn seed_txt(&self, dns: &FakeDns, fqdn: &str, value: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .push((fqdn.to_string(), format!("\"{value}\"")));
+        dns.add_txt(fqdn, value);
+    }
+
+    /// The (fqdn, rdata as held) of every record.
+    pub fn records(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().records.clone()
+    }
+
+    /// The tokens issued so far.
+    pub fn tokens(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        st.tokens.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    pub fn federations(&self) -> u32 {
+        self.state.lock().unwrap().federations
+    }
+
+    pub fn metadata_unauthorized(&self) -> u32 {
+        self.state.lock().unwrap().metadata_unauthorized
+    }
+
+    /// Every request seen, as `METHOD target`.
+    pub fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().log.clone()
+    }
+}
+
+impl Drop for FakeOci {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn oci_error(status: u16, code: &str, message: &str) -> Resp {
+    Resp::json(
+        status,
+        serde_json::json!({"code": code, "message": message}),
+    )
+}
+
+fn oci_handle(
+    state: &Mutex<OciState>,
+    dns: &TxtHandle,
+    docs: &(String, String, String),
+    req: Req,
+) -> Resp {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut st = state.lock().unwrap();
+    st.log.push(format!("{} {}", req.method, req.target));
+    let url = req.url();
+    let auth = req.header("authorization").unwrap_or_default().to_string();
+    let deny = |st: &OciState, status: u16, code: &str, why: &str| {
+        let msg = if st.echo_auth {
+            format!("{why}; request had Authorization: {auth}")
+        } else {
+            why.to_string()
+        };
+        oci_error(status, code, &msg)
+    };
+
+    if let Some(doc) = url.path().strip_prefix("/opc/v2/") {
+        if auth != "Bearer Oracle" {
+            st.metadata_unauthorized += 1;
+            return oci_error(401, "NotAuthorized", "missing metadata header");
+        }
+        let text = match doc {
+            "instance/region" => "us-ashburn-1".to_string(),
+            "instance/canonicalRegionName" => "us-ashburn-1".to_string(),
+            "identity/cert.pem" => docs.0.clone(),
+            "identity/key.pem" => docs.1.clone(),
+            "identity/intermediate.pem" => docs.2.clone(),
+            _ => return oci_error(404, "NotFound", "no such document"),
+        };
+        return Resp {
+            status: 200,
+            content_type: "text/plain",
+            body: text,
+        };
+    }
+
+    if req.method == "POST" && url.path() == "/auth/v1/x509" {
+        let want_id = format!("{OCI_TENANCY}/fed-x509/{}", st.fingerprint);
+        let instance = st.instance_public.clone();
+        if let Err(why) = oci_verify(&req, |id| (id == want_id).then(|| instance.clone())) {
+            return deny(&st, 401, "NotAuthenticated", why);
+        }
+        if st.refuse_federation {
+            return deny(&st, 401, "NotAuthenticated", "refused");
+        }
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+            return deny(&st, 400, "InvalidParameter", "bad body");
+        };
+        if body["certificate"] != b64.encode(&st.leaf_der)
+            || body["intermediateCertificates"] != serde_json::json!([b64.encode(&st.inter_der)])
+        {
+            return deny(&st, 401, "NotAuthenticated", "certificate mismatch");
+        }
+        let Some(session) = body["publicKey"]
+            .as_str()
+            .and_then(|k| b64.decode(k).ok())
+            .and_then(|k| spki_to_pkcs1(&k))
+        else {
+            return deny(&st, 400, "InvalidParameter", "bad public key");
+        };
+        st.federations += 1;
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + st.token_lifetime;
+        let url_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = format!(
+            "{}.{}.{}",
+            url_b64.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+            url_b64.encode(
+                serde_json::json!({"exp": exp, "jti": format!("fake-jti-{}", st.federations)})
+                    .to_string()
+            ),
+            url_b64.encode(format!("fake-token-signature-{}", st.federations)),
+        );
+        st.tokens.push((token.clone(), session));
+        return Resp::json(200, serde_json::json!({ "token": token }));
+    }
+
+    let Some(rest) = url.path().strip_prefix("/dns/20180115/zones/") else {
+        return oci_error(404, "NotFound", "no route");
+    };
+    let tokens = st.tokens.clone();
+    let verified = oci_verify(&req, |id| {
+        let token = id.strip_prefix("ST$")?;
+        tokens
+            .iter()
+            .find(|(t, _)| t == token)
+            .map(|(_, k)| k.clone())
+    });
+    if let Err(why) = verified {
+        return deny(&st, 401, "NotAuthenticated", why);
+    }
+    if st.fail_dns > 0 {
+        st.fail_dns -= 1;
+        return deny(&st, 401, "NotAuthenticated", "token expired");
+    }
+    let segs: Vec<String> = rest.split('/').map(percent_decode).collect();
+    let [_zone, records, fqdn] = segs.as_slice() else {
+        return oci_error(404, "NotFound", "no route");
+    };
+    if records != "records" {
+        return oci_error(404, "NotFound", "no route");
+    }
+    let quote = st.quote_rdata;
+    match req.method.as_str() {
+        "GET" => {
+            let items: Vec<_> = st
+                .records
+                .iter()
+                .filter(|(n, _)| n == fqdn)
+                .enumerate()
+                .map(|(i, (n, r))| {
+                    serde_json::json!({"domain": n, "rdata": r, "rtype": "TXT", "ttl": 60, "recordHash": format!("h{i}")})
+                })
+                .collect();
+            Resp::json(200, serde_json::json!({ "items": items }))
+        }
+        "PATCH" => {
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+                return oci_error(400, "InvalidParameter", "bad body");
+            };
+            for item in body["items"].as_array().into_iter().flatten() {
+                let (Some(op), Some(domain), Some(rdata)) = (
+                    item["operation"].as_str(),
+                    item["domain"].as_str(),
+                    item["rdata"].as_str(),
+                ) else {
+                    return oci_error(400, "InvalidParameter", "bad item");
+                };
+                if domain != fqdn || item["rtype"] != "TXT" {
+                    return oci_error(400, "InvalidParameter", "domain or rtype");
+                }
+                let bare = rdata.trim_matches('"').to_string();
+                match op {
+                    "ADD" => {
+                        if item["ttl"] != 60 {
+                            return oci_error(400, "InvalidParameter", "ttl");
+                        }
+                        let held = if quote {
+                            format!("\"{bare}\"")
+                        } else {
+                            bare.clone()
+                        };
+                        st.records.push((fqdn.clone(), held));
+                        dns.add_txt(fqdn, &bare);
+                    }
+                    "REMOVE" => {
+                        // Strict: the rdata must be exactly as held.
+                        let Some(at) = st.records.iter().position(|(n, r)| n == fqdn && r == rdata)
+                        else {
+                            return oci_error(400, "InvalidParameter", "no such record");
+                        };
+                        st.records.remove(at);
+                        if !st
+                            .records
+                            .iter()
+                            .any(|(n, r)| n == fqdn && r.trim_matches('"') == bare)
+                        {
+                            dns.remove_txt(fqdn, &bare);
+                        }
+                    }
+                    _ => return oci_error(400, "InvalidParameter", "operation"),
+                }
+            }
+            Resp::json(200, serde_json::json!({"items": []}))
+        }
+        _ => oci_error(405, "MethodNotAllowed", "method"),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}

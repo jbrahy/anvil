@@ -64,11 +64,22 @@ struct Connector {
     tls: TlsConnector,
     /// Plain `http://` is allowed, to a loopback host only (DNS provider endpoints in tests).
     allow_loopback_http: bool,
+    /// Plain `http://` is also allowed to the OCI instance metadata address.
+    allow_metadata_http: bool,
 }
 
 enum Conn {
     Tls(Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>),
     Plain(TokioIo<TcpStream>),
+}
+
+/// The OCI instance metadata service: plain http on a link-local address.
+const METADATA_HOST: &str = "169.254.169.254";
+
+/// Whether plain http may go to `host`: a loopback host, or the metadata address for a client
+/// that allows it.
+fn plain_http_allowed(host: &str, metadata: bool) -> bool {
+    is_loopback_host(host) || (metadata && host == METADATA_HOST)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -97,7 +108,7 @@ impl Service<http::Uri> for Connector {
                 .unwrap_or(host)
                 .to_string();
             if uri.scheme_str() == Some("http") && this.allow_loopback_http {
-                if !is_loopback_host(&host) {
+                if !plain_http_allowed(&host, this.allow_metadata_http) {
                     return Err("plain http is allowed to a loopback host only".into());
                 }
                 let tcp = this
@@ -193,7 +204,17 @@ impl ApiClient {
         Self::with_roots(&system_roots())
     }
 
+    /// A client that may also use plain http to the OCI instance metadata address. For the
+    /// metadata service only.
+    pub(crate) fn for_metadata() -> Self {
+        Self::build(&RootCertStore::empty(), true)
+    }
+
     pub(crate) fn with_roots(roots: &RootCertStore) -> Self {
+        Self::build(roots, false)
+    }
+
+    fn build(roots: &RootCertStore, allow_metadata_http: bool) -> Self {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -207,6 +228,7 @@ impl ApiClient {
             http,
             tls: TlsConnector::from(Arc::new(config)),
             allow_loopback_http: true,
+            allow_metadata_http,
         };
         ApiClient {
             client: Client::builder(TokioExecutor::new()).build(connector),
@@ -280,6 +302,7 @@ impl AcmeHttp {
             http,
             tls: TlsConnector::from(Arc::new(config)),
             allow_loopback_http: false,
+            allow_metadata_http: false,
         };
         AcmeHttp {
             client: Client::builder(TokioExecutor::new()).build(connector),
@@ -357,6 +380,28 @@ impl HttpClient for AcmeHttp {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Regression caught: the metadata allowance leaks into the provider API clients, so a
+    /// plain http endpoint on a link-local or other address would carry a token in the clear;
+    /// or it is missing, so the OCI provider cannot read its instance identity.
+    #[test]
+    fn plain_http_hosts() {
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            assert!(plain_http_allowed(host, false));
+            assert!(plain_http_allowed(host, true));
+        }
+        assert!(plain_http_allowed("169.254.169.254", true));
+        assert!(!plain_http_allowed("169.254.169.254", false));
+        for host in [
+            "169.254.169.253",
+            "0.0.0.0",
+            "10.0.0.1",
+            "example.com",
+            "169.254.169.254.example.com",
+        ] {
+            assert!(!plain_http_allowed(host, true), "{host}");
+        }
+    }
 
     /// A loopback https server with a throwaway certificate; `serve` gets each connection
     /// after the request head was read.

@@ -5,9 +5,10 @@ mod common;
 use anvil_acme::ProviderKind;
 use anvil_acme::dns::cloudflare::Cloudflare;
 use anvil_acme::dns::credentials::{self, CredentialsError};
+use anvil_acme::dns::oci::Oci;
 use anvil_acme::dns::route53::Route53;
-use anvil_acme::dns::{DnsError, DnsProvider, sigv4};
-use common::fakeapis::{FakeCloudflare, FakeRoute53};
+use anvil_acme::dns::{DnsError, DnsProvider, oci_sign, sigv4};
+use common::fakeapis::{FakeCloudflare, FakeOci, FakeRoute53, OCI_TENANCY};
 use common::fakedns::FakeDns;
 use std::os::unix::fs::PermissionsExt;
 use time::macros::datetime;
@@ -472,5 +473,295 @@ fn credentials_formats() {
         let err = credentials::parse_access_keys(bad, p).unwrap_err();
         assert!(!err.to_string().contains("sek"), "{err}");
         assert!(matches!(err, CredentialsError::Format { .. }), "{bad:?}");
+    }
+}
+
+// ---- OCI ----
+
+fn oci(api: &FakeOci, compartment: Option<&str>) -> Oci {
+    Oci::new(
+        api.metadata(),
+        Some(api.auth()),
+        Some(api.dns()),
+        compartment.map(str::to_string),
+    )
+}
+
+/// OCI's request-signing documentation (Content/API/Concepts/signingrequests.htm, fetched
+/// 2026-11-25) publishes the GET example's exact signing string but no signature value (its
+/// headers show `signature="<your_signature>"`), and its sample key is RSA-1024, which
+/// aws-lc-rs will not load for signing. So this checks the exact published signing string and
+/// the exact header shape, and verifies the signature with the public key.
+///
+/// Regression caught: the signing string differs from OCI's (header order, lowercase method,
+/// the query left off the request target or re-encoded, a port added to the host), so OCI
+/// refuses every request.
+#[test]
+fn oci_signature_matches_published_example() {
+    use aws_lc_rs::signature::{self, KeyPair as _};
+    use base64::Engine;
+    let url = Url::parse(
+        "https://iaas.us-phoenix-1.oraclecloud.com/20160918/instances\
+         ?availabilityDomain=Pjwf%3A%20PHX-AD-1\
+         &compartmentId=ocid1.compartment.oc1..aaaaaaaam3we6vgnherjq5q2idnccdflvjsnog7mlr6rtdb25gilchfeyjxa\
+         &displayName=TeamXInstances\
+         &volumeId=ocid1.volume.oc1.phx.abyhqljrgvttnlx73nmrwfaux7kcvzfs3s66izvxf2h4lgvyndsdsnoiwr5q",
+    )
+    .unwrap();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("date", "Thu, 05 Jan 2014 21:31:40 GMT".parse().unwrap());
+    let published = "date: Thu, 05 Jan 2014 21:31:40 GMT\n\
+        (request-target): get /20160918/instances?availabilityDomain=Pjwf%3A%20PHX-AD-1\
+        &compartmentId=ocid1.compartment.oc1..aaaaaaaam3we6vgnherjq5q2idnccdflvjsnog7mlr6rtdb25gilchfeyjxa\
+        &displayName=TeamXInstances\
+        &volumeId=ocid1.volume.oc1.phx.abyhqljrgvttnlx73nmrwfaux7kcvzfs3s66izvxf2h4lgvyndsdsnoiwr5q\n\
+        host: iaas.us-phoenix-1.oraclecloud.com";
+    assert_eq!(
+        oci_sign::signing_string("GET", &url, &headers, b""),
+        published
+    );
+
+    let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+    let key_id = "ocid1.tenancy.oc1..<unique_ID>/ocid1.user.oc1..<unique_ID>/<key_fingerprint>";
+    let out = oci_sign::sign("GET", &url, &headers, b"", key_id, &key);
+    let auth = out["authorization"].to_str().unwrap();
+    assert!(out["authorization"].is_sensitive());
+    let prefix = format!(
+        "Signature version=\"1\",keyId=\"{key_id}\",algorithm=\"rsa-sha256\",\
+         headers=\"date (request-target) host\",signature=\""
+    );
+    let sig = auth
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("unexpected header {auth}"));
+    let sig = base64::engine::general_purpose::STANDARD
+        .decode(sig)
+        .unwrap();
+    signature::UnparsedPublicKey::new(
+        &signature::RSA_PKCS1_2048_8192_SHA256,
+        key.public_key().as_ref(),
+    )
+    .verify(published.as_bytes(), &sig)
+    .unwrap();
+    assert_eq!(out["date"], "Thu, 05 Jan 2014 21:31:40 GMT");
+    assert_eq!(out["host"], "iaas.us-phoenix-1.oraclecloud.com");
+
+    // The POST example: the body headers follow host, in the documented order.
+    let post =
+        Url::parse("https://iaas.us-phoenix-1.oraclecloud.com/20160918/volumeAttachments").unwrap();
+    let body = br#"{"compartmentId":"x"}"#;
+    let string = oci_sign::signing_string("POST", &post, &headers, body);
+    let names: Vec<&str> = string
+        .lines()
+        .map(|l| l.split_once(": ").unwrap().0)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "date",
+            "(request-target)",
+            "host",
+            "content-length",
+            "content-type",
+            "x-content-sha256"
+        ]
+    );
+    assert!(string.contains("\n(request-target): post /20160918/volumeAttachments\n"));
+    assert!(string.contains(&format!("\ncontent-length: {}\n", body.len())));
+    assert!(string.contains("\ncontent-type: application/json\n"));
+    let out = oci_sign::sign("POST", &post, &headers, body, key_id, &key);
+    assert!(out["authorization"].to_str().unwrap().contains(
+        "headers=\"date (request-target) host content-length content-type x-content-sha256\""
+    ));
+}
+
+/// Regression caught: the federation request is signed with the wrong key or key id (a
+/// lowercase fingerprint, a missing tenancy), the metadata header is left off, or DNS requests
+/// are signed with the instance key instead of the session key. The fake verifies each
+/// signature with the instance's or the session's public key, from a signing string it builds
+/// itself.
+#[tokio::test]
+async fn instance_principal_federation_flow() {
+    let dns = FakeDns::start().await;
+    let api = FakeOci::start(&dns).await;
+    let p = oci(&api, Some("ocid1.compartment.oc1..aaaacompartment1"));
+    let name = "_acme-challenge.example.com";
+    p.add_txt("example.com", name, "value-one").await.unwrap();
+    assert_eq!(api.federations(), 1);
+    assert_eq!(api.metadata_unauthorized(), 0);
+    assert_eq!(dns.txt_values(name), ["value-one"]);
+    assert_eq!(
+        api.records(),
+        [(name.to_string(), "\"value-one\"".to_string())]
+    );
+    let reqs = api.requests();
+    for want in [
+        "GET /opc/v2/identity/cert.pem",
+        "GET /opc/v2/identity/key.pem",
+        "GET /opc/v2/identity/intermediate.pem",
+        "POST /auth/v1/x509",
+        "PATCH /dns/20180115/zones/example.com/records/_acme-challenge.example.com?compartmentId=ocid1.compartment.oc1..aaaacompartment1",
+    ] {
+        assert!(reqs.iter().any(|r| r == want), "{want} not in {reqs:?}");
+    }
+    // Endpoints were all given: the region is not needed.
+    assert!(!reqs.iter().any(|r| r.contains("/instance/")));
+    // The token is reused while fresh.
+    p.add_txt("example.com", name, "value-two").await.unwrap();
+    assert_eq!(api.federations(), 1);
+    assert!(OCI_TENANCY.starts_with("ocid1.tenancy."));
+}
+
+/// Regression caught: a 401 is returned at once (an expired token fails the order), or the
+/// retry loops, federating again and again against a service that keeps refusing.
+#[tokio::test]
+async fn token_refreshed_on_401_once() {
+    let dns = FakeDns::start().await;
+    let api = FakeOci::start(&dns).await;
+    let p = oci(&api, None);
+    let name = "_acme-challenge.example.com";
+    p.add_txt("example.com", name, "v1").await.unwrap();
+    assert_eq!(api.federations(), 1);
+
+    api.fail_next_dns(1);
+    p.add_txt("example.com", name, "v2").await.unwrap();
+    assert_eq!(api.federations(), 2, "one new token after the 401");
+    assert_eq!(dns.txt_values(name), ["v1", "v2"]);
+
+    api.fail_next_dns(2);
+    let err = p.add_txt("example.com", name, "v3").await.unwrap_err();
+    assert_eq!(
+        err,
+        DnsError::Provider {
+            provider: ProviderKind::Oci,
+            status: Some(401),
+            code: Some("NotAuthenticated".into()),
+        }
+    );
+    assert_eq!(
+        api.federations(),
+        3,
+        "a second 401 is an error, not another refresh"
+    );
+    assert_eq!(dns.txt_values(name), ["v1", "v2"]);
+}
+
+/// Regression caught: the token is kept until it expires (requests then fail until a 401
+/// forces a refresh), or replaced on every request.
+#[tokio::test]
+async fn token_refreshed_at_half_lifetime() {
+    let dns = FakeDns::start().await;
+    let api = FakeOci::start(&dns).await;
+    api.set_token_lifetime(4);
+    let p = oci(&api, None);
+    let name = "_acme-challenge.example.com";
+    p.add_txt("example.com", name, "v1").await.unwrap();
+    p.add_txt("example.com", name, "v2").await.unwrap();
+    assert_eq!(api.federations(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    p.add_txt("example.com", name, "v3").await.unwrap();
+    assert_eq!(api.federations(), 2);
+}
+
+/// Regression caught: REMOVE sends the value bare while OCI holds it quoted (the record stays
+/// behind), or removes every value at the name.
+#[tokio::test]
+async fn oci_add_remove_roundtrip() {
+    for quoted in [true, false] {
+        let dns = FakeDns::start().await;
+        let api = FakeOci::start(&dns).await;
+        api.set_quote_rdata(quoted);
+        let p = oci(&api, None);
+        let name = "_acme-challenge.example.com";
+        api.seed_txt(&dns, name, "someone-elses");
+        p.add_txt("example.com", name, "value-one").await.unwrap();
+        p.add_txt("example.com", name, "value-two").await.unwrap();
+        assert_eq!(
+            dns.txt_values(name),
+            ["someone-elses", "value-one", "value-two"]
+        );
+        p.remove_txt("example.com", name, "value-one")
+            .await
+            .unwrap();
+        assert_eq!(dns.txt_values(name), ["someone-elses", "value-two"]);
+        // Removing a value that is not there is not an error.
+        p.remove_txt("example.com", name, "value-one")
+            .await
+            .unwrap();
+        p.remove_txt("example.com", name, "value-two")
+            .await
+            .unwrap();
+        assert_eq!(dns.txt_values(name), ["someone-elses"], "quoted: {quoted}");
+        assert_eq!(
+            api.records(),
+            [(name.to_string(), "\"someone-elses\"".to_string())]
+        );
+    }
+}
+
+/// Regression caught: an error carries the provider's response body, which may echo the
+/// request's `Authorization` header (the `ST$` token, the key id, the signature); or `Debug`
+/// of the provider shows the token, the session key or the instance key.
+#[tokio::test]
+async fn oci_secrets_not_in_errors() {
+    let dns = FakeDns::start().await;
+    let api = FakeOci::start(&dns).await;
+    api.set_echo_auth(true);
+    let p = oci(&api, None);
+    let name = "_acme-challenge.example.com";
+    p.add_txt("example.com", name, "v1").await.unwrap();
+    api.fail_next_dns(2);
+    let dns_err = p.add_txt("example.com", name, "v2").await.unwrap_err();
+    assert!(matches!(
+        dns_err,
+        DnsError::Provider {
+            status: Some(401),
+            ..
+        }
+    ));
+
+    let api2 = FakeOci::start(&dns).await;
+    api2.set_echo_auth(true);
+    api2.set_refuse_federation(true);
+    let p2 = oci(&api2, None);
+    let fed_err = p2.add_txt("example.com", name, "v").await.unwrap_err();
+    assert!(matches!(
+        fed_err,
+        DnsError::Provider {
+            status: Some(401),
+            ..
+        }
+    ));
+
+    let tokens = api.tokens();
+    assert_eq!(tokens.len(), 2);
+    let key_line = api.instance_key_pem().lines().nth(1).unwrap().to_string();
+    for text in [
+        format!("{dns_err}"),
+        format!("{dns_err:?}"),
+        format!("{fed_err}"),
+        format!("{fed_err:?}"),
+        format!("{p:?}"),
+        format!("{p2:?}"),
+    ] {
+        let mut secrets: Vec<&str> = vec![
+            "ST$",
+            "keyId",
+            "signature=",
+            "Signature",
+            "fed-x509",
+            OCI_TENANCY,
+            "Authorization",
+            "Bearer",
+            "PRIVATE KEY",
+            &key_line,
+        ];
+        for t in &tokens {
+            secrets.push(t);
+            secrets.push(t.split('.').nth(1).unwrap());
+        }
+        for secret in secrets {
+            assert!(!text.contains(secret), "{secret:?} leaked into {text:?}");
+        }
     }
 }
