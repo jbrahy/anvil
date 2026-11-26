@@ -166,6 +166,13 @@ impl FakeDns {
         }
     }
 
+    /// A handle that adds and removes TXT values, for a fake provider API to hold.
+    pub fn txt_handle(&self) -> TxtHandle {
+        TxtHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
     pub fn remove_txt(&self, name: &str, value: &str) {
         if let Some(values) = self.table().txt.get_mut(&norm(name)) {
             values.retain(|(v, _)| v != value);
@@ -210,6 +217,29 @@ impl FakeDns {
     /// Every query seen so far.
     pub fn seen(&self) -> Vec<Seen> {
         self.table().seen.clone()
+    }
+}
+
+/// A handle on a `FakeDns`'s TXT records for the fake provider APIs. Answers stop when the
+/// `FakeDns` is dropped.
+#[derive(Clone)]
+pub struct TxtHandle {
+    shared: Arc<Shared>,
+}
+
+impl TxtHandle {
+    pub fn add_txt(&self, name: &str, value: &str) {
+        let mut t = self.shared.table.lock().unwrap();
+        let values = t.txt.entry(norm(name)).or_default();
+        if !values.iter().any(|(v, _)| v == value) {
+            values.push((value.to_string(), Instant::now()));
+        }
+    }
+
+    pub fn remove_txt(&self, name: &str, value: &str) {
+        if let Some(values) = self.shared.table.lock().unwrap().txt.get_mut(&norm(name)) {
+            values.retain(|(v, _)| v != value);
+        }
     }
 }
 

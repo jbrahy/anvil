@@ -2,6 +2,10 @@
 //! own nameservers.
 
 mod client;
+pub mod cloudflare;
+pub mod credentials;
+pub mod route53;
+pub mod sigv4;
 mod solver;
 
 pub use client::Resolver;
@@ -58,10 +62,13 @@ pub enum DnsError {
     NoAddress,
     /// More than 8 CNAMEs in a chain.
     CnameChain,
-    /// A DNS provider's API refused or failed a record change. Carries the HTTP status when
-    /// there was one, never a response body.
+    /// A DNS provider's API refused or failed a request. Carries the HTTP status when there was
+    /// one and the API's error code when it is a short identifier; never a response body or
+    /// any request header.
     Provider {
+        provider: ProviderKind,
         status: Option<u16>,
+        code: Option<String>,
     },
 }
 
@@ -78,10 +85,23 @@ impl fmt::Display for DnsError {
             Self::NoZone => write!(f, "no zone found"),
             Self::NoAddress => write!(f, "nameserver has no address"),
             Self::CnameChain => write!(f, "CNAME chain too long"),
-            Self::Provider { status: Some(s) } => {
-                write!(f, "DNS provider request failed (HTTP {s})")
+            Self::Provider {
+                provider,
+                status,
+                code,
+            } => {
+                let name = match provider {
+                    ProviderKind::Cloudflare => "cloudflare",
+                    ProviderKind::Route53 => "route53",
+                    ProviderKind::Oci => "oci",
+                };
+                write!(f, "{name} request failed")?;
+                match (status, code) {
+                    (Some(s), Some(c)) => write!(f, " (HTTP {s}, code {c})"),
+                    (Some(s), None) => write!(f, " (HTTP {s})"),
+                    (None, _) => Ok(()),
+                }
             }
-            Self::Provider { status: None } => write!(f, "DNS provider request failed"),
         }
     }
 }
@@ -113,4 +133,33 @@ fn host_provider(host: &str) -> Option<ProviderKind> {
     } else {
         None
     }
+}
+
+/// An API error code kept for an error message: a short identifier, never free text.
+pub(crate) fn safe_code(code: &str) -> Option<String> {
+    let ok = !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    ok.then(|| code.to_string())
+}
+
+/// A provider-assigned id that is safe to put in a URL path.
+pub(crate) fn safe_id(id: &str) -> Option<&str> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    ok.then_some(id)
+}
+
+/// `endpoint` with `segments` appended to its path.
+pub(crate) fn endpoint_url(endpoint: &url::Url, segments: &[&str]) -> url::Url {
+    let mut url = endpoint.clone();
+    if let Ok(mut path) = url.path_segments_mut() {
+        path.pop_if_empty().extend(segments);
+    }
+    url
 }

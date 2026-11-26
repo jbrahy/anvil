@@ -62,9 +62,21 @@ pub fn roots_with_extra(extra: Option<&Path>) -> Result<RootCertStore, AcmeError
 struct Connector {
     http: HttpConnector,
     tls: TlsConnector,
+    /// Plain `http://` is allowed, to a loopback host only (DNS provider endpoints in tests).
+    allow_loopback_http: bool,
 }
 
-struct Conn(TokioIo<tokio_rustls::client::TlsStream<TcpStream>>);
+enum Conn {
+    Tls(Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>),
+    Plain(TokioIo<TcpStream>),
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 impl Service<http::Uri> for Connector {
     type Response = Conn;
@@ -78,15 +90,27 @@ impl Service<http::Uri> for Connector {
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let mut this = self.clone();
         Box::pin(async move {
-            if uri.scheme_str() != Some("https") {
-                return Err("an ACME URL must be https".into());
-            }
             let host = uri.host().unwrap_or_default();
             let host = host
                 .strip_prefix('[')
                 .and_then(|h| h.strip_suffix(']'))
                 .unwrap_or(host)
                 .to_string();
+            if uri.scheme_str() == Some("http") && this.allow_loopback_http {
+                if !is_loopback_host(&host) {
+                    return Err("plain http is allowed to a loopback host only".into());
+                }
+                let tcp = this
+                    .http
+                    .call(uri)
+                    .await
+                    .map_err(|e| format!("connecting to {host}: {e}"))?
+                    .into_inner();
+                return Ok(Conn::Plain(TokioIo::new(tcp)));
+            }
+            if uri.scheme_str() != Some("https") {
+                return Err("an ACME URL must be https".into());
+            }
             let name = ServerName::try_from(host.clone())
                 .map_err(|_| format!("{host:?} is not a valid server name"))?;
             let tcp = this
@@ -100,7 +124,7 @@ impl Service<http::Uri> for Connector {
                 .connect(name, tcp)
                 .await
                 .map_err(|e| format!("TLS to {host}: {e}"))?;
-            Ok(Conn(TokioIo::new(tls)))
+            Ok(Conn::Tls(Box::new(TokioIo::new(tls))))
         })
     }
 }
@@ -111,7 +135,10 @@ impl Read for Conn {
         cx: &mut Context<'_>,
         buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        match &mut *self {
+            Conn::Tls(c) => Pin::new(&mut **c).poll_read(cx, buf),
+            Conn::Plain(c) => Pin::new(c).poll_read(cx, buf),
+        }
     }
 }
 
@@ -121,21 +148,90 @@ impl Write for Conn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        match &mut *self {
+            Conn::Tls(c) => Pin::new(&mut **c).poll_write(cx, buf),
+            Conn::Plain(c) => Pin::new(c).poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        match &mut *self {
+            Conn::Tls(c) => Pin::new(&mut **c).poll_flush(cx),
+            Conn::Plain(c) => Pin::new(c).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        match &mut *self {
+            Conn::Tls(c) => Pin::new(&mut **c).poll_shutdown(cx),
+            Conn::Plain(c) => Pin::new(c).poll_shutdown(cx),
+        }
     }
 }
 
 impl Connection for Conn {
     fn connected(&self) -> Connected {
         Connected::new()
+    }
+}
+
+/// One response from a DNS provider's API.
+pub(crate) struct ApiResponse {
+    pub status: u16,
+    pub body: Bytes,
+}
+
+/// The HTTP client for DNS provider APIs: https against the system roots, plain http to a
+/// loopback host, every request bounded by 30 seconds and every body by 1 MiB. A transport
+/// failure carries no text: URLs and headers must not reach an error.
+pub(crate) struct ApiClient {
+    client: Client<Connector, Full<Bytes>>,
+}
+
+impl ApiClient {
+    pub(crate) fn new() -> Self {
+        Self::with_roots(&system_roots())
+    }
+
+    pub(crate) fn with_roots(roots: &RootCertStore) -> Self {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default protocol versions")
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(Duration::from_secs(10)));
+        let connector = Connector {
+            http,
+            tls: TlsConnector::from(Arc::new(config)),
+            allow_loopback_http: true,
+        };
+        ApiClient {
+            client: Client::builder(TokioExecutor::new()).build(connector),
+        }
+    }
+
+    /// Send `req`; `Err` means no response was read in time.
+    pub(crate) async fn send(&self, req: http::Request<Full<Bytes>>) -> Result<ApiResponse, ()> {
+        let fut = self.client.request(req);
+        let work = async {
+            let rsp = fut.await.map_err(|_| ())?;
+            let (parts, body) = rsp.into_parts();
+            let body = Limited::new(body, MAX_BODY)
+                .collect()
+                .await
+                .map_err(|_| ())?
+                .to_bytes();
+            Ok(ApiResponse {
+                status: parts.status.as_u16(),
+                body,
+            })
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, work)
+            .await
+            .map_err(|_| ())?
     }
 }
 
@@ -183,6 +279,7 @@ impl AcmeHttp {
         let connector = Connector {
             http,
             tls: TlsConnector::from(Arc::new(config)),
+            allow_loopback_http: false,
         };
         AcmeHttp {
             client: Client::builder(TokioExecutor::new()).build(connector),

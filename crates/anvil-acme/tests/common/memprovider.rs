@@ -109,7 +109,11 @@ impl DnsProvider for MemProvider {
                 },
             ));
             if self.fail_add.load(Ordering::SeqCst) {
-                return Err(DnsError::Provider { status: Some(403) });
+                return Err(DnsError::Provider {
+                    provider: self.kind,
+                    status: Some(403),
+                    code: None,
+                });
             }
             self.dns.add_txt(fqdn, value);
             let now = self.dns.txt_values(fqdn).len();
@@ -136,7 +140,11 @@ impl DnsProvider for MemProvider {
                 },
             ));
             if self.fail_remove.load(Ordering::SeqCst) {
-                return Err(DnsError::Provider { status: Some(500) });
+                return Err(DnsError::Provider {
+                    provider: self.kind,
+                    status: Some(500),
+                    code: None,
+                });
             }
             self.dns.remove_txt(fqdn, value);
             Ok(())

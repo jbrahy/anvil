@@ -130,6 +130,7 @@ dependencies = [
  "toml",
  "tower-service",
  "tracing",
+ "url",
  "x509-parser",
  "zeroize",
 ]
@@ -2233,6 +2234,7 @@ dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
+ "serde",
 ]
 
 [[package]]
