@@ -733,7 +733,8 @@ Counters in `store`:
 - `http_req_rate(<window>)`: requests counted by `track`. A window is 1 second to 24 hours (`1s`, `1m`, `24h`).
 - `http_err_rate(<window>)`: tracked requests answered with a 4xx or 5xx status (see "Counting rules").
 - `conn_cur`: connections currently open that tracked this key. A connection counts once per table, under the
-  first key it tracked there, however many requests or HTTP/2 streams it carries.
+  first key it tracked there, however many requests or HTTP/2 streams it carries. An entry held by an open
+  tracked connection is never evicted (see "Memory and eviction").
 - `gpc(<n>)`: `n` general-purpose counters, 1 to 8, raised by `inc_gpc`. Indexes are 0-based (`gpc(3)` gives
   `gpc[0]` to `gpc[2]`). A `gpc` counter is a rate over the table's longest window, so a table that stores
   `gpc` must also store `http_req_rate` or `http_err_rate`.
@@ -771,7 +772,8 @@ previous bucket weighted by the part of it still inside the window, rounded down
   smaller of the counter's window and 60 seconds; 1 second for `conn_cur`; for `gpc` the table's longest window,
   capped at 60. A 429 not reached through a `rate` match has no `Retry-After`.
 - `{ tarpit = { status = 429, delay = "10s" } }` (terminal) holds the request, then answers with the status.
-  Defaults are 429 and 10 seconds; the delay is 1 to 60 seconds.
+  Defaults are 429 and 10 seconds; the delay is 1 to 60 seconds. A tarpit that answers 429 after a `rate`
+  match carries `Retry-After` like a `deny`; a tarpit with another status has no header.
 
 `anvil explain` and `anvil validate` read tables the same way but never create, raise or touch an entry.
 `validate` rejects an unknown table, a counter the table does not store, and a `gpc` index out of range.
@@ -796,7 +798,7 @@ after the answer. On HTTP/2 one stream is held and the connection stays open. `i
 `body_timeout` do not apply during the hold. If the client leaves, the hold ends and the log line says
 `tarpit` with term `client_abort`.
 
-At most `[global.limits] max_tarpit` requests are held at once (default 1024). Past that, a request is
+At most `[global.limits] max_tarpit` requests are held at once (default 1024, at most 100000). Past that, a request is
 answered at once without holding, and with `max_tarpit = 0` every tarpit answers at once. On shutdown held
 requests are answered at once, and `run` waits at most about a second for those answers.
 
@@ -804,9 +806,13 @@ requests are answered at once, and `run` waits at most about a second for those 
 
 A table is split into shards (the smaller of 64 and `size`), each its own lock over a least-recently-used
 map; no lock is held across an await. A full table evicts the least recently used entry (plain LRU, as
-HAProxy does); an entry untouched for `expire` is dropped by a sweep. For `src_ip` keys, evicting someone
+HAProxy does); an entry untouched for `expire` is dropped by a sweep. Entries held by an open tracked
+connection (`conn_cur` above 0) are never evicted: if a shard is full of them, a new key is not stored, so
+it is not tracked until one closes, and a `rate` matcher on it reads false (that key is not limited). Size
+tables well above your expected concurrent connections. For `src_ip` keys, evicting someone
 means sending from many addresses, one per /64 for IPv6. Memory is bounded: `size` entries at most, and
-`anvil validate -v` prints each table's worst case, for example `table per_ip: up to 100000 entries, about
+`anvil validate -v` prints each table's worst case, a fixed per-entry estimate rather than a measurement
+(header and var keys are costed at 256 bytes), for example `table per_ip: up to 100000 entries, about
 16800000 bytes` for one request-rate counter.
 
 ### Reload
@@ -879,7 +885,9 @@ then = [{ deny = 429 }]
 ```
 
 Per-IP limits on x402 retries: track bots in a table that stores `http_err_rate`, deny past a threshold, and
-put both rules before the `x402` rule. Mind the caution above: a 402 is a 4xx.
+put both rules before the `x402` rule. A client over the threshold is refused 429 before it can pay, so
+a paying bot that also collects errors can lock itself out until the window passes. Mind the caution above:
+a 402 is a 4xx.
 
 ```toml
 [[listeners.rules]]
