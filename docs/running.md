@@ -296,7 +296,11 @@ routes; with none left it stops.
 A wildcard (`*.example.com`, routed by a suffix matcher) is renewed whenever a configured
 `[acme.dns]` provider serves its zone. With no `[acme.dns]` section at all, a stored certificate
 that holds a wildcard, or a name with no possible challenge (an IP address), cannot be renewed:
-renewing without that name would silently drop it, so anvil does not renew such a certificate. From
+renewing without that name would silently drop it, so anvil does not renew such a certificate. The
+same holds with a provider configured for a name two or more labels under a suffix
+(`x.y.example.com` under `suffix = ".example.com"`, for example from an imported certbot lineage):
+`*.example.com` does not cover it, so its reason is `two or more labels under a wildcard: no
+wildcard covers it` (a nested suffix whose own wildcard covers it, `.y.example.com`, is fine). From
 its renewal point on, a `cannot_renew` line says so once a day (see "Log lines"), and the usual
 expiry alerts follow. Add a provider section for the zone, or renew the certificate outside anvil
 (see "Importing from certbot"). A wildcard whose suffix route is gone has left the routes, and the
