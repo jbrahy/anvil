@@ -365,7 +365,7 @@ fn ipv6_masked_and_mapped_v4() {
     assert!(key("2001:db8:1:2:aaaa::1") == key("2001:db8:1:2:bbbb::2"));
     assert!(key("2001:db8:1:2::1") != key("2001:db8:1:3::1"));
     assert!(key("::ffff:1.2.3.4") == key("1.2.3.4"));
-    assert_eq!(key("1.2.3.4").as_bytes(), &[1, 2, 3, 4]);
+    assert!(key("1.2.3.4").as_bytes() == [1, 2, 3, 4], "key mismatch");
     assert_eq!(key("2001:db8:1:2:aaaa::1").as_bytes().len(), 16);
     // A configured prefix of 48 groups two /64s of one /48.
     let p48 = compile(
@@ -375,6 +375,33 @@ fn ipv6_masked_and_mapped_v4() {
     let k48 = |ip: &str| req().peer(ip).eval(&p48).tracks.remove(0).key;
     assert!(k48("2001:db8:1:2::1") == k48("2001:db8:1:3::1"));
     assert!(k48("2001:db8:1::1") != k48("2001:db8:2::1"));
+    // Non-byte-aligned prefix 65: addresses differing only in the first bit past the
+    // prefix share a key; differing in the last bit inside it do not. /128 keeps all bits.
+    let mk = |prefix: u8| {
+        compile(
+            &format!(
+                "[stick_tables.pp]\nkey = \"src_ip\"\nstore = [\"conn_cur\"]\nsize = 10\nexpire = \"1m\"\nipv6_prefix = {prefix}\n"
+            ),
+            "[[listeners.rules]]\nthen = [{ track = \"pp\" }]\n",
+        )
+    };
+    let p65 = mk(65);
+    let k65 = |ip: &str| req().peer(ip).eval(&p65).tracks.remove(0).key;
+    // Bit 65 (0-based 64) is the top bit of the 9th byte.
+    assert!(k65("2001:db8:1:2:0::1") != k65("2001:db8:1:2:8000::1"));
+    // Bit 66 (0-based 65) is past the prefix.
+    assert!(k65("2001:db8:1:2:4000::1") == k65("2001:db8:1:2:0::1"));
+    assert!(k65("2001:db8:1:2:7fff::1") == k65("2001:db8:1:2:0::9"));
+    let p33 = mk(33);
+    let k33 = |ip: &str| req().peer(ip).eval(&p33).tracks.remove(0).key;
+    // Prefix 33 keeps the top bit of the third group and drops the rest.
+    assert!(k33("2001:0:8000::1") != k33("2001:0:0::1"));
+    assert!(k33("2001:0:7fff::1") == k33("2001:0:0::1"));
+    assert!(k33("2001:0:4000::1") == k33("2001:0:0::9"));
+    let p128 = mk(128);
+    let k128 = |ip: &str| req().peer(ip).eval(&p128).tracks.remove(0).key;
+    assert!(k128("2001:db8::1") != k128("2001:db8::2"));
+    assert!(k128("2001:db8::1") == k128("2001:db8::1"));
     let spec = &p48.stick_tables()["p48"];
     assert_eq!(spec.ipv6_prefix, 48);
 }
@@ -414,8 +441,8 @@ then = [{ set_real_ip = "cf" }, { track = "by_var" }]
     let d = req().header("x-real", b"5.6.7.8").eval(&p);
     assert_eq!(d.tracks.len(), 2);
     // First track ran before set_real_ip: the peer. Second after: the real IP.
-    assert_eq!(d.tracks[0].key.as_bytes(), &[9, 9, 9, 9]);
-    assert_eq!(d.tracks[1].key.as_bytes(), &[5, 6, 7, 8]);
+    assert!(d.tracks[0].key.as_bytes() == [9, 9, 9, 9], "key mismatch");
+    assert!(d.tracks[1].key.as_bytes() == [5, 6, 7, 8], "key mismatch");
 }
 
 #[test]
@@ -466,11 +493,11 @@ fn long_key_hashed() {
     let p = compile("", "[[listeners.rules]]\nthen = [{ track = \"by_key\" }]\n");
     let key = |v: &[u8]| req().header("x-api-key", v).eval(&p).tracks.remove(0).key;
     let v256 = vec![b'a'; 256];
-    assert_eq!(key(&v256).as_bytes(), v256.as_slice());
+    assert!(key(&v256).as_bytes() == v256.as_slice(), "key mismatch");
     let mut long = vec![b'a'; 300];
     let k = key(&long);
     let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &long);
-    assert_eq!(k.as_bytes(), want.as_ref());
+    assert!(k.as_bytes() == want.as_ref(), "key mismatch");
     assert_eq!(k.as_bytes().len(), 32);
     let mut other = long.clone();
     *other.last_mut().unwrap() = b'b';
@@ -498,7 +525,7 @@ fn retry_after_by_counter_kind() {
     let p = |table: &str, counter: &str| {
         let r = req().header("x-api-key", b"k");
         let pol = compile(
-            "[stick_tables.long]\nkey = \"src_ip\"\nstore = [\"http_req_rate(10m)\", \"gpc(1)\"]\nsize = 10\nexpire = \"1h\"\n",
+            "[stick_tables.long]\nkey = \"src_ip\"\nstore = [\"http_req_rate(10m)\", \"gpc(1)\"]\nsize = 10\nexpire = \"1h\"\n[stick_tables.errl]\nkey = \"src_ip\"\nstore = [\"http_req_rate(5s)\", \"http_err_rate(20s)\", \"gpc(1)\"]\nsize = 10\nexpire = \"1m\"\n",
             &rate_deny(table, counter, 0),
         );
         let c = Fixed {
@@ -522,6 +549,9 @@ fn retry_after_by_counter_kind() {
     assert_eq!(g.retry_after, Some(60));
     // A window over 60 s is capped: 10m -> 60.
     assert_eq!(p("long", "http_req_rate").retry_after, Some(60));
+    // gpc of a table whose longest window is the error rate (20s, not the 5s request rate).
+    assert_eq!(p("errl", "gpc[0]").retry_after, Some(20));
+    assert_eq!(p("errl", "http_req_rate").retry_after, Some(5));
     // gpc of by_key: longest window 10s.
     assert_eq!(p("by_key", "gpc[0]").retry_after, Some(10));
 }
@@ -752,4 +782,89 @@ fn estimated_bytes_is_fixed_per_entry() {
     assert!(a.estimated_bytes() > 0);
     // by_key keys can be 256 bytes, so an entry costs more than a 16-byte IP key's.
     assert!(b.estimated_bytes() / 100 > 256);
+}
+
+#[test]
+fn limit_is_rolled_back_with_its_rule() {
+    // Regression: a rate match in a rule that is then rolled back (map miss) must not
+    // leave `limited` set for a later deny. Break-and-prove: delete `w.limit = saved.6`
+    // in eval.rs `walk` and this test fails.
+    let src = cfg(
+        "[maps.m]\nfile = \"m.txt\"\n",
+        r#"
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }
+then = [{ site = { from_map = "m" } }]
+[[listeners.rules]]
+then = [{ deny = 403 }]
+"#,
+    );
+    let p = files_policy(&src, &[("m", &["known.example s"])]).unwrap();
+    let c = Fixed {
+        value: 9,
+        held: false,
+    };
+    let d = req().eval_with(&p, &c);
+    assert!(denied(&d));
+    assert!(d.limited.is_none());
+}
+
+#[test]
+fn empty_and_repeated_header_and_var_keys() {
+    // Pins: a present-but-empty header or var is one shared (empty) key, and a repeated
+    // header uses its first value only.
+    let p = compile(
+        "",
+        r#"
+[[listeners.rules]]
+then = [{ set_var = { name = "tenant", value = "" } }, { track = "by_key" }, { track = "by_var" }]
+"#,
+    );
+    let d = req().header("x-api-key", b"").eval(&p);
+    assert_eq!(d.tracks.len(), 2);
+    assert!(d.tracks.iter().all(|t| t.key.as_bytes().is_empty()));
+    let p = compile("", "[[listeners.rules]]\nthen = [{ track = \"by_key\" }]\n");
+    let first = req()
+        .header("x-api-key", b"one")
+        .eval(&p)
+        .tracks
+        .remove(0)
+        .key;
+    let both = req()
+        .header("x-api-key", b"one")
+        .header("x-api-key", b"two")
+        .eval(&p)
+        .tracks
+        .remove(0)
+        .key;
+    assert!(first == both, "key mismatch");
+}
+
+#[test]
+fn gpc_index_is_plain_digits() {
+    // Regression: `gpc[01]` and `gpc[+1]` must not name counter 1.
+    for bad in ["gpc[01]", "gpc[+1]", "gpc[ 1]", "gpc[-0]", "gpc[]"] {
+        let got = errors("", &rate_deny("per_ip", bad, 1));
+        assert!(got.contains("is not http_req_rate"), "{bad}: {got}");
+    }
+    assert_eq!(errors("", &rate_deny("per_ip", "gpc[0]", 1)), "compiled");
+    assert_eq!(errors("", &rate_deny("per_ip", "gpc[2]", 1)), "compiled");
+}
+
+#[test]
+fn identity_ignores_store_order() {
+    let mk = |store: &str| {
+        compile(
+            &format!(
+                "[stick_tables.x]\nkey = \"src_ip\"\nstore = {store}\nsize = 10\nexpire = \"5m\"\n"
+            ),
+            "",
+        )
+        .stick_tables()["x"]
+            .clone()
+    };
+    let a = mk("[\"http_req_rate(1m)\", \"conn_cur\", \"gpc(2)\"]");
+    let b = mk("[\"gpc(2)\", \"http_req_rate(1m)\", \"conn_cur\"]");
+    assert!(a.same_identity(&b));
+    assert!(!a.same_identity(&mk("[\"gpc(2)\", \"http_req_rate(2m)\", \"conn_cur\"]")));
 }

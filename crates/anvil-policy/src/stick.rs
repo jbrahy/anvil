@@ -87,6 +87,12 @@ impl RateCounter {
             "conn_cur" => Some(RateCounter::ConnCur),
             _ => {
                 let i = s.strip_prefix("gpc[")?.strip_suffix(']')?;
+                let plain = !i.is_empty()
+                    && i.bytes().all(|b| b.is_ascii_digit())
+                    && (i == "0" || !i.starts_with('0'));
+                if !plain {
+                    return None;
+                }
                 i.parse::<u8>().ok().map(RateCounter::Gpc)
             }
         }
@@ -172,7 +178,7 @@ impl StickSpec {
         self.key == other.key
             && self.ipv6_prefix == other.ipv6_prefix
             && self.table.size == other.table.size
-            && self.table.counters == other.table.counters
+            && same_counters(&self.table.counters, &other.table.counters)
     }
 
     /// The longest window among the stored rates, in milliseconds.
@@ -248,6 +254,11 @@ impl StickSpec {
             KeyKind::Var(name) => state.vars.get(name).map(|v| string_key(v.as_bytes())),
         }
     }
+}
+
+/// Counters compared as a set: store order does not matter, windows and sizes do.
+fn same_counters(a: &[CounterSpec], b: &[CounterSpec]) -> bool {
+    a.len() == b.len() && a.iter().all(|c| b.contains(c)) && b.iter().all(|c| a.contains(c))
 }
 
 /// IPv4 (including IPv4-mapped IPv6) as 4 bytes; IPv6 masked to `prefix` bits as 16.
