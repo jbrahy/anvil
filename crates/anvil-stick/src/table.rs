@@ -91,6 +91,9 @@ struct Node {
     entry: Entry,
     prev: usize,
     next: usize,
+    /// In the LRU list. Entries with an open connection are kept off it, so
+    /// eviction and sweeps never walk past them.
+    linked: bool,
 }
 
 /// Window lengths and presence of each counter, fixed at construction.
@@ -127,6 +130,7 @@ impl Shard {
     }
 
     fn unlink(&mut self, i: usize) {
+        self.nodes[i].linked = false;
         let (p, n) = (self.nodes[i].prev, self.nodes[i].next);
         if p == NIL {
             self.head = n;
@@ -141,6 +145,7 @@ impl Shard {
     }
 
     fn push_front(&mut self, i: usize) {
+        self.nodes[i].linked = true;
         self.nodes[i].prev = NIL;
         self.nodes[i].next = self.head;
         if self.head != NIL {
@@ -153,8 +158,10 @@ impl Shard {
     }
 
     fn remove(&mut self, i: usize) {
-        self.unlink(i);
-        let key = self.nodes[i].key.clone();
+        if self.nodes[i].linked {
+            self.unlink(i);
+        }
+        let key = std::mem::replace(&mut self.nodes[i].key, Arc::from(&[][..]));
         self.map.remove(&key);
         self.nodes[i].entry = Entry::default();
         self.free.push(i);
@@ -176,14 +183,12 @@ impl Shard {
             if i == NIL {
                 break;
             }
+            // Only closed entries are listed, in touch order, coldest last.
             let prev = self.nodes[i].prev;
-            if self.nodes[i].entry.conn == 0 {
-                if self.expired(i, now, expire) {
-                    self.remove(i);
-                } else {
-                    break; // list is in touch order: the rest are newer
-                }
+            if !self.expired(i, now, expire) {
+                break; // the rest are newer
             }
+            self.remove(i);
             i = prev;
         }
     }
@@ -208,14 +213,12 @@ impl Shard {
             return None;
         }
         if self.map.len() >= self.cap {
-            let mut victim = self.tail;
-            while victim != NIL && self.nodes[victim].entry.conn > 0 {
-                victim = self.nodes[victim].prev;
-            }
-            if victim == NIL {
+            // The coldest closed entry; none means the shard is full of open
+            // connections and the key is not stored.
+            if self.tail == NIL {
                 return None;
             }
-            self.remove(victim);
+            self.remove(self.tail);
         }
         let k: Arc<[u8]> = Arc::from(key.as_bytes());
         let entry = Entry {
@@ -228,6 +231,7 @@ impl Shard {
             entry,
             prev: NIL,
             next: NIL,
+            linked: false,
         };
         let i = if let Some(i) = self.free.pop() {
             self.nodes[i] = node;
@@ -237,14 +241,17 @@ impl Shard {
             self.nodes.len() - 1
         };
         self.map.insert(k, i);
-        self.push_front(i);
         Some(i)
     }
 
+    /// Records a touch and puts the node where its state says: at the head
+    /// of the list when closed, off the list while a connection is open.
     fn touch(&mut self, i: usize, now: u64) {
         self.nodes[i].entry.last_touch = now;
-        if self.head != i {
+        if self.nodes[i].linked && (self.head != i || self.nodes[i].entry.conn > 0) {
             self.unlink(i);
+        }
+        if !self.nodes[i].linked && self.nodes[i].entry.conn == 0 {
             self.push_front(i);
         }
     }
@@ -328,8 +335,8 @@ impl Table {
         let Some(i) = s.find_or_insert(key, now, expire, &self.layout) else {
             return false;
         };
-        s.touch(i, now);
         f(&mut s.nodes[i].entry, now, &self.layout);
+        s.touch(i, now);
         true
     }
 
@@ -365,9 +372,9 @@ impl Table {
         let mut s = self.shard(key).lock();
         s.sweep(now, expire);
         if let Some(i) = s.find(key.as_bytes(), now, expire) {
-            s.touch(i, now);
             let e = &mut s.nodes[i].entry;
             e.conn = e.conn.saturating_sub(1);
+            s.touch(i, now);
         }
     }
 
@@ -410,5 +417,94 @@ impl Table {
     /// Changes the expiry; applies to entries already held.
     pub fn set_expire(&self, ms: u64) {
         self.expire_ms.store(ms, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        Layout {
+            req: Some(60_000),
+            err: None,
+            conn: true,
+            gpc_n: 0,
+            gpc_w: 1,
+        }
+    }
+
+    fn key(n: u64) -> Key {
+        Key::from(n.to_be_bytes().to_vec())
+    }
+
+    // Regression that fails it: open entries left on the LRU list, so that
+    // eviction and sweeps must walk past them (unbounded work under the lock).
+    #[test]
+    fn open_entries_are_off_the_list() {
+        let l = layout();
+        let mut s = Shard::new(1_000);
+        for n in 0..500 {
+            let i = s.find_or_insert(&key(n), 0, 10_000, &l).unwrap();
+            s.nodes[i].entry.conn = 1;
+            s.touch(i, 0);
+        }
+        assert!(s.tail == NIL && s.head == NIL, "open entries are listed");
+        // Closing puts one back at the head.
+        let i = s.find(key(3).as_bytes(), 0, 10_000).unwrap();
+        s.nodes[i].entry.conn = 0;
+        s.touch(i, 1);
+        assert!(s.head == i && s.tail == i);
+    }
+
+    // Regression that fails it: a full shard of open entries scanned or evicted.
+    #[test]
+    fn full_of_open_is_refused_without_a_walk() {
+        let l = layout();
+        let mut s = Shard::new(50);
+        for n in 0..50 {
+            let i = s.find_or_insert(&key(n), 0, 10_000, &l).unwrap();
+            s.nodes[i].entry.conn = 1;
+            s.touch(i, 0);
+        }
+        assert!(s.find_or_insert(&key(999), 0, 10_000, &l).is_none());
+        assert!(s.map.len() == 50);
+    }
+
+    // Regression that fails it: a sweep without a work bound.
+    #[test]
+    fn one_sweep_removes_at_most_the_budget() {
+        let l = layout();
+        let mut s = Shard::new(1_000);
+        for n in 0..200 {
+            let i = s.find_or_insert(&key(n), 0, 10_000, &l).unwrap();
+            s.touch(i, 0);
+        }
+        s.sweep(20_000, 10_000);
+        assert!(s.map.len() == 200 - SWEEP_BUDGET);
+        // Not again within a second.
+        s.sweep(20_500, 10_000);
+        assert!(s.map.len() == 200 - SWEEP_BUDGET);
+        s.sweep(21_000, 10_000);
+        assert!(s.map.len() == 200 - 2 * SWEEP_BUDGET);
+    }
+
+    // Regression that fails it: conn_close leaving the entry off the list, so
+    // it could never be evicted or expired again.
+    #[test]
+    fn closed_entry_rejoins_the_list() {
+        let clock = Arc::new(crate::FakeClock::new(1_000));
+        let spec = TableSpec {
+            size: 10,
+            expire_ms: 10_000,
+            counters: vec![CounterSpec::ConnCur],
+        };
+        let t = Table::new(spec, clock);
+        let k = key(1);
+        assert!(t.conn_open(&k));
+        assert!(t.shard(&k).lock().head == NIL);
+        t.conn_close(&k);
+        let s = t.shard(&k).lock();
+        assert!(s.head != NIL && s.head == s.tail);
     }
 }

@@ -36,7 +36,7 @@ impl Window {
 
     pub(crate) fn rate(&self, now: u64, window_ms: u64) -> u64 {
         let (cur, prev) = self.view(now, window_ms);
-        let elapsed = (now % window_ms).min(window_ms);
+        let elapsed = now % window_ms;
         let weighted = u128::from(prev) * u128::from(window_ms - elapsed) / u128::from(window_ms);
         cur.saturating_add(u64::try_from(weighted).unwrap_or(u64::MAX))
     }

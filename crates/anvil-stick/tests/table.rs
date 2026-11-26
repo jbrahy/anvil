@@ -103,7 +103,12 @@ fn size_bound_holds_under_flood() {
         assert!(t.len() <= 1_000);
     }
     assert!(t.read(&last, Counter::ReqRate) == 1, "newest key missing");
-    assert!(t.read(&hot, Counter::ReqRate) > 0, "hot key evicted");
+    // All tracks share one instant and one window: 1 initial + 10,000 more.
+    // Any eviction of the hot key resets its count.
+    assert!(
+        t.read(&hot, Counter::ReqRate) == 10_001,
+        "hot key was evicted"
+    );
 }
 
 #[test]
@@ -118,25 +123,20 @@ fn small_and_odd_sizes_respect_bound() {
     }
 }
 
+// Regression that fails it: Shard::sweep removed or never run.
 #[test]
 fn expire_drops_untouched() {
-    let (t, c) = table(100, MIN);
-    let (a, b) = (key(1), key(2));
-    t.track(&a);
-    t.track(&b);
-    c.advance(MIN / 2);
-    t.track(&b);
-    c.advance(MIN / 2 + 1);
-    assert!(t.read(&a, Counter::ReqRate) == 0);
-    assert!(t.read(&b, Counter::ReqRate) > 0);
-    // lazy sweep eventually removes a from len()
-    c.advance(2_000);
-    t.track(&b);
-    c.advance(2_000);
-    for i in 10..200u64 {
+    let (t, c) = table(100_000, 10_000);
+    for i in 0..10 {
         t.track(&key(i));
     }
-    assert!(t.len() <= 100);
+    assert!(t.len() == 10);
+    c.advance(20_000);
+    // Touch every shard with new keys; each sweeps its expired entries.
+    for i in 100..3_100 {
+        t.track(&key(i));
+    }
+    assert!(t.len() == 3_000, "expired entries were not swept");
 }
 
 #[test]

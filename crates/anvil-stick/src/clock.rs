@@ -1,21 +1,31 @@
 //! Time source, injectable so window maths never sleeps in tests.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-/// A source of milliseconds since an arbitrary fixed epoch.
+/// A source of milliseconds since an fixed epoch of the clock's choosing.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-/// Wall clock (Unix epoch milliseconds).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClock;
+/// Monotonic clock: milliseconds since this clock was created.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 
