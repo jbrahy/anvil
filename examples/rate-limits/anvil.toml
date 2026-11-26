@@ -1,0 +1,124 @@
+# Rate limits and tarpit on loopback: anvil on 127.0.0.1:18088 in front of any HTTP server on
+# 127.0.0.1:9099. Validate only: `anvil validate examples/rate-limits/anvil.toml`.
+# See docs/running.md, "Rate limits and tarpit". Every name, address and key here is a placeholder.
+
+[global.limits]
+max_tarpit = 256                    # most requests the tarpit holds at once (default 1024; 0 answers at once)
+
+# Never counted or limited: documentation ranges, replace with your own.
+[lists.exempt]
+file = "exempt.list"
+kind = "cidr"
+
+# Tables. Each needs a key, a store, a size and an expire; there are no defaults.
+[stick_tables.per_ip]               # global per-IP limit: 100 requests a minute
+key = "src_ip"
+store = ["http_req_rate(1m)"]
+size = 100_000                      # entries, a hard bound; the least recently used one is evicted when full
+expire = "2m"                       # at least the longest window
+ipv6_prefix = 64                    # IPv6 clients count per /64 (default 64, 32 to 128)
+
+[stick_tables.posts]                # per-site POST limit
+key = "src_ip"
+store = ["http_req_rate(1m)"]
+size = 50_000
+expire = "2m"
+
+[stick_tables.by_path]              # per-path limit: only /login requests are tracked, so the count is per visitor
+key = "src_ip"                      # on that path
+store = ["http_req_rate(1m)"]
+size = 50_000
+expire = "2m"
+
+[stick_tables.bot_402]              # per-IP limit on repeated 402 retries: 4xx answers include 402
+key = "src_ip"
+store = ["http_err_rate(1m)"]
+size = 50_000
+expire = "2m"
+
+[stick_tables.scanners]             # tarpit: count 404s, then hold the request before answering
+key = "src_ip"
+store = ["http_err_rate(10m)", "http_req_rate(10m)"]
+size = 50_000
+expire = "20m"
+
+# x402 with placeholders only (see examples/x402-testnet). Never use real funds or keys here.
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+price = "0.01"
+network = "eip155:84532"
+asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+asset_decimals = 6
+asset_name = "USDC"
+asset_version = "2"
+facilitator = "https://x402.org/facilitator"
+auth = "none"
+
+[upstreams.app]
+servers = ["127.0.0.1:9099"]
+
+[sites.app]
+upstream = "app"
+
+# Site rules run after the listener rules pick the site.
+[[sites.app.rules]]
+match = { method = ["POST", "PATCH"] }
+then = [{ track = "posts" }]
+
+[[sites.app.rules]]
+match = { all = [{ method = ["POST", "PATCH"] }, { rate = { table = "posts", counter = "http_req_rate", above = 20 } }] }
+then = [{ deny = 429 }]          # 429 carries Retry-After: 60
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:18088"]
+default_site = "app"
+
+# 1. set_real_ip (none here: loopback has no trusted proxy) must come before any track on src_ip.
+#    With a proxy in front: [trusted_proxies.x] plus a rule `then = [{ set_real_ip = "x" }]` here.
+
+# 2. Exempt clients are routed to the site here and never reach the listener tracks below
+#    (the site's own POST rules still apply to them).
+[[listeners.rules]]
+match = { src_ip = "@exempt" }
+then = [{ site = "app" }]
+
+# 3. Global per-IP limit.
+[[listeners.rules]]
+then = [{ track = "per_ip" }]
+
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } }
+then = [{ deny = 429 }]          # Retry-After: 60 (the window, capped at 60)
+
+# 4. Per-path limit: 10 login attempts a minute.
+[[listeners.rules]]
+match = { path = "/login" }
+then = [{ track = "by_path" }]
+
+[[listeners.rules]]
+match = { all = [{ path = "/login" }, { rate = { table = "by_path", counter = "http_req_rate", above = 10 } }] }
+then = [{ deny = 429 }]
+
+# 5. Per-IP limit on x402 retries. A bot that keeps retrying without paying collects 402s, and every
+#    4xx counts toward http_err_rate. The limit sits before the x402 rule. Caution: normal payment
+#    flows also produce one 402 per fetch, so keep the threshold well above that.
+[[listeners.rules]]
+match = { bot = true }
+then = [{ track = "bot_402" }]
+
+[[listeners.rules]]
+match = { rate = { table = "bot_402", counter = "http_err_rate", above = 30 } }
+then = [{ deny = 429 }]
+
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }]
+
+# 6. Tarpit: a client that collects many errors waits 10 s per request instead of hammering.
+[[listeners.rules]]
+then = [{ track = "scanners" }]
+
+[[listeners.rules]]
+match = { rate = { table = "scanners", counter = "http_err_rate", above = 20 } }
+then = [{ tarpit = { status = 429, delay = "10s" } }]

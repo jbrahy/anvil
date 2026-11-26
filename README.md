@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Static files, rate limiting, and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -20,6 +20,7 @@ The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, sha
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout; diagnostics on stderr.
+- Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic SIGHUP reloads of policy, maps, lists, upstreams, and certificates on Unix.
 - `validate` and `explain` commands for checking configuration and tracing routing without starting listeners.
 
@@ -636,7 +637,7 @@ The design documents describe a broader roadmap. The following are **not impleme
 
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
-- Stick-table rate limiting, Prometheus metrics, and an admin API.
+- Sharing stick-table counts between nodes (phase 5), admin commands to show or clear tables (3b), Prometheus metrics, and an admin API.
 - WebSocket or generic HTTP upgrade tunneling.
 - Least-connections, weighted, or hash-based balancing.
 - Sandboxing, privilege dropping, systemd socket activation, and zero-downtime binary handoff. Run Anvil with only the OS privileges it needs.

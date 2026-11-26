@@ -698,6 +698,214 @@ target="$scratch"
 case "$target" in /tmp/anvil-reload-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
 
+## Rate limits and tarpit
+
+Anvil counts requests per client in named, fixed-size in-memory tables and lets rules act on the counts.
+A rule with `track` counts a request; a rule with a `rate` matcher compares a count with a threshold; the
+terminal action (`deny` or `tarpit`) does the limiting. A runnable loopback config with every shape below is
+[`examples/rate-limits/anvil.toml`](../examples/rate-limits/anvil.toml) (validate it; do not run it against
+real traffic as is). The design is in
+[`docs/superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md`](superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md).
+Counts live in one process: they are not shared between nodes (that is phase 5), and there is no command to
+show or clear a table yet (3b).
+
+### Tables
+
+```toml
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)", "http_err_rate(1m)", "conn_cur", "gpc(3)"]
+size = 100_000
+expire = "2m"
+ipv6_prefix = 64
+```
+
+| Field | Default | Bounds |
+|---|---|---|
+| `key` | required | `"src_ip"`, `{ header = "<name>" }` or `{ var = "<name>" }`. |
+| `store` | required | At least one counter; each kind at most once (see below). |
+| `size` | required | 1 to 10,000,000 entries. A hard bound: a full table evicts, it never grows. |
+| `expire` | required | 1 second to 168 hours, and at least the table's longest window. An entry untouched for this long is dropped. |
+| `ipv6_prefix` | 64 | 32 to 128, and only for `src_ip` keys. |
+
+Counters in `store`:
+
+- `http_req_rate(<window>)`: requests counted by `track`. A window is 1 second to 24 hours (`1s`, `1m`, `24h`).
+- `http_err_rate(<window>)`: tracked requests answered with a 4xx or 5xx status (see "Counting rules").
+- `conn_cur`: connections currently open that tracked this key. A connection counts once per table, under the
+  first key it tracked there, however many requests or HTTP/2 streams it carries.
+- `gpc(<n>)`: `n` general-purpose counters, 1 to 8, raised by `inc_gpc`. Indexes are 0-based (`gpc(3)` gives
+  `gpc[0]` to `gpc[2]`). A `gpc` counter is a rate over the table's longest window, so a table that stores
+  `gpc` must also store `http_req_rate` or `http_err_rate`.
+
+Rates use a sliding window of two buckets, as HAProxy estimates it: the count is the current bucket plus the
+previous bucket weighted by the part of it still inside the window, rounded down. A count reads as
+"requests in the last window".
+
+### Keys
+
+- `src_ip` is the client address at the moment `track` runs. If a trusted proxy fronts anvil, the
+  `set_real_ip` rule must come before the `track` rule, or every visitor counts under the proxy's address.
+  IPv6 addresses are masked to `ipv6_prefix` (so by default one count per /64); `128` counts each address.
+  An IPv4-mapped IPv6 address counts as IPv4.
+- A `header` key uses the header's value; a `var` key uses a variable set earlier by `set_var`. When the
+  header is absent or the variable unset, the request is not tracked in that table and a `rate` matcher on it
+  is false.
+- Keys longer than 256 bytes are hashed with SHA-256, so every key is a fixed size.
+- A client chooses the value of a header or variable key, so a limit keyed on one can be dodged by changing
+  it. Use such tables for accounting, or put an IP limit beside them.
+
+### Actions and the matcher
+
+- `{ track = "<table>" }` (non-terminal) takes this request's key and counts the request in the table's
+  `http_req_rate`. It also registers the key for `http_err_rate` and `conn_cur`. The first `track` of a table
+  in a request fixes its key; a later `track` of the same table in the same request does nothing.
+- `{ inc_gpc = { table = "<table>", index = <i> } }` (non-terminal) raises general-purpose counter `i` for
+  the key. It creates the entry if needed and does not raise the request rate. Each `inc_gpc` raises once.
+- `match = { rate = { table = "<table>", counter = "<counter>", above = <n> } }` is true when the counter is
+  greater than `n`. `counter` is `http_req_rate`, `http_err_rate`, `conn_cur` or `gpc[<i>]`, and the table must
+  store it. The request's own `track` is already counted, and a `rate` on `conn_cur` counts the current
+  connection when it is tracking for the first time. A `rate` may read a table this request has not tracked;
+  it looks the key up and creates nothing.
+- `{ deny = 429 }` answers 429. When the rule was reached through a `rate` match it carries `Retry-After`: the
+  smaller of the counter's window and 60 seconds; 1 second for `conn_cur`; for `gpc` the table's longest window,
+  capped at 60. A 429 not reached through a `rate` match has no `Retry-After`.
+- `{ tarpit = { status = 429, delay = "10s" } }` (terminal) holds the request, then answers with the status.
+  Defaults are 429 and 10 seconds; the delay is 1 to 60 seconds.
+
+`anvil explain` and `anvil validate` read tables the same way but never create, raise or touch an entry.
+`validate` rejects an unknown table, a counter the table does not store, and a `gpc` index out of range.
+`anvil validate -v` also prints each table's worst-case memory; the plain `ok:` line is unchanged.
+
+### Counting rules
+
+- `http_err_rate` counts when the response head is written, on HTTP/1 and HTTP/2. Any 4xx or 5xx counts,
+  whether the upstream or anvil produced it (a `deny`, a `respond`, a 502). Anvil's own rate-limit answers (a
+  `deny` or `tarpit` reached through a `rate` match) do not count, so a limit never feeds itself. A client
+  gone before an answer counts nothing, and requests that never reach policy (a parse error, a header
+  timeout) have no key and count nothing.
+- Caution: every 4xx counts, including the `402` challenges of the [x402 payment gate](#x402-payment-gate).
+  An `http_err_rate` limit on a site that also charges bots trips during normal payment flows (each unpaid
+  fetch is one 402), so set the threshold well above the expected number of challenges.
+- A rule that is rolled back (a map miss) drops its `track` and `inc_gpc` with it.
+
+### Tarpit
+
+The hold starts after the request head is read; the body is not read. On HTTP/1 the connection is closed
+after the answer. On HTTP/2 one stream is held and the connection stays open. `idle_timeout` and
+`body_timeout` do not apply during the hold. If the client leaves, the hold ends and the log line says
+`tarpit` with term `client_abort`.
+
+At most `[global.limits] max_tarpit` requests are held at once (default 1024). Past that, a request is
+answered at once without holding, and with `max_tarpit = 0` every tarpit answers at once. On shutdown held
+requests are answered at once, and `run` waits at most about a second for those answers.
+
+### Memory and eviction
+
+A table is split into shards (the smaller of 64 and `size`), each its own lock over a least-recently-used
+map; no lock is held across an await. A full table evicts the least recently used entry (plain LRU, as
+HAProxy does); an entry untouched for `expire` is dropped by a sweep. For `src_ip` keys, evicting someone
+means sending from many addresses, one per /64 for IPv6. Memory is bounded: `size` entries at most, and
+`anvil validate -v` prints each table's worst case, for example `table per_ip: up to 100000 entries, about
+16800000 bytes` for one request-rate counter.
+
+### Reload
+
+A table whose `key`, `store` (as a set; order does not matter), `ipv6_prefix` and `size` are unchanged keeps
+its counts across a reload. A changed `expire` applies to the kept entries. A changed or removed table is
+dropped, and a new one starts empty. A request already in flight keeps the tables it started with. A change to
+`[global.limits]`, including `max_tarpit`, is refused on reload and takes a restart.
+
+### The `limited` log key
+
+The access log has a `limited` key: null, or `"<table>.<counter>"` (for example `per_ip.http_req_rate` or
+`by_key.gpc[0]`) for a `deny` or `tarpit` reached through a `rate` match (the last `rate` match before the
+terminal action). The log carries table and counter names only, never a key. A tarpit answer has outcome
+`tarpit`.
+
+```json
+{"ts":"2026-11-26T10:00:00.000Z","listener":"http","status":429,"outcome":"deny","term":"ok","limited":"per_ip.http_req_rate"}
+```
+
+(Other fields omitted.)
+
+### Worked examples
+
+Each is a listener or site rule list; the full file is `examples/rate-limits/anvil.toml`.
+
+A global per-IP limit with exemptions: exempt clients are routed first and never reach the `track`.
+
+```toml
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)"]
+size = 100_000
+expire = "2m"
+
+[[listeners.rules]]
+match = { src_ip = "@exempt" }
+then = [{ site = "app" }]
+
+[[listeners.rules]]
+then = [{ track = "per_ip" }]
+
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } }
+then = [{ deny = 429 }]
+```
+
+A per-site POST limit, in the site's rules:
+
+```toml
+[[sites.app.rules]]
+match = { method = ["POST", "PATCH"] }
+then = [{ track = "posts" }]
+
+[[sites.app.rules]]
+match = { all = [{ method = ["POST", "PATCH"] }, { rate = { table = "posts", counter = "http_req_rate", above = 20 } }] }
+then = [{ deny = 429 }]
+```
+
+A per-path limit: only the path's requests are tracked.
+
+```toml
+[[listeners.rules]]
+match = { path = "/login" }
+then = [{ track = "by_path" }]
+
+[[listeners.rules]]
+match = { all = [{ path = "/login" }, { rate = { table = "by_path", counter = "http_req_rate", above = 10 } }] }
+then = [{ deny = 429 }]
+```
+
+Per-IP limits on x402 retries: track bots in a table that stores `http_err_rate`, deny past a threshold, and
+put both rules before the `x402` rule. Mind the caution above: a 402 is a 4xx.
+
+```toml
+[[listeners.rules]]
+match = { bot = true }
+then = [{ track = "bot_402" }]
+
+[[listeners.rules]]
+match = { rate = { table = "bot_402", counter = "http_err_rate", above = 30 } }
+then = [{ deny = 429 }]
+
+[[listeners.rules]]
+match = { bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }]
+```
+
+A tarpit: clients that collect many errors wait before they are answered.
+
+```toml
+[[listeners.rules]]
+then = [{ track = "scanners" }]
+
+[[listeners.rules]]
+match = { rate = { table = "scanners", counter = "http_err_rate", above = 20 } }
+then = [{ tarpit = { status = 429, delay = "10s" } }]
+```
+
 ## Timeouts toward an upstream
 
 An upstream's `timeout` (default 60s) covers DNS resolution, connecting, sending the
@@ -718,13 +926,14 @@ frames; when a gap runs out the client connection is closed and the log says
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
-| `outcome` | `proxy`, `redirect`, `respond`, `deny` or `error` (anvil generated an error). |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit` or `error` (anvil generated an error). |
 | `upstream` | Upstream name, or null. |
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
 | `dur_ms` | From the end of the request head to the end of the response. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
+| `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 
 Idle keep-alive connections that close without a request are not logged.
 
@@ -847,7 +1056,7 @@ The access log never holds a payment header, a payload, a signature, a token or 
   payloads cannot fill every permit with verify calls and leave a paid request unable to settle. A
   settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
-- Per-IP limits on repeated unpaid retries are not implemented yet (see the follow-ups).
+- Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
 
 ### Consequences of charging every bot
 
