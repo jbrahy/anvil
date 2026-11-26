@@ -262,6 +262,8 @@ struct Inner {
     runtime: Arc<ArcSwap<Runtime>>,
     /// The live stick tables, rebuilt on every successful reload (kept by identity).
     tables: crate::stick::LiveTables,
+    /// The tarpit's cap and shutdown release, built once at startup.
+    tarpit: Arc<crate::tarpit::Tarpit>,
     /// The clock every table counts with.
     clock: Arc<dyn anvil_stick::Clock>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
@@ -274,6 +276,9 @@ struct Inner {
     /// before a write is never swapped in after the store loaded after it.
     lock: tokio::sync::Mutex<()>,
 }
+
+/// How long shutdown waits for released tarpit holds to answer.
+const TARPIT_RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 /// Reloads the config file given at startup and the certificate store.
 #[derive(Clone)]
@@ -313,6 +318,7 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
     ) -> Result<ReloadHandle, String> {
         let limits = policy.limits().clone();
+        let max_tarpit = limits.max_tarpit;
         let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
         let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
@@ -331,6 +337,7 @@ impl ReloadHandle {
                 certs: Mutex::new(certs),
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 tables: Arc::new(ArcSwap::from_pointee(tables)),
+                tarpit: Arc::new(crate::tarpit::Tarpit::new(max_tarpit)),
                 clock,
                 resolver,
                 facilitator_roots,
@@ -346,6 +353,23 @@ impl ReloadHandle {
 
     pub(crate) fn tables(&self) -> crate::stick::LiveTables {
         self.inner.tables.clone()
+    }
+
+    pub(crate) fn tarpit(&self) -> Arc<crate::tarpit::Tarpit> {
+        self.inner.tarpit.clone()
+    }
+
+    /// Starts shutdown for the tarpit: every held request answers at once, and this waits
+    /// at most a second for them to finish. `run` calls it first thing at shutdown.
+    #[doc(hidden)]
+    pub async fn shutdown_tarpits(&self) {
+        self.inner.tarpit.release_all(TARPIT_RELEASE_WAIT).await;
+    }
+
+    /// Requests the tarpit holds now.
+    #[doc(hidden)]
+    pub fn tarpit_held_for_tests(&self) -> usize {
+        self.inner.tarpit.held()
     }
 
     /// Entries held by live table `table` (none when it does not exist).

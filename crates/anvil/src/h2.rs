@@ -7,6 +7,7 @@ use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
 use crate::core::{FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
+    tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -402,6 +403,13 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             Some(v)
         }
     };
+    // A tarpit holds after the head, before any answer. A reset stream makes hyper drop
+    // this future, which releases the permit and logs the stream as `tarpit` with no
+    // status. Only this stream waits; the connection's other streams proceed.
+    if let Some(delay) = tarpit_delay(&decision) {
+        log.outcome = OutcomeKind::Tarpit;
+        ctx.shared.tarpit.hold(delay, std::future::pending()).await;
+    }
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             let req = Proxied {

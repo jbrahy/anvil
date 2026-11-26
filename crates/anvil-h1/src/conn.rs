@@ -248,6 +248,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         Ok(())
     }
 
+    /// Completes when the client has gone: it closed its side or the connection failed.
+    /// Bytes it sends meanwhile are read and discarded (the connection closes after the
+    /// answer this waits for, so they are never needed). Cancel-safe.
+    pub async fn peer_gone(&mut self) {
+        if self.peer_eof {
+            return;
+        }
+        let mut sink = [0u8; READ_CHUNK];
+        loop {
+            match self.io.read(&mut sink).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
     /// Ends the connection so a response already written is not lost. Unread client bytes
     /// make the kernel answer our close with a reset, which can destroy the response in
     /// flight. So the write side is half-closed first (`shutdown`: a TCP FIN, or a TLS

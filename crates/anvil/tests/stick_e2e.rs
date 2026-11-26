@@ -136,7 +136,9 @@ async fn tarpit_answers_at_once_and_logs_tarpit() {
             r#"{ tarpit = { status = 429, delay = "10s" } }"#
         )
     );
-    let anvil = start(&config(up.addr, "5s", PER_IP, &extra)).await;
+    // No tarpit permits: the answer is immediate (the hold itself is in tarpit.rs).
+    let global = format!("{PER_IP}\n[global.limits]\nmax_tarpit = 0\n");
+    let anvil = start(&config(up.addr, "5s", &global, &extra)).await;
     assert_eq!(anvil.roundtrip(&get("/", "")).await.status, 200);
     let r = anvil.roundtrip(&get("/", "")).await;
     assert_eq!(r.status, 429);
@@ -677,7 +679,8 @@ async fn keys_not_logged() {
         "{PER_IP}\n[stick_tables.by_key]\nkey = {{ header = \"X-Api-Key\" }}\n\
          store = [\"http_req_rate(1m)\", \"gpc(1)\"]\nsize = 10\nexpire = \"1m\"\n\
          [lists.proxies]\nfile = \"{proxies}\"\nkind = \"cidr\"\n\
-         [trusted_proxies.proxies]\nlist = \"proxies\"\nheader = \"X-Real\"\n"
+         [trusted_proxies.proxies]\nlist = \"proxies\"\nheader = \"X-Real\"\n\
+         [global.limits]\nmax_tarpit = 0\n"
     );
     let extra = r#"
 [[listeners.rules]]

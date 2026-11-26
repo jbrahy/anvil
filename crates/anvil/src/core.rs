@@ -33,6 +33,8 @@ pub(crate) struct Shared {
     pub limits: ConnLimits,
     /// The live stick tables, kept across reloads.
     pub tables: LiveTables,
+    /// The tarpit's cap and shutdown release.
+    pub tarpit: Arc<crate::tarpit::Tarpit>,
 }
 
 /// Evaluates the policy for one request with the live tables' read-only view, then
@@ -59,6 +61,14 @@ pub(crate) fn decide(
 /// cleartext connection (`None`) has no such rule.
 pub(crate) fn host_covered(tls_names: Option<&[String]>, host: &Host) -> bool {
     tls_names.is_none_or(|names| anvil_tls::covers(names, host))
+}
+
+/// The delay of a `tarpit` outcome, which the caller holds before answering.
+pub(crate) fn tarpit_delay(decision: &Decision) -> Option<Duration> {
+    match &decision.outcome {
+        Outcome::Tarpit { delay, .. } => Some(*delay),
+        _ => None,
+    }
 }
 
 /// A locally generated response, before any protocol framing.
@@ -104,7 +114,6 @@ pub(crate) fn local_parts(
             (*status, Bytes::from(body.clone()), OutcomeKind::Respond)
         }
         Outcome::Deny { status } => (*status, Bytes::new(), OutcomeKind::Deny),
-        // The hold arrives with the tarpit task; until then answer at once.
         Outcome::Tarpit { status, .. } => (*status, Bytes::new(), OutcomeKind::Tarpit),
         Outcome::Proxy { .. } => unreachable!("proxy outcomes are sent upstream"),
     };

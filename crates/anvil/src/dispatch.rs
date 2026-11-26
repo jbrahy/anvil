@@ -1,14 +1,15 @@
 //! Per-connection request loop: policy evaluation and outcome dispatch.
 
-use crate::access_log::{Entry, Term, X402Log, millis};
+use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
     LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail, host_covered,
-    local_parts, log_entry, send_upstream,
+    local_parts, log_entry, send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
+use crate::tarpit::Held;
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
@@ -195,12 +196,27 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             Some(v)
         }
     };
+    // A tarpit holds after the head, before any answer; the body is never read, so the
+    // connection closes after the answer. The hold is its own timer: no idle or body
+    // watchdog runs here.
+    let mut held = false;
+    if let Some(delay) = tarpit_delay(&decision) {
+        entry.outcome = OutcomeKind::Tarpit;
+        if shared.tarpit.hold(delay, conn.peer_gone()).await == Held::Gone {
+            // Nothing is written: no status, the client left.
+            entry.term = Term::ClientAbort;
+            shared.log.record(entry, start);
+            return true;
+        }
+        held = true;
+    }
     let req = Req {
         conn,
         head,
         facts: &facts,
         decision: &decision,
         paid: paid.as_ref(),
+        force_close: held,
     };
     let close = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
@@ -276,6 +292,8 @@ struct Req<'a, 'f, IO> {
     decision: &'a Decision,
     /// A verified payment, settled before the response head is written.
     paid: Option<&'a Verified>,
+    /// Close after the answer whatever the request asked (a tarpit answer).
+    force_close: bool,
 }
 
 fn unread_body(head: &RequestHead) -> bool {
@@ -302,6 +320,7 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        force_close,
     } = req;
     let mut parts = match local_parts(decision, facts) {
         Ok(p) => p,
@@ -316,7 +335,7 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         parts = settled;
     }
     // A body the client may still send is never read: close after answering.
-    let close = !head.keep_alive || unread_body(head);
+    let close = force_close || !head.keep_alive || unread_body(head);
     send_parts(conn, head, parts, close, entry).await
 }
 
@@ -394,6 +413,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        ..
     } = req;
     let upstream_req = match UpstreamReq::new(&head.valid, facts, decision, scheme) {
         Ok(r) => r,

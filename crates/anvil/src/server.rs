@@ -77,6 +77,7 @@ pub async fn serve(
         log,
         limits: conn_limits,
         tables: reload.tables(),
+        tarpit: reload.tarpit(),
     });
     let mut loops = JoinSet::new();
     for spec in listeners {
@@ -268,6 +269,8 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         r = shutdown_signal() => r,
         r = reloads => r,
     };
+    // Held tarpit requests answer now, before anything else shuts down.
+    acme.shutdown_tarpits().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
     acme.shutdown_acme().await;
     // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:

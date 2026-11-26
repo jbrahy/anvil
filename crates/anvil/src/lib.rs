@@ -12,6 +12,7 @@ mod payment;
 mod runtime;
 mod server;
 mod stick;
+mod tarpit;
 
 pub use access_log::AccessLog;
 pub use acme_challenges::AcmeChallenges;
