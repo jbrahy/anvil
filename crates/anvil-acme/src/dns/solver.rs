@@ -6,8 +6,11 @@ use crate::scheduler::BoxFuture;
 use crate::{AcmeError, ProviderKind};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// The TTL of every TXT record anvil publishes, in seconds.
 pub const TXT_TTL: u32 = 60;
@@ -35,7 +38,51 @@ pub trait DnsProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<(), DnsError>>;
 }
 
-type Log = Arc<Mutex<Box<dyn Write + Send>>>;
+pub(crate) type Log = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Counts the removal tasks that dropped cleanups spawned and that have not finished, so a
+/// shutdown can wait for them before the runtime goes away.
+#[derive(Default)]
+pub(crate) struct PendingRemovals {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+impl PendingRemovals {
+    /// Returns once no removal task is left.
+    pub(crate) async fn wait_idle(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.idle.notified());
+            notified.as_mut().enable();
+            if self.count.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn start(self: &Arc<Self>) -> PendingGuard {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        PendingGuard(self.clone())
+    }
+}
+
+/// One removal task in flight; dropped when the task ends, finished or cancelled.
+struct PendingGuard(Arc<PendingRemovals>);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Where cleanup failures are logged and where spawned removals are counted.
+struct Sink {
+    log: Log,
+    pending: Arc<PendingRemovals>,
+}
 
 /// Answers DNS-01 challenges: finds the provider for a name, waits until every authoritative
 /// nameserver serves the published values, and removes them afterwards.
@@ -44,7 +91,7 @@ pub struct DnsSolver {
     providers: Vec<Arc<dyn DnsProvider>>,
     timeout: Duration,
     interval: Duration,
-    log: Log,
+    sink: Mutex<Sink>,
 }
 
 impl DnsSolver {
@@ -54,7 +101,10 @@ impl DnsSolver {
             providers,
             timeout: PROPAGATION_TIMEOUT,
             interval: POLL_INTERVAL,
-            log: Arc::new(Mutex::new(Box::new(std::io::stderr()))),
+            sink: Mutex::new(Sink {
+                log: Arc::new(Mutex::new(Box::new(std::io::stderr()))),
+                pending: Arc::default(),
+            }),
         }
     }
 
@@ -66,9 +116,26 @@ impl DnsSolver {
     }
 
     /// Where JSON log lines go (stderr by default).
-    pub fn with_log(mut self, log: Box<dyn Write + Send>) -> DnsSolver {
-        self.log = Arc::new(Mutex::new(log));
+    pub fn with_log(self, log: Box<dyn Write + Send>) -> DnsSolver {
+        self.sink_lock().log = Arc::new(Mutex::new(log));
         self
+    }
+
+    fn sink_lock(&self) -> std::sync::MutexGuard<'_, Sink> {
+        self.sink.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Log cleanup failures to `log` and count spawned removals in `pending` from now on
+    /// (the scheduler attaches its own).
+    pub(crate) fn attach(&self, log: Log, pending: Arc<PendingRemovals>) {
+        let mut sink = self.sink_lock();
+        sink.log = log;
+        sink.pending = pending;
+    }
+
+    /// A and AAAA of `name` from the authoritative nameservers, following CNAMEs.
+    pub async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolver.authoritative_addrs(name).await
     }
 
     /// The zone holding `name` (a leading `*.` is ignored) and the configured provider that
@@ -132,8 +199,10 @@ impl DnsSolver {
     }
 
     pub(crate) fn cleanup(&self) -> TxtCleanup {
+        let sink = self.sink_lock();
         TxtCleanup {
-            log: Some(self.log.clone()),
+            log: Some(sink.log.clone()),
+            pending: Some(sink.pending.clone()),
             records: Vec::new(),
         }
     }
@@ -153,6 +222,7 @@ struct Published {
 #[derive(Default)]
 pub(crate) struct TxtCleanup {
     log: Option<Log>,
+    pending: Option<Arc<PendingRemovals>>,
     records: Vec<Published>,
 }
 
@@ -201,7 +271,10 @@ impl Drop for TxtCleanup {
         };
         for p in self.records.drain(..) {
             let log = self.log.clone();
+            // Counted before the spawn; a task the runtime drops unrun still uncounts.
+            let guard = self.pending.as_ref().map(PendingRemovals::start);
             runtime.spawn(async move {
+                let _guard = guard;
                 if p.provider
                     .remove_txt(&p.zone, &p.fqdn, &p.value)
                     .await

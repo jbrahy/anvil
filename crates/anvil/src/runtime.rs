@@ -185,11 +185,17 @@ pub(crate) fn acme_plan(policy: &Policy) -> AcmePlan {
     (cert_requests(policy), unissuable(policy))
 }
 
-/// The ACME scheduler, once its account is loaded, and the latest plan. A plan set before
-/// the scheduler exists is handed to it when it starts.
+/// How long shutdown waits for cancelled orders to remove their DNS-01 records.
+const ACME_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
+/// The DNS-01 solver as the scheduler takes it.
+pub(crate) type Dns = Option<Arc<anvil_acme::dns::DnsSolver>>;
+
+/// The ACME scheduler, once its account is loaded, the latest plan and the latest DNS-01
+/// solver. What is set before the scheduler exists is handed to it when it starts.
 #[derive(Default)]
 pub(crate) struct AcmeControl {
-    slot: Mutex<(Option<anvil_acme::SchedulerHandle>, AcmePlan)>,
+    slot: Mutex<(Option<anvil_acme::SchedulerHandle>, AcmePlan, Dns)>,
 }
 
 impl AcmeControl {
@@ -201,6 +207,32 @@ impl AcmeControl {
         slot.1 = plan;
     }
 
+    /// The solver built from the provider credentials as last read.
+    pub(crate) fn set_dns(&self, dns: Dns) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = &slot.0 {
+            h.set_dns(dns.clone());
+        }
+        slot.2 = dns;
+    }
+
+    pub(crate) fn dns(&self) -> Dns {
+        let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.2.clone()
+    }
+
+    /// Stop the scheduler (cancelling its orders and removing their DNS-01 records) before
+    /// the runtime shuts down.
+    pub(crate) async fn shutdown(&self) {
+        let handle = {
+            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.0.take()
+        };
+        if let Some(mut h) = handle {
+            h.shutdown(ACME_SHUTDOWN_WAIT).await;
+        }
+    }
+
     /// The store directories of the latest plan.
     pub(crate) fn planned_dirs(&self) -> Vec<String> {
         let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -209,6 +241,8 @@ impl AcmeControl {
 
     pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        // A reload may have replaced the solver since the scheduler was built.
+        handle.set_dns(slot.2.clone());
         handle.set_routes(slot.1.0.clone(), slot.1.1.clone());
         slot.0 = Some(handle);
     }
@@ -306,9 +340,17 @@ impl ReloadHandle {
         &self.inner.limits
     }
 
-    /// Feed `control` the plan on every successful reload.
+    /// Feed `control` the plan and the DNS-01 solver on every successful reload.
     pub(crate) fn attach_acme(&self, control: Arc<AcmeControl>) {
         let _ = self.inner.acme.set(control);
+    }
+
+    /// Stop the ACME scheduler, if any, before the runtime shuts down: orders in flight are
+    /// cancelled and the DNS-01 records they published removed (waits up to 10 seconds).
+    pub(crate) async fn shutdown_acme(&self) {
+        if let Some(acme) = self.inner.acme.get() {
+            acme.shutdown().await;
+        }
     }
 
     /// `certs_written` for the scheduler's `on_issued`. Holds the handle weakly, so the
@@ -370,9 +412,11 @@ impl ReloadHandle {
         }
     }
 
-    /// Loads and compiles the config file and loads the certificate store. Any error keeps
-    /// the running config and certificates and returns every error; a change to the
-    /// listeners or `[global.limits]` is refused (they take a restart). Certificate
+    /// Loads and compiles the config file, loads the certificate store and, with
+    /// `[acme.dns]`, reads the DNS provider credentials again. Any error (a credentials
+    /// file other users can read included) keeps the running config, certificates and
+    /// providers and returns every error; a change to the listeners, `[global.limits]` or
+    /// `[acme]` is refused (they take a restart). Certificate
     /// directories other than the default that fail to load are skipped with a warning on
     /// stderr, as at startup.
     pub async fn reload(&self) -> Result<(), Vec<String>> {
@@ -381,15 +425,15 @@ impl ReloadHandle {
         // Off the async workers: file reads, compiling, and the upstream and facilitator
         // clients' trust roots. The new runtime (and its health checks) exists only once
         // nothing failed.
-        let (runtime, store) = tokio::task::spawn_blocking(move || {
-            let (policy, store) = inner.prepare()?;
+        let (runtime, store, dns) = tokio::task::spawn_blocking(move || {
+            let (policy, store, dns) = inner.prepare()?;
             let runtime = Runtime::new(
                 policy,
                 inner.facilitator_roots.as_ref(),
                 &inner.facilitator_permits,
             )
             .map_err(|e| vec![e])?;
-            Ok::<_, Vec<String>>((Arc::new(runtime), store))
+            Ok::<_, Vec<String>>((Arc::new(runtime), store, dns))
         })
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;
@@ -401,6 +445,7 @@ impl ReloadHandle {
         *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
         if let Some(acme) = self.inner.acme.get() {
             acme.set_plan(acme_plan(&runtime.policy));
+            acme.set_dns(dns);
         }
         self.inner.runtime.store(runtime);
         Ok(())
@@ -409,7 +454,7 @@ impl ReloadHandle {
 
 impl Inner {
     /// Every fallible step of a reload, collecting all errors. Returns the policy, the
-    /// loaded certificate store, and where it was loaded from.
+    /// loaded certificate store and where it was loaded from, and the DNS-01 solver.
     #[allow(clippy::type_complexity)]
     fn prepare(
         &self,
@@ -417,6 +462,7 @@ impl Inner {
         (
             Policy,
             (Option<CertStore>, Option<(PathBuf, Option<String>)>),
+            Dns,
         ),
         Vec<String>,
     > {
@@ -441,6 +487,19 @@ impl Inner {
             .config
             .cert_store()
             .map(|(dir, default)| (dir, default.map(str::to_owned)));
+        // The provider credentials, read again (a rotated token takes effect on reload).
+        let dns = match &loaded.config.acme {
+            Some(a) => {
+                match anvil_acme::dns::solver_from_settings(&crate::server::acme_settings(a)) {
+                    Ok(d) => d.map(Arc::new),
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let policy = Policy::compile(&loaded).map_err(text);
         let store = match &self.resolver {
             None => None,
@@ -475,7 +534,7 @@ impl Inner {
             }
         };
         if errors.is_empty() {
-            Ok((policy, (store, source)))
+            Ok((policy, (store, source), dns))
         } else {
             Err(errors)
         }

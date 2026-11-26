@@ -103,7 +103,7 @@ pub async fn issue_replacing(
 }
 
 /// The name a DNS-01 record for `name` goes at: a wildcard uses its base name.
-fn challenge_fqdn(name: &str) -> String {
+pub(crate) fn challenge_fqdn(name: &str) -> String {
     let base = name.strip_prefix("*.").unwrap_or(name);
     format!(
         "_acme-challenge.{}",

@@ -18,11 +18,24 @@
 //! A directory without `meta.toml` is served but never renewed; one that holds no
 //! certificate at all (an empty directory or a dangling link) for a planned name is treated
 //! as absent, and the name is issued. A managed certificate is renewed for its stored names
-//! minus the names that left the routes; with none left it is not renewed. When a name it
-//! keeps cannot be issued in 2a (a wildcard, or a name routed only by a suffix matcher,
-//! needs DNS-01) it is not renewed at all, so it never loses that name: from its renewal
-//! point a `cannot_renew` line says so once a day. Expiry alerts cover every managed
-//! certificate. No two orders sharing a name ever run at once.
+//! minus the names that left the routes; with none left it is not renewed. When the plan
+//! puts more names in its directory (a wildcard beside its apex), it is ordered again at
+//! once with them. When a name it keeps has no possible challenge (a wildcard with no
+//! `[acme.dns]` provider, an IP address) it is not renewed at all while it is served, so it
+//! never loses that name: from its renewal point a `cannot_renew` line says so once a day.
+//! Once it has expired or no longer loads, its other names are ordered without it. Expiry
+//! alerts cover every managed certificate. No two orders sharing a name ever run at once.
+//!
+//! Before an order is reserved, two DNS checks run (in the tick, between two selections):
+//! - DNS-01: the zone of every name must be served by a configured provider. When one is
+//!   not (or its zone cannot be found), DNS-01 is skipped for the attempt at no cost (no
+//!   order, no failure, no hourly token, no domain slot) and the next challenge is tried;
+//!   a certificate with no other challenge (a wildcard) fails and backs off. A zone answer
+//!   is reused for an hour.
+//! - The address check (`expect_addresses`): every name but a wildcard must resolve, at its
+//!   authoritative nameservers, to one of the expected addresses. A name that does not is
+//!   logged once (`skipped`, `address_mismatch`), costs nothing and is checked again after
+//!   a day.
 //!
 //! Due work is started in this order: renewals by expiry, then names never ordered, then
 //! retries of certificates whose last round failed; retries spend at most half the hourly
@@ -32,7 +45,7 @@
 //! `<store>/scheduler-state.json`; the weekly per-domain counts are rebuilt at start from the
 //! certificates in the store that were not same-names renewals.
 
-use crate::dns::DnsSolver;
+use crate::dns::{DnsError, DnsSolver, Log, PendingRemovals};
 use crate::limits::{Limits, OrderKind, Refusal, Reservation};
 use crate::order;
 use crate::store::{ManagedStore, Meta};
@@ -44,12 +57,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 pub use crate::order::RenewalWindow;
 
@@ -72,6 +87,14 @@ const FRESH: Duration = Duration::days(1);
 const WEEK: Duration = Duration::days(7);
 /// The longest wait a CA's `Retry-After` can impose.
 const RETRY_AFTER_MAX: Duration = Duration::days(7);
+/// How long a zone answer (whether a configured provider serves a name's zone) and a passed
+/// address check are reused.
+const DNS_VERDICT_TTL: Duration = Duration::hours(1);
+/// A name that failed the address check is checked again after this long.
+const ADDRESS_RECHECK: Duration = Duration::days(1);
+/// The longest a tick waits for its zone and address checks; one not answered by then
+/// counts as a DNS failure.
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -279,6 +302,54 @@ struct Track {
     /// An order for it has ended since it was last issued: it is no longer a name never
     /// ordered (a fall-through to the next challenge waits behind those).
     attempted: bool,
+    /// This round skipped DNS-01 without an order (no provider serves a zone): the next
+    /// challenge is still the round's first order.
+    dns_skipped: bool,
+}
+
+/// Whether a configured DNS provider serves a name's zone.
+#[derive(Debug, Clone)]
+enum ZoneVerdict {
+    Served,
+    NoProvider,
+    Discovery(DnsError),
+}
+
+/// One address check of a name.
+struct AddressVerdict {
+    at: OffsetDateTime,
+    pass: bool,
+    /// The mismatch was logged.
+    logged: bool,
+}
+
+/// Why a DNS-01 order is failed before it reaches the CA (a certificate with no other
+/// challenge).
+enum Preflight {
+    NoProvider(String),
+    Discovery(DnsError),
+}
+
+impl Preflight {
+    fn error(&self) -> AcmeError {
+        match self {
+            Preflight::NoProvider(name) => AcmeError::NoDnsProvider { name: name.clone() },
+            Preflight::Discovery(e) => AcmeError::DnsDiscovery(e.clone()),
+        }
+    }
+}
+
+/// The DNS checks a selection is waiting for, by name.
+#[derive(Default)]
+struct Probes {
+    zones: HashSet<String>,
+    addresses: HashSet<String>,
+}
+
+impl Probes {
+    fn is_empty(&self) -> bool {
+        self.zones.is_empty() && self.addresses.is_empty()
+    }
 }
 
 /// What `<store>/scheduler-state.json` holds.
@@ -323,6 +394,12 @@ struct State {
     cannot_renew: HashMap<String, OffsetDateTime>,
     /// Planned directories found holding no certificate, already logged.
     absent: HashSet<String>,
+    /// Answers DNS-01 and the address check; `None` when neither is configured.
+    dns: Option<Arc<DnsSolver>>,
+    /// Zone answers by name, with when they were found.
+    zones: HashMap<String, (OffsetDateTime, ZoneVerdict)>,
+    /// Address checks by name.
+    addresses: HashMap<String, AddressVerdict>,
 }
 
 struct Shared {
@@ -332,7 +409,16 @@ struct Shared {
     challenges: Arc<dyn Challenges>,
     on_issued: OnIssued,
     clock: Arc<dyn Clock>,
-    log: Mutex<Box<dyn Write + Send>>,
+    /// Shared with the DNS solver, for its cleanup lines.
+    log: Log,
+    /// `[acme] expect_addresses`: when set, the address check runs.
+    expect: Vec<IpAddr>,
+    /// Challenge record removals spawned by cancelled orders, still running.
+    pending: Arc<PendingRemovals>,
+    /// Order and ARI tasks started by the tick loop, for `shutdown`.
+    tasks: Mutex<Vec<AbortHandle>>,
+    /// `shutdown` has begun: nothing new starts, and a cancelled order is not a failure.
+    stopping: AtomicBool,
     state: Mutex<State>,
     /// Store writes (certificates, meta, the state file), each certificate with the
     /// `on_issued` reload after it, one at a time.
@@ -362,6 +448,8 @@ struct Job {
     reservation: Option<Reservation>,
     /// Set for a write retry.
     install: Option<Arc<Pending>>,
+    /// Set for a DNS-01 order failed before it reaches the CA.
+    preflight: Option<Preflight>,
 }
 
 /// A managed certificate's failure to write into its meta: dir, failures, next attempt,
@@ -381,6 +469,11 @@ impl Drop for JobGuard {
         let Some(job) = self.job.take() else {
             return;
         };
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            // Cancelled by shutdown: not the order's failure. Release it without a count.
+            self.shared.release(job);
+            return;
+        }
         let error = AcmeError::Internal("the order task stopped before it finished");
         let persist = self.shared.record(job, Outcome::Failed(error.into()));
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -659,17 +752,39 @@ impl Shared {
         }
     }
 
-    /// The challenges the plan offers for any of `names`.
+    /// The challenges the plan offers for every one of `names`, in the preference order of
+    /// the first: a certificate holding a wildcard gets DNS-01 only, even when its other
+    /// names are planned with more.
     fn challenges_for(plan: &[CertRequest], names: &[String]) -> Vec<Challenge> {
-        plan.iter()
-            .find(|c| c.names.iter().any(|n| names.contains(n)))
-            .map(|c| c.challenges.clone())
-            .unwrap_or_default()
+        let mut out: Option<Vec<Challenge>> = None;
+        for n in names {
+            let Some(c) = plan.iter().find(|c| c.names.contains(n)) else {
+                continue;
+            };
+            out = Some(match out {
+                None => c.challenges.clone(),
+                Some(o) => o.into_iter().filter(|x| c.challenges.contains(x)).collect(),
+            });
+        }
+        out.unwrap_or_default()
+    }
+
+    /// Release a job's names and limits without recording an outcome (shutdown).
+    fn release(&self, mut job: Job) {
+        let mut st = lock(&self.state);
+        if let Some(r) = job.reservation.take() {
+            st.limits.finish();
+            st.limits.refund(r);
+        }
+        st.busy_dirs.remove(&job.dir);
+        for n in &job.names {
+            st.busy_names.remove(n);
+        }
     }
 
     /// Pick due work at `now` and reserve it; log skips, expiry alerts and certificates that
-    /// cannot be renewed. Returns the jobs to start and the ARI checks (directory, chain,
-    /// not_before, not_after) to run.
+    /// cannot be renewed. Returns the jobs to start, the ARI checks (directory, chain,
+    /// not_before, not_after) to run, and the DNS checks that due work waits for.
     #[allow(clippy::type_complexity)]
     fn select(
         &self,
@@ -678,12 +793,14 @@ impl Shared {
     ) -> (
         Vec<Job>,
         Vec<(String, String, OffsetDateTime, OffsetDateTime)>,
+        Probes,
     ) {
         let mut lines = Vec::new();
+        let mut probes = Probes::default();
         let mut st = lock(&self.state);
         let st = &mut *st;
         if !st.plan_set {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), probes);
         }
         let planned: HashSet<&str> = st
             .plan
@@ -772,9 +889,9 @@ impl Shared {
                     }
                 }
                 Ok(Some(meta)) => {
-                    // The stored names minus those that left the routes. A routed name that
-                    // cannot be issued in 2a stops the renewal: renewing without it would
-                    // drop it from the certificate.
+                    // The stored names minus those that left the routes. A routed name with
+                    // no possible challenge stops the renewal while the certificate is
+                    // served: renewing without it would drop it from the certificate.
                     let mut names = Vec::new();
                     let mut stuck = Vec::new();
                     for n in &meta.names {
@@ -784,11 +901,32 @@ impl Shared {
                             stuck.push(format!("{n}: {why}"));
                         }
                     }
+                    // Names the plan adds to this directory (a wildcard beside its apex):
+                    // ordered again now, with them.
+                    let mut widened = false;
+                    if let Some(c) = st.plan.iter().find(|c| c.dir == e.dir) {
+                        for n in &c.names {
+                            if !names.contains(n) {
+                                names.push(n.clone());
+                                widened = true;
+                            }
+                        }
+                    }
+                    // Expired or not loading, it serves nothing: its other names are
+                    // ordered without the stuck ones.
+                    let served = e.chain.is_some() && meta.not_after > now;
+                    if !served {
+                        stuck.clear();
+                    }
                     if names.is_empty() && stuck.is_empty() {
                         continue;
                     }
                     covered.extend(names.iter().cloned());
-                    let due = e.chain.as_ref().map(|_| renew_at(&e.dir, meta));
+                    let due = e
+                        .chain
+                        .as_ref()
+                        .filter(|_| !widened)
+                        .map(|_| renew_at(&e.dir, meta));
                     if !stuck.is_empty() {
                         if due.is_none_or(|t| t <= now)
                             && st
@@ -892,6 +1030,7 @@ impl Shared {
                 renewal: pending.renewal,
                 reservation: None,
                 install: Some(pending),
+                preflight: None,
             });
         }
 
@@ -923,7 +1062,6 @@ impl Shared {
             if track.challenge >= challenges.len() {
                 track.challenge = 0;
             }
-            let challenge = challenges[track.challenge];
             let ca = if track.prod_failures >= STAGING_AFTER
                 && !track.staging_passed
                 && self.issuer.has_staging()
@@ -932,6 +1070,147 @@ impl Shared {
             } else {
                 Ca::Production
             };
+            let mut wait = false;
+
+            // The address check: every name but a wildcard.
+            if !self.expect.is_empty() {
+                let checked: Vec<&String> = names.iter().filter(|n| !n.starts_with("*.")).collect();
+                let mut recheck: Option<OffsetDateTime> = None;
+                for n in &checked {
+                    match st.addresses.get(*n) {
+                        Some(v) if v.pass && now - v.at < DNS_VERDICT_TTL => {}
+                        Some(v) if !v.pass && now - v.at < ADDRESS_RECHECK => {
+                            let at = v.at + ADDRESS_RECHECK;
+                            recheck = Some(recheck.map_or(at, |r| r.min(at)));
+                        }
+                        _ => {
+                            probes.addresses.insert((*n).clone());
+                            wait = true;
+                        }
+                    }
+                }
+                if recheck.is_some() && !wait {
+                    let mut fresh = false;
+                    for n in &checked {
+                        if let Some(v) = st.addresses.get_mut(*n)
+                            && !v.pass
+                            && !v.logged
+                        {
+                            v.logged = true;
+                            fresh = true;
+                        }
+                    }
+                    if fresh {
+                        lines.push(order_line(
+                            now,
+                            &dir,
+                            &names,
+                            challenges[track.challenge],
+                            ca,
+                            "skipped",
+                            Some("address_mismatch"),
+                            recheck,
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            // DNS-01 only where a configured provider serves every name's zone; otherwise
+            // the next challenge, at no cost.
+            let mut index = track.challenge;
+            let mut skipped = false;
+            let mut preflight = None;
+            while challenges[index] == Challenge::Dns01 {
+                let verdict = match &st.dns {
+                    None => Some(ZoneVerdict::NoProvider),
+                    Some(_) => {
+                        let mut found = Some(ZoneVerdict::Served);
+                        let mut missing = false;
+                        for n in &names {
+                            match st.zones.get(n) {
+                                Some((at, v)) if now - *at < DNS_VERDICT_TTL => {
+                                    found = match (found, v) {
+                                        (Some(ZoneVerdict::Discovery(e)), _) => {
+                                            Some(ZoneVerdict::Discovery(e))
+                                        }
+                                        (_, ZoneVerdict::Discovery(e)) => {
+                                            Some(ZoneVerdict::Discovery(e.clone()))
+                                        }
+                                        (_, ZoneVerdict::NoProvider) => {
+                                            Some(ZoneVerdict::NoProvider)
+                                        }
+                                        (f, ZoneVerdict::Served) => f,
+                                    };
+                                }
+                                _ => {
+                                    probes.zones.insert(n.clone());
+                                    missing = true;
+                                }
+                            }
+                        }
+                        if missing { None } else { found }
+                    }
+                };
+                match verdict {
+                    None => {
+                        wait = true;
+                        break;
+                    }
+                    Some(ZoneVerdict::Served) => break,
+                    Some(_) if index + 1 < challenges.len() => {
+                        index += 1;
+                        skipped = true;
+                    }
+                    Some(ZoneVerdict::Discovery(e)) => {
+                        preflight = Some(Preflight::Discovery(e));
+                        break;
+                    }
+                    Some(_) => {
+                        // The name whose zone no provider serves, for the error.
+                        let name = names
+                            .iter()
+                            .find(|n| {
+                                st.dns.is_none()
+                                    || matches!(
+                                        st.zones.get(*n),
+                                        Some((_, ZoneVerdict::NoProvider))
+                                    )
+                            })
+                            .unwrap_or(&names[0]);
+                        preflight = Some(Preflight::NoProvider(name.clone()));
+                        break;
+                    }
+                }
+            }
+            if wait {
+                continue;
+            }
+            track.challenge = index;
+            if skipped {
+                track.dns_skipped = true;
+            }
+            let challenge = challenges[index];
+            if let Some(preflight) = preflight {
+                // DNS-01 is this certificate's only challenge: a failed round, no order.
+                st.busy_dirs.insert(dir.clone());
+                st.busy_names.extend(names.iter().cloned());
+                jobs.push(Job {
+                    dir,
+                    names,
+                    challenge,
+                    challenge_index: index,
+                    challenge_count: challenges.len(),
+                    ca,
+                    replaces: None,
+                    managed: meta.is_some(),
+                    renewal: false,
+                    reservation: None,
+                    install: None,
+                    preflight: Some(preflight),
+                });
+                continue;
+            }
             let kind = OrderKind {
                 retry: track.failures > 0,
                 renewal: meta.as_ref().is_some_and(|m| same_names(&m.names, &names)),
@@ -954,8 +1233,9 @@ impl Shared {
             // `replaces` only on a renewal's first order: a CA can refuse it for good (an
             // earlier replacement it issued was never installed, or the account was
             // registered again under the same file), and every later attempt then goes by
-            // identifier set.
-            let first_order = track.failures == 0 && track.challenge == 0;
+            // identifier set. A DNS-01 skip placed no order.
+            let first_order =
+                track.failures == 0 && (index == 0 || (index == 1 && track.dns_skipped));
             let replaces = match (&meta, chain) {
                 (Some(m), Some(chain))
                     if first_order
@@ -981,6 +1261,7 @@ impl Shared {
                 renewal: kind.renewal,
                 reservation: Some(reservation),
                 install: None,
+                preflight: None,
             });
         }
 
@@ -1014,13 +1295,28 @@ impl Shared {
         st.expired.retain(|d, _| relevant.contains(d));
         st.ari_checked.retain(|d, _| relevant.contains(d));
         st.cannot_renew.retain(|d, _| relevant.contains(d));
+        st.zones.retain(|_, (at, _)| now - *at < DNS_VERDICT_TTL);
+        st.addresses.retain(|_, v| now - v.at < ADDRESS_RECHECK);
 
         self.write_lines(&lines);
-        (jobs, ari)
+        (jobs, ari, probes)
     }
 
-    /// One tick: read the store off the async workers, pick work, start it.
+    /// One tick: pick work and start it; when due work waits for DNS checks, run them and
+    /// pick again.
     async fn tick(self: &Arc<Self>) -> (usize, Vec<JoinHandle<()>>) {
+        let (mut started, mut handles, probes) = self.pick().await;
+        if !probes.is_empty() {
+            self.probe(probes).await;
+            let (more, more_handles, _) = self.pick().await;
+            started += more;
+            handles.extend(more_handles);
+        }
+        (started, handles)
+    }
+
+    /// Read the store off the async workers, pick work, start it.
+    async fn pick(self: &Arc<Self>) -> (usize, Vec<JoinHandle<()>>, Probes) {
         let me = self.clone();
         let picked = tokio::task::spawn_blocking(move || {
             let now = me.clock.now();
@@ -1030,9 +1326,15 @@ impl Shared {
             picked
         })
         .await;
-        let Ok((jobs, ari)) = picked else {
-            return (0, Vec::new());
+        let Ok((jobs, ari, probes)) = picked else {
+            return (0, Vec::new(), Probes::default());
         };
+        if self.stopping.load(Ordering::SeqCst) {
+            for job in jobs {
+                self.release(job);
+            }
+            return (0, Vec::new(), Probes::default());
+        }
         let started = jobs.len();
         let mut handles: Vec<JoinHandle<()>> = jobs
             .into_iter()
@@ -1041,7 +1343,93 @@ impl Shared {
         if !ari.is_empty() {
             handles.push(tokio::spawn(self.clone().check_ari(ari)));
         }
-        (started, handles)
+        let mut tasks = lock(&self.tasks);
+        tasks.retain(|t| !t.is_finished());
+        tasks.extend(handles.iter().map(JoinHandle::abort_handle));
+        (started, handles, probes)
+    }
+
+    /// Run the DNS checks, all at once and for at most `PROBE_DEADLINE`, and store the
+    /// answers. A check not answered in time counts as a DNS failure: a zone as a discovery
+    /// error, an address as a mismatch.
+    async fn probe(self: &Arc<Self>, probes: Probes) {
+        enum Answer {
+            Zone(String, ZoneVerdict),
+            Address(String, bool),
+        }
+        let dns = lock(&self.state).dns.clone();
+        let mut set = tokio::task::JoinSet::new();
+        for name in probes.zones.iter().cloned() {
+            let dns = dns.clone();
+            set.spawn(async move {
+                let verdict = match &dns {
+                    None => ZoneVerdict::NoProvider,
+                    // The record name DNS-01 publishes at, as the order looks it up.
+                    Some(d) => match d.provider_for_name(&order::challenge_fqdn(&name)).await {
+                        Ok(Some(_)) => ZoneVerdict::Served,
+                        Ok(None) => ZoneVerdict::NoProvider,
+                        Err(e) => ZoneVerdict::Discovery(e),
+                    },
+                };
+                Answer::Zone(name, verdict)
+            });
+        }
+        for name in probes.addresses.iter().cloned() {
+            let dns = dns.clone();
+            let expect = self.expect.clone();
+            set.spawn(async move {
+                // A DNS error is a mismatch for this attempt.
+                let pass = match &dns {
+                    None => false,
+                    Some(d) => d
+                        .addresses(&name)
+                        .await
+                        .is_ok_and(|found| found.iter().any(|a| expect.contains(a))),
+                };
+                Answer::Address(name, pass)
+            });
+        }
+        let mut answers = Vec::new();
+        let _ = tokio::time::timeout(PROBE_DEADLINE, async {
+            while let Some(answer) = set.join_next().await {
+                if let Ok(a) = answer {
+                    answers.push(a);
+                }
+            }
+        })
+        .await;
+        set.abort_all();
+        let now = self.clock.now();
+        let mut st = lock(&self.state);
+        let mut zones: HashMap<String, ZoneVerdict> = HashMap::new();
+        let mut addresses: HashMap<String, bool> = HashMap::new();
+        for a in answers {
+            match a {
+                Answer::Zone(n, v) => {
+                    zones.insert(n, v);
+                }
+                Answer::Address(n, pass) => {
+                    addresses.insert(n, pass);
+                }
+            }
+        }
+        for name in probes.zones {
+            let verdict = zones
+                .remove(&name)
+                .unwrap_or(ZoneVerdict::Discovery(DnsError::Timeout { qtype: "NS" }));
+            st.zones.insert(name, (now, verdict));
+        }
+        for name in probes.addresses {
+            let pass = addresses.remove(&name).unwrap_or(false);
+            st.addresses.insert(
+                name,
+                AddressVerdict {
+                    at: now,
+                    pass,
+                    logged: false,
+                },
+            );
+        }
     }
 
     async fn run_job(self: Arc<Self>, job: Job) {
@@ -1052,9 +1440,13 @@ impl Shared {
             job: Some(job),
         };
         let job = guard.job.as_ref().expect("set above");
-        let outcome = if let Some(pending) = job.install.clone() {
+        let outcome = if let Some(preflight) = &job.preflight {
+            Outcome::Failed(preflight.error().into())
+        } else if let Some(pending) = job.install.clone() {
             self.install_outcome(&job.dir, pending).await
         } else {
+            // The solver as of the start: a reload's new one serves later orders.
+            let dns = lock(&self.state).dns.clone();
             let result = self
                 .issuer
                 .issue(
@@ -1062,8 +1454,7 @@ impl Shared {
                     &job.names,
                     job.challenge,
                     &*self.challenges,
-                    // Task 6 wires the DNS-01 solver through the scheduler.
-                    None,
+                    dns.as_deref(),
                     job.replaces.as_deref(),
                 )
                 .await;
@@ -1190,6 +1581,14 @@ impl Shared {
         let now = self.clock.now();
         let mut lines = Vec::new();
         let mut persist = None;
+        // No CA order was placed: DNS-01 found no provider for a zone, or no zone.
+        let free = matches!(
+            &outcome,
+            Outcome::Failed(OrderError {
+                error: AcmeError::NoDnsProvider { .. } | AcmeError::DnsDiscovery(_),
+                ..
+            })
+        );
         {
             let mut st = lock(&self.state);
             let st = &mut *st;
@@ -1199,7 +1598,9 @@ impl Shared {
                 // an issued certificate whose write failed was issued all the same.
                 let issued = matches!(outcome, Outcome::Issued | Outcome::WriteFailed(..))
                     && job.ca == Ca::Production;
-                if !issued {
+                if free {
+                    st.limits.cancel(r);
+                } else if !issued {
                     st.limits.refund(r);
                 }
             }
@@ -1208,7 +1609,9 @@ impl Shared {
                 st.busy_names.remove(n);
             }
             let track = st.tracks.entry(job.dir.clone()).or_default();
-            track.attempted = true;
+            if !free {
+                track.attempted = true;
+            }
             let line = |result: &str, error: Option<&str>, next: Option<OffsetDateTime>| {
                 order_line(
                     now,
@@ -1230,6 +1633,7 @@ impl Shared {
                  lines: &mut Vec<serde_json::Value>| {
                     track.challenge = 0;
                     track.staging_passed = false;
+                    track.dns_skipped = false;
                     track.failures += 1;
                     let first = *track.first_failure.get_or_insert(now);
                     if now - first >= GIVE_UP_AFTER {
@@ -1281,11 +1685,17 @@ impl Shared {
                 }
                 Outcome::Failed(OrderError { error, retry_after }) => {
                     tracing::warn!(cert = %job.dir, error = %error, "acme: order failed");
-                    if job.ca == Ca::Production {
+                    if job.ca == Ca::Production && !free {
                         track.prod_failures += 1;
                     }
                     let problem = error.problem_type();
-                    if !error.ca_unavailable() && job.challenge_index + 1 < job.challenge_count {
+                    if free && job.challenge_index + 1 < job.challenge_count {
+                        // DNS-01 placed no order: the next challenge, at no cost.
+                        track.challenge = job.challenge_index + 1;
+                        track.dns_skipped = true;
+                    } else if !error.ca_unavailable()
+                        && job.challenge_index + 1 < job.challenge_count
+                    {
                         // Fall through to the next challenge at once.
                         track.challenge = job.challenge_index + 1;
                         lines.push(line("failed", problem, Some(now)));
@@ -1350,13 +1760,17 @@ pub struct Scheduler;
 impl Scheduler {
     /// Start the scheduler against the configured CA. `account` is the production
     /// account; the staging account (for staging-first retries) is loaded on first use.
-    /// Order lines go to stderr. Needs a tokio runtime.
+    /// `dns` answers DNS-01 and the address check, which runs when `expect_addresses` is
+    /// not empty. Order lines (and the solver's cleanup lines) go to stderr. Needs a tokio
+    /// runtime.
     pub fn spawn(
         cfg: AcmeSettings,
         store: ManagedStore,
         account: Account,
         challenges: Arc<dyn Challenges>,
         on_issued: OnIssued,
+        dns: Option<Arc<DnsSolver>>,
+        expect_addresses: Vec<IpAddr>,
     ) -> SchedulerHandle {
         let staging = cfg.staging_url().and_then(|url| {
             let roots = match crate::roots_with_extra(cfg.ca_roots_file.as_deref()) {
@@ -1383,6 +1797,8 @@ impl Scheduler {
             on_issued,
             Arc::new(SystemClock),
             Box::new(std::io::stderr()),
+            dns,
+            expect_addresses,
         );
         handle.start();
         handle
@@ -1392,7 +1808,7 @@ impl Scheduler {
     /// issuer, clock and log given. `Scheduler` only builds; the handle is the scheduler.
     /// Restores the saved state and counts the store's certificates of the last week
     /// against their registered domains (reads the store).
-    #[allow(clippy::new_ret_no_self)]
+    #[allow(clippy::new_ret_no_self, clippy::too_many_arguments)]
     pub fn new(
         cfg: AcmeSettings,
         store: ManagedStore,
@@ -1401,6 +1817,8 @@ impl Scheduler {
         on_issued: OnIssued,
         clock: Arc<dyn Clock>,
         log: Box<dyn Write + Send>,
+        dns: Option<Arc<DnsSolver>>,
+        expect_addresses: Vec<IpAddr>,
     ) -> SchedulerHandle {
         let now = clock.now();
         let mut limits = Limits::new(
@@ -1463,6 +1881,11 @@ impl Scheduler {
                 )
             })
             .collect();
+        let log: Log = Arc::new(Mutex::new(log));
+        let pending = Arc::new(PendingRemovals::default());
+        if let Some(d) = &dns {
+            d.attach(log.clone(), pending.clone());
+        }
         SchedulerHandle {
             shared: Arc::new(Shared {
                 settings: cfg,
@@ -1471,7 +1894,11 @@ impl Scheduler {
                 challenges,
                 on_issued,
                 clock,
-                log: Mutex::new(log),
+                log,
+                expect: expect_addresses,
+                pending,
+                tasks: Mutex::new(Vec::new()),
+                stopping: AtomicBool::new(false),
                 state: Mutex::new(State {
                     plan: Vec::new(),
                     unissuable: Vec::new(),
@@ -1485,6 +1912,9 @@ impl Scheduler {
                     ari_checked: HashMap::new(),
                     cannot_renew: HashMap::new(),
                     absent: HashSet::new(),
+                    dns,
+                    zones: HashMap::new(),
+                    addresses: HashMap::new(),
                 }),
                 writes: Mutex::new(()),
                 saved: Mutex::new(Vec::new()),
@@ -1544,6 +1974,50 @@ impl SchedulerHandle {
             }
         }
         self.shared.wake.notify_one();
+    }
+
+    /// Replace the DNS-01 solver (a reload re-reads the provider credentials). Orders in
+    /// flight keep the one they started with; zone answers are looked up again.
+    pub fn set_dns(&self, dns: Option<Arc<DnsSolver>>) {
+        if let Some(d) = &dns {
+            d.attach(self.shared.log.clone(), self.shared.pending.clone());
+        }
+        {
+            let mut st = lock(&self.shared.state);
+            st.dns = dns;
+            st.zones.clear();
+        }
+        self.shared.wake.notify_one();
+    }
+
+    /// Stop before the runtime shuts down: the tick loop ends, orders in flight are
+    /// cancelled (released, not counted as failures), and the challenge records they
+    /// published are removed; waits for those removals for at most `wait`.
+    pub async fn shutdown(&mut self, wait: std::time::Duration) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        let tick = self.task.take();
+        let shared = self.shared.clone();
+        let _ = tokio::time::timeout(wait, async move {
+            let settled = |t: &AbortHandle| t.is_finished();
+            // The tick loop first: a tick between spawning a job and recording it runs to
+            // its next await before the abort takes.
+            if let Some(t) = tick {
+                t.abort();
+                while !settled(&t) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            let tasks = std::mem::take(&mut *lock(&shared.tasks));
+            for t in &tasks {
+                t.abort();
+            }
+            // A cancelled order spawns its removals as it is dropped.
+            while !tasks.iter().all(settled) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            shared.pending.wait_idle().await;
+        })
+        .await;
     }
 
     /// One tick, waiting for every order and ARI check it started. Returns the number of

@@ -11,13 +11,14 @@ pub mod sigv4;
 mod solver;
 
 pub use client::Resolver;
-pub(crate) use solver::TxtCleanup;
 pub use solver::{DnsProvider, DnsSolver, TXT_TTL};
+pub(crate) use solver::{Log, PendingRemovals, TxtCleanup};
 
-use crate::ProviderKind;
+use crate::{AcmeSettings, DnsProviderSettings, ProviderKind};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// One authoritative nameserver of a zone and the addresses its host name resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,4 +165,133 @@ pub(crate) fn endpoint_url(endpoint: &url::Url, segments: &[&str]) -> url::Url {
         path.pop_if_empty().extend(segments);
     }
     url
+}
+
+/// The default instance metadata endpoint for OCI.
+const OCI_METADATA: &str = "http://169.254.169.254/opc/v2";
+const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+const ROUTE53_API: &str = "https://route53.amazonaws.com";
+
+fn kind_name(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Cloudflare => "cloudflare",
+        ProviderKind::Route53 => "route53",
+        ProviderKind::Oci => "oci",
+    }
+}
+
+/// The DNS solver `[acme]` asks for: one when a DNS provider is configured or
+/// `expect_addresses` is set (the address check needs the resolver), none otherwise. Reads
+/// every provider's credentials file now (owner-only, held zeroizing). An error names the
+/// provider and the file, never its content.
+pub fn solver_from_settings(settings: &AcmeSettings) -> Result<Option<DnsSolver>, String> {
+    if settings.dns.is_empty() && settings.expect_addresses.is_empty() {
+        return Ok(None);
+    }
+    let resolver = if settings.dns_resolvers.is_empty() {
+        Resolver::from_system(settings.nameserver_port)
+            .map_err(|e| format!("acme: the system resolvers (/etc/resolv.conf): {e}"))?
+    } else {
+        Resolver::new(settings.dns_resolvers.clone(), settings.nameserver_port)
+    };
+    let providers = settings
+        .dns
+        .iter()
+        .map(provider_from_settings)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(DnsSolver::new(resolver, providers)))
+}
+
+fn provider_from_settings(d: &DnsProviderSettings) -> Result<Arc<dyn DnsProvider>, String> {
+    let ctx = format!("acme.dns ({})", kind_name(d.kind));
+    let url = |what: &str, u: &str| {
+        url::Url::parse(u).map_err(|_| format!("{ctx}: {what} {u:?} is not a URL"))
+    };
+    let credentials = || {
+        let path = d
+            .credentials_file
+            .as_deref()
+            .ok_or_else(|| format!("{ctx}: credentials_file is required"))?;
+        let text = credentials::read_owner_only(path)
+            .map_err(|e| format!("{ctx}: credentials_file {e}"))?;
+        Ok::<_, String>((path, text))
+    };
+    Ok(match d.kind {
+        ProviderKind::Cloudflare => {
+            let (path, text) = credentials()?;
+            let token = credentials::parse_token(&text, path)
+                .map_err(|e| format!("{ctx}: credentials_file {e}"))?;
+            let endpoint = url("endpoint", d.endpoint.as_deref().unwrap_or(CLOUDFLARE_API))?;
+            Arc::new(cloudflare::Cloudflare::new(token, endpoint))
+        }
+        ProviderKind::Route53 => {
+            let (path, text) = credentials()?;
+            let (id, secret) = credentials::parse_access_keys(&text, path)
+                .map_err(|e| format!("{ctx}: credentials_file {e}"))?;
+            let endpoint = url("endpoint", d.endpoint.as_deref().unwrap_or(ROUTE53_API))?;
+            Arc::new(route53::Route53::new(id, secret, endpoint))
+        }
+        ProviderKind::Oci => Arc::new(oci_from_settings(d)?),
+    })
+}
+
+/// OCI with instance principal auth: the metadata endpoint (default the link-local
+/// address), and the auth and DNS endpoints when overridden.
+fn oci_from_settings(d: &DnsProviderSettings) -> Result<oci::Oci, String> {
+    let url = |what: &str, u: &str| {
+        url::Url::parse(u).map_err(|_| format!("acme.dns (oci): {what} {u:?} is not a URL"))
+    };
+    let metadata = url(
+        "metadata_endpoint",
+        d.metadata_endpoint.as_deref().unwrap_or(OCI_METADATA),
+    )?;
+    let auth = d
+        .auth_endpoint
+        .as_deref()
+        .map(|u| url("auth_endpoint", u))
+        .transpose()?;
+    let dns = d
+        .endpoint
+        .as_deref()
+        .map(|u| url("endpoint", u))
+        .transpose()?;
+    Ok(oci::Oci::new(metadata, auth, dns, d.compartment.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oci(metadata: Option<&str>) -> DnsProviderSettings {
+        DnsProviderSettings {
+            kind: ProviderKind::Oci,
+            credentials_file: None,
+            endpoint: Some("http://127.0.0.1:9/dns".into()),
+            compartment: Some("ocid1.compartment.oc1..x".into()),
+            metadata_endpoint: metadata.map(str::to_string),
+            auth_endpoint: Some("http://127.0.0.1:9/auth".into()),
+        }
+    }
+
+    /// Regression caught: the runtime drops `metadata_endpoint` (or the other OCI
+    /// overrides) on the way to `Oci::new`, so a configured endpoint is ignored, or the
+    /// default is not the instance metadata address. Builds only; nothing is contacted.
+    #[test]
+    fn oci_settings_reach_the_provider() {
+        let given = format!(
+            "{:?}",
+            oci_from_settings(&oci(Some("http://169.254.169.254/opc/v2/"))).unwrap()
+        );
+        assert!(given.contains("http://169.254.169.254/opc/v2/"), "{given}");
+        assert!(given.contains("http://127.0.0.1:9/auth"), "{given}");
+        assert!(given.contains("http://127.0.0.1:9/dns"), "{given}");
+        assert!(given.contains("ocid1.compartment.oc1..x"), "{given}");
+        let custom = format!(
+            "{:?}",
+            oci_from_settings(&oci(Some("http://127.0.0.1:7/opc/v2"))).unwrap()
+        );
+        assert!(custom.contains("http://127.0.0.1:7/opc/v2"), "{custom}");
+        let default = format!("{:?}", oci_from_settings(&oci(None)).unwrap());
+        assert!(default.contains(OCI_METADATA), "{default}");
+    }
 }

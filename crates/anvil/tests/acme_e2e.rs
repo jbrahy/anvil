@@ -1,8 +1,15 @@
 //! `anvil run`'s ACME wiring end to end against Pebble on loopback: the scheduler starts
-//! with `[acme]`, answers challenges on anvil's own listeners, and swaps issued
-//! certificates into the live resolver. Nothing here contacts a real CA.
+//! with `[acme]`, answers challenges on anvil's own listeners (and DNS-01 through the fake
+//! Cloudflare API and the in-process fake DNS server), and swaps issued certificates into
+//! the live resolver. Nothing here contacts a real CA, DNS provider or nameserver.
 
 mod common;
+#[allow(dead_code)]
+#[path = "../../anvil-acme/tests/common/fakeapis.rs"]
+mod fakeapis;
+#[allow(dead_code)]
+#[path = "../../anvil-acme/tests/common/fakedns.rs"]
+mod fakedns;
 #[allow(dead_code)]
 #[path = "../../anvil-acme/tests/common/pebble.rs"]
 mod pebble;
@@ -318,4 +325,212 @@ async fn planned_default_cert_issued_then_served_as_default() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// DNS-01 through `[acme.dns]`
+
+const CF_TOKEN: &str = "cf-test-token-7Qm2xZ";
+const WILDCARD_RULE: &str = "[[listeners.rules]]\nmatch = { host = { suffix = \".example.test\" } }\nthen = [{ respond = { status = 200, body = \"ok\" } }]\n";
+
+/// Writes the Cloudflare token file with `mode`.
+fn token_file(dir: &Path, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("cf-token");
+    std::fs::write(&path, format!("{CF_TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+struct DnsRig {
+    rig: Rig,
+    fake: std::sync::Arc<fakedns::FakeDns>,
+    cf: fakeapis::FakeCloudflare,
+    token: PathBuf,
+    http_addr: SocketAddr,
+}
+
+/// `config_text` with every subdomain of `example.test` routed (a wildcard certificate),
+/// `[acme.dns.cf]` on the fake Cloudflare API, and the resolvers and nameserver port of
+/// the fake DNS server.
+fn dns_config(
+    base: String,
+    fake: &fakedns::FakeDns,
+    cf: &fakeapis::FakeCloudflare,
+    token: &Path,
+) -> String {
+    base.replacen("tls = \"auto\"\n", &format!("tls = \"auto\"\n{WILDCARD_RULE}"), 1)
+        .replacen(
+            "\n[tls]",
+            &format!(
+                "dns_resolvers = [\"{addr}\"]\nnameserver_port = {port}\n\n[acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = \"{token}\"\nendpoint = \"{endpoint}\"\n\n[tls]",
+                addr = fake.addr(),
+                port = fake.port(),
+                token = token.display(),
+                endpoint = cf.endpoint(),
+            ),
+            1,
+        )
+}
+
+/// Bound loopback sockets in the shape `prepare` takes.
+fn sockets(tls: std::net::TcpListener, http: std::net::TcpListener) -> Vec<(String, TcpListener)> {
+    [("https", tls), ("http", http)]
+        .into_iter()
+        .map(|(name, l)| {
+            l.set_nonblocking(true).unwrap();
+            (name.to_string(), TcpListener::from_std(l).unwrap())
+        })
+        .collect()
+}
+
+/// anvil with `[acme.dns.cf]`: Pebble validating through the fake DNS server, whose zone
+/// `example.test` is on Cloudflare-named nameservers (so Cloudflare serves it), and the
+/// fake Cloudflare API writing into that zone.
+async fn start_dns() -> DnsRig {
+    let fake = std::sync::Arc::new(fakedns::FakeDns::start().await);
+    fake.set_ns("ns.cloudflare.com", &[]);
+    fake.add_nameserver("example.test", "amy.ns.cloudflare.com")
+        .await;
+    let cf = fakeapis::FakeCloudflare::start(&fake, CF_TOKEN).await;
+    let mut p = pebble::Pebble::start_with_dns(fake.addr());
+    let http = p.take_http_listener();
+    let tls = p.take_tls_listener();
+    let (http_port, tls_port) = (
+        http.local_addr().unwrap().port(),
+        tls.local_addr().unwrap().port(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    anvil_acme::store::ManagedStore::open(&store).unwrap();
+    common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    let config = dir.path().join("anvil.toml");
+
+    // A token file others can read stops the start.
+    let token = token_file(dir.path(), 0o640);
+    let base = config_text(&p, dir.path(), http_port, tls_port, &[], "default");
+    std::fs::write(&config, dns_config(base, &fake, &cf, &token)).unwrap();
+    let loaded = anvil_config::load(&config).unwrap();
+    let policy = Policy::compile(&loaded).unwrap();
+    let spare = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let err = match prepare(&loaded, policy, sockets(spare(), spare())) {
+        Ok(_) => panic!("started with a group-readable credentials file"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("chmod 600"), "{err}");
+    assert!(!err.contains(CF_TOKEN), "{err}");
+
+    let token = token_file(dir.path(), 0o600);
+    let policy = Policy::compile(&loaded).unwrap();
+    let started = prepare(&loaded, policy, sockets(tls, http)).unwrap();
+    let reload = started.reload.clone();
+    tokio::spawn(serve(
+        started.reload,
+        started.listeners,
+        AccessLog::new(Box::new(std::io::sink())),
+    ));
+    DnsRig {
+        rig: Rig {
+            _pebble: p,
+            store,
+            config,
+            tls_addr: SocketAddr::from(([127, 0, 0, 1], tls_port)),
+            reload,
+            dir,
+        },
+        fake,
+        cf,
+        token,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], http_port)),
+    }
+}
+
+/// Polls until `sni` is served a certificate with exactly `names`, for at most 60 seconds.
+async fn wait_names(addr: SocketAddr, sni: &str, names: &[&str]) {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some((got, _)) = try_served(addr, sni).await
+            && got == names
+        {
+            return;
+        }
+        assert!(Instant::now() < end, "{sni} never served {names:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Regression caught: the scheduler is started without the DNS-01 solver (the order gets
+/// `no_dns_provider` and the wildcard is never issued), the configured endpoint or
+/// credentials file is not what the provider uses, the issued wildcard is only served after
+/// a reload, or the challenge record stays in the zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wildcard_end_to_end_through_anvil() {
+    let r = start_dns().await;
+    let (before, _) = served(r.rig.tls_addr, "x.example.test").await;
+    assert_eq!(before, ["default.invalid"]);
+    wait_names(r.rig.tls_addr, "x.example.test", &["*.example.test"]).await;
+    // Any other subdomain gets the same certificate.
+    let (other, _) = served(r.rig.tls_addr, "y.example.test").await;
+    assert_eq!(other, ["*.example.test"]);
+    assert!(
+        r.cf.requests().iter().any(|q| q.starts_with("POST")),
+        "{:?}",
+        r.cf.requests()
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    while !r.fake.txt_values("_acme-challenge.example.test").is_empty() {
+        assert!(
+            Instant::now() < end,
+            "the challenge record was left in the zone"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r.cf.records().is_empty(), "{:?}", r.cf.records());
+}
+
+/// The body of `GET /` on the cleartext listener.
+async fn http_body(addr: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Regression caught: a reload with a credentials file others can read is accepted (the
+/// secret is used though exposed), or it fails but drops the running providers (the
+/// wildcard is then never issued) or applies the rest of the new config; or the error
+/// carries the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_with_bad_credentials_keeps_old() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = start_dns().await;
+    let before = http_body(r.http_addr).await;
+    assert!(!before.contains("changed"), "{before}");
+
+    // A visible change and an exposed token in the same reload.
+    let text = std::fs::read_to_string(&r.rig.config).unwrap();
+    let changed = format!(
+        "{text}[[listeners.rules]]\nthen = [{{ respond = {{ status = 200, body = \"changed\" }} }}]\n"
+    );
+    std::fs::write(&r.rig.config, &changed).unwrap();
+    std::fs::set_permissions(&r.token, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let errors = r.rig.reload.reload().await.unwrap_err().join("\n");
+    assert!(errors.contains("chmod 600"), "{errors}");
+    assert!(!errors.contains(CF_TOKEN), "{errors}");
+    assert_eq!(
+        http_body(r.http_addr).await,
+        before,
+        "the failed reload applied"
+    );
+
+    // The running providers still order.
+    wait_names(r.rig.tls_addr, "x.example.test", &["*.example.test"]).await;
+
+    std::fs::set_permissions(&r.token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    r.rig.reload.reload().await.unwrap();
+    assert!(http_body(r.http_addr).await.contains("changed"));
 }

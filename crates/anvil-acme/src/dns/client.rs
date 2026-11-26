@@ -88,10 +88,22 @@ impl Resolver {
                     name: candidate.to_string(),
                     nameservers,
                 };
-                self.cache
-                    .lock()
-                    .expect("zone cache")
-                    .insert(name, (Instant::now(), zone.clone()));
+                // Every name walked past has no NS records, so it is in the same zone: a
+                // later lookup of `<base>` after `_acme-challenge.<base>` (the address check
+                // after DNS-01's provider lookup) is answered from the cache.
+                let now = Instant::now();
+                let mut cache = self.cache.lock().expect("zone cache");
+                let mut walked = name.as_str();
+                loop {
+                    cache.insert(walked.to_string(), (now, zone.clone()));
+                    if walked == candidate {
+                        break;
+                    }
+                    match walked.split_once('.') {
+                        Some((_, parent)) => walked = parent,
+                        None => break,
+                    }
+                }
                 return Ok(zone);
             }
             match candidate.split_once('.') {

@@ -5,6 +5,7 @@
 
 mod common;
 
+use anvil_acme::dns::DnsSolver;
 use anvil_acme::scheduler::{
     BoxFuture, Ca, Clock, Issuer, OrderError, RenewalWindow, Scheduler, SchedulerHandle,
 };
@@ -319,6 +320,7 @@ struct Rig {
     issuer: Arc<FakeIssuer>,
     log: LogBuf,
     issued: Arc<Mutex<Vec<String>>>,
+    dns: Option<Arc<DnsSolver>>,
     sched: SchedulerHandle,
 }
 
@@ -335,6 +337,16 @@ impl Rig {
         cfg: impl FnOnce(&mut AcmeSettings),
         issuer: impl FnOnce(&Arc<FakeClock>) -> Arc<FakeIssuer>,
         seed: impl FnOnce(&ManagedStore),
+    ) -> Rig {
+        Rig::with_dns(cfg, issuer, seed, None)
+    }
+
+    /// `seeded`, with a DNS solver (`expect_addresses` comes from the settings).
+    fn with_dns(
+        cfg: impl FnOnce(&mut AcmeSettings),
+        issuer: impl FnOnce(&Arc<FakeClock>) -> Arc<FakeIssuer>,
+        seed: impl FnOnce(&ManagedStore),
+        dns: Option<Arc<DnsSolver>>,
     ) -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("store");
@@ -355,6 +367,8 @@ impl Rig {
             Box::new(move |dir: &str| seen.lock().unwrap().push(dir.to_string())),
             clock.clone(),
             Box::new(log.clone()),
+            dns.clone(),
+            settings.expect_addresses.clone(),
         );
         Rig {
             _tmp: tmp,
@@ -364,6 +378,7 @@ impl Rig {
             issuer,
             log,
             issued,
+            dns,
             sched,
         }
     }
@@ -379,6 +394,8 @@ impl Rig {
             Box::new(move |dir: &str| seen.lock().unwrap().push(dir.to_string())),
             self.clock.clone(),
             Box::new(self.log.clone()),
+            self.dns.clone(),
+            self.settings.expect_addresses.clone(),
         );
     }
 
@@ -1819,6 +1836,8 @@ async fn ari_window_respected() {
         Box::new(|_: &str| {}),
         clock.clone(),
         Box::new(log.clone()),
+        None,
+        Vec::new(),
     );
     let name = "ari.anvil.test";
     sched.set_plan(vec![CertRequest {
@@ -2208,4 +2227,450 @@ async fn implausible_renewal_windows_ignored() {
         1,
         "renewed at once after issuance"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// DNS-01 and the address check
+
+mod dns01 {
+    use super::*;
+    use anvil_acme::ProviderKind;
+    use anvil_acme::dns::{DnsError, DnsProvider, Resolver};
+    use common::fakedns::FakeDns;
+    use common::memprovider::MemProvider;
+    use hickory_proto::rr::RecordType;
+    use std::net::IpAddr;
+
+    const AMY: &str = "amy.ns.cloudflare.com";
+    const ALL: [Challenge; 3] = [Challenge::Dns01, Challenge::TlsAlpn01, Challenge::Http01];
+
+    /// `example.test` on a Cloudflare-named nameserver host (127.0.0.1), and a solver whose
+    /// Cloudflare provider writes into the same fake.
+    async fn dns_rig() -> (Arc<FakeDns>, Arc<MemProvider>, Arc<DnsSolver>) {
+        let fake = Arc::new(FakeDns::start().await);
+        fake.set_ns("ns.cloudflare.com", &[]);
+        fake.add_nameserver("example.test", AMY).await;
+        let provider = MemProvider::new(fake.clone(), ProviderKind::Cloudflare);
+        let resolver = Resolver::new(vec![fake.addr()], fake.port())
+            .with_query_timeout(std::time::Duration::from_millis(300));
+        let providers: Vec<Arc<dyn DnsProvider>> = vec![provider.clone()];
+        (
+            fake,
+            provider,
+            Arc::new(DnsSolver::new(resolver, providers)),
+        )
+    }
+
+    fn cert(dir: &str, names: &[&str], challenges: &[Challenge]) -> CertRequest {
+        CertRequest {
+            dir: dir.into(),
+            names: s(names),
+            challenges: challenges.to_vec(),
+        }
+    }
+
+    /// The state file: (hourly order count, failing certificates).
+    fn state(rig: &Rig) -> (usize, serde_json::Value) {
+        let bytes = std::fs::read(rig.root.join("scheduler-state.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (v["orders"].as_array().unwrap().len(), v["failing"].clone())
+    }
+
+    /// Regression caught: a zone that no configured provider serves still costs an order
+    /// (DNS-01 placed at the CA and failed, or `no_dns_provider` from the order counted as
+    /// a failed order): two hourly tokens, a failure line or a backoff for a name that then
+    /// issues over TLS-ALPN-01. Also when the order itself reports `no_dns_provider` (the
+    /// zone moved after the check): its token is given back.
+    #[tokio::test]
+    async fn unserved_zone_falls_through_free() {
+        let (fake, _provider, solver) = dns_rig().await;
+        // Nameservers no provider is known by.
+        fake.set_ns("other.test", &["ns1.elsewhere.example"]);
+        let rig = Rig::with_dns(
+            |_| {},
+            |c| {
+                FakeIssuer::with(
+                    c,
+                    false,
+                    Box::new(|call| {
+                        (call.names == ["race.example.test"] && call.challenge == Challenge::Dns01)
+                            .then(|| AcmeError::NoDnsProvider {
+                                name: "race.example.test".into(),
+                            })
+                    }),
+                )
+            },
+            |_| {},
+            Some(solver),
+        );
+        rig.sched.set_plan(vec![
+            cert("www.other.test", &["www.other.test"], &ALL),
+            cert("race.example.test", &["race.example.test"], &ALL),
+        ]);
+        rig.settle().await;
+
+        let calls = rig.issuer.calls_for("www.other.test");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].challenge, Challenge::TlsAlpn01);
+        let race: Vec<Challenge> = rig
+            .issuer
+            .calls_for("race.example.test")
+            .iter()
+            .map(|c| c.challenge)
+            .collect();
+        assert_eq!(race, [Challenge::Dns01, Challenge::TlsAlpn01]);
+        // One order each in the hourly bucket, no failure anywhere.
+        let (orders, failing) = state(&rig);
+        assert_eq!(orders, 2, "the free DNS-01 attempts took hourly tokens");
+        assert_eq!(failing, serde_json::json!({}));
+        for dir in ["www.other.test", "race.example.test"] {
+            let lines = rig.log.orders_for(dir);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["result"], "issued");
+            assert_eq!(lines[0]["challenge"], "tls-alpn-01");
+            assert_eq!(rig.meta(dir).unwrap().failures, 0);
+        }
+    }
+
+    /// Regression caught: a wildcard (DNS-01 its only challenge) whose zone no provider
+    /// serves, or whose zone cannot be found, is retried every tick without backoff, is
+    /// silently never ordered, or is sent to the CA (spending an order) to fail there.
+    #[tokio::test]
+    async fn wildcard_without_zone_provider_backs_off() {
+        let (fake, _provider, solver) = dns_rig().await;
+        fake.set_ns("other.test", &["ns1.elsewhere.example"]);
+        let rig = Rig::with_dns(|_| {}, FakeIssuer::new, |_| {}, Some(solver));
+        rig.sched.set_plan(vec![
+            cert(
+                "_wildcard.other.test",
+                &["*.other.test"],
+                &[Challenge::Dns01],
+            ),
+            // No NS anywhere up to the root.
+            cert(
+                "_wildcard.nowhere.test",
+                &["*.nowhere.test"],
+                &[Challenge::Dns01],
+            ),
+        ]);
+        rig.settle().await;
+        rig.settle().await;
+        assert!(rig.issuer.calls().is_empty(), "{:?}", rig.issuer.calls());
+        let t = t0();
+        for (dir, error) in [
+            ("_wildcard.other.test", "no_dns_provider"),
+            ("_wildcard.nowhere.test", "dns_discovery"),
+        ] {
+            let lines = rig.log.orders_for(dir);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["result"], "failed");
+            assert_eq!(lines[0]["error"], error);
+            assert_eq!(lines[0]["challenge"], "dns-01");
+            assert_eq!(ts(&lines[0]["next_attempt"]), t + Duration::minutes(1));
+        }
+        let (orders, failing) = state(&rig);
+        assert_eq!(orders, 0);
+        assert_eq!(failing["_wildcard.other.test"]["failures"], 1);
+        assert_eq!(failing["_wildcard.other.test"]["prod_failures"], 0);
+
+        // The backoff doubles.
+        rig.clock.advance(Duration::minutes(1));
+        rig.settle().await;
+        let lines = rig.log.orders_for("_wildcard.other.test");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            ts(&lines[1]["next_attempt"]),
+            t + Duration::minutes(1) + Duration::minutes(2)
+        );
+        assert!(rig.issuer.calls().is_empty());
+    }
+
+    /// Regression caught: with `expect_addresses` set, a name pointing elsewhere is ordered
+    /// anyway (spending CA budget on an order that cannot validate), is logged on every
+    /// tick, counts as a failure, or is never ordered once it points at anvil.
+    #[tokio::test]
+    async fn address_check_skips_then_orders() {
+        let (fake, _provider, solver) = dns_rig().await;
+        let elsewhere: IpAddr = "198.51.100.7".parse().unwrap();
+        let mine: IpAddr = "192.0.2.10".parse().unwrap();
+        fake.set_addrs("www.example.test", &[elsewhere]);
+        let rig = Rig::with_dns(
+            |c| c.expect_addresses = vec![mine],
+            FakeIssuer::new,
+            |_| {},
+            Some(solver),
+        );
+        rig.sched.set_plan(vec![req("www.example.test")]);
+        rig.settle().await;
+
+        assert!(rig.issuer.calls().is_empty());
+        let lines = rig.log.orders_for("www.example.test");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let l = &lines[0];
+        let keys: HashSet<&str> = l.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "ts",
+                "event",
+                "cert",
+                "names",
+                "challenge",
+                "ca",
+                "result",
+                "error",
+                "next_attempt"
+            ]
+            .into()
+        );
+        assert_eq!(l["result"], "skipped");
+        assert_eq!(l["error"], "address_mismatch");
+        assert_eq!(ts(&l["next_attempt"]), t0() + Duration::days(1));
+        let (orders, failing) = state(&rig);
+        assert_eq!(orders, 0, "the skipped name took an hourly token");
+        assert_eq!(failing, serde_json::json!({}));
+
+        let a_queries = || {
+            fake.seen()
+                .iter()
+                .filter(|q| {
+                    !q.recursion_desired && q.qtype == RecordType::A && q.name == "www.example.test"
+                })
+                .count()
+        };
+        let asked = a_queries();
+        assert!(asked > 0);
+        // Not checked or logged again within the day, even once it points here.
+        rig.clock.advance(Duration::hours(23));
+        rig.settle().await;
+        fake.set_addrs("www.example.test", &[mine]);
+        rig.clock.advance(Duration::minutes(59));
+        rig.settle().await;
+        assert_eq!(a_queries(), asked);
+        assert_eq!(rig.log.orders_for("www.example.test").len(), 1);
+        assert!(rig.issuer.calls().is_empty());
+
+        // The first tick after 24 hours checks again and orders.
+        rig.clock.advance(Duration::minutes(1));
+        rig.settle().await;
+        assert_eq!(rig.issuer.calls_for("www.example.test").len(), 1);
+        let lines = rig.log.orders_for("www.example.test");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["result"], "issued");
+    }
+
+    /// Regression caught: a stored certificate holding a wildcard is never renewed (as in
+    /// 2a), a 2a certificate for an apex is not reordered with the wildcard the plan now
+    /// puts beside it, or a certificate holding a wildcard falls through to TLS-ALPN-01
+    /// because another of its names is planned with more challenges.
+    #[tokio::test]
+    async fn stored_wildcard_cert_renewed() {
+        let (_fake, _provider, solver) = dns_rig().await;
+        let t = t0();
+        let d = Duration::days;
+        let rig = Rig::with_dns(
+            |_| {},
+            |c| {
+                FakeIssuer::with(
+                    c,
+                    false,
+                    Box::new(|call| {
+                        call.names
+                            .iter()
+                            .any(|n| n == "*.b.example.test")
+                            .then(challenge_failed)
+                    }),
+                )
+            },
+            |store| {
+                // A young 2a certificate for the apex: not due on its own.
+                Seed::new("example.test", &["example.test"], t - d(1), t + d(89)).write(store);
+                // An imported lineage due for renewal.
+                Seed::new(
+                    "b.example.test",
+                    &["b.example.test", "*.b.example.test", "a.b.example.test"],
+                    t - d(61),
+                    t + d(29),
+                )
+                .write(store);
+            },
+            Some(solver),
+        );
+        rig.sched.set_plan(vec![
+            cert("a.b.example.test", &["a.b.example.test"], &ALL),
+            cert(
+                "b.example.test",
+                &["*.b.example.test", "b.example.test"],
+                &[Challenge::Dns01],
+            ),
+            cert(
+                "example.test",
+                &["*.example.test", "example.test"],
+                &[Challenge::Dns01],
+            ),
+        ]);
+        rig.settle().await;
+
+        let apex = rig.issuer.calls_for("example.test");
+        assert_eq!(apex.len(), 1, "{apex:?}");
+        assert_eq!(apex[0].challenge, Challenge::Dns01);
+        let got: HashSet<&String> = apex[0].names.iter().collect();
+        assert_eq!(got, s(&["example.test", "*.example.test"]).iter().collect());
+        let stored: HashSet<String> = rig
+            .meta("example.test")
+            .unwrap()
+            .names
+            .into_iter()
+            .collect();
+        assert_eq!(
+            stored,
+            s(&["example.test", "*.example.test"]).into_iter().collect()
+        );
+
+        let lineage = rig.issuer.calls_for("*.b.example.test");
+        assert_eq!(lineage.len(), 1, "{lineage:?}");
+        assert_eq!(lineage[0].challenge, Challenge::Dns01);
+        assert_eq!(lineage[0].names.len(), 3);
+        assert!(
+            !rig.log.lines().iter().any(|l| l["event"] == "cannot_renew"),
+            "{:?}",
+            rig.log.lines()
+        );
+    }
+
+    /// Regression caught (2a parked item): a certificate that cannot be renewed (it holds a
+    /// wildcard and no provider is configured) keeps its other names from being ordered
+    /// even after it has expired, so they stop being served.
+    #[tokio::test]
+    async fn expired_stuck_cert_frees_its_names() {
+        let t = t0();
+        let d = Duration::days;
+        let rig = Rig::seeded(
+            |_| {},
+            FakeIssuer::new,
+            |store| {
+                Seed::new(
+                    "c.example",
+                    &["c.example", "*.c.example"],
+                    t - d(91),
+                    t - d(1),
+                )
+                .write(store);
+            },
+        );
+        rig.sched.set_routes(
+            vec![req("c.example")],
+            vec![(
+                "*.c.example".to_string(),
+                "needs DNS-01: no [acme.dns] provider".to_string(),
+            )],
+        );
+        rig.settle().await;
+        let calls = rig.issuer.calls_for("c.example");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].names, s(&["c.example"]));
+    }
+
+    /// Removes after a pause, so a removal that shutdown does not wait for is lost when the
+    /// runtime goes away.
+    struct SlowRemove(Arc<MemProvider>);
+
+    impl DnsProvider for SlowRemove {
+        fn kind(&self) -> ProviderKind {
+            self.0.kind()
+        }
+        fn add_txt<'a>(
+            &'a self,
+            zone: &'a str,
+            fqdn: &'a str,
+            value: &'a str,
+        ) -> BoxFuture<'a, Result<(), DnsError>> {
+            self.0.add_txt(zone, fqdn, value)
+        }
+        fn remove_txt<'a>(
+            &'a self,
+            zone: &'a str,
+            fqdn: &'a str,
+            value: &'a str,
+        ) -> BoxFuture<'a, Result<(), DnsError>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                self.0.remove_txt(zone, fqdn, value).await
+            })
+        }
+    }
+
+    /// Regression caught: shutdown while an order waits for propagation leaves its TXT
+    /// record in the zone: the order task is dropped with the runtime, and the removal its
+    /// cleanup spawns never runs (shutdown does not cancel orders first, or does not wait
+    /// for the removals before the runtime exits).
+    #[test]
+    fn shutdown_mid_propagation_removes_txt() {
+        use anvil_acme::scheduler::{AcmeIssuer, SystemClock};
+        let fqdn = "_acme-challenge.stop.example.test";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (fake, provider, _pebble) = rt.block_on(async {
+            let fake = Arc::new(FakeDns::start().await);
+            fake.set_ns("ns.cloudflare.com", &[]);
+            fake.add_nameserver("example.test", AMY).await;
+            // Never served: the order waits for propagation until it is cancelled.
+            fake.set_txt_lag(AMY, std::time::Duration::MAX);
+            let pebble = common::pebble::Pebble::start_with_dns(fake.addr());
+            let root = tmp.path().join("store");
+            let store = ManagedStore::open(&root).unwrap();
+            let account = anvil_acme::account::load_or_create(
+                &store,
+                &pebble.directory_url,
+                "ops@example.test",
+                &pebble.api_roots(),
+            )
+            .await
+            .unwrap();
+            let provider = MemProvider::new(fake.clone(), ProviderKind::Cloudflare);
+            let providers: Vec<Arc<dyn DnsProvider>> = vec![Arc::new(SlowRemove(provider.clone()))];
+            let resolver = Resolver::new(vec![fake.addr()], fake.port())
+                .with_query_timeout(std::time::Duration::from_millis(300));
+            let solver = DnsSolver::new(resolver, providers).with_timing(
+                std::time::Duration::from_secs(600),
+                std::time::Duration::from_millis(100),
+            );
+            let mut cfg = settings(&root);
+            cfg.ca = pebble.directory_url.clone();
+            let mut sched = Scheduler::new(
+                cfg,
+                store,
+                Arc::new(AcmeIssuer::new(account, None)),
+                Arc::new(NoChallenges),
+                Box::new(|_: &str| {}),
+                Arc::new(SystemClock),
+                Box::new(LogBuf::default()),
+                Some(Arc::new(solver)),
+                Vec::new(),
+            );
+            sched.set_plan(vec![cert(
+                "stop.example.test",
+                &["stop.example.test"],
+                &[Challenge::Dns01],
+            )]);
+            sched.start();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fake.txt_values(fqdn).is_empty() {
+                assert!(std::time::Instant::now() < deadline, "never published");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            sched.shutdown(std::time::Duration::from_secs(10)).await;
+            (fake, provider, pebble)
+        });
+        drop(rt);
+        assert!(
+            fake.txt_values(fqdn).is_empty(),
+            "the record outlived the runtime: {:?}",
+            provider.calls()
+        );
+    }
 }

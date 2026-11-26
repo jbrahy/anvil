@@ -261,11 +261,14 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     }
     let reloads = reload_signals(reload.clone(), hangups);
     let log = AccessLog::new(Box::new(io::stdout()));
+    let acme = reload.clone();
     let result = tokio::select! {
         r = serve(reload, listeners, log.clone()) => r,
         r = shutdown_signal() => r,
         r = reloads => r,
     };
+    // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
+    acme.shutdown_acme().await;
     // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
     // stdout may be stuck.
     let drained = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
@@ -336,11 +339,20 @@ pub fn prepare(
             }
         })
         .collect();
+    // The DNS-01 providers (their credentials are read here) and the resolver for the
+    // address check. Any error stops the start.
+    let dns = match &acme {
+        Some(s) => anvil_acme::dns::solver_from_settings(s)
+            .map_err(io::Error::other)?
+            .map(Arc::new),
+        None => None,
+    };
     let plan = crate::runtime::acme_plan(&policy);
     let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
     if let (Some(settings), Some(store), Some(challenges)) = (acme, store, challenges) {
         let control = Arc::new(AcmeControl::default());
         control.set_plan(plan);
+        control.set_dns(dns);
         reload.attach_acme(control.clone());
         start_acme(settings, store, challenges, control, reload.clone())?;
     }
@@ -348,7 +360,7 @@ pub fn prepare(
 }
 
 /// `[acme]` as the scheduler takes it.
-fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeSettings {
+pub(crate) fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeSettings {
     anvil_acme::AcmeSettings {
         email: a.email.clone(),
         ca: a.ca.clone(),
@@ -426,8 +438,16 @@ fn start_acme(
                 }
             }
         };
-        let handle =
-            anvil_acme::Scheduler::spawn(settings, store, account, challenges, reload.on_issued());
+        let expect = settings.expect_addresses.clone();
+        let handle = anvil_acme::Scheduler::spawn(
+            settings,
+            store,
+            account,
+            challenges,
+            reload.on_issued(),
+            control.dns(),
+            expect,
+        );
         control.attach(handle);
     });
     Ok(())

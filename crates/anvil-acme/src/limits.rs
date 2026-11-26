@@ -67,6 +67,7 @@ pub struct OrderKind {
 pub struct Reservation {
     at: OffsetDateTime,
     domains: Vec<String>,
+    retry: bool,
 }
 
 /// The three limits, checked together: an order starts only when all of them allow it, and
@@ -172,7 +173,11 @@ impl Limits {
         for d in &domains {
             self.domains.entry(d.clone()).or_default().push_back(now);
         }
-        Ok(Reservation { at: now, domains })
+        Ok(Reservation {
+            at: now,
+            domains,
+            retry: kind.retry,
+        })
     }
 
     /// Give back the domain slots of an order that issued no production certificate.
@@ -184,6 +189,20 @@ impl Limits {
                 times.remove(i);
             }
         }
+    }
+
+    /// Undo an order that never reached the CA: give back its hourly token (and its retry
+    /// share) as well as its domain slots. Call `finish` for it as usual.
+    pub fn cancel(&mut self, r: Reservation) {
+        if let Some(i) = self.spent.iter().position(|t| *t == r.at) {
+            self.spent.remove(i);
+        }
+        if r.retry
+            && let Some(i) = self.retries.iter().position(|t| *t == r.at)
+        {
+            self.retries.remove(i);
+        }
+        self.refund(r);
     }
 
     /// Count a certificate issued at `at` (found in the store at start) against its domains.
@@ -359,5 +378,24 @@ mod tests {
             l.try_start(&v(&["c.example.com"]), t),
             Err(Refusal::Domain("example.com".into()))
         );
+    }
+
+    /// Regression caught: an order that never reached the CA (DNS-01 with no provider for
+    /// the zone) keeps its hourly token, its retry share or its domain slot.
+    #[test]
+    fn cancel_gives_back_every_limit() {
+        let t = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let retry = OrderKind {
+            retry: true,
+            renewal: false,
+        };
+        let mut l = Limits::new(2, 10, 1);
+        let r = l.try_start_as(&v(&["a.example.com"]), t, retry).unwrap();
+        l.finish();
+        l.cancel(r);
+        assert!(l.orders(t).is_empty());
+        assert!(l.retry_orders(t).is_empty());
+        assert!(l.try_start_as(&v(&["b.example.com"]), t, retry).is_ok());
+        assert!(l.try_start(&v(&["a.example.net"]), t).is_ok());
     }
 }
