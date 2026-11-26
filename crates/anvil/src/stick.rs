@@ -10,7 +10,7 @@ use anvil_stick::{Clock, Counter, CounterSpec, Key, Table};
 use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The tables of one generation, by name.
 pub(crate) type TableMap = BTreeMap<String, Arc<Table>>;
@@ -60,16 +60,33 @@ pub(crate) fn rebuild(
         .collect()
 }
 
-/// One `conn_cur` key held by a connection.
+/// One `conn_cur` key held by a connection. The table is held weakly: a reload that
+/// changes or removes it must free it (up to `size` entries) even while long-lived
+/// connections still hold keys in it; closing on a freed table is a no-op.
 struct Held {
     name: String,
-    table: Arc<Table>,
+    table: Weak<Table>,
     key: Key,
+}
+
+impl Held {
+    /// True when this key was opened on the very table `table` (not an older generation).
+    fn on(&self, table: &Arc<Table>) -> bool {
+        Weak::ptr_eq(&self.table, &Arc::downgrade(table))
+    }
+
+    /// Lowers `conn_cur` for the key if its table is still alive.
+    fn close(&self) {
+        if let Some(t) = self.table.upgrade() {
+            t.conn_close(&self.key);
+        }
+    }
 }
 
 /// The `conn_cur` keys one connection holds: at most one per table name, the first one
 /// tracked. Dropping it (when the connection closes) closes every held key on the table
-/// it was opened on, even after a reload replaced that table. The mutex is never held
+/// it was opened on, even after a reload replaced that table, as long as that table is
+/// still alive (a table no one else uses is freed, not kept by the guard). The mutex is never held
 /// across an await.
 #[derive(Default)]
 pub(crate) struct ConnTables {
@@ -92,9 +109,7 @@ impl ConnTables {
     /// True when this connection holds a key in `table` (the very table, not an older
     /// generation of the same name).
     fn holds(&self, name: &str, table: &Arc<Table>) -> bool {
-        self.lock()
-            .iter()
-            .any(|h| h.name == name && Arc::ptr_eq(&h.table, table))
+        self.lock().iter().any(|h| h.name == name && h.on(table))
     }
 
     /// Opens `conn_cur` for `key` unless this connection already holds a key in `table`.
@@ -103,17 +118,16 @@ impl ConnTables {
     fn open(&self, name: &str, table: &Arc<Table>, key: &Key) {
         let mut held = self.lock();
         if let Some(i) = held.iter().position(|h| h.name == name) {
-            if Arc::ptr_eq(&held[i].table, table) {
+            if held[i].on(table) {
                 return;
             }
-            let old = held.swap_remove(i);
-            old.table.conn_close(&old.key);
+            held.swap_remove(i).close();
         }
         // Only a key whose open succeeded is recorded.
         if table.conn_open(key) {
             held.push(Held {
                 name: name.to_owned(),
-                table: Arc::clone(table),
+                table: Arc::downgrade(table),
                 key: key.clone(),
             });
         }
@@ -124,7 +138,7 @@ impl Drop for ConnTables {
     fn drop(&mut self) {
         let held = std::mem::take(&mut *self.lock());
         for h in held {
-            h.table.conn_close(&h.key);
+            h.close();
         }
     }
 }
@@ -292,5 +306,43 @@ mod tests {
         assert_eq!(new.read(&k, Counter::ConnCur), 1);
         drop(g);
         assert_eq!(new.read(&k, Counter::ConnCur), 0);
+    }
+
+    /// Regression caught: a guard that holds its tables strongly (`Arc<Table>` in `Held`)
+    /// keeps every table a reload replaced or removed alive, with all its entries, until
+    /// the connection closes; on a long-lived connection across N reloads that is N
+    /// generations, breaking the fixed memory per table.
+    #[test]
+    fn guard_does_not_keep_a_dropped_table_alive() {
+        let t = table();
+        let k = Key::from(&b"k"[..]);
+        let g = ConnTables::default();
+        g.open("t", &t, &k);
+        assert_eq!(t.read(&k, Counter::ConnCur), 1);
+        let weak = Arc::downgrade(&t);
+        drop(t);
+        assert!(
+            weak.upgrade().is_none(),
+            "the guard kept a dropped table alive"
+        );
+        // Closing on a freed table is a no-op.
+        drop(g);
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// Regression caught: holding the table weakly must not stop a live table's
+    /// `conn_cur` from being lowered, nor let a second key into it.
+    #[test]
+    fn guard_still_closes_on_a_live_table() {
+        let t = table();
+        let (a, b) = (Key::from(&b"a"[..]), Key::from(&b"b"[..]));
+        let g = ConnTables::default();
+        g.open("t", &t, &a);
+        assert!(g.holds("t", &t));
+        g.open("t", &t, &b);
+        assert_eq!(t.read(&b, Counter::ConnCur), 0);
+        assert_eq!(Arc::strong_count(&t), 1);
+        drop(g);
+        assert_eq!(t.read(&a, Counter::ConnCur), 0);
     }
 }
