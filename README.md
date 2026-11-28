@@ -19,16 +19,17 @@ The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, sha
 - Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, active health checks, and passive connect-failure handling.
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
-- One JSON access-log object per handled request on stdout; diagnostics on stderr.
+- One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
-- Atomic SIGHUP reloads of policy, maps, lists, upstreams, and certificates on Unix.
+- Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
+- On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
 - `validate` and `explain` commands for checking configuration and tracing routing without starting listeners.
 
 ## Requirements
 
 - Rust **1.100 or newer**, as declared by the workspace.
 - A C toolchain suitable for the `aws-lc-rs` TLS dependency.
-- Unix is required for SIGHUP reloads and Unix file-permission checks. Windows support is not a project goal.
+- Unix is required for SIGHUP reloads, the admin socket, binary upgrade and Unix file-permission checks. Windows support is not a project goal.
 
 ## Build
 
@@ -90,7 +91,9 @@ Access logs are JSON on stdout, so they are separate from startup and error mess
 
 ```text
 anvil validate <CONFIG>
-anvil run <CONFIG>
+anvil run <CONFIG> [--upgrade-from <ADMIN_SOCKET>]
+anvil reload [--socket <PATH>]
+anvil admin <CMD> [--field value ...] [--socket <PATH>]
 anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
 ```
 
@@ -103,6 +106,10 @@ ok: 1 listeners, 1 sites, 1 upstreams, 0 maps (0 entries), 0 lists (0 entries)
 ```
 
 Configuration errors exit with status 1. `run` performs the same validation before binding any socket.
+
+### `run`, `reload` and `admin`
+
+`run --upgrade-from` takes the listening sockets over from the Anvil serving that admin socket (a binary upgrade). `reload` and `admin` talk to a running Anvil through its admin socket, by default `/run/anvil/admin.sock`. `reload` exits 0 when the reload succeeded and 1 when it did not. `admin` prints the JSON response and exits 0 when it says `ok`, 1 when it does not or the exchange fails, and 2 on bad field arguments. The commands are listed in [Operations](docs/running.md#commands).
 
 ### `explain`
 
@@ -171,7 +178,7 @@ The main sections are:
 
 | Section | Purpose |
 |---|---|
-| `[global]` | Process settings. `user` is accepted but not currently used to drop privileges. |
+| `[global]` | Process settings: `admin_socket` and `admin_group` (see [Operations](docs/running.md#the-admin-socket)). `user` is accepted but not currently used to drop privileges. |
 | `[global.limits]` | Client connection, header, body, and timeout limits. |
 | `[trusted_proxies.<name>]` | Named CIDR list and header used by `set_real_ip`. |
 | `[maps.<name>]` | External host-to-site map, exact or suffix matching. |
@@ -411,7 +418,7 @@ Prefer a private CA over `verify = false`. With `sni = "host"`, each distinct re
 
 ### Balancing, pooling, and failures
 
-Servers start healthy and are selected round-robin per request, skipping servers marked down. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
+Servers start healthy and are selected round-robin per request, skipping servers marked down by health checks or set to `down` or `drain` through the admin socket. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
 
 | Condition | Client result | Access-log `term` |
 |---|---|---|
@@ -419,7 +426,7 @@ Servers start healthy and are selected round-robin per request, skipping servers
 | Connection cap reached | 502 | `upstream_limit` |
 | Exchange timeout before response headers | 504 | `upstream_timeout` |
 | Upstream protocol error or stalled response body | 502 before headers; aborted response afterward | `upstream_abort` |
-| Every server is down | 503 | `no_server` |
+| No server is eligible (all down or drained) | 503 | `no_server` |
 
 ### Health checks
 
@@ -440,7 +447,7 @@ Passive health handling is always enabled. Three consecutive server-side TCP con
 
 ## Client and protocol limits
 
-Configure process-wide limits under `[global.limits]`. Changes require a restart, not SIGHUP.
+Configure process-wide limits under `[global.limits]`. A reload refuses changes; they require a restart or a binary upgrade.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -454,6 +461,8 @@ Configure process-wide limits under `[global.limits]`. Changes require a restart
 | `max_headers` | `100` | Maximum header fields, range 1 to 1000. |
 | `max_connections` | `8000` | Global accepted-connection cap, maximum 1000000. Excess connections are closed without a response. |
 | `max_connections_per_ip` | Unlimited | Optional per-peer cap, no greater than the global cap. Excess connections are closed without a response. |
+| `drain_cap` | `30s` | Longest a process drain waits for requests in flight before cutting them. Range 1s to 10m. |
+| `upgrade_timeout` | `30s` | Bounds a binary upgrade handoff. Range 1s to 10m. |
 
 HTTP/2 also has fixed limits, including 100 concurrent streams per connection, a 4096-byte HPACK table, reset-stream budgets, a 16 KiB maximum frame size, fixed flow-control windows, and 20-second keep-alive intervals and timeouts. The implementation explicitly configures these rather than relying on library defaults.
 
@@ -475,7 +484,7 @@ Some malformed HTTP/2 requests are rejected by the protocol library before reach
 
 ## Access logs and diagnostics
 
-Stdout receives newline-delimited JSON, one entry per handled request. Startup, listener, reload, certificate, and runtime diagnostics go to stderr. Query strings, request headers, and bodies are never included in access logs.
+Stdout receives newline-delimited JSON, one entry per handled request and one per state-changing [admin command](docs/running.md#admin-log-lines). Startup, listener, reload, certificate, and runtime diagnostics go to stderr. Query strings, request headers, and bodies are never included in access logs.
 
 Example:
 
@@ -507,13 +516,14 @@ Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked st
 
 ## Reloads and shutdown
 
-On Unix, reload the original configuration path and certificate store with:
+On Unix, reload the original configuration path and certificate store with either of:
 
 ```sh
 kill -HUP <anvil-pid>
+anvil reload            # needs [global] admin_socket
 ```
 
-A successful reload prints `anvil: reloaded` to stderr. A failed reload prints every diagnostic and keeps both the running policy and certificates unchanged.
+A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller. A failed reload reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
 
 Reload can change:
 
@@ -522,12 +532,13 @@ Reload can change:
 - Maps, lists, trusted-proxy references, and x402 policy metadata. A reload also rebuilds the facilitator client and rereads the credentials file.
 - Upstream definitions, health checks, timeouts, TLS settings, and connection caps.
 - The certificate store and default certificate.
+- Listeners: names, bind addresses and TLS on or off, within the limits below.
 
-Reload **cannot** change listener names, bind addresses, listener order, TLS on/off state, or `[global.limits]`; restart for those changes. Reordering listeners or bind addresses counts as a change.
+Reload **cannot** change `[global.limits]`, `admin_socket`, `admin_group` or `[acme]`, or add a first TLS listener to an Anvil started without one; use a restart or a binary upgrade. A new bind address that overlaps a removed one without being equal to it can need two reloads. Every reload is refused once a process drain has begun. See [Operations](docs/running.md#reload-sighup-and-anvil-reload).
 
-Each request keeps the configuration snapshot it started with. The next HTTP/1 keep-alive request or HTTP/2 stream sees the new snapshot. Existing TLS connections retain the certificate selected during their handshake. Old upstream pools and health checks remain alive until in-flight responses finish and old pooled connections expire.
+Each request keeps the configuration snapshot it started with. The next HTTP/1 keep-alive request or HTTP/2 stream sees the new snapshot, except on a removed, renamed or rebound listener, whose connections finish what is in flight and close. Existing TLS connections retain the certificate selected during their handshake. Old upstream pools and health checks remain alive until in-flight responses finish and old pooled connections expire.
 
-Stop with Ctrl-C or SIGTERM. Before sending SIGHUP during scripted startup, wait for the listener-ready message on stderr; installing the handler is part of server startup. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
+Stop with Ctrl-C or SIGTERM: Anvil stops accepting, lets requests in flight finish for up to `drain_cap`, then exits; a second signal cuts them at once. See [Draining](docs/running.md#draining). Before sending SIGHUP during scripted startup, wait for the listener-ready message on stderr; installing the handler is part of server startup. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
 
 ## x402 payment gate
 
