@@ -70,7 +70,8 @@ const MAX_CERT_LINKS: usize = 4096;
 /// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
 /// renaming entries anywhere beneath it) would reach files that are not anvil's.
 const SHARED_SOCKET_DIRS: &[&str] = &[
-    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home",
+    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home", "/var", "/opt", "/srv",
+    "/usr",
 ];
 
 /// `SHARED_SOCKET_DIRS` and `$HOME`, resolved (those that exist), `/` always.
@@ -316,6 +317,9 @@ struct Plan {
     warnings: Vec<String>,
     /// Why a path is in the envelope when the path alone does not say, for the preview.
     notes: BTreeMap<PathBuf, String>,
+    /// Why the start is refused where the sandbox confines: a `[tls] cert_dir` link that
+    /// leads to a broad directory.
+    broad_links: Vec<String>,
 }
 
 /// Collects the grants while the envelope is built.
@@ -326,6 +330,7 @@ struct Grants<'a> {
     sockets: Vec<PathBuf>,
     warnings: Vec<String>,
     notes: BTreeMap<PathBuf, String>,
+    broad_links: Vec<String>,
     /// For the preview: a missing directory that `anvil run` creates before it builds the
     /// envelope (the ACME store) is no error.
     preview: bool,
@@ -404,6 +409,15 @@ impl Grants<'_> {
                         if is_root(&t) {
                             return Err(cannot(&n.what, &n.path, "a link in it leads to /"));
                         }
+                        if self.broad.contains(&t) {
+                            self.broad_links.push(format!(
+                                "sandbox: {} {}: a link in it leads to {}, too broad to grant: \
+                                 link to the certificate files or a directory of their own",
+                                n.what,
+                                n.path.display(),
+                                t.display()
+                            ));
+                        }
                         self.notes
                             .entry(t.clone())
                             .or_insert_with(|| format!("a link in {} leads here", n.what));
@@ -476,6 +490,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         sockets: Vec::new(),
         warnings: Vec::new(),
         notes: BTreeMap::new(),
+        broad_links: Vec::new(),
         preview,
     };
     for n in &needs {
@@ -531,6 +546,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
             .with_connect_sockets(connect),
         warnings: g.warnings,
         notes: g.notes,
+        broad_links: g.broad_links,
     })
 }
 
@@ -545,6 +561,13 @@ fn mode(m: ConfigMode) -> SandboxMode {
 /// What running as root means, said at startup when anvil does and by the preview.
 const ROOT_NOTE: &str = "with its capabilities dropped it still owns root's files, and \
                          [global] user is not applied";
+
+/// Said at startup (and by the preview) when Landlock applies: the system files in
+/// `SYSTEM_READ` are granted as files, so a rule holds the file present at startup.
+const SYSTEM_FILES_NOTE: &str = "sandbox: system files such as /etc/resolv.conf, /etc/hosts, \
+                                 /etc/passwd and /etc/group are granted as single files: once \
+                                 one is replaced by a rename, name lookups can fail and a \
+                                 reload can be refused until anvil restarts";
 
 /// Everything a start decides about the sandbox before it changes anything, shared by
 /// `confine` and the preview so they cannot differ: the envelope (with an upgrade's old
@@ -566,6 +589,9 @@ fn startup_plan(
     }
     plan.envelope = with_identities(plan.envelope)?;
     if confines(loaded.config.global.sandbox.mode, support) {
+        if let Some(why) = plan.broad_links.first() {
+            return Err(io::Error::other(why.clone()));
+        }
         dedicated_socket_dirs(&plan.envelope, &shared_socket_dirs())?;
     }
     Ok(plan)
@@ -589,6 +615,7 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     if nix::unistd::geteuid().is_root() {
         tracing::warn!("sandbox: anvil runs as root (uid 0): {ROOT_NOTE}");
     }
+    warm_up_name_service(settings.mode);
     anvil_sandbox::drop_capabilities().map_err(io::Error::other)?;
     if cfg!(target_os = "linux") {
         opened.confined = true;
@@ -603,6 +630,33 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The reserved name (RFC 6761: never exists) looked up once before confinement. Written
+/// absolute, so no search domain is appended and the lookup is of this one name.
+const WARMUP_NAME: &str = "warmup.invalid.";
+
+/// With glibc on Linux, unless `mode = "off"`: one lookup of [`WARMUP_NAME`] on this (the
+/// only) thread, so the C library loads the `hosts` name service modules named in
+/// `/etc/nsswitch.conf` now. Loaded after confinement instead, a module's mapping is killed
+/// by seccomp on aarch64 with branch protection and glibc before 2.38. It asks the system's
+/// resolver once (A and AAAA). Bounded by the resolver's own `timeout` and `attempts`, with
+/// no retry here; its result, an answer or an error, is ignored, so it never stops a start.
+/// Never run by `validate` (the preview only announces it). musl loads no modules, so
+/// nothing is looked up there.
+fn warm_up_name_service(mode: ConfigMode) {
+    let Some(line) = warmup_line(mode) else {
+        return;
+    };
+    let _ = std::net::ToSocketAddrs::to_socket_addrs(&(WARMUP_NAME, 0));
+    tracing::info!("{line}");
+}
+
+/// The line a start logs once it made the warm-up lookup, if it makes one.
+fn warmup_line(mode: ConfigMode) -> Option<&'static str> {
+    (cfg!(all(target_os = "linux", target_env = "gnu")) && mode != ConfigMode::Off).then_some(
+        "sandbox: name service warmed up before confinement (one lookup of warmup.invalid)",
+    )
 }
 
 /// The reload guard: only what Landlock really confines is guarded (best-effort may have
@@ -681,6 +735,12 @@ fn report_lines(
     for (c, why) in &report.skipped {
         out.push((Level::Warn, format!("sandbox: {c} skipped: {why}")));
     }
+    if report
+        .applied
+        .contains(&anvil_sandbox::SandboxCapability::Landlock)
+    {
+        out.push((Level::Warn, SYSTEM_FILES_NOTE.to_string()));
+    }
     if let Some(g) = guard {
         let what = if g.ports.is_some() {
             "a path or a port"
@@ -739,8 +799,10 @@ fn preview_with(loaded: &LoadedConfig, support: SandboxSupport) -> Vec<String> {
             let guard = guard_for(&plan.envelope, settings.mode, support, &report);
             out.push("  anvil run would log:".to_string());
             let warnings = plan.warnings.iter().map(|w| (Level::Warn, w.clone()));
+            // Announced, not made: validate sends no lookup.
+            let warmup = warmup_line(settings.mode).map(|l| (Level::Info, l.to_string()));
             let lines = report_lines(settings.mode, &report, &plan.envelope, guard.as_ref());
-            for (level, line) in warnings.chain(lines) {
+            for (level, line) in warnings.chain(warmup).chain(lines) {
                 let level = match level {
                     Level::Info => "info",
                     Level::Warn => "warn",
@@ -1720,5 +1782,118 @@ mod tests {
             "{alone}"
         );
         assert!(plan.warnings[0].contains("only the file itself"));
+    }
+
+    /// Regression: `/var`, `/opt`, `/srv` or `/usr` accepted as the admin socket's directory
+    /// where the sandbox confines (socket rights over the whole tree). The envelope holds
+    /// that directory alone, so only the shared list can refuse it (not "also holds").
+    #[test]
+    fn wide_system_directories_are_shared_socket_directories() {
+        for d in ["/var", "/opt", "/srv", "/usr"] {
+            assert!(SHARED_SOCKET_DIRS.contains(&d), "{d} not in the list");
+            let Ok(dir) = std::fs::canonicalize(d) else {
+                continue;
+            };
+            let e = SandboxEnvelope::new(Vec::new(), Vec::new(), Vec::new())
+                .with_socket_dirs(vec![dir.clone()]);
+            let why = dedicated_socket_dirs(&e, &shared_socket_dirs()).unwrap_err();
+            assert!(
+                why.to_string().contains("is a shared directory"),
+                "{d}: {why}"
+            );
+        }
+    }
+
+    /// Regression: a `[tls] cert_dir` entry linking to a broad directory (`/etc`) granting
+    /// all of it read-only (and what its own links lead to) where the sandbox confines.
+    #[test]
+    fn a_cert_dir_link_to_a_broad_directory_is_refused_where_confined() {
+        let (_tmp, dir) = canonical_tempdir();
+        let certs = dir.join("certs");
+        std::fs::create_dir(&certs).unwrap();
+        std::os::unix::fs::symlink("/etc", certs.join("a.test")).unwrap();
+        let (_conf_tmp, conf) = canonical_tempdir();
+        let loaded = loaded_from(&conf, &tls_config(&certs));
+        let why = startup_plan(&loaded, LANDLOCK_ONLY, None, false)
+            .err()
+            .unwrap()
+            .to_string();
+        let etc = std::fs::canonicalize("/etc").unwrap();
+        assert!(why.contains("[tls] cert_dir"), "{why}");
+        assert!(
+            why.contains(&format!("leads to {}", etc.display())),
+            "{why}"
+        );
+        assert!(why.contains("too broad"), "{why}");
+        // The preview says the same; where nothing confines, the start goes on.
+        let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        assert!(
+            text.contains(&format!("anvil run would stop with: {why}")),
+            "{text}"
+        );
+        assert!(startup_plan(&loaded, NO_SANDBOX, None, false).is_ok());
+        let mut off = loaded.clone();
+        off.config.global.sandbox.mode = ConfigMode::Off;
+        assert!(startup_plan(&off, LANDLOCK_ONLY, None, false).is_ok());
+        // A link one level down (inside an entry) is refused too.
+        std::fs::remove_file(certs.join("a.test")).unwrap();
+        std::fs::create_dir(certs.join("a.test")).unwrap();
+        std::os::unix::fs::symlink("/etc", certs.join("a.test/etc")).unwrap();
+        assert!(startup_plan(&loaded, LANDLOCK_ONLY, None, false).is_err());
+    }
+
+    /// Regression: a start that applies Landlock silent about the system files it grants
+    /// one by one, which stop being readable once replaced by a rename (C1).
+    #[test]
+    fn landlock_start_warns_about_system_files_granted_alone() {
+        let e = SandboxEnvelope::new(Vec::new(), Vec::new(), Vec::new());
+        let landlock = SandboxReport {
+            applied: vec![anvil_sandbox::SandboxCapability::Landlock],
+            ..SandboxReport::default()
+        };
+        let lines = report_lines(ConfigMode::Enforce, &landlock, &e, None);
+        let warned: Vec<_> = lines
+            .iter()
+            .filter(|(l, s)| *l == Level::Warn && s.contains("granted as single files"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        for want in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/passwd",
+            "/etc/group",
+            "rename",
+            "name lookups can fail",
+            "reload can be refused",
+            "restart",
+        ] {
+            assert!(
+                warned[0].1.contains(want),
+                "missing {want:?}: {}",
+                warned[0].1
+            );
+        }
+        let skipped = SandboxReport {
+            skipped: vec![(anvil_sandbox::SandboxCapability::Landlock, "x".into())],
+            ..SandboxReport::default()
+        };
+        for (mode, report) in [
+            (ConfigMode::Enforce, &skipped),
+            (ConfigMode::Off, &SandboxReport::default()),
+        ] {
+            let lines = report_lines(mode, report, &e, None);
+            assert!(
+                !lines.iter().any(|(_, s)| s.contains("single files")),
+                "{lines:?}"
+            );
+        }
+        // The preview shows the line where Landlock would apply.
+        let (_tmp, dir) = canonical_tempdir();
+        let loaded = loaded_from(&dir, LISTENERS);
+        let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        assert!(
+            text.contains("warn sandbox: system files such as"),
+            "{text}"
+        );
     }
 }

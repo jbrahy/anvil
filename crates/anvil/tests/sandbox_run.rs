@@ -330,6 +330,42 @@ fn enforce_confines_while_single_threaded() {
     }
 }
 
+/// Regression: no lookup before confinement, so the first one after it loads the name
+/// service modules in `/etc/nsswitch.conf`, which seccomp kills on aarch64 with branch
+/// protection and glibc before 2.38. The warm-up logs before the capability drop, and not
+/// under `mode = "off"` (nothing to protect). glibc only: musl loads no modules.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_env = "gnu")),
+    ignore = "Linux glibc only"
+)]
+fn name_service_is_warmed_up_before_confinement() {
+    const WARM: &str = "sandbox: name service warmed up before confinement";
+    let (_dir, path, admin) = scratch();
+    std::fs::write(&path, config(&admin, "one", "")).unwrap();
+    let mut p = Proc::spawn(&path);
+    p.wait_err("sandbox: capabilities dropped");
+    let at = |needle: &str| p.seen.iter().position(|l| l.contains(needle));
+    let warm = at(WARM).unwrap_or_else(|| panic!("no warm-up line; saw:\n{}", p.seen.join("\n")));
+    assert!(
+        warm < at("sandbox: capabilities dropped").unwrap(),
+        "{:?}",
+        p.seen
+    );
+    assert!(p.seen[warm].contains("warmup.invalid"), "{:?}", p.seen);
+    assert_eq!(get(&p.addr()), "one");
+    drop(p);
+    let (_dir, path, admin) = scratch();
+    std::fs::write(
+        &path,
+        config(&admin, "off", "[global.sandbox]\nmode = \"off\"\n"),
+    )
+    .unwrap();
+    let mut p = Proc::spawn(&path);
+    p.addr();
+    assert!(!p.seen.iter().any(|l| l.contains(WARM)), "{:?}", p.seen);
+}
+
 /// What the child says about seccomp, from what this kernel offers: applied, or skipped
 /// with detect's reason (an emulator such as Rosetta refuses it). Whether it was applied.
 #[cfg(target_os = "linux")]

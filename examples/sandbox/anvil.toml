@@ -1,4 +1,4 @@
-# Sandbox demo on loopback: anvil on 127.0.0.1:18092 answering for itself, no upstream.
+# Sandbox demo on loopback: anvil on 127.0.0.1:18094 answering for itself, no upstream.
 # See docs/running.md, "Sandbox".
 #
 #   anvil validate -v examples/sandbox/anvil.toml   # what `run` would sandbox here
@@ -26,7 +26,7 @@ extra_read = ["/etc/hosts"]
 
 [[listeners]]
 name = "http"
-bind = ["127.0.0.1:18092"]
+bind = ["127.0.0.1:18094"]
 
 [[listeners.rules]]
 match = { path = "/healthz" }

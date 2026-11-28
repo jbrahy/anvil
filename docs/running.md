@@ -1174,8 +1174,13 @@ startup and reload check this in every mode); `/` is refused.
 2. Listeners are bound, or taken from systemd. Ports below 1024 need their privilege here.
 3. The certificate store is loaded (the `[acme] store` is created if absent), the DNS provider
    credentials and ACME trust roots are read, and the admin socket is made.
-4. While the process still has one thread: the envelope is built and checked, every capability is
-   dropped, then Landlock and then seccomp are applied, and the result is logged.
+4. While the process still has one thread: the envelope is built and checked; with glibc, unless
+   `mode = "off"`, one lookup of the reserved name `warmup.invalid` is made, so the C library
+   loads its name service modules now and not under seccomp (this sends one query, A and AAAA,
+   to the system's resolver at every start; its answer is ignored, it is bounded by the
+   resolver's own `timeout` and `attempts`, and it never stops a start; `validate -v` announces it
+   but never makes it); every capability is dropped, then Landlock and then seccomp are applied, and the result
+   is logged.
 5. The async runtime starts. A binary upgrade takes the sockets over now; the x402 credentials are
    read, health checks start, anvil serves and sends `READY=1`.
 
@@ -1235,12 +1240,19 @@ How paths are granted:
   it). In `[tls] cert_dir`, links are followed from its entries and one level below (at most 4096
   entries), which covers certbot's `live/<name>/*.pem` into `archive/<name>/`. A link's directory
   can be wider than you expect: a link whose target sits in `/var/lib` grants all of `/var/lib`
-  read only. Check the preview.
-- **System files are granted as files.** If one is replaced by a rename while anvil runs (a DHCP
-  client rewriting `/etc/resolv.conf`, `useradd` rewriting `/etc/passwd` and `/etc/group`), anvil
-  cannot read the new file until it restarts: expect it to affect name lookups, or the
-  `admin_group` lookup of a reload (not tested). A `resolv.conf` that links into
-  `/run/systemd/resolve` is not affected.
+  read only. Check the preview. Where Landlock applies, a `cert_dir` link that leads to one of
+  the broad directories below (`/etc`, say) stops the start: link to the certificate files, or
+  to a directory of their own.
+- **System files are granted as files. Blocker before any trial.** If one is replaced by a
+  rename while anvil runs (a DHCP client rewriting `/etc/resolv.conf`, `useradd` rewriting
+  `/etc/passwd` and `/etc/group`), anvil cannot read the new file until it restarts. This is
+  confirmed, not a guess: in a Linux probe, a `resolv.conf` replaced by a rename made lookups of
+  remote names fail with `Permission denied`. A replaced `hosts` is expected to affect lookups the
+  same way, and a replaced `passwd` or `group` the `admin_group` lookup of a reload, which would
+  then be refused (those cases not run). A
+  start that applies Landlock says so in a warning (below). A `resolv.conf` that links into
+  `/run/systemd/resolve` is not affected. Until this is resolved, do not trial the sandbox on a
+  host where these files are replaced while anvil runs, or restart anvil after each change.
 - Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files against the
   config's directory, the others against the working directory.
 - Nothing grants executing a program. The config has no document roots or log files today: the
@@ -1252,7 +1264,8 @@ arbitrary addresses.
 ### The admin socket needs its own directory
 
 Where Landlock applies, anvil refuses to start if the admin socket's directory is `/`, `/run`,
-`/var/run`, `/tmp`, `/var/tmp`, `/etc`, `/root`, `/home` or `$HOME`, or if it holds anything else
+`/var/run`, `/tmp`, `/var/tmp`, `/etc`, `/root`, `/home`, `/var`, `/opt`, `/srv`, `/usr` or
+`$HOME`, or if it holds anything else
 in the envelope (the config, a map, the store). anvil can remove and rename anything beneath that
 directory, so use one that holds the socket alone, such as `/run/anvil/` (`RuntimeDirectory=anvil`
 under systemd). The [permission rules](#permissions) apply as well. With `mode = "off"`, or
@@ -1284,9 +1297,11 @@ production host it removes this protection, and that is the operator's decision 
 The lines go to stderr. From a Linux 7.2 aarch64 host running the example:
 
 ```text
+INFO anvil::sandbox: sandbox: name service warmed up before confinement (one lookup of warmup.invalid)
 INFO anvil::sandbox: sandbox: capabilities dropped
 INFO anvil::sandbox: sandbox: Landlock applied (17 read-only paths, 1 read-write paths, 0 socket directories, 0 Unix sockets to connect to, 1 ports)
 INFO anvil::sandbox: sandbox: seccomp applied (76 system calls allowed for aarch64 with glibc; any other kills anvil with SIGSYS, which the kernel logs as audit type 1326 naming the call)
+WARN anvil::sandbox: sandbox: system files such as /etc/resolv.conf, /etc/hosts, /etc/passwd and /etc/group are granted as single files: once one is replaced by a rename, name lookups can fail and a reload can be refused until anvil restarts
 INFO anvil::sandbox: sandbox: a reload that needs a path or a port outside the envelope fixed at startup is refused
 ```
 
@@ -1299,11 +1314,13 @@ WARN anvil::sandbox: sandbox: seccomp skipped: not Linux
 
 | Line | Meaning |
 |---|---|
+| `name service warmed up before confinement ...` | glibc, mode not `off`: the one lookup of step 4 was made (whatever its answer). |
 | `capabilities dropped` | Every capability set is empty (Linux). |
 | `Landlock applied (...)` | The counts of the envelope now enforced. |
 | `Landlock applied in part: ...` | An older kernel: the named things are not restricted. Ports need ABI 4 (Linux 6.7), Unix socket connects ABI 9. |
 | `seccomp applied (N system calls allowed for ARCH with LIBC; ...)` | The system call filter is on. |
-| `seccomp applied but unverified: ...` | x86_64: this list has never run on a real x86_64 kernel. |
+| `seccomp applied but unverified: ...` | x86_64: this list has never run on a real x86_64 kernel, yet it is applied and kills anvil on any call outside it. Do not run on x86_64 before a real-kernel run, or set `mode = "off"` there. |
+| `system files such as /etc/resolv.conf ... are granted as single files ...` | Landlock applied: see [the envelope](#the-envelope). A replaced system file needs a restart. |
 | `... skipped: <why>` | That protection is **not** active. |
 | `a reload that needs a path or a port outside the envelope ... is refused` | The [reload limits](#what-a-reload-can-no-longer-do) apply (`a path` alone below ABI 4). |
 | `<file> is directly in <dir>, too broad to grant ...` | That file alone is granted; replacing it takes a restart. |
@@ -1382,14 +1399,20 @@ the failing path or port with the envelope `validate -v` prints; add the path to
 
 ### Limits
 
-- **x86_64 is unverified.** No x86_64 kernel has run the seccomp filter, with glibc or musl, and
-  Landlock confinement has not been exercised on x86_64 either. A missing call kills anvil. Run
-  anvil's Linux tests on a real x86_64 host before relying on it. Tested: aarch64, Linux 7.2,
-  glibc 2.41 and musl.
+- **x86_64 is unverified. Blocker before any trial.** No x86_64 kernel has run the seccomp
+  filter, with glibc or musl, and Landlock confinement has not been exercised on x86_64 either.
+  The unverified filter is still applied by default (`enforce` and `best-effort`), and a call
+  missing from it kills anvil. Do not run anvil on x86_64 before anvil's Linux tests have passed
+  on a real x86_64 kernel, or set `mode = "off"` there. Tested: aarch64, Linux 7.2, glibc 2.41
+  and musl.
+- **System files replaced by a rename** stop being readable until a restart (see
+  [the envelope](#the-envelope)). Blocker before any trial.
 - **Root** keeps root's file ownership (see above).
 - **Name service modules** other than `files` and `dns` (systemd, myhostname, sss, ldap) have not
-  run confined. They may need a path, a socket or a system call the sandbox denies. With glibc
-  before 2.38 on an aarch64 CPU with BTI, loading such a module would be killed.
+  run confined. They may need a path, a socket or a system call the sandbox denies. The warm-up
+  lookup at startup loads the `hosts` modules before seccomp; a module first loaded after
+  confinement (for another database, or after `nsswitch.conf` changes) would be killed with glibc
+  before 2.38 on an aarch64 CPU with BTI.
 - **UDP, outgoing TCP and abstract Unix sockets are not restricted**, nor are pathname Unix socket
   connects below Landlock ABI 9. Landlock does not stop signals; seccomp allows signal 0 to other
   processes and aborting itself.
