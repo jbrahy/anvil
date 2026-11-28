@@ -37,6 +37,90 @@ pub(crate) struct Shared {
     pub tarpit: Arc<crate::tarpit::Tarpit>,
 }
 
+/// The connections accepted on one listener address, told together to close once their
+/// in-flight requests are answered: a reload retired the listener (removed, renamed,
+/// rebound or TLS turned on or off). Process-wide drain (Task 3) can do the same to every
+/// group and wait for each with `tx.closed()` (it resolves once every connection that
+/// joined has ended).
+pub(crate) struct ConnGroup {
+    /// Set when closing: every HTTP/1 response head written from then on says
+    /// `Connection: close`.
+    closing: Arc<AtomicBool>,
+    /// `true` once closing; each connection holds a receiver while it runs.
+    tx: tokio::sync::watch::Sender<bool>,
+    /// The snapshot that still knows this listener, for the requests a retired connection
+    /// still serves once the running config no longer has it.
+    keep: std::sync::OnceLock<Arc<Runtime>>,
+}
+
+impl ConnGroup {
+    pub(crate) fn new() -> Arc<ConnGroup> {
+        Arc::new(ConnGroup {
+            closing: Arc::new(AtomicBool::new(false)),
+            tx: tokio::sync::watch::channel(false).0,
+            keep: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// A handle for one connection, held while it runs.
+    pub(crate) fn join(self: &Arc<ConnGroup>) -> ConnHandle {
+        ConnHandle {
+            group: self.clone(),
+            rx: self.tx.subscribe(),
+        }
+    }
+
+    /// Every connection closes once its in-flight requests are answered (idle ones at
+    /// once). `keep` serves their remaining requests when the running config lacks their
+    /// listener. Set `keep` before a snapshot without the listener is stored.
+    pub(crate) fn close_after_in_flight(&self, keep: Option<Arc<Runtime>>) {
+        if let Some(keep) = keep {
+            let _ = self.keep.set(keep);
+        }
+        self.closing.store(true, Ordering::SeqCst);
+        self.tx.send_replace(true);
+    }
+
+    /// The snapshot for one request on listener `listener`: the running one, unless the
+    /// listener was retired and the running one no longer has it. Never a snapshot that
+    /// answers a request 404 because its listener is gone.
+    pub(crate) fn runtime(&self, shared: &Shared, listener: &str) -> Arc<Runtime> {
+        let rt = shared.runtime.load_full();
+        if rt.policy.has_listener(listener) {
+            return rt;
+        }
+        self.keep.get().cloned().unwrap_or(rt)
+    }
+}
+
+/// One connection's membership of its `ConnGroup`.
+pub(crate) struct ConnHandle {
+    group: Arc<ConnGroup>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ConnHandle {
+    pub(crate) fn group(&self) -> &Arc<ConnGroup> {
+        &self.group
+    }
+
+    /// Whether the connection is to close after its in-flight requests.
+    pub(crate) fn closing(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// The flag an HTTP/1 connection checks as it writes each response head.
+    pub(crate) fn closing_flag(&self) -> Arc<AtomicBool> {
+        self.group.closing.clone()
+    }
+
+    /// Completes once the connection is to close. Cancel-safe.
+    pub(crate) async fn wait_closing(&mut self) {
+        // The group (and so the sender) lives as long as this handle.
+        let _ = self.rx.wait_for(|closing| *closing).await;
+    }
+}
+
 /// Evaluates the policy for one request with the live tables' read-only view, then
 /// applies the decision's tracks (`conn` is the connection's guard). The returned
 /// `Applied` must be told the final status once it is known.

@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anvil_message::Reject;
@@ -82,6 +84,10 @@ pub struct H1Conn<IO> {
     parse_attempts: u64,
     /// The client closed its write side: nothing more can arrive.
     peer_eof: bool,
+    /// When set and true, every response head written says `Connection: close`.
+    closing: Option<Arc<AtomicBool>>,
+    /// A response head written so far said `Connection: close`.
+    announced_close: bool,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
@@ -92,7 +98,38 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
             limits,
             parse_attempts: 0,
             peer_eof: false,
+            closing: None,
+            announced_close: false,
         }
+    }
+
+    /// Once `flag` is true, every response head written says `Connection: close` (the
+    /// connection is being closed after its in-flight requests).
+    pub fn close_when(&mut self, flag: Arc<AtomicBool>) {
+        self.closing = Some(flag);
+    }
+
+    /// Whether a response head written so far said `Connection: close`: no request may be
+    /// served after it.
+    pub fn announced_close(&self) -> bool {
+        self.announced_close
+    }
+
+    /// Whether bytes of a next request have been read already (a pipelined or partly sent
+    /// request).
+    pub fn has_buffered(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    /// `close`, or the connection is closing: noted, so it is never served again.
+    fn closes(&mut self, close: bool) -> bool {
+        let close = close
+            || self
+                .closing
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst));
+        self.announced_close |= close;
+        close
     }
 
     /// How many times `parse_head` has run. Pins the no-rescan rule in tests.
@@ -311,6 +348,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         B: Body<Data = Bytes>,
         B::Error: Into<BoxError>,
     {
+        let close = self.closes(close);
         let mut out = BytesMut::new();
         encode_head(status, headers, framing, content_length, close, &mut out);
         self.write_all(&out).await?;
@@ -373,6 +411,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         close: bool,
     ) -> Result<u64, ConnError> {
         let len = body.len() as u64;
+        let close = self.closes(close);
         let mut out = BytesMut::new();
         encode_head(
             status,

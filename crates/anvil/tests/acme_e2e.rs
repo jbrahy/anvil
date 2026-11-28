@@ -277,6 +277,49 @@ async fn issued_cert_served_without_reload() {
     drop(rig.dir);
 }
 
+/// Regression caught: the admin `renew-cert` never orders (the scheduler is not asked),
+/// or reports `started: false` for an attempt that did start, so its answer cannot be
+/// trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_renew_cert_starts_an_attempt() {
+    let name = "renew.anvil.test";
+    let rig = start(&[name]).await;
+    let first = wait_served(rig.tls_addr, name).await;
+    let socket = rig.dir.path().join("admin.sock");
+    let server = anvil::admin_listen(
+        &socket,
+        None,
+        rig.reload.clone(),
+        AccessLog::new(Box::new(std::io::sink())),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(server);
+    let ask = |socket: PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            let (request, _) = anvil::parse_admin_args(
+                "renew-cert".to_string(),
+                &["--name".to_string(), "renew.anvil.test".to_string()],
+            )
+            .unwrap();
+            anvil::admin_send(&socket, &request).unwrap()
+        })
+    };
+    let r = ask(socket.clone()).await.unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["started"], true, "{r}");
+    // A new certificate replaces the fresh one, though it was not due.
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (names, der) = served(rig.tls_addr, name).await;
+        if names == [name] && der != first {
+            break;
+        }
+        assert!(Instant::now() < end, "the forced renewal never issued");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Regression caught: a reload that adds a routed name never feeds the scheduler a new
 /// plan, so the name is only ordered after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

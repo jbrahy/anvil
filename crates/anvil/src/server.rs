@@ -3,7 +3,7 @@
 use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
 use crate::admin::admin_listen;
-use crate::core::Shared;
+use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
 use crate::runtime::{AcmeControl, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
@@ -160,6 +160,8 @@ struct Running {
     /// Closed once the loop has ended and released the socket.
     done: watch::Receiver<()>,
     task: tokio::task::AbortHandle,
+    /// The connections this loop accepted.
+    conns: Arc<ConnGroup>,
 }
 
 /// The addresses a reload binds, ready to start once it commits.
@@ -167,6 +169,8 @@ pub(crate) struct Staged {
     /// `(name, bind)` of the loops to stop.
     removals: Vec<(String, String)>,
     additions: Vec<Addition>,
+    /// The loops `retire` stopped, by `(name, bind)`, each with its `done`.
+    stopped: Vec<((String, String), watch::Receiver<()>)>,
 }
 
 struct Addition {
@@ -203,6 +207,7 @@ impl ListenerSupervisor {
         };
         let (stop, stopped) = watch::channel(());
         let (finished, done) = watch::channel(());
+        let conns = ConnGroup::new();
         let task = tokio::spawn(accept_loop(
             self.shared.clone(),
             self.gate.clone(),
@@ -211,6 +216,7 @@ impl ListenerSupervisor {
             tls,
             http01,
             Signals {
+                conns: conns.clone(),
                 stopped,
                 after,
                 _finished: finished,
@@ -223,6 +229,7 @@ impl ListenerSupervisor {
             _stop: stop,
             done,
             task: task.abort_handle(),
+            conns,
         });
     }
 
@@ -313,32 +320,40 @@ impl ListenerSupervisor {
             Ok(Staged {
                 removals,
                 additions,
+                stopped: Vec::new(),
             })
         } else {
             Err(errors)
         }
     }
 
-    /// Applies `staged` at once: the removed loops stop accepting and the new ones start.
-    /// Connections already accepted are untouched. The returned future waits (bounded)
-    /// until the removed loops have closed their sockets; dropping it changes nothing.
-    pub(crate) fn commit(&self, staged: Staged) -> impl Future<Output = ()> + use<> {
-        let mut stopped: Vec<((String, String), watch::Receiver<()>)> = Vec::new();
-        {
-            let mut loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(running) = loops.as_mut() {
-                for key in staged.removals {
-                    let found = running
-                        .iter()
-                        .position(|r| *r.name == *key.0 && r.bind == key.1);
-                    if let Some(i) = found {
-                        // Dropping the entry stops the loop.
-                        let r = running.swap_remove(i);
-                        stopped.push((key, r.done.clone()));
-                    }
-                }
+    /// The first half of applying `staged`, before the new snapshot is stored: the removed
+    /// loops stop accepting, and their connections are told to close once their in-flight
+    /// requests are answered, served meanwhile by `keep` (the running snapshot, which knows
+    /// their listener) whenever the new one does not.
+    pub(crate) fn retire(&self, staged: &mut Staged, keep: &Arc<crate::runtime::Runtime>) {
+        let mut loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(running) = loops.as_mut() else {
+            return;
+        };
+        for key in std::mem::take(&mut staged.removals) {
+            let found = running
+                .iter()
+                .position(|r| *r.name == *key.0 && r.bind == key.1);
+            if let Some(i) = found {
+                // Dropping the entry stops the loop.
+                let r = running.swap_remove(i);
+                r.conns.close_after_in_flight(Some(keep.clone()));
+                staged.stopped.push((key, r.done.clone()));
             }
         }
+    }
+
+    /// The second half, once the new snapshot is stored: the new loops start. Connections
+    /// on unchanged listeners are untouched. The returned future waits (bounded) until the
+    /// removed loops have closed their sockets; dropping it changes nothing.
+    pub(crate) fn commit(&self, staged: Staged) -> impl Future<Output = ()> + use<> {
+        let stopped = staged.stopped;
         for a in staged.additions {
             let after = a.after.and_then(|key| {
                 stopped
@@ -394,6 +409,8 @@ struct Signals {
     after: Option<watch::Receiver<()>>,
     /// Dropped when the loop ends (or is aborted), closing `Running::done`.
     _finished: watch::Sender<()>,
+    /// The group every connection it accepts joins.
+    conns: Arc<ConnGroup>,
 }
 
 /// Live connection count per peer IP.
@@ -495,12 +512,13 @@ async fn accept_loop(
         let name = name.clone();
         let tls = tls.clone();
         let http01 = http01.clone();
+        let member = signals.conns.join();
         spawn_conn(async move {
             let _permit = permit;
             let _slot = slot;
             let ip = peer.ip();
             let Some(config) = tls else {
-                handle_conn(shared, name, stream, ip, Transport::Plain(http01)).await;
+                handle_conn(shared, name, stream, ip, Transport::Plain(http01), member).await;
                 return;
             };
             let Some((stream, names, alpn)) =
@@ -515,10 +533,10 @@ async fn accept_loop(
                 return;
             }
             if alpn.as_deref() == Some(b"h2".as_slice()) {
-                crate::h2::serve(shared, name, stream, ip, names).await;
+                crate::h2::serve(shared, name, stream, ip, names, member).await;
                 return;
             }
-            handle_conn(shared, name, stream, ip, Transport::Tls(names)).await;
+            handle_conn(shared, name, stream, ip, Transport::Tls(names), member).await;
         });
     }
 }

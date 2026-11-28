@@ -2022,6 +2022,17 @@ pub struct Activity {
     pub last_attempt: Option<OffsetDateTime>,
 }
 
+/// What `SchedulerHandle::renew` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renew {
+    /// An attempt is asked for: it starts as soon as the limits and backoff allow.
+    Asked,
+    /// An attempt is already running (or its certificate is being written); nothing asked.
+    Busy,
+    /// The plan holds no such certificate; nothing asked.
+    Unknown,
+}
+
 /// Controls a scheduler. Dropping it stops the tick loop; orders in flight finish.
 pub struct SchedulerHandle {
     shared: Arc<Shared>,
@@ -2076,17 +2087,23 @@ impl SchedulerHandle {
     /// Ask for an attempt on planned certificate directory `dir` now, outside its renewal
     /// schedule, and tick at once. It is not a bypass: the hourly, concurrent and weekly
     /// order limits, a failing certificate's backoff and a give-up all still hold, and the
-    /// attempt waits for them. False, and nothing asked, when `dir` is not in the plan.
-    pub fn renew(&self, dir: &str) -> bool {
+    /// attempt waits for them. Nothing is asked when `dir` is not in the plan, or when an
+    /// order for it is running or its issued certificate waits to be written: a second
+    /// attempt then would order the fresh certificate again.
+    pub fn renew(&self, dir: &str) -> Renew {
         {
             let mut st = lock(&self.shared.state);
             if !st.plan.iter().any(|c| c.dir == dir) {
-                return false;
+                return Renew::Unknown;
+            }
+            let pending = st.tracks.get(dir).is_some_and(|t| t.pending.is_some());
+            if st.busy_dirs.contains(dir) || pending {
+                return Renew::Busy;
             }
             st.forced.insert(dir.to_string());
         }
         self.shared.wake.notify_one();
-        true
+        Renew::Asked
     }
 
     /// What is known of each certificate directory the scheduler has looked at.

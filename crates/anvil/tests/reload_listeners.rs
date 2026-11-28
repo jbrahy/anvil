@@ -725,3 +725,254 @@ fn admin_reload_survives_a_client_that_leaves() {
     let r = admin(&anvil.socket, json!({ "cmd": "show-config" }));
     assert_eq!(r["listeners"], 2);
 }
+
+// Connections on a retired listener (removed, or renamed on the same address).
+
+/// Listener `name` on `port`: `/slow` goes to the slow upstream, anything else is answered
+/// with the listener's name.
+fn retiring(name: &str, port: u16, tls: bool) -> String {
+    let tls = if tls { "tls = \"auto\"\n" } else { "" };
+    format!(
+        "[[listeners]]\nname = \"{name}\"\nbind = [\"127.0.0.1:{port}\"]\n{tls}\n\
+         [[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/slow\" }} }}\n\
+         then = [{{ site = \"slow\" }}]\n\n\
+         [[listeners.rules]]\nthen = [{{ respond = {{ status = 200, body = \"{name}\" }} }}]\n\n"
+    )
+}
+
+/// A server in this process: listener `a` and `b` (`retiring`), TLS ones served with leaf
+/// `a` (a.test).
+struct Live {
+    handle: ReloadHandle,
+    path: PathBuf,
+    top: String,
+    ca: common::Ca,
+    _dir: tempfile::TempDir,
+}
+
+impl Live {
+    async fn start(up: u16, rest: &str) -> Live {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = dir.path().join("certs");
+        let ca = common::Ca::new();
+        ca.write_leaf(&certs, "a", &["a.test"]);
+        let top = format!(
+            "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
+            certs.display(),
+            upstream_section(up)
+        );
+        let path = dir.path().join("anvil.toml");
+        std::fs::write(&path, format!("{top}{rest}")).unwrap();
+        let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+        let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+        let (store, _) = anvil_tls::CertStore::load(&certs, Some("a")).unwrap();
+        let resolver = std::sync::Arc::new(anvil_tls::SniResolver::new(&store));
+        let handle = ReloadHandle::new(&loaded, policy, Some(resolver.clone())).unwrap();
+        let tls = anvil_tls::server_config(resolver);
+        let mut listeners = Vec::new();
+        for l in &loaded.config.listeners {
+            for b in &l.bind {
+                listeners.push(ListenerSpec {
+                    name: l.name.clone(),
+                    socket: tokio::net::TcpListener::bind(b.as_str()).await.unwrap(),
+                    tls: l.tls.is_some().then(|| tls.clone()),
+                    http01: None,
+                });
+            }
+        }
+        let access = AccessLog::new(Box::new(Out::default()));
+        tokio::spawn(serve(handle.clone(), listeners, access));
+        Live {
+            handle,
+            path,
+            top,
+            ca,
+            _dir: dir,
+        }
+    }
+
+    async fn reload(&self, rest: &str) -> ReloadOutcome {
+        std::fs::write(&self.path, format!("{}{rest}", self.top)).unwrap();
+        self.handle.reload().await.unwrap()
+    }
+}
+
+fn says_close(head: &str) -> bool {
+    head.to_ascii_lowercase().contains("connection: close")
+}
+
+/// Everything until the server closes, bounded by `WAIT`.
+fn rest_of(s: &mut TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    out
+}
+
+/// Security. Regression that fails it: keep-alive HTTP/1 connections on a listener a
+/// reload removed or renamed keep serving under its old name, so every later request (and
+/// one read while the reload commits) is answered 404 by a config that no longer has the
+/// listener; or they are cut, losing the request in flight; or idle ones stay open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_h1_connections_finish_then_close() {
+    for rename in [false, true] {
+        let (up, seen) = slow_upstream(Duration::from_millis(800));
+        let (pa, pb) = (free_port(), free_port());
+        let live = Live::start(up, &(respond("a", pa, "a") + &retiring("b", pb, false))).await;
+        let (mut idle, mut partial, mut kept_a) = tokio::task::block_in_place(|| {
+            let mut idle = connect(pb).unwrap();
+            idle.write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+                .unwrap();
+            assert_eq!(read_response(&mut idle).1, "b");
+            let mut kept_a = connect(pa).unwrap();
+            kept_a
+                .write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+                .unwrap();
+            assert_eq!(read_response(&mut kept_a).1, "a");
+            // A request whose head is still arriving when the reload lands.
+            let mut partial = connect(pb).unwrap();
+            partial
+                .write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n")
+                .unwrap();
+            (idle, partial, kept_a)
+        });
+        let busy = std::thread::spawn(move || {
+            let mut s = connect(pb).unwrap();
+            s.write_all(b"GET /slow HTTP/1.1\r\nHost: x.test\r\n\r\n")
+                .unwrap();
+            let response = read_response(&mut s);
+            (response, rest_of(&mut s))
+        });
+        seen.recv_timeout(WAIT)
+            .expect("the request did not reach the upstream");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = if rename {
+            respond("a", pa, "a") + &retiring("renamed", pb, false)
+        } else {
+            respond("a", pa, "a")
+        };
+        live.reload(&next).await;
+        tokio::task::block_in_place(|| {
+            // Idle: closed at once, nothing written.
+            assert!(
+                rest_of(&mut idle).is_empty(),
+                "rename {rename}: idle kept or answered"
+            );
+            // Read after the reload: served by the config that knows its listener, and
+            // the last on its connection.
+            partial.write_all(b"\r\n").unwrap();
+            let (head, body) = read_response(&mut partial);
+            assert!(head.starts_with("HTTP/1.1 200"), "rename {rename}: {head}");
+            assert_eq!(body, "b");
+            assert!(says_close(&head), "rename {rename}: {head}");
+            assert!(rest_of(&mut partial).is_empty());
+            // In flight: its real answer, then the connection closes.
+            let ((head, body), after) = busy.join().unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "rename {rename}: {head}");
+            assert_eq!(body, "slow");
+            assert!(says_close(&head), "rename {rename}: {head}");
+            assert!(after.is_empty());
+            // Unchanged listeners keep their connections.
+            kept_a
+                .write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+                .unwrap();
+            let (head, body) = read_response(&mut kept_a);
+            assert_eq!(body, "a");
+            assert!(!says_close(&head), "{head}");
+            if rename {
+                assert_eq!(get(pb), "renamed");
+            } else {
+                assert_refused(pb);
+            }
+        });
+    }
+}
+
+/// An HTTP/2 connection to `port` with SNI a.test, and its connection task.
+async fn h2_connect(
+    live: &Live,
+    port: u16,
+) -> (
+    h2::client::SendRequest<bytes::Bytes>,
+    tokio::task::JoinHandle<()>,
+) {
+    let c = common::tls_connect(addr(port), live.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+    let task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (send, task)
+}
+
+/// Starts a GET of `path`.
+async fn h2_start(
+    send: &h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+) -> Result<h2::client::ResponseFuture, h2::Error> {
+    let req = http::Request::get(format!("https://a.test{path}"))
+        .body(())
+        .unwrap();
+    let mut send = send.clone().ready().await?;
+    Ok(send.send_request(req, true)?.0)
+}
+
+/// The status and body of a started GET.
+async fn h2_finish(resp: h2::client::ResponseFuture) -> (u16, Vec<u8>) {
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    let (parts, mut body) = resp.into_parts();
+    let mut data = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.unwrap() {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    (parts.status.as_u16(), data)
+}
+
+/// Security. Regression that fails it: HTTP/2 connections on a listener a reload removed
+/// or renamed keep serving under its old name (every later stream answered 404), or the
+/// stream in flight is cut, or they are never told to go away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_h2_connections_finish_then_go_away() {
+    for rename in [false, true] {
+        let (up, seen) = slow_upstream(Duration::from_millis(800));
+        let (pa, pb) = (free_port(), free_port());
+        let live = Live::start(up, &(respond("a", pa, "a") + &retiring("b", pb, true))).await;
+        let (idle, idle_task) = h2_connect(&live, pb).await;
+        let r = h2_start(&idle, "/").await.unwrap();
+        assert_eq!(h2_finish(r).await, (200, b"b".to_vec()));
+        let (busy, busy_task) = h2_connect(&live, pb).await;
+        let in_flight = h2_start(&busy, "/slow").await.unwrap();
+        tokio::task::block_in_place(|| seen.recv_timeout(WAIT))
+            .expect("the request did not reach the upstream");
+        let next = if rename {
+            respond("a", pa, "a") + &retiring("renamed", pb, true)
+        } else {
+            respond("a", pa, "a")
+        };
+        live.reload(&next).await;
+        // In flight: its real answer.
+        assert_eq!(
+            h2_finish(in_flight).await,
+            (200, b"slow".to_vec()),
+            "rename {rename}"
+        );
+        // Both connections are told to go away and end.
+        for task in [idle_task, busy_task] {
+            tokio::time::timeout(WAIT, task)
+                .await
+                .unwrap_or_else(|_| panic!("rename {rename}: an h2 connection stayed open"))
+                .unwrap();
+        }
+        assert!(
+            h2_start(&idle, "/").await.is_err(),
+            "rename {rename}: served after GOAWAY"
+        );
+        if rename {
+            let (send, _task) = h2_connect(&live, pb).await;
+            let r = h2_start(&send, "/").await.unwrap();
+            assert_eq!(h2_finish(r).await, (200, b"renamed".to_vec()));
+        }
+    }
+}

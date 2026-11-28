@@ -4,7 +4,7 @@
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
-use crate::core::{FrameGap, UpstreamResp};
+use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
     tarpit_delay,
@@ -74,6 +74,8 @@ struct Ctx {
     peer: IpAddr,
     /// DNS names of the certificate served on this connection.
     names: Arc<[String]>,
+    /// The connection's group: the snapshot each stream evaluates with.
+    group: Arc<ConnGroup>,
     open: Arc<Open>,
     /// The `conn_cur` keys this connection holds, shared by its streams: closed when the
     /// last stream handler and the connection are gone.
@@ -82,13 +84,15 @@ struct Ctx {
 
 /// Serves one HTTP/2 connection until it closes. A connection with no open streams for
 /// `idle_timeout` is shut down gracefully (GOAWAY); if it is still there after another
-/// idle period, it is dropped.
+/// idle period, it is dropped. Once `group` says to close, it is shut down gracefully the
+/// same way: streams in flight finish.
 pub(crate) async fn serve<IO>(
     shared: Arc<Shared>,
     listener: Arc<str>,
     io: IO,
     peer: IpAddr,
     names: Arc<[String]>,
+    mut group: ConnHandle,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -100,6 +104,7 @@ pub(crate) async fn serve<IO>(
         listener,
         peer,
         names,
+        group: group.group().clone(),
         open: open.clone(),
         conn_tables: ConnTables::default(),
     });
@@ -107,9 +112,19 @@ pub(crate) async fn serve<IO>(
     let conn = builder.serve_connection(TokioIo::new(io), service);
     tokio::pin!(conn);
     let mut going_away = false;
+    let mut retired = false;
     loop {
         tokio::select! {
             _ = conn.as_mut() => return,
+            // The listener was retired: GOAWAY; streams in flight finish, then the
+            // connection ends (at once when idle).
+            () = group.wait_closing(), if !retired => {
+                retired = true;
+                if !going_away {
+                    conn.as_mut().graceful_shutdown();
+                    going_away = true;
+                }
+            }
             // Idle, or cut streams (write watchdog) held by hyper without a break for a
             // whole idle period; the timer is per connection, so any cut stream keeps it
             // running (hyper cannot be told to reset one, and busy neighbours keep the idle
@@ -321,7 +336,7 @@ impl Drop for StreamLog {
 /// stream is already broken; every other outcome is an answer on the stream.
 async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBody>, BoxError> {
     // The config snapshot, once per stream: the next stream on this connection sees a reload.
-    let rt = ctx.shared.runtime.load_full();
+    let rt = ctx.group.runtime(&ctx.shared, &ctx.listener);
     let mut log = StreamLog::new(&ctx);
     let limit = ctx.shared.limits.body_timeout;
     let (parts, body) = req.into_parts();

@@ -348,10 +348,13 @@ impl AcmeControl {
         if !slot.1.0.iter().any(|c| c.dir == dir) {
             return Err("unknown certificate");
         }
-        match &slot.0 {
+        match slot.0.as_ref().map(|h| h.renew(dir)) {
             None => Err("the ACME scheduler has not started yet (its account is not loaded)"),
-            Some(h) if h.renew(dir) => Ok(()),
-            Some(_) => Err("unknown certificate"),
+            Some(anvil_acme::scheduler::Renew::Asked) => Ok(()),
+            Some(anvil_acme::scheduler::Renew::Busy) => Err(
+                "an attempt for this certificate is already in progress; no new attempt was asked",
+            ),
+            Some(anvil_acme::scheduler::Renew::Unknown) => Err("unknown certificate"),
         }
     }
 
@@ -786,7 +789,7 @@ impl ReloadHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade();
-        let staged = match &supervisor {
+        let mut staged = match &supervisor {
             Some(s) => Some(s.stage(&changes)?),
             None if changes.is_empty() => None,
             None => {
@@ -795,6 +798,13 @@ impl ReloadHandle {
                 ]);
             }
         };
+        // Nothing fallible is left. The retired listeners first: they stop accepting, and
+        // their connections keep the running snapshot for what they still serve, so no
+        // request on them is ever evaluated without its listener.
+        let old_runtime = self.inner.runtime.load_full();
+        if let (Some(s), Some(staged)) = (&supervisor, staged.as_mut()) {
+            s.retire(staged, &old_runtime);
+        }
         if let (Some(resolver), Some(store)) = (&self.inner.resolver, store) {
             resolver.swap(store);
         }
@@ -804,7 +814,6 @@ impl ReloadHandle {
             acme.set_dns(dns);
         }
         // The tables first: a request that loads the new config then finds its tables.
-        let old_runtime = self.inner.runtime.load_full();
         let tables = crate::stick::rebuild(
             &self.inner.tables.load(),
             old_runtime.policy.stick_tables(),

@@ -3,8 +3,8 @@
 use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
-    LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail, host_covered,
-    local_parts, log_entry, send_upstream, tarpit_delay,
+    ConnGroup, ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
+    host_covered, local_parts, log_entry, send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -60,20 +60,40 @@ fn proto(version: Version) -> &'static str {
     }
 }
 
-/// Serves requests on one connection until it closes. Idle closes are not logged.
+/// Serves requests on one connection until it closes. Idle closes are not logged. Once
+/// `group` says to close, the request in flight (and one already being read) is answered
+/// with `Connection: close` and the connection closes; an idle one closes at once.
 pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared>,
     listener: Arc<str>,
     stream: IO,
     peer: IpAddr,
     transport: Transport,
+    mut group: ConnHandle,
 ) {
     let mut conn = H1Conn::new(stream, shared.limits);
+    conn.close_when(group.closing_flag());
     // The `conn_cur` keys this connection holds; closed when it is dropped, on every way
     // out of this function (or when the task is dropped).
     let conn_tables = ConnTables::default();
     loop {
-        let head = match conn.next_request().await {
+        let next = loop {
+            if group.closing() {
+                // Idle: nothing of a next request has arrived.
+                if !conn.has_buffered() {
+                    conn.close().await;
+                    return;
+                }
+                break conn.next_request().await;
+            }
+            // Cancelling `next_request` keeps what it read in the buffer.
+            tokio::select! {
+                biased;
+                next = conn.next_request() => break next,
+                () = group.wait_closing() => {}
+            }
+        };
+        let head = match next {
             Ok(Some(head)) => head,
             Ok(None) => return,
             Err(e) => {
@@ -101,6 +121,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         let start = Instant::now();
         let close = request(
             &shared,
+            group.group(),
             &listener,
             &mut conn,
             &head,
@@ -110,7 +131,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             start,
         )
         .await;
-        if close {
+        if close || conn.announced_close() {
             conn.close().await;
             return;
         }
@@ -123,6 +144,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
 #[allow(clippy::too_many_arguments)]
 async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
+    group: &ConnGroup,
     listener: &str,
     conn: &mut H1Conn<IO>,
     head: &RequestHead,
@@ -131,7 +153,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     conn_tables: &ConnTables,
     start: Instant,
 ) -> bool {
-    let rt = shared.runtime.load_full();
+    let rt = group.runtime(shared, listener);
     let facts = RequestFacts {
         method: &head.method,
         host: &head.valid.host,

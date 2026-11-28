@@ -7,7 +7,7 @@ mod common;
 
 use anvil_acme::dns::DnsSolver;
 use anvil_acme::scheduler::{
-    BoxFuture, Ca, Clock, Issuer, OrderError, RenewalWindow, Scheduler, SchedulerHandle,
+    BoxFuture, Ca, Clock, Issuer, OrderError, Renew, RenewalWindow, Scheduler, SchedulerHandle,
 };
 use anvil_acme::store::{ManagedStore, Meta};
 use anvil_acme::{AcmeError, AcmeSettings, CertRequest, Challenge, Challenges, Issued};
@@ -3041,14 +3041,14 @@ async fn renew_orders_a_certificate_not_yet_due() {
         rig.issuer.calls().is_empty(),
         "a young certificate was ordered"
     );
-    assert!(rig.sched.renew(&names[0]));
+    assert_eq!(rig.sched.renew(&names[0]), Renew::Asked);
     rig.settle().await;
     assert_eq!(rig.issuer.calls_for(&names[0]).len(), 1);
     // One attempt per request.
     rig.clock.advance(Duration::minutes(5));
     rig.settle().await;
     assert_eq!(rig.issuer.calls_for(&names[0]).len(), 1);
-    assert!(!rig.sched.renew("not-planned.example"));
+    assert_eq!(rig.sched.renew("not-planned.example"), Renew::Unknown);
     rig.settle().await;
     assert_eq!(rig.issuer.calls().len(), 1);
 }
@@ -3067,7 +3067,7 @@ async fn renew_never_exceeds_the_order_limits() {
     );
     for _ in 0..3 {
         for n in &names {
-            assert!(rig.sched.renew(n));
+            assert_eq!(rig.sched.renew(n), Renew::Asked);
         }
         rig.settle().await;
     }
@@ -3097,10 +3097,35 @@ async fn renew_respects_backoff() {
         },
     );
     rig.sched.set_plan(vec![req(name)]);
-    assert!(rig.sched.renew(name));
+    assert_eq!(rig.sched.renew(name), Renew::Asked);
     rig.settle().await;
     assert!(rig.issuer.calls().is_empty(), "ordered during its backoff");
     rig.clock.advance(Duration::hours(1));
     rig.settle().await;
     assert_eq!(rig.issuer.calls_for(name).len(), 1);
+}
+
+/// Security (CA rate limits). Regression caught: `renew` while an order for the
+/// certificate is running sets the forced flag anyway, so the certificate that order
+/// issues is ordered again at once (a duplicate certificate against the CA's limits).
+#[tokio::test]
+async fn renew_while_an_order_runs_asks_nothing() {
+    let (rig, names) = young_rig(|_| {}, 1);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *rig.issuer.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    assert_eq!(rig.sched.renew(&names[0]), Renew::Asked);
+    tokio::join!(rig.sched.run_once(), async {
+        entered.notified().await;
+        assert_eq!(rig.sched.renew(&names[0]), Renew::Busy);
+        release.notify_one();
+    });
+    *rig.issuer.gate.lock().unwrap() = None;
+    rig.clock.advance(Duration::minutes(1));
+    rig.settle().await;
+    assert_eq!(
+        rig.issuer.calls().len(),
+        1,
+        "the fresh certificate was ordered again"
+    );
 }
