@@ -11,6 +11,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -274,19 +276,81 @@ fn every_thread_without_capabilities(root: bool) {
 }
 
 /// The thread check of `apply` passes: nothing before it started a thread, or enforce would
-/// refuse to start with "the process has N threads".
+/// refuse to start with "the process has N threads". Landlock is applied (with
+/// `no_new_privs` on every thread); seccomp is not built yet.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
 fn enforce_confines_while_single_threaded() {
     let (_dir, path, admin) = scratch();
     std::fs::write(&path, config(&admin, "one", "")).unwrap();
     let mut p = Proc::spawn(&path);
-    let skipped = p.wait_err("sandbox: Landlock skipped");
-    // Tasks 3 and 4 build the mechanisms; the check before them ran and passed.
+    p.wait_err("sandbox: Landlock applied");
+    let skipped = p.wait_err("sandbox: seccomp skipped");
+    // Task 4 builds seccomp; the check before it ran and passed.
     assert!(skipped.contains("not implemented"), "{skipped}");
     assert!(!skipped.contains("threads"), "{skipped}");
     let addr = p.addr();
     assert_eq!(get(&addr), "one");
+    #[cfg(target_os = "linux")]
+    assert_no_new_privs(p.pid());
+}
+
+/// `NoNewPrivs: 1` on every thread of `pid`, which Landlock sets with its restriction.
+#[cfg(target_os = "linux")]
+fn assert_no_new_privs(pid: u32) -> usize {
+    let mut threads = 0;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let Ok(status) = std::fs::read_to_string(task.unwrap().path().join("status")) else {
+            continue; // the thread ended meanwhile
+        };
+        assert!(status.lines().any(|l| l == "NoNewPrivs:\t1"), "{status}");
+        threads += 1;
+    }
+    threads
+}
+
+/// Regression: threads created after confinement (the blocking pool a reload reads files
+/// on) left unconfined, or Landlock not applied by `anvil run`. The list's directory is
+/// replaced by a new one at the same path after startup: the reload guard (path based)
+/// lets the reload through, and the kernel rule, bound to the directory granted at
+/// startup, refuses the read on the blocking thread. With Landlock stubbed out, the
+/// reload succeeds.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+fn a_late_thread_cannot_read_outside_the_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for d in ["cfg", "data", "sock"] {
+        std::fs::create_dir(root.join(d)).unwrap();
+    }
+    let path = root.join("cfg/anvil.toml");
+    let admin = root.join("sock/admin.sock");
+    let list = root.join("data/l.list");
+    std::fs::write(&list, "a\n").unwrap();
+    let with_list = format!(
+        "[lists.l]\nfile = {:?}\nkind = \"string\"\n",
+        list.display().to_string()
+    );
+    std::fs::write(&path, config(&admin, "one", &with_list)).unwrap();
+    let mut p = Proc::spawn(&path);
+    let addr = p.addr();
+    assert_eq!(get(&addr), "one");
+    // A first reload: the blocking pool's threads start now, after confinement.
+    std::fs::write(&path, config(&admin, "two", &with_list)).unwrap();
+    let (code, out, err) = reload(&admin);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(get(&addr), "two");
+    #[cfg(target_os = "linux")]
+    assert!(assert_no_new_privs(p.pid()) > 1);
+    std::fs::rename(root.join("data"), root.join("data.old")).unwrap();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(&list, "b\n").unwrap();
+    std::fs::write(&path, config(&admin, "three", &with_list)).unwrap();
+    let (code, out, err) = reload(&admin);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("os error 13"), "{err}");
+    assert!(err.contains(&list.display().to_string()), "{err}");
+    assert_eq!(get(&addr), "two");
 }
 
 /// Regression: a reload binding a port outside the envelope is let through (D5).
@@ -398,4 +462,118 @@ fn missing_sandbox_path_fails_startup() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("does not exist"), "{err}");
     assert!(!err.contains("anvil: listener"), "{err}");
+}
+
+/// An HTTP server on loopback, in a thread: every request gets status 200 and `body`.
+/// Returns its IPv4 address and the number of requests seen. It also listens on `::1` with
+/// the same port when it can, since `localhost` may resolve there first.
+fn fake_http(body: &'static str) -> (String, Arc<AtomicUsize>) {
+    let l = ports::locked(|| std::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let mut all = vec![l];
+    if let Ok(v6) = ports::locked(|| std::net::TcpListener::bind(("::1", addr.port()))) {
+        all.push(v6);
+    }
+    for l in all {
+        serve_http(l, body, seen.clone());
+    }
+    (addr.to_string(), seen)
+}
+
+fn serve_http(l: std::net::TcpListener, body: &'static str, count: Arc<AtomicUsize>) {
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+/// The whole response to a GET for `path`.
+fn get_path(addr: &str, path: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+/// Real operation under Landlock in enforce, before and after a reload: an upstream named
+/// `localhost` with `dns_ttl` (the system resolver: `getaddrinfo` on the blocking pool
+/// reads `/etc/hosts`, `nsswitch.conf` and the C library's files), and the click_redirect
+/// handler (its client built at startup and again on reload), and the system trust roots
+/// a verifying TLS upstream loads (`rustls-native-certs` only warns when one cannot be
+/// read, so the warning is checked). Regression:
+/// an envelope missing what these read after startup (the start, the DNS wait or a
+/// request fails).
+#[test]
+fn resolver_and_click_redirect_work_confined() {
+    let (up, _) = fake_http("up");
+    let up_port = up.rsplit(':').next().unwrap().to_owned();
+    // A loopback destination is refused by the click client: a 502 after one call to the
+    // click server, and nothing else is contacted.
+    let (click, clicks) = fake_http(r#"{"destination_url": "http://127.0.0.1/x"}"#);
+    let (_dir, path, admin) = scratch();
+    let body = |n: u8| {
+        format!(
+            "[global]\nadmin_socket = {admin:?}\n\n\
+             [handlers.click_redirect]\nclick_server_url = \"http://{click}/click\"\n\n\
+             [upstreams.app]\n\
+             servers = [{{ addr = \"localhost:{up_port}\", dns_ttl = \"5s\" }}]\n\n\
+             [sites.app]\nupstream = \"app\"\n\n\
+             [upstreams.verified]\nservers = [\"127.0.0.1:9\"]\n\n\
+             [upstreams.verified.tls]\nverify = true\n\n\
+             [sites.verified]\nupstream = \"verified\"\n\n\
+             [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n\
+             default_site = \"app\"\n\n\
+             [[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/A{n}\" }} }}\n\
+             then = [{{ handler = \"click_redirect\" }}]\n\n\
+             [[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/V\" }} }}\n\
+             then = [{{ site = \"verified\" }}]\n",
+            admin = admin.display().to_string()
+        )
+    };
+    std::fs::write(&path, body(1)).unwrap();
+    let mut p = Proc::spawn(&path);
+    if cfg!(target_os = "linux") {
+        p.wait_err("sandbox: Landlock applied");
+    }
+    let addr = p.addr();
+    // The system trust roots (for the verified upstream) were all readable.
+    assert!(
+        !p.seen.iter().any(|l| l.contains("root certificate failed")),
+        "{:?}",
+        p.seen
+    );
+    for round in [1u8, 2] {
+        if round == 2 {
+            std::fs::write(&path, body(2)).unwrap();
+            let (code, out, err) = reload(&admin);
+            assert_eq!(code, 0, "{out}{err}");
+        }
+        let r = get_path(&addr, "/");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.ends_with("up"), "{r}");
+        let before = clicks.load(Ordering::SeqCst);
+        let r = get_path(&addr, &format!("/A{round}tok"));
+        assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+        assert_eq!(clicks.load(Ordering::SeqCst), before + 1);
+    }
 }

@@ -740,6 +740,16 @@ pub struct Opened {
     pub(crate) confined: bool,
 }
 
+impl Opened {
+    /// The old anvil's admin socket, for a binary upgrade.
+    pub(crate) fn upgrade_socket(&self) -> Option<&Path> {
+        match &self.sockets {
+            Sockets::Upgrade(p) => Some(p),
+            Sockets::Ready(_) => None,
+        }
+    }
+}
+
 /// The listening sockets `open` took, or where a binary upgrade will take them from.
 enum Sockets {
     /// Bound, or passed by systemd, each with its listener's name, in config order.

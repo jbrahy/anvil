@@ -18,11 +18,19 @@ fn main() {
         support.seccomp || support.landlock_abi >= Some(2),
         "this kernel offers nothing to apply, the check cannot be exercised: {support:?}"
     );
-    let envelope = SandboxEnvelope::default();
+    // Once Landlock applies, the thread count is read from /proc/self/task: keep it readable.
+    let proc_self = std::fs::canonicalize("/proc/self").unwrap();
+    let envelope = SandboxEnvelope::new(vec![proc_self], Vec::new(), Vec::new());
 
     // One thread, checked first: it must be accepted.
     let alone = apply(&envelope, SandboxMode::Enforce);
     assert!(alone.is_ok(), "{alone:?}");
+    if support.landlock_abi >= Some(2) {
+        assert_eq!(
+            alone.unwrap().applied,
+            [anvil_sandbox::SandboxCapability::Landlock]
+        );
+    }
 
     let (release, parked) = mpsc::channel::<()>();
     let (started, ready) = mpsc::channel::<()>();

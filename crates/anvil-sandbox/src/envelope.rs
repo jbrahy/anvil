@@ -21,7 +21,12 @@ pub struct SandboxEnvelope {
     /// `Truncate`, `Execute` or making any other kind of file: the other files there can be
     /// neither read nor changed. Never `/`.
     pub socket_dirs: Vec<PathBuf>,
-    /// TCP ports that may be bound.
+    /// Pathname Unix sockets (or directories holding them) that may be connected or sent
+    /// to: the old process's admin socket in an upgrade, systemd's `NOTIFY_SOCKET`, the
+    /// name service sockets. Only that is allowed (Landlock `ResolveUnix`, ABI 9): nothing
+    /// there can be read, written, made or removed.
+    pub connect_sockets: Vec<PathBuf>,
+    /// TCP ports that may be bound (0: an ephemeral port).
     pub bind_ports: Vec<u16>,
 }
 
@@ -38,6 +43,7 @@ impl SandboxEnvelope {
             read_only: read_only.difference(&read_write).cloned().collect(),
             read_write: read_write.into_iter().collect(),
             socket_dirs: Vec::new(),
+            connect_sockets: Vec::new(),
             bind_ports: BTreeSet::from_iter(bind_ports).into_iter().collect(),
         }
     }
@@ -47,6 +53,13 @@ impl SandboxEnvelope {
     /// there too keeps those rights as well.
     pub fn with_socket_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.socket_dirs = normalize(dirs).into_iter().collect();
+        self
+    }
+
+    /// The same envelope with `sockets` as the Unix sockets it may connect to, sorted and
+    /// deduplicated.
+    pub fn with_connect_sockets(mut self, sockets: Vec<PathBuf>) -> Self {
+        self.connect_sockets = normalize(sockets).into_iter().collect();
         self
     }
 }

@@ -51,6 +51,10 @@ const SYSTEM_READ_DIRS: &[&str] = &[
 /// System paths written after startup, when present.
 const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 
+/// System Unix sockets the C library's name service may connect to after startup, when
+/// present: systemd-resolved and systemd's user database (NSS modules), nscd.
+const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
+
 /// Directories too broad to grant for a file the config names that sits directly in one of
 /// them (with the home directory, `$HOME`): only the file itself is granted. `/` is never
 /// granted as a directory at all.
@@ -405,7 +409,9 @@ impl Grants<'_> {
 /// or writes after startup (the config file and the map, list and ASN files, credential and
 /// CA files, the ACME store or `[tls] cert_dir` with where its links lead, the admin
 /// socket's directory as a socket directory only, and the system files the C library and
-/// the TLS trust roots need), `[global.sandbox]` `extra_read` and `extra_read_write`, and
+/// the TLS trust roots need), the Unix sockets that may be connected to (the name
+/// service's and a pathname `NOTIFY_SOCKET`; `confine` adds an upgrade's old admin
+/// socket), `[global.sandbox]` `extra_read` and `extra_read_write`, and
 /// every port a listener binds (0 included when a listener binds port 0). Paths are
 /// absolute and resolved; `/` is never a directory in it; a missing system path is left
 /// out, a missing configured one is an error.
@@ -458,9 +464,22 @@ fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
             }
         }
     }
+    let mut connect: Vec<PathBuf> = SYSTEM_CONNECT
+        .iter()
+        .filter_map(|p| resolve(Path::new(p)).ok())
+        .collect();
+    // systemd's readiness socket, when it is a path (`@name` is abstract: no file).
+    if let Some(n) = std::env::var_os("NOTIFY_SOCKET").map(PathBuf::from)
+        && n.is_absolute()
+        && let Ok(r) = resolve(&n)
+    {
+        connect.push(r);
+    }
     let ports = ports.into_iter().map(|(_, _, port)| port).collect();
     Ok(Plan {
-        envelope: SandboxEnvelope::new(g.read, g.write, ports).with_socket_dirs(g.sockets),
+        envelope: SandboxEnvelope::new(g.read, g.write, ports)
+            .with_socket_dirs(g.sockets)
+            .with_connect_sockets(connect),
         warnings: g.warnings,
     })
 }
@@ -482,7 +501,17 @@ fn mode(m: ConfigMode) -> SandboxMode {
 pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let settings = &loaded.config.global.sandbox;
     let support = anvil_sandbox::detect();
-    let Plan { envelope, warnings } = plan(loaded, &broad_dirs())?;
+    let Plan {
+        mut envelope,
+        warnings,
+    } = plan(loaded, &broad_dirs())?;
+    // An upgrade connects to the old anvil's admin socket after confinement (D7). One
+    // that is not there gets no grant: connecting fails with its own error.
+    if let Some(old) = opened.upgrade_socket().and_then(|p| resolve(p).ok()) {
+        let mut sockets = envelope.connect_sockets.clone();
+        sockets.push(old);
+        envelope = envelope.with_connect_sockets(sockets);
+    }
     if confines(settings.mode, support) {
         dedicated_socket_dirs(&envelope, &shared_socket_dirs())?;
     }
@@ -503,7 +532,13 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let report = anvil_sandbox::apply_with(&envelope, mode(settings.mode), support)
         .map_err(io::Error::other)?;
     log_report(settings.mode, &report, &envelope);
-    opened.guard = Guard::new(&envelope, settings.mode, support);
+    // Only what Landlock really confines is guarded (best-effort may have skipped it).
+    if report
+        .applied
+        .contains(&anvil_sandbox::SandboxCapability::Landlock)
+    {
+        opened.guard = Guard::new(&envelope, settings.mode, support);
+    }
     if let Some(g) = &opened.guard {
         tracing::info!(
             "sandbox: a reload that needs {} outside the envelope fixed at startup is refused",
@@ -525,12 +560,16 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
     for c in &report.applied {
         tracing::info!(
             "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} socket \
-             directories, {} ports)",
+             directories, {} Unix sockets to connect to, {} ports)",
             envelope.read_only.len(),
             envelope.read_write.len(),
             envelope.socket_dirs.len(),
+            envelope.connect_sockets.len(),
             envelope.bind_ports.len()
         );
+    }
+    for (c, why) in &report.partial {
+        tracing::warn!("sandbox: {c} applied in part: {why}");
     }
     for (c, why) in &report.skipped {
         tracing::warn!("sandbox: {c} skipped: {why}");

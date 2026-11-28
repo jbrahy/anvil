@@ -47,6 +47,9 @@ pub struct SandboxReport {
     pub applied: Vec<SandboxCapability>,
     /// Mechanisms not confining the process, each with the reason, for the operator.
     pub skipped: Vec<(SandboxCapability, String)>,
+    /// Mechanisms in `applied` that this kernel supports only in part, each with what is
+    /// left unrestricted (Landlock below ABI 4: TCP bind, so ports are not confined).
+    pub partial: Vec<(SandboxCapability, String)>,
 }
 
 /// Why the process could not be confined.
@@ -95,6 +98,8 @@ trait Platform {
     fn thread_count(&self) -> std::io::Result<usize>;
     /// Whether applying `capability` confines every thread of the process, not only the caller.
     fn covers_all_threads(&self, capability: SandboxCapability) -> bool;
+    /// Confines the process with Landlock ABI `abi` (2 or later); the partial-support note.
+    fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String>;
 }
 
 struct Host;
@@ -116,6 +121,10 @@ impl Platform for Host {
     fn covers_all_threads(&self, _capability: SandboxCapability) -> bool {
         false
     }
+
+    fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
+        landlock::apply_landlock(envelope, abi)
+    }
 }
 
 /// Confines the process to `envelope` with what the kernel supports, and reports what was and
@@ -136,7 +145,13 @@ impl Platform for Host {
 ///
 /// Capabilities are not touched here, see [`drop_capabilities`].
 ///
-/// Landlock and seccomp are not built yet: a supported mechanism is reported as skipped.
+/// Landlock (ABI 2 or later) handles every filesystem right the kernel's ABI knows and,
+/// from ABI 4, TCP bind: only what `envelope` grants stays allowed, and `no_new_privs` is
+/// set. Below ABI 4 it is applied with ports unconfined, listed in
+/// [`SandboxReport::partial`]. A rule or the restriction failing is an error in
+/// [`SandboxMode::Enforce`] (naming the path) and skips Landlock in
+/// [`SandboxMode::BestEffort`]; a path that no longer exists gets no rule. Seccomp is not
+/// built yet: it is reported as skipped.
 pub fn apply(envelope: &SandboxEnvelope, mode: SandboxMode) -> Result<SandboxReport, SandboxError> {
     apply_on(&Host, envelope, mode)
 }
@@ -144,7 +159,8 @@ pub fn apply(envelope: &SandboxEnvelope, mode: SandboxMode) -> Result<SandboxRep
 /// [`apply`] with `support` as found by a [`detect`] the caller ran earlier, so nothing is
 /// probed once capabilities are gone (and a later seccomp filter need not allow the probes).
 /// The thread count is still read from the system. Passing less than the kernel offers only
-/// skips mechanisms (reported as skipped).
+/// applies less: a lower Landlock ABI restricts the rights of that ABI (reported as partial),
+/// `None` skips it.
 pub fn apply_with(
     envelope: &SandboxEnvelope,
     mode: SandboxMode,
@@ -168,11 +184,15 @@ impl Platform for Detected {
     fn covers_all_threads(&self, capability: SandboxCapability) -> bool {
         Host.covers_all_threads(capability)
     }
+
+    fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
+        Host.landlock(envelope, abi)
+    }
 }
 
 fn apply_on(
     platform: &dyn Platform,
-    _envelope: &SandboxEnvelope,
+    envelope: &SandboxEnvelope,
     mode: SandboxMode,
 ) -> Result<SandboxReport, SandboxError> {
     let mut report = SandboxReport::default();
@@ -201,9 +221,28 @@ fn apply_on(
         return Ok(report);
     }
     for capability in supported {
-        report
-            .skipped
-            .push((capability, "not implemented in this build".to_owned()));
+        let outcome = match capability {
+            SandboxCapability::Landlock => {
+                let abi = support.landlock_abi.expect("supported means an ABI");
+                platform.landlock(envelope, abi)
+            }
+            SandboxCapability::Seccomp => {
+                report
+                    .skipped
+                    .push((capability, "not implemented in this build".to_owned()));
+                continue;
+            }
+        };
+        match outcome {
+            Ok(partial) => {
+                report.applied.push(capability);
+                report.partial.extend(partial.map(|p| (capability, p)));
+            }
+            Err(reason) if mode == SandboxMode::Enforce => {
+                return Err(SandboxError::Apply { capability, reason });
+            }
+            Err(reason) => report.skipped.push((capability, reason)),
+        }
     }
     Ok(report)
 }
@@ -262,6 +301,10 @@ mod tests {
         threads: Option<usize>,
         all_threads: &'static [SandboxCapability],
         counted: Cell<bool>,
+        /// The ABI each Landlock application was asked for.
+        landlock_calls: std::cell::RefCell<Vec<u8>>,
+        /// What applying Landlock returns.
+        landlock_result: Result<Option<String>, String>,
     }
 
     fn fake(support: SandboxSupport, threads: Option<usize>) -> Fake {
@@ -270,6 +313,8 @@ mod tests {
             threads,
             all_threads: &[],
             counted: Cell::new(false),
+            landlock_calls: Default::default(),
+            landlock_result: Ok(None),
         }
     }
 
@@ -284,6 +329,10 @@ mod tests {
         }
         fn covers_all_threads(&self, capability: SandboxCapability) -> bool {
             self.all_threads.contains(&capability)
+        }
+        fn landlock(&self, _envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
+            self.landlock_calls.borrow_mut().push(abi);
+            self.landlock_result.clone()
         }
     }
 
@@ -421,17 +470,91 @@ mod tests {
         assert!(run(&platform, SandboxMode::Enforce).is_ok());
     }
 
-    /// Until the mechanisms are built, a supported one must be reported as skipped, never applied.
-    /// Fails if a mechanism that confines nothing is listed in `applied`.
+    /// Landlock is applied with the kernel's ABI; seccomp, not built yet, is reported as
+    /// skipped, never applied. Fails if Landlock is not applied where supported, or if a
+    /// mechanism that confines nothing is listed in `applied`.
     #[test]
-    fn single_threaded_unbuilt_mechanisms_are_reported_skipped() {
+    fn single_threaded_landlock_applied_unbuilt_seccomp_skipped() {
         let platform = fake(EVERYTHING, Some(1));
         let report = run(&platform, SandboxMode::Enforce).unwrap();
         assert!(platform.counted.get());
+        assert_eq!(*platform.landlock_calls.borrow(), [10]);
+        assert_eq!(report.applied, [Landlock]);
+        assert_eq!(
+            report.skipped,
+            [(Seccomp, "not implemented in this build".to_owned())]
+        );
+        assert!(report.partial.is_empty());
+    }
+
+    /// Regression: Landlock attempted without kernel support (or below ABI 2), or its
+    /// absence turned into an error.
+    #[test]
+    fn landlock_unavailable_is_skipped_not_fatal() {
+        for abi in [None, Some(0), Some(1)] {
+            for mode in [SandboxMode::Enforce, SandboxMode::BestEffort] {
+                let support = SandboxSupport {
+                    landlock_abi: abi,
+                    seccomp: false,
+                };
+                let platform = fake(support, Some(1));
+                let report = run(&platform, mode).unwrap();
+                assert!(platform.landlock_calls.borrow().is_empty(), "{abi:?}");
+                assert!(report.applied.is_empty());
+                assert_eq!(skipped(&report), [Landlock, Seccomp]);
+            }
+        }
+    }
+
+    /// Regression: a Landlock failure on a kernel that has it ignored in enforce (the
+    /// process would run unconfined), or fatal in best-effort.
+    #[test]
+    fn landlock_failure_fails_enforce_and_is_skipped_in_best_effort() {
+        let failing = || Fake {
+            landlock_result: Err("/x/y: Permission denied".to_owned()),
+            ..fake(EVERYTHING, Some(1))
+        };
+        assert_eq!(
+            run(&failing(), SandboxMode::Enforce),
+            Err(SandboxError::Apply {
+                capability: Landlock,
+                reason: "/x/y: Permission denied".to_owned()
+            })
+        );
+        let report = run(&failing(), SandboxMode::BestEffort).unwrap();
         assert!(report.applied.is_empty());
-        assert_eq!(skipped(&report), [Landlock, Seccomp]);
-        for (_, why) in &report.skipped {
-            assert_eq!(why, "not implemented in this build");
+        assert_eq!(
+            report.skipped[0],
+            (Landlock, "/x/y: Permission denied".to_owned())
+        );
+    }
+
+    /// Regression: partial support (ports unconfined below ABI 4) not visible in the report.
+    #[test]
+    fn partial_landlock_is_applied_and_reported() {
+        let platform = Fake {
+            landlock_result: Ok(Some("no ports".to_owned())),
+            ..fake(
+                SandboxSupport {
+                    landlock_abi: Some(3),
+                    seccomp: false,
+                },
+                Some(1),
+            )
+        };
+        let report = run(&platform, SandboxMode::Enforce).unwrap();
+        assert_eq!(*platform.landlock_calls.borrow(), [3]);
+        assert_eq!(report.applied, [Landlock]);
+        assert_eq!(report.partial, [(Landlock, "no ports".to_owned())]);
+    }
+
+    /// A refusal for threads comes before anything is applied.
+    #[test]
+    fn several_threads_never_reach_landlock() {
+        for mode in [SandboxMode::Enforce, SandboxMode::BestEffort] {
+            let platform = fake(EVERYTHING, Some(3));
+            let _ = run(&platform, mode);
+            assert!(platform.landlock_calls.borrow().is_empty());
         }
     }
 

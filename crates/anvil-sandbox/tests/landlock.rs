@@ -1,0 +1,480 @@
+//! Landlock as `apply` builds it, observed in a child process. A confined process stays
+//! confined and the libtest harness is never single threaded, so this target has
+//! `harness = false`: each test runs this binary again (`--child <scenario>`), which applies
+//! the sandbox while it has one thread, tries a fixed list of operations and prints one line
+//! per operation (`<op> ok` or `<op> errno <n>`); the parent checks the lines.
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    for name in TESTS {
+        println!("test {name} ... ignored, Linux only");
+    }
+    println!(
+        "\ntest result: ok. 0 passed; 0 failed; {} ignored",
+        TESTS.len()
+    );
+}
+
+const TESTS: &[&str] = &[
+    "landlock_blocks_path_outside_envelope",
+    "landlock_confines_threads_started_later",
+    "landlock_allows_read_write_envelope_write",
+    "landlock_socket_dir_rights_are_exact",
+    "landlock_connects_only_to_listed_sockets",
+    "landlock_blocks_bind_outside_envelope",
+    "landlock_sets_no_new_privs",
+    "landlock_abi_3_confines_paths_not_ports",
+    "landlock_abi_2_confines_paths",
+    "landlock_unavailable_is_skipped_not_fatal",
+    "landlock_rule_failure_fails_enforce_names_the_path",
+    "landlock_missing_path_is_not_fatal",
+];
+
+#[cfg(target_os = "linux")]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--child") {
+        linux::child(&args[2], std::path::Path::new(&args[3]), &args[4], &args[5]);
+        return;
+    }
+    let support = anvil_sandbox::detect();
+    println!("detected: {support:?}");
+    // A kernel (or an emulator, such as qemu-user) without Landlock ABI 4 cannot exercise
+    // these: reported as ignored with the reason, never as passed. Whether `detect` is
+    // right about it is checked by `detected_landlock_abi_matches_what_the_kernel_accepts`.
+    if support.landlock_abi < Some(4) {
+        for name in TESTS {
+            println!("test {name} ... ignored, no Landlock ABI 4 here: {support:?}");
+        }
+        println!(
+            "\ntest result: ok. 0 passed; 0 failed; {} ignored",
+            TESTS.len()
+        );
+        return;
+    }
+    let mut failed = Vec::new();
+    for name in TESTS {
+        let result = std::panic::catch_unwind(|| linux::run(name));
+        match result {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        println!(
+            "\ntest result: ok. {} passed; 0 failed; 0 ignored",
+            TESTS.len()
+        );
+    } else {
+        println!(
+            "\nfailures: {failed:?}\ntest result: FAILED. {} passed; {} failed; 0 ignored",
+            TESTS.len() - failed.len(),
+            failed.len()
+        );
+        std::process::exit(101);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxSupport, apply_with, detect};
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const EACCES: &str = "errno 13";
+    const OK: &str = "ok";
+
+    /// A port free now, below the ephemeral range, so no client takes it meanwhile.
+    fn free_port() -> u16 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let seed = std::process::id() % 12000 * 7919;
+        for _ in 0..12000 {
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let port = 20000 + ((seed + n) % 12000) as u16;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        panic!("no free port");
+    }
+
+    /// The scratch layout, made by the parent:
+    /// `in/f.txt` (read-only dir), `out/f.txt` (outside), `rw/` (read-write dir),
+    /// `single.txt` (a read-only single file) beside `beside.txt` (outside), `sock/` (socket
+    /// dir) holding `secret.txt`, `conn/ok.sock` (listed) and `other/no.sock` (not listed).
+    fn layout(dir: &Path) {
+        for d in ["in", "out", "rw", "rw/a", "rw/b", "sock", "conn", "other"] {
+            std::fs::create_dir(dir.join(d)).unwrap();
+        }
+        for f in [
+            "in/f.txt",
+            "out/f.txt",
+            "single.txt",
+            "beside.txt",
+            "sock/secret.txt",
+        ] {
+            std::fs::write(dir.join(f), "data").unwrap();
+        }
+    }
+
+    fn envelope(dir: &Path, ports: &[u16]) -> SandboxEnvelope {
+        let proc_self = std::fs::canonicalize("/proc/self").unwrap();
+        SandboxEnvelope::new(
+            vec![dir.join("in"), dir.join("single.txt"), proc_self],
+            vec![dir.join("rw")],
+            ports.to_vec(),
+        )
+        .with_socket_dirs(vec![dir.join("sock")])
+        .with_connect_sockets(vec![dir.join("conn/ok.sock")])
+    }
+
+    fn result(r: std::io::Result<()>) -> String {
+        match r {
+            Ok(()) => OK.to_owned(),
+            Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(-1)),
+        }
+    }
+
+    fn read(p: PathBuf) -> std::io::Result<()> {
+        std::fs::read(p).map(drop)
+    }
+
+    /// Run in the child: confine as `scenario` says, then try every operation.
+    pub fn child(scenario: &str, dir: &Path, port_in: &str, port_out: &str) {
+        let port_in: u16 = port_in.parse().unwrap();
+        let port_out: u16 = port_out.parse().unwrap();
+        let mut env = envelope(dir, &[port_in, 0]);
+        let real = detect();
+        let (support, mode) = match scenario {
+            "full" => (real, SandboxMode::Enforce),
+            "abi3" => (with_abi(real, Some(3)), SandboxMode::Enforce),
+            "abi2" => (with_abi(real, Some(2)), SandboxMode::Enforce),
+            "abi1" => (with_abi(real, Some(1)), SandboxMode::Enforce),
+            "none" => (with_abi(real, None), SandboxMode::Enforce),
+            "badpath-enforce" | "badpath-best" => {
+                let mut bad = dir.join("in").into_os_string().into_vec();
+                bad.extend_from_slice(b"/x\0y");
+                env.read_only
+                    .push(PathBuf::from(std::ffi::OsString::from_vec(bad)));
+                let mode = if scenario == "badpath-enforce" {
+                    SandboxMode::Enforce
+                } else {
+                    SandboxMode::BestEffort
+                };
+                (real, mode)
+            }
+            "missing" => {
+                env.read_only.push(dir.join("gone"));
+                env.read_write.push(dir.join("gone-rw"));
+                (real, SandboxMode::Enforce)
+            }
+            other => panic!("unknown scenario {other}"),
+        };
+        match apply_with(&env, mode, support) {
+            Ok(report) => println!("report {report:?}"),
+            Err(e) => {
+                println!("error {e}");
+                return;
+            }
+        }
+        let mut out = BTreeMap::new();
+        let nnp = std::thread::spawn(|| {
+            std::fs::read_to_string("/proc/thread-self/status")
+                .map(|s| s.lines().any(|l| l == "NoNewPrivs:\t1"))
+        })
+        .join()
+        .unwrap();
+        out.insert(
+            "no_new_privs_thread".into(),
+            match nnp {
+                Ok(true) => OK.into(),
+                Ok(false) => "off".into(),
+                Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(-1)),
+            },
+        );
+        let d = dir.to_owned();
+        let late = std::thread::spawn(move || {
+            // A thread started by a thread started after confinement.
+            let d2 = d.clone();
+            let inner = std::thread::spawn(move || result(read(d2.join("out/f.txt"))))
+                .join()
+                .unwrap();
+            (result(read(d.join("out/f.txt"))), inner)
+        })
+        .join()
+        .unwrap();
+        out.insert("thread_read_out".into(), late.0);
+        out.insert("nested_thread_read_out".into(), late.1);
+        let mut op = |name: &str, r: std::io::Result<()>| {
+            out.insert(name.to_owned(), result(r));
+        };
+        op("read_in", read(dir.join("in/f.txt")));
+        op("read_out", read(dir.join("out/f.txt")));
+        op("list_out", std::fs::read_dir(dir.join("out")).map(drop));
+        op("read_single", read(dir.join("single.txt")));
+        op("read_beside_single", read(dir.join("beside.txt")));
+        op(
+            "write_ro",
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("in/f.txt"))
+                .map(drop),
+        );
+        op("create_in", std::fs::write(dir.join("in/new.txt"), "x"));
+        op("write_rw", std::fs::write(dir.join("rw/new.txt"), "x"));
+        op("rewrite_rw", std::fs::write(dir.join("rw/new.txt"), "y"));
+        op("mkdir_rw", std::fs::create_dir(dir.join("rw/d")));
+        op("rename_rw_cross", {
+            std::fs::write(dir.join("rw/a/x"), "x")
+                .and_then(|()| std::fs::rename(dir.join("rw/a/x"), dir.join("rw/b/x")))
+        });
+        op("symlink_rw", {
+            std::os::unix::fs::symlink("../b/x", dir.join("rw/a/l"))
+                .and_then(|()| std::fs::rename(dir.join("rw/a/l"), dir.join("rw/l")))
+        });
+        op("rmdir_rw", std::fs::remove_dir(dir.join("rw/d")));
+        op("exec", Command::new("true").status().map(drop));
+        op("sock_stage", {
+            let stage = dir.join("sock/.stage");
+            std::fs::create_dir(&stage)
+                .and_then(|()| UnixListener::bind(stage.join("s")).map(drop))
+                .and_then(|()| std::fs::rename(stage.join("s"), dir.join("sock/s")))
+                .and_then(|()| std::fs::remove_dir(&stage))
+        });
+        op("sock_replace", {
+            UnixListener::bind(dir.join("sock/s2"))
+                .map(drop)
+                .and_then(|()| std::fs::rename(dir.join("sock/s2"), dir.join("sock/s")))
+        });
+        op("sock_remove", std::fs::remove_file(dir.join("sock/s")));
+        op("sock_read_secret", read(dir.join("sock/secret.txt")));
+        op(
+            "sock_make_file",
+            std::fs::write(dir.join("sock/new.txt"), "x"),
+        );
+        op(
+            "sock_bind_out",
+            UnixListener::bind(dir.join("out/s")).map(drop),
+        );
+        op(
+            "connect_listed",
+            UnixStream::connect(dir.join("conn/ok.sock")).map(drop),
+        );
+        op(
+            "connect_unlisted",
+            UnixStream::connect(dir.join("other/no.sock")).map(drop),
+        );
+        op(
+            "bind_in",
+            TcpListener::bind(("127.0.0.1", port_in)).map(drop),
+        );
+        op("bind_zero", TcpListener::bind(("127.0.0.1", 0)).map(drop));
+        op(
+            "bind_out",
+            TcpListener::bind(("127.0.0.1", port_out)).map(drop),
+        );
+        for (k, v) in out {
+            println!("{k} {v}");
+        }
+    }
+
+    fn with_abi(s: SandboxSupport, abi: Option<u8>) -> SandboxSupport {
+        SandboxSupport {
+            landlock_abi: abi,
+            ..s
+        }
+    }
+
+    /// The child's report line (or error line) and its operation results.
+    struct Seen {
+        head: String,
+        ops: BTreeMap<String, String>,
+        all: String,
+    }
+
+    impl Seen {
+        fn op(&self, name: &str) -> &str {
+            self.ops
+                .get(name)
+                .unwrap_or_else(|| panic!("no {name} line in:\n{}", self.all))
+        }
+        fn expect(&self, name: &str, want: &str) {
+            assert_eq!(self.op(name), want, "{name}; child said:\n{}", self.all);
+        }
+    }
+
+    fn spawn_child(scenario: &str) -> Seen {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(scratch.path()).unwrap();
+        layout(&dir);
+        // The sockets the child connects to, listening in this process.
+        let _ok = UnixListener::bind(dir.join("conn/ok.sock")).unwrap();
+        let _no = UnixListener::bind(dir.join("other/no.sock")).unwrap();
+        let port_in = free_port();
+        let port_out = loop {
+            let p = free_port();
+            if p != port_in {
+                break p;
+            }
+        };
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--child", scenario])
+            .arg(&dir)
+            .args([port_in.to_string(), port_out.to_string()])
+            .output()
+            .unwrap();
+        let all = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child {scenario} failed:\n{all}");
+        let mut lines = all.lines();
+        let head = lines.next().unwrap_or_default().to_owned();
+        let ops = lines
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        Seen { head, ops, all }
+    }
+
+    pub fn run(name: &str) {
+        match name {
+            // Regression: Landlock rules not built (apply a no-op): the outside read succeeds.
+            "landlock_blocks_path_outside_envelope" => {
+                let s = spawn_child("full");
+                assert!(s.head.contains("applied: [Landlock]"), "{}", s.all);
+                s.expect("read_in", OK);
+                s.expect("read_out", EACCES);
+                s.expect("list_out", EACCES);
+                s.expect("read_single", OK);
+                // A single-file grant is that file only, not its directory.
+                s.expect("read_beside_single", EACCES);
+                // Nothing may be executed.
+                s.expect("exec", EACCES);
+            }
+            // Regression: confinement only on the calling thread (for example applied from a
+            // thread other than the one that later creates the runtime).
+            "landlock_confines_threads_started_later" => {
+                let s = spawn_child("full");
+                s.expect("thread_read_out", EACCES);
+                s.expect("nested_thread_read_out", EACCES);
+            }
+            // Regression: read-write granted as read-only (writes fail), read-only granted
+            // write, or Refer/MakeSym missing (the ACME store's link swap fails with EXDEV
+            // or EACCES).
+            "landlock_allows_read_write_envelope_write" => {
+                let s = spawn_child("full");
+                for op in [
+                    "write_rw",
+                    "rewrite_rw",
+                    "mkdir_rw",
+                    "rename_rw_cross",
+                    "symlink_rw",
+                    "rmdir_rw",
+                ] {
+                    s.expect(op, OK);
+                }
+                s.expect("write_ro", EACCES);
+                s.expect("create_in", EACCES);
+            }
+            // Regression: the socket directory given read-write rights (its other files
+            // readable or writable), or a right it needs for staging and renaming missing.
+            "landlock_socket_dir_rights_are_exact" => {
+                let s = spawn_child("full");
+                s.expect("sock_stage", OK);
+                s.expect("sock_replace", OK);
+                s.expect("sock_remove", OK);
+                s.expect("sock_read_secret", EACCES);
+                s.expect("sock_make_file", EACCES);
+                s.expect("sock_bind_out", EACCES);
+            }
+            // Regression: ResolveUnix not handled (any reachable socket can be connected), or
+            // the listed socket not granted (an upgrade's handoff or sd_notify fails).
+            "landlock_connects_only_to_listed_sockets" => {
+                if detect().landlock_abi < Some(9) {
+                    println!("skipped: Landlock ABI below 9 has no Unix connect rule");
+                    return;
+                }
+                let s = spawn_child("full");
+                s.expect("connect_listed", OK);
+                s.expect("connect_unlisted", EACCES);
+            }
+            // Regression: BindTcp not handled, or the listed ports (0 included) not granted.
+            "landlock_blocks_bind_outside_envelope" => {
+                let s = spawn_child("full");
+                s.expect("bind_in", OK);
+                s.expect("bind_zero", OK);
+                s.expect("bind_out", EACCES);
+            }
+            // Regression: `no_new_privs` left unset.
+            "landlock_sets_no_new_privs" => {
+                let s = spawn_child("full");
+                s.expect("no_new_privs_thread", OK);
+            }
+            // Regression: a lower ABI treated as unsupported (no filesystem confinement), or
+            // asked for TCP rules it lacks (startup failure), or the partial support hidden.
+            "landlock_abi_3_confines_paths_not_ports" => {
+                let s = spawn_child("abi3");
+                assert!(s.head.contains("applied: [Landlock]"), "{}", s.all);
+                assert!(s.head.contains("binding TCP ports (ABI 4)"), "{}", s.all);
+                s.expect("read_out", EACCES);
+                s.expect("write_rw", OK);
+                s.expect("rename_rw_cross", OK);
+                s.expect("bind_out", OK);
+                // ResolveUnix is ABI 9: not handled at ABI 3.
+                s.expect("connect_unlisted", OK);
+            }
+            "landlock_abi_2_confines_paths" => {
+                let s = spawn_child("abi2");
+                assert!(s.head.contains("truncating files (ABI 3)"), "{}", s.all);
+                s.expect("read_out", EACCES);
+                s.expect("rewrite_rw", OK);
+                s.expect("rename_rw_cross", OK);
+                s.expect("sock_stage", OK);
+                s.expect("bind_out", OK);
+            }
+            // Regression: Landlock attempted, or failing the start, where it is not there.
+            "landlock_unavailable_is_skipped_not_fatal" => {
+                for (scenario, why) in [
+                    ("abi1", "ABI 1 is below the minimum 2"),
+                    ("none", "not supported"),
+                ] {
+                    let s = spawn_child(scenario);
+                    assert!(s.head.contains("applied: []"), "{}", s.all);
+                    assert!(s.head.contains(why), "{}", s.all);
+                    s.expect("read_out", OK);
+                    s.expect("bind_out", OK);
+                }
+            }
+            // Regression: a rule that cannot be added silently left out (enforce runs with a
+            // path denied, or unconfined), or the error not naming the path.
+            "landlock_rule_failure_fails_enforce_names_the_path" => {
+                let s = spawn_child("badpath-enforce");
+                assert!(
+                    s.head.starts_with("error sandbox: cannot apply Landlock"),
+                    "{}",
+                    s.all
+                );
+                assert!(s.head.contains("/in/x"), "{}", s.all);
+                let s = spawn_child("badpath-best");
+                assert!(s.head.contains("applied: []"), "{}", s.all);
+                assert!(s.head.contains("/in/x"), "{}", s.all);
+                s.expect("read_out", OK);
+            }
+            // Regression: a path gone between the envelope and the rules fails the start.
+            "landlock_missing_path_is_not_fatal" => {
+                let s = spawn_child("missing");
+                assert!(s.head.contains("applied: [Landlock]"), "{}", s.all);
+                s.expect("read_in", OK);
+                s.expect("read_out", EACCES);
+            }
+            other => panic!("no test {other}"),
+        }
+    }
+}

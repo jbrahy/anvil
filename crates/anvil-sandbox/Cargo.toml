@@ -22,3 +22,10 @@ harness = false
 [[test]]
 name = "caps"
 harness = false
+
+[[test]]
+name = "landlock"
+harness = false
+
+[dev-dependencies]
+tempfile = "3.27.0"

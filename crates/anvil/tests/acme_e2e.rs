@@ -884,3 +884,83 @@ async fn upgrade_stops_the_old_acme_at_the_handoff_not_after_the_drain() {
     assert!(gap);
     assert_eq!(most, 1, "both processes had an order's record published");
 }
+
+/// An `anvil run` child (the sandbox in enforce: Landlock on Linux) issues a certificate
+/// and then renews it on `renew-cert`, both written into the store after confinement and
+/// served. Regression caught: the store's rights missing what a write takes (a version
+/// directory, the symlink made in `versions/<dir>/` and renamed into `certs/`, which
+/// crosses directories and needs Landlock `Refer`), so issuance or renewal fails in the
+/// confined process.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confined_child_issues_and_renews_into_the_store() {
+    let name = "confined.anvil.test";
+    let mut p = pebble::Pebble::start();
+    let (http, tls) = (p.take_http_listener(), p.take_tls_listener());
+    let (http_port, tls_port) = (
+        http.local_addr().unwrap().port(),
+        tls.local_addr().unwrap().port(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    anvil_acme::store::ManagedStore::open(&store).unwrap();
+    common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    let socket = {
+        let own = dir.path().join("s");
+        std::fs::create_dir(&own).unwrap();
+        own.join("admin.sock")
+    };
+    let config = dir.path().join("anvil.toml");
+    let text = format!(
+        "[global]\nadmin_socket = \"{}\"\n\n{}",
+        socket.display(),
+        config_text(&p, dir.path(), http_port, tls_port, &[name], "default")
+    );
+    std::fs::write(&config, text).unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("stderr");
+    drop((http, tls));
+    let _anvil = Child(
+        std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+            .arg("run")
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let tls_addr = SocketAddr::from(([127, 0, 0, 1], tls_port));
+    let first = wait_served(tls_addr, name).await;
+    if cfg!(target_os = "linux") {
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("sandbox: Landlock applied"), "{text}");
+    }
+    let r = tokio::task::spawn_blocking(move || {
+        let (request, _) = anvil::parse_admin_args(
+            "renew-cert".to_string(),
+            &["--name".to_string(), name.to_string()],
+        )
+        .unwrap();
+        anvil::admin_send(&socket, &request).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(r["started"], true, "{r}");
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (names, der) = served(tls_addr, name).await;
+        if names == [name] && der != first {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the renewal was never served: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let versions = std::fs::read_dir(store.join("versions").join(name))
+        .unwrap()
+        .count();
+    assert!(versions >= 2, "{versions} versions");
+}
