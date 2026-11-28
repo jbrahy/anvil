@@ -5,7 +5,7 @@ use crate::acme_challenges::AcmeChallenges;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
 use crate::drain::{Stopped, note};
-use crate::runtime::{AcmeControl, ReloadHandle};
+use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
@@ -67,6 +67,7 @@ pub async fn serve(
     listeners: Vec<ListenerSpec>,
     log: AccessLog,
 ) -> io::Result<()> {
+    reload.dns_ready(DNS_STARTUP_WAIT).await;
     let _serving = start_serving(&reload, listeners, log);
     std::future::pending().await
 }
@@ -774,6 +775,13 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
     };
     // Installed before the listeners are announced, and kept: a signal is never missed.
     let mut stop = StopSignals::new()?;
+    // Hosts with `dns_ttl` are looked up before anything is accepted. After a handoff
+    // request the old process waits `upgrade_timeout` for this one: half of it at most.
+    let dns_wait = match handoff {
+        Some(_) => DNS_STARTUP_WAIT.min(limits.upgrade_timeout.0 / 2),
+        None => DNS_STARTUP_WAIT,
+    };
+    reload.dns_ready(dns_wait).await;
     let serving = start_serving(&reload, listeners, log.clone());
     let take_over = TakeOver {
         admin: admin.map(|(p, a)| (p.to_path_buf(), a)),

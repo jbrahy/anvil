@@ -1,6 +1,8 @@
-use crate::duration::{Duration, LongDuration};
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use crate::duration::{DnsTtl, Duration, LongDuration};
+use serde::de::value::MapAccessDeserializer;
+use serde::{Deserialize, Deserializer, de};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -488,7 +490,7 @@ pub enum ListKind {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
-    pub servers: Vec<String>,
+    pub servers: Vec<ServerSpec>,
     pub health: Option<HealthCheck>,
     pub connect_timeout: Option<Duration>,
     pub timeout: Option<Duration>,
@@ -497,6 +499,202 @@ pub struct Upstream {
     /// Most live connections (idle pooled ones included) anvil holds to this upstream.
     /// Default 1024. Past it a new connection fails at once (502) instead of queueing.
     pub max_connections: Option<u32>,
+}
+
+/// One entry of `servers`: `"host:port"`, or `{ addr = "host:port", dns_ttl = "30s" }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSpec {
+    pub addr: ServerAddr,
+    /// As written, clamped to 5s..1h. Other servers naming the same host inherit it
+    /// (see `dns_hosts`).
+    pub dns_ttl: Option<std::time::Duration>,
+}
+
+/// A server address as written, `host:port`. It is the server's identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerAddr {
+    /// The host is a name to look up.
+    Hostname(String),
+    /// The host is an IP address (or the whole is not `host:port`, which validation
+    /// refuses).
+    Literal(String),
+}
+
+impl ServerAddr {
+    pub fn new(addr: String) -> ServerAddr {
+        match addr.rsplit_once(':') {
+            Some((host, _)) if !is_ip_literal(host) => ServerAddr::Hostname(addr),
+            _ => ServerAddr::Literal(addr),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            ServerAddr::Hostname(a) | ServerAddr::Literal(a) => a,
+        }
+    }
+
+    /// The host and port of a hostname address; `None` for anything else.
+    pub fn host_port(&self) -> Option<(&str, u16)> {
+        match self {
+            ServerAddr::Hostname(a) => {
+                let (host, port) = a.rsplit_once(':')?;
+                Some((host, port.parse().ok()?))
+            }
+            ServerAddr::Literal(_) => None,
+        }
+    }
+}
+
+/// Whether `host` is an address and not a name: brackets or a colon (IPv6), a dotted
+/// quad, or a last label that is a number (`127.1`, `0x7f000001`), which the system
+/// resolver reads as IPv4 and no domain name ends in.
+fn is_ip_literal(host: &str) -> bool {
+    if host.contains([':', '[', ']']) || host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let number = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    number || hex
+}
+
+impl From<String> for ServerSpec {
+    fn from(addr: String) -> ServerSpec {
+        ServerSpec {
+            addr: ServerAddr::new(addr),
+            dns_ttl: None,
+        }
+    }
+}
+
+impl From<&str> for ServerSpec {
+    fn from(addr: &str) -> ServerSpec {
+        ServerSpec::from(addr.to_string())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerTable {
+    addr: String,
+    dns_ttl: Option<DnsTtl>,
+}
+
+// Written out because an untagged enum replaces every error with "did not match".
+impl<'de> Deserialize<'de> for ServerSpec {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = ServerSpec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a server, as \"host:port\" or { addr, dns_ttl }")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<ServerSpec, E> {
+                Ok(ServerSpec::from(v))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<ServerSpec, A::Error> {
+                let t = ServerTable::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(ServerSpec {
+                    addr: ServerAddr::new(t.addr),
+                    dns_ttl: t.dns_ttl.map(|d| d.0),
+                })
+            }
+        }
+        de.deserialize_any(Visitor)
+    }
+}
+
+/// How hostnames are compared: letter case and one trailing dot do not matter.
+pub fn host_key(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// A host that is looked up again every `ttl`, shared by every server naming it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsHostPlan {
+    /// The name to look up: lower case, with the trailing dot only when every server
+    /// writes it.
+    pub name: String,
+    pub ttl: std::time::Duration,
+}
+
+/// Every host at least one server sets `dns_ttl` for, by `host_key`. All its servers,
+/// in any upstream, use it. Where explicit values differ (which `dns_problems` reports)
+/// the shortest counts.
+pub fn dns_hosts(upstreams: &BTreeMap<String, Upstream>) -> BTreeMap<String, DnsHostPlan> {
+    // Per host: the shortest explicit value, and whether every spelling ends in a dot.
+    let mut found: BTreeMap<String, (Option<std::time::Duration>, bool)> = BTreeMap::new();
+    for spec in upstreams.values().flat_map(|u| &u.servers) {
+        let Some((host, _)) = spec.addr.host_port() else {
+            continue;
+        };
+        let (ttl, dotted) = found.entry(host_key(host)).or_insert((None, true));
+        *ttl = ttl.iter().copied().chain(spec.dns_ttl).min();
+        *dotted &= host.ends_with('.');
+    }
+    found
+        .into_iter()
+        .filter_map(|(key, (ttl, dotted))| {
+            let name = if dotted {
+                format!("{key}.")
+            } else {
+                key.clone()
+            };
+            Some((key, DnsHostPlan { name, ttl: ttl? }))
+        })
+        .collect()
+}
+
+/// What is wrong with the `dns_ttl` settings, as `(upstream, message)`: one on an IP
+/// address, or different values for one host.
+pub fn dns_problems(upstreams: &BTreeMap<String, Upstream>) -> Vec<(String, String)> {
+    let mut problems = Vec::new();
+    // Per host: the first upstream that sets a value, and every value set.
+    let mut ttls: BTreeMap<String, (&str, BTreeSet<std::time::Duration>)> = BTreeMap::new();
+    for (name, u) in upstreams {
+        for spec in &u.servers {
+            let Some(ttl) = spec.dns_ttl else {
+                continue;
+            };
+            match spec.addr.host_port() {
+                Some((host, _)) => {
+                    ttls.entry(host_key(host))
+                        .or_insert((name, BTreeSet::new()))
+                        .1
+                        .insert(ttl);
+                }
+                None => problems.push((
+                    name.clone(),
+                    format!(
+                        "server {:?}: dns_ttl is only for a hostname server",
+                        spec.addr.as_str()
+                    ),
+                )),
+            }
+        }
+    }
+    for (host, (owner, values)) in ttls {
+        if values.len() > 1 {
+            let values: Vec<String> = values.iter().map(|d| format!("{d:?}")).collect();
+            problems.push((
+                owner.to_string(),
+                format!(
+                    "host {host:?}: servers set different dns_ttl values ({}); every server \
+                     naming a host must set the same value, or none",
+                    values.join(", ")
+                ),
+            ));
+        }
+    }
+    problems
 }
 
 /// TLS to the servers of one upstream.

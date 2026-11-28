@@ -61,6 +61,44 @@ impl<'de> Deserialize<'de> for Duration {
     }
 }
 
+/// `dns_ttl` of a server: the syntax of `Duration` plus `d` for days, and any value is
+/// clamped to 5s..1h instead of refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsTtl(pub std::time::Duration);
+
+const DNS_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(5);
+const DNS_TTL_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn parse_dns_ttl(s: &str) -> Result<std::time::Duration, String> {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (num, unit) = s.split_at(digits);
+    if num.is_empty() {
+        return Err(format!("duration {s:?} must start with digits"));
+    }
+    // Only digits, so the one way to fail is being too large, which the ceiling covers.
+    let n: u64 = num.parse().unwrap_or(u64::MAX);
+    let d = match unit {
+        "ms" => std::time::Duration::from_millis(n),
+        "s" => std::time::Duration::from_secs(n),
+        "m" => std::time::Duration::from_secs(n.saturating_mul(60)),
+        "h" => std::time::Duration::from_secs(n.saturating_mul(3600)),
+        "d" => std::time::Duration::from_secs(n.saturating_mul(24 * 3600)),
+        _ => {
+            return Err(format!(
+                "duration {s:?} needs a unit of ms, s, m, h or d right after the digits"
+            ));
+        }
+    };
+    Ok(d.clamp(DNS_TTL_MIN, DNS_TTL_MAX))
+}
+
+impl<'de> Deserialize<'de> for DnsTtl {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        parse_dns_ttl(&s).map(DnsTtl).map_err(de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

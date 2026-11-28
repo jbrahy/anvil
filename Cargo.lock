@@ -199,7 +199,9 @@ dependencies = [
  "anvil-config",
  "anvil-message",
  "anvil-policy",
+ "arc-swap",
  "bytes",
+ "hickory-proto",
  "http",
  "http-body-util",
  "hyper",
@@ -213,6 +215,7 @@ dependencies = [
  "tokio-rustls",
  "tower-service",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

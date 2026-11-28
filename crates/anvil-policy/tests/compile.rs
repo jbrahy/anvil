@@ -82,6 +82,32 @@ then = [{ set_real_ip = "cf" }, { site = "a" }]"#,
     assert!(compile(&src, FILES).is_ok());
 }
 
+/// Regression caught: compile ignores `dns_problems`, so `validate` accepts two servers
+/// that disagree about one host, or a `dns_ttl` on an address.
+#[test]
+fn err_dns_ttl_disagreement_or_on_an_address() {
+    let src = |a: &str, b: &str| {
+        format!(
+            "{BASE}\n[upstreams.x]\nservers = [{a}]\n[upstreams.y]\nservers = [{b}]\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+        )
+    };
+    let ttl = |addr: &str, ttl: &str| format!("{{ addr = \"{addr}\", dns_ttl = \"{ttl}\" }}");
+    one(
+        &src(&ttl("h.test:80", "10s"), &ttl("H.test.:81", "20s")),
+        "different dns_ttl values (10s, 20s)",
+    );
+    one(
+        &src(&ttl("10.0.0.2:80", "10s"), "\"h.test:80\""),
+        "only for a hostname server",
+    );
+    one(
+        &src(&ttl("h.test:0", "10s"), "\"10.0.0.2:80\""),
+        "not host:port",
+    );
+    let ok = src(&ttl("h.test:80", "10s"), "\"h.test:81\"");
+    assert!(compile(&ok, FILES).is_ok());
+}
+
 #[test]
 fn err_unknown_upstream() {
     let src = format!(

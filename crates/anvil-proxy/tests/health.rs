@@ -205,7 +205,7 @@ fn cfg(
     m.insert(
         "u".to_string(),
         Upstream {
-            servers: servers.iter().map(ToString::to_string).collect(),
+            servers: servers.iter().map(|a| a.to_string().into()).collect(),
             health,
             connect_timeout: Some(Duration(Std::from_secs(2))),
             timeout: Some(Duration(Std::from_secs(5))),

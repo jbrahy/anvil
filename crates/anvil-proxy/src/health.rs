@@ -1,8 +1,10 @@
 //! Server health: one `ServerState` per configured server, moved by active checks (a
 //! tokio task per server, owned by `Upstreams`) and by passive marking from connect
-//! failures. The connector skips servers that are down.
+//! failures. The connector skips servers that are down. A server resolved through
+//! `dns.rs` is also down while its host has no usable address.
 
 use crate::connector::{Sni, server_name};
+use crate::dns::DnsHost;
 use crate::upstream::BoxError;
 use anvil_config::schema::{ExpectStatus, HealthCheck};
 use rustls::pki_types::ServerName;
@@ -76,7 +78,11 @@ impl Drop for Open {
 
 /// One server and whether it is healthy. Servers start up.
 pub(crate) struct ServerState {
+    /// As configured: the server's identity, and the name checks send.
     pub(crate) addr: String,
+    /// The shared lookup of its host and its port, when the host has `dns_ttl`; without
+    /// it every connection resolves `addr` itself.
+    pub(crate) dns: Option<(Arc<DnsHost>, u16)>,
     pub(crate) operator: Arc<Operator>,
     up: AtomicBool,
     /// Consecutive failed connects, reset by a successful one.
@@ -92,6 +98,7 @@ impl ServerState {
     pub(crate) fn new(addr: String, has_check: bool) -> ServerState {
         ServerState {
             addr,
+            dns: None,
             operator: Arc::default(),
             up: AtomicBool::new(true),
             connect_failures: AtomicU32::new(0),
@@ -101,8 +108,30 @@ impl ServerState {
         }
     }
 
+    /// Opens a TCP connection to the server: for the connector and the checks alike.
+    pub(crate) async fn dial(&self) -> io::Result<TcpStream> {
+        match &self.dns {
+            None => TcpStream::connect(&self.addr).await,
+            Some((host, port)) => match host.address(*port) {
+                Some(address) => TcpStream::connect(address).await,
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the host has not resolved",
+                )),
+            },
+        }
+    }
+
+    /// Whether there is an address to dial that is not stale. Always true without `dns`.
+    fn has_address(&self) -> bool {
+        self.dns.as_ref().is_none_or(|(host, _)| host.usable())
+    }
+
     /// Whether `is_up` would say yes now, changing nothing.
     pub(crate) fn looks_up(&self) -> bool {
+        if !self.has_address() {
+            return false;
+        }
         if self.up.load(Ordering::Acquire) {
             return true;
         }
@@ -117,6 +146,9 @@ impl ServerState {
     }
 
     pub(crate) fn is_up(&self) -> bool {
+        if !self.has_address() {
+            return false;
+        }
         if self.up.load(Ordering::Acquire) {
             return true;
         }
@@ -228,8 +260,17 @@ async fn run(state: Arc<ServerState>, check: Arc<Check>, tls: Arc<Option<(TlsCon
     let (mut ok, mut bad) = (0u32, 0u32);
     loop {
         tick.tick().await;
+        // With no address yet there is nothing to check, and a counted failure would
+        // keep the server down after the name resolves.
+        if state
+            .dns
+            .as_ref()
+            .is_some_and(|(host, port)| host.address(*port).is_none())
+        {
+            continue;
+        }
         let pass = matches!(
-            tokio::time::timeout(check.timeout, probe(&state.addr, &check, tls.as_ref().as_ref()))
+            tokio::time::timeout(check.timeout, probe(&state, &check, tls.as_ref().as_ref()))
                 .await,
             Ok(Ok(code)) if check.expect.matches(code)
         );
@@ -258,11 +299,13 @@ fn strip_port(authority: &str) -> &str {
 /// One check: connect, optional TLS, send the request, read the status code. The caller
 /// bounds it with the check timeout.
 async fn probe(
-    server: &str,
+    state: &ServerState,
     check: &Check,
     tls: Option<&(TlsConnector, Sni)>,
 ) -> Result<u16, BoxError> {
-    let tcp = TcpStream::connect(server).await?;
+    let tcp = state.dial().await?;
+    // Names come from the configured address, never from the one dialed.
+    let server = state.addr.as_str();
     let host = check.host.as_deref().unwrap_or(server);
     let req = format!(
         "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",

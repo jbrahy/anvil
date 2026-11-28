@@ -8,7 +8,7 @@ use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
-use anvil_proxy::Upstreams;
+use anvil_proxy::{Resolve, Upstreams};
 use anvil_tls::{CertStore, SniResolver};
 use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig};
 use arc_swap::ArcSwap;
@@ -24,6 +24,10 @@ use tokio::sync::{Semaphore, watch};
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest startup and a reload wait for the first lookup of hosts with `dns_ttl`; a
+/// host without an address by then has its servers down until a lookup succeeds.
+pub(crate) const DNS_STARTUP_WAIT: Duration = Duration::from_secs(5);
 
 /// One config snapshot. Dropping the last reference stops its upstreams' health checks.
 pub struct Runtime {
@@ -45,10 +49,12 @@ impl Runtime {
     /// `roots` overrides the system trust roots for the facilitator; `permits` is the
     /// process's facilitator in-flight cap, shared by every snapshot. Nothing starts when
     /// the facilitator cannot be built. Servers that `previous` also has keep their
-    /// admin state.
+    /// admin state. `resolver`, only without `previous`, replaces the system resolver for
+    /// hosts with `dns_ttl`; later snapshots keep it.
     fn new(
         policy: Policy,
         previous: Option<&Upstreams>,
+        resolver: Option<Arc<dyn Resolve>>,
         roots: Option<&RootCertStore>,
         permits: &Arc<Semaphore>,
     ) -> Result<Runtime, String> {
@@ -58,7 +64,10 @@ impl Runtime {
                 facilitator(x, roots)?.with_permits(permits.clone()),
             )),
         };
-        let upstreams = Arc::new(Upstreams::replacing(policy.upstreams(), previous));
+        let upstreams = Arc::new(match resolver {
+            Some(r) => Upstreams::with_resolver(policy.upstreams(), r),
+            None => Upstreams::replacing(policy.upstreams(), previous),
+        });
         let body_gap = policy
             .upstreams()
             .iter()
@@ -513,7 +522,7 @@ impl ReloadHandle {
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, None)
+        ReloadHandle::build(loaded, policy, resolver, None, None)
     }
 
     /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
@@ -525,7 +534,19 @@ impl ReloadHandle {
         resolver: Option<Arc<SniResolver>>,
         roots: RootCertStore,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, Some(roots))
+        ReloadHandle::build(loaded, policy, resolver, Some(roots), None)
+    }
+
+    /// Like `new`, but hosts with `dns_ttl` are looked up through `dns`, at startup and
+    /// on every reload (tests use a fake).
+    #[doc(hidden)]
+    pub fn with_dns_resolver(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        dns: Arc<dyn Resolve>,
+    ) -> Result<ReloadHandle, String> {
+        ReloadHandle::build(loaded, policy, resolver, None, Some(dns))
     }
 
     fn build(
@@ -533,6 +554,7 @@ impl ReloadHandle {
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
         facilitator_roots: Option<RootCertStore>,
+        dns: Option<Arc<dyn Resolve>>,
     ) -> Result<ReloadHandle, String> {
         let limits = policy.limits().clone();
         let max_tarpit = limits.max_tarpit;
@@ -542,6 +564,7 @@ impl ReloadHandle {
         let runtime = Runtime::new(
             policy,
             None,
+            dns,
             facilitator_roots.as_ref(),
             &facilitator_permits,
         )?;
@@ -580,6 +603,12 @@ impl ReloadHandle {
 
     pub(crate) fn runtime(&self) -> Arc<ArcSwap<Runtime>> {
         self.inner.runtime.clone()
+    }
+
+    /// Waits (up to `bound`) for the first lookup of every host with `dns_ttl`.
+    pub(crate) async fn dns_ready(&self, bound: Duration) {
+        let upstreams = self.inner.runtime.load().upstreams.clone();
+        upstreams.dns_ready(bound).await;
     }
 
     pub(crate) fn tables(&self) -> crate::stick::LiveTables {
@@ -1053,6 +1082,7 @@ impl ReloadHandle {
             let runtime = Runtime::new(
                 policy,
                 Some(&running.upstreams),
+                None,
                 inner.facilitator_roots.as_ref(),
                 &inner.facilitator_permits,
             )
@@ -1061,6 +1091,9 @@ impl ReloadHandle {
         })
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;
+        // New hosts get their first lookup before the commit; one that fails does not fail
+        // the reload.
+        runtime.upstreams.dns_ready(DNS_STARTUP_WAIT).await;
         let Next {
             loaded,
             store,
@@ -1116,6 +1149,7 @@ impl ReloadHandle {
                 &self.inner.clock,
             );
             self.inner.tables.store(Arc::new(tables));
+            runtime.upstreams.commit_dns();
             self.inner.runtime.store(runtime);
             *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
             *self

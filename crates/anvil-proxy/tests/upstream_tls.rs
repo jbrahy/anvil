@@ -162,7 +162,7 @@ fn cfg(servers: Vec<String>, tls: Option<UpstreamTls>) -> BTreeMap<String, Upstr
     m.insert(
         "u".to_string(),
         Upstream {
-            servers,
+            servers: servers.into_iter().map(Into::into).collect(),
             health: None,
             connect_timeout: Some(Duration(StdDuration::from_secs(2))),
             timeout: Some(Duration(StdDuration::from_secs(5))),

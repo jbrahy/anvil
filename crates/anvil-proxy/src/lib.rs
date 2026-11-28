@@ -2,11 +2,13 @@
 //! HTTP/1 and (later) HTTP/2 front ends. It does not depend on `anvil-h1`.
 
 mod connector;
+mod dns;
 mod headers;
 mod health;
 pub mod tunnel;
 mod upstream;
 
+pub use dns::{Lookup, Resolve, SystemResolver};
 pub use headers::{
     PendingUpgrade, accept_upgrade, apply_response_ops, check_upstream_response,
     is_upgrade_request, upstream_request_headers,

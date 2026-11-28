@@ -405,7 +405,7 @@ fall = 3
 
 | Setting | Default | Behavior |
 |---|---|---|
-| `servers` | Required | DNS name, IPv4, or bracketed IPv6 with a nonzero port; at most 1000 entries. |
+| `servers` | Required | DNS name, IPv4, or bracketed IPv6 with a nonzero port; at most 1000 entries. A hostname entry may be `{ addr = "host:port", dns_ttl = "30s" }` to cache and [re-resolve](docs/running.md#hostname-servers-and-dns_ttl) it. |
 | `connect_timeout` | `3s` | Bounds TCP connection and upstream TLS handshake. |
 | `timeout` | `60s` | Bounds the exchange through receipt of response headers, then each gap between response body frames. Maximum 3600 seconds. |
 | `max_connections` | `1024` | Live connections per upstream, including idle pooled connections. Range 1 to 100000. |

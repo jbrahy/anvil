@@ -586,6 +586,49 @@ host = "api.internal"
 The address anvil connects to comes only from `servers`, never from the request's Host,
 the SNI or a header.
 
+### Hostname servers and dns_ttl
+
+A server is written `"host:port"` or as a table:
+
+```toml
+[upstreams.api]
+servers = [
+  { addr = "api.internal:8443", dns_ttl = "30s" },
+  "10.0.0.6:8443",
+]
+```
+
+Without `dns_ttl`, a hostname is resolved by the operating system on every new connection
+and health check, and every address of the answer is tried. With `dns_ttl`:
+
+- Anvil looks the host up in the background every `dns_ttl` and keeps the result. The value
+  is clamped to 5s through 1h (a `d` unit is accepted, and clamps like any large value). It is
+  refused on an IP address, including forms such as `127.1`.
+- One lookup serves every server naming that host, in any upstream and on any port; letter
+  case and a trailing dot do not matter. Servers that set `dns_ttl` for one host must set the
+  same value (after clamping); the others inherit it. A name is looked up with the trailing
+  dot only when every server writes it.
+- Only the first address of the answer is used, in the order the system resolver returns
+  them, which also decides between IPv4 and IPv6. There is no fallback to the other
+  addresses, and a resolver that rotates the order changes the address at each refresh.
+- When the address changes, new requests go over new connections to it. Idle pooled
+  connections to the old address are closed at the server's next request (otherwise after
+  90s); requests and tunnels in progress finish on the old one.
+- A failed lookup (an error, an empty answer, or none within 5s) keeps the last address,
+  logs one warning until a lookup succeeds again, and is retried every 5s. Once the last
+  success is 4 times `dns_ttl` old (and lookups have failed for at least one `dns_ttl`),
+  the server is down until one succeeds. `show-server` reports it as `down`.
+- At startup and on reload anvil waits at most 5s for the first lookup of new hosts, all at
+  once (during a binary upgrade, at most half of `upgrade_timeout`). A host that has not
+  resolved does not stop the start or the reload: its servers are down until it does.
+- A reload keeps a host's address, failure state and refresh task while any running
+  configuration names it, and applies a changed `dns_ttl`. A binary upgrade starts afresh,
+  so a host that cannot be resolved at that moment is down in the new process even though
+  the old one still had its address.
+- Health checks connect to the same address as requests. The Host header, SNI and
+  certificate verification use the configured names, never the address.
+- `validate` and `explain` look nothing up.
+
 ### Upstream TLS
 
 - `verify` (default `true`) checks the server certificate chain and name. `false` still
@@ -660,7 +703,8 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
 [Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 
 - **Swapped:** sites, rules, maps and lists, upstreams (with fresh health state: the old
-  health checks stop and new ones start, servers start up; `set-server` states are kept),
+  health checks stop and new ones start, servers start up; `set-server` states and
+  [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
   listeners, and the certificate store with its default certificate. A certificate directory
   other than the default that fails to load is skipped with a warning, as at startup.
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or

@@ -1,6 +1,7 @@
 //! The connector behind every upstream client. It is the one place a server is chosen
 //! and the one place anything is dialed: the address always comes from the configured
-//! `servers`, never from the request.
+//! `servers` (a hostname with `dns_ttl` through the cache in `dns.rs`), never from the
+//! request.
 //!
 //! The URI hyper-util hands to `call` is only a pool key. For TLS upstreams its host is
 //! the SNI name, so hyper-util pools connections per SNI; for cleartext upstreams it is
@@ -132,25 +133,22 @@ impl Service<Uri> for UpstreamConnector {
             // timeout bounds TCP and handshake together.
             let started = tokio::time::Instant::now();
             let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
-            let tcp =
-                match tokio::time::timeout(this.connect_timeout, TcpStream::connect(&server.addr))
-                    .await
-                {
-                    Ok(Ok(t)) => {
-                        server.connect_succeeded();
-                        t
-                    }
-                    Ok(Err(e)) => {
-                        if points_at_server(&e) {
-                            server.connect_failed();
-                        }
-                        return Err(e.into());
-                    }
-                    Err(_) => {
+            let tcp = match tokio::time::timeout(this.connect_timeout, server.dial()).await {
+                Ok(Ok(t)) => {
+                    server.connect_succeeded();
+                    t
+                }
+                Ok(Err(e)) => {
+                    if points_at_server(&e) {
                         server.connect_failed();
-                        return Err(timed_out().into());
                     }
-                };
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    server.connect_failed();
+                    return Err(timed_out().into());
+                }
+            };
             let stream = match (&this.tls, name) {
                 (Some((c, _)), Some(name)) => {
                     let left = this.connect_timeout.saturating_sub(started.elapsed());

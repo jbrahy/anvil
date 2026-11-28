@@ -735,7 +735,7 @@ impl Compiler<'_> {
             if u.servers.len() > 1000 {
                 self.err(&owner, "an upstream has at most 1000 servers".to_string());
             }
-            for s in &u.servers {
+            for s in u.servers.iter().map(|s| s.addr.as_str()) {
                 if !valid_server(s) {
                     self.err(
                         &owner,
@@ -743,6 +743,9 @@ impl Compiler<'_> {
                     );
                 }
             }
+        }
+        for (name, m) in anvil_config::schema::dns_problems(&cfg.upstreams) {
+            self.err(&format!("upstream {name:?}"), m);
         }
     }
 

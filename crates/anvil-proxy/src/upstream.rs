@@ -1,10 +1,12 @@
 //! One pooled HTTP/1.1 client per upstream. Servers are chosen by the connector (see
 //! `connector.rs`); this module builds the clients and the request URIs, which serve
-//! only as pool keys.
+//! only as pool keys. A server resolved through `dns.rs` has a client of its own, which
+//! is replaced when its address changes.
 
 use crate::connector::{Sni, UpstreamConnector};
+use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
-use anvil_config::schema::{Upstream, UpstreamTls};
+use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
 use anvil_policy::Host;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
@@ -19,8 +21,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
 
@@ -84,13 +86,67 @@ struct Pool {
     live: Arc<AtomicUsize>,
     /// Round-robin position, per request.
     next: AtomicUsize,
-    client: Client<UpstreamConnector, ProxyBody>,
+    client: PoolClient,
+    /// Per server: its own client when its address is resolved through the cache.
+    moving: Vec<Option<MovingClient>>,
+}
+
+type PoolClient = Client<UpstreamConnector, ProxyBody>;
+
+fn pool_client(connector: UpstreamConnector) -> PoolClient {
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(MAX_IDLE_PER_KEY)
+        .pool_idle_timeout(IDLE_TIMEOUT)
+        // The one retry anvil allows (John, 2026-11-24): hyper-util
+        // resends only a request that was never written because a
+        // pooled connection had already closed, so the upstream
+        // cannot have seen it. Avoids false 502s on idle-closed
+        // keep-alive connections; no other retries.
+        .retry_canceled_requests(true)
+        .build(connector)
+}
+
+/// The client of one server whose address can change. Pool keys do not name the address,
+/// so a change replaces the client: dropping the old one closes its idle connections,
+/// and the busy ones close once their response is done.
+struct MovingClient {
+    host: Arc<DnsHost>,
+    connector: UpstreamConnector,
+    /// The address generation the client was made for.
+    current: Mutex<(u64, PoolClient)>,
+}
+
+impl MovingClient {
+    fn new(host: Arc<DnsHost>, connector: UpstreamConnector) -> MovingClient {
+        let current = Mutex::new((host.generation(), pool_client(connector.clone())));
+        MovingClient {
+            host,
+            connector,
+            current,
+        }
+    }
+
+    /// A client holding no connection to an address the host had before now.
+    fn get(&self) -> PoolClient {
+        let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
+        // Read under the lock, so the generation never goes back.
+        let generation = self.host.generation();
+        if current.0 != generation {
+            *current = (generation, pool_client(self.connector.clone()));
+        }
+        current.1.clone()
+    }
 }
 
 pub struct Upstreams {
     pools: BTreeMap<String, Pool>,
     /// Dropping `Upstreams` stops every active check (a reload relies on this).
     _checks: Vec<Checks>,
+    /// Shared with the `Upstreams` a reload builds from this one.
+    dns: Arc<ResolverCache>,
+    /// The cached hosts this config uses, with its settings for them.
+    hosts: Vec<(Arc<DnsHost>, DnsHostPlan)>,
 }
 
 /// One server as `Upstreams::servers` reports it.
@@ -119,14 +175,67 @@ impl Upstreams {
         Upstreams::replacing(upstreams, None)
     }
 
+    /// Like `from_config`, with `resolver` looking up the hosts that set `dns_ttl`, here
+    /// and in every `Upstreams` built from this one.
+    pub fn with_resolver(
+        upstreams: &BTreeMap<String, Upstream>,
+        resolver: Arc<dyn Resolve>,
+    ) -> Upstreams {
+        let dns = Arc::new(ResolverCache::new(resolver));
+        Upstreams::build(upstreams, None, dns)
+    }
+
     /// Like `from_config`, for a reload: a server that `previous` also has, by upstream
     /// name and address, keeps its admin state and open connection count (shared, so a
     /// later change reaches both). Others start `Up`. An upstream that `previous` also
     /// has, by name, keeps its count against `max_connections`.
+    ///
+    /// A host with `dns_ttl` that is still in use keeps its address, failure state and
+    /// refresh task; this config's TTL for it applies from `commit_dns`.
     pub fn replacing(
         upstreams: &BTreeMap<String, Upstream>,
         previous: Option<&Upstreams>,
     ) -> Upstreams {
+        let dns = match previous {
+            Some(p) => p.dns.clone(),
+            None => Arc::new(ResolverCache::new(Arc::new(SystemResolver))),
+        };
+        Upstreams::build(upstreams, previous, dns)
+    }
+
+    /// Waits until every host with `dns_ttl` was looked up once, successfully or not,
+    /// or `bound` passes. A host without an address by then keeps its servers down until
+    /// a lookup succeeds.
+    pub async fn dns_ready(&self, bound: Duration) {
+        let waits: Vec<_> = self.hosts.iter().map(|(h, _)| h.tried()).collect();
+        let all = async {
+            for mut tried in waits {
+                let _ = tried.wait_for(|t| *t).await;
+            }
+        };
+        let _ = tokio::time::timeout(bound, all).await;
+    }
+
+    /// Puts this config's `dns_ttl` into effect for hosts an earlier config also uses.
+    /// Called when a reload commits.
+    pub fn commit_dns(&self) {
+        for (host, plan) in &self.hosts {
+            host.apply(plan);
+        }
+    }
+
+    fn build(
+        upstreams: &BTreeMap<String, Upstream>,
+        previous: Option<&Upstreams>,
+        dns: Arc<ResolverCache>,
+    ) -> Upstreams {
+        let hosts: BTreeMap<String, (Arc<DnsHost>, DnsHostPlan)> = dns_hosts(upstreams)
+            .into_iter()
+            .map(|(key, plan)| {
+                let host = dns.host(&key, &plan);
+                (key, (host, plan))
+            })
+            .collect();
         let provider = Arc::new(aws_lc_rs::default_provider());
         // The system roots are read once per build, and only if an upstream verifies.
         let system_roots = upstreams
@@ -156,9 +265,14 @@ impl Upstreams {
                 let servers: Vec<Arc<ServerState>> = u
                     .servers
                     .iter()
-                    .map(|a| {
-                        let mut server = ServerState::new(a.clone(), u.health.is_some());
+                    .map(|spec| {
+                        let a = spec.addr.as_str();
+                        let mut server = ServerState::new(a.to_string(), u.health.is_some());
                         server.operator = operators.entry(a).or_default().clone();
+                        server.dns = spec.addr.host_port().and_then(|(host, port)| {
+                            let (entry, _) = hosts.get(&host_key(host))?;
+                            Some((entry.clone(), port))
+                        });
                         Arc::new(server)
                     })
                     .collect();
@@ -177,17 +291,14 @@ impl Upstreams {
                     live.clone(),
                     tls,
                 );
-                let client = Client::builder(TokioExecutor::new())
-                    .pool_timer(TokioTimer::new())
-                    .pool_max_idle_per_host(MAX_IDLE_PER_KEY)
-                    .pool_idle_timeout(IDLE_TIMEOUT)
-                    // The one retry anvil allows (John, 2026-11-24): hyper-util
-                    // resends only a request that was never written because a
-                    // pooled connection had already closed, so the upstream
-                    // cannot have seen it. Avoids false 502s on idle-closed
-                    // keep-alive connections; no other retries.
-                    .retry_canceled_requests(true)
-                    .build(conn);
+                let moving = servers
+                    .iter()
+                    .map(|s| {
+                        let (host, _) = s.dns.as_ref()?;
+                        Some(MovingClient::new(host.clone(), conn.clone()))
+                    })
+                    .collect();
+                let client = pool_client(conn);
                 let pool = Pool {
                     timeout: u.timeout.map_or(DEFAULT_TIMEOUT, |d| d.0),
                     fixed_sni: u
@@ -200,6 +311,7 @@ impl Upstreams {
                     live,
                     next: AtomicUsize::new(0),
                     client,
+                    moving,
                 };
                 (name.clone(), pool)
             })
@@ -207,6 +319,8 @@ impl Upstreams {
         Upstreams {
             pools,
             _checks: checks,
+            dns,
+            hosts: hosts.into_values().collect(),
         }
     }
 
@@ -277,7 +391,9 @@ impl Upstreams {
         .parse()
         .map_err(|_| ProxyError::Protocol)?;
         *req.uri_mut() = uri;
-        match tokio::time::timeout(pool.timeout, pool.client.request(req)).await {
+        let own = pool.moving[idx].as_ref().map(MovingClient::get);
+        let client = own.as_ref().unwrap_or(&pool.client);
+        match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) if e.is_connect() => Err(connect_error(&e)),
