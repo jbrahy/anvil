@@ -5,415 +5,14 @@
 //! loopback servers. Every private or special address a test can produce is mapped to the
 //! `secret` server, which must never see a request.
 
-use anvil_handlers::click_redirect::{ClickRedirectConfig, ClickRedirectHandler};
-use anvil_handlers::{GuardedClient, Handler, HandlerRequest, Response};
-use anvil_proxy::{Lookup, Resolve};
+mod common;
+
+use anvil_handlers::Handler;
+use common::*;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use std::collections::{HashMap, VecDeque};
-use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-
-// ---------------------------------------------------------------- fake resolver
-
-#[derive(Default)]
-struct DnsState {
-    /// Answers per name, in order; the last one repeats.
-    answers: HashMap<String, VecDeque<Vec<IpAddr>>>,
-    lookups: Vec<String>,
-}
-
-#[derive(Clone, Default)]
-struct Dns(Arc<Mutex<DnsState>>);
-
-impl Dns {
-    fn answer(&self, name: &str, ips: &[&str]) {
-        let ips = ips.iter().map(|i| i.parse().unwrap()).collect();
-        self.0
-            .lock()
-            .unwrap()
-            .answers
-            .entry(name.to_owned())
-            .or_default()
-            .push_back(ips);
-    }
-    fn lookups(&self, name: &str) -> usize {
-        let s = self.0.lock().unwrap();
-        s.lookups.iter().filter(|n| *n == name).count()
-    }
-    fn all_lookups(&self) -> Vec<String> {
-        self.0.lock().unwrap().lookups.clone()
-    }
-}
-
-impl Resolve for Dns {
-    fn resolve(&self, host: &str) -> Lookup {
-        let mut s = self.0.lock().unwrap();
-        s.lookups.push(host.to_owned());
-        let found = s.answers.get_mut(host).map(|q| {
-            if q.len() > 1 {
-                q.pop_front().unwrap()
-            } else {
-                q.front().unwrap().clone()
-            }
-        });
-        Box::pin(async move {
-            let ips = found.ok_or_else(|| io::Error::other("name not in the fixture"))?;
-            Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
-        })
-    }
-}
-
-// ---------------------------------------------------------------- fake servers
-
-#[derive(Clone)]
-enum Reply {
-    Answer {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    },
-    /// Reads the request and never answers.
-    Stall,
-}
-
-#[derive(Clone, Debug)]
-struct Seen {
-    target: String,
-    /// Lowercased names, in order.
-    headers: Vec<(String, String)>,
-}
-
-impl Seen {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    }
-    fn names(&self) -> Vec<&str> {
-        self.headers.iter().map(|(n, _)| n.as_str()).collect()
-    }
-}
-
-#[derive(Clone)]
-struct Fake {
-    addr: SocketAddr,
-    routes: Arc<Mutex<HashMap<String, Reply>>>,
-    seen: Arc<Mutex<Vec<Seen>>>,
-    accepted: Arc<Mutex<usize>>,
-}
-
-impl Fake {
-    async fn start() -> Fake {
-        Fake::start_with(None, false).await
-    }
-
-    async fn start_tls(identity: (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)) -> Fake {
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![identity.0], identity.1.into())
-        .unwrap();
-        Fake::start_with(Some(Arc::new(cfg)), false).await
-    }
-
-    /// Accepts TCP connections and never reads or writes.
-    async fn start_silent() -> Fake {
-        Fake::start_with(None, true).await
-    }
-
-    async fn start_with(tls: Option<Arc<rustls::ServerConfig>>, silent: bool) -> Fake {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fake = Fake {
-            addr: l.local_addr().unwrap(),
-            routes: Arc::default(),
-            seen: Arc::default(),
-            accepted: Arc::default(),
-        };
-        let f = fake.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((s, _)) = l.accept().await else { return };
-                *f.accepted.lock().unwrap() += 1;
-                let f = f.clone();
-                let tls = tls.clone();
-                tokio::spawn(async move {
-                    if silent {
-                        let _hold = s;
-                        std::future::pending::<()>().await;
-                        return;
-                    }
-                    match tls {
-                        None => f.serve(s).await,
-                        Some(cfg) => {
-                            if let Ok(t) = TlsAcceptor::from(cfg).accept(s).await {
-                                f.serve(t).await
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        fake
-    }
-
-    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut s: S) {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            match s.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-            if buf.len() > 1 << 16 {
-                return;
-            }
-        }
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let mut lines = text.split("\r\n");
-        let target = lines
-            .next()
-            .unwrap()
-            .split(' ')
-            .nth(1)
-            .unwrap_or_default()
-            .to_owned();
-        let headers = lines
-            .take_while(|l| !l.is_empty())
-            .filter_map(|l| l.split_once(':'))
-            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
-            .collect();
-        self.seen.lock().unwrap().push(Seen {
-            target: target.clone(),
-            headers,
-        });
-        let path = target.split('?').next().unwrap().to_owned();
-        let reply = self.routes.lock().unwrap().get(&path).cloned();
-        let (status, headers, body) = match reply {
-            Some(Reply::Stall) => {
-                std::future::pending::<()>().await;
-                return;
-            }
-            Some(Reply::Answer {
-                status,
-                headers,
-                body,
-            }) => (status, headers, body),
-            None => (404, vec![], vec![]),
-        };
-        let mut out = format!("HTTP/1.1 {status} X\r\n");
-        for (n, v) in headers {
-            out.push_str(&format!("{n}: {v}\r\n"));
-        }
-        out.push_str(&format!(
-            "content-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        ));
-        let mut bytes = out.into_bytes();
-        bytes.extend_from_slice(&body);
-        let _ = s.write_all(&bytes).await;
-        let _ = s.shutdown().await;
-    }
-
-    fn route(&self, path: &str, reply: Reply) {
-        self.routes.lock().unwrap().insert(path.to_owned(), reply);
-    }
-    fn answer(&self, path: &str, status: u16, headers: &[(&str, &str)]) {
-        let headers = headers
-            .iter()
-            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
-            .collect();
-        self.route(
-            path,
-            Reply::Answer {
-                status,
-                headers,
-                body: b"page body".to_vec(),
-            },
-        );
-    }
-    fn redirect(&self, path: &str, to: &str) {
-        self.answer(path, 302, &[("location", to)]);
-    }
-    fn ok(&self, path: &str) {
-        self.answer(path, 200, &[]);
-    }
-    fn json(&self, path: &str, body: &str) {
-        self.route(
-            path,
-            Reply::Answer {
-                status: 200,
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: body.as_bytes().to_vec(),
-            },
-        );
-    }
-    fn seen(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap().clone()
-    }
-    fn hits(&self, path: &str) -> usize {
-        self.seen()
-            .iter()
-            .filter(|s| s.target.split('?').next() == Some(path))
-            .count()
-    }
-    fn accepted(&self) -> usize {
-        *self.accepted.lock().unwrap()
-    }
-}
-
-// ---------------------------------------------------------------- world
-
-/// Addresses the guard must refuse; all of them are mapped to the secret server, so a
-/// guard that lets one through is seen there.
-const PRIVATE: &[&str] = &[
-    "127.0.0.1",
-    "10.0.0.1",
-    "172.16.0.1",
-    "192.168.1.1",
-    "169.254.169.254",
-    "100.64.0.1",
-    "0.0.0.0",
-    "::1",
-    "fd00::1",
-    "fe80::1",
-    "::ffff:127.0.0.1",
-    "::ffff:10.0.0.1",
-    "::7f00:1",
-    "::ffff:a9fe:a9fe",
-    "64:ff9b::a00:1",
-];
-
-struct World {
-    dns: Dns,
-    map: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
-    /// Every address the client asked the hook to dial (after its own checks).
-    dials: Arc<Mutex<Vec<SocketAddr>>>,
-    secret: Fake,
-    click: Fake,
-    roots: Vec<CertificateDer<'static>>,
-}
-
-impl World {
-    async fn new() -> World {
-        let secret = Fake::start().await;
-        secret.ok("/");
-        let click = Fake::start().await;
-        let world = World {
-            dns: Dns::default(),
-            map: Arc::default(),
-            dials: Arc::default(),
-            secret,
-            click,
-            roots: Vec::new(),
-        };
-        for ip in PRIVATE {
-            for port in [80, 443, 8080, 8443] {
-                world.map_addr(
-                    SocketAddr::new(ip.parse().unwrap(), port),
-                    world.secret.addr,
-                );
-            }
-        }
-        let c = world.click.addr;
-        world.map_addr(c, c);
-        world
-    }
-
-    fn map_addr(&self, from: SocketAddr, to: SocketAddr) {
-        self.map.lock().unwrap().insert(from, to);
-    }
-
-    /// `name` resolves to `ip`, and `ip:port` dials `fake`.
-    fn site(&self, name: &str, ip: &str, port: u16, fake: &Fake) {
-        self.dns.answer(name, &[ip]);
-        self.map_addr(SocketAddr::new(ip.parse().unwrap(), port), fake.addr);
-    }
-
-    fn client(&self) -> GuardedClient {
-        let map = self.map.clone();
-        let dials = self.dials.clone();
-        GuardedClient::with_test_seam(
-            Arc::new(self.dns.clone()),
-            Arc::new(move |addr: SocketAddr| {
-                dials.lock().unwrap().push(addr);
-                map.lock()
-                    .unwrap()
-                    .get(&addr)
-                    .copied()
-                    .ok_or_else(|| io::Error::other("address not in the fixture"))
-            }),
-            self.roots.clone(),
-        )
-    }
-
-    fn click_url(&self) -> String {
-        format!("http://{}/click", self.click.addr)
-    }
-
-    fn handler_with(&self, extra: &str) -> ClickRedirectHandler {
-        let cfg = config(&format!(
-            "click_server_url = \"{}\"\n{extra}",
-            self.click_url()
-        ))
-        .unwrap();
-        ClickRedirectHandler::new(cfg, self.client())
-    }
-
-    fn handler(&self) -> ClickRedirectHandler {
-        self.handler_with("")
-    }
-
-    /// The click server answers `destination_url` for every token.
-    fn destination(&self, url: &str) {
-        self.click
-            .json("/click", &format!("{{\"destination_url\": \"{url}\"}}"));
-    }
-
-    fn secret_untouched(&self) {
-        assert_eq!(self.secret.accepted(), 0, "a refused address was dialed");
-    }
-}
-
-fn config(block: &str) -> Result<ClickRedirectConfig, Vec<String>> {
-    let src = format!("listeners = []\n[handlers.click_redirect]\n{block}\n");
-    let cfg = anvil_config::parse_str(&src, std::path::Path::new("t.toml"))
-        .map_err(|d| vec![d.message])?;
-    ClickRedirectConfig::from_schema(cfg.handlers.click_redirect.as_ref().unwrap())
-}
-
-fn get(path: &str) -> HandlerRequest {
-    let mut headers = HeaderMap::new();
-    headers.insert("user-agent", HeaderValue::from_static("TestBrowser/1.0"));
-    request(Method::GET, path, headers)
-}
-
-fn request(method: Method, path: &str, headers: HeaderMap) -> HandlerRequest {
-    HandlerRequest::new(
-        method,
-        path.to_owned(),
-        headers,
-        "198.51.100.77".parse().unwrap(),
-    )
-}
-
-fn location(r: &Response) -> Option<&str> {
-    r.headers().get("location").map(|v| v.to_str().unwrap())
-}
-
-const PUB1: &str = "11.1.0.1";
-const PUB2: &str = "11.1.0.2";
-const PUB3: &str = "11.1.0.3";
-const PUB6: &str = "2600:1::5";
 
 // ---------------------------------------------------------------- tests
 
@@ -714,6 +313,48 @@ async fn the_checked_address_is_the_one_dialed() {
     w.secret_untouched();
 }
 
+/// Regression caught: a URL whose name never resolved (so its addresses were never
+/// checked) becomes the Location: a lookup error, an empty answer, or a hop error after
+/// it. Only a URL whose address check passed may be answered.
+#[tokio::test]
+async fn an_unresolved_destination_is_never_the_location() {
+    let w = World::new().await;
+    w.dns.answer("empty.test", &[]);
+    for dest in ["http://intranet.corp.test/admin", "http://empty.test/"] {
+        w.destination(dest);
+        let r = w.handler().handle(&get("/Atok42")).await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{dest}");
+        assert!(location(&r).is_none(), "{dest}");
+    }
+    // Mid-chain: the last URL that answered, never the unresolved one.
+    let a = Fake::start().await;
+    a.redirect("/", "http://intranet.corp.test/admin");
+    w.site("a.test", PUB1, 80, &a);
+    w.destination("http://a.test/");
+    let r = w.handler().handle(&get("/Atok42")).await;
+    assert_eq!(location(&r), Some("http://a.test/"));
+    w.secret_untouched();
+}
+
+/// Regression caught: a host with an empty label inside it is looked up and followed.
+#[tokio::test]
+async fn hosts_with_empty_labels_are_refused() {
+    let w = World::new().await;
+    let a = Fake::start().await;
+    let other = Fake::start().await;
+    other.ok("/");
+    w.site("a.test", PUB1, 80, &a);
+    w.destination("http://a.test/");
+    for to in ["http://x..other.test/", "http://.other.test/"] {
+        let host = url::Url::parse(to).unwrap().host_str().unwrap().to_owned();
+        w.site(&host, PUB2, 80, &other);
+        a.redirect("/", to);
+        let r = w.handler().handle(&get("/Atok42")).await;
+        assert_eq!(location(&r), Some("http://a.test/"), "{to}");
+    }
+    assert_eq!(other.accepted(), 0);
+}
+
 /// Regression caught: a name is accepted when only some of its addresses are public
 /// (whichever one the dial uses, an attacker controls the order).
 #[tokio::test]
@@ -884,6 +525,23 @@ async fn blocked_domain_refused() {
         assert_eq!(location(&r), Some("http://a.test/"), "{to}");
     }
     assert_eq!(g.accepted(), 0, "a blocked domain was dialed");
+    // Trailing dots, however many and however written, do not unblock a host.
+    for to in [
+        "http://x.ads.example.test../",
+        "http://x.ads.example.test.%2e/",
+        "http://x.ads.example.test.../",
+    ] {
+        let host = url::Url::parse(to).unwrap().host_str().unwrap().to_owned();
+        w.site(&host, PUB2, 80, &g);
+        a.redirect("/", to);
+        let r = h.handle(&get("/Atok42")).await;
+        assert_eq!(location(&r), Some("http://a.test/"), "{to}");
+    }
+    assert_eq!(
+        g.accepted(),
+        0,
+        "a blocked domain with trailing dots was dialed"
+    );
     // Not blocked: a label that only contains an entry, a sibling of a suffix entry.
     for to in ["http://googleish.test/", "http://notads.example.test/"] {
         a.redirect("/", to);
@@ -975,13 +633,22 @@ async fn response_size_cap_enforced() {
     );
     let r = w.handler().handle(&get("/Atok42")).await;
     assert_eq!(location(&r), Some("http://a.test/"));
-    // An over-long destination or Location.
+    // An over-long destination or Location. The long path itself answers 200, so only the
+    // length guard keeps it out.
     let long = format!("http://a.test/{}", "l".repeat(5000));
+    a.ok(&format!("/{}", "l".repeat(5000)));
     w.destination(&long);
     let r = w.handler().handle(&get("/Atok42")).await;
     assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     w.destination("http://a.test/");
     a.redirect("/", &long);
+    let r = w.handler().handle(&get("/Atok42")).await;
+    assert_eq!(location(&r), Some("http://a.test/"));
+    // A Location within the limit that joins to a URL over it: only the URL's own check
+    // stops it.
+    let rel = "r".repeat(4090);
+    a.ok(&format!("/{rel}"));
+    a.redirect("/", &rel);
     let r = w.handler().handle(&get("/Atok42")).await;
     assert_eq!(location(&r), Some("http://a.test/"));
 }
@@ -1028,46 +695,6 @@ async fn a_bad_click_server_answer_is_502() {
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{status}");
     }
     assert_eq!(a.accepted(), 0);
-}
-
-struct Ca {
-    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
-    der: CertificateDer<'static>,
-}
-
-impl Ca {
-    fn new() -> Ca {
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        let key = rcgen::KeyPair::generate().unwrap();
-        let der = params.self_signed(&key).unwrap().der().clone();
-        Ca {
-            issuer: rcgen::Issuer::new(params, key),
-            der,
-        }
-    }
-    fn leaf(&self, name: &str) -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
-        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
-        params.subject_alt_names = vec![rcgen::SanType::DnsName(name.try_into().unwrap())];
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &self.issuer).unwrap();
-        (
-            cert.der().clone(),
-            PrivatePkcs8KeyDer::from(key.serialize_der()),
-        )
-    }
-}
-
-fn self_signed(name: &str) -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
-    let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
-    params.subject_alt_names = vec![rcgen::SanType::DnsName(name.try_into().unwrap())];
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    (
-        cert.der().clone(),
-        PrivatePkcs8KeyDer::from(key.serialize_der()),
-    )
 }
 
 /// Regression caught: TLS verification is off for every host, or off for hosts that only
@@ -1118,66 +745,6 @@ async fn tls_verification_on_by_default_and_insecure_hosts_allowlisted() {
     assert_eq!(location(&r), Some("http://a.test/"));
     assert_eq!(sub.seen().len(), 0);
     assert_eq!(logs.count("insecure"), 1);
-}
-
-/// The log lines of this thread, so use it from a current-thread test. One global
-/// subscriber writes each line to the capture of the thread that logged it: a per-test
-/// (thread-local) subscriber can lose lines to a callsite whose interest another test's
-/// thread, with no subscriber, cached first.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-thread_local! {
-    static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Clears this thread's capture when dropped.
-struct Capturing;
-
-impl Drop for Capturing {
-    fn drop(&mut self) {
-        CAPTURE.with(|c| c.borrow_mut().take());
-    }
-}
-
-/// Writes to the capture of the current thread, or nowhere.
-struct ThreadWriter;
-
-impl io::Write for ThreadWriter {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        CAPTURE.with(|c| {
-            if let Some(logs) = c.borrow().as_ref() {
-                logs.0.lock().unwrap().extend_from_slice(b);
-            }
-        });
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn capture() -> (Logs, Capturing) {
-        static GLOBAL: std::sync::Once = std::sync::Once::new();
-        GLOBAL.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .with_writer(|| ThreadWriter)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber).unwrap();
-        });
-        let logs = Logs::default();
-        CAPTURE.with(|c| *c.borrow_mut() = Some(logs.clone()));
-        (logs, Capturing)
-    }
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-    fn count(&self, part: &str) -> usize {
-        self.text().lines().filter(|l| l.contains(part)).count()
-    }
 }
 
 /// Regression caught: a log line carries the lead's name, phone or email, the click
@@ -1244,6 +811,40 @@ async fn click_redirect_logs_carry_no_pii() {
             secret.len()
         );
     }
+}
+
+/// Regression caught: `hops` counts a URL that was never sent (unresolved, refused, or
+/// whose connection failed).
+#[tokio::test(flavor = "current_thread")]
+async fn hops_count_only_requests_sent() {
+    let w = World::new().await;
+    let a = Fake::start().await;
+    w.site("a.test", PUB1, 80, &a);
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = closed.local_addr().unwrap();
+    drop(closed);
+    w.dns.answer("gone.test", &[PUB2]);
+    w.map_addr(SocketAddr::new(PUB2.parse().unwrap(), 80), gone);
+    w.destination("http://a.test/");
+    let (logs, _guard) = Logs::capture();
+    for (to, hops) in [
+        ("http://gone.test/", "hops=1 "),
+        ("http://nowhere.test/", "hops=1 "),
+        ("ftp://a.test/", "hops=1 "),
+    ] {
+        a.redirect("/", to);
+        let r = w.handler().handle(&get("/Atok42")).await;
+        assert_eq!(location(&r), Some("http://a.test/"), "{to}");
+        let text = logs.text();
+        let line = text.lines().last().expect("no log line");
+        assert!(line.contains(hops), "{to}: {line}");
+        logs.0.lock().unwrap().clear();
+    }
+    // The destination never sent: none.
+    w.destination("http://gone.test/");
+    w.handler().handle(&get("/Atok42")).await;
+    let text = logs.text();
+    assert!(text.lines().last().unwrap().contains("hops=0 "));
 }
 
 /// Regression caught: the client's User-Agent is passed on unbounded or with bytes a

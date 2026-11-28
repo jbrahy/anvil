@@ -12,7 +12,7 @@
 //! The log line carries the token, hop count, timings, the final host and the outcome:
 //! never a path, query, header value, the click server's answer or a lead's details.
 
-use crate::client::{Endpoint, GuardedClient, HopError, MAX_URL_LEN, host_key};
+use crate::client::{Endpoint, GuardedClient, HopError, MAX_URL_LEN, Why, host_key};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::ClickRedirect;
 use bytes::Bytes;
@@ -217,15 +217,16 @@ impl End {
             End::Final => "final",
             End::Challenge => "challenge",
             End::Status => "status",
-            End::Hop(HopError::Refused(r)) => r.as_str(),
-            End::Hop(HopError::Timeout) => "timeout",
-            End::Hop(HopError::Failed) => "error",
+            End::Hop(e) => e.as_str(),
             End::Blocked => "blocked",
             End::HopLimit => "hop_limit",
             End::BadLocation => "bad_location",
             End::ClickStatus => "click_status",
             End::ClickAnswer => "click_answer",
-            End::Click(HopError::Timeout) => "click_timeout",
+            End::Click(HopError::Unresolved) => "click_unresolved",
+            End::Click(HopError::Unreached(Why::Timeout) | HopError::NoAnswer(Why::Timeout)) => {
+                "click_timeout"
+            }
             End::Click(_) => "click_error",
         }
     }
@@ -313,7 +314,7 @@ impl ClickRedirectHandler {
             headers.insert(USER_AGENT, ua.clone());
         }
         let xff = HeaderValue::from_str(&request.client_ip().to_string())
-            .map_err(|_| End::Click(HopError::Failed))?;
+            .map_err(|_| End::Click(HopError::Unreached(Why::Error)))?;
         headers.insert("x-forwarded-for", xff);
         let (status, body) = self
             .client
@@ -347,7 +348,7 @@ impl ClickRedirectHandler {
     async fn walk(&self, mut url: Url, ua: Option<&HeaderValue>, deadline: Instant) -> Walk {
         // The last URL that passed every check and answered 2xx or 3xx.
         let mut last_good: Option<Url> = None;
-        // The destination, once it passed every check.
+        // The destination, once its address check passed (even if it then failed).
         let mut destination: Option<Url> = None;
         let mut hops = 0;
         let mut redirects = 0;
@@ -360,11 +361,13 @@ impl ClickRedirectHandler {
                 .head(&url, ua, &self.config.insecure, deadline)
                 .await;
             let head = match head {
-                Err(e @ HopError::Refused(_)) => break End::Hop(e),
                 Err(e) => {
-                    hops += 1;
-                    if hops == 1 {
+                    // Only a URL whose address check passed may become the answer.
+                    if e.checked() && redirects == 0 {
                         destination = Some(url.clone());
+                    }
+                    if e.sent() {
+                        hops += 1;
                     }
                     break End::Hop(e);
                 }
@@ -389,7 +392,7 @@ impl ClickRedirectHandler {
                 };
             }
             if !status.is_redirection() {
-                if hops == 1 {
+                if redirects == 0 {
                     destination = Some(url.clone());
                 }
                 break End::Status;
@@ -454,4 +457,40 @@ fn status(code: StatusCode) -> Response {
     let mut r = http::Response::new(Bytes::new());
     *r.status_mut() = code;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(blocked: &[&str]) -> ClickRedirectConfig {
+        let schema = ClickRedirect {
+            click_server_url: "http://click.test/c".to_owned(),
+            token_prefix: "/A".to_owned(),
+            blocked_domains: blocked.iter().map(|s| (*s).to_owned()).collect(),
+            insecure_hosts: Vec::new(),
+        };
+        ClickRedirectConfig::from_schema(&schema).unwrap()
+    }
+
+    /// Regression caught: only one trailing dot is removed before matching, so
+    /// `evil.test..` or `evil.test.%2e` escapes a block on `evil.test` (and an
+    /// `insecure_hosts` entry matches one spelling of a host but not another).
+    #[test]
+    fn any_number_of_trailing_dots_still_matches() {
+        let c = config(&["ads.example.test", "google"]);
+        for u in [
+            "http://x.ads.example.test/",
+            "http://x.ads.example.test./",
+            "http://x.ads.example.test../",
+            "http://x.ads.example.test.%2e/",
+            "http://x.ads.example.test.../",
+            "http://www.google.com../",
+        ] {
+            assert!(c.is_blocked(&Url::parse(u).unwrap()), "{u}");
+        }
+        assert!(!c.is_blocked(&Url::parse("http://x.notads.example.test../").unwrap()));
+        assert_eq!(host_key("bad.test.."), "bad.test");
+        assert_eq!(host_key("bad.test"), "bad.test");
+    }
 }

@@ -14,14 +14,14 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use url::{Host, Position, Url};
@@ -36,9 +36,47 @@ pub const MAX_HEADERS: usize = 64;
 pub const MAX_URL_LEN: usize = 4096;
 /// The only ports a guarded request may go to.
 pub const PORTS: [u16; 4] = [80, 443, 8080, 8443];
-/// Lookups outstanding at most. A system lookup that timed out keeps its thread (and its
-/// slot) until the resolver answers, so this bounds those threads.
+/// Destination lookups outstanding at most, in the whole process (every client, every
+/// reload). A system lookup that timed out keeps its thread, and its slot, until the
+/// resolver answers, so this bounds those threads.
 const MAX_LOOKUPS: usize = 256;
+/// Lookups for operator endpoints (the click server), reserved apart from the destination
+/// slots so that names a third party chooses cannot use them up.
+const MAX_ENDPOINT_LOOKUPS: usize = 64;
+
+static DESTINATION_SLOTS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
+static ENDPOINT_SLOTS: Semaphore = Semaphore::const_new(MAX_ENDPOINT_LOOKUPS);
+
+/// Whose slots a lookup takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Destination,
+    Endpoint,
+}
+
+impl Kind {
+    fn slots(self) -> &'static Semaphore {
+        match self {
+            Kind::Destination => &DESTINATION_SLOTS,
+            Kind::Endpoint => &ENDPOINT_SLOTS,
+        }
+    }
+}
+
+/// One answer: the addresses, or `None` when the lookup failed.
+type Answer = Option<Vec<IpAddr>>;
+/// A lookup in flight, by resolver, kind and name: concurrent lookups of one name share
+/// it, and its one slot.
+type InFlight = HashMap<(usize, Kind, String), watch::Receiver<Option<Answer>>>;
+
+static IN_FLIGHT: LazyLock<Mutex<InFlight>> = LazyLock::new(Mutex::default);
+
+/// One system resolver for the process, so that every client (every reload) shares its
+/// lookups in flight.
+fn system_resolver() -> Arc<dyn Resolve> {
+    static SYSTEM: OnceLock<Arc<dyn Resolve>> = OnceLock::new();
+    SYSTEM.get_or_init(|| Arc::new(SystemResolver)).clone()
+}
 
 /// Maps the address the guard checked to the one dialed. Tests only.
 pub type DialHook = Arc<dyn Fn(SocketAddr) -> io::Result<SocketAddr> + Send + Sync>;
@@ -54,18 +92,18 @@ struct Inner {
     resolver: Arc<dyn Resolve>,
     dial: Option<DialHook>,
     tls: OutboundTls,
-    lookups: Arc<Semaphore>,
 }
 
 impl GuardedClient {
     /// The system resolver, the system roots, and the checked address dialed as it is.
     pub fn system() -> GuardedClient {
-        GuardedClient::build(Arc::new(SystemResolver), None, OutboundTls::system())
+        GuardedClient::build(system_resolver(), None, OutboundTls::system())
     }
 
     /// Another resolver, a hook that maps each checked address to the one dialed, and
     /// these trust roots instead of the system's. The guard runs before the hook, on the
-    /// resolver's answers. Tests only: the feature is on only for this crate's tests.
+    /// resolver's answers; the lookup bounds are the process-wide ones. Tests only: the
+    /// feature is on only for this crate's tests.
     #[cfg(feature = "test-seam")]
     #[doc(hidden)]
     pub fn with_test_seam(
@@ -82,7 +120,6 @@ impl GuardedClient {
                 resolver,
                 dial,
                 tls,
-                lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
             }),
         }
     }
@@ -118,15 +155,49 @@ impl Refused {
     }
 }
 
-/// Why a request produced no response. Carries no URL, address or error text.
+/// Why a request produced no response. Carries no URL, address or error text. Only
+/// `Unreached` and `NoAnswer` mean the URL passed its address check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HopError {
-    /// Nothing was dialed.
+    /// A check failed: nothing was looked up or dialed.
     Refused(Refused),
+    /// The name gave no address (an error, no answer, the deadline, or no lookup slot), so
+    /// the address check never ran.
+    Unresolved,
+    /// The address passed, but the connection (TCP or TLS) failed: nothing was sent.
+    Unreached(Why),
+    /// The request was sent and no usable answer came.
+    NoAnswer(Why),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
     /// The connect timeout or the caller's deadline passed.
     Timeout,
-    /// Resolution, connect, TLS or HTTP failed.
-    Failed,
+    Error,
+}
+
+impl HopError {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            HopError::Refused(r) => r.as_str(),
+            HopError::Unresolved => "unresolved",
+            HopError::Unreached(Why::Timeout) => "unreached_timeout",
+            HopError::Unreached(Why::Error) => "unreached",
+            HopError::NoAnswer(Why::Timeout) => "timeout",
+            HopError::NoAnswer(Why::Error) => "error",
+        }
+    }
+
+    /// The URL passed its address check (whatever happened after).
+    pub(crate) fn checked(self) -> bool {
+        matches!(self, HopError::Unreached(_) | HopError::NoAnswer(_))
+    }
+
+    /// The request went out.
+    pub(crate) fn sent(self) -> bool {
+        matches!(self, HopError::NoAnswer(_))
+    }
 }
 
 /// A response head. The body is never read.
@@ -173,10 +244,10 @@ impl Endpoint {
     }
 }
 
-/// A host as config and requests are compared: the URL parser's ASCII form, trailing dot
-/// removed.
+/// A host as config and requests are compared: the URL parser's ASCII form, every
+/// trailing dot removed (`a.test..` is `a.test` to a resolver that accepts it).
 pub(crate) fn host_key(host: &str) -> &str {
-    host.strip_suffix('.').unwrap_or(host)
+    host.trim_end_matches('.')
 }
 
 impl GuardedClient {
@@ -195,12 +266,15 @@ impl GuardedClient {
             Host::Ipv4(a) => IpAddr::V4(a),
             Host::Ipv6(a) => IpAddr::V6(a),
             Host::Domain(name) => {
-                let ips = self.resolve(name, deadline).await?;
+                let ips = self
+                    .resolve(name, Kind::Destination, deadline)
+                    .await
+                    .ok_or(HopError::Unresolved)?;
                 // Every answer, not just the one dialed: the order is the resolver's.
                 if !ips.iter().all(|ip| is_public(*ip)) {
                     return Err(HopError::Refused(Refused::Address));
                 }
-                *ips.first().ok_or(HopError::Failed)?
+                *ips.first().ok_or(HopError::Unresolved)?
             }
         };
         if !is_public(ip) {
@@ -232,15 +306,15 @@ impl GuardedClient {
         cap: usize,
     ) -> Result<(StatusCode, Bytes), HopError> {
         let url = endpoint.with_param(param.0, param.1);
-        let port = url.port_or_known_default().ok_or(HopError::Failed)?;
-        let ip = match url.host().ok_or(HopError::Failed)? {
+        let port = url.port_or_known_default().ok_or(HopError::Unresolved)?;
+        let ip = match url.host().ok_or(HopError::Unresolved)? {
             Host::Ipv4(a) => IpAddr::V4(a),
             Host::Ipv6(a) => IpAddr::V6(a),
-            Host::Domain(name) => *self
-                .resolve(name, deadline)
-                .await?
-                .first()
-                .ok_or(HopError::Failed)?,
+            Host::Domain(name) => self
+                .resolve(name, Kind::Endpoint, deadline)
+                .await
+                .and_then(|ips| ips.first().copied())
+                .ok_or(HopError::Unresolved)?,
         };
         let Exchange { response, _driver } = self
             .exchange(SocketAddr::new(ip, port), &url, headers, insecure, deadline)
@@ -251,31 +325,56 @@ impl GuardedClient {
         }
         let body = timeout_at(deadline, Limited::new(response.into_body(), cap).collect())
             .await
-            .map_err(|_| HopError::Timeout)?
-            .map_err(|_| HopError::Failed)?;
+            .map_err(|_| HopError::NoAnswer(Why::Timeout))?
+            .map_err(|_| HopError::NoAnswer(Why::Error))?;
         Ok((status, body.to_bytes()))
     }
 
-    /// One lookup, bounded by the deadline and by `MAX_LOOKUPS`.
-    async fn resolve(&self, name: &str, deadline: Instant) -> Result<Vec<IpAddr>, HopError> {
-        let permit = self
-            .inner
-            .lookups
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| HopError::Failed)?;
-        let lookup = self.inner.resolver.resolve(name);
-        // The slot is the lookup's, not the caller's: it is freed when the resolver
-        // answers, even after the caller gave up.
-        let task = tokio::spawn(async move {
-            let _slot = permit;
-            lookup.await
-        });
-        match timeout_at(deadline, task).await {
-            Err(_) => Err(HopError::Timeout),
-            Ok(Ok(Ok(addrs))) => Ok(addrs.into_iter().map(|a| a.ip()).collect()),
-            Ok(_) => Err(HopError::Failed),
-        }
+    /// The addresses of `name`, or `None` (an error, the deadline, or no free slot). A
+    /// lookup of the same name already in flight is joined rather than started again; a
+    /// new one takes a slot of `kind`, process-wide, until the resolver answers, even
+    /// after every caller gave up. Nothing is kept once it answers: the next lookup is a
+    /// new one.
+    async fn resolve(&self, name: &str, kind: Kind, deadline: Instant) -> Answer {
+        let resolver = self.inner.resolver.clone();
+        let key = (
+            Arc::as_ptr(&resolver) as *const () as usize,
+            kind,
+            name.to_owned(),
+        );
+        let mut answer = {
+            let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            match in_flight.get(&key) {
+                Some(answer) => answer.clone(),
+                None => {
+                    let slot = kind.slots().try_acquire().ok()?;
+                    let (tx, rx) = watch::channel(None);
+                    in_flight.insert(key.clone(), rx.clone());
+                    let lookup = resolver.resolve(name);
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        // Held until the entry is gone, so its address names no other
+                        // resolver meanwhile.
+                        let _resolver = resolver;
+                        let found = lookup
+                            .await
+                            .ok()
+                            .map(|addrs| addrs.into_iter().map(|a| a.ip()).collect());
+                        IN_FLIGHT
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        let _ = tx.send(Some(found));
+                    });
+                    rx
+                }
+            }
+        };
+        let got = timeout_at(deadline, answer.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?;
+        got.clone().flatten()
     }
 
     /// Connects to `addr` (through the test hook, if any), and sends `GET url`.
@@ -288,17 +387,18 @@ impl GuardedClient {
         deadline: Instant,
     ) -> Result<Exchange, HopError> {
         let addr = match &self.inner.dial {
-            Some(hook) => hook(addr).map_err(|_| HopError::Failed)?,
+            Some(hook) => hook(addr).map_err(|_| HopError::Unreached(Why::Error))?,
             None => addr,
         };
         let connect_by = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let unreached = HopError::Unreached(Why::Error);
         let tcp = timeout_at(connect_by, TcpStream::connect(addr))
             .await
-            .map_err(|_| HopError::Timeout)?
-            .map_err(|_| HopError::Failed)?;
-        let host = url.host_str().ok_or(HopError::Failed)?;
+            .map_err(|_| HopError::Unreached(Why::Timeout))?
+            .map_err(|_| unreached)?;
+        let host = url.host_str().ok_or(unreached)?;
         let stream = if url.scheme() == "https" {
-            let name = server_name(url).ok_or(HopError::Failed)?;
+            let name = server_name(url).ok_or(unreached)?;
             let key = host_key(host);
             let verify = !insecure.contains(key);
             if !verify {
@@ -309,8 +409,8 @@ impl GuardedClient {
             }
             timeout_at(connect_by, self.inner.tls.connect(tcp, name, verify))
                 .await
-                .map_err(|_| HopError::Timeout)?
-                .map_err(|_| HopError::Failed)?
+                .map_err(|_| HopError::Unreached(Why::Timeout))?
+                .map_err(|_| unreached)?
         } else {
             Stream::Plain(tcp)
         };
@@ -319,7 +419,7 @@ impl GuardedClient {
             .max_headers(MAX_HEADERS)
             .handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
             .await
-            .map_err(|_| HopError::Failed)?;
+            .map_err(|_| unreached)?;
         let driver = Driver(tokio::spawn(async move {
             let _ = conn.await;
         }));
@@ -329,17 +429,17 @@ impl GuardedClient {
         };
         headers.insert(
             HOST,
-            HeaderValue::from_str(&authority).map_err(|_| HopError::Failed)?,
+            HeaderValue::from_str(&authority).map_err(|_| unreached)?,
         );
         headers.insert(CONNECTION, HeaderValue::from_static("close"));
         let mut request = Request::get(&url[Position::BeforePath..Position::AfterQuery])
             .body(Empty::new())
-            .map_err(|_| HopError::Failed)?;
+            .map_err(|_| unreached)?;
         *request.headers_mut() = headers;
         let response = timeout_at(deadline, sender.send_request(request))
             .await
-            .map_err(|_| HopError::Timeout)?
-            .map_err(|_| HopError::Failed)?;
+            .map_err(|_| HopError::NoAnswer(Why::Timeout))?
+            .map_err(|_| HopError::NoAnswer(Why::Error))?;
         Ok(Exchange {
             response,
             _driver: driver,
@@ -382,8 +482,13 @@ fn checked_target(url: &Url) -> Result<u16, Refused> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(Refused::Userinfo);
     }
-    if url.host().is_none() {
-        return Err(Refused::NoHost);
+    match url.host() {
+        None => return Err(Refused::NoHost),
+        // `a..b`, `.a`: no resolver means the same by it, and a block list cannot match it.
+        Some(Host::Domain(d)) if host_key(d).split('.').any(str::is_empty) => {
+            return Err(Refused::NoHost);
+        }
+        Some(_) => {}
     }
     let port = url.port_or_known_default().ok_or(Refused::Port)?;
     if !PORTS.contains(&port) {
