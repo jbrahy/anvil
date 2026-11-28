@@ -3,7 +3,7 @@
 //! only as pool keys.
 
 use crate::connector::{Sni, UpstreamConnector};
-use crate::health::{Checks, ServerState, spawn_checks};
+use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
 use anvil_config::schema::{Upstream, UpstreamTls};
 use anvil_policy::Host;
 use bytes::Bytes;
@@ -40,7 +40,8 @@ pub enum ProxyError {
     Connect,
     Timeout,
     Protocol,
-    /// Every server of the upstream is down. Nothing was dialed.
+    /// No server of the upstream takes new requests (each is unhealthy, or set down or
+    /// draining). Nothing was dialed.
     NoServer,
     /// The upstream's `max_connections` cap is reached. Nothing was dialed.
     Limit,
@@ -90,8 +91,39 @@ pub struct Upstreams {
     _checks: Vec<Checks>,
 }
 
+/// One server as `Upstreams::servers` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerStatus<'a> {
+    pub upstream: &'a str,
+    pub address: &'a str,
+    /// What health checks and connect failures say.
+    pub healthy: bool,
+    /// What `set_admin_state` last set.
+    pub admin: AdminState,
+    /// Connections open to it now, pooled idle ones included, whichever generation of
+    /// `Upstreams` opened them.
+    pub open_connections: usize,
+}
+
+/// Why `set_admin_state` changed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownServer {
+    Upstream,
+    Address,
+}
+
 impl Upstreams {
     pub fn from_config(upstreams: &BTreeMap<String, Upstream>) -> Upstreams {
+        Upstreams::replacing(upstreams, None)
+    }
+
+    /// Like `from_config`, for a reload: a server that `previous` also has, by upstream
+    /// name and address, keeps its admin state and open connection count (shared, so a
+    /// later change reaches both). Others start `Up`.
+    pub fn replacing(
+        upstreams: &BTreeMap<String, Upstream>,
+        previous: Option<&Upstreams>,
+    ) -> Upstreams {
         let provider = Arc::new(aws_lc_rs::default_provider());
         // The system roots are read once per build, and only if an upstream verifies.
         let system_roots = upstreams
@@ -111,10 +143,21 @@ impl Upstreams {
                     };
                     (TlsConnector::from(Arc::new(cfg)), sni)
                 });
+                // By address: entries that repeat one share it.
+                let mut operators: BTreeMap<&str, Arc<Operator>> = previous
+                    .and_then(|p| p.pools.get(name))
+                    .into_iter()
+                    .flat_map(|p| &p.servers)
+                    .map(|s| (s.addr.as_str(), s.operator.clone()))
+                    .collect();
                 let servers: Vec<Arc<ServerState>> = u
                     .servers
                     .iter()
-                    .map(|a| Arc::new(ServerState::new(a.clone(), u.health.is_some())))
+                    .map(|a| {
+                        let mut server = ServerState::new(a.clone(), u.health.is_some());
+                        server.operator = operators.entry(a).or_default().clone();
+                        Arc::new(server)
+                    })
                     .collect();
                 if let Some(hc) = &u.health {
                     checks.push(spawn_checks(&servers, hc, tls.clone()));
@@ -158,14 +201,31 @@ impl Upstreams {
         }
     }
 
-    /// Every server as `(upstream, address, takes traffic)`, by upstream name and then
-    /// config order. Reading changes nothing.
-    pub fn servers(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+    /// Every server, by upstream name and then config order. Reading changes nothing.
+    pub fn servers(&self) -> impl Iterator<Item = ServerStatus<'_>> {
         self.pools.iter().flat_map(|(name, pool)| {
-            pool.servers
-                .iter()
-                .map(move |s| (name.as_str(), s.addr.as_str(), s.looks_up()))
+            pool.servers.iter().map(move |s| ServerStatus {
+                upstream: name,
+                address: &s.addr,
+                healthy: s.looks_up(),
+                admin: s.operator.state(),
+                open_connections: s.operator.open(),
+            })
         })
+    }
+
+    /// Sets the admin state of server `address` (as written in the config) of
+    /// `upstream`, from the next request on. Health is not touched.
+    pub fn set_admin_state(
+        &self,
+        upstream: &str,
+        address: &str,
+        state: AdminState,
+    ) -> Result<(), UnknownServer> {
+        let pool = self.pools.get(upstream).ok_or(UnknownServer::Upstream)?;
+        let server = pool.servers.iter().find(|s| s.addr == address);
+        server.ok_or(UnknownServer::Address)?.operator.set(state);
+        Ok(())
     }
 
     /// Sends `req` (origin-form URI) to a server of upstream `name`, chosen by the
@@ -187,13 +247,15 @@ impl Upstreams {
             .to_owned();
         // The pool does not call the connector for an idle connection, so the server is
         // chosen here, per request, among those that are up. Its index is the URI port,
-        // part of the pool key: a down server's connections are simply not chosen and
-        // the others are untouched. Nothing up: answer at once, before the pool.
+        // part of the pool key: the connections of a server that takes no new requests
+        // are simply not chosen and the others are untouched. None left: answer at once,
+        // before the pool. The connector checks health only, so a request already given
+        // to a server still reaches it after the operator drains it.
         let n = pool.servers.len();
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
         let idx = (0..n)
             .map(|k| start.wrapping_add(k) % n)
-            .find(|&i| pool.servers[i].is_up())
+            .find(|&i| pool.servers[i].takes_new_requests())
             .ok_or(ProxyError::NoServer)?;
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;

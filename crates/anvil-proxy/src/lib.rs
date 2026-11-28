@@ -7,4 +7,5 @@ mod health;
 mod upstream;
 
 pub use headers::{apply_response_ops, check_upstream_response, upstream_request_headers};
-pub use upstream::{BoxError, ProxyBody, ProxyError, Upstreams};
+pub use health::AdminState;
+pub use upstream::{BoxError, ProxyBody, ProxyError, ServerStatus, UnknownServer, Upstreams};

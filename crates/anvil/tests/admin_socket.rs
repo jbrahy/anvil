@@ -777,9 +777,12 @@ fn show_server_lists_every_server() {
     assert_eq!(
         r["servers"],
         json!([
-            { "upstream": "app", "address": "127.0.0.1:9", "state": "up" },
-            { "upstream": "app", "address": "127.0.0.1:10", "state": "up" },
-            { "upstream": "other", "address": "127.0.0.1:11", "state": "up" },
+            { "upstream": "app", "address": "127.0.0.1:9", "state": "up",
+              "admin_state": "up", "open_connections": 0 },
+            { "upstream": "app", "address": "127.0.0.1:10", "state": "up",
+              "admin_state": "up", "open_connections": 0 },
+            { "upstream": "other", "address": "127.0.0.1:11", "state": "up",
+              "admin_state": "up", "open_connections": 0 },
         ])
     );
 }
@@ -1275,12 +1278,12 @@ fn admin_command_prints_response_and_exits_by_ok() {
         &["admin", "drain", "--name", "x", "--socket", socket][..],
         &["admin", "drain", "--socket", socket, "--name=x"],
         &["admin", &eq, "drain", "--name", "x"],
-        &["admin", "drain", &eq],
+        &["admin", "drain", &eq, "--name", "x"],
     ] {
         let out = cli(args);
         assert_eq!(out.status.code(), Some(1));
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(r["error"], "drain is not implemented yet");
+        assert_eq!(r["error"], "drain takes no fields");
         anvil
             .out
             .recv_timeout(WAIT)

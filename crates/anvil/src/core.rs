@@ -35,13 +35,13 @@ pub(crate) struct Shared {
     pub tables: LiveTables,
     /// The tarpit's cap and shutdown release.
     pub tarpit: Arc<crate::tarpit::Tarpit>,
+    /// Counts the connections, and cuts them when a drain's cap passes.
+    pub drain: Arc<crate::drain::Drain>,
 }
 
 /// The connections accepted on one listener address, told together to close once their
 /// in-flight requests are answered: a reload retired the listener (removed, renamed,
-/// rebound or TLS turned on or off). Process-wide drain (Task 3) can do the same to every
-/// group and wait for each with `tx.closed()` (it resolves once every connection that
-/// joined has ended).
+/// rebound or TLS turned on or off), or the process is draining.
 pub(crate) struct ConnGroup {
     /// Set when closing: every HTTP/1 response head written from then on says
     /// `Connection: close`.

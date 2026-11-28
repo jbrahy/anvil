@@ -5,6 +5,7 @@ use crate::acme_challenges::AcmeChallenges;
 use crate::admin::admin_listen;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
+use crate::drain::Stopped;
 use crate::runtime::{AcmeControl, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
 use anvil_config::LoadedConfig;
@@ -90,6 +91,7 @@ pub async fn serve(
         limits: conn_limits,
         tables: reload.tables(),
         tarpit: reload.tarpit(),
+        drain: reload.drain(),
     });
     // Set by `prepare`; a caller that built its own listeners gives them by example.
     let wiring = reload.wiring().unwrap_or_else(|| Wiring {
@@ -136,15 +138,15 @@ impl Drop for Serving {
     }
 }
 
-/// The accept loops `serve` runs, one per bound address: a reload adds and removes them.
-/// Tasks 3 and 4 (drain, upgrade) reach the listeners through here: `close` stops every
-/// one, and each `Running` holds the only long-lived handle on its socket besides its
-/// loop's, so stopping a loop and dropping its entry closes the socket.
+/// The accept loops `serve` runs, one per bound address: a reload adds and removes them,
+/// and a drain removes them all. Each `Running` holds the only long-lived handle on its
+/// socket besides its loop's, so stopping a loop and dropping its entry closes the
+/// socket.
 pub(crate) struct ListenerSupervisor {
     shared: Arc<Shared>,
     gate: Gate,
     wiring: Wiring,
-    /// `None` once `serve` has ended: nothing more is started.
+    /// `None` once `serve` has ended or a drain began: nothing more is started.
     loops: Mutex<Option<Vec<Running>>>,
 }
 
@@ -169,8 +171,8 @@ pub(crate) struct Staged {
     /// `(name, bind)` of the loops to stop.
     removals: Vec<(String, String)>,
     additions: Vec<Addition>,
-    /// The loops `retire` stopped, by `(name, bind)`, each with its `done`.
-    stopped: Vec<((String, String), watch::Receiver<()>)>,
+    /// The loops `retire` stopped.
+    stopped: Stopped,
 }
 
 struct Addition {
@@ -364,19 +366,23 @@ impl ListenerSupervisor {
             let http01 = self.wiring.http01.clone();
             self.start(a.name, a.bind, a.socket, a.tls, http01, after);
         }
-        async move {
-            for (key, mut done) in stopped {
-                let ended = async { while done.changed().await.is_ok() {} };
-                if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
-                    eprintln!(
-                        "anvil: listener {:?} on {} did not stop within {}s",
-                        key.0,
-                        key.1,
-                        STOP_WAIT.as_secs()
-                    );
-                }
-            }
-        }
+        wait_closed(stopped)
+    }
+
+    /// Stops every loop for a drain and starts none after: each socket closes, and the
+    /// connections are told to close once their in-flight requests are answered, served
+    /// by `keep` (the running snapshot) should a later one lack their listener.
+    pub(crate) fn drain(&self, keep: &Arc<crate::runtime::Runtime>) -> Stopped {
+        let running = self.loops.lock().unwrap_or_else(|p| p.into_inner()).take();
+        running
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                r.conns.close_after_in_flight(Some(keep.clone()));
+                // Dropping the rest of the entry stops the loop.
+                (((*r.name).to_string(), r.bind), r.done)
+            })
+            .collect()
     }
 
     /// Stops every loop (`serve` ended) and starts none after.
@@ -384,6 +390,21 @@ impl ListenerSupervisor {
         let running = self.loops.lock().unwrap_or_else(|p| p.into_inner()).take();
         for r in running.into_iter().flatten() {
             r.task.abort();
+        }
+    }
+}
+
+/// Waits (bounded) until the stopped loops have closed their sockets.
+pub(crate) async fn wait_closed(stopped: Stopped) {
+    for (key, mut done) in stopped {
+        let ended = async { while done.changed().await.is_ok() {} };
+        if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
+            eprintln!(
+                "anvil: listener {:?} on {} did not stop within {}s",
+                key.0,
+                key.1,
+                STOP_WAIT.as_secs()
+            );
         }
     }
 }
@@ -513,30 +534,44 @@ async fn accept_loop(
         let tls = tls.clone();
         let http01 = http01.clone();
         let member = signals.conns.join();
+        let mut live = shared.drain.join();
         spawn_conn(async move {
             let _permit = permit;
             let _slot = slot;
             let ip = peer.ip();
-            let Some(config) = tls else {
-                handle_conn(shared, name, stream, ip, Transport::Plain(http01), member).await;
-                return;
+            let served = async move {
+                let Some(config) = tls else {
+                    handle_conn(shared, name, stream, ip, Transport::Plain(http01), member).await;
+                    return;
+                };
+                let mut member = member;
+                // A connection still in its handshake holds no request: closing ends it.
+                let shaken = tokio::select! {
+                    biased;
+                    shaken = handshake(&config, stream, shared.limits.header_timeout) => shaken,
+                    () = member.wait_closing() => None,
+                };
+                let Some((stream, names, alpn)) = shaken else {
+                    return;
+                };
+                // A TLS-ALPN-01 validation ends with the handshake: no HTTP follows.
+                if alpn.as_deref() == Some(anvil_tls::ACME_TLS_ALPN) {
+                    let mut stream = stream;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                if alpn.as_deref() == Some(b"h2".as_slice()) {
+                    crate::h2::serve(shared, name, stream, ip, names, member).await;
+                    return;
+                }
+                handle_conn(shared, name, stream, ip, Transport::Tls(names), member).await;
             };
-            let Some((stream, names, alpn)) =
-                handshake(&config, stream, shared.limits.header_timeout).await
-            else {
-                return;
-            };
-            // A TLS-ALPN-01 validation ends with the handshake: no HTTP follows.
-            if alpn.as_deref() == Some(anvil_tls::ACME_TLS_ALPN) {
-                let mut stream = stream;
-                let _ = stream.shutdown().await;
-                return;
+            // A drain whose cap passed drops the connection wherever it is.
+            tokio::select! {
+                biased;
+                () = live.cut() => {}
+                () = served => {}
             }
-            if alpn.as_deref() == Some(b"h2".as_slice()) {
-                crate::h2::serve(shared, name, stream, ip, names, member).await;
-                return;
-            }
-            handle_conn(shared, name, stream, ip, Transport::Tls(names), member).await;
         });
     }
 }
@@ -574,10 +609,12 @@ async fn handshake(
 }
 
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
-/// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]` (or
-/// `[acme] store`). On Unix, SIGHUP reloads the config file and the certificate store; the
-/// outcome goes to stderr. With `[global] admin_socket`, serves the admin API there; a
-/// socket that cannot be created stops the start.
+/// SIGTERM, then drains (`ReloadHandle::graceful_drain`, up to `[global.limits]
+/// drain_cap`; a second signal ends the drain early) and shuts down. TLS listeners share
+/// one certificate store read from the config's `[tls]` (or `[acme] store`). On Unix,
+/// SIGHUP reloads the config file and the certificate store; the outcome goes to stderr.
+/// With `[global] admin_socket`, serves the admin API there; a socket that cannot be
+/// created stops the start.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     // Installed first, so a SIGHUP never takes its default action (exit) once serving.
     let hangups = hangups()?;
@@ -606,28 +643,57 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         }
         None => None,
     };
+    // Installed before the listeners are announced, and kept: a signal is never missed.
+    let mut stop = StopSignals::new()?;
     // Announced once the certificates have loaded, so the store's warnings come first.
     for (name, addr) in bound {
         eprintln!("anvil: listener {name:?} on {addr}");
     }
     let reloads = reload_signals(reload.clone(), hangups);
-    let acme = reload.clone();
+    let handle = reload.clone();
     let admin = async {
         match admin {
             Some(server) => server.await,
             None => std::future::pending().await,
         }
     };
-    let result = tokio::select! {
-        r = serve(reload, listeners, log.clone()) => r,
-        r = shutdown_signal() => r,
-        r = reloads => r,
-        r = admin => r,
+    let serving = {
+        let log = log.clone();
+        async move {
+            tokio::select! {
+                r = serve(reload, listeners, log) => r,
+                r = reloads => r,
+                r = admin => r,
+            }
+        }
     };
+    tokio::pin!(serving);
+    let mut ended = None;
+    tokio::select! {
+        r = &mut serving => ended = Some(r),
+        () = stop.recv() => {}
+    }
+    // The drain. The admin socket and SIGHUP (which is refused) are still answered.
+    {
+        let drain = handle.graceful_drain(loaded.config.global.limits.drain_cap.0);
+        tokio::pin!(drain);
+        let mut cut = false;
+        loop {
+            tokio::select! {
+                () = &mut drain => break,
+                () = stop.recv(), if !cut => {
+                    cut = true;
+                    handle.cut_drain();
+                }
+                r = &mut serving, if ended.is_none() => ended = Some(r),
+            }
+        }
+    }
+    let result = ended.unwrap_or(Ok(()));
     // Held tarpit requests answer now, before anything else shuts down.
-    acme.shutdown_tarpits().await;
+    handle.shutdown_tarpits().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
-    acme.shutdown_acme().await;
+    handle.shutdown_acme().await;
     // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
     // stdout may be stuck.
     let drained = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
@@ -864,18 +930,43 @@ fn cert_resolver(
     Ok(Arc::new(anvil_tls::SniResolver::new(&store)))
 }
 
-/// Ctrl-C, or SIGTERM on Unix.
+/// Ctrl-C (SIGINT), or SIGTERM on Unix.
 #[cfg(unix)]
-async fn shutdown_signal() -> io::Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        r = tokio::signal::ctrl_c() => r,
-        _ = term.recv() => Ok(()),
+struct StopSignals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn new() -> io::Result<StopSignals> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(StopSignals {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// The next signal. Cancel-safe: one that arrives between calls is kept.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
     }
 }
 
 /// Ctrl-C.
 #[cfg(not(unix))]
-async fn shutdown_signal() -> io::Result<()> {
-    tokio::signal::ctrl_c().await
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn new() -> io::Result<StopSignals> {
+        Ok(StopSignals)
+    }
+
+    async fn recv(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

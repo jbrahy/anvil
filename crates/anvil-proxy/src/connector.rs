@@ -8,7 +8,7 @@
 //! chose, so each server has its own pool entries: a down server is simply not chosen and
 //! the pooled connections of the others are untouched. Round-robin is per request.
 
-use crate::health::ServerState;
+use crate::health::{Open, ServerState};
 use crate::upstream::{BoxError, ProxyError};
 use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
@@ -161,7 +161,8 @@ impl Service<Uri> for UpstreamConnector {
                 }
                 _ => Stream::Plain(tcp),
             };
-            Ok(Conn(TokioIo::new(stream), permit))
+            let open = Open::new(&server.operator);
+            Ok(Conn(TokioIo::new(stream), permit, open))
         })
     }
 }
@@ -211,8 +212,13 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// The permit is held for the life of the connection and released when it drops.
-pub(crate) struct Conn(TokioIo<Stream>, #[allow(dead_code)] OwnedSemaphorePermit);
+/// The permit and the server's open count are held for the life of the connection and
+/// released when it drops.
+pub(crate) struct Conn(
+    TokioIo<Stream>,
+    #[allow(dead_code)] OwnedSemaphorePermit,
+    #[allow(dead_code)] Open,
+);
 
 impl Read for Conn {
     fn poll_read(

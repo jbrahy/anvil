@@ -260,6 +260,8 @@ struct StreamLog {
     _open: OpenGuard,
     /// The tarpit permit, dropped after this entry is logged (field drops follow `drop`).
     tarpit: Option<crate::tarpit::Guard>,
+    /// A drain waits for this line: the stream runs in its own task.
+    _drain: tokio::sync::watch::Receiver<bool>,
 }
 
 impl StreamLog {
@@ -286,6 +288,7 @@ impl StreamLog {
             responded: false,
             _open: ctx.open.enter(),
             tarpit: None,
+            _drain: ctx.shared.drain.hold(),
         }
     }
 

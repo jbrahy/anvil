@@ -9,6 +9,7 @@ mod acme_challenges;
 mod admin;
 mod core;
 mod dispatch;
+mod drain;
 mod h2;
 mod payment;
 mod runtime;

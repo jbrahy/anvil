@@ -25,7 +25,7 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM.
+    /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM, then drain.
     Run { config: PathBuf },
     /// Send one command to a running anvil's admin socket and print the response.
     /// Exits 0 when the response says ok, else 1.

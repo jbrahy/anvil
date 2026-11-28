@@ -77,10 +77,15 @@ impl Tarpit {
         (how, Some(guard))
     }
 
+    /// Ends every hold now, and later ones do not start.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+
     /// Ends every hold now, then waits at most `wait` for them to finish answering and
     /// logging (all guards dropped, so all permits back).
     pub async fn release_all(&self, wait: Duration) {
-        self.release.send_replace(true);
+        self.release();
         // `max` is at most 100,000, so it fits `u32`.
         let all = u32::try_from(self.max).unwrap_or(u32::MAX);
         let _ = tokio::time::timeout(wait, self.permits.acquire_many(all)).await;

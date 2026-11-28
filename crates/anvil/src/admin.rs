@@ -15,6 +15,7 @@ use crate::runtime::{DataKind, MapError, ReloadHandle};
 use crate::server::spawn_conn;
 use anvil_acme::scheduler::Activity;
 use anvil_policy::DataFile;
+use anvil_proxy::{AdminState, UnknownServer};
 use anvil_stick::TableStats;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, renameat};
@@ -368,8 +369,8 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "reload" => reload(context, request).await,
         "reload-map" => reload_map(context, request).await,
         "renew-cert" => renew_cert(context, request).await,
-        "set-server" => not_yet(context, "set-server"),
-        "drain" => not_yet(context, "drain"),
+        "set-server" => set_server(context, request),
+        "drain" => drain(context, request).await,
         "upgrade-handoff" => not_yet(context, "upgrade-handoff"),
         _ => AdminResponse::failure("unknown command"),
     }
@@ -472,6 +473,63 @@ async fn renew_cert(context: &Context, request: &AdminRequest) -> AdminResponse 
     response
 }
 
+/// `set-server` with `upstream`, `addr` (the server as written in the config) and
+/// `state` (`up`, `down` or `drain`). Takes effect from the next request.
+fn set_server(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let field = |name| match request.fields.get(name) {
+        Some(Value::String(v)) => Some(v.as_str()),
+        _ => None,
+    };
+    let response = match (field("upstream"), field("addr"), field("state")) {
+        (Some(upstream), Some(addr), Some(state)) if request.fields.len() == 3 => {
+            let state = [AdminState::Up, AdminState::Down, AdminState::Drain]
+                .into_iter()
+                .find(|s| admin_state_name(*s) == state);
+            match state {
+                None => AdminResponse::failure("state must be up, down or drain"),
+                Some(state) => {
+                    let runtime = context.handle.runtime().load_full();
+                    match runtime.upstreams.set_admin_state(upstream, addr, state) {
+                        Ok(()) => AdminResponse::success(&serde_json::json!({})),
+                        Err(UnknownServer::Upstream) => AdminResponse::failure("unknown upstream"),
+                        Err(UnknownServer::Address) => AdminResponse::failure("unknown server"),
+                    }
+                }
+            }
+        }
+        _ => AdminResponse::failure("set-server takes three fields: upstream, addr and state"),
+    };
+    context.log.admin("set-server", response.ok);
+    response
+}
+
+fn admin_state_name(state: AdminState) -> &'static str {
+    match state {
+        AdminState::Up => "up",
+        AdminState::Down => "down",
+        AdminState::Drain => "drain",
+    }
+}
+
+/// `drain`: starts the process drain and answers once the listening sockets are closed.
+/// The drain then runs on its own for up to `drain_cap`; `show-config` says when it has
+/// ended. The process and this socket stay.
+async fn drain(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let response = if request.fields.is_empty() {
+        let handle = context.handle.clone();
+        if handle.begin_drain() {
+            let cap = handle.limits().drain_cap.0;
+            spawn_conn(async move { handle.graceful_drain(cap).await });
+        }
+        context.handle.listeners_closed().await;
+        AdminResponse::success(&serde_json::json!({}))
+    } else {
+        AdminResponse::failure("drain takes no fields")
+    };
+    context.log.admin("drain", response.ok);
+    response
+}
+
 /// A state-changing command that has no body yet. Logged like any other: the command's
 /// name and the outcome, never an argument.
 fn not_yet(context: &Context, command: &'static str) -> AdminResponse {
@@ -492,6 +550,10 @@ struct ConfigReport {
     lists: usize,
     list_entries: usize,
     policy_hash: String,
+    /// `serving`, `draining` or `drained`.
+    drain: &'static str,
+    /// Client connections open now.
+    client_connections: usize,
 }
 
 fn show_config(handle: &ReloadHandle) -> AdminResponse {
@@ -508,6 +570,8 @@ fn show_config(handle: &ReloadHandle) -> AdminResponse {
         lists: s.lists,
         list_entries: s.list_entries,
         policy_hash: runtime.policy.digest().to_owned(),
+        drain: handle.drain().phase(),
+        client_connections: handle.drain().connections(),
     })
 }
 
@@ -547,7 +611,12 @@ fn show_maps(handle: &ReloadHandle) -> AdminResponse {
 struct ServerReport<'a> {
     upstream: &'a str,
     address: &'a str,
+    /// Health: `up` or `down`.
     state: &'static str,
+    /// `set-server`'s: `up`, `down` or `drain`. New requests need both `up`.
+    admin_state: &'static str,
+    /// Connections open to the server, pooled idle ones included.
+    open_connections: usize,
 }
 
 #[derive(Serialize)]
@@ -560,10 +629,12 @@ fn show_server(handle: &ReloadHandle) -> AdminResponse {
     let servers = runtime
         .upstreams
         .servers()
-        .map(|(upstream, address, up)| ServerReport {
-            upstream,
-            address,
-            state: if up { "up" } else { "down" },
+        .map(|s| ServerReport {
+            upstream: s.upstream,
+            address: s.address,
+            state: if s.healthy { "up" } else { "down" },
+            admin_state: admin_state_name(s.admin),
+            open_connections: s.open_connections,
         })
         .collect();
     AdminResponse::success(&ServersReport { servers })

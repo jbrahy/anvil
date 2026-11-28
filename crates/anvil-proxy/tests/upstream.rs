@@ -1,7 +1,7 @@
 use anvil_config::Duration;
 use anvil_config::schema::Upstream;
 use anvil_policy::Host;
-use anvil_proxy::{ProxyBody, ProxyError, Upstreams, check_upstream_response};
+use anvil_proxy::{AdminState, ProxyBody, ProxyError, Upstreams, check_upstream_response};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request};
 use http_body_util::{BodyExt, Full};
@@ -209,6 +209,27 @@ async fn round_robin_is_per_request() {
     }
     assert_eq!(l1.lock().unwrap().len(), 3);
     assert_eq!(l2.lock().unwrap().len(), 3);
+}
+
+/// Regression caught: each `Upstreams` generation keeps its own admin state, so a
+/// request still served by the snapshot before a reload (a retired listener's connection)
+/// reaches a server the operator has since drained.
+#[tokio::test]
+async fn admin_state_is_shared_between_generations() {
+    let (a, seen) = fake(StdDuration::ZERO, vec![]).await;
+    let config = cfg(vec![a.clone()], 1000, 5000);
+    let old = Upstreams::from_config(&config);
+    let new = Upstreams::replacing(&config, Some(&old));
+    new.set_admin_state("u", &a, AdminState::Drain).unwrap();
+    let err = old
+        .send("u", &host(), req(Method::GET, "/", &[], ""))
+        .await
+        .err();
+    assert_eq!(err, Some(ProxyError::NoServer));
+    assert_eq!(seen.lock().unwrap().len(), 0);
+    // Built without a predecessor, a server starts up.
+    let fresh = Upstreams::from_config(&config);
+    assert!(fresh.servers().all(|s| s.admin == AdminState::Up));
 }
 
 #[tokio::test]

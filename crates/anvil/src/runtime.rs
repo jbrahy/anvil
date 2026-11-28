@@ -3,7 +3,8 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
-use crate::server::{ListenerSupervisor, Wiring};
+use crate::drain::Drain;
+use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
@@ -42,9 +43,11 @@ impl Runtime {
     /// then the upstream clients, and starts their health checks (needs a tokio runtime).
     /// `roots` overrides the system trust roots for the facilitator; `permits` is the
     /// process's facilitator in-flight cap, shared by every snapshot. Nothing starts when
-    /// the facilitator cannot be built.
+    /// the facilitator cannot be built. Servers that `previous` also has keep their
+    /// admin state.
     fn new(
         policy: Policy,
+        previous: Option<&Upstreams>,
         roots: Option<&RootCertStore>,
         permits: &Arc<Semaphore>,
     ) -> Result<Runtime, String> {
@@ -54,7 +57,7 @@ impl Runtime {
                 facilitator(x, roots)?.with_permits(permits.clone()),
             )),
         };
-        let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
+        let upstreams = Arc::new(Upstreams::replacing(policy.upstreams(), previous));
         let body_gap = policy
             .upstreams()
             .iter()
@@ -396,6 +399,8 @@ struct Inner {
     tables: crate::stick::LiveTables,
     /// The tarpit's cap and shutdown release, built once at startup.
     tarpit: Arc<crate::tarpit::Tarpit>,
+    /// The process drain: whether it began, and the connections it waits for.
+    drain: Arc<Drain>,
     /// The clock every table counts with.
     clock: Arc<dyn anvil_stick::Clock>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
@@ -411,6 +416,13 @@ struct Inner {
 
 /// How long shutdown waits for released tarpit holds to answer.
 const TARPIT_RELEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a drain waits for the connections it cut to be gone.
+const CUT_WAIT: Duration = Duration::from_secs(1);
+
+/// Why a reload is refused once a drain began.
+const DRAINING: &str = "anvil is draining, which is one-way: a reload is refused (restart anvil \
+                        to serve again)";
 
 /// Reloads the config file given at startup and the certificate store.
 #[derive(Clone)]
@@ -454,7 +466,12 @@ impl ReloadHandle {
         let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
         let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
-        let runtime = Runtime::new(policy, facilitator_roots.as_ref(), &facilitator_permits)?;
+        let runtime = Runtime::new(
+            policy,
+            None,
+            facilitator_roots.as_ref(),
+            &facilitator_permits,
+        )?;
         let certs = loaded
             .config
             .cert_store()
@@ -475,6 +492,7 @@ impl ReloadHandle {
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 tables: Arc::new(ArcSwap::from_pointee(tables)),
                 tarpit: Arc::new(crate::tarpit::Tarpit::new(max_tarpit)),
+                drain: Drain::new(),
                 clock,
                 resolver,
                 facilitator_roots,
@@ -494,6 +512,68 @@ impl ReloadHandle {
 
     pub(crate) fn tarpit(&self) -> Arc<crate::tarpit::Tarpit> {
         self.inner.tarpit.clone()
+    }
+
+    pub(crate) fn drain(&self) -> Arc<Drain> {
+        self.inner.drain.clone()
+    }
+
+    /// Drains the process, and returns once nothing is left or `cap` has passed. Every
+    /// listening socket closes (new connects are refused), held tarpit requests answer,
+    /// and each connection closes once its in-flight requests are answered (HTTP/1
+    /// `Connection: close`, HTTP/2 GOAWAY; idle ones at once). What is left after `cap`
+    /// is cut, waiting at most a second more. One-way: every later reload is refused. The
+    /// process, the admin socket, ACME and the access log are left running. Safe to call
+    /// again, or from several places at once: all see the same drain, and the earliest
+    /// cap cuts it.
+    pub async fn graceful_drain(&self, cap: Duration) {
+        self.begin_drain();
+        let drain = &self.inner.drain;
+        let gone = async {
+            self.listeners_closed().await;
+            drain.all_gone().await;
+        };
+        if tokio::time::timeout(cap, gone).await.is_err() {
+            let left = drain.connections();
+            drain.cut();
+            let _ = tokio::time::timeout(CUT_WAIT, drain.all_gone()).await;
+            // From its own thread: a stuck stderr never holds up a shutdown.
+            std::thread::spawn(move || {
+                eprintln!("anvil: drain cap reached, closed the {left} connections left");
+            });
+        }
+        drain.end();
+    }
+
+    /// Ends a drain now (starting it if none has): every connection left is cut.
+    pub fn cut_drain(&self) {
+        self.begin_drain();
+        self.inner.drain.cut();
+    }
+
+    /// The first step of a drain, without waiting for anything. True when this call
+    /// started it.
+    pub(crate) fn begin_drain(&self) -> bool {
+        let mut gate = self.inner.drain.gate();
+        if gate.is_some() {
+            return false;
+        }
+        let supervisor = self
+            .inner
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        let running = self.inner.runtime.load_full();
+        *gate = Some(supervisor.map(|s| s.drain(&running)).unwrap_or_default());
+        self.inner.tarpit.release();
+        true
+    }
+
+    /// Waits (bounded) until the sockets a drain closes are closed.
+    pub(crate) async fn listeners_closed(&self) {
+        let stopped = self.inner.drain.gate().clone();
+        wait_closed(stopped.unwrap_or_default()).await;
     }
 
     /// Starts shutdown for the tarpit: every held request answers at once, and this waits
@@ -745,8 +825,9 @@ impl ReloadHandle {
     /// and the removed ones closed (their connections finish on their own). Returns once
     /// the removed listening sockets are closed. Certificate directories other than the
     /// default that fail to load are skipped with a warning on stderr, as at startup, and
-    /// listed in the outcome. Runs in its own task: a caller that goes away (an admin
-    /// client that disconnects) does not stop it part way. One reload at a time.
+    /// listed in the outcome. Refused once a drain began. Runs in its own task: a caller
+    /// that goes away (an admin client that disconnects) does not stop it part way. One
+    /// reload at a time.
     pub async fn reload(&self) -> Result<ReloadOutcome, Vec<String>> {
         let me = self.clone();
         tokio::spawn(async move { me.reload_now().await })
@@ -756,14 +837,21 @@ impl ReloadHandle {
 
     async fn reload_now(&self) -> Result<ReloadOutcome, Vec<String>> {
         let _one = self.inner.lock.lock().await;
+        let refused = || vec![DRAINING.to_string()];
+        if self.inner.drain.gate().is_some() {
+            return Err(refused());
+        }
         let inner = self.inner.clone();
         // Off the async workers: file reads, compiling, and the upstream and facilitator
         // clients' trust roots. The new runtime (and its health checks) exists only once
         // nothing failed.
         let (next, runtime) = tokio::task::spawn_blocking(move || {
             let (next, policy) = inner.prepare()?;
+            // The running one cannot change meanwhile: this holds the reload lock.
+            let running = inner.runtime.load_full();
             let runtime = Runtime::new(
                 policy,
+                Some(&running.upstreams),
                 inner.facilitator_roots.as_ref(),
                 &inner.facilitator_permits,
             )
@@ -780,63 +868,71 @@ impl ReloadHandle {
             listeners,
             diagnostics,
         } = next;
-        let changes = listener_changes(&self.listener_keys(), &listeners);
-        // Every new address is bound before anything is committed, and there is no await
-        // from here to the end of the commit, so nothing stops it half way.
-        let supervisor = self
-            .inner
-            .supervisor
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .upgrade();
-        let mut staged = match &supervisor {
-            Some(s) => Some(s.stage(&changes)?),
-            None if changes.is_empty() => None,
-            None => {
-                return Err(vec![
-                    "listeners changed, but no listener is being served to change".to_string(),
-                ]);
+        let (outcome, closed) = {
+            let changes = listener_changes(&self.listener_keys(), &listeners);
+            // Every new address is bound before anything is committed, and there is no await
+            // from here to the end of the commit, so nothing stops it half way. The drain's
+            // gate is held throughout: a drain starts before this (refused here) or after.
+            let gate = self.inner.drain.gate();
+            if gate.is_some() {
+                return Err(refused());
             }
+            let supervisor = self
+                .inner
+                .supervisor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade();
+            let mut staged = match &supervisor {
+                Some(s) => Some(s.stage(&changes)?),
+                None if changes.is_empty() => None,
+                None => {
+                    return Err(vec![
+                        "listeners changed, but no listener is being served to change".to_string(),
+                    ]);
+                }
+            };
+            // Nothing fallible is left. The retired listeners first: they stop accepting, and
+            // their connections keep the running snapshot for what they still serve, so no
+            // request on them is ever evaluated without its listener.
+            let old_runtime = self.inner.runtime.load_full();
+            if let (Some(s), Some(staged)) = (&supervisor, staged.as_mut()) {
+                s.retire(staged, &old_runtime);
+            }
+            if let (Some(resolver), Some(store)) = (&self.inner.resolver, store) {
+                resolver.swap(store);
+            }
+            *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
+            if let Some(acme) = self.inner.acme.get() {
+                acme.set_plan(acme_plan(&runtime.policy));
+                acme.set_dns(dns);
+            }
+            // The tables first: a request that loads the new config then finds its tables.
+            let tables = crate::stick::rebuild(
+                &self.inner.tables.load(),
+                old_runtime.policy.stick_tables(),
+                runtime.policy.stick_tables(),
+                &self.inner.clock,
+            );
+            self.inner.tables.store(Arc::new(tables));
+            self.inner.runtime.store(runtime);
+            *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
+            *self
+                .inner
+                .listeners
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = listeners;
+            let closed = match (&supervisor, staged) {
+                (Some(s), Some(staged)) => Some(s.commit(staged)),
+                _ => None,
+            };
+            let outcome = ReloadOutcome {
+                diagnostics,
+                listener_changes: changes,
+            };
+            *self.inner.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
+            (outcome, closed)
         };
-        // Nothing fallible is left. The retired listeners first: they stop accepting, and
-        // their connections keep the running snapshot for what they still serve, so no
-        // request on them is ever evaluated without its listener.
-        let old_runtime = self.inner.runtime.load_full();
-        if let (Some(s), Some(staged)) = (&supervisor, staged.as_mut()) {
-            s.retire(staged, &old_runtime);
-        }
-        if let (Some(resolver), Some(store)) = (&self.inner.resolver, store) {
-            resolver.swap(store);
-        }
-        *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
-        if let Some(acme) = self.inner.acme.get() {
-            acme.set_plan(acme_plan(&runtime.policy));
-            acme.set_dns(dns);
-        }
-        // The tables first: a request that loads the new config then finds its tables.
-        let tables = crate::stick::rebuild(
-            &self.inner.tables.load(),
-            old_runtime.policy.stick_tables(),
-            runtime.policy.stick_tables(),
-            &self.inner.clock,
-        );
-        self.inner.tables.store(Arc::new(tables));
-        self.inner.runtime.store(runtime);
-        *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
-        *self
-            .inner
-            .listeners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = listeners;
-        let closed = match (&supervisor, staged) {
-            (Some(s), Some(staged)) => Some(s.commit(staged)),
-            _ => None,
-        };
-        let outcome = ReloadOutcome {
-            diagnostics,
-            listener_changes: changes,
-        };
-        *self.inner.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
         // Committed. This only holds the answer (and the lock, so the next reload can bind
         // these addresses again) until the removed sockets are closed.
         if let Some(closed) = closed {
@@ -866,6 +962,11 @@ impl ReloadHandle {
 
     /// The accept loops `serve` runs, for reloads to add and remove listeners on.
     pub(crate) fn attach_listeners(&self, supervisor: &Arc<ListenerSupervisor>) {
+        let mut gate = self.inner.drain.gate();
+        if let Some(stopped) = gate.as_mut() {
+            // A drain began before `serve` ran: nothing is accepted.
+            stopped.extend(supervisor.drain(&self.inner.runtime.load_full()));
+        }
         *self
             .inner
             .supervisor

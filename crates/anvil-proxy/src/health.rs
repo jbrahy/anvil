@@ -8,7 +8,7 @@ use anvil_config::schema::{ExpectStatus, HealthCheck};
 use rustls::pki_types::ServerName;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -21,9 +21,63 @@ pub(crate) const PASSIVE_FAILS: u32 = 3;
 /// How long a passively downed server stays down when the upstream has no active check.
 pub(crate) const PASSIVE_DOWN: Duration = Duration::from_secs(10);
 
-/// One server and whether it takes traffic. Servers start up.
+/// What the operator set a server to. A server takes new requests only while this is
+/// `Up` and its health is up; requests already sent to it are never cut by it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AdminState {
+    #[default]
+    Up,
+    Down,
+    Drain,
+}
+
+/// What belongs to a server's identity, its (upstream name, address), and not to one
+/// config snapshot: every `Upstreams` that holds the server shares it.
+#[derive(Default)]
+pub(crate) struct Operator {
+    state: AtomicU8,
+    /// Connections open to the server, pooled idle ones included.
+    open: AtomicUsize,
+}
+
+impl Operator {
+    pub(crate) fn state(&self) -> AdminState {
+        match self.state.load(Ordering::SeqCst) {
+            0 => AdminState::Up,
+            1 => AdminState::Down,
+            _ => AdminState::Drain,
+        }
+    }
+
+    pub(crate) fn set(&self, state: AdminState) {
+        self.state.store(state as u8, Ordering::SeqCst);
+    }
+
+    pub(crate) fn open(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+}
+
+/// Counts one open connection to a server until dropped.
+pub(crate) struct Open(Arc<Operator>);
+
+impl Open {
+    pub(crate) fn new(operator: &Arc<Operator>) -> Open {
+        operator.open.fetch_add(1, Ordering::Relaxed);
+        Open(operator.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One server and whether it is healthy. Servers start up.
 pub(crate) struct ServerState {
     pub(crate) addr: String,
+    pub(crate) operator: Arc<Operator>,
     up: AtomicBool,
     /// Consecutive failed connects, reset by a successful one.
     connect_failures: AtomicU32,
@@ -38,6 +92,7 @@ impl ServerState {
     pub(crate) fn new(addr: String, has_check: bool) -> ServerState {
         ServerState {
             addr,
+            operator: Arc::default(),
             up: AtomicBool::new(true),
             connect_failures: AtomicU32::new(0),
             passive_expiry: !has_check,
@@ -53,6 +108,12 @@ impl ServerState {
         }
         let until = self.down_until_ms.load(Ordering::Acquire);
         self.passive_expiry && until != 0 && self.now_ms() >= until
+    }
+
+    /// Whether the server may be chosen for a new request: set up by the operator and
+    /// healthy.
+    pub(crate) fn takes_new_requests(&self) -> bool {
+        self.operator.state() == AdminState::Up && self.is_up()
     }
 
     pub(crate) fn is_up(&self) -> bool {
