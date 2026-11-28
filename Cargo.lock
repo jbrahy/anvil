@@ -88,6 +88,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "nix",
  "predicates",
  "rcgen",
  "rustls",

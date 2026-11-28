@@ -3,7 +3,8 @@
 
 use anvil_config::LoadedConfig;
 use anvil_config::schema::Global;
-use std::fmt::Write;
+use aws_lc_rs::digest::{Context, SHA256};
+use std::fmt::{self, Write};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -71,13 +72,46 @@ fn socket_problem(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// A SHA-256 fed as text.
+struct Sha(Context);
+
+impl Write for Sha {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// SHA-256 (hex) of the loaded config and every map and list entry. It identifies what is
 /// running, for one anvil version; it covers no certificate or credential file.
 pub(crate) fn digest(loaded: &LoadedConfig) -> String {
-    let text = format!("{:?}\n{:?}", loaded.config, loaded.data);
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let mut sha = Sha(Context::new(&SHA256));
+    // Hashed as it is written: the text of every map and list is never held at once.
+    // Writing to the hash cannot fail.
+    let _ = write!(sha, "{:?}\n{:?}", loaded.config, loaded.data);
+    let hash = sha.0.finish();
     hash.as_ref().iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression caught: the hash fed piece by piece leaves part of the text out.
+    #[test]
+    fn digest_covers_the_whole_text() {
+        let src = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n";
+        let loaded = LoadedConfig {
+            config: anvil_config::parse_str(src, Path::new("t.toml")).unwrap(),
+            config_path: PathBuf::from("t.toml"),
+            data: Default::default(),
+        };
+        let text = format!("{:?}\n{:?}", loaded.config, loaded.data);
+        let whole = aws_lc_rs::digest::digest(&SHA256, text.as_bytes());
+        let whole: String = whole.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest(&loaded), whole);
+    }
 }

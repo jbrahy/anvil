@@ -274,6 +274,9 @@ fn admin_socket_default_permissions_owner_only() {
 
 /// Security. Regression that fails it: `admin_group` is ignored (mode stays 0600, or the
 /// socket keeps the group it inherited instead of being chowned).
+///
+/// Needs a user with a second group (`id -G` lists more than `id -g`): without one a new
+/// socket has the configured group anyway, so the test fails and does not pass blind.
 #[test]
 fn admin_socket_group_opt_in() {
     let group = id("-gn");
@@ -281,16 +284,24 @@ fn admin_socket_group_opt_in() {
     let rig = Rig::new(&format!("admin_group = \"{group}\""), LISTENER);
     // New files take the directory's group (BSD, or setgid on Linux): give the directory
     // another of this user's groups, so only an explicit chown yields the configured one.
-    let other = id("-G")
+    id("-G")
         .split_whitespace()
         .map(|g| g.parse::<u32>().unwrap())
         .filter(|&g| g != gid)
-        .find(|&g| std::os::unix::fs::chown(rig.dir.path(), None, Some(g)).is_ok());
-    if other.is_some() {
-        std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(0o2700)).unwrap();
-    } else {
-        eprintln!("no secondary group: the chown itself is not observable here");
-    }
+        .find(|&g| std::os::unix::fs::chown(rig.dir.path(), None, Some(g)).is_ok())
+        .expect(
+            "cannot test admin_group: run the tests as a user with a secondary group, \
+             otherwise a missing chown is invisible",
+        );
+    std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(0o2700)).unwrap();
+    let probe = rig.dir.path().join("probe");
+    std::fs::write(&probe, "").unwrap();
+    assert_ne!(
+        std::fs::metadata(&probe).unwrap().gid(),
+        gid,
+        "cannot test admin_group: new files do not take the directory's group here"
+    );
+    std::fs::remove_file(&probe).unwrap();
     let (_anvil, _) = rig.start();
     assert_eq!(mode(&rig.socket), 0o660);
     assert_eq!(std::fs::metadata(&rig.socket).unwrap().gid(), gid);
@@ -391,17 +402,47 @@ fn non_socket_at_admin_path_refuses_start() {
 }
 
 /// Security. Regression that fails it: the socket is created in a directory where other
-/// users can swap it for their own.
+/// users can swap it for their own, or (sticky) plant the path before anvil does.
 #[test]
 fn admin_socket_in_a_shared_writable_directory_refuses_start() {
-    for bits in [0o777, 0o770] {
+    for bits in [0o777, 0o770, 0o720, 0o702, 0o1777, 0o1770] {
         let rig = Rig::new("", LISTENER);
         std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(bits)).unwrap();
         let (success, err) = Anvil::start(&rig.config).exit();
-        assert!(!success);
-        assert!(err.contains("writable by"), "{err}");
-        assert!(std::fs::symlink_metadata(&rig.socket).is_err());
+        assert!(!success, "started in a directory of mode {bits:o}");
+        assert!(err.contains("writable by group or others"), "{err}");
+        assert_eq!(entries(rig.dir.path()), ["anvil.toml"]);
     }
+}
+
+/// Security. Regression that fails it: only the socket's own directory is checked, so
+/// whoever can write a directory above it can move it aside and put their own there.
+#[test]
+fn admin_socket_below_a_shared_writable_directory_refuses_start() {
+    let rig = Rig::new("", LISTENER);
+    let open = rig.dir.path().join("open");
+    let inner = open.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = inner.join("admin.sock");
+    let text = std::fs::read_to_string(&rig.config).unwrap();
+    std::fs::write(
+        &rig.config,
+        text.replace(rig.socket.to_str().unwrap(), socket.to_str().unwrap()),
+    )
+    .unwrap();
+    for bits in [0o777, 0o770] {
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(bits)).unwrap();
+        let (success, err) = Anvil::start(&rig.config).exit();
+        assert!(!success, "started below a directory of mode {bits:o}");
+        assert!(err.contains("open is writable by"), "{err}");
+        assert!(entries(&inner).is_empty());
+    }
+    // Sticky: others cannot move what is not theirs.
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let mut anvil = Anvil::start(&rig.config);
+    anvil.wait_err("anvil: admin socket on");
+    ok(&socket, "show-config");
 }
 
 /// Security. Regression that fails it: a reload accepts a new `admin_socket` or

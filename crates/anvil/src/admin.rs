@@ -13,12 +13,16 @@ use crate::server::spawn_conn;
 use anvil_acme::scheduler::Activity;
 use anvil_policy::DataFile;
 use anvil_stick::TableStats;
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, open, renameat};
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
+use nix::unistd::{Gid, fchownat, geteuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -27,6 +31,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
+/// The socket's name in the private directory it is made in.
+const MADE: &str = "s";
 /// Where `anvil admin` connects without `--socket`.
 pub const DEFAULT_ADMIN_SOCKET: &str = "/run/anvil/admin.sock";
 /// Most bytes of a request line, the newline excluded.
@@ -104,7 +110,9 @@ struct Context {
 /// directory and renamed into place, so it is never reachable with a looser mode. A stale
 /// socket at the path is replaced; a served one, or anything that is not a socket, is an
 /// error. The socket file is left behind on exit (another process may own the path by
-/// then). State-changing commands are logged to `log`. Needs a tokio runtime.
+/// then). The socket's directory must belong to this user or root and be writable by no
+/// one else, and nothing above it may let another user move it. State-changing commands
+/// are logged to `log`. Needs a tokio runtime.
 pub async fn admin_listen(
     socket_path: &Path,
     group: Option<&str>,
@@ -123,18 +131,13 @@ async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
         .map(anvil_policy::group_id)
         .transpose()
         .map_err(io::Error::other)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::other("has no parent directory"))?;
-    // Who can write the directory can replace the socket with their own.
-    let mode = std::fs::metadata(parent)?.permissions().mode();
-    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-        return Err(io::Error::other(format!(
-            "{} is writable by group or others and not sticky",
-            parent.display()
-        )));
-    }
+    let (Some(parent), Some(name)) = (
+        path.parent().filter(|_| path.is_absolute()),
+        path.file_name(),
+    ) else {
+        return Err(io::Error::other("is not an absolute path to a file"));
+    };
+    let directory = check_directory(parent, geteuid().as_raw())?;
     check_existing(path).await?;
     // Removed when dropped, with whatever a failure left in it.
     let private = tempfile::Builder::new()
@@ -142,16 +145,96 @@ async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
         .rand_bytes(6)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let made = private.path().join("s");
-    let listener = UnixListener::bind(&made)?;
-    if let Some(gid) = gid {
-        std::os::unix::fs::chown(&made, None, Some(gid))
-            .map_err(|e| io::Error::new(e.kind(), format!("cannot give it to the group: {e}")))?;
-    }
-    let mode = if gid.is_some() { 0o660 } else { 0o600 };
-    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&made, path)?;
+    let held = open_directory(private.path(), false)?;
+    let listener = UnixListener::bind(private.path().join(MADE))?;
+    set_access(&held, gid)?;
+    // Between the two held directories, so neither is looked up again.
+    renameat(&held, MADE, &directory, name)?;
     Ok(listener)
+}
+
+/// Why the owner of a directory (or link) with `mode` leaves someone other than `euid` and
+/// root in control of the socket. `above`: it is not the directory of the socket itself,
+/// where the sticky bit keeps others from moving entries that are not theirs. In the
+/// socket's own directory it does not: they could create the path before anvil does.
+fn others_control(owner: u32, mode: u32, euid: u32, above: bool) -> Option<&'static str> {
+    if owner != euid && owner != 0 {
+        Some("owned by another user")
+    } else if mode & 0o022 != 0 && !(above && mode & 0o1000 != 0) {
+        Some("writable by group or others")
+    } else {
+        None
+    }
+}
+
+/// Opens the socket's directory `parent`, refusing it unless only `euid` and root can
+/// change it, every directory above it, and every link on the way. POSIX modes only: ACLs
+/// are not read.
+fn check_directory(parent: &Path, euid: u32) -> io::Result<std::fs::File> {
+    let judge = |path: &Path, owner: u32, mode: u32, above: bool| match others_control(
+        owner, mode, euid, above,
+    ) {
+        Some(why) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is {why}", path.display()),
+        )),
+        None => Ok(()),
+    };
+    // The directory that is opened is the one judged, and the one renamed into.
+    let held = open_directory(parent, true)?;
+    let meta = held.metadata()?;
+    judge(parent, meta.uid(), meta.mode(), false)?;
+    // As written: whoever owns a link can point it elsewhere.
+    for path in parent.ancestors() {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            judge(path, meta.uid(), 0, true)?;
+        }
+    }
+    // As resolved: whoever controls a directory above can move this one aside.
+    for path in std::fs::canonicalize(parent)?.ancestors().skip(1) {
+        let meta = std::fs::metadata(path)?;
+        judge(path, meta.uid(), meta.mode(), true)?;
+    }
+    Ok(held)
+}
+
+/// A handle on a directory; `follow` allows `path` itself to be a link to one.
+fn open_directory(path: &Path, follow: bool) -> io::Result<std::fs::File> {
+    let mut flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    if !follow {
+        flags |= OFlag::O_NOFOLLOW;
+    }
+    Ok(open(path, flags, Mode::empty())?.into())
+}
+
+/// Gives the socket just bound in `private` its group and mode, naming it relative to that
+/// handle and never through a link.
+fn set_access(private: &std::fs::File, gid: Option<u32>) -> io::Result<()> {
+    let found = fstatat(private, MADE, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if SFlag::from_bits_truncate(found.st_mode) & SFlag::S_IFMT != SFlag::S_IFSOCK {
+        return Err(io::Error::other("what was bound is not a socket"));
+    }
+    if let Some(gid) = gid {
+        let gid = Some(Gid::from_raw(gid));
+        fchownat(private, MADE, None, gid, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| {
+            let e = io::Error::from(e);
+            io::Error::new(e.kind(), format!("cannot give it to the group: {e}"))
+        })?;
+    }
+    let mut mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    if gid.is_some() {
+        mode |= Mode::S_IRGRP | Mode::S_IWGRP;
+    }
+    match fchmodat(private, MADE, mode, FchmodatFlags::NoFollowSymlink) {
+        // Some Linux systems (no /proc, an old libc) cannot chmod without following. The
+        // entry was just seen to be a socket, in a directory only this user can change.
+        Err(e) if e == Errno::EOPNOTSUPP || e == Errno::ENOTSUP => {
+            fchmodat(private, MADE, mode, FchmodatFlags::FollowSymlink)?;
+        }
+        other => other?,
+    }
+    Ok(())
 }
 
 /// Ok when `path` is free or holds a socket nothing serves.
@@ -665,6 +748,72 @@ mod tests {
         assert_eq!(status(later, activity(false, 1), now), "error");
         assert_eq!(status(None, None, now), "error");
         assert_eq!(status(Some(now), None, now), "error");
+    }
+
+    /// Security. Regression that fails it: a socket directory owned by another user (who
+    /// could swap what anvil makes in it) is accepted.
+    #[test]
+    fn socket_directory_of_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut owner = std::fs::metadata(path).unwrap().uid();
+        if owner == 0 {
+            // Run as root: give the directory away so that it is another user's.
+            std::os::unix::fs::chown(path, Some(1), None).unwrap();
+            check_directory(path, 0).unwrap_err();
+            return;
+        }
+        check_directory(path, owner).unwrap();
+        owner += 1;
+        let error = check_directory(path, owner).unwrap_err().to_string();
+        assert!(error.contains("owned by another user"), "{error}");
+    }
+
+    /// Security. Regression that fails it: the owner or the write bits of a directory (or
+    /// of a link) on the way to the socket are not judged.
+    #[test]
+    fn who_else_controls_a_directory() {
+        const ME: u32 = 501;
+        // The socket's own directory: sticky does not excuse it.
+        assert_eq!(others_control(ME, 0o700, ME, false), None);
+        assert_eq!(others_control(0, 0o755, ME, false), None);
+        assert!(others_control(502, 0o700, ME, false).is_some());
+        for mode in [0o720, 0o702, 0o1770, 0o1777] {
+            assert!(others_control(ME, mode, ME, false).is_some(), "{mode:o}");
+        }
+        // Above it: a sticky directory keeps others from moving what is not theirs.
+        assert_eq!(others_control(0, 0o1777, ME, true), None);
+        assert_eq!(others_control(ME, 0o755, ME, true), None);
+        assert!(others_control(502, 0o755, ME, true).is_some());
+        assert!(others_control(502, 0o1777, ME, true).is_some());
+        assert!(others_control(0, 0o775, ME, true).is_some());
+        assert!(others_control(0, 0o757, ME, true).is_some());
+    }
+
+    fn private_directory(path: &Path) -> std::fs::File {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        open_directory(path, false).unwrap()
+    }
+
+    /// Security. Regression that fails it: the socket's group or mode is set through a
+    /// symlink standing where the socket was bound, changing whatever it points at.
+    #[test]
+    fn access_is_never_set_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before = std::fs::metadata(&victim).unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&victim, private.join("s")).unwrap();
+        let held = private_directory(&private);
+        for gid in [None, Some(before.gid())] {
+            set_access(&held, gid).unwrap_err();
+            let after = std::fs::metadata(&victim).unwrap();
+            assert_eq!(after.permissions().mode(), before.permissions().mode());
+            assert_eq!(after.gid(), before.gid());
+        }
     }
 
     /// Security. Regression that fails it: `Debug` of a request prints what a client sent.
