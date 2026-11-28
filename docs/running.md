@@ -609,11 +609,15 @@ and health check, and every address of the answer is tried. With `dns_ttl`:
   same value (after clamping); the others inherit it. A name is looked up with the trailing
   dot only when every server writes it.
 - Only the first address of the answer is used, in the order the system resolver returns
-  them, which also decides between IPv4 and IPv6. There is no fallback to the other
-  addresses, and a resolver that rotates the order changes the address at each refresh.
+  them, which also decides between IPv4 and IPv6 (`localhost` may give `::1` first, so a
+  server listening only on `127.0.0.1` is then not reached). There is no fallback to the
+  other addresses, and a resolver that rotates the order changes the address, and replaces
+  the server's connections, at each refresh.
 - When the address changes, new requests go over new connections to it. Idle pooled
   connections to the old address are closed at the server's next request (otherwise after
-  90s); requests and tunnels in progress finish on the old one.
+  90s, and until then they count against the upstream's `max_connections`); requests and
+  tunnels in progress finish on the old one. The server's health, passive failures
+  included, carries over to the new address.
 - A failed lookup (an error, an empty answer, or none within 5s) keeps the last address,
   logs one warning until a lookup succeeds again, and is retried every 5s. Once the last
   success is 4 times `dns_ttl` old (and lookups have failed for at least one `dns_ttl`),
@@ -657,7 +661,10 @@ and health check, and every address of the answer is tried. With `dns_ttl`:
 
 The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
 to 100000, default 1024. A reload keeps the count (by upstream name): connections still open
-from before it, tunnels included, count against the new limit. Past it a new connection fails at once with 502
+from before it, tunnels included, count against the new limit. Old idle ones count too, so
+on a tight cap a reload can cause `upstream_limit` 502s for up to 90s. The count passes
+from one running config to the next only: an upstream removed by one reload and added back
+by a later one starts at 0. Past it a new connection fails at once with 502
 (`upstream_limit`) instead of queueing. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
@@ -702,9 +709,10 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
 `anvil reload` runs the same reload and returns the result to the caller (see
 [Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 
-- **Swapped:** sites, rules, maps and lists, upstreams (with fresh health state: the old
-  health checks stop and new ones start, servers start up; `set-server` states and
-  [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
+- **Swapped:** sites, rules, maps and lists, [handlers](#handlers-and-click_redirect), the
+  [ASN database](#asn-blocking) (read again, with an empty cache), upstreams (with fresh
+  health state: the old health checks stop and new ones start, servers start up;
+  `set-server` states and [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
   listeners, and the certificate store with its default certificate. A certificate directory
   other than the default that fails to load is skipped with a warning, as at startup.
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
@@ -1396,6 +1404,213 @@ reused. A reload applies a new `upgrade_idle_timeout` to new tunnels only.
 The access log writes one line when the tunnel ends, with `outcome` `upgrade`, `status` 101,
 `bytes_client_to_upstream`, `bytes_upstream_to_client` and `tunnel_ms`.
 
+Before enabling WebSocket routes:
+
+- A tunnel holds its connection slots for as long as it lives, and traffic keeps it alive.
+  `max_connections_per_ip` is unlimited by default, so set it (or a `conn_cur` rule), and
+  size the upstream's [`max_connections`](#max_connections) for the tunnels you expect.
+- A candidate sent with `Expect: 100-continue` is answered `100 Continue` and then the 101.
+
+## Handlers and click_redirect
+
+A handler is compiled-in Rust that answers a request itself instead of forwarding it to an
+upstream. A rule names it with `then = [{ handler = "<name>" }]`, a terminal action in
+listener and site rules. There is no plugin loading: anvil registers each built-in handler
+by name when its `[handlers.<name>]` block is present. `validate`, `explain`, `run` and
+reload refuse a name that is not registered (`unknown handler`), and a bad block. Each
+reload builds the handlers again from the new config; `reload-map` keeps the running ones.
+`explain` prints `decision: handler <name>` and runs nothing. `click_redirect` is the only
+built-in handler.
+
+A handler is given a read-only view of the request: the method, the path (percent-decoded
+once, repeated slashes collapsed, no query), the headers the client sent, and the client IP
+as `set_real_ip` left it. Request header operations are for upstreams and do not change that
+view, and an HTTP/2 request has no `Host` header in it. Every response header operation
+applies to a handler's answer; anvil's own handler errors get only the `always` ones. anvil
+writes the framing and drops hop-by-hop headers.
+
+Fixed limits, for all handlers together:
+
+| Limit | Answer past it | Access-log `term` |
+|---|---|---|
+| 1024 calls in flight in the process | 503 | `handler_limit` |
+| 10s per call | 504 | `handler_timeout` |
+| 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
+
+There is no per-client share of the 1024. A client that goes away cancels its call (on
+HTTP/1 a half-close after the request counts as gone), and nothing is written.
+
+### click_redirect
+
+> **Confirm the click server protocol before any real use.** anvil sends
+> `GET <click_server_url>` with the query parameter `token`, the client IP in
+> `X-Forwarded-For` and the client's `User-Agent`, and reads `destination_url` from a JSON
+> object. The request shape is an assumption: it has not been verified against the production
+> Lua (`follow_redirects.lua`), which is not in this repository.
+
+It takes a token from the path, asks the click server where that visitor should go, follows
+that URL's redirects itself, and answers a 302 to where the chain ended. A worked example,
+using the path pattern of the design's own example:
+
+```toml
+[handlers.click_redirect]
+click_server_url = "http://click.internal:8080/click"   # the full endpoint URL
+
+[[listeners.rules]]
+match = { path = { regex = "^/A[a-zA-Z0-9]{5,10}$" } }
+then = [{ handler = "click_redirect" }]
+```
+
+For `GET /Aabc12345` from `203.0.113.9`:
+
+1. The token is `abc12345`: the path after `token_prefix`.
+2. anvil calls `GET http://click.internal:8080/click?token=abc12345` with
+   `X-Forwarded-For: 203.0.113.9`, the visitor's `User-Agent`, `Accept: application/json`,
+   `Host` and `Connection: close`.
+3. The click server answers, say, `{"destination_url": "https://offer.example/start"}`.
+4. anvil fetches that URL. It answers 302 to `https://www.offer.example/landing`, which
+   answers 200.
+5. The visitor gets `302` with `Location: https://www.offer.example/landing`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `click_server_url` | required | The endpoint, `http` or `https`, with a host, no userinfo and no fragment, at most 2048 bytes. `token` is added to its query. |
+| `token_prefix` | `"/A"` | What the path starts with. It begins with `/`, has at most 64 characters of `A-Z a-z 0-9 / - _ .` |
+| `blocked_domains` | `["google", "bing", "yahoo"]` | Hosts never fetched or redirected to. An entry without a dot matches any label (`google` matches `www.google.co.uk`); one with a dot matches that host and its subdomains. Setting the list replaces the defaults. IP addresses are refused here. |
+| `insecure_hosts` | `[]` | Hosts, matched exactly, whose TLS certificates are not verified, the click server included. Each such connection logs a warning naming the host. |
+
+Each list holds at most 1024 entries. Certificates are verified for every other host,
+against the system roots (which the `SSL_CERT_FILE` and `SSL_CERT_DIR` environment
+variables can change). No proxy environment variable is read.
+
+**Requests.**
+
+- Only `GET` and `HEAD` run; other methods get 405 with `Allow: GET, HEAD`. A `HEAD` calls
+  the click server too, and every destination is fetched with `GET`.
+- The token is 1 to 64 ASCII letters and digits; anything else is 404 with no call.
+- Destinations receive `Host`, the visitor's `User-Agent` (printable ASCII only, at most
+  512 bytes) and `Connection: close`. No cookie, authorization, forwarding header or other
+  client header is sent anywhere.
+- At most 10 redirects are followed (11 requests). The whole call, click server and every
+  hop, has 5s; each connect (TCP and TLS) has 1s. None of these is configurable.
+- Destination bodies are never read. A response head is limited to 16 KiB and 64 headers,
+  a URL to 4096 bytes, and the click server's answer to 64 KiB.
+
+**The destination guard.** `destination_url` and every redirect after it are checked before
+anything is dialed:
+
+- `http` or `https`, no userinfo, a host with no empty label, port 80, 443, 8080 or 8443;
+- not a blocked domain;
+- the name is resolved once per hop, **every** address in the answer must be globally
+  routable unicast (loopback, private, CGNAT, link-local including cloud metadata,
+  multicast, documentation, reserved and the IPv6 forms that embed IPv4 are refused), and
+  the connection goes to the checked address, with no second lookup.
+
+The guard knows address classes only. **Your own public addresses are not refused**, so a
+destination can point back at this edge or at another public endpoint of yours. The
+configured `click_server_url` is not guarded, since it is commonly internal; its port is
+not restricted either. Destination name lookups are limited to 256 outstanding in the
+process (the click server has 64 of its own), so hanging names can use up the destination
+slots until the resolver gives up.
+
+**The answer.** Only a URL that passed the address check becomes a `Location`.
+
+| How the chain ended | Answer |
+|---|---|
+| A 2xx, or a 3xx without a `Location` | 302 to that URL |
+| A Cloudflare challenge (403 with `cf-mitigated: challenge`) | 302 to the challenged URL |
+| Anything else once some URL answered a redirect (4xx or 5xx next, an error or timeout, a refused or blocked next URL, a bad `Location`, an 11th redirect) | 302 to the last URL that passed the checks and answered a redirect |
+| No redirect yet: the destination answered another status (4xx, 5xx), or passed the address check and then could not be reached or did not answer | 302 to the destination |
+| The destination was refused, blocked or did not resolve | 502, no `Location` |
+| The click server failed: not 2xx (its redirects are not followed), unreachable, too slow, over 64 KiB, not a JSON object, or no usable `destination_url` | 502, no `Location` |
+
+**Payment.** On a route the [x402 payment gate](#x402-payment-gate) charges, the gate runs
+before the handler and settles on any 2xx or 3xx, so **a paid request is charged for the
+302, a fallback 302 included**. A 502 is not charged. The click server has been called
+before settlement, and a failed settlement replaces the answer with 402. As on every paid
+route, methods other than `GET` and `HEAD` are not charged (here they get 405).
+
+**Logs.** A 502 or 404 from `click_redirect` is logged with `outcome` `handler` and `term` `ok`,
+so alerts on `term` do not see click failures; the stderr line below gives the reason.
+The access log line has `outcome` `handler` (`error` when anvil itself answers
+for the handler), a `handler` key with the name, and `upstream` null. Each call with a
+valid method and token that runs to its end also writes one `INFO` line to stderr:
+
+```text
+click_redirect token=abc12345 hops=2 click_ms=12 total_ms=230 final_host=www.offer.example outcome=redirect reason=final
+```
+
+`outcome` is `redirect`, `fallback` or `failed`; `reason` says how the chain ended (for
+example `refused_address`, `blocked`, `status`, `hop_limit` or `click_status`). The token
+is in this line (and, as part of the path, in the access log). No destination path or
+query, header or click server answer is logged.
+
+## ASN blocking
+
+The `asn` matcher matches the autonomous system number of the client's address, looked up in
+a local MaxMind DB file. anvil does not download, update or license that file. There is no
+country matcher.
+
+```toml
+[asn]
+database = "/var/lib/anvil/GeoLite2-ASN.mmdb"
+asn_cache_size = 10_000
+asn_cache_ttl = "10m"
+
+[[listeners.rules]]
+match = { asn = { in = [64500, 64501] } }       # private-use numbers: list your own
+then = [{ deny = 403 }]
+```
+
+| `[asn]` field | Default | Bounds and meaning |
+|---|---|---|
+| `database` | required | The database file. A relative path is resolved from the config file's directory. |
+| `asn_cache_size` | `10000` | Most cached addresses, 1 to 1,000,000. The least recently used entry of a shard makes room. |
+| `asn_cache_ttl` | `10m` | How long an answer is used before the database is asked again, 1s to 24h. |
+
+A matcher has exactly one of `in` and `not_in`, a non-empty list of at most 100,000 AS
+numbers, and needs the `[asn]` section. The address is the one `src_ip` rules and rate
+limits use. Behind a proxy or CDN, a rule placed before `set_real_ip` matches the proxy's
+network, not the visitor's.
+
+**Unknown addresses.** An address has no AS number when the database has no record or no
+number for it (loopback and private addresses, IPv6 in an IPv4-only database) or its record
+cannot be decoded. An IPv4-mapped IPv6 address is looked up as IPv4.
+
+- `in` never matches an unknown address, so a blocklist lets every unknown one through.
+- `not_in` **always** matches an unknown address. A `not_in` allowlist in front of a deny
+  therefore blocks them all, **local health checks and private-network clients included**.
+  Exempt those explicitly:
+
+  ```toml
+  [[listeners.rules]]
+  match = { all = [
+    { asn = { not_in = [64500] } },
+    { not = { src_ip = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"] } },
+  ] }
+  then = [{ deny = 403 }]
+  ```
+
+**What is accepted.** `validate`, startup and every reload read and check the whole file,
+and refuse it unless all of these hold. A missing or refused database is a config error,
+never a matcher that silently matches nothing.
+
+- It is a regular file (a symlink to one is followed) of at most 256 MiB.
+- It is a MaxMind DB that passes full verification.
+- Its `database_type` contains `asn` (any case). So City, Country and GeoIP2-ISP databases
+  are refused.
+- Among its first 1000 records, in tree order, at least one has an unsigned 32-bit
+  `autonomous_system_number`, and none before that one has the field in another form.
+  Later records are not checked.
+
+**Caching and updates.** Answers are cached per address, "no AS number" included. The
+database is held in memory (a reload briefly holds two copies) and the cache belongs to the
+running config. `explain` evaluates against the database without filling the live cache. To
+update, **replace the file, then run `anvil reload`** (or send SIGHUP): the new file is read
+and the cache starts empty. A reload that cannot accept the new file keeps the old database
+and config. `reload-map` does not read the file again, but it re-verifies the bytes already
+loaded and empties the cache.
+
 ## Timeouts toward an upstream
 
 An upstream's `timeout` (default 60s) covers DNS resolution, connecting, sending the
@@ -1416,9 +1631,10 @@ frames; when a gap runs out the client connection is closed and the log says
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
-| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
+| `handler` | The name of the handler the request was given to; the key is absent on every other line. |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
 | `dur_ms` | From the end of the request head to the end of the response. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |

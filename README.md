@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). WebSocket and HTTP/1.1 upgrade pass-through, `dns_ttl` re-resolution of hostname upstreams, the `click_redirect` handler (its click server protocol is [not yet verified](docs/running.md#click_redirect)) and ASN blocking are implemented (tested on loopback only). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -20,6 +20,8 @@ The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, sha
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
+- [WebSocket and HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) pass-through, and optional [`dns_ttl` re-resolution](docs/running.md#hostname-servers-and-dns_ttl) of hostname upstreams.
+- A built-in [`click_redirect` handler](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
 - On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
@@ -99,7 +101,7 @@ anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
 
 ### `validate`
 
-Loads TOML and every referenced map and list, compiles the policy, and reports all discovered errors. A valid configuration prints a summary:
+Loads TOML and every referenced map, list and ASN database, compiles the policy, and reports all discovered errors. A valid configuration prints a summary:
 
 ```text
 ok: 1 listeners, 1 sites, 1 upstreams, 0 maps (0 entries), 0 lists (0 entries)
@@ -146,7 +148,7 @@ Use `anvil --help`, `anvil <command> --help`, and `anvil --version` for built-in
 
 ## Configuration model
 
-Configuration is strict TOML. Unknown keys are errors, as are invalid references, malformed map/list entries, unreachable rules, and actions after a terminal action. Durations are nonzero strings such as `"250ms"`, `"5s"`, `"2m"`, or `"1h"`, with a maximum of 24 hours unless a field has a tighter limit.
+Configuration is strict TOML. Unknown keys are errors, as are invalid references, malformed map/list entries, unreachable rules, and actions after a terminal action. Durations are nonzero strings such as `"250ms"`, `"5s"`, `"2m"`, or `"1h"`, with a maximum of 24 hours unless a field has a tighter limit. A server's `dns_ttl` is the exception: it also takes `d`, and any value is clamped to 5s through 1h instead of refused.
 
 A minimal configuration has an upstream, a site, and a listener:
 
@@ -187,13 +189,15 @@ The main sections are:
 | `[sites.<name>]` | Default upstream, ordered site rules, and response operations. |
 | `[tls]` | Static certificate store for HTTPS listeners. |
 | `[x402]` | x402 payment gate settings (price, wallet, facilitator, credentials) and bot-list customization. |
+| `[asn]` | Database and lookup cache of the `asn` matcher; see [ASN blocking](docs/running.md#asn-blocking). |
+| `[handlers.click_redirect]` | Enables and configures the [`click_redirect` handler](docs/running.md#click_redirect). |
 | `[[listeners]]` | Named bind addresses, optional TLS, default site, ordered listener rules, and response operations. |
 
-Map, list, bot-list, and x402 credential paths are resolved relative to the configuration file. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
+Map, list, bot-list, x402 credential, and ASN database paths are resolved relative to the configuration file. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
 
 ## Routing and rules
 
-A listener evaluates its rules in order. All conditions in one `match` table must pass; an omitted `match` matches every request. Non-terminal actions update the evaluation state and processing continues. A terminal `site`, `proxy`, `redirect`, `respond`, or `deny` action ends that phase.
+A listener evaluates its rules in order. All conditions in one `match` table must pass; an omitted `match` matches every request. Non-terminal actions update the evaluation state and processing continues. A terminal `site`, `proxy`, `redirect`, `respond`, `deny`, or `handler` action ends that phase.
 
 A selected site then evaluates its own ordered rules. If no listener rule selects a site, `default_site` is used. If no site rule produces an outcome, the site's default `upstream` is used. If neither a site nor an upstream can be selected, Anvil returns an empty 404 response.
 
@@ -211,6 +215,7 @@ A selected site then evaluates its own ordered rules. If no listener rule select
 | Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
 | Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
 | Bot | `bot = true` or `bot = false`, using case-insensitive User-Agent substring matching. |
+| ASN | `asn = { in = [64500] }` or `asn = { not_in = [64500] }`, on the effective client IP; needs `[asn]`. `not_in` also matches [unknown addresses](docs/running.md#asn-blocking). |
 | Composition | `all = [{ ... }, { ... }]`, `any = [{ ... }, { ... }]`, and `not = { ... }`. |
 
 Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 characters and a 1 MiB compiled-size budget, and do not support backreferences.
@@ -228,6 +233,7 @@ Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 ch
 | Redirect | `{ redirect = { status = 301, location = "https://example.com{path}" } }`. Allowed statuses are 301, 302, 303, 307, and 308. |
 | Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
 | Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
+| Handler | `{ handler = "click_redirect" }`, answering with a [built-in handler](docs/running.md#handlers-and-click_redirect). Terminal. |
 | Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 payment gate](#x402-payment-gate). |
 
 Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
@@ -307,7 +313,7 @@ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https:
 - `set_header` replaces all existing values. `always = false` is the default.
 - `del_header` removes all values.
 - `replace_header` applies a regular-expression replacement to every value of the named header.
-- On proxied responses, all operations apply.
+- On proxied responses and [handler](docs/running.md#handlers-and-click_redirect) answers, all operations apply.
 - On local redirects, responses, denials, and Anvil-generated errors after policy evaluation, only `set_header` operations with `always = true` apply. Errors rejected before policy evaluation have no configured response operations.
 
 Invalid values produced at runtime are skipped while retaining the original response where possible; a warning names only the affected header.
@@ -418,7 +424,7 @@ Prefer a private CA over `verify = false`. With `sni = "host"`, each distinct re
 
 ### Balancing, pooling, and failures
 
-Servers start healthy and are selected round-robin per request, skipping servers marked down by health checks or set to `down` or `drain` through the admin socket. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
+Servers start healthy and are selected round-robin per request, skipping servers marked down by health checks, set to `down` or `drain` through the admin socket, or whose [`dns_ttl` host](docs/running.md#hostname-servers-and-dns_ttl) is unresolved or stale. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
 
 | Condition | Client result | Access-log `term` |
 |---|---|---|
@@ -426,7 +432,7 @@ Servers start healthy and are selected round-robin per request, skipping servers
 | Connection cap reached | 502 | `upstream_limit` |
 | Exchange timeout before response headers | 504 | `upstream_timeout` |
 | Upstream protocol error or stalled response body | 502 before headers; aborted response afterward | `upstream_abort` |
-| No server is eligible (all down or drained) | 503 | `no_server` |
+| No server is eligible (all down, drained, or with an unresolved or stale `dns_ttl` host) | 503 | `no_server` |
 
 ### Health checks
 
@@ -502,7 +508,8 @@ Example:
 | `method`, `host`, `path` | Parsed request values; path excludes the query. Fields can be null when parsing failed early. |
 | `status` | Status written to the client, or null if no response was written. |
 | `bytes` | Response body bytes sent. |
-| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `upgrade`, or `error`. An `upgrade` line has [three more keys](docs/running.md#websocket-and-http1-upgrades). |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `handler`, `upgrade`, or `error`. An `upgrade` line has [three more keys](docs/running.md#websocket-and-http1-upgrades). |
+| `handler` | Handler name, only on lines of requests given to a handler. |
 | `upstream` | Selected upstream name or null. |
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling. |
@@ -510,7 +517,7 @@ Example:
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, or `no_server`.
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, or `handler_timeout`.
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 
@@ -529,6 +536,7 @@ Reload can change:
 
 - Sites and their rules and response operations.
 - Listener rules and response operations.
+- Handler blocks, and the ASN database (read again, with an empty cache).
 - Maps, lists, trusted-proxy references, and x402 policy metadata. A reload also rebuilds the facilitator client and rereads the credentials file.
 - Upstream definitions, health checks, timeouts, TLS settings, and connection caps.
 - The certificate store and default certificate.
@@ -640,6 +648,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 | `anvil-h1` | Strict HTTP/1 request codec, body streaming, and response framing. |
 | `anvil-proxy` | Upstream pools, round-robin selection, health checks, TLS connector, and header operations. |
 | `anvil-x402` | x402 payment types, local payment checks, the facilitator client, and CDP token signing. |
+| `anvil-handlers` | The handler trait and registry, `click_redirect`, and its guarded outbound client. |
 | `anvil-tls` | Static certificate store, SNI resolver, wildcard matching, and server TLS configuration. |
 
 ## Current limitations
@@ -650,6 +659,8 @@ The design documents describe a broader roadmap. The following are **not impleme
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
 - Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
 - WebSocket over HTTP/2 (extended CONNECT). Upgrades over HTTP/1.1 are passed through.
+- Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.
+- Handlers other than `click_redirect`.
 - Least-connections, weighted, or hash-based balancing.
 - Sandboxing and privilege dropping. Run Anvil with only the OS privileges it needs.
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).

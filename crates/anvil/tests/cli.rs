@@ -107,6 +107,23 @@ fn click_redirect_needs_its_block_and_a_valid_one() {
         .stderr(predicates::str::contains("k3y").not());
 }
 
+/// Regression: the 3c example stops validating, for one because its relative path to the
+/// synthetic ASN fixture no longer resolves from the config's directory.
+#[test]
+fn validate_websocket_and_handlers_example_ok() {
+    anvil()
+        .args([
+            "validate",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/websocket-and-handlers/anvil.toml"
+            ),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners, 2 sites,"));
+}
+
 #[test]
 fn ai_crawler_goes_to_x402() {
     let out = explain(&[
