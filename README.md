@@ -509,10 +509,10 @@ Example:
 | `status` | Status written to the client, or null if no response was written. |
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `handler`, `upgrade`, or `error`. An `upgrade` line has [three more keys](docs/running.md#websocket-and-http1-upgrades). |
-| `handler` | Handler name, only on lines of requests given to a handler. |
+| `handler` | The handler the policy chose, or absent. Present even when the handler did not answer, for example a 402 from the payment gate (see `x402`). |
 | `upstream` | Selected upstream name or null. |
 | `term` | Termination reason; see below. |
-| `dur_ms` | Time from the end of the request head to the end of handling. |
+| `dur_ms` | Time from the end of the request head to the end of handling; on an `upgrade` line this includes the tunnel. |
 | `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |

@@ -1396,6 +1396,9 @@ The upstream's `timeout` no longer applies. A tunnel ends when:
   waits for it for that long;
 - a [process drain](#process-drain) (also the one after a binary upgrade) reaches
   `drain_cap`. A drain, or a reload that retires the listener, does not close it before.
+  A tunnel on a retired listener does not keep the old config loaded: once none of that
+  listener's connections can send another request, the old snapshot (its health checks, DNS
+  refreshes, handlers, ASN database and pools) is released while the tunnel runs on.
 
 Until it ends it counts against `max_connections`, `max_connections_per_ip`, `conn_cur`, the
 upstream's `max_connections` and its open connections, and its upstream connection is never
@@ -1423,8 +1426,9 @@ reload builds the handlers again from the new config; `reload-map` keeps the run
 built-in handler.
 
 A handler is given a read-only view of the request: the method, the path (percent-decoded
-once, repeated slashes collapsed, no query), the headers the client sent, and the client IP
-as `set_real_ip` left it. Request header operations are for upstreams and do not change that
+once, repeated slashes collapsed, no query), the headers the client sent (without
+`Payment-Signature` on a route the [x402 payment gate](#x402-payment-gate) charges: only
+anvil sees the payment), and the client IP as `set_real_ip` left it. Request header operations are for upstreams and do not change that
 view, and an HTTP/2 request has no `Host` header in it. Every response header operation
 applies to a handler's answer; anvil's own handler errors get only the `always` ones. anvil
 writes the framing and drops hop-by-hop headers.
@@ -1489,10 +1493,12 @@ variables can change). No proxy environment variable is read.
   the click server too, and every destination is fetched with `GET`.
 - The token is 1 to 64 ASCII letters and digits; anything else is 404 with no call.
 - Destinations receive `Host`, the visitor's `User-Agent` (printable ASCII only, at most
-  512 bytes) and `Connection: close`. No cookie, authorization, forwarding header or other
+  512 bytes), `Via: 1.1 anvil-click` (the [loop marker](#loops), the same in every
+  deployment) and `Connection: close`. No cookie, authorization, forwarding header or other
   client header is sent anywhere.
 - At most 10 redirects are followed (11 requests). The whole call, click server and every
-  hop, has 5s; each connect (TCP and TLS) has 1s. None of these is configurable.
+  hop, has 5s; each connection has 1s for its TCP connect and TLS handshake together. None
+  of these is configurable.
 - Destination bodies are never read. A response head is limited to 16 KiB and 64 headers,
   a URL to 4096 bytes, and the click server's answer to 64 KiB.
 
@@ -1507,7 +1513,8 @@ anything is dialed:
   the connection goes to the checked address, with no second lookup.
 
 The guard knows address classes only. **Your own public addresses are not refused**, so a
-destination can point back at this edge or at another public endpoint of yours. The
+destination can point back at this edge or at another public endpoint of yours (see
+[Loops](#loops) for the one case anvil stops). The
 configured `click_server_url` is not guarded, since it is commonly internal; its port is
 not restricted either. Destination name lookups are limited to 256 outstanding in the
 process (the click server has 64 of its own), so hanging names can use up the destination
@@ -1523,6 +1530,7 @@ slots until the resolver gives up.
 | No redirect yet: the destination answered another status (4xx, 5xx), or passed the address check and then could not be reached or did not answer | 302 to the destination |
 | The destination was refused, blocked or did not resolve | 502, no `Location` |
 | The click server failed: not 2xx (its redirects are not followed), unreachable, too slow, over 64 KiB, not a JSON object, or no usable `destination_url` | 502, no `Location` |
+| The request carries the loop marker (see [Loops](#loops)); the click server is not called | 508, no `Location` |
 
 **Payment.** On a route the [x402 payment gate](#x402-payment-gate) charges, the gate runs
 before the handler and settles on any 2xx or 3xx, so **a paid request is charged for the
@@ -1530,20 +1538,50 @@ before the handler and settles on any 2xx or 3xx, so **a paid request is charged
 before settlement, and a failed settlement replaces the answer with 402. As on every paid
 route, methods other than `GET` and `HEAD` are not charged (here they get 405).
 
-**Logs.** A 502 or 404 from `click_redirect` is logged with `outcome` `handler` and `term` `ok`,
-so alerts on `term` do not see click failures; the stderr line below gives the reason.
-The access log line has `outcome` `handler` (`error` when anvil itself answers
-for the handler), a `handler` key with the name, and `upstream` null. Each call with a
-valid method and token that runs to its end also writes one `INFO` line to stderr:
+**Logs.** The access log line of a request the policy gave to `click_redirect` has a
+`handler` key with the name and `upstream` null. Every answer the handler itself writes
+(302, 404, 405, 502 and 508) is logged with `outcome` `handler` and `term` `ok`, so alerts
+on `term` do not see click failures; the stderr line below gives the reason. When anvil
+answers in place of the handler (503 `handler_limit`, 504 `handler_timeout`, 500
+`internal`) the line has `outcome` `error`, and still the `handler` key. On a paid route
+the key and `outcome` `handler` are there even when the handler was never called: a 402
+from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`) never reached
+it, so check the `x402` field. Each call with a valid method and token that runs to its end
+also writes one `INFO` line to stderr:
 
 ```text
 click_redirect token=abc12345 hops=2 click_ms=12 total_ms=230 final_host=www.offer.example outcome=redirect reason=final
 ```
 
 `outcome` is `redirect`, `fallback` or `failed`; `reason` says how the chain ended (for
-example `refused_address`, `blocked`, `status`, `hop_limit` or `click_status`). The token
-is in this line (and, as part of the path, in the access log). No destination path or
-query, header or click server answer is logged.
+example `refused_address`, `blocked`, `status`, `hop_limit`, `click_status` or `loop`).
+The token is in this line (and, as part of the path, in the access log). No destination
+path or query, header or click server answer is logged.
+
+#### Loops
+
+A destination, or a redirect on the way, can point back at the click route of this edge,
+which passes the destination guard (it is a public address). Each level would then call the
+click server again and hold one of the 1024 handler slots until the 5s budget ends. To stop
+that, every destination request carries `Via: 1.1 anvil-click`, and `click_redirect`
+answers 508 with no `Location` (stderr `outcome=failed reason=loop`), before it calls the
+click server, to any request whose `Via` names `anvil-click` as its received-by, in any
+`Via` field, any comma-separated element and any letter case. A `Via` that an ordinary
+proxy adds (`1.1 varnish`) is not refused. The first click itself then ends like any
+destination that answered 5xx: a 302 to the destination, which the visitor's next request
+turns into a new click.
+
+What this does not catch:
+
+- A loop through an intermediary that drops or replaces `Via` (some CDNs and proxies do).
+- A destination server that makes a new request of its own back to the click route (a
+  fetch, not a redirect): that request carries no marker.
+
+And one it refuses on purpose: a destination that is itself a `click_redirect` route,
+on this edge or another anvil, gets 508, so two click routes cannot be chained.
+
+So also put a [rate](#rate-limits-and-tarpit) or `conn_cur` rule in front of handler
+routes, keyed on the client IP, to bound what any one source can start.
 
 ## ASN blocking
 
@@ -1580,13 +1618,18 @@ cannot be decoded. An IPv4-mapped IPv6 address is looked up as IPv4.
 - `in` never matches an unknown address, so a blocklist lets every unknown one through.
 - `not_in` **always** matches an unknown address. A `not_in` allowlist in front of a deny
   therefore blocks them all, **local health checks and private-network clients included**.
-  Exempt those explicitly:
+  Exempt those explicitly. This example exempts loopback and every private range; list the
+  ranges your own health checks and clients come from (a cloud metadata or CGNAT range,
+  for example) if they are others:
 
   ```toml
   [[listeners.rules]]
   match = { all = [
     { asn = { not_in = [64500] } },
-    { not = { src_ip = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"] } },
+    { not = { src_ip = [
+      "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+      "::1/128", "fc00::/7",
+    ] } },
   ] }
   then = [{ deny = 403 }]
   ```
@@ -1632,10 +1675,10 @@ frames; when a gap runs out the client connection is closed and the log says
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
-| `handler` | The name of the handler the request was given to; the key is absent on every other line. |
+| `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
 | `upstream` | Upstream name, or null. |
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
-| `dur_ms` | From the end of the request head to the end of the response. |
+| `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
