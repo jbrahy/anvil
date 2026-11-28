@@ -732,8 +732,10 @@ four settings: it takes a restart or a binary upgrade.
   0660 and given to that group. It is made in a private directory and renamed into place, so
   it is never reachable with a looser mode.
 - Whoever can open the socket can run every command except the upgrade handoff, `drain`
-  included. The handoff (which gives away the listening sockets) is only for root and the
-  user anvil runs as; a group member is refused.
+  included. For the handoff (which gives away the listening sockets) the running anvil
+  accepts only root or its own user, so a group member is refused. The new process in turn
+  takes sockets only from root or its own user, so in practice an
+  [upgrade](#binary-upgrade) runs as the same user as the running anvil.
 - The socket's directory must be owned by root or by the user anvil starts as, and must not
   be writable by group or others. The sticky bit does not excuse it, so `/tmp` itself is
   refused. Every directory above it must be owned by root or that user, and may be group or
@@ -920,8 +922,9 @@ needs an `admin_socket`. Under systemd, read [systemd](#systemd) first.
 
 1. Install the new binary beside the old one and check the config with it:
    `/path/to/new/anvil validate /etc/anvil/anvil.toml`.
-2. Start it, as root or as the user the running anvil runs as, **from the same working
-   directory** (`cert_dir` and `ca_file` resolve against it):
+2. Start it as the same user the running anvil runs as (as root only if the running one runs
+   as root; root cannot upgrade a non-root anvil), **from the same working directory**
+   (`cert_dir` and `ca_file` resolve against it):
 
    ```sh
    /path/to/new/anvil run /etc/anvil/anvil.toml \
@@ -976,11 +979,14 @@ admin socket every 250 ms:
 | serves on and did not commit | drains and exits 1 |
 | lives but does not answer | keeps serving beside it until you act |
 
-In the last case, decide which one to keep and stop the other. The old process counts as gone
-only when its pid no longer exists, so a zombie, or a pid reused by the same user, also keeps
-the new one waiting; stderr names the pid it waits for. If the admin socket cannot be moved
-into place after a commit, the new process serves without an admin API (stderr says so);
-restart it to get it back.
+In the last case, decide which one to keep and stop the other. The new process prints nothing
+further while it cannot get an answer, and the `upgrade outcome unknown` line names no pid. Find
+the old process with `pgrep -fl 'anvil run'` or `ps`: it is the `anvil run` that is not the one
+you just started. stderr names the old pid only once the new process has learned that the old one
+committed or is draining (`... once it (pid N) has exited`). The old process counts as gone only
+when its pid no longer exists, so a zombie, or a pid reused by the same user, also keeps the new
+one waiting. If the admin socket cannot be moved into place after a commit, the new process
+serves without an admin API (stderr says so); restart it to get it back.
 
 ### systemd
 
@@ -1023,7 +1029,7 @@ itself. When it is, each of these is required, and failing one is a startup erro
 - `LISTEN_FDS` is 1 to 1024, and `LISTEN_FDS_FIRST_FD` is not set;
 - every configured `bind` has a passed socket on exactly that address, and no passed socket is
   left over;
-- each is a listening TCP socket (not checked on macOS).
+- each is a TCP socket that is listening (on macOS the listening state is not checked).
 
 With `--upgrade-from`, sockets systemd passed are closed. systemd keeps its own copy of each
 socket, so expect a drained or removed listener to queue new connections instead of refusing
@@ -1082,8 +1088,9 @@ terminal action (`deny` or `tarpit`) does the limiting. A runnable loopback conf
 [`examples/rate-limits/anvil.toml`](../examples/rate-limits/anvil.toml) (validate it; do not run it against
 real traffic as is). The design is in
 [`docs/superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md`](superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md).
-Counts live in one process: they are not shared between nodes (that is phase 5), and there is no command to
-show or clear a table yet (3b).
+Counts live in one process: they are not shared between nodes (that is phase 5). The admin command
+`show-stick` shows each table's counts, never a key (see [Commands](#commands)); no command clears a table,
+by design.
 
 ### Tables
 
