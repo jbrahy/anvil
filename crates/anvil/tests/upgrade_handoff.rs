@@ -7,6 +7,7 @@
 
 mod common;
 
+use common::ports::{self, free_port};
 use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -29,24 +30,6 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(15);
 const BIN: &str = env!("CARGO_BIN_EXE_anvil");
-
-/// Held while a child is spawned. A systemd test clears close-on-exec on one listening
-/// socket for its own child; no other child may inherit it meanwhile.
-static SPAWN: Mutex<()> = Mutex::new(());
-
-/// A port free now, below the ephemeral ranges (Linux from 32768, macOS from 49152), so
-/// that the many client connections a test makes cannot take it before anvil binds it.
-fn free_port() -> u16 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seed = u64::from(std::process::id()) * 7919;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let port = 20000 + ((seed + n) % 12000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -104,12 +87,7 @@ fn clean_env(c: &mut Command) {
 
 impl Proc {
     fn spawn(mut c: Command) -> Proc {
-        let _one = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
-        let mut child = c
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ports::spawn(c.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
         let err = lines_of(child.stderr.take().unwrap());
         let out = lines_of(child.stdout.take().unwrap());
         Proc {
@@ -373,11 +351,9 @@ fn fd_list(pid: u32) -> Vec<String> {
         all.sort();
         return all;
     }
-    let _one = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
-    let out = Command::new("lsof")
-        .args(["-n", "-P", "-F", "f", "-p", &pid.to_string()])
-        .output()
-        .expect("lsof is needed to count descriptors off Linux");
+    let out =
+        ports::output(Command::new("lsof").args(["-n", "-P", "-F", "f", "-p", &pid.to_string()]))
+            .expect("lsof is needed to count descriptors off Linux");
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
@@ -532,23 +508,31 @@ impl Double {
             let mut chunk = [0u8; 4096];
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
+            // Wait outside the lock. Descriptors arrive without close-on-exec (macOS
+            // has no flag to ask for it), so receive and mark them with no spawn between.
+            let _ = rustix::net::recv(&self.s, &mut [0u8; 1], RecvFlags::PEEK);
+            let one = ports::lock();
             let got = rustix::net::recvmsg(
                 &self.s,
                 &mut [IoSliceMut::new(&mut chunk)],
                 &mut control,
                 RecvFlags::empty(),
             );
+            for m in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(r) = m {
+                    for fd in r {
+                        fcntl_setfd(&fd, FdFlags::CLOEXEC).unwrap();
+                        fds.push(fd);
+                    }
+                }
+            }
+            drop(one);
             let n = match got {
                 Ok(m) if m.bytes > 0 => m.bytes,
                 Ok(_) => return None,
                 Err(e) if e == rustix::io::Errno::CONNRESET => return None,
                 Err(e) => panic!("recvmsg: {e}"),
             };
-            for m in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(r) = m {
-                    fds.extend(r);
-                }
-            }
             self.buf.extend_from_slice(&chunk[..n]);
         }
     }
@@ -1295,10 +1279,7 @@ impl FakeOld {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
         clean_env(&mut c);
-        let mut child = {
-            let _one = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
-            c.spawn().unwrap()
-        };
+        let mut child = ports::spawn(&mut c).unwrap();
         let out = lines_of(child.stdout.take().unwrap());
         let mut fake = FakeOld {
             child,
@@ -1839,7 +1820,7 @@ fn activated(config: &Path, listeners: &[&TcpListener], pid: Option<u32>, extra:
     c.arg("-c").arg(script).arg(BIN).arg(config).args(extra);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     // Only this child may inherit the sockets.
-    let _one = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
+    let one = ports::lock();
     for l in listeners {
         fcntl_setfd(l, FdFlags::empty()).unwrap();
     }
@@ -1848,6 +1829,7 @@ fn activated(config: &Path, listeners: &[&TcpListener], pid: Option<u32>, extra:
         fcntl_setfd(l, FdFlags::CLOEXEC).unwrap();
         assert!(fcntl_getfd(l).unwrap().contains(FdFlags::CLOEXEC));
     }
+    drop(one);
     let mut child = spawned.unwrap();
     let err = lines_of(child.stderr.take().unwrap());
     let out = lines_of(child.stdout.take().unwrap());
@@ -1862,7 +1844,7 @@ fn activated(config: &Path, listeners: &[&TcpListener], pid: Option<u32>, extra:
 
 /// A listening socket the test owns, as systemd would hold it.
 fn systemd_socket() -> (TcpListener, u16) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = ports::locked(|| TcpListener::bind("127.0.0.1:0")).unwrap();
     let port = l.local_addr().unwrap().port();
     (l, port)
 }
@@ -1888,11 +1870,8 @@ fn systemd_listen_fds_used_when_pid_matches() {
 
 impl Proc {
     fn signal_term(&self) {
-        let _one = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
-        let st = Command::new("kill")
-            .args(["-TERM", &self.pid().to_string()])
-            .status()
-            .unwrap();
+        let st =
+            ports::status(Command::new("kill").args(["-TERM", &self.pid().to_string()])).unwrap();
         assert!(st.success());
     }
 }
@@ -2033,11 +2012,12 @@ fn drain_during_a_handoff_keeps_idle_connections() {
 #[test]
 fn admin_cli_refuses_upgrade_handoff() {
     let rig = Rig::new();
-    let out = Command::new(BIN)
-        .args(["admin", "upgrade-handoff", "--socket"])
-        .arg(&rig.socket)
-        .output()
-        .unwrap();
+    let out = ports::output(
+        Command::new(BIN)
+            .args(["admin", "upgrade-handoff", "--socket"])
+            .arg(&rig.socket),
+    )
+    .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("anvil run <config> --upgrade-from"), "{err}");

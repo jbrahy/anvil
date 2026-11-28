@@ -5,6 +5,9 @@
 //! No assertion here formats a stick table key or a response that could hold one.
 #![cfg(unix)]
 
+mod common;
+
+use common::ports;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,13 +62,14 @@ impl Drop for Anvil {
 
 impl Anvil {
     fn start(config: &Path) -> Anvil {
-        let mut child = Command::new(BIN)
-            .arg("run")
-            .arg(config)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ports::spawn(
+            Command::new(BIN)
+                .arg("run")
+                .arg(config)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let out = lines_of(child.stdout.take().unwrap());
         let err = lines_of(child.stderr.take().unwrap());
         Anvil {
@@ -157,7 +161,7 @@ impl Rig {
 }
 
 fn connect(socket: &Path) -> UnixStream {
-    let s = UnixStream::connect(socket).unwrap();
+    let s = ports::locked(|| UnixStream::connect(socket)).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     s.set_write_timeout(Some(WAIT)).unwrap();
     s
@@ -217,7 +221,7 @@ fn assert_refused(r: &Value) {
 }
 
 fn cli(args: &[&str]) -> Output {
-    Command::new(BIN).args(args).output().unwrap()
+    ports::output(Command::new(BIN).args(args)).unwrap()
 }
 
 fn http_get(addr: &str, extra: &str) -> String {
@@ -251,7 +255,7 @@ fn entries(dir: &Path) -> Vec<String> {
 }
 
 fn id(flag: &str) -> String {
-    let out = Command::new("id").arg(flag).output().unwrap();
+    let out = ports::output(Command::new("id").arg(flag)).unwrap();
     assert!(out.status.success());
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
@@ -367,7 +371,7 @@ fn live_admin_socket_refuses_start() {
 #[test]
 fn stale_admin_socket_is_replaced() {
     let rig = Rig::new("", LISTENER);
-    drop(UnixListener::bind(&rig.socket).unwrap());
+    ports::locked(|| drop(UnixListener::bind(&rig.socket).unwrap()));
     std::fs::set_permissions(&rig.socket, std::fs::Permissions::from_mode(0o666)).unwrap();
     let (_anvil, _) = rig.start();
     assert_eq!(mode(&rig.socket), 0o600);
@@ -388,7 +392,7 @@ fn non_socket_at_admin_path_refuses_start() {
     // A symlink to a stale socket is still not a socket.
     std::fs::remove_file(&rig.socket).unwrap();
     let target = rig.dir.path().join("elsewhere");
-    drop(UnixListener::bind(&target).unwrap());
+    ports::locked(|| drop(UnixListener::bind(&target).unwrap()));
     std::os::unix::fs::symlink(&target, &rig.socket).unwrap();
     let (success, err) = Anvil::start(&rig.config).exit();
     assert!(!success);
@@ -464,9 +468,7 @@ fn reload_refuses_an_admin_socket_change() {
     .unwrap();
     let pid = anvil.child.id().to_string();
     assert!(
-        Command::new("kill")
-            .args(["-HUP", &pid])
-            .status()
+        ports::status(Command::new("kill").args(["-HUP", &pid]))
             .unwrap()
             .success()
     );
@@ -553,9 +555,7 @@ fn show_config_hash_changes_only_on_reload() {
     assert_eq!(ok(&rig.socket, "show-config"), before);
     let pid = anvil.child.id().to_string();
     assert!(
-        Command::new("kill")
-            .args(["-HUP", &pid])
-            .status()
+        ports::status(Command::new("kill").args(["-HUP", &pid]))
             .unwrap()
             .success()
     );

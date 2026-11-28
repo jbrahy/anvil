@@ -6,13 +6,14 @@
 
 mod common;
 
+use common::ports::{self, free_port};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,21 +22,6 @@ const WAIT: Duration = Duration::from_secs(10);
 const BIN: &str = env!("CARGO_BIN_EXE_anvil");
 /// Well under the default `drain_cap` of 30 s, well over a loaded machine's noise.
 const PROMPT: Duration = Duration::from_secs(8);
-
-/// A port free now, below the ephemeral ranges (Linux from 32768, macOS from 49152), so
-/// that no client connection takes it as its own port between the pick and the bind (or
-/// the check that nothing listens on it).
-fn free_port() -> u16 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seed = u64::from(std::process::id()) * 7919;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let port = 20000 + ((seed + n) % 12000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -88,13 +74,14 @@ impl Anvil {
             socket.display()
         );
         std::fs::write(&config, format!("{top}{rest}")).unwrap();
-        let mut child = Command::new(BIN)
-            .arg("run")
-            .arg(&config)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ports::spawn(
+            Command::new(BIN)
+                .arg("run")
+                .arg(&config)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let err = lines_of(child.stderr.take().unwrap());
         let out = lines_of(child.stdout.take().unwrap());
         let mut anvil = Anvil {
@@ -189,10 +176,7 @@ impl Anvil {
 
     fn signal(&self, signal: &str) {
         let pid = self.child.id().to_string();
-        let st = Command::new("kill")
-            .args([signal, pid.as_str()])
-            .status()
-            .unwrap();
+        let st = ports::status(Command::new("kill").args([signal, pid.as_str()])).unwrap();
         assert!(st.success());
     }
 
@@ -238,7 +222,7 @@ fn admin(socket: &Path, request: Value) -> Value {
 }
 
 fn connect(port: u16) -> TcpStream {
-    let s = TcpStream::connect_timeout(&addr(port), WAIT).unwrap();
+    let s = ports::locked(|| TcpStream::connect_timeout(&addr(port), WAIT)).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     s
 }
@@ -590,12 +574,13 @@ fn set_server_refuses_unknown_without_echo() {
     }
     assert_eq!(anvil.server("pool", a.port)["admin_state"], "up");
     // The CLI's form.
-    let out = Command::new(BIN)
-        .args(["admin", "set-server", "--upstream", "pool", "--addr", &addr])
-        .args(["--state", "drain", "--socket"])
-        .arg(&anvil.socket)
-        .output()
-        .unwrap();
+    let out = ports::output(
+        Command::new(BIN)
+            .args(["admin", "set-server", "--upstream", "pool", "--addr", &addr])
+            .args(["--state", "drain", "--socket"])
+            .arg(&anvil.socket),
+    )
+    .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(anvil.server("pool", a.port)["admin_state"], "drain");
 }
@@ -860,13 +845,14 @@ fn shutdown_writes_the_queued_log_before_exit() {
     let config = dir.path().join("anvil.toml");
     let rest = pool(&[free_port()], "") + &listener("p", p, false);
     std::fs::write(&config, rest).unwrap();
-    let mut child = Command::new(BIN)
-        .arg("run")
-        .arg(&config)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ports::spawn(
+        Command::new(BIN)
+            .arg("run")
+            .arg(&config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     // Not read until after the signal: the pipe fills and lines queue in anvil.
     let stdout = child.stdout.take().unwrap();
     let err = lines_of(child.stderr.take().unwrap());
@@ -879,10 +865,7 @@ fn shutdown_writes_the_queued_log_before_exit() {
         again(&mut s, &format!("/{long}"));
         read_response(&mut s);
     }
-    let st = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
+    let st = ports::status(Command::new("kill").args(["-TERM", &child.id().to_string()])).unwrap();
     assert!(st.success());
     std::thread::sleep(Duration::from_millis(500));
     let lines = BufReader::new(stdout).lines().map_while(Result::ok).count();
@@ -1045,7 +1028,7 @@ async fn drain_before_serve_accepts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anvil.toml");
     // Bound first, so no other test can take the port.
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = ports::listener("127.0.0.1:0");
     let p = socket.local_addr().unwrap().port();
     let up = pool(&[free_port()], "");
     std::fs::write(&path, up + &listener("p", p, false)).unwrap();

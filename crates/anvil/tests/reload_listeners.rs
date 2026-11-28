@@ -9,33 +9,18 @@ mod common;
 
 use anvil::{AccessLog, ListenerSpec, ReloadHandle, ReloadOutcome, serve};
 use anvil_policy::Policy;
+use common::ports::{self, free_port};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 const BIN: &str = env!("CARGO_BIN_EXE_anvil");
-
-/// A port free now, below the ephemeral ranges (Linux from 32768, macOS from 49152), so
-/// that no client connection takes it as its own port between the pick and the bind (or
-/// the check that nothing listens on it).
-fn free_port() -> u16 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seed = u64::from(std::process::id()) * 7919;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let port = 20000 + ((seed + n) % 12000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -100,13 +85,14 @@ impl Anvil {
             socket.display()
         );
         std::fs::write(&config, format!("{top}{rest}")).unwrap();
-        let mut child = Command::new(BIN)
-            .arg("run")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = ports::spawn(
+            Command::new(BIN)
+                .arg("run")
+                .arg(&config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let err = lines_of(child.stderr.take().unwrap());
         let mut anvil = Anvil {
             child,
@@ -160,7 +146,7 @@ impl Anvil {
 
     fn hup(&self) {
         let pid = self.child.id().to_string();
-        let st = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        let st = ports::status(Command::new("kill").args(["-HUP", &pid])).unwrap();
         assert!(st.success());
     }
 }
@@ -176,7 +162,7 @@ fn admin(socket: &Path, request: Value) -> Value {
 }
 
 fn connect(port: u16) -> std::io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&addr(port), WAIT)?;
+    let s = ports::locked(|| TcpStream::connect_timeout(&addr(port), WAIT))?;
     s.set_read_timeout(Some(WAIT)).unwrap();
     Ok(s)
 }
@@ -514,6 +500,13 @@ async fn reload_adds_tls_listener_with_the_running_certificates() {
     });
 }
 
+/// `reload` on a server run in this process. It binds here, so no child may be spawned
+/// meanwhile. Needs a multi-thread runtime.
+fn reload_here(handle: &ReloadHandle) -> ReloadOutcome {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| ports::locked(|| runtime.block_on(handle.reload()))).unwrap()
+}
+
 /// Writes text to a shared buffer (the reload loop's stderr).
 #[derive(Clone, Default)]
 struct Out(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -537,6 +530,7 @@ impl Out {
 /// Regression that fails it: SIGHUP and the admin `reload` take different paths, so one
 /// applies listener changes the other refuses or reports differently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // See the guard below: nothing awaited takes it.
 async fn sighup_and_admin_reload_hit_the_same_path() {
     let (pa, pb) = (free_port(), free_port());
     let dir = tempfile::tempdir().unwrap();
@@ -550,7 +544,7 @@ async fn sighup_and_admin_reload_hit_the_same_path() {
     let handle = ReloadHandle::new(&loaded, policy, None).unwrap();
     let listeners = vec![ListenerSpec {
         name: "a".into(),
-        socket: tokio::net::TcpListener::bind(addr(pa)).await.unwrap(),
+        socket: ports::listener(addr(pa)),
         tls: None,
         http01: None,
     }];
@@ -568,11 +562,15 @@ async fn sighup_and_admin_reload_hit_the_same_path() {
     let reloads = anvil::reload_on(&handle, async || rx.recv().await, &mut w);
     let test = async {
         std::fs::write(&path, &two).unwrap();
-        tx.send(()).await.unwrap();
-        let deadline = Instant::now() + WAIT;
-        while !out.text().contains("anvil: reloaded") {
-            assert!(Instant::now() < deadline, "{}", out.text());
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            // This reload runs beside this future, so the guard spans the wait for it.
+            let _no_spawn = tokio::task::block_in_place(ports::lock);
+            tx.send(()).await.unwrap();
+            let deadline = Instant::now() + WAIT;
+            while !out.text().contains("anvil: reloaded") {
+                assert!(Instant::now() < deadline, "{}", out.text());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let by_signal = handle.last_reload_for_tests().expect("no outcome");
         let line = format!("anvil: listener \"b\" on 127.0.0.1:{pb}");
@@ -581,10 +579,12 @@ async fn sighup_and_admin_reload_hit_the_same_path() {
 
         // Back to one listener, then the same change through the admin socket.
         std::fs::write(&path, &one).unwrap();
-        handle.reload().await.unwrap();
+        reload_here(&handle);
         tokio::task::block_in_place(|| assert_refused(pb));
         std::fs::write(&path, &two).unwrap();
-        let r = tokio::task::block_in_place(|| admin(&socket, json!({ "cmd": "reload" })));
+        let r = tokio::task::block_in_place(|| {
+            ports::locked(|| admin(&socket, json!({ "cmd": "reload" })))
+        });
         assert_eq!(r["ok"], true, "{r}");
         let by_admin: ReloadOutcome = serde_json::from_value(r).unwrap();
         assert_eq!(by_admin, by_signal);
@@ -613,7 +613,7 @@ async fn added_listener_on_http_port_answers_http01() {
     challenges.http01_put("tok-reload_1", "tok-reload_1.thumbprint");
     let listeners = vec![ListenerSpec {
         name: "a".into(),
-        socket: tokio::net::TcpListener::bind(addr(pa)).await.unwrap(),
+        socket: ports::listener(addr(pa)),
         tls: None,
         http01: Some(anvil::Http01 {
             challenges: challenges.clone(),
@@ -626,7 +626,7 @@ async fn added_listener_on_http_port_answers_http01() {
         AccessLog::new(Box::new(Out::default())),
     ));
     std::fs::write(&path, respond("a", pa, "a") + &respond("h", ph, "h")).unwrap();
-    handle.reload().await.unwrap();
+    reload_here(&handle);
     let body = tokio::task::block_in_place(|| {
         let mut s = connect(ph).unwrap();
         s.write_all(
@@ -671,10 +671,7 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     let anvil = Anvil::start("", &respond("a", pa, "a"), 1);
     let socket = anvil.socket.to_str().unwrap().to_string();
     anvil.write(&(respond("a", pa, "a") + &respond("b", pb, "b")));
-    let out = Command::new(BIN)
-        .args(["reload", "--socket", &socket])
-        .output()
-        .unwrap();
+    let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(0), "{stdout}");
     assert!(stdout.contains("reloaded"), "{stdout}");
@@ -685,10 +682,7 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     assert_eq!(get(pb), "b");
 
     anvil.write(&(respond("a", pa, "a") + "[sites.x]\nupstream = \"nope\"\n"));
-    let out = Command::new(BIN)
-        .args(["reload", "--socket", &socket])
-        .output()
-        .unwrap();
+    let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("reload failed"), "{stderr}");
@@ -696,15 +690,11 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     assert_eq!(get(pb), "b");
 
     // No server: exit 1 with the reason.
-    let out = Command::new(BIN)
-        .args(["reload", "--socket", "/nonexistent/admin.sock"])
-        .output()
-        .unwrap();
+    let out =
+        ports::output(Command::new(BIN).args(["reload", "--socket", "/nonexistent/admin.sock"]))
+            .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    let help = Command::new(BIN)
-        .args(["reload", "--help"])
-        .output()
-        .unwrap();
+    let help = ports::output(Command::new(BIN).args(["reload", "--help"])).unwrap();
     assert!(
         String::from_utf8(help.stdout)
             .unwrap()
@@ -781,7 +771,7 @@ impl Live {
             for b in &l.bind {
                 listeners.push(ListenerSpec {
                     name: l.name.clone(),
-                    socket: tokio::net::TcpListener::bind(b.as_str()).await.unwrap(),
+                    socket: ports::listener(b.as_str()),
                     tls: l.tls.is_some().then(|| tls.clone()),
                     http01: None,
                 });
@@ -800,7 +790,7 @@ impl Live {
 
     async fn reload(&self, rest: &str) -> ReloadOutcome {
         std::fs::write(&self.path, format!("{}{rest}", self.top)).unwrap();
-        self.handle.reload().await.unwrap()
+        reload_here(&self.handle)
     }
 }
 
