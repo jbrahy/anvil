@@ -63,7 +63,8 @@ fn proto(version: Version) -> &'static str {
 /// Serves requests on one connection until it closes. Idle closes are not logged. Once
 /// `group` says to close, the request in flight (and one already being read) is answered
 /// with `Connection: close` and the connection closes; an idle one closes at once, except
-/// after a handoff, when its next request is still answered (with `Connection: close`).
+/// after a handoff, when its next request is still answered (with `Connection: close`),
+/// and after a reload took its socket over, when its first request still is.
 pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared>,
     listener: Arc<str>,
@@ -77,13 +78,16 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     // The `conn_cur` keys this connection holds; closed when it is dropped, on every way
     // out of this function (or when the task is dropped).
     let conn_tables = ConnTables::default();
+    // Whether a request was served on this connection.
+    let mut served = false;
     loop {
         let next = loop {
             if group.closing() {
-                // Idle: nothing of a next request has arrived. After a handoff the client
-                // may be sending one right now: it is answered (within the header or idle
-                // timeout), with `Connection: close`.
-                if !conn.has_buffered() && !group.handed_off() {
+                // Idle: nothing of a next request has arrived. After a handoff (or, for its
+                // first request, a takeover of its socket) the client may be sending one
+                // right now: it is answered (within the header or idle timeout), with
+                // `Connection: close`.
+                if !conn.has_buffered() && !group.grace(served) {
                     conn.close().await;
                     return;
                 }
@@ -134,6 +138,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             start,
         )
         .await;
+        served = true;
         if close || conn.announced_close() {
             conn.close().await;
             return;

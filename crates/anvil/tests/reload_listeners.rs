@@ -15,19 +15,26 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 const BIN: &str = env!("CARGO_BIN_EXE_anvil");
 
-/// A loopback port nothing listens on now.
+/// A port free now, below the ephemeral ranges (Linux from 32768, macOS from 49152), so
+/// that no client connection takes it as its own port between the pick and the bind (or
+/// the check that nothing listens on it).
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = u64::from(std::process::id()) * 7919;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = 20000 + ((seed + n) % 12000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn addr(port: u16) -> SocketAddr {
@@ -975,4 +982,68 @@ async fn retired_h2_connections_finish_then_go_away() {
             assert_eq!(h2_finish(r).await, (200, b"renamed".to_vec()));
         }
     }
+}
+
+/// Regression that fails it: a reload that keeps an address served (here its listener is
+/// renamed) closes the connections on it that have not sent their first request yet, or
+/// are still in their TLS handshake, so the first request the client then sends is lost;
+/// or such a request is not served by the config that knows its listener, or the
+/// connection stays open after it. A plain removal still closes them at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taken_over_socket_answers_connections_that_had_not_sent_a_request() {
+    let (up, _seen) = slow_upstream(Duration::from_millis(10));
+    let (pa, pb, pt) = (free_port(), free_port(), free_port());
+    let live = Live::start(
+        up,
+        &(respond("a", pa, "a") + &retiring("b", pb, false) + &retiring("t", pt, true)),
+    )
+    .await;
+    let (mut removed, mut fresh, handshaking) = tokio::task::block_in_place(|| {
+        (
+            connect(pa).unwrap(),
+            connect(pb).unwrap(),
+            connect(pt).unwrap(),
+        )
+    });
+    // Accepted by the loops the reload retires.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    live.reload(&(retiring("b2", pb, false) + &retiring("t2", pt, true)))
+        .await;
+    tokio::task::block_in_place(|| {
+        // The address is no longer served: closed at once, as before.
+        let mut rest = Vec::new();
+        let closed = removed.read_to_end(&mut rest);
+        assert!(
+            closed.is_ok() && rest.is_empty(),
+            "a removed listener kept it: {closed:?}"
+        );
+        // Taken over: its first request is answered under its own listener, then it closes.
+        fresh
+            .write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_response(&mut fresh);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, "b");
+        assert!(says_close(&head), "{head}");
+        let mut rest = Vec::new();
+        assert!(fresh.read_to_end(&mut rest).is_ok() && rest.is_empty());
+    });
+    handshaking.set_nonblocking(true).unwrap();
+    let tcp = tokio::net::TcpStream::from_std(handshaking).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("a.test").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(live.ca.client_config(&[b"http/1.1"]))
+        .connect(name, tcp)
+        .await
+        .expect("the TLS handshake was cut");
+    let mut c = common::Reader::new(tls);
+    tokio::io::AsyncWriteExt::write_all(&mut c.stream, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let head = c.read_head().await.expect("no answer after the handshake");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(says_close(&head), "{head}");
+    assert_eq!(c.read_exact(1).await.unwrap(), b"t");
+    assert!(c.closed().await, "kept open after its first request");
+    // The new listeners serve the address.
+    tokio::task::block_in_place(|| assert_eq!(get(pb), "b2"));
 }

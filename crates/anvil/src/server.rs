@@ -350,7 +350,9 @@ impl ListenerSupervisor {
     /// The first half of applying `staged`, before the new snapshot is stored: the removed
     /// loops stop accepting, and their connections are told to close once their in-flight
     /// requests are answered, served meanwhile by `keep` (the running snapshot, which knows
-    /// their listener) whenever the new one does not.
+    /// their listener) whenever the new one does not. Where an addition takes the socket
+    /// over, the address stays served: connections that have not served a request yet
+    /// still answer their first (`ConnGroup::close_taken_over`).
     pub(crate) fn retire(&self, staged: &mut Staged, keep: &Arc<crate::runtime::Runtime>) {
         let mut loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
         let Some(running) = loops.as_mut() else {
@@ -363,7 +365,15 @@ impl ListenerSupervisor {
             if let Some(i) = found {
                 // Dropping the entry stops the loop.
                 let r = running.swap_remove(i);
-                r.conns.close_after_in_flight(Some(keep.clone()));
+                let taken = staged
+                    .additions
+                    .iter()
+                    .any(|a| a.after.as_ref() == Some(&key));
+                if taken {
+                    r.conns.close_taken_over(Some(keep.clone()));
+                } else {
+                    r.conns.close_after_in_flight(Some(keep.clone()));
+                }
                 staged.stopped.push((key, r.done.clone()));
             }
         }
@@ -612,7 +622,8 @@ async fn accept_loop(
                     return;
                 };
                 let mut member = member;
-                // A connection still in its handshake holds no request: closing ends it.
+                // A connection still in its handshake holds no request: closing ends it,
+                // unless its socket is served on (handed off, or taken over by a reload).
                 let shaken = tokio::select! {
                     biased;
                     shaken = handshake(&config, stream, shared.limits.header_timeout) => shaken,

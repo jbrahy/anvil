@@ -56,6 +56,12 @@ pub(crate) struct ConnGroup {
     /// or an idle keep-alive one, may be sending one now); each next request is answered
     /// with `Connection: close`, within the header or idle timeout and the drain's cap.
     handed_off: AtomicBool,
+    /// Set before closing when the listener was retired but its socket stays served (a
+    /// reload took it over under another listener, or with TLS turned on or off): a
+    /// connection that has not served a request yet (in its TLS handshake, or before its
+    /// first request) is not closed for that; it answers its first request, with
+    /// `Connection: close`, within the header timeout. Idle served ones close at once.
+    taken_over: AtomicBool,
 }
 
 impl ConnGroup {
@@ -65,6 +71,7 @@ impl ConnGroup {
             tx: tokio::sync::watch::channel(false).0,
             keep: std::sync::OnceLock::new(),
             handed_off: AtomicBool::new(false),
+            taken_over: AtomicBool::new(false),
         })
     }
 
@@ -91,6 +98,13 @@ impl ConnGroup {
     /// or before their first request are served one request too.
     pub(crate) fn close_handed_off(&self, keep: Option<Arc<Runtime>>) {
         self.mark_handed_off();
+        self.close_after_in_flight(keep);
+    }
+
+    /// `close_after_in_flight` for a listener whose socket a reload's new listener takes
+    /// over: connections that have not served a request yet are served one.
+    pub(crate) fn close_taken_over(&self, keep: Option<Arc<Runtime>>) {
+        self.taken_over.store(true, Ordering::SeqCst);
         self.close_after_in_flight(keep);
     }
 
@@ -144,12 +158,24 @@ impl ConnHandle {
         self.group.handed_off.load(Ordering::SeqCst)
     }
 
-    /// Completes once the connection is to close, unless its socket was handed off: then
-    /// never, so a TLS handshake under way finishes (it is bounded on its own). The flag
-    /// is read once the closing is seen; a later mark does not reopen a closed one.
+    /// Whether the group closes because a reload's new listener took its socket over.
+    fn taken_over(&self) -> bool {
+        self.group.taken_over.load(Ordering::SeqCst)
+    }
+
+    /// Whether a closing connection still reads its next request: after a handoff always,
+    /// after a takeover only when it has `served` none yet.
+    pub(crate) fn grace(&self, served: bool) -> bool {
+        self.handed_off() || (!served && self.taken_over())
+    }
+
+    /// Completes once the connection is to close, unless its socket was handed off or
+    /// taken over: then never, so a TLS handshake under way finishes (it is bounded on its
+    /// own). The flags are read once the closing is seen; a later mark does not reopen a
+    /// closed one.
     pub(crate) async fn wait_closing_to_cut(&mut self) {
         self.wait_closing().await;
-        if self.handed_off() {
+        if self.grace(false) {
             std::future::pending::<()>().await;
         }
     }
