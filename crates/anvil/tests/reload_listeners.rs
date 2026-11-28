@@ -74,16 +74,25 @@ impl Drop for Anvil {
 }
 
 impl Anvil {
+    /// `start` with `[global.sandbox] mode = "off"`, for a test whose reload binds a port
+    /// the config did not bind at startup: the sandbox refuses that where Landlock can
+    /// confine ports (D5), which `sandbox_run` tests. Every other test here runs sandboxed.
+    fn start_unguarded(top: &str, rest: &str, listeners: usize) -> Anvil {
+        Anvil::start(
+            &format!("[global.sandbox]\nmode = \"off\"\n\n{top}"),
+            rest,
+            listeners,
+        )
+    }
+
     /// Starts anvil on `rest` (listeners and anything else) and waits until `listeners`
     /// listeners are announced.
     fn start(top: &str, rest: &str, listeners: usize) -> Anvil {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("admin.sock");
         let config = dir.path().join("anvil.toml");
-        // These tests bind new ports by reload, which the sandbox refuses where Landlock can
-        // confine ports (D5: listener ports are fixed at startup); `sandbox_run` tests that.
         let top = format!(
-            "[global]\nadmin_socket = \"{}\"\n\n[global.sandbox]\nmode = \"off\"\n\n{top}\n",
+            "[global]\nadmin_socket = \"{}\"\n\n{top}\n",
             socket.display()
         );
         std::fs::write(&config, format!("{top}{rest}")).unwrap();
@@ -229,7 +238,7 @@ fn removed(name: &str, port: u16) -> Value {
 #[test]
 fn reload_adds_listener_without_disturbing_others() {
     let (pa, pb) = (free_port(), free_port());
-    let anvil = Anvil::start("", &respond("a", pa, "a"), 1);
+    let anvil = Anvil::start_unguarded("", &respond("a", pa, "a"), 1);
     // A long-lived connection to A, used before and after the reload.
     let mut kept = connect(pa).unwrap();
     kept.write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
@@ -266,7 +275,7 @@ fn added_listener_shares_the_connection_limits() {
     for limit in ["max_connections = 1", "max_connections_per_ip = 1"] {
         let (pa, pb) = (free_port(), free_port());
         let top = format!("[global.limits]\n{limit}\n");
-        let anvil = Anvil::start(&top, &respond("a", pa, "a"), 1);
+        let anvil = Anvil::start_unguarded(&top, &respond("a", pa, "a"), 1);
         let r = anvil.reload(&(respond("a", pa, "a") + &respond("b", pb, "b")));
         assert_eq!(r["ok"], true, "{r}");
         // A holds the only slot.
@@ -367,7 +376,7 @@ fn reload_removes_listener_drains_in_flight() {
 #[test]
 fn reload_changed_bind_is_remove_then_add() {
     let (p1, p2) = (free_port(), free_port());
-    let anvil = Anvil::start("", &respond("a", p1, "a"), 1);
+    let anvil = Anvil::start_unguarded("", &respond("a", p1, "a"), 1);
     assert_eq!(get(p1), "a");
     let r = anvil.reload(&respond("a", p2, "a"));
     assert_eq!(r["ok"], true, "{r}");
@@ -403,7 +412,7 @@ fn reload_failure_leaves_old_listeners_untouched() {
     // Held by this test: anvil cannot bind it.
     let held = TcpListener::bind("127.0.0.1:0").unwrap();
     let pc = held.local_addr().unwrap().port();
-    let anvil = Anvil::start("", &respond("a", pa, "a"), 1);
+    let anvil = Anvil::start_unguarded("", &respond("a", pa, "a"), 1);
     // B is added by a reload: new listeners are as safe as old ones.
     let r = anvil.reload(&(respond("a", pa, "a") + &respond("b", pb, "b")));
     assert_eq!(r["ok"], true, "{r}");
@@ -473,7 +482,8 @@ async fn reload_adds_tls_listener_with_the_running_certificates() {
         "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n",
         certs.display()
     );
-    let anvil = tokio::task::block_in_place(|| Anvil::start(&top, &tls_listener("a", pa), 1));
+    let anvil =
+        tokio::task::block_in_place(|| Anvil::start_unguarded(&top, &tls_listener("a", pa), 1));
     let r = tokio::task::block_in_place(|| {
         anvil.reload(&(tls_listener("a", pa) + &tls_listener("t", pt)))
     });
@@ -648,7 +658,7 @@ async fn added_listener_on_http_port_answers_http01() {
 #[test]
 fn sighup_adds_and_removes_listeners() {
     let (pa, pb) = (free_port(), free_port());
-    let mut anvil = Anvil::start("", &respond("a", pa, "a"), 1);
+    let mut anvil = Anvil::start_unguarded("", &respond("a", pa, "a"), 1);
     anvil.write(&(respond("a", pa, "a") + &respond("b", pb, "b")));
     anvil.hup();
     anvil.wait_err("anvil: reloaded");
@@ -670,7 +680,7 @@ fn sighup_adds_and_removes_listeners() {
 #[test]
 fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     let (pa, pb) = (free_port(), free_port());
-    let anvil = Anvil::start("", &respond("a", pa, "a"), 1);
+    let anvil = Anvil::start_unguarded("", &respond("a", pa, "a"), 1);
     let socket = anvil.socket.to_str().unwrap().to_string();
     anvil.write(&(respond("a", pa, "a") + &respond("b", pb, "b")));
     let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
@@ -710,7 +720,7 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
 #[test]
 fn admin_reload_survives_a_client_that_leaves() {
     let (pa, pb) = (free_port(), free_port());
-    let anvil = Anvil::start("", &respond("a", pa, "a"), 1);
+    let anvil = Anvil::start_unguarded("", &respond("a", pa, "a"), 1);
     anvil.write(&(respond("a", pa, "a") + &respond("b", pb, "b")));
     let mut s = UnixStream::connect(&anvil.socket).unwrap();
     s.write_all(b"{\"cmd\":\"reload\"}\n").unwrap();
