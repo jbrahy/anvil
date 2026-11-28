@@ -616,7 +616,8 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
 }
 
 /// Regression that fails it: an admin client that disconnects right after sending
-/// `reload` cancels the reload part way.
+/// `reload` cancels the reload part way (the reload runs in the connection's future, and
+/// that future is dropped once the client is seen to have gone).
 #[test]
 fn admin_reload_survives_a_client_that_leaves() {
     let (pa, pb) = (free_port(), free_port());
