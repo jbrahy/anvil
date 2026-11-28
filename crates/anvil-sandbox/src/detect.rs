@@ -18,21 +18,32 @@ pub enum SeccompSupport {
     Absent,
     /// A kernel whose seccomp lacks the kill-process action (before Linux 4.14).
     NoKillProcess,
-    /// The seccomp call refused with `errno` and `/proc/sys/kernel/seccomp/actions_avail`
+    /// The seccomp call answered EINVAL (`errno`) and `/proc/sys/kernel/seccomp/actions_avail`
     /// could not be read either (`file`), so whether the kernel has it cannot be told.
     Unreadable {
         errno: i32,
         file: std::io::ErrorKind,
     },
-    /// The seccomp call refused with `errno` although the kernel lists the kill-process
-    /// action: an emulator (Rosetta, qemu-user) or an outer filter that denies seccomp.
+    /// The seccomp call answered EINVAL (`errno`), the answer of a kernel that does not know
+    /// the question, although the kernel lists the kill-process action: the call is not
+    /// implemented here, as under an emulator (Rosetta answers EINVAL to every seccomp
+    /// operation).
     Refused { errno: i32 },
+    /// The seccomp call was refused with another `errno` (EPERM, EACCES, ...): an outer
+    /// filter or security policy denies seccomp on a kernel that has it. Unlike the others,
+    /// this fails the start in enforce (design 5.3); best-effort warns and goes on.
+    Blocked { errno: i32 },
 }
 
 impl SeccompSupport {
     /// Whether a filter can be installed.
     pub fn is_available(self) -> bool {
         self == Self::Available
+    }
+
+    /// Whether seccomp is there but denied, so enforce must not start without it.
+    pub fn is_blocked(self) -> bool {
+        matches!(self, Self::Blocked { .. })
     }
 
     /// Why seccomp cannot be used, for the operator; `None` when it can.
@@ -53,7 +64,12 @@ impl SeccompSupport {
             ),
             Self::Refused { errno } => format!(
                 "the seccomp call refuses filters here (errno {errno}) although the kernel \
-                 lists kill_process: an emulator (Rosetta, qemu-user) or an outer filter"
+                 lists kill_process: not implemented here, as under an emulator (Rosetta, \
+                 qemu-user)"
+            ),
+            Self::Blocked { errno } => format!(
+                "the seccomp call is refused (errno {errno}) on a kernel that has seccomp: an \
+                 outer filter or security policy denies it"
             ),
         })
     }
@@ -88,12 +104,15 @@ pub fn detect() -> SandboxSupport {
 fn seccomp_support(call: Result<(), i32>, file: std::io::Result<String>) -> SeccompSupport {
     const ENOSYS: i32 = 38;
     const EOPNOTSUPP: i32 = 95;
+    const EINVAL: i32 = 22;
     let Err(errno) = call else {
         return SeccompSupport::Available;
     };
     match (errno, file) {
         (ENOSYS, _) => SeccompSupport::Absent,
         (EOPNOTSUPP, _) => SeccompSupport::NoKillProcess,
+        // Only EINVAL means "not implemented here"; any other refusal is a denial.
+        (e, _) if e != EINVAL => SeccompSupport::Blocked { errno },
         (_, Ok(actions)) if offers_kill_process(&actions) => SeccompSupport::Refused { errno },
         // Readable without kill_process: a kernel before 4.14.
         (_, Ok(_)) => SeccompSupport::NoKillProcess,
@@ -230,6 +249,15 @@ mod tests {
         assert!(!why.contains("not supported"), "{why}");
         let refused = SeccompSupport::Refused { errno: 22 }.reason().unwrap();
         assert!(refused.contains("emulator"), "{refused}");
+        // Regression: an outer filter's EPERM or EACCES taken as "not supported" (skipped
+        // even in enforce), whatever the file says.
+        for (errno, file) in [(1, all()), (13, all()), (1, hidden()), (13, hidden())] {
+            let s = seccomp_support(Err(errno), file);
+            assert_eq!(s, SeccompSupport::Blocked { errno });
+            assert!(s.is_blocked());
+            assert!(s.reason().unwrap().contains("outer filter"));
+        }
+        assert!(!SeccompSupport::Refused { errno: 22 }.is_blocked());
         assert_eq!(SeccompSupport::Available.reason(), None);
     }
 

@@ -28,6 +28,8 @@ const TESTS: &[&str] = &[
     "seccomp_kills_other_prctl_options",
     "seccomp_panic_exits_normally",
     "seccomp_abort_dies_by_sigabrt",
+    "seccomp_stack_overflow_dies_as_unfiltered",
+    "seccomp_kills_ping_sockets",
     "seccomp_allows_ordinary_work",
     "seccomp_unavailable_is_skipped_not_fatal",
 ];
@@ -166,12 +168,29 @@ mod linux {
                 )
                 .map_err(Into::into),
             ),
+            "socket-ping" => shown(
+                rustix::net::socket(
+                    rustix::net::AddressFamily::INET,
+                    rustix::net::SocketType::DGRAM,
+                    Some(rustix::net::ipproto::ICMP),
+                )
+                .map(drop)
+                .map_err(Into::into),
+            ),
+            "overflow" => format!("{}", deep(0)),
             "panic" => panic!("a deliberate panic in the confined child"),
             "abort" => std::process::abort(),
             "work" => work(dir),
             other => panic!("unknown scenario {other}"),
         };
         println!("survived {result}");
+    }
+
+    /// Recurses until the stack's guard page is hit.
+    #[allow(unconditional_recursion)]
+    fn deep(n: u64) -> u64 {
+        let frame = std::hint::black_box([n; 128]);
+        deep(n + 1).wrapping_add(frame[7])
     }
 
     /// Threads started after the filters: each, and one started by one of them, reports its
@@ -369,6 +388,28 @@ mod linux {
                 let s = spawn("abort", &[]);
                 assert!(s.killed_by(SIGABRT), "{:?}", s.status);
             }
+            // Regression: the stack overflow handler (sigaltstack, its message, the abort
+            // that follows) needing a call the list lacks, so an overflow would look like a
+            // seccomp kill. It must end exactly as the unfiltered overflow does.
+            "seccomp_stack_overflow_dies_as_unfiltered" => {
+                let off = spawn("overflow-off", &[]);
+                let on = spawn("overflow", &[]);
+                assert!(off.status.signal().is_some(), "{:?}", off.status);
+                assert_eq!(on.status.signal(), off.status.signal(), "{:?}", on.status);
+                assert!(!on.killed_by(SIGSYS));
+                // glibc builds print Rust's message and abort (SIGABRT); on musl the
+                // overflow ends by SIGSEGV with no message, filtered or not.
+                let message = "overflowed its stack";
+                assert_eq!(
+                    on.err.contains(message),
+                    off.err.contains(message),
+                    "{}",
+                    on.err
+                );
+            }
+            // Regression: socket protocols not filtered: an ICMP ping socket (open to
+            // unprivileged users where net.ipv4.ping_group_range allows it) reachable.
+            "seccomp_kills_ping_sockets" => kills("socket-ping"),
             "seccomp_allows_ordinary_work" => {
                 let s = spawn("work", &[]);
                 assert!(s.status.success(), "{:?}", s.status);

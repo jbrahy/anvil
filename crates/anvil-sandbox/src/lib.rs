@@ -223,6 +223,14 @@ fn apply_on(
         return Ok(report);
     }
     let support = platform.support();
+    // Seccomp present but denied (an outer filter or policy) is a failure in enforce, found
+    // before anything is applied; best-effort reports it skipped with the reason below.
+    if mode == SandboxMode::Enforce && support.seccomp.is_blocked() {
+        return Err(SandboxError::Apply {
+            capability: SandboxCapability::Seccomp,
+            reason: support.seccomp.reason().unwrap_or_default(),
+        });
+    }
     let mut supported = Vec::new();
     for capability in [SandboxCapability::Landlock, SandboxCapability::Seccomp] {
         match unsupported(capability, support) {
@@ -560,6 +568,33 @@ mod tests {
                 assert_eq!(report.skipped, [(Seccomp, seccomp.reason().unwrap())]);
                 assert_eq!(report.seccomp_syscalls, 0);
             }
+        }
+    }
+
+    /// Regression: an outer filter or policy that refuses seccomp skipped in enforce (the
+    /// edge would run unfiltered), or anything applied before the refusal; or best-effort
+    /// failing on it instead of warning.
+    #[test]
+    fn blocked_seccomp_fails_enforce_and_is_skipped_in_best_effort() {
+        for errno in [1, 13] {
+            let blocked = SeccompSupport::Blocked { errno };
+            let support = SandboxSupport {
+                landlock_abi: Some(10),
+                seccomp: blocked,
+            };
+            let platform = fake(support, Some(1));
+            assert_eq!(
+                run(&platform, SandboxMode::Enforce),
+                Err(SandboxError::Apply {
+                    capability: Seccomp,
+                    reason: blocked.reason().unwrap()
+                })
+            );
+            assert!(platform.order.borrow().is_empty());
+            let platform = fake(support, Some(1));
+            let report = run(&platform, SandboxMode::BestEffort).unwrap();
+            assert_eq!(report.applied, [Landlock]);
+            assert_eq!(report.skipped, [(Seccomp, blocked.reason().unwrap())]);
         }
     }
 

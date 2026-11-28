@@ -98,7 +98,6 @@ pub(crate) mod linux {
         SYS_symlinkat,
         SYS_fsync,
         SYS_fdatasync,
-        SYS_fcntl,
         SYS_getcwd,
         // Sockets (creation is filtered below).
         SYS_accept4,
@@ -159,11 +158,13 @@ pub(crate) mod linux {
     #[cfg(target_arch = "aarch64")]
     const ARCH_ONLY: Table = &[(38, "SYS_renameat")];
 
-    /// glibc calls the older call wherever `__NR_<name>` exists, so on x86_64 the same
-    /// operations arrive by these numbers. Each grants nothing its `*at`, `ppoll` or
-    /// `epoll_pwait` form above does not.
+    /// glibc and musl call the older call wherever `__NR_<name>` exists, so on x86_64 the
+    /// same operations arrive by these numbers (musl's `open`, `stat`, `lstat`, `rename`,
+    /// `readlink` in realpath, `poll` in its resolver). Each grants nothing its `*at`,
+    /// `ppoll` or `epoll_pwait` form above does not.
     #[cfg(target_arch = "x86_64")]
     const ARCH_ONLY: Table = table![
+        SYS_open,
         SYS_renameat,
         SYS_rename,
         SYS_unlink,
@@ -189,13 +190,19 @@ pub(crate) mod linux {
     #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000;
 
-    /// The aarch64 list was derived from, and is run by, the full suite on a real kernel.
+    /// aarch64 with glibc and with musl: derived from, and run by, the full suite on a real
+    /// kernel (the musl build in an Alpine container, see the Task 4 fix report).
     #[cfg(target_arch = "aarch64")]
     const UNVERIFIED: Option<&str> = None;
-    /// The x86_64 list is derived from the aarch64 evidence and glibc's x86_64 sources, and
-    /// checked by evaluating the compiled program, but no x86_64 kernel has run it: the
-    /// emulator available (Rosetta) refuses seccomp.
-    #[cfg(target_arch = "x86_64")]
+    /// x86_64 (glibc or musl): derived from the aarch64 evidence and the C library's x86_64
+    /// sources, and checked by evaluating the compiled program, but no x86_64 kernel has run
+    /// it: the emulator available (Rosetta) refuses seccomp.
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    const UNVERIFIED: Option<&str> = Some(
+        "the x86_64 musl allowlist has not been run under a real x86_64 kernel: a call it \
+         lacks kills the process (SIGSYS, audit type 1326 names the call)",
+    );
+    #[cfg(all(target_arch = "x86_64", not(target_env = "musl")))]
     const UNVERIFIED: Option<&str> = Some(
         "the x86_64 allowlist has not been run under a real x86_64 kernel: a call it lacks \
          kills the process (SIGSYS, audit type 1326 names the call)",
@@ -207,26 +214,49 @@ pub(crate) mod linux {
     // libc::Ioctl is c_ulong on glibc (a no-op cast here) and c_int on musl.
     #[allow(clippy::unnecessary_cast)]
     fn conditioned(pid: u32) -> Vec<(i64, Vec<SeccompRule>)> {
+        let exec = libc::PROT_EXEC as u64;
         let wx = (libc::PROT_WRITE | libc::PROT_EXEC) as u64;
+        let anonymous = libc::MAP_ANONYMOUS as u64;
         let thread = libc::CLONE_THREAD as u64;
-        vec![
+        let mut socket = vec![rule(&[eq(0, libc::AF_UNIX as u64)])];
+        // IPv4 and IPv6 with the default protocol, TCP or UDP only: an ICMP "ping" socket
+        // (SOCK_DGRAM, IPPROTO_ICMP or ICMPV6, open to unprivileged users where
+        // net.ipv4.ping_group_range allows it) is refused, as are raw protocols.
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            for protocol in [0, libc::IPPROTO_TCP, libc::IPPROTO_UDP] {
+                socket.push(rule(&[eq(0, family as u64), eq(2, protocol as u64)]));
+            }
+        }
+        // Route netlink, which glibc's getaddrinfo uses to order addresses (RFC 3484).
+        socket.push(rule(&[
+            eq(0, libc::AF_NETLINK as u64),
+            eq(2, libc::NETLINK_ROUTE as u64),
+        ]));
+        #[cfg_attr(not(target_env = "musl"), allow(unused_mut))]
+        let mut all = vec![
             // Threads only: a new process (fork, vfork, posix_spawn) lacks CLONE_THREAD.
             (libc::SYS_clone, vec![rule(&[masked(0, thread, thread)])]),
-            // IPv4 and IPv6 (listeners, upstreams, DNS), Unix (admin socket, upgrade,
-            // sd_notify), and route netlink, which glibc's getaddrinfo uses to order
-            // addresses (RFC 3484). Raw and packet sockets would need dropped capabilities
-            // anyway; other netlink families are refused.
+            // Unix (admin socket, upgrade, sd_notify), IPv4 and IPv6 (listeners, upstreams,
+            // DNS) and route netlink. Packet sockets and other netlink families are refused.
+            (libc::SYS_socket, socket),
+            // The commands std, tokio, glibc and musl use on descriptors (seen: GETFD, SETFD,
+            // GETFL, SETFL, DUPFD_CLOEXEC; DUPFD is musl's dup fallback). Refused among the
+            // rest: F_SETOWN, F_SETOWN_EX and F_SETSIG (they redirect SIGIO and SIGURG to
+            // any process, which would bypass the kill rule), leases, notify, locks and
+            // pipe sizes. 64-bit targets have no fcntl64.
             (
-                libc::SYS_socket,
-                vec![
-                    rule(&[eq(0, libc::AF_UNIX as u64)]),
-                    rule(&[eq(0, libc::AF_INET as u64)]),
-                    rule(&[eq(0, libc::AF_INET6 as u64)]),
-                    rule(&[
-                        eq(0, libc::AF_NETLINK as u64),
-                        eq(2, libc::NETLINK_ROUTE as u64),
-                    ]),
-                ],
+                libc::SYS_fcntl,
+                one_of(
+                    1,
+                    &[
+                        libc::F_DUPFD as u64,
+                        libc::F_DUPFD_CLOEXEC as u64,
+                        libc::F_GETFD as u64,
+                        libc::F_SETFD as u64,
+                        libc::F_GETFL as u64,
+                        libc::F_SETFL as u64,
+                    ],
+                ),
             ),
             // tokio's signal and wakeup pipes.
             (
@@ -234,7 +264,8 @@ pub(crate) mod linux {
                 vec![rule(&[eq(0, libc::AF_UNIX as u64)])],
             ),
             // FIONBIO: non-blocking sockets. FIONREAD: glibc's resolver sizes each answer.
-            // FIOCLEX and FIONCLEX: std's close-on-exec fallback. TCGETS: isatty, a read.
+            // FIOCLEX and FIONCLEX: std's close-on-exec fallback. TCGETS (glibc) and
+            // TIOCGWINSZ (musl, also its stdout line buffering check): isatty, reads.
             (
                 libc::SYS_ioctl,
                 one_of(
@@ -245,6 +276,7 @@ pub(crate) mod linux {
                         libc::FIOCLEX as u64,
                         libc::FIONCLEX as u64,
                         libc::TCGETS as u64,
+                        libc::TIOCGWINSZ as u64,
                     ],
                 ),
             ),
@@ -262,16 +294,31 @@ pub(crate) mod linux {
                     ],
                 ),
             ),
-            // Never writable and executable at once. Executable alone stays allowed: glibc
-            // maps an NSS module (dlopen) on the first lookup after startup.
-            (libc::SYS_mmap, not_write_and_exec(wx)),
-            (libc::SYS_mprotect, not_write_and_exec(wx)),
+            // No new executable memory except a file mapped read and execute: glibc maps an
+            // NSS module (dlopen) that way on the first lookup after startup. Anonymous
+            // executable memory, writable and executable at once, and mprotect to
+            // executable (map writable, write, then make it executable) are refused.
+            (
+                libc::SYS_mmap,
+                vec![
+                    rule(&[masked(2, exec, 0)]),
+                    rule(&[masked(2, wx, exec), masked(3, anonymous, 0)]),
+                ],
+            ),
+            (libc::SYS_mprotect, vec![rule(&[masked(2, exec, 0)])]),
             // Signal 0 only: the binary upgrade's liveness probe of the old process.
             (libc::SYS_kill, vec![rule(&[eq(1, 0)])]),
-            // This process only: abort (a panic with panic=abort, a failed allocation) raises
-            // SIGABRT with tgkill on itself.
+            // This process only: abort (a panic with panic=abort, a failed allocation, a
+            // stack overflow) raises SIGABRT with tgkill on itself.
             (libc::SYS_tgkill, vec![rule(&[eq(0, u64::from(pid))])]),
-        ]
+        ];
+        // musl's raise and abort send SIGABRT with tkill(own tid). tkill takes a thread id
+        // only, which a filter cannot tie to this process: SIGABRT alone is allowed, so a
+        // compromised anvil could abort a thread of another process it may signal (same
+        // uid; a root anvil, which D2 warns about, any root process).
+        #[cfg(target_env = "musl")]
+        all.push((libc::SYS_tkill, vec![rule(&[eq(1, libc::SIGABRT as u64)])]));
+        all
     }
 
     fn eq(index: u8, value: u64) -> SeccompCondition {
@@ -295,13 +342,6 @@ pub(crate) mod linux {
 
     fn one_of(index: u8, values: &[u64]) -> Vec<SeccompRule> {
         values.iter().map(|v| rule(&[eq(index, *v)])).collect()
-    }
-
-    fn not_write_and_exec(wx: u64) -> Vec<SeccompRule> {
-        [0, libc::PROT_WRITE as u64, libc::PROT_EXEC as u64]
-            .into_iter()
-            .map(|v| rule(&[masked(2, wx, v)]))
-            .collect()
     }
 
     /// Every allowed call, with the rules of the conditioned ones (empty: any arguments).
@@ -491,6 +531,23 @@ mod tests {
             }
             // Outside the loop, so removing clone3 from the table cannot hide it.
             assert_eq!(call(libc::SYS_clone3, NONE), ENOSYS);
+            // The calls a static musl build makes on x86_64 by their older numbers (from
+            // the audit of its binary); likewise named, so dropping one is seen.
+            #[cfg(target_arch = "x86_64")]
+            for nr in [
+                libc::SYS_open,
+                libc::SYS_stat,
+                libc::SYS_lstat,
+                libc::SYS_poll,
+                libc::SYS_rename,
+                libc::SYS_unlink,
+                libc::SYS_rmdir,
+                libc::SYS_mkdir,
+                libc::SYS_symlink,
+                libc::SYS_readlink,
+            ] {
+                assert_eq!(call(nr, NONE), ALLOW, "{nr}");
+            }
         }
 
         /// Fails if one of these is ever added: anvil starts no program and needs none.
@@ -512,7 +569,6 @@ mod tests {
                 libc::SYS_perf_event_open,
                 libc::SYS_userfaultfd,
                 libc::SYS_kexec_load,
-                libc::SYS_kexec_file_load,
                 libc::SYS_io_uring_setup,
                 libc::SYS_io_uring_enter,
                 libc::SYS_io_uring_register,
@@ -552,7 +608,6 @@ mod tests {
                 libc::SYS_move_pages,
                 libc::SYS_migrate_pages,
                 libc::SYS_process_madvise,
-                libc::SYS_tkill,
                 libc::SYS_rt_sigqueueinfo,
                 libc::SYS_rt_tgsigqueueinfo,
                 libc::SYS_wait4,
@@ -562,6 +617,12 @@ mod tests {
                 libc::SYS_fchownat,
                 libc::SYS_linkat,
             ];
+            // musl's abort uses tkill (SIGABRT only, checked in arguments_are_checked).
+            #[cfg(not(target_env = "musl"))]
+            never.push(libc::SYS_tkill);
+            // The libc crate has no musl aarch64 constant for it.
+            #[cfg(not(target_env = "musl"))]
+            never.push(libc::SYS_kexec_file_load);
             #[cfg(target_arch = "x86_64")]
             never.extend([
                 libc::SYS_fork,
@@ -615,6 +676,13 @@ mod tests {
                 | libc::CLONE_SETTLS
                 | libc::CLONE_PARENT_SETTID
                 | libc::CLONE_CHILD_CLEARTID) as u64;
+            // asm-generic/fcntl.h, the same on aarch64 and x86_64 (not in the libc crate).
+            const F_SETSIG: u64 = 10;
+            const F_SETOWN_EX: u64 = 15;
+            let anon = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
+            let private = libc::MAP_PRIVATE as u64;
+            let inet = libc::AF_INET as u64;
+            let inet6 = libc::AF_INET6 as u64;
             let cases: &[(&str, i64, [u64; 6], u32)] = &[
                 ("clone thread", libc::SYS_clone, with(0, flags), ALLOW),
                 (
@@ -736,12 +804,164 @@ mod tests {
                     KILL,
                 ),
                 ("mmap rw", libc::SYS_mmap, with(2, 3), ALLOW),
-                ("mmap rx", libc::SYS_mmap, with(2, 5), ALLOW),
+                (
+                    "mmap anonymous rw",
+                    libc::SYS_mmap,
+                    [0, 4096, 3, anon, 0, 0],
+                    ALLOW,
+                ),
+                (
+                    "mmap file rx",
+                    libc::SYS_mmap,
+                    [0, 4096, 5, private, 3, 0],
+                    ALLOW,
+                ),
+                (
+                    "mmap anonymous rx",
+                    libc::SYS_mmap,
+                    [0, 4096, 5, anon, 0, 0],
+                    KILL,
+                ),
+                (
+                    "mmap anonymous x",
+                    libc::SYS_mmap,
+                    [0, 4096, 4, anon, 0, 0],
+                    KILL,
+                ),
                 ("mmap none", libc::SYS_mmap, with(2, 0), ALLOW),
-                ("mmap rwx", libc::SYS_mmap, with(2, 7), KILL),
-                ("mmap wx", libc::SYS_mmap, with(2, 6), KILL),
-                ("mprotect rx", libc::SYS_mprotect, with(2, 5), ALLOW),
+                (
+                    "mmap file rwx",
+                    libc::SYS_mmap,
+                    [0, 4096, 7, private, 3, 0],
+                    KILL,
+                ),
+                (
+                    "mmap file wx",
+                    libc::SYS_mmap,
+                    [0, 4096, 6, private, 3, 0],
+                    KILL,
+                ),
+                ("mprotect none", libc::SYS_mprotect, with(2, 0), ALLOW),
+                ("mprotect r", libc::SYS_mprotect, with(2, 1), ALLOW),
+                ("mprotect rw", libc::SYS_mprotect, with(2, 3), ALLOW),
+                ("mprotect rx", libc::SYS_mprotect, with(2, 5), KILL),
+                ("mprotect x", libc::SYS_mprotect, with(2, 4), KILL),
                 ("mprotect rwx", libc::SYS_mprotect, with(2, 7), KILL),
+                (
+                    "fcntl F_GETFD",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_GETFD as u64),
+                    ALLOW,
+                ),
+                (
+                    "fcntl F_SETFL",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_SETFL as u64),
+                    ALLOW,
+                ),
+                (
+                    "fcntl F_DUPFD_CLOEXEC",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_DUPFD_CLOEXEC as u64),
+                    ALLOW,
+                ),
+                (
+                    "fcntl F_SETOWN",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_SETOWN as u64),
+                    KILL,
+                ),
+                (
+                    "fcntl F_SETOWN_EX",
+                    libc::SYS_fcntl,
+                    with(1, F_SETOWN_EX),
+                    KILL,
+                ),
+                ("fcntl F_SETSIG", libc::SYS_fcntl, with(1, F_SETSIG), KILL),
+                (
+                    "fcntl F_SETLEASE",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_SETLEASE as u64),
+                    KILL,
+                ),
+                (
+                    "fcntl F_NOTIFY",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_NOTIFY as u64),
+                    KILL,
+                ),
+                (
+                    "fcntl F_SETLK",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_SETLK as u64),
+                    KILL,
+                ),
+                (
+                    "fcntl F_SETPIPE_SZ",
+                    libc::SYS_fcntl,
+                    with(1, libc::F_SETPIPE_SZ as u64),
+                    KILL,
+                ),
+                (
+                    "socket inet tcp",
+                    libc::SYS_socket,
+                    [inet, 1, 6, 0, 0, 0],
+                    ALLOW,
+                ),
+                (
+                    "socket inet udp",
+                    libc::SYS_socket,
+                    [inet, 2, 17, 0, 0, 0],
+                    ALLOW,
+                ),
+                (
+                    "socket inet6 udp",
+                    libc::SYS_socket,
+                    [inet6, 2, 17, 0, 0, 0],
+                    ALLOW,
+                ),
+                (
+                    "socket inet ping",
+                    libc::SYS_socket,
+                    [inet, 2, 1, 0, 0, 0],
+                    KILL,
+                ),
+                (
+                    "socket inet6 ping",
+                    libc::SYS_socket,
+                    [inet6, 2, 58, 0, 0, 0],
+                    KILL,
+                ),
+                (
+                    "socket inet raw",
+                    libc::SYS_socket,
+                    [inet, 3, 255, 0, 0, 0],
+                    KILL,
+                ),
+                (
+                    "socket inet sctp",
+                    libc::SYS_socket,
+                    [inet, 1, 132, 0, 0, 0],
+                    KILL,
+                ),
+                (
+                    "ioctl TIOCGWINSZ",
+                    libc::SYS_ioctl,
+                    with(1, libc::TIOCGWINSZ as u64),
+                    ALLOW,
+                ),
+                // musl's abort: SIGABRT only; glibc builds never use tkill.
+                (
+                    "tkill abort",
+                    libc::SYS_tkill,
+                    [77, libc::SIGABRT as u64, 0, 0, 0, 0],
+                    if cfg!(target_env = "musl") {
+                        ALLOW
+                    } else {
+                        KILL
+                    },
+                ),
+                ("tkill term", libc::SYS_tkill, [77, 15, 0, 0, 0, 0], KILL),
                 ("kill probe", libc::SYS_kill, [1234, 0, 0, 0, 0, 0], ALLOW),
                 ("kill term", libc::SYS_kill, [1234, 15, 0, 0, 0, 0], KILL),
                 (

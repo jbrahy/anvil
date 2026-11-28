@@ -570,10 +570,16 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
                 envelope.bind_ports.len()
             ),
             anvil_sandbox::SandboxCapability::Seccomp => tracing::info!(
-                "sandbox: {c} applied ({} system calls allowed for {}; any other kills \
-                 anvil with SIGSYS, which the kernel logs as audit type 1326 naming the call)",
+                "sandbox: {c} applied ({} system calls allowed for {} with {}; any other \
+                 kills anvil with SIGSYS, which the kernel logs as audit type 1326 naming \
+                 the call)",
                 report.seccomp_syscalls,
-                std::env::consts::ARCH
+                std::env::consts::ARCH,
+                if cfg!(target_env = "musl") {
+                    "musl"
+                } else {
+                    "glibc"
+                }
             ),
         }
     }
