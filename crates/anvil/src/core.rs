@@ -51,6 +51,10 @@ pub(crate) struct ConnGroup {
     /// The snapshot that still knows this listener, for the requests a retired connection
     /// still serves once the running config no longer has it.
     keep: std::sync::OnceLock<Arc<Runtime>>,
+    /// Set before closing when another process took the socket over (a binary upgrade):
+    /// a connection that has not sent its first request yet is a client that just
+    /// connected, not an idle one, so it is answered rather than closed.
+    handed_off: AtomicBool,
 }
 
 impl ConnGroup {
@@ -59,6 +63,7 @@ impl ConnGroup {
             closing: Arc::new(AtomicBool::new(false)),
             tx: tokio::sync::watch::channel(false).0,
             keep: std::sync::OnceLock::new(),
+            handed_off: AtomicBool::new(false),
         })
     }
 
@@ -79,6 +84,13 @@ impl ConnGroup {
         }
         self.closing.store(true, Ordering::SeqCst);
         self.tx.send_replace(true);
+    }
+
+    /// `close_after_in_flight` after a handoff: connections still in their TLS handshake
+    /// or before their first request are served one request too.
+    pub(crate) fn close_handed_off(&self, keep: Option<Arc<Runtime>>) {
+        self.handed_off.store(true, Ordering::SeqCst);
+        self.close_after_in_flight(keep);
     }
 
     /// The snapshot for one request on listener `listener`: the running one, unless the
@@ -118,6 +130,20 @@ impl ConnHandle {
     pub(crate) async fn wait_closing(&mut self) {
         // The group (and so the sender) lives as long as this handle.
         let _ = self.rx.wait_for(|closing| *closing).await;
+    }
+
+    /// Whether the group closes because its socket was handed to another process.
+    pub(crate) fn handed_off(&self) -> bool {
+        self.group.handed_off.load(Ordering::SeqCst)
+    }
+
+    /// Completes once the connection is to close, unless its socket was handed off: then
+    /// never, so a TLS handshake under way finishes (it is bounded on its own).
+    pub(crate) async fn wait_closing_to_cut(&mut self) {
+        self.wait_closing().await;
+        if self.handed_off() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

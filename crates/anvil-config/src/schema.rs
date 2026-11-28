@@ -252,6 +252,9 @@ pub struct Limits {
     pub max_tarpit: usize,
     /// Longest a graceful drain waits for in-flight requests: 1s to 10m.
     pub drain_cap: Duration,
+    /// Longest a binary upgrade handoff may take, from the request to the new process's
+    /// final acknowledgement: 1s to 10m.
+    pub upgrade_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -270,6 +273,7 @@ impl Default for Limits {
             max_connections_per_ip: None,
             max_tarpit: 1024,
             drain_cap: secs(30),
+            upgrade_timeout: secs(30),
         }
     }
 }

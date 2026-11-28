@@ -15,11 +15,12 @@ use arc_swap::ArcSwap;
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
 pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
@@ -295,6 +296,10 @@ pub(crate) type Dns = Option<Arc<anvil_acme::dns::DnsSolver>>;
 #[derive(Default)]
 pub(crate) struct AcmeControl {
     slot: Mutex<(Option<anvil_acme::SchedulerHandle>, AcmePlan, Dns)>,
+    /// Set (under `slot`) once shutdown began: a scheduler that starts later is stopped.
+    stopped: AtomicBool,
+    /// Held while shutting down, so every caller returns only once it is over.
+    shutting: tokio::sync::Mutex<()>,
 }
 
 impl AcmeControl {
@@ -322,9 +327,12 @@ impl AcmeControl {
 
     /// Stop the scheduler (cancelling its orders and removing their DNS-01 records) before
     /// the runtime shuts down.
+    /// Every caller returns once it is over, a second one included.
     pub(crate) async fn shutdown(&self) {
+        let _one = self.shutting.lock().await;
         let handle = {
             let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            self.stopped.store(true, Ordering::SeqCst);
             slot.0.take()
         };
         if let Some(mut h) = handle {
@@ -363,6 +371,12 @@ impl AcmeControl {
 
     pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if self.stopped.load(Ordering::SeqCst) {
+            // Its account loaded after shutdown began: it never orders.
+            let mut handle = handle;
+            tokio::spawn(async move { handle.shutdown(ACME_SHUTDOWN_WAIT).await });
+            return;
+        }
         // A reload may have replaced the solver since the scheduler was built.
         handle.set_dns(slot.2.clone());
         handle.set_routes(slot.1.0.clone(), slot.1.1.clone());
@@ -410,8 +424,32 @@ struct Inner {
     /// Facilitator calls in flight, across every snapshot: a reload never adds a second cap.
     facilitator_permits: Arc<Semaphore>,
     /// One reload at a time; also held by `certs_written`, so a certificate store loaded
-    /// before a write is never swapped in after the store loaded after it.
+    /// before a write is never swapped in after the store loaded after it. A binary
+    /// upgrade handoff holds it throughout, so the listeners do not change under it.
     lock: tokio::sync::Mutex<()>,
+    /// A binary upgrade handoff is under way.
+    handoff: Arc<AtomicBool>,
+    /// Where a handoff that this process gave its sockets in stands.
+    handed_off: watch::Sender<HandedOff>,
+}
+
+/// The old process's side of a handoff, as `run` follows it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HandedOff {
+    No,
+    /// The new process accepts; this one stopped accepting and drains.
+    Committed,
+    /// The old side's last words are written and its ACME is stopped: it may exit.
+    Finished,
+}
+
+/// Clears the handoff flag when dropped.
+pub(crate) struct HandoffUnderWay(Arc<AtomicBool>);
+
+impl Drop for HandoffUnderWay {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// How long shutdown waits for released tarpit holds to answer.
@@ -498,6 +536,8 @@ impl ReloadHandle {
                 facilitator_roots,
                 facilitator_permits,
                 lock: tokio::sync::Mutex::new(()),
+                handoff: Arc::new(AtomicBool::new(false)),
+                handed_off: watch::channel(HandedOff::No).0,
             }),
         })
     }
@@ -553,6 +593,12 @@ impl ReloadHandle {
     /// The first step of a drain, without waiting for anything. True when this call
     /// started it.
     pub(crate) fn begin_drain(&self) -> bool {
+        self.begin_drain_with(false)
+    }
+
+    /// `begin_drain`; `handed_off`: another process accepts on the sockets now, so a
+    /// connection that has not sent its first request is answered too.
+    fn begin_drain_with(&self, handed_off: bool) -> bool {
         let mut gate = self.inner.drain.gate();
         if gate.is_some() {
             return false;
@@ -564,9 +610,86 @@ impl ReloadHandle {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade();
         let running = self.inner.runtime.load_full();
-        *gate = Some(supervisor.map(|s| s.drain(&running)).unwrap_or_default());
+        *gate = Some(
+            supervisor
+                .map(|s| s.drain(&running, handed_off))
+                .unwrap_or_default(),
+        );
         self.inner.tarpit.release();
         true
+    }
+
+    /// The drain of a new process whose upgrade the old one did not commit: the old one
+    /// still accepts on the same sockets.
+    pub(crate) fn begin_handed_off_drain(&self) {
+        self.begin_drain_with(true);
+    }
+
+    /// Marks a handoff as under way; refused when one already is, or once a drain began.
+    /// It ends when the returned value is dropped.
+    pub(crate) fn begin_handoff(&self) -> Result<HandoffUnderWay, &'static str> {
+        if self.inner.drain.gate().is_some() {
+            return Err("anvil is draining: its listeners are closed, nothing to hand over");
+        }
+        if self.inner.handoff.swap(true, Ordering::SeqCst) {
+            return Err("another upgrade handoff is under way");
+        }
+        Ok(HandoffUnderWay(self.inner.handoff.clone()))
+    }
+
+    /// The reload lock: no reload commits while it is held.
+    pub(crate) async fn reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.lock.lock().await
+    }
+
+    /// A duplicate of every listening socket, for a handoff. Refused once draining.
+    pub(crate) fn handoff_sockets(&self) -> io::Result<Vec<crate::upgrade::Handed>> {
+        let gate = self.inner.drain.gate();
+        if gate.is_some() {
+            return Err(io::Error::other(
+                "anvil is draining: its listeners are closed, nothing to hand over",
+            ));
+        }
+        let supervisor = self
+            .inner
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        match supervisor {
+            Some(s) => s.handoff_sockets(),
+            None => Err(io::Error::other("no listener is being served")),
+        }
+    }
+
+    /// The new process serves: this one stops accepting (its copies of the sockets close;
+    /// the new process's stay open) and drains, and `run` exits once the drain is over.
+    pub(crate) fn commit_handoff(&self) {
+        self.begin_drain_with(true);
+        self.inner.handed_off.send_replace(HandedOff::Committed);
+    }
+
+    /// The old side of a committed handoff said all it had to: `run` may exit now.
+    pub(crate) fn finish_handoff(&self) {
+        self.inner.handed_off.send_replace(HandedOff::Finished);
+    }
+
+    /// Completes once a handoff committed.
+    pub(crate) async fn handed_off(&self) {
+        let mut rx = self.inner.handed_off.subscribe();
+        let _ = rx.wait_for(|h| *h >= HandedOff::Committed).await;
+    }
+
+    /// After a committed handoff, waits (up to `bound`) until its old side finished;
+    /// returns at once when no handoff committed.
+    pub(crate) async fn handoff_finished(&self, bound: Duration) {
+        let mut rx = self.inner.handed_off.subscribe();
+        let over = async {
+            let _ = rx
+                .wait_for(|h| matches!(h, HandedOff::No | HandedOff::Finished))
+                .await;
+        };
+        let _ = tokio::time::timeout(bound, over).await;
     }
 
     /// Waits (bounded) until the sockets a drain closes are closed.
@@ -964,7 +1087,7 @@ impl ReloadHandle {
         let mut gate = self.inner.drain.gate();
         if let Some(stopped) = gate.as_mut() {
             // A drain began before `serve` ran: nothing is accepted.
-            stopped.extend(supervisor.drain(&self.inner.runtime.load_full()));
+            stopped.extend(supervisor.drain(&self.inner.runtime.load_full(), false));
         }
         *self
             .inner

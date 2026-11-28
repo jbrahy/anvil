@@ -62,7 +62,8 @@ fn proto(version: Version) -> &'static str {
 
 /// Serves requests on one connection until it closes. Idle closes are not logged. Once
 /// `group` says to close, the request in flight (and one already being read) is answered
-/// with `Connection: close` and the connection closes; an idle one closes at once.
+/// with `Connection: close` and the connection closes; an idle one closes at once, except
+/// after a handoff, when one that has not sent its first request yet is answered too.
 pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared>,
     listener: Arc<str>,
@@ -76,11 +77,14 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     // The `conn_cur` keys this connection holds; closed when it is dropped, on every way
     // out of this function (or when the task is dropped).
     let conn_tables = ConnTables::default();
+    // After a handoff a connection that has not sent a request yet just connected: it
+    // gets its first request answered (within the header timeout), not closed.
+    let mut served = false;
     loop {
         let next = loop {
             if group.closing() {
                 // Idle: nothing of a next request has arrived.
-                if !conn.has_buffered() {
+                if !conn.has_buffered() && (served || !group.handed_off()) {
                     conn.close().await;
                     return;
                 }
@@ -131,6 +135,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             start,
         )
         .await;
+        served = true;
         if close || conn.announced_close() {
             conn.close().await;
             return;

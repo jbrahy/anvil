@@ -678,6 +678,9 @@ impl Compiler<'_> {
         if !(1000..=600_000).contains(&l.drain_cap.0.as_millis()) {
             msgs.push("drain_cap must be from 1s to 10m".to_string());
         }
+        if !(1000..=600_000).contains(&l.upgrade_timeout.0.as_millis()) {
+            msgs.push("upgrade_timeout must be from 1s to 10m".to_string());
+        }
         if l.max_connections > 1_000_000 {
             msgs.push("max_connections must be at most 1000000".to_string());
         }

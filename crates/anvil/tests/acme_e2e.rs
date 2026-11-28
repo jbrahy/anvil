@@ -714,3 +714,168 @@ async fn sigterm_drains_then_removes_the_dns01_record() {
     );
     assert!(fake.txt_values("_acme-challenge.example.test").is_empty());
 }
+
+/// A binary upgrade of an `anvil run` child with `[acme]` whose order waits with its
+/// DNS-01 record published. `held`: a request in flight keeps the old process draining.
+/// Returns once the new process has published its own record, with the most records the
+/// zone held at once and whether it was empty, while the old process still ran, between
+/// the old record and the new one.
+#[cfg(unix)]
+async fn upgrade_with_an_order_pending(held: bool) -> (usize, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fake = std::sync::Arc::new(fakedns::FakeDns::start().await);
+    fake.set_ns("ns.cloudflare.com", &[]);
+    fake.add_nameserver("example.test", "amy.ns.cloudflare.com")
+        .await;
+    fake.set_txt_lag("amy.ns.cloudflare.com", Duration::MAX);
+    let cf = std::sync::Arc::new(fakeapis::FakeCloudflare::start(&fake, CF_TOKEN).await);
+    // The old process's ACME shutdown takes a while, so a new process that does not wait
+    // for it orders while the old record is still there.
+    cf.set_delete_delay(Duration::from_millis(1500));
+    let mut p = pebble::Pebble::start_with_dns(fake.addr());
+    let (http, tls) = (p.take_http_listener(), p.take_tls_listener());
+    let http_addr = http.local_addr().unwrap();
+    let tls_port = tls.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    anvil_acme::store::ManagedStore::open(&store).unwrap();
+    common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    let token = token_file(dir.path(), 0o600);
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = upstream.local_addr().unwrap();
+    let (seen_tx, seen) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut s, _) = upstream.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        seen_tx.send(()).unwrap();
+        released.await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nheld")
+            .await
+            .unwrap();
+        let _ = s.read_u8().await;
+    });
+    let socket = dir.path().join("admin.sock");
+    let base = config_text(&p, dir.path(), http_addr.port(), tls_port, &[], "default");
+    let text = format!(
+        "[global]\nadmin_socket = \"{}\"\n\n{}[[listeners.rules]]\nthen = [{{ site = \"held\" }}]\n\n\
+         [upstreams.held]\nservers = [\"{up}\"]\n\n[sites.held]\nupstream = \"held\"\n",
+        socket.display(),
+        dns_config(base, &fake, &cf, &token)
+    );
+    let config = dir.path().join("anvil.toml");
+    std::fs::write(&config, text).unwrap();
+    drop((http, tls));
+    let anvil = |upgrade: bool| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_anvil"));
+        c.arg("run").arg(&config);
+        if upgrade {
+            c.arg("--upgrade-from").arg(&socket);
+        }
+        c.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Child(c.spawn().unwrap())
+    };
+    let mut old = anvil(false);
+    until("no challenge record was published", || {
+        !cf.records().is_empty()
+    })
+    .await;
+    let mut client = None;
+    if held {
+        let mut c = TcpStream::connect(http_addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), seen)
+            .await
+            .expect("the request did not reach the upstream")
+            .unwrap();
+        client = Some(c);
+    }
+
+    // Watched from here on: how many records at once, and a gap with the old one gone
+    // while the old process still runs.
+    let old_pid = old.0.id();
+    let running = move || {
+        std::process::Command::new("kill")
+            .args(["-0", &old_pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let (most, gap) = (
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let watch = {
+        let (cf, most, gap) = (cf.clone(), most.clone(), gap.clone());
+        tokio::spawn(async move {
+            loop {
+                let n = cf.records().len();
+                most.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 && running() {
+                    gap.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut new = anvil(true);
+    if let Some(mut c) = client {
+        // The old process's ACME stops at the handoff, not at the end of its drain.
+        until(
+            "the old order's record stayed while the old process drained",
+            || gap.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+        assert!(old.0.try_wait().unwrap().is_none(), "exited while draining");
+        release.send(()).unwrap();
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).await.unwrap();
+        assert!(out.ends_with(b"held"), "the request in flight was lost");
+    }
+    let mut status = None;
+    until("the old anvil did not exit", || {
+        status = old.0.try_wait().unwrap();
+        status.is_some()
+    })
+    .await;
+    assert!(status.unwrap().success());
+    // The new process orders once the old one has stopped.
+    until("the new process published no record", || {
+        !cf.records().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    watch.abort();
+    assert!(new.0.try_wait().unwrap().is_none(), "the new anvil exited");
+    let _ = new.0.kill();
+    (
+        most.load(std::sync::atomic::Ordering::SeqCst),
+        gap.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Regression caught: after an upgrade the old process exits before its ACME shutdown has
+/// removed its order's DNS-01 record (its last steps race its exit), or the new process
+/// starts ordering while the old one still does (two records at once).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_stops_the_old_acme_before_the_new_one_orders() {
+    let (most, _) = upgrade_with_an_order_pending(false).await;
+    assert_eq!(most, 1, "both processes had an order's record published");
+}
+
+/// Regression caught: the old process keeps its ACME scheduler (and its order's record)
+/// for the whole drain after an upgrade, instead of stopping it at the handoff.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_stops_the_old_acme_at_the_handoff_not_after_the_drain() {
+    let (most, gap) = upgrade_with_an_order_pending(true).await;
+    assert!(gap);
+    assert_eq!(most, 1, "both processes had an order's record published");
+}

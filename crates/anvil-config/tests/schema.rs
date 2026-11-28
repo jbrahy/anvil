@@ -216,10 +216,11 @@ fn global_admin_fields_parse_and_default() {
     assert_eq!(c.global.admin_socket, None);
     assert_eq!(c.global.admin_group, None);
     assert_eq!(c.global.limits.drain_cap.0.as_secs(), 30);
+    assert_eq!(c.global.limits.upgrade_timeout.0.as_secs(), 30);
 
     let set = format!(
         "[global]\nadmin_socket = \"/run/anvil/admin.sock\"\nadmin_group = \"ops\"\n\
-         [global.limits]\ndrain_cap = \"2m\"\n{min}"
+         [global.limits]\ndrain_cap = \"2m\"\nupgrade_timeout = \"5s\"\n{min}"
     );
     let c = anvil_config::parse_str(&set, Path::new("t.toml")).unwrap();
     assert_eq!(
@@ -228,6 +229,7 @@ fn global_admin_fields_parse_and_default() {
     );
     assert_eq!(c.global.admin_group.as_deref(), Some("ops"));
     assert_eq!(c.global.limits.drain_cap.0.as_secs(), 120);
+    assert_eq!(c.global.limits.upgrade_timeout.0.as_secs(), 5);
 }
 
 #[test]

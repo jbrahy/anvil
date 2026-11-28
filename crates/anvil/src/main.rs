@@ -26,12 +26,22 @@ enum Command {
         verbose: bool,
     },
     /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM, then drain.
-    Run { config: PathBuf },
+    /// Listening sockets come from `--upgrade-from`, else from systemd socket activation
+    /// (`LISTEN_FDS` for this pid), else they are bound.
+    Run {
+        config: PathBuf,
+        /// Take the listening sockets over from the anvil serving this admin socket (a
+        /// binary upgrade); it drains and exits once this one serves. Failing to is an
+        /// error, never a fresh bind.
+        #[arg(long)]
+        upgrade_from: Option<PathBuf>,
+    },
     /// Send one command to a running anvil's admin socket and print the response.
     /// Exits 0 when the response says ok, else 1.
     Admin {
         /// show-config, show-certs, show-maps, show-stick, show-server, reload,
-        /// reload-map, renew-cert, set-server, drain or upgrade-handoff.
+        /// reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
+        /// `anvil run --upgrade-from`, not by this command.)
         cmd: String,
         /// The command's fields, as `--field value` pairs.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -112,10 +122,22 @@ fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
         })
 }
 
-fn run(config: &Path) -> ExitCode {
+fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     let (loaded, policy) = match load_and_compile(config) {
         Ok(compiled) => compiled,
         Err(code) => return code,
+    };
+    // Before any other thread exists: taking systemd's sockets edits the environment.
+    let listeners = match upgrade_from {
+        Some(path) => anvil::Listeners::Upgrade(path),
+        None => match anvil::systemd_listeners() {
+            Ok(Some(passed)) => anvil::Listeners::Systemd(passed),
+            Ok(None) => anvil::Listeners::Bind,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        },
     };
     // Warnings go to stderr; stdout is the access log.
     tracing_subscriber::fmt()
@@ -123,8 +145,8 @@ fn run(config: &Path) -> ExitCode {
         .with_ansi(false)
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .init();
-    let result =
-        tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(anvil::run(&loaded, policy)));
+    let result = tokio::runtime::Runtime::new()
+        .and_then(|rt| rt.block_on(anvil::run_with(&loaded, policy, listeners)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -297,7 +319,10 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Run { config } => run(&config),
+        Command::Run {
+            config,
+            upgrade_from,
+        } => run(&config, upgrade_from),
         Command::Admin {
             cmd,
             fields,

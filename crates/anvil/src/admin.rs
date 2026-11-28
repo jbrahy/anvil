@@ -132,14 +132,50 @@ pub async fn admin_listen(
     handle: ReloadHandle,
     log: AccessLog,
 ) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
-    let listener = bind(socket_path, group).await.map_err(|e| {
-        let path = socket_path.display();
-        io::Error::new(e.kind(), format!("admin socket {path}: {e}"))
-    })?;
-    Ok(accept(listener, Arc::new(Context { handle, log })))
+    let listener = stage(socket_path, group, false)
+        .await
+        .and_then(Staged::place)
+        .map_err(|e| {
+            let path = socket_path.display();
+            io::Error::new(e.kind(), format!("admin socket {path}: {e}"))
+        })?;
+    Ok(admin_serve(listener, handle, log))
 }
 
-async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
+/// The future that serves the admin API on `listener` until dropped.
+pub(crate) fn admin_serve(
+    listener: UnixListener,
+    handle: ReloadHandle,
+    log: AccessLog,
+) -> impl Future<Output = io::Result<()>> + use<> {
+    accept(listener, Arc::new(Context { handle, log }))
+}
+
+/// An admin socket made, with its group and mode, but not yet at its path.
+pub(crate) struct Staged {
+    listener: UnixListener,
+    /// Removed when dropped, with whatever is left in it.
+    _private: tempfile::TempDir,
+    held: std::fs::File,
+    directory: std::fs::File,
+    name: std::ffi::OsString,
+}
+
+impl Staged {
+    /// Moves the socket to its path (replacing what is there) and returns it.
+    pub(crate) fn place(self) -> io::Result<UnixListener> {
+        // Between the two held directories, so neither is looked up again.
+        renameat(&self.held, MADE, &self.directory, self.name.as_os_str())?;
+        Ok(self.listener)
+    }
+}
+
+/// Everything that can fail in making the admin socket at `path`, short of putting it
+/// there: the directory checks, the bind in a private directory, the group and mode.
+/// `takeover`: the socket at the path belongs to the anvil this one is taking over from,
+/// so that it is served is expected; anything there that is not a socket is still
+/// refused.
+pub(crate) async fn stage(path: &Path, group: Option<&str>, takeover: bool) -> io::Result<Staged> {
     let gid = group
         .map(anvil_policy::group_id)
         .transpose()
@@ -151,7 +187,11 @@ async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
         return Err(io::Error::other("is not an absolute path to a file"));
     };
     let directory = check_directory(parent, geteuid().as_raw())?;
-    check_existing(path).await?;
+    if takeover {
+        only_a_socket(path)?;
+    } else {
+        check_existing(path).await?;
+    }
     // Removed when dropped, with whatever a failure left in it.
     let private = tempfile::Builder::new()
         .prefix(".a")
@@ -161,9 +201,26 @@ async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
     let held = open_directory(private.path(), false)?;
     let listener = UnixListener::bind(private.path().join(MADE))?;
     set_access(&held, gid)?;
-    // Between the two held directories, so neither is looked up again.
-    renameat(&held, MADE, &directory, name)?;
-    Ok(listener)
+    Ok(Staged {
+        listener,
+        _private: private,
+        held,
+        directory,
+        name: name.to_owned(),
+    })
+}
+
+/// Ok when `path` is free or holds a socket (a link to one is not).
+fn only_a_socket(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the path exists and is not a socket",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why the owner of a directory (or link) with `mode` leaves someone other than `euid` and
@@ -323,8 +380,10 @@ async fn accept(listener: UnixListener, context: Arc<Context>) -> io::Result<()>
     }
 }
 
-/// Reads one line, answers it with one line and closes.
+/// Reads one line, answers it with one line and closes. `upgrade-handoff` goes on with
+/// the handoff protocol on the same connection instead.
 async fn serve_one(context: &Context, stream: UnixStream) {
+    let peer = stream.peer_cred().ok().map(|c| c.uid());
     let (read, mut write) = stream.into_split();
     // One byte past the bound for the newline.
     let mut read = BufReader::new(read.take(MAX_REQUEST as u64 + 1));
@@ -334,7 +393,17 @@ async fn serve_one(context: &Context, stream: UnixStream) {
         Ok(Err(_)) => return,
         Ok(Ok(_)) => match line.strip_suffix(b"\n") {
             // A parser's message can quote the input, so it is not passed on.
-            Some(request) => match serde_json::from_slice(request) {
+            Some(request) => match serde_json::from_slice::<AdminRequest>(request) {
+                Ok(request) if request.cmd == "upgrade-handoff" => {
+                    let leftover = !read.buffer().is_empty();
+                    let Ok(stream) = read.into_inner().into_inner().reunite(write) else {
+                        return;
+                    };
+                    let (handle, log) = (&context.handle, &context.log);
+                    crate::upgrade::serve_handoff(handle, log, stream, &request, peer, leftover)
+                        .await;
+                    return;
+                }
                 Ok(request) => dispatch(context, &request).await,
                 Err(_) => {
                     AdminResponse::failure("the request is not a JSON object with a string \"cmd\"")
@@ -371,7 +440,6 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "renew-cert" => renew_cert(context, request).await,
         "set-server" => set_server(context, request),
         "drain" => drain(context, request).await,
-        "upgrade-handoff" => not_yet(context, "upgrade-handoff"),
         _ => AdminResponse::failure("unknown command"),
     }
 }
@@ -527,14 +595,6 @@ async fn drain(context: &Context, request: &AdminRequest) -> AdminResponse {
         AdminResponse::failure("drain takes no fields")
     };
     context.log.admin("drain", response.ok);
-    response
-}
-
-/// A state-changing command that has no body yet. Logged like any other: the command's
-/// name and the outcome, never an argument.
-fn not_yet(context: &Context, command: &'static str) -> AdminResponse {
-    let response = AdminResponse::failure(format!("{command} is not implemented yet"));
-    context.log.admin(command, response.ok);
     response
 }
 

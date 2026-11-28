@@ -152,6 +152,8 @@ struct CfState {
     echo_auth: bool,
     quote_content: bool,
     log: Vec<String>,
+    /// How long a record deletion takes before it is done and answered.
+    delete_delay: std::time::Duration,
 }
 
 /// A fake Cloudflare v4 API. Any zone name is served (unless `set_zones` limits them); a zone's
@@ -196,6 +198,12 @@ impl FakeCloudflare {
         self.state.lock().unwrap().log.clone()
     }
 
+    /// Make each record deletion take `delay` before the record goes and the answer is
+    /// sent. Needs a multi-thread runtime.
+    pub fn set_delete_delay(&self, delay: std::time::Duration) {
+        self.state.lock().unwrap().delete_delay = delay;
+    }
+
     /// The (fqdn, content) of every record held.
     pub fn records(&self) -> Vec<(String, String)> {
         let st = self.state.lock().unwrap();
@@ -213,6 +221,13 @@ impl Drop for FakeCloudflare {
 }
 
 fn cf_handle(state: &Mutex<CfState>, dns: &TxtHandle, token: &str, req: Req) -> Resp {
+    if req.method == "DELETE" {
+        let delay = state.lock().unwrap().delete_delay;
+        if !delay.is_zero() {
+            // Hands this thread's other work to the rest of the (multi-thread) runtime.
+            tokio::task::block_in_place(|| std::thread::sleep(delay));
+        }
+    }
     let mut st = state.lock().unwrap();
     let url = req.url();
     st.log.push(format!("{} {}", req.method, url.path()));

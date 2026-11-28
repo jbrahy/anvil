@@ -15,7 +15,9 @@ mod payment;
 mod runtime;
 mod server;
 mod stick;
+mod systemd;
 mod tarpit;
+mod upgrade;
 
 pub use access_log::AccessLog;
 pub use acme_challenges::AcmeChallenges;
@@ -23,4 +25,7 @@ pub use admin::{
     AdminRequest, AdminResponse, DEFAULT_ADMIN_SOCKET, admin_listen, admin_send, parse_admin_args,
 };
 pub use runtime::{ListenerChange, ReloadHandle, ReloadOutcome, reload_on};
-pub use server::{Http01, ListenerSpec, Prepared, prepare, run, serve, spawn_conn};
+pub use server::{
+    Http01, ListenerSpec, Listeners, Prepared, prepare, run, run_with, serve, spawn_conn,
+};
+pub use systemd::systemd_listeners;

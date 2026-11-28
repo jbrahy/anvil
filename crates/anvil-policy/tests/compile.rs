@@ -1239,6 +1239,17 @@ fn drain_cap_is_bounded() {
     }
 }
 
+#[test]
+fn upgrade_timeout_is_bounded() {
+    for good in ["1s", "30s", "10m"] {
+        assert!(global(&format!("[global.limits]\nupgrade_timeout = \"{good}\"")).is_ok());
+    }
+    for bad in ["999ms", "601s", "11m"] {
+        let e = global_error(&format!("[global.limits]\nupgrade_timeout = \"{bad}\""));
+        assert!(e.contains("upgrade_timeout"), "{e}");
+    }
+}
+
 /// Security. Regression that fails it: a relative socket path (created wherever the
 /// process happens to start), a missing parent or a path the OS cannot bind passes.
 #[test]

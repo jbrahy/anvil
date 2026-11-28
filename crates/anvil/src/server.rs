@@ -2,7 +2,6 @@
 
 use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
-use crate::admin::admin_listen;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
 use crate::drain::{Stopped, note};
@@ -15,6 +14,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -66,6 +67,17 @@ pub async fn serve(
     listeners: Vec<ListenerSpec>,
     log: AccessLog,
 ) -> io::Result<()> {
+    let _serving = start_serving(&reload, listeners, log);
+    std::future::pending().await
+}
+
+/// Starts an accept loop on each of `listeners`, as `serve` does; they run until the
+/// returned value is dropped.
+pub(crate) fn start_serving(
+    reload: &ReloadHandle,
+    listeners: Vec<ListenerSpec>,
+    log: AccessLog,
+) -> Serving {
     let limits = reload.limits();
     let conn_limits = ConnLimits {
         head: HeadLimits {
@@ -125,12 +137,11 @@ pub async fn serve(
         );
     }
     reload.attach_listeners(&supervisor);
-    let _serving = Serving(supervisor);
-    std::future::pending().await
+    Serving(supervisor)
 }
 
 /// Closes every listener when `serve` ends.
-struct Serving(Arc<ListenerSupervisor>);
+pub(crate) struct Serving(Arc<ListenerSupervisor>);
 
 impl Drop for Serving {
     fn drop(&mut self) {
@@ -156,6 +167,8 @@ struct Running {
     /// The `bind` entry as written in the config.
     bind: String,
     socket: Arc<TcpListener>,
+    /// Serves TLS.
+    tls: bool,
     /// Dropped to stop the loop accepting: level-triggered, so a stop while the loop is
     /// in its accept backoff is not lost.
     _stop: watch::Sender<()>,
@@ -210,6 +223,7 @@ impl ListenerSupervisor {
         let (stop, stopped) = watch::channel(());
         let (finished, done) = watch::channel(());
         let conns = ConnGroup::new();
+        let is_tls = tls.is_some();
         let task = tokio::spawn(accept_loop(
             self.shared.clone(),
             self.gate.clone(),
@@ -228,6 +242,7 @@ impl ListenerSupervisor {
             name,
             bind,
             socket,
+            tls: is_tls,
             _stop: stop,
             done,
             task: task.abort_handle(),
@@ -372,15 +387,42 @@ impl ListenerSupervisor {
     /// Stops every loop for a drain and starts none after: each socket closes, and the
     /// connections are told to close once their in-flight requests are answered, served
     /// by `keep` (the running snapshot) should a later one lack their listener.
-    pub(crate) fn drain(&self, keep: &Arc<crate::runtime::Runtime>) -> Stopped {
+    /// `handed_off`: another process accepts on these sockets now, so connections that
+    /// have not sent their first request are answered too (`ConnGroup::close_handed_off`).
+    pub(crate) fn drain(&self, keep: &Arc<crate::runtime::Runtime>, handed_off: bool) -> Stopped {
         let running = self.loops.lock().unwrap_or_else(|p| p.into_inner()).take();
         running
             .into_iter()
             .flatten()
             .map(|r| {
-                r.conns.close_after_in_flight(Some(keep.clone()));
+                if handed_off {
+                    r.conns.close_handed_off(Some(keep.clone()));
+                } else {
+                    r.conns.close_after_in_flight(Some(keep.clone()));
+                }
                 // Dropping the rest of the entry stops the loop.
                 (((*r.name).to_string(), r.bind), r.done)
+            })
+            .collect()
+    }
+
+    /// A duplicate of every listening socket, with its listener's name, `bind` and kind,
+    /// for a handoff. The duplicates must not be kept: stopping a loop closes its socket
+    /// only once no copy is left in this process.
+    pub(crate) fn handoff_sockets(&self) -> io::Result<Vec<crate::upgrade::Handed>> {
+        let loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(running) = loops.as_ref() else {
+            return Err(io::Error::other("the listeners are shutting down"));
+        };
+        running
+            .iter()
+            .map(|r| {
+                Ok(crate::upgrade::Handed {
+                    name: r.name.to_string(),
+                    bind: r.bind.clone(),
+                    tls: r.tls,
+                    fd: r.socket.as_fd().try_clone_to_owned()?,
+                })
             })
             .collect()
     }
@@ -556,7 +598,7 @@ async fn accept_loop(
                 let shaken = tokio::select! {
                     biased;
                     shaken = handshake(&config, stream, shared.limits.header_timeout) => shaken,
-                    () = member.wait_closing() => None,
+                    () = member.wait_closing_to_cut() => None,
                 };
                 let Some((stream, names, alpn)) = shaken else {
                     return;
@@ -615,6 +657,16 @@ async fn handshake(
     tokio::time::timeout(limit, attempt).await.ok().flatten()
 }
 
+/// Where `anvil run` takes its listening sockets from. Only one applies per run.
+pub enum Listeners {
+    /// Bind every configured address.
+    Bind,
+    /// The sockets systemd passed (`systemd_listeners`), one per configured address.
+    Systemd(Vec<std::net::TcpListener>),
+    /// A binary upgrade: take them over from the anvil serving this admin socket.
+    Upgrade(PathBuf),
+}
+
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
 /// SIGTERM, then drains (`ReloadHandle::graceful_drain`, up to `[global.limits]
 /// drain_cap`; a second signal ends the drain early) and shuts down. TLS listeners share
@@ -623,38 +675,134 @@ async fn handshake(
 /// With `[global] admin_socket`, serves the admin API there; a socket that cannot be
 /// created stops the start.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
+    run_with(loaded, policy, Listeners::Bind).await
+}
+
+/// `run`, taking the listening sockets from `from`. With `Listeners::Upgrade`, every
+/// socket the old process hands over whose address the config binds is served (with this
+/// config's listener, TLS included); one the config does not bind is closed; an address
+/// it did not hand over is bound. Only once all of that, the certificates and the admin
+/// socket succeeded, and the sockets are being accepted on, is the old process told; a
+/// failure before is an error (never a fresh bind of what the old process holds). Once
+/// the old process has stopped accepting, this one takes over the admin socket path (when
+/// it is the one upgraded from), tells systemd it is the main process, and starts ACME
+/// once the old process's ACME has stopped. A process whose sockets a later upgrade takes
+/// over drains and returns.
+pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) -> io::Result<()> {
     // Installed first, so a SIGHUP never takes its default action (exit) once serving.
     let hangups = hangups()?;
-    let mut sockets = Vec::new();
-    for l in &loaded.config.listeners {
-        for addr in &l.bind {
-            let socket = TcpListener::bind(addr.as_str())
+    let limits = &loaded.config.global.limits;
+    let mut handoff = None;
+    let sockets = match from {
+        Listeners::Bind => bind_all(loaded).await?,
+        Listeners::Systemd(passed) => from_systemd(loaded, passed)?,
+        Listeners::Upgrade(path) => {
+            let mut h = crate::upgrade::request_handoff(&path, limits.upgrade_timeout.0)
                 .await
-                .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
-            sockets.push((l.name.clone(), socket));
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("upgrade from {}: {e}", path.display()))
+                })?;
+            let sockets = from_handoff(loaded, std::mem::take(&mut h.received)).await?;
+            handoff = Some((path, h));
+            sockets
         }
-    }
+    };
     let mut bound = Vec::new();
     for (name, socket) in &sockets {
         bound.push((name.clone(), socket.local_addr()?));
     }
-    let Prepared { reload, listeners } = prepare(loaded, policy, sockets)?;
+    // After an upgrade, ACME starts once the old process's has stopped.
+    let (acme_go, acme_gate) = match handoff {
+        Some(_) => {
+            let (go, gate) = tokio::sync::oneshot::channel();
+            (Some(go), Some(gate))
+        }
+        None => (None, None),
+    };
+    let Prepared { reload, listeners } = prepare_with(loaded, policy, sockets, acme_gate)?;
     let log = AccessLog::new(Box::new(io::stdout()));
     let global = &loaded.config.global;
     let admin = match &global.admin_socket {
         Some(path) => {
             let group = global.admin_group.as_deref();
-            let server = admin_listen(path, group, reload.clone(), log.clone()).await?;
-            eprintln!("anvil: admin socket on {}", path.display());
-            Some(server)
+            // The live socket of the process upgraded from is replaced, once it committed.
+            let takeover = handoff
+                .as_ref()
+                .is_some_and(|(from, _)| same_socket(from, path));
+            let named = |e: io::Error| {
+                io::Error::new(e.kind(), format!("admin socket {}: {e}", path.display()))
+            };
+            let staged = crate::admin::stage(path, group, takeover)
+                .await
+                .map_err(named)?;
+            // Without a handoff it is put in place now, before anything is accepted.
+            match handoff {
+                Some(_) => Some((path, Err(staged))),
+                None => Some((path, Ok(staged.place().map_err(named)?))),
+            }
         }
         None => None,
     };
     // Installed before the listeners are announced, and kept: a signal is never missed.
     let mut stop = StopSignals::new()?;
+    let serving = start_serving(&reload, listeners, log.clone());
+    if let Some((_, h)) = &mut handoff
+        && let Err(e) = h.ready(limits.upgrade_timeout.0).await
+    {
+        // The old process serves on: answer what was accepted here, then fail.
+        reload.begin_handed_off_drain();
+        reload.graceful_drain(limits.drain_cap.0).await;
+        drop(serving);
+        reload.shutdown_tarpits().await;
+        reload.shutdown_acme().await;
+        let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
+        return Err(io::Error::other(format!(
+            "upgrade handoff not committed by the running anvil, which serves on: {e}"
+        )));
+    }
+    let admin = match admin {
+        Some((path, placed)) => match placed.or_else(crate::admin::Staged::place) {
+            Ok(listener) => {
+                eprintln!("anvil: admin socket on {}", path.display());
+                Some(crate::admin::admin_serve(
+                    listener,
+                    reload.clone(),
+                    log.clone(),
+                ))
+            }
+            // Only after a committed handoff: this process serves alone now, so it keeps
+            // serving without its admin socket.
+            Err(e) => {
+                eprintln!(
+                    "anvil: admin socket {}: {e}; serving without it",
+                    path.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
     // Announced once the certificates have loaded, so the store's warnings come first.
     for (name, addr) in bound {
         eprintln!("anvil: listener {name:?} on {addr}");
+    }
+    match handoff {
+        Some((_, h)) => {
+            crate::systemd::notify(&format!("MAINPID={}\nREADY=1\n", std::process::id()));
+            let wait = limits.upgrade_timeout.0;
+            tokio::spawn(async move {
+                if !h.acme_stopped(wait).await {
+                    note(
+                        "anvil: the old process did not say its ACME stopped; starting ACME"
+                            .to_string(),
+                    );
+                }
+                if let Some(go) = acme_go {
+                    let _ = go.send(());
+                }
+            });
+        }
+        None => crate::systemd::notify("READY=1\n"),
     }
     let reloads = reload_signals(reload.clone(), hangups);
     let handle = reload.clone();
@@ -664,14 +812,11 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
             None => std::future::pending().await,
         }
     };
-    let serving = {
-        let log = log.clone();
-        async move {
-            tokio::select! {
-                r = serve(reload, listeners, log) => r,
-                r = reloads => r,
-                r = admin => r,
-            }
+    let serving = async move {
+        let _serving = serving;
+        tokio::select! {
+            r = reloads => r,
+            r = admin => r,
         }
     };
     tokio::pin!(serving);
@@ -679,10 +824,12 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     tokio::select! {
         r = &mut serving => ended = Some(r),
         () = stop.recv() => {}
+        // A newer anvil took the sockets over: drain and exit.
+        () = handle.handed_off() => {}
     }
     // The drain. The admin socket and SIGHUP (which is refused) are still answered.
     {
-        let drain = handle.graceful_drain(loaded.config.global.limits.drain_cap.0);
+        let drain = handle.graceful_drain(limits.drain_cap.0);
         tokio::pin!(drain);
         let mut cut = false;
         loop {
@@ -697,6 +844,8 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         }
     }
     let result = ended.unwrap_or(Ok(()));
+    // A newer anvil is told it serves alone, and this ACME is stopped, before exiting.
+    handle.handoff_finished(crate::upgrade::FINISH_WAIT).await;
     // Held tarpit requests answer now, before anything else shuts down.
     handle.shutdown_tarpits().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
@@ -708,6 +857,123 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         eprintln!("anvil: access log not fully written at shutdown");
     }
     result
+}
+
+/// Every configured address, bound, in config order.
+async fn bind_all(loaded: &LoadedConfig) -> io::Result<Vec<(String, TcpListener)>> {
+    let mut sockets = Vec::new();
+    for l in &loaded.config.listeners {
+        for addr in &l.bind {
+            let socket = TcpListener::bind(addr.as_str())
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
+            sockets.push((l.name.clone(), socket));
+        }
+    }
+    Ok(sockets)
+}
+
+/// The address a `bind` entry names, when other sockets can be matched to it (a literal
+/// address with a port other than 0).
+fn bind_address(bind: &str) -> Option<SocketAddr> {
+    bind.parse::<SocketAddr>().ok().filter(|a| a.port() != 0)
+}
+
+/// The listener among `from` bound to `addr`, taken out.
+fn take_bound(
+    from: &mut Vec<std::net::TcpListener>,
+    addr: SocketAddr,
+) -> Option<std::net::TcpListener> {
+    let i = from
+        .iter()
+        .position(|l| l.local_addr().is_ok_and(|a| a == addr))?;
+    Some(from.swap_remove(i))
+}
+
+/// Under socket activation: every configured address must be among the sockets systemd
+/// passed, and every passed socket must be one of them.
+fn from_systemd(
+    loaded: &LoadedConfig,
+    mut passed: Vec<std::net::TcpListener>,
+) -> io::Result<Vec<(String, TcpListener)>> {
+    let mut sockets = Vec::new();
+    for l in &loaded.config.listeners {
+        for bind in &l.bind {
+            let socket = bind_address(bind)
+                .and_then(|addr| take_bound(&mut passed, addr))
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "listener {:?}: bind {bind}: systemd passed no socket bound to it",
+                        l.name
+                    ))
+                })?;
+            sockets.push((l.name.clone(), TcpListener::from_std(socket)?));
+        }
+    }
+    if !passed.is_empty() {
+        let left: Vec<String> = passed
+            .iter()
+            .map(|l| {
+                l.local_addr()
+                    .map_or_else(|e| e.to_string(), |a| a.to_string())
+            })
+            .collect();
+        return Err(io::Error::other(format!(
+            "systemd passed sockets no listener binds: {}",
+            left.join(", ")
+        )));
+    }
+    Ok(sockets)
+}
+
+/// After a handoff: each configured address served on the handed socket bound to it, or
+/// bound now when none is; a handed socket no listener binds is closed.
+async fn from_handoff(
+    loaded: &LoadedConfig,
+    received: Vec<crate::upgrade::Received>,
+) -> io::Result<Vec<(String, TcpListener)>> {
+    let mut handed: Vec<std::net::TcpListener> = Vec::new();
+    let mut names = Vec::new();
+    for r in received {
+        names.push((r.listener.local_addr().ok(), r.name));
+        handed.push(r.listener);
+    }
+    let mut sockets = Vec::new();
+    for l in &loaded.config.listeners {
+        for bind in &l.bind {
+            let socket = match bind_address(bind).and_then(|a| take_bound(&mut handed, a)) {
+                // Non-blocking, as an old anvil's runtime already made the file description
+                // both processes share; it is never made blocking.
+                Some(socket) => {
+                    socket.set_nonblocking(true)?;
+                    TcpListener::from_std(socket)?
+                }
+                None => TcpListener::bind(bind.as_str())
+                    .await
+                    .map_err(|e| io::Error::new(e.kind(), format!("bind {bind}: {e}")))?,
+            };
+            sockets.push((l.name.clone(), socket));
+        }
+    }
+    for l in handed {
+        let addr = l.local_addr().ok();
+        let name = names
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map_or("?", |(_, n)| n.as_str());
+        let shown = addr.map_or_else(|| "?".to_string(), |a| a.to_string());
+        eprintln!("anvil: listener {name:?} on {shown} handed over but not configured: closed");
+    }
+    Ok(sockets)
+}
+
+/// Whether admin socket paths `a` and `b` are the same file name in the same directory.
+fn same_socket(a: &Path, b: &Path) -> bool {
+    let resolved = |p: &Path| {
+        let parent = std::fs::canonicalize(p.parent()?).ok()?;
+        Some(parent.join(p.file_name()?))
+    };
+    matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Listeners ready to `serve`, and the handle that reloads them.
@@ -726,6 +992,17 @@ pub fn prepare(
     loaded: &LoadedConfig,
     policy: Policy,
     sockets: Vec<(String, TcpListener)>,
+) -> io::Result<Prepared> {
+    prepare_with(loaded, policy, sockets, None)
+}
+
+/// `prepare`; with `acme_gate`, the ACME scheduler waits for it before it loads its
+/// account, and never starts if it is dropped unsent.
+fn prepare_with(
+    loaded: &LoadedConfig,
+    policy: Policy,
+    sockets: Vec<(String, TcpListener)>,
+    acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> io::Result<Prepared> {
     let acme = loaded.config.acme.as_ref().map(acme_settings);
     // Opened (created mode 700 if absent) before the resolver loads `<store>/certs`.
@@ -792,7 +1069,14 @@ pub fn prepare(
         control.set_plan(plan);
         control.set_dns(dns);
         reload.attach_acme(control.clone());
-        start_acme(settings, store, challenges, control, reload.clone())?;
+        start_acme(
+            settings,
+            store,
+            challenges,
+            control,
+            reload.clone(),
+            acme_gate,
+        )?;
     }
     Ok(Prepared { reload, listeners })
 }
@@ -847,17 +1131,25 @@ pub(crate) fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeS
 }
 
 /// Loads (or registers) the account in the background, retrying with backoff, then starts
-/// the scheduler and hands it to `control`.
+/// the scheduler and hands it to `control`. With `gate`, nothing starts before it fires,
+/// and nothing at all if it is dropped.
 fn start_acme(
     settings: anvil_acme::AcmeSettings,
     store: anvil_acme::store::ManagedStore,
     challenges: Arc<AcmeChallenges>,
     control: Arc<AcmeControl>,
     reload: ReloadHandle,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> io::Result<()> {
     let roots = anvil_acme::roots_with_extra(settings.ca_roots_file.as_deref())
         .map_err(|e| io::Error::other(format!("acme: {e}")))?;
     tokio::spawn(async move {
+        // Dropped unsent (a handoff that was not committed): ACME never starts here.
+        if let Some(gate) = gate
+            && gate.await.is_err()
+        {
+            return;
+        }
         let url = settings.directory_url();
         let mut wait = Duration::from_secs(5);
         // Keeps an account the CA registered but that could not be saved, so a retry saves
