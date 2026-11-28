@@ -211,10 +211,21 @@ fn open_directory(path: &Path, follow: bool) -> io::Result<std::fs::File> {
 /// Gives the socket just bound in `private` its group and mode, naming it relative to that
 /// handle and never through a link.
 fn set_access(private: &std::fs::File, gid: Option<u32>) -> io::Result<()> {
+    require_socket(private)?;
+    apply_access(private, gid)
+}
+
+/// Ok when what stands where the socket was bound is a socket (a link to one is not).
+fn require_socket(private: &std::fs::File) -> io::Result<()> {
     let found = fstatat(private, MADE, AtFlags::AT_SYMLINK_NOFOLLOW)?;
     if SFlag::from_bits_truncate(found.st_mode) & SFlag::S_IFMT != SFlag::S_IFSOCK {
         return Err(io::Error::other("what was bound is not a socket"));
     }
+    Ok(())
+}
+
+/// The changes of `set_access`, which do not follow a link even without its check.
+fn apply_access(private: &std::fs::File, gid: Option<u32>) -> io::Result<()> {
     if let Some(gid) = gid {
         let gid = Some(Gid::from_raw(gid));
         fchownat(private, MADE, None, gid, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| {
@@ -227,9 +238,10 @@ fn set_access(private: &std::fs::File, gid: Option<u32>) -> io::Result<()> {
         mode |= Mode::S_IRGRP | Mode::S_IWGRP;
     }
     match fchmodat(private, MADE, mode, FchmodatFlags::NoFollowSymlink) {
-        // Some Linux systems (no /proc, an old libc) cannot chmod without following. The
-        // entry was just seen to be a socket, in a directory only this user can change.
+        // Some Linux systems (no /proc, an old libc) cannot chmod without following: only
+        // a socket, in a directory only this user can change, is then followed.
         Err(e) if e == Errno::EOPNOTSUPP || e == Errno::ENOTSUP => {
+            require_socket(private)?;
             fchmodat(private, MADE, mode, FchmodatFlags::FollowSymlink)?;
         }
         other => other?,
@@ -814,6 +826,36 @@ mod tests {
             assert_eq!(after.permissions().mode(), before.permissions().mode());
             assert_eq!(after.gid(), before.gid());
         }
+    }
+
+    /// Security. Regression that fails it: the group or mode change itself follows a link
+    /// (put there after the socket check).
+    #[test]
+    fn access_changes_do_not_follow_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before = std::fs::metadata(&victim).unwrap();
+        // A group of this user the victim does not have, so a followed chown shows.
+        let out = std::process::Command::new("id").arg("-G").output().unwrap();
+        let other = String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|g| g.parse::<u32>().unwrap())
+            .find(|&g| {
+                g != before.gid() && std::os::unix::fs::chown(dir.path(), None, Some(g)).is_ok()
+            })
+            .expect("cannot test this: run the tests as a user with a secondary group");
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&victim, private.join("s")).unwrap();
+        let held = private_directory(&private);
+        // Changing the link itself or refusing are both fine: only the target matters.
+        let _ = apply_access(&held, Some(other));
+        let after = std::fs::metadata(&victim).unwrap();
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
     }
 
     /// Security. Regression that fails it: `Debug` of a request prints what a client sent.
