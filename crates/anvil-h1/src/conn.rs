@@ -311,15 +311,21 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     }
 
     /// Completes when the client has gone, like `peer_gone`, but keeps what it sends
-    /// meanwhile for the next request. Once `max_header_bytes` are kept it reads no more
-    /// and never completes. Cancel-safe.
+    /// meanwhile for the next request. It never reads past `max_header_bytes` buffered:
+    /// from then on it reads no more and never completes. Cancel-safe.
     pub async fn peer_closed(&mut self) {
         if self.peer_eof {
             return;
         }
         let mut chunk = [0u8; 1024];
-        while self.buf.len() < self.limits.head.max_header_bytes {
-            match self.io.read(&mut chunk).await {
+        loop {
+            let kept = self.buf.len();
+            let room = self.limits.head.max_header_bytes.saturating_sub(kept);
+            if room == 0 {
+                break;
+            }
+            let room = room.min(chunk.len());
+            match self.io.read(&mut chunk[..room]).await {
                 Ok(0) => {
                     self.peer_eof = true;
                     return;

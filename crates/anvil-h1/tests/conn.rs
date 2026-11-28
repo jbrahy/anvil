@@ -9,6 +9,62 @@ use http_body::Body;
 use http_body_util::{BodyExt, Full};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
+/// Regression: watching for a departed client buffers without bound what a client floods
+/// meanwhile (or reads past the bound), or loses bytes the next requests need.
+#[tokio::test(start_paused = true)]
+async fn peer_closed_keeps_at_most_the_head_limit() {
+    // Not a multiple of the read size, so an unclamped read overshoots it.
+    const BOUND: usize = 2000;
+    const PIPE: usize = 4096;
+    const REQUESTS: usize = 200;
+    let mut l = limits();
+    l.head.max_header_bytes = BOUND;
+    let (mut client, server) = duplex(PIPE);
+    let mut conn = H1Conn::new(server, l);
+    let flood: Vec<u8> = (0..REQUESTS)
+        .flat_map(|i| format!("GET /{i:04} HTTP/1.1\r\nHost: a.test\r\n\r\n").into_bytes())
+        .collect();
+    assert!(flood.len() > BOUND + PIPE);
+    let mut sent = 0;
+    let watched = tokio::time::timeout(Duration::from_secs(60), async {
+        let write = async {
+            while sent < flood.len() {
+                sent += client.write(&flood[sent..]).await.unwrap();
+            }
+        };
+        tokio::join!(conn.peer_closed(), write);
+    })
+    .await;
+    assert!(watched.is_err(), "the watch ended");
+    // What the client got rid of is what was kept plus what the pipe holds.
+    assert_eq!(sent, BOUND + PIPE, "kept {} bytes", sent - PIPE);
+    // The watch is dropped: every request is still there, in order.
+    let write = async {
+        client.write_all(&flood[sent..]).await.unwrap();
+    };
+    let read = async {
+        for i in 0..REQUESTS {
+            let head = conn.next_request().await.unwrap().unwrap();
+            assert_eq!(head.valid.path.raw(), format!("/{i:04}"));
+        }
+    };
+    tokio::join!(write, read);
+}
+
+/// Regression: a full buffer ends the watch (and cancels the handler) although the
+/// client has not gone.
+#[tokio::test(start_paused = true)]
+async fn peer_closed_stays_pending_once_full() {
+    let mut l = limits();
+    l.head.max_header_bytes = 100;
+    let (mut client, mut conn) = pair(l);
+    client.write_all(&[b'a'; 300]).await.unwrap();
+    drop(client);
+    let watched = tokio::time::timeout(Duration::from_secs(60), conn.peer_closed()).await;
+    assert!(watched.is_err(), "the watch ended");
+    assert!(conn.has_buffered());
+}
+
 fn limits() -> ConnLimits {
     ConnLimits {
         head: HeadLimits::default(),
