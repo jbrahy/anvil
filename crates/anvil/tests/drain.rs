@@ -67,7 +67,12 @@ impl Anvil {
     /// Starts anvil with `[global.limits]` `limits` on `rest` and waits until `listeners`
     /// listeners are announced.
     fn start_in(dir: tempfile::TempDir, limits: &str, rest: &str, listeners: usize) -> Anvil {
-        let socket = dir.path().join("admin.sock");
+        // The admin socket in a directory of its own (the sandbox refuses one beside the config).
+        let socket = {
+            let own = dir.path().join("s");
+            std::fs::create_dir(&own).unwrap();
+            own.join("admin.sock")
+        };
         let config = dir.path().join("anvil.toml");
         let top = format!(
             "[global]\nadmin_socket = \"{}\"\n\n[global.limits]\n{limits}\n\n",

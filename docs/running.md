@@ -1098,13 +1098,14 @@ admin socket into a private scratch directory. Run from the repository root:
 cargo build -p anvil
 anvil="$PWD/target/debug/anvil"
 scratch=$(mktemp -d /tmp/anvil-ops-demo.XXXXXX)
-mkdir "$scratch/one" "$scratch/two"
+# The admin socket gets a directory of its own (the sandbox refuses one beside the config).
+mkdir "$scratch/one" "$scratch/two" "$scratch/sock"
 echo one > "$scratch/one/id"; echo two > "$scratch/two/id"
 python3 -m http.server 9101 --bind 127.0.0.1 --directory "$scratch/one" >/dev/null 2>&1 & one=$!
 python3 -m http.server 9102 --bind 127.0.0.1 --directory "$scratch/two" >/dev/null 2>&1 & two=$!
-sed "s|/var/run/anvil-admin.sock|$scratch/admin.sock|" examples/operations/anvil.toml \
+sed "s|/var/run/anvil-admin.sock|$scratch/sock/admin.sock|" examples/operations/anvil.toml \
   > "$scratch/anvil.toml"
-sock="$scratch/admin.sock"
+sock="$scratch/sock/admin.sock"
 "$anvil" run "$scratch/anvil.toml" >"$scratch/old.out" 2>"$scratch/old.err" & old=$!
 until grep -q listener "$scratch/old.err"; do sleep 0.1; done
 sleep 1

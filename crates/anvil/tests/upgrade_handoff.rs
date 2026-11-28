@@ -193,7 +193,12 @@ struct Rig {
 impl Rig {
     fn new() -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("admin.sock");
+        // The admin socket in a directory of its own (the sandbox refuses one beside the config).
+        let socket = {
+            let own = dir.path().join("s");
+            std::fs::create_dir(&own).unwrap();
+            own.join("admin.sock")
+        };
         Rig { dir, socket }
     }
 
@@ -1686,7 +1691,7 @@ fn handoff_matches_sockets_by_address_and_serves_the_new_config() {
     let certs = rig.dir.path().join("certs");
     let ca = common::Ca::new();
     ca.write_leaf(&certs, "a", &["a.test"]);
-    let socket_b = rig.dir.path().join("b.sock");
+    let socket_b = rig.dir.path().join("s/b.sock");
     let config_b = rig.write(
         "b.toml",
         &socket_b,

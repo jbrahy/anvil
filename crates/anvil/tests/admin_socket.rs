@@ -126,18 +126,24 @@ impl Anvil {
     }
 }
 
-/// A scratch directory with a config whose admin socket is `<dir>/admin.sock`.
+/// A scratch directory with a config whose admin socket is `<dir>/s/admin.sock`: a directory
+/// of its own, as the sandbox requires where it confines.
 struct Rig {
     dir: tempfile::TempDir,
     config: PathBuf,
     socket: PathBuf,
+    /// The socket's directory.
+    sock_dir: PathBuf,
 }
 
 impl Rig {
     /// `global` is extra lines of `[global]`; `rest` is the rest of the config.
     fn new(global: &str, rest: &str) -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("admin.sock");
+        let sock_dir = dir.path().join("s");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = sock_dir.join("admin.sock");
         let config = dir.path().join("anvil.toml");
         let text = format!(
             "[global]\nadmin_socket = \"{}\"\n{global}\n{rest}",
@@ -148,6 +154,7 @@ impl Rig {
             dir,
             config,
             socket,
+            sock_dir,
         }
     }
 
@@ -272,8 +279,8 @@ fn admin_socket_default_permissions_owner_only() {
     assert!(meta.file_type().is_socket());
     assert_eq!(mode(&rig.socket), 0o600);
     // `user` is unset: the running uid, which owns the directory the test made.
-    assert_eq!(meta.uid(), std::fs::metadata(rig.dir.path()).unwrap().uid());
-    assert_eq!(entries(rig.dir.path()), ["admin.sock", "anvil.toml"]);
+    assert_eq!(meta.uid(), std::fs::metadata(&rig.sock_dir).unwrap().uid());
+    assert_eq!(entries(&rig.sock_dir), ["admin.sock"]);
 }
 
 /// Security. Regression that fails it: `admin_group` is ignored (mode stays 0600, or the
@@ -292,13 +299,13 @@ fn admin_socket_group_opt_in() {
         .split_whitespace()
         .map(|g| g.parse::<u32>().unwrap())
         .filter(|&g| g != gid)
-        .find(|&g| std::os::unix::fs::chown(rig.dir.path(), None, Some(g)).is_ok())
+        .find(|&g| std::os::unix::fs::chown(&rig.sock_dir, None, Some(g)).is_ok())
         .expect(
             "cannot test admin_group: run the tests as a user with a secondary group, \
              otherwise a missing chown is invisible",
         );
-    std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(0o2700)).unwrap();
-    let probe = rig.dir.path().join("probe");
+    std::fs::set_permissions(&rig.sock_dir, std::fs::Permissions::from_mode(0o2700)).unwrap();
+    let probe = rig.sock_dir.join("probe");
     std::fs::write(&probe, "").unwrap();
     assert_ne!(
         std::fs::metadata(&probe).unwrap().gid(),
@@ -363,7 +370,7 @@ fn live_admin_socket_refuses_start() {
     assert!(!success);
     assert!(err.contains("another process is listening"), "{err}");
     assert_eq!(std::fs::metadata(&rig.socket).unwrap().ino(), inode);
-    assert_eq!(entries(rig.dir.path()), ["admin.sock", "anvil.toml"]);
+    assert_eq!(entries(&rig.sock_dir), ["admin.sock"]);
     drop(other);
 }
 
@@ -411,11 +418,11 @@ fn non_socket_at_admin_path_refuses_start() {
 fn admin_socket_in_a_shared_writable_directory_refuses_start() {
     for bits in [0o777, 0o770, 0o720, 0o702, 0o1777, 0o1770] {
         let rig = Rig::new("", LISTENER);
-        std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(bits)).unwrap();
+        std::fs::set_permissions(&rig.sock_dir, std::fs::Permissions::from_mode(bits)).unwrap();
         let (success, err) = Anvil::start(&rig.config).exit();
         assert!(!success, "started in a directory of mode {bits:o}");
         assert!(err.contains("writable by group or others"), "{err}");
-        assert_eq!(entries(rig.dir.path()), ["anvil.toml"]);
+        assert!(entries(&rig.sock_dir).is_empty());
     }
 }
 
@@ -885,7 +892,12 @@ fn show_stick_never_contains_raw_key() {
 /// query. The `[acme.dns]` provider makes every name issuable by dns-01.
 fn acme_rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("admin.sock");
+    // The admin socket in a directory of its own (the sandbox refuses one beside the config).
+    let socket = {
+        let own = dir.path().join("s");
+        std::fs::create_dir(&own).unwrap();
+        own.join("admin.sock")
+    };
     let config = dir.path().join("anvil.toml");
     let creds = dir.path().join("cf");
     std::fs::write(&creds, "not-a-real-token-93ab\n").unwrap();
@@ -939,10 +951,12 @@ then = [{{ site = "a" }}]
         creds.display()
     );
     std::fs::write(&config, text + &dns).unwrap();
+    let sock_dir = socket.parent().unwrap().to_path_buf();
     Rig {
         dir,
         config,
         socket,
+        sock_dir,
     }
 }
 

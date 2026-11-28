@@ -61,6 +61,54 @@ const BROAD: &[&str] = &[
 /// Most links followed in a `[tls] cert_dir` (its entries and theirs).
 const MAX_CERT_LINKS: usize = 4096;
 
+/// Directories never accepted as the admin socket's directory where the sandbox confines
+/// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
+/// renaming entries anywhere beneath it) would reach files that are not anvil's.
+const SHARED_SOCKET_DIRS: &[&str] = &[
+    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home",
+];
+
+/// `SHARED_SOCKET_DIRS` and `$HOME`, resolved (those that exist), `/` always.
+fn shared_socket_dirs() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/")];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for p in SHARED_SOCKET_DIRS.iter().map(PathBuf::from).chain(home) {
+        if p.is_absolute()
+            && let Ok(r) = std::fs::canonicalize(&p)
+        {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Ok when every socket directory of `envelope` is dedicated: none of `shared`, and holding
+/// no other path of the envelope. Checked where the sandbox confines: the rights of a socket
+/// directory (removing, making and renaming entries) reach everything beneath it.
+fn dedicated_socket_dirs(envelope: &SandboxEnvelope, shared: &[PathBuf]) -> io::Result<()> {
+    for s in &envelope.socket_dirs {
+        let why = if shared.contains(s) {
+            Some("is a shared directory".to_string())
+        } else {
+            envelope
+                .read_only
+                .iter()
+                .chain(&envelope.read_write)
+                .find(|p| p.starts_with(s))
+                .map(|p| format!("also holds {}, which anvil reads or writes", p.display()))
+        };
+        if let Some(why) = why {
+            return Err(io::Error::other(format!(
+                "sandbox: [global] admin_socket directory {} {why}: the sandbox lets anvil \
+                 make, remove and rename entries anywhere beneath it, so give the admin socket \
+                 a directory of its own, such as /run/anvil",
+                s.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How anvil uses a path the config names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
@@ -220,6 +268,11 @@ fn link_targets(dir: &Path) -> Vec<PathBuf> {
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     if let Ok(t) = std::fs::canonicalize(&path) {
+                        // An entry that links to a directory (`a.test -> .../live/a.test`)
+                        // is read through: what is in it is visited like a subdirectory.
+                        if t.is_dir() {
+                            subdirs.push(t.clone());
+                        }
                         out.push(t);
                     }
                 }
@@ -272,14 +325,33 @@ impl Grants<'_> {
     /// A file read after startup: its (resolved) directory, or in a broad directory the
     /// file alone, with a warning.
     fn file(&mut self, what: &str, path: &Path) -> io::Result<()> {
-        let target = resolve(path).map_err(|e| cannot(what, path, e))?;
+        let given = std::path::absolute(path).map_err(|e| cannot(what, path, e))?;
+        let target = resolve(&given).map_err(|e| cannot(what, path, e))?;
+        if is_root(&target) {
+            return Err(cannot(what, path, "/ is never granted as a directory"));
+        }
+        // Reached through a link (a ConfigMap's `anvil.toml -> ..data/anvil.toml`,
+        // `current -> releases/N`): the directory holding each link on the way is granted
+        // too, so a link re-pointed later still leads inside, with the same floor for broad
+        // directories.
+        for link in given.ancestors() {
+            let is_link = std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link
+                && let Some(parent) = link.parent()
+                && let Ok(dir) = resolve(parent)
+                && !is_root(&dir)
+                && !self.broad.contains(&dir)
+            {
+                self.read.push(dir);
+            }
+        }
         self.resolved_file(what, path, target);
         Ok(())
     }
 
     fn resolved_file(&mut self, what: &str, shown: &Path, target: PathBuf) {
         let dir = target.parent().unwrap_or(&target).to_path_buf();
-        if self.broad.contains(&dir) {
+        if is_root(&dir) || self.broad.contains(&dir) {
             self.warnings.push(format!(
                 "sandbox: {what} {} is directly in {}, too broad to grant: only the file \
                  itself is in the sandbox, so replacing it with a new file (a rename over it) \
@@ -411,6 +483,9 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let settings = &loaded.config.global.sandbox;
     let support = anvil_sandbox::detect();
     let Plan { envelope, warnings } = plan(loaded, &broad_dirs())?;
+    if confines(settings.mode, support) {
+        dedicated_socket_dirs(&envelope, &shared_socket_dirs())?;
+    }
     for w in &warnings {
         tracing::warn!("{w}");
     }
@@ -462,6 +537,12 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
     }
 }
 
+/// Whether the sandbox can confine paths here: a mode other than `off` on a kernel with
+/// Landlock ABI 2 or later (enforce, or best-effort with Landlock available).
+fn confines(mode: ConfigMode, support: SandboxSupport) -> bool {
+    mode != ConfigMode::Off && support.landlock_abi.unwrap_or(0) >= 2
+}
+
 /// A file's identity: device and inode.
 type FileId = (u64, u64);
 
@@ -495,10 +576,10 @@ impl Guard {
         mode: ConfigMode,
         support: SandboxSupport,
     ) -> Option<Guard> {
-        let abi = support.landlock_abi.unwrap_or(0);
-        if mode == ConfigMode::Off || abi < 2 {
+        if !confines(mode, support) {
             return None;
         }
+        let abi = support.landlock_abi.unwrap_or(0);
         let mut read_dirs = Vec::new();
         let mut read_files = Vec::new();
         for p in envelope.read_only.iter().chain(&envelope.read_write) {
@@ -576,6 +657,16 @@ impl Guard {
                 path.display()
             )
         };
+        if how != Use::SocketDir
+            && let Some(s) = self.socket_dirs.iter().find(|s| resolved.starts_with(s))
+        {
+            return Some(format!(
+                "sandbox: {what} {} is inside the admin socket's directory {}, which must hold \
+                 the socket alone; keep it elsewhere",
+                path.display(),
+                s.display()
+            ));
+        }
         match how {
             Use::File => self.readable(&resolved).err().map(|replaced| {
                 if replaced {
@@ -606,8 +697,13 @@ impl Guard {
             }
             Use::DirReadWrite => (!self.write.iter().any(|w| resolved.starts_with(w)))
                 .then(|| outside("writing", "extra_read_write")),
-            Use::SocketDir => (!self.socket_dirs.iter().any(|w| resolved.starts_with(w)))
-                .then(|| outside("making a socket in", "extra_read_write")),
+            Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
+                format!(
+                    "sandbox: {what} {} is not the admin socket directory fixed at startup; \
+                     moving the admin socket takes a restart",
+                    path.display()
+                )
+            }),
         }
     }
 
@@ -843,6 +939,125 @@ mod tests {
         // The reload check of a config naming that store says the same.
         let cfg = anvil_config::parse_str(&tls_config(&live), &loaded.config_path).unwrap();
         assert_eq!(guard.check_config(&cfg, &loaded.config_path).len(), 1);
+    }
+
+    /// Regression: an entry of `cert_dir` that is itself a link to a directory
+    /// (`a.test -> .../live/a.test`) granted, but the links inside it (into `archive/`) not
+    /// followed, so reading the certificates fails under Landlock and the guard passes.
+    #[test]
+    fn cert_dir_entry_linking_to_a_directory_is_followed() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (live, archive) = certbot(&dir);
+        let certs = dir.join("certs");
+        std::fs::create_dir(&certs).unwrap();
+        std::os::unix::fs::symlink(live.join("a.test"), certs.join("a.test")).unwrap();
+        let (_conf_tmp, conf) = canonical_tempdir();
+        let loaded = loaded_from(&conf, &tls_config(&certs));
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&archive), "{e:?}");
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check_cert_dir("store", &certs).is_none());
+        // A new name behind a linked entry, into an archive directory not granted: refused.
+        let other = dir.join("le/archive/c.test");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("fullchain1.pem"), "x").unwrap();
+        let link = live.join("a.test/chain.pem");
+        std::os::unix::fs::symlink(other.join("fullchain1.pem"), &link).unwrap();
+        let why = guard.check_cert_dir("store", &certs).unwrap();
+        assert!(why.contains("c.test"), "{why}");
+    }
+
+    /// Regression: a config or data file reached through a link (a Kubernetes ConfigMap's
+    /// `anvil.toml -> ..data/anvil.toml`, `current -> releases/N`) whose reload is refused
+    /// once the link is re-pointed, because only the first target's directory was granted.
+    #[test]
+    fn a_repointed_link_stays_inside() {
+        let (_tmp, dir) = canonical_tempdir();
+        let cm = dir.join("cm");
+        std::fs::create_dir_all(cm.join("..v1")).unwrap();
+        std::fs::create_dir_all(cm.join("..v2")).unwrap();
+        std::fs::write(cm.join("..v1/m.map"), "a b\n").unwrap();
+        std::fs::write(cm.join("..v2/m.map"), "a c\n").unwrap();
+        std::os::unix::fs::symlink("..v1", cm.join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/m.map", cm.join("m.map")).unwrap();
+        let app = dir.join("app");
+        std::fs::create_dir_all(app.join("releases/1")).unwrap();
+        std::fs::create_dir_all(app.join("releases/2")).unwrap();
+        std::fs::write(app.join("releases/1/l.list"), "a.test\n").unwrap();
+        std::fs::write(app.join("releases/2/l.list"), "b.test\n").unwrap();
+        std::os::unix::fs::symlink("releases/1", app.join("current")).unwrap();
+        let (_conf_tmp, conf) = canonical_tempdir();
+        let loaded = loaded_from(
+            &conf,
+            &format!(
+                "[maps.m]\nfile = {:?}\nmatch = \"exact\"\n[lists.l]\nfile = {:?}\nkind = \
+                 \"host\"\n{LISTENERS}",
+                cm.join("m.map").display().to_string(),
+                app.join("current/l.list").display().to_string()
+            ),
+        );
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&cm), "{e:?}");
+        assert!(e.read_only.contains(&app), "{e:?}");
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        // Both links re-pointed, as a ConfigMap update and a deploy do.
+        std::fs::remove_file(cm.join("..data")).unwrap();
+        std::os::unix::fs::symlink("..v2", cm.join("..data")).unwrap();
+        std::fs::remove_file(app.join("current")).unwrap();
+        std::os::unix::fs::symlink("releases/2", app.join("current")).unwrap();
+        assert!(guard.check_read("map", &cm.join("m.map")).is_none());
+        assert!(
+            guard
+                .check_read("list", &app.join("current/l.list"))
+                .is_none()
+        );
+    }
+
+    /// Regression: a file need resolving to `/` granted (as a file or a directory).
+    #[test]
+    fn a_file_resolving_to_root_is_refused() {
+        let (_tmp, dir) = canonical_tempdir();
+        std::fs::write(dir.join("m.map"), "a b\n").unwrap();
+        let mut loaded = loaded_from(
+            &dir,
+            &format!("[maps.m]\nfile = \"m.map\"\nmatch = \"exact\"\n{LISTENERS}"),
+        );
+        loaded.config.maps.get_mut("m").unwrap().file = "/".into();
+        let e = plan(&loaded, &[]).err().unwrap();
+        assert!(e.to_string().contains("/ is never granted"), "{e}");
+    }
+
+    /// Regression: an admin socket directory that is shared (`/run`, `/tmp`, `/etc`, ...)
+    /// or that holds the config or other files anvil uses, where the socket directory's
+    /// rights (remove, make, rename beneath it) reach files that are not the socket's.
+    #[test]
+    fn admin_socket_directory_must_be_dedicated() {
+        let (_tmp, dir) = canonical_tempdir();
+        let sock = dir.join("sock");
+        std::fs::create_dir(&sock).unwrap();
+        let admin = |p: &Path| {
+            format!(
+                "[global]\nadmin_socket = {:?}\n{LISTENERS}",
+                p.join("admin.sock").display().to_string()
+            )
+        };
+        // Dedicated: fine.
+        let e = build_envelope(&loaded_from(&dir, &admin(&sock))).unwrap();
+        assert!(dedicated_socket_dirs(&e, &[]).is_ok());
+        // Shared: refused, pointing at a dedicated directory.
+        let why = dedicated_socket_dirs(&e, std::slice::from_ref(&sock)).unwrap_err();
+        assert!(why.to_string().contains("shared"), "{why}");
+        assert!(why.to_string().contains("/run/anvil"), "{why}");
+        // Beside the config: refused, naming what it holds.
+        let e = build_envelope(&loaded_from(&dir, &admin(&dir))).unwrap();
+        let why = dedicated_socket_dirs(&e, &[]).unwrap_err();
+        assert!(why.to_string().contains("also holds"), "{why}");
+        // The guard refuses a reload that puts a file anvil reads into it.
+        let e = build_envelope(&loaded_from(&dir, &admin(&sock))).unwrap();
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        std::fs::write(sock.join("m.map"), "a b\n").unwrap();
+        let why = guard.check_read("map", &sock.join("m.map")).unwrap();
+        assert!(why.contains("admin socket's directory"), "{why}");
     }
 
     /// A configured path that is gone by the time the envelope is built stops the start.

@@ -759,7 +759,12 @@ async fn upgrade_with_an_order_pending(held: bool) -> (usize, bool) {
             .unwrap();
         let _ = s.read_u8().await;
     });
-    let socket = dir.path().join("admin.sock");
+    // The admin socket in a directory of its own (the sandbox refuses one beside the config).
+    let socket = {
+        let own = dir.path().join("s");
+        std::fs::create_dir(&own).unwrap();
+        own.join("admin.sock")
+    };
     let base = config_text(&p, dir.path(), http_addr.port(), tls_port, &[], "default");
     let text = format!(
         "[global]\nadmin_socket = \"{}\"\n\n{}[[listeners.rules]]\nthen = [{{ site = \"held\" }}]\n\n\

@@ -118,11 +118,37 @@ fn reload(admin: &Path) -> (i32, String, String) {
 }
 
 /// A scratch directory and the admin socket path in it.
+/// A scratch directory and the admin socket path in a directory of its own in it (the
+/// sandbox refuses one that also holds the config).
 fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anvil.toml");
-    let admin = dir.path().join("admin.sock");
+    std::fs::create_dir(dir.path().join("sock")).unwrap();
+    let admin = dir.path().join("sock/admin.sock");
     (dir, path, admin)
+}
+
+/// Regression: an admin socket directory that also holds the config accepted where the
+/// sandbox confines (its rights would let anvil remove and rename the config). `off` (and
+/// any platform without Landlock) starts as before.
+#[test]
+fn admin_socket_beside_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    let admin = dir.path().join("admin.sock");
+    std::fs::write(&path, config(&admin, "one", "")).unwrap();
+    if cfg!(target_os = "linux") {
+        let out = ports::output(Command::new(BIN).arg("run").arg(&path)).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("a directory of its own"), "{err}");
+        assert!(!err.contains("anvil: listener"), "{err}");
+    }
+    let off = "[global.sandbox]\nmode = \"off\"\n";
+    std::fs::write(&path, config(&admin, "one", off)).unwrap();
+    let mut p = Proc::spawn(&path);
+    let addr = p.addr();
+    assert_eq!(get(&addr), "one");
 }
 
 /// Every thread's `Cap*` values, by thread id.

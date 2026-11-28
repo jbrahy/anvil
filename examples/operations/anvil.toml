@@ -8,7 +8,10 @@
 # to the user anvil starts as, with no group or other write permission, and to be writable by
 # that user. /var/run is group-writable on macOS (refused) and writable only by root on Linux.
 # Use a directory of anvil's own, for example /run/anvil/admin.sock (the default of
-# `anvil admin` and `anvil reload`).
+# `anvil admin` and `anvil reload`). On Linux with Landlock, `anvil run` (sandbox enforce or
+# best-effort) refuses an admin socket directory that is shared (/, /run, /var/run, /tmp,
+# /var/tmp, /etc, /root, /home, $HOME) or that holds the config or any other file anvil uses:
+# the sandbox lets anvil make, remove and rename entries anywhere in that directory.
 admin_socket = "/var/run/anvil-admin.sock"
 # A group that may also use the socket (mode 660 instead of 600). Commented out because the
 # group must exist for `validate`, anvil must be root or a member of it to start, and no group

@@ -89,7 +89,12 @@ impl Anvil {
     /// listeners are announced.
     fn start(top: &str, rest: &str, listeners: usize) -> Anvil {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("admin.sock");
+        // The admin socket in a directory of its own (the sandbox refuses one beside the config).
+        let socket = {
+            let own = dir.path().join("s");
+            std::fs::create_dir(&own).unwrap();
+            own.join("admin.sock")
+        };
         let config = dir.path().join("anvil.toml");
         let top = format!(
             "[global]\nadmin_socket = \"{}\"\n\n{top}\n",
