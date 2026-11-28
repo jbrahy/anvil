@@ -9,7 +9,7 @@ mod landlock;
 mod seccomp;
 
 pub use caps::drop_capabilities;
-pub use detect::{SandboxSupport, detect};
+pub use detect::{SandboxSupport, SeccompSupport, detect};
 pub use envelope::SandboxEnvelope;
 
 /// How strictly to confine the process.
@@ -50,6 +50,11 @@ pub struct SandboxReport {
     /// Mechanisms in `applied` that this kernel supports only in part, each with what is
     /// left unrestricted (Landlock below ABI 4: TCP bind, so ports are not confined).
     pub partial: Vec<(SandboxCapability, String)>,
+    /// Mechanisms in `applied` whose rules have not been run under a real kernel of this
+    /// architecture (seccomp on x86_64), each with what that means for the operator.
+    pub unverified: Vec<(SandboxCapability, String)>,
+    /// How many system calls the seccomp allowlist lets through (0 when not applied).
+    pub seccomp_syscalls: usize,
 }
 
 /// Why the process could not be confined.
@@ -100,6 +105,8 @@ trait Platform {
     fn covers_all_threads(&self, capability: SandboxCapability) -> bool;
     /// Confines the process with Landlock ABI `abi` (2 or later); the partial-support note.
     fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String>;
+    /// Installs the seccomp filters (clone3 ENOSYS, then the allowlist).
+    fn seccomp(&self) -> Result<seccomp::Installed, String>;
 }
 
 struct Host;
@@ -124,6 +131,10 @@ impl Platform for Host {
 
     fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
         landlock::apply_landlock(envelope, abi)
+    }
+
+    fn seccomp(&self) -> Result<seccomp::Installed, String> {
+        seccomp::apply_seccomp()
     }
 }
 
@@ -150,8 +161,16 @@ impl Platform for Host {
 /// set. Below ABI 4 it is applied with ports unconfined, listed in
 /// [`SandboxReport::partial`]. A rule or the restriction failing is an error in
 /// [`SandboxMode::Enforce`] (naming the path) and skips Landlock in
-/// [`SandboxMode::BestEffort`]; a path that no longer exists gets no rule. Seccomp is not
-/// built yet: it is reported as skipped.
+/// [`SandboxMode::BestEffort`]; a path that no longer exists gets no rule.
+///
+/// Seccomp comes last, after Landlock: a per-architecture allowlist of the system calls anvil
+/// makes once confined, where any other call (or one from another ABI) kills the process with
+/// SIGSYS, logged by the kernel as audit type 1326 with the call's number. `clone3` answers
+/// ENOSYS so that glibc creates threads with `clone`, allowed only with `CLONE_THREAD`; no
+/// process can be started. An architecture without a list is skipped, never half applied;
+/// one whose list no kernel of it has run is named in [`SandboxReport::unverified`]. After
+/// this, the process cannot confine itself again (Landlock and seccomp calls are killed), so
+/// a second call must be [`apply_with`] in [`SandboxMode::Off`].
 pub fn apply(envelope: &SandboxEnvelope, mode: SandboxMode) -> Result<SandboxReport, SandboxError> {
     apply_on(&Host, envelope, mode)
 }
@@ -188,6 +207,10 @@ impl Platform for Detected {
     fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
         Host.landlock(envelope, abi)
     }
+
+    fn seccomp(&self) -> Result<seccomp::Installed, String> {
+        Host.seccomp()
+    }
 }
 
 fn apply_on(
@@ -220,23 +243,28 @@ fn apply_on(
             .extend(supported.into_iter().map(|c| (c, reason.clone())));
         return Ok(report);
     }
+    // Landlock first, then seccomp: the allowlist then need not allow the Landlock calls,
+    // nor `seccomp` itself.
     for capability in supported {
         let outcome = match capability {
             SandboxCapability::Landlock => {
                 let abi = support.landlock_abi.expect("supported means an ABI");
-                platform.landlock(envelope, abi)
+                platform
+                    .landlock(envelope, abi)
+                    .map(|partial| (partial, None))
             }
-            SandboxCapability::Seccomp => {
-                report
-                    .skipped
-                    .push((capability, "not implemented in this build".to_owned()));
-                continue;
-            }
+            SandboxCapability::Seccomp => platform.seccomp().map(|installed| {
+                report.seccomp_syscalls = installed.syscalls;
+                (None, installed.unverified)
+            }),
         };
         match outcome {
-            Ok(partial) => {
+            Ok((partial, unverified)) => {
                 report.applied.push(capability);
                 report.partial.extend(partial.map(|p| (capability, p)));
+                report
+                    .unverified
+                    .extend(unverified.map(|u| (capability, u)));
             }
             Err(reason) if mode == SandboxMode::Enforce => {
                 return Err(SandboxError::Apply { capability, reason });
@@ -257,7 +285,9 @@ fn unsupported(capability: SandboxCapability, support: SandboxSupport) -> Option
             }
             abi => abi.is_some(),
         },
-        SandboxCapability::Seccomp => support.seccomp,
+        SandboxCapability::Seccomp => {
+            return support.seccomp.reason().or_else(seccomp::unsupported_arch);
+        }
     };
     if available {
         None
@@ -288,11 +318,11 @@ mod tests {
 
     const NOTHING: SandboxSupport = SandboxSupport {
         landlock_abi: None,
-        seccomp: false,
+        seccomp: SeccompSupport::Absent,
     };
     const EVERYTHING: SandboxSupport = SandboxSupport {
         landlock_abi: Some(10),
-        seccomp: true,
+        seccomp: SeccompSupport::Available,
     };
 
     struct Fake {
@@ -305,6 +335,17 @@ mod tests {
         landlock_calls: std::cell::RefCell<Vec<u8>>,
         /// What applying Landlock returns.
         landlock_result: Result<Option<String>, String>,
+        /// The order mechanisms were applied in.
+        order: std::cell::RefCell<Vec<SandboxCapability>>,
+        /// What installing seccomp returns.
+        seccomp_result: Result<seccomp::Installed, String>,
+    }
+
+    fn installed() -> seccomp::Installed {
+        seccomp::Installed {
+            syscalls: 77,
+            unverified: None,
+        }
     }
 
     fn fake(support: SandboxSupport, threads: Option<usize>) -> Fake {
@@ -315,6 +356,8 @@ mod tests {
             counted: Cell::new(false),
             landlock_calls: Default::default(),
             landlock_result: Ok(None),
+            order: Default::default(),
+            seccomp_result: Ok(installed()),
         }
     }
 
@@ -332,7 +375,12 @@ mod tests {
         }
         fn landlock(&self, _envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
             self.landlock_calls.borrow_mut().push(abi);
+            self.order.borrow_mut().push(Landlock);
             self.landlock_result.clone()
+        }
+        fn seccomp(&self) -> Result<seccomp::Installed, String> {
+            self.order.borrow_mut().push(Seccomp);
+            self.seccomp_result.clone()
         }
     }
 
@@ -372,7 +420,7 @@ mod tests {
     fn landlock_abi_below_minimum_is_skipped_with_its_level() {
         let support = SandboxSupport {
             landlock_abi: Some(1),
-            seccomp: false,
+            seccomp: SeccompSupport::Absent,
         };
         let report = run(&fake(support, Some(8)), SandboxMode::Enforce).unwrap();
         assert!(report.applied.is_empty());
@@ -387,11 +435,11 @@ mod tests {
             EVERYTHING,
             SandboxSupport {
                 landlock_abi: Some(2),
-                seccomp: false,
+                seccomp: SeccompSupport::Absent,
             },
             SandboxSupport {
                 landlock_abi: None,
-                seccomp: true,
+                seccomp: SeccompSupport::Available,
             },
         ] {
             for threads in [0, 2, 17] {
@@ -470,21 +518,91 @@ mod tests {
         assert!(run(&platform, SandboxMode::Enforce).is_ok());
     }
 
-    /// Landlock is applied with the kernel's ABI; seccomp, not built yet, is reported as
-    /// skipped, never applied. Fails if Landlock is not applied where supported, or if a
-    /// mechanism that confines nothing is listed in `applied`.
+    /// Landlock is applied with the kernel's ABI, then seccomp. Fails if either is not
+    /// applied where supported, or if seccomp comes first (its allowlist does not allow the
+    /// Landlock calls).
     #[test]
-    fn single_threaded_landlock_applied_unbuilt_seccomp_skipped() {
+    fn single_threaded_landlock_then_seccomp_applied() {
         let platform = fake(EVERYTHING, Some(1));
         let report = run(&platform, SandboxMode::Enforce).unwrap();
         assert!(platform.counted.get());
         assert_eq!(*platform.landlock_calls.borrow(), [10]);
+        assert_eq!(*platform.order.borrow(), [Landlock, Seccomp]);
+        assert_eq!(report.applied, [Landlock, Seccomp]);
+        assert_eq!(report.seccomp_syscalls, 77);
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(report.partial.is_empty());
+        assert!(report.unverified.is_empty());
+    }
+
+    /// Regression: seccomp attempted where the kernel (or an emulator) cannot install it, a
+    /// skip without its own reason, or its absence turned into an error.
+    #[test]
+    fn seccomp_unavailable_is_skipped_not_fatal() {
+        for seccomp in [
+            SeccompSupport::Absent,
+            SeccompSupport::NoKillProcess,
+            SeccompSupport::Refused { errno: 22 },
+            SeccompSupport::Unreadable {
+                errno: 22,
+                file: io::ErrorKind::PermissionDenied,
+            },
+        ] {
+            for mode in [SandboxMode::Enforce, SandboxMode::BestEffort] {
+                let support = SandboxSupport {
+                    landlock_abi: Some(10),
+                    seccomp,
+                };
+                let platform = fake(support, Some(1));
+                let report = run(&platform, mode).unwrap();
+                assert_eq!(*platform.order.borrow(), [Landlock], "{seccomp:?}");
+                assert_eq!(report.applied, [Landlock]);
+                assert_eq!(report.skipped, [(Seccomp, seccomp.reason().unwrap())]);
+                assert_eq!(report.seccomp_syscalls, 0);
+            }
+        }
+    }
+
+    /// Regression: a seccomp failure on a kernel that has it ignored in enforce, or fatal
+    /// in best-effort.
+    #[test]
+    fn seccomp_failure_fails_enforce_and_is_skipped_in_best_effort() {
+        let failing = || Fake {
+            seccomp_result: Err("installing the allowlist: EFAULT".to_owned()),
+            ..fake(EVERYTHING, Some(1))
+        };
+        assert_eq!(
+            run(&failing(), SandboxMode::Enforce),
+            Err(SandboxError::Apply {
+                capability: Seccomp,
+                reason: "installing the allowlist: EFAULT".to_owned()
+            })
+        );
+        let report = run(&failing(), SandboxMode::BestEffort).unwrap();
         assert_eq!(report.applied, [Landlock]);
         assert_eq!(
             report.skipped,
-            [(Seccomp, "not implemented in this build".to_owned())]
+            [(Seccomp, "installing the allowlist: EFAULT".to_owned())]
         );
-        assert!(report.partial.is_empty());
+    }
+
+    /// Regression: an allowlist no kernel of its architecture has run reported like a
+    /// verified one.
+    #[test]
+    fn an_unverified_allowlist_is_reported() {
+        let platform = Fake {
+            seccomp_result: Ok(seccomp::Installed {
+                syscalls: 80,
+                unverified: Some("not run on x86_64".to_owned()),
+            }),
+            ..fake(EVERYTHING, Some(1))
+        };
+        let report = run(&platform, SandboxMode::Enforce).unwrap();
+        assert_eq!(report.applied, [Landlock, Seccomp]);
+        assert_eq!(
+            report.unverified,
+            [(Seccomp, "not run on x86_64".to_owned())]
+        );
     }
 
     /// Regression: Landlock attempted without kernel support (or below ABI 2), or its
@@ -495,7 +613,7 @@ mod tests {
             for mode in [SandboxMode::Enforce, SandboxMode::BestEffort] {
                 let support = SandboxSupport {
                     landlock_abi: abi,
-                    seccomp: false,
+                    seccomp: SeccompSupport::Absent,
                 };
                 let platform = fake(support, Some(1));
                 let report = run(&platform, mode).unwrap();
@@ -522,7 +640,8 @@ mod tests {
             })
         );
         let report = run(&failing(), SandboxMode::BestEffort).unwrap();
-        assert!(report.applied.is_empty());
+        // Seccomp does not depend on Landlock and is still applied.
+        assert_eq!(report.applied, [Seccomp]);
         assert_eq!(
             report.skipped[0],
             (Landlock, "/x/y: Permission denied".to_owned())
@@ -537,7 +656,7 @@ mod tests {
             ..fake(
                 SandboxSupport {
                     landlock_abi: Some(3),
-                    seccomp: false,
+                    seccomp: SeccompSupport::Absent,
                 },
                 Some(1),
             )
@@ -550,11 +669,11 @@ mod tests {
 
     /// A refusal for threads comes before anything is applied.
     #[test]
-    fn several_threads_never_reach_landlock() {
+    fn several_threads_never_reach_landlock_or_seccomp() {
         for mode in [SandboxMode::Enforce, SandboxMode::BestEffort] {
             let platform = fake(EVERYTHING, Some(3));
             let _ = run(&platform, mode);
-            assert!(platform.landlock_calls.borrow().is_empty());
+            assert!(platform.order.borrow().is_empty());
         }
     }
 

@@ -82,7 +82,9 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxSupport, apply_with, detect};
+    use anvil_sandbox::{
+        SandboxEnvelope, SandboxMode, SandboxSupport, SeccompSupport, apply_with, detect,
+    };
     use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::os::unix::ffi::OsStringExt;
@@ -155,7 +157,13 @@ mod linux {
         let port_in: u16 = port_in.parse().unwrap();
         let port_out: u16 = port_out.parse().unwrap();
         let mut env = envelope(dir, &[port_in, 0]);
-        let real = detect();
+        // Landlock alone: with seccomp the `exec` operation (a new process) would end the
+        // child by SIGSYS before Landlock's own denial could be seen. Seccomp is tested in
+        // tests/seccomp.rs, and both together in every `anvil run` child.
+        let real = SandboxSupport {
+            seccomp: SeccompSupport::Absent,
+            ..detect()
+        };
         let (support, mode) = match scenario {
             "full" => (real, SandboxMode::Enforce),
             "abi3" => (with_abi(real, Some(3)), SandboxMode::Enforce),

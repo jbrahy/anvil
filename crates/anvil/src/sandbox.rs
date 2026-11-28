@@ -559,18 +559,29 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
         return;
     }
     for c in &report.applied {
-        tracing::info!(
-            "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} socket \
-             directories, {} Unix sockets to connect to, {} ports)",
-            envelope.read_only.len(),
-            envelope.read_write.len(),
-            envelope.socket_dirs.len(),
-            envelope.connect_sockets.len(),
-            envelope.bind_ports.len()
-        );
+        match c {
+            anvil_sandbox::SandboxCapability::Landlock => tracing::info!(
+                "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} socket \
+                 directories, {} Unix sockets to connect to, {} ports)",
+                envelope.read_only.len(),
+                envelope.read_write.len(),
+                envelope.socket_dirs.len(),
+                envelope.connect_sockets.len(),
+                envelope.bind_ports.len()
+            ),
+            anvil_sandbox::SandboxCapability::Seccomp => tracing::info!(
+                "sandbox: {c} applied ({} system calls allowed for {}; any other kills \
+                 anvil with SIGSYS, which the kernel logs as audit type 1326 naming the call)",
+                report.seccomp_syscalls,
+                std::env::consts::ARCH
+            ),
+        }
     }
     for (c, why) in &report.partial {
         tracing::warn!("sandbox: {c} applied in part: {why}");
+    }
+    for (c, why) in &report.unverified {
+        tracing::warn!("sandbox: {c} applied but unverified: {why}");
     }
     for (c, why) in &report.skipped {
         tracing::warn!("sandbox: {c} skipped: {why}");
@@ -854,7 +865,7 @@ mod tests {
 
     const ABI: SandboxSupport = SandboxSupport {
         landlock_abi: Some(10),
-        seccomp: true,
+        seccomp: anvil_sandbox::SeccompSupport::Available,
     };
 
     fn loaded_from(dir: &Path, text: &str) -> LoadedConfig {
@@ -1338,7 +1349,7 @@ mod tests {
         let e = SandboxEnvelope::new(Vec::new(), Vec::new(), vec![80]);
         let with = |abi| SandboxSupport {
             landlock_abi: abi,
-            seccomp: true,
+            seccomp: anvil_sandbox::SeccompSupport::Available,
         };
         assert!(Guard::new(&e, ConfigMode::Off, ABI).is_none());
         assert!(Guard::new(&e, ConfigMode::Enforce, with(None)).is_none());

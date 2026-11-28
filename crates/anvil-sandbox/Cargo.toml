@@ -7,14 +7,23 @@ publish = false
 
 [dependencies]
 
-[lints]
-workspace = true
+# The workspace lints, except that `unsafe_code` is deny instead of forbid (D10): the one
+# seccomp probe in `detect.rs` has no safe wrapper and allows it on that function alone.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = "0.5.6"
 landlock = "0.4.8"
+libc = "0.2.191"
 rustix = { version = "1", features = ["fs"] }
 seccompiler = "0.5.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["net", "process"] }
 
 [[test]]
 name = "single_thread"
@@ -26,6 +35,10 @@ harness = false
 
 [[test]]
 name = "landlock"
+harness = false
+
+[[test]]
+name = "seccomp"
 harness = false
 
 [dev-dependencies]

@@ -303,7 +303,8 @@ fn every_thread_without_capabilities(root: bool) {
 
 /// The thread check of `apply` passes: nothing before it started a thread, or enforce would
 /// refuse to start with "the process has N threads". Landlock is applied (with
-/// `no_new_privs` on every thread); seccomp is not built yet.
+/// `no_new_privs` on every thread), then seccomp, whose two filters every thread carries.
+/// Regression: seccomp not applied in an `anvil run` child, or applied to one thread only.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
 fn enforce_confines_while_single_threaded() {
@@ -311,14 +312,66 @@ fn enforce_confines_while_single_threaded() {
     std::fs::write(&path, config(&admin, "one", "")).unwrap();
     let mut p = Proc::spawn(&path);
     p.wait_err("sandbox: Landlock applied");
-    let skipped = p.wait_err("sandbox: seccomp skipped");
-    // Task 4 builds seccomp; the check before it ran and passed.
-    assert!(skipped.contains("not implemented"), "{skipped}");
-    assert!(!skipped.contains("threads"), "{skipped}");
+    #[cfg(target_os = "linux")]
+    let filtered = expect_seccomp(&mut p);
+    assert!(
+        !p.seen.iter().any(|l| l.contains("threads")),
+        "{:?}",
+        p.seen
+    );
     let addr = p.addr();
     assert_eq!(get(&addr), "one");
     #[cfg(target_os = "linux")]
-    assert_no_new_privs(p.pid());
+    {
+        assert_no_new_privs(p.pid());
+        if filtered {
+            assert!(assert_seccomp(p.pid()) > 1);
+        }
+    }
+}
+
+/// What the child says about seccomp, from what this kernel offers: applied, or skipped
+/// with detect's reason (an emulator such as Rosetta refuses it). Whether it was applied.
+#[cfg(target_os = "linux")]
+fn expect_seccomp(p: &mut Proc) -> bool {
+    match anvil_sandbox::detect().seccomp.reason() {
+        None => {
+            let line = p.wait_err("sandbox: seccomp applied");
+            assert!(line.contains("system calls allowed"), "{line}");
+            assert!(line.contains("SIGSYS"), "{line}");
+            true
+        }
+        Some(why) => {
+            let line = p.wait_err("sandbox: seccomp skipped");
+            assert!(line.contains(&why), "{line}");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_filters(status: &str) -> usize {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .map_or(0, |n| n.trim().parse().unwrap())
+}
+
+/// Every thread of `pid` in seccomp filter mode with this process's filters (a container
+/// runtime's, if any) plus anvil's two. The number of threads seen.
+#[cfg(target_os = "linux")]
+fn assert_seccomp(pid: u32) -> usize {
+    let own = seccomp_filters(&std::fs::read_to_string("/proc/self/status").unwrap());
+    let mut threads = 0;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let Ok(status) = std::fs::read_to_string(task.unwrap().path().join("status")) else {
+            continue; // the thread ended meanwhile
+        };
+        assert!(status.lines().any(|l| l == "Seccomp:\t2"), "{status}");
+        assert_eq!(seccomp_filters(&status), own + 2, "{status}");
+        threads += 1;
+    }
+    threads
 }
 
 /// `NoNewPrivs: 1` on every thread of `pid`, which Landlock sets with its restriction.
@@ -644,4 +697,201 @@ fn resolver_and_click_redirect_work_confined() {
         assert!(r.starts_with("HTTP/1.1 502"), "{r}");
         assert_eq!(clicks.load(Ordering::SeqCst), before + 1);
     }
+}
+
+/// An upstream on loopback, in threads: `/h` (the health check, counted) and any other
+/// request get 200 `up` on a kept-alive connection; an `Upgrade: websocket` request gets
+/// 101 and then everything it sends echoed back.
+fn tunnel_upstream() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let l = ports::locked(|| std::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = l.local_addr().unwrap();
+    let health = Arc::new(AtomicUsize::new(0));
+    let seen = health.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { return };
+            let seen = seen.clone();
+            std::thread::spawn(move || serve_tunnel(s, &seen));
+        }
+    });
+    (addr, health)
+}
+
+fn serve_tunnel(mut s: TcpStream, health: &AtomicUsize) {
+    loop {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut byte).unwrap_or(0) != 1 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        if head.starts_with("get /h ") {
+            health.fetch_add(1, Ordering::SeqCst);
+        }
+        if head.contains("upgrade: websocket") {
+            let switch = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                          Upgrade: websocket\r\nSec-WebSocket-Accept: accepted\r\n\r\n";
+            if s.write_all(switch.as_bytes()).is_err() {
+                return;
+            }
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 || s.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nup")
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// `anvil admin <cmd> [fields] --socket admin`: (exit code, stdout and stderr).
+fn admin_cmd(admin: &Path, cmd: &[&str]) -> (i32, String) {
+    let out = ports::output(
+        Command::new(BIN)
+            .arg("admin")
+            .args(cmd)
+            .arg("--socket")
+            .arg(admin),
+    )
+    .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+/// Normal operation of a confined `anvil run` (on Linux: Landlock, then seccomp, in
+/// enforce): HTTPS with HTTP/1.1 and HTTP/2 (ALPN), proxied to an upstream that is health
+/// checked every 100ms, a WebSocket tunnel through it, the admin commands that read or
+/// reload (show-*, reload, reload-map, drain), then SIGTERM, which must end it normally.
+/// Regression: a system call any of these makes missing from the allowlist, which kills
+/// the process by SIGSYS: a step fails, and so does the exit status check.
+#[test]
+fn seccomp_allows_normal_server_operation() {
+    use tokio::io::AsyncWriteExt;
+
+    let (up, health) = tunnel_upstream();
+    let ca = common::Ca::new();
+    let (dir, path, admin) = scratch();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    std::fs::write(dir.path().join("hosts.map"), "a.test app\n").unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "[global]\nadmin_socket = {admin:?}\n\n\
+             [tls]\ncert_dir = {certs:?}\ndefault_cert = \"a\"\n\n\
+             [maps.hosts]\nfile = \"hosts.map\"\n\n\
+             [upstreams.app]\nservers = [\"{up}\"]\ntimeout = \"5s\"\n\
+             health = {{ path = \"/h\", interval = \"100ms\", timeout = \"80ms\" }}\n\n\
+             [sites.app]\nupstream = \"app\"\n\n\
+             [[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\ntls = \"auto\"\n\
+             default_site = \"app\"\n",
+            admin = admin.display().to_string(),
+            certs = certs.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut p = Proc::spawn(&path);
+    #[cfg(target_os = "linux")]
+    let filtered = expect_seccomp(&mut p);
+    let addr: std::net::SocketAddr = p.addr().parse().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let http1 = || ca.client_config(&[b"http/1.1"]);
+        // HTTP/1.1 over TLS, proxied.
+        let mut c = common::tls_connect(addr, http1(), "a.test").await.unwrap();
+        c.stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        let head = c.read_head().await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(c.read_body(&head).await.unwrap(), b"up");
+        // HTTP/2 over TLS.
+        let c = common::tls_connect(addr, ca.client_config(&[b"h2"]), "a.test")
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::handshake(c.stream).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let req = http::Request::get("https://a.test/").body(()).unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut body = resp.into_body();
+        let mut got = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, b"up");
+        drop(send);
+        driver.abort();
+        // A WebSocket tunnel over TLS.
+        let mut c = common::tls_connect(addr, http1(), "a.test").await.unwrap();
+        c.stream
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Key: test-key\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = c.read_head().await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        c.stream.write_all(b"through the tunnel").await.unwrap();
+        assert_eq!(c.read_exact(18).await.unwrap(), b"through the tunnel");
+    });
+    // Health checks run on their timer.
+    let end = Instant::now() + WAIT;
+    while health.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < end, "health checks did not run");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for cmd in [
+        &["show-config"][..],
+        &["show-certs"],
+        &["show-maps"],
+        &["show-server"],
+        &["show-stick"],
+        &["reload"],
+        &["reload-map", "--map", "hosts"],
+    ] {
+        let (code, out) = admin_cmd(&admin, cmd);
+        assert_eq!(code, 0, "{cmd:?}: {out}");
+    }
+    #[cfg(target_os = "linux")]
+    if filtered {
+        assert!(assert_seccomp(p.pid()) > 1);
+    }
+    let (code, out) = admin_cmd(&admin, &["drain"]);
+    assert_eq!(code, 0, "drain: {out}");
+    let pid = nix::unistd::Pid::from_raw(p.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let end = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = p.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "anvil did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    p.drain();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
 }
