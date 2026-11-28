@@ -1,0 +1,19 @@
+[package]
+name = "anvil-sandbox"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5.0"
+
+[[test]]
+name = "single_thread"
+harness = false

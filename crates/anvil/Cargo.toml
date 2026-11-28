@@ -13,6 +13,7 @@ anvil-handlers = { version = "0.1.0", path = "../anvil-handlers" }
 anvil-message = { version = "0.1.0", path = "../anvil-message" }
 anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
 anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
+anvil-sandbox = { version = "0.1.0", path = "../anvil-sandbox" }
 anvil-stick = { version = "0.1.0", path = "../anvil-stick" }
 anvil-tls = { version = "0.1.0", path = "../anvil-tls" }
 anvil-x402 = { version = "0.1.0", path = "../anvil-x402" }
