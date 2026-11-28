@@ -3,7 +3,7 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
-use crate::drain::Drain;
+use crate::drain::{Drain, note};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
@@ -537,10 +537,9 @@ impl ReloadHandle {
             let left = drain.connections();
             drain.cut();
             let _ = tokio::time::timeout(CUT_WAIT, drain.all_gone()).await;
-            // From its own thread: a stuck stderr never holds up a shutdown.
-            std::thread::spawn(move || {
-                eprintln!("anvil: drain cap reached, closed the {left} connections left");
-            });
+            note(format!(
+                "anvil: drain cap reached, closed the {left} connections left"
+            ));
         }
         drain.end();
     }

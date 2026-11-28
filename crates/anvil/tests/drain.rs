@@ -791,8 +791,12 @@ fn drain_releases_tarpit_holds() {
 }
 
 /// Regression that fails it: SIGTERM or SIGINT exits without draining (the request in
-/// flight is lost), or the generalized drain drops a later shutdown step: the held tarpit
-/// request is not answered, or the access log is not written out before exit.
+/// flight is lost), a held tarpit request is not answered, or the process does not exit.
+///
+/// What it does not prove about the steps after the drain: the drain itself releases the
+/// tarpit holds, so removing `run`'s later tarpit step fails nothing here; the ACME step
+/// and its place after the drain are `acme_e2e::sigterm_drains_then_removes_the_dns01_record`;
+/// the access log step is `shutdown_writes_the_queued_log_before_exit`.
 #[test]
 fn drain_survives_into_shutdown_sequence() {
     for signal in ["-TERM", "-INT"] {
@@ -819,7 +823,7 @@ fn drain_survives_into_shutdown_sequence() {
         drop((held, busy));
         assert!(anvil.exit().success(), "{signal}");
         assert!(since.elapsed() < PROMPT);
-        // Both lines were written before the exit.
+        // Both requests are logged.
         let mut paths: Vec<String> = anvil
             .out
             .iter()

@@ -5,7 +5,7 @@ use crate::acme_challenges::AcmeChallenges;
 use crate::admin::admin_listen;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
-use crate::drain::Stopped;
+use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
 use anvil_config::LoadedConfig;
@@ -394,17 +394,24 @@ impl ListenerSupervisor {
     }
 }
 
-/// Waits (bounded) until the stopped loops have closed their sockets.
+/// Waits until the stopped loops have closed their sockets, `STOP_WAIT` for all of them
+/// together.
 pub(crate) async fn wait_closed(stopped: Stopped) {
+    wait_closed_within(stopped, STOP_WAIT).await;
+}
+
+/// `wait_closed` with its bound. Never blocks on stderr: a drain waits here.
+async fn wait_closed_within(stopped: Stopped, bound: Duration) {
+    // One deadline: the loops stop on their own, so waiting for them in turn is waiting
+    // for them at once. A loop already closed passes even after the deadline.
+    let deadline = tokio::time::Instant::now() + bound;
     for (key, mut done) in stopped {
         let ended = async { while done.changed().await.is_ok() {} };
-        if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
-            eprintln!(
-                "anvil: listener {:?} on {} did not stop within {}s",
-                key.0,
-                key.1,
-                STOP_WAIT.as_secs()
-            );
+        if tokio::time::timeout_at(deadline, ended).await.is_err() {
+            note(format!(
+                "anvil: listener {:?} on {} did not stop within {bound:?}",
+                key.0, key.1
+            ));
         }
     }
 }
@@ -968,5 +975,71 @@ impl StopSignals {
 
     async fn recv(&mut self) {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Loops that never end, and the senders that keep them so.
+    fn stuck(n: usize) -> (Stopped, Vec<watch::Sender<()>>) {
+        (0..n)
+            .map(|i| {
+                let (tx, rx) = watch::channel(());
+                ((("l".to_string(), i.to_string()), rx), tx)
+            })
+            .unzip()
+    }
+
+    /// Regression that fails it: each listener gets a bound of its own, so a drain (and
+    /// the admin answer to it) waits once per stuck listener.
+    #[tokio::test]
+    async fn stuck_listeners_share_one_bound() {
+        let (stopped, _running) = stuck(4);
+        let start = Instant::now();
+        wait_closed_within(stopped, Duration::from_millis(500)).await;
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// Regression that fails it: the report of a stuck listener is written on the waiting
+    /// thread, so a stderr nothing reads holds up the drain.
+    ///
+    /// The test runs itself again with `--nocapture`, where `eprintln!` takes the real
+    /// stderr lock, and holds that lock as a stuck stderr would.
+    #[test]
+    fn a_stuck_stderr_does_not_hold_the_wait() {
+        const CHILD: &str = "ANVIL_STUCK_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "server::tests::a_stuck_stderr_does_not_hold_the_wait",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&status.stdout);
+            assert!(out.contains("1 passed"), "the child run failed: {out}");
+            return;
+        }
+        let held = std::io::stderr().lock();
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let (stopped, _running) = stuck(1);
+            runtime.block_on(wait_closed_within(stopped, Duration::from_millis(50)));
+            let _ = done.send(());
+        });
+        let returned = waited.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        returned.expect("the wait blocked on stderr");
     }
 }

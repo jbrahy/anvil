@@ -10,6 +10,12 @@ use tokio::sync::watch;
 /// once its socket is closed.
 pub(crate) type Stopped = Vec<((String, String), watch::Receiver<()>)>;
 
+/// Writes `line` to stderr from its own thread: a drain and a shutdown never wait on a
+/// stderr nothing reads.
+pub(crate) fn note(line: String) {
+    std::thread::spawn(move || eprintln!("{line}"));
+}
+
 pub(crate) struct Drain {
     /// `Some` once draining. A reload holds this lock while it commits, so it commits
     /// entirely before the drain starts (which then closes its listeners) or is refused.

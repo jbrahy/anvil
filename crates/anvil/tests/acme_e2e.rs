@@ -577,3 +577,140 @@ async fn reload_with_bad_credentials_keeps_old() {
     r.rig.reload.reload().await.unwrap();
     assert!(http_body(r.http_addr).await.contains("changed"));
 }
+
+/// Kills and reaps the child when dropped.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Polls `done` for at most 60 seconds.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Regression caught: `anvil run` no longer shuts ACME down at the end (the process exits
+/// with an order's DNS-01 record left in the zone), or does so before the drain is over
+/// (the record is removed while a request is still in flight). A real `anvil run` child
+/// and SIGTERM; the order waits for a propagation that never comes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_drains_then_removes_the_dns01_record() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fake = std::sync::Arc::new(fakedns::FakeDns::start().await);
+    fake.set_ns("ns.cloudflare.com", &[]);
+    fake.add_nameserver("example.test", "amy.ns.cloudflare.com")
+        .await;
+    fake.set_txt_lag("amy.ns.cloudflare.com", Duration::MAX);
+    let cf = fakeapis::FakeCloudflare::start(&fake, CF_TOKEN).await;
+    let mut p = pebble::Pebble::start_with_dns(fake.addr());
+    let (http, tls) = (p.take_http_listener(), p.take_tls_listener());
+    let http_addr = http.local_addr().unwrap();
+    let tls_port = tls.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    anvil_acme::store::ManagedStore::open(&store).unwrap();
+    common::Ca::new().write_leaf(&store.join("certs"), "default", &["default.invalid"]);
+    let token = token_file(dir.path(), 0o600);
+
+    // A request this upstream holds keeps the drain open.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held = upstream.local_addr().unwrap();
+    let (seen_tx, seen) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut s, _) = upstream.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        seen_tx.send(()).unwrap();
+        released.await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nheld")
+            .await
+            .unwrap();
+        // Kept open until anvil closes it.
+        let _ = s.read_u8().await;
+    });
+
+    let base = config_text(&p, dir.path(), http_addr.port(), tls_port, &[], "default");
+    // The cleartext listener is last, so this rule is its own.
+    let config = dir.path().join("anvil.toml");
+    let text = format!(
+        "{}[[listeners.rules]]\nthen = [{{ site = \"held\" }}]\n\n\
+         [upstreams.held]\nservers = [\"{held}\"]\n\n[sites.held]\nupstream = \"held\"\n",
+        dns_config(base, &fake, &cf, &token)
+    );
+    std::fs::write(&config, text).unwrap();
+    drop((http, tls));
+    let mut anvil = Child(
+        std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+            .arg("run")
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    until("no challenge record was published", || {
+        !cf.records().is_empty()
+    })
+    .await;
+    let mut client = TcpStream::connect(http_addr).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), seen)
+        .await
+        .expect("the request did not reach the upstream")
+        .unwrap();
+
+    let pid = anvil.0.id().to_string();
+    let st = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    until("the listener stayed open", || {
+        std::net::TcpStream::connect(http_addr).is_err()
+    })
+    .await;
+    // Time enough for a cleanup that did not wait for the drain.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !cf.records().is_empty(),
+        "ACME was shut down before the drain ended"
+    );
+    assert!(
+        anvil.0.try_wait().unwrap().is_none(),
+        "exited while draining"
+    );
+
+    release.send(()).unwrap();
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await.unwrap();
+    assert!(out.ends_with(b"held"), "the request in flight was lost");
+    drop(client);
+    let mut status = None;
+    until("anvil did not exit", || {
+        status = anvil.0.try_wait().unwrap();
+        status.is_some()
+    })
+    .await;
+    assert!(status.unwrap().success());
+    assert!(
+        cf.records().is_empty(),
+        "the challenge record was left in the zone"
+    );
+    assert!(fake.txt_values("_acme-challenge.example.test").is_empty());
+}
