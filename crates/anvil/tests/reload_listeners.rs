@@ -254,6 +254,52 @@ fn reload_adds_listener_without_disturbing_others() {
     assert_eq!(get(pa), "a");
 }
 
+/// A request on a new connection to `port` gets no response: anvil closes it at once.
+fn assert_turned_away(port: u16) {
+    let mut s = connect(port).unwrap();
+    let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n");
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    assert!(out.is_empty(), "served over the connection limit");
+}
+
+/// Security. Regression that fails it: a listener a reload adds gets its own connection
+/// limits, so `max_connections` and `max_connections_per_ip` are per listener instead of
+/// per process, and every reload raises them.
+#[test]
+fn added_listener_shares_the_connection_limits() {
+    for limit in ["max_connections = 1", "max_connections_per_ip = 1"] {
+        let (pa, pb) = (free_port(), free_port());
+        let top = format!("[global.limits]\n{limit}\n");
+        let anvil = Anvil::start(&top, &respond("a", pa, "a"), 1);
+        let r = anvil.reload(&(respond("a", pa, "a") + &respond("b", pb, "b")));
+        assert_eq!(r["ok"], true, "{r}");
+        // A holds the only slot.
+        let mut kept = connect(pa).unwrap();
+        kept.write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut kept).1, "a");
+        assert_turned_away(pb);
+        drop(kept);
+        let end = Instant::now() + WAIT;
+        loop {
+            let mut s = connect(pb).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            if out.ends_with("b") {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "{limit}: B never served after A closed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// An upstream that answers `slow` after `delay`, and reports each request it reads.
 fn slow_upstream(delay: Duration) -> (u16, Receiver<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -542,6 +588,50 @@ async fn sighup_and_admin_reload_hit_the_same_path() {
         _ = reloads => panic!("the reload loop ended"),
         _ = test => {}
     }
+}
+
+/// Regression that fails it: a cleartext listener a reload adds on `[acme] http_port` does
+/// not answer HTTP-01, so issuing through it fails until a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn added_listener_on_http_port_answers_http01() {
+    use anvil_acme::Challenges;
+    let (pa, ph) = (free_port(), free_port());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, respond("a", pa, "a")).unwrap();
+    let loaded = anvil_config::load(&path).unwrap();
+    let policy = Policy::compile(&loaded).unwrap();
+    let handle = ReloadHandle::new(&loaded, policy, None).unwrap();
+    let challenges = std::sync::Arc::new(anvil::AcmeChallenges::new());
+    challenges.http01_put("tok-reload_1", "tok-reload_1.thumbprint");
+    let listeners = vec![ListenerSpec {
+        name: "a".into(),
+        socket: tokio::net::TcpListener::bind(addr(pa)).await.unwrap(),
+        tls: None,
+        http01: Some(anvil::Http01 {
+            challenges: challenges.clone(),
+            port: ph,
+        }),
+    }];
+    tokio::spawn(serve(
+        handle.clone(),
+        listeners,
+        AccessLog::new(Box::new(Out::default())),
+    ));
+    std::fs::write(&path, respond("a", pa, "a") + &respond("h", ph, "h")).unwrap();
+    handle.reload().await.unwrap();
+    let body = tokio::task::block_in_place(|| {
+        let mut s = connect(ph).unwrap();
+        s.write_all(
+            b"GET /.well-known/acme-challenge/tok-reload_1 HTTP/1.1\r\nHost: a.test\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .unwrap();
+        read_response(&mut s).1
+    });
+    assert_eq!(body, "tok-reload_1.thumbprint");
+    // Only on that port: the other listener routes it as any request.
+    assert_eq!(tokio::task::block_in_place(|| get(pa)), "a");
 }
 
 /// Regression that fails it: SIGHUP in `anvil run` does not apply listener changes, or a
