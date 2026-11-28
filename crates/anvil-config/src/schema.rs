@@ -329,6 +329,75 @@ pub struct Global {
     pub admin_group: Option<String>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub sandbox: Sandbox,
+}
+
+/// `[global.sandbox]`: how anvil confines itself once it has started. The envelope (what it
+/// may read, write and bind afterwards) is derived from the rest of the config; these lists
+/// add to it. Fixed at startup: a change takes a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sandbox {
+    pub mode: SandboxMode,
+    /// Absolute paths, each existing at load, anvil may also read (a directory: everything
+    /// beneath it).
+    pub extra_read: Vec<PathBuf>,
+    /// Absolute paths, each existing at load, anvil may also read and write.
+    pub extra_read_write: Vec<PathBuf>,
+}
+
+impl Sandbox {
+    /// Most entries in each of `extra_read` and `extra_read_write`.
+    pub const MAX_EXTRA_PATHS: usize = 256;
+
+    /// Every problem with the lists: a path that is relative or does not exist, or a list that
+    /// is too long. Looks at the filesystem (existence only), in every mode.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (field, paths) in [
+            ("extra_read", &self.extra_read),
+            ("extra_read_write", &self.extra_read_write),
+        ] {
+            if paths.len() > Self::MAX_EXTRA_PATHS {
+                out.push(format!(
+                    "[global.sandbox] {field} has {} paths, at most {} are allowed",
+                    paths.len(),
+                    Self::MAX_EXTRA_PATHS
+                ));
+                continue;
+            }
+            for p in paths {
+                if !p.is_absolute() {
+                    out.push(format!(
+                        "[global.sandbox] {field} {} must be an absolute path",
+                        p.display()
+                    ));
+                } else if let Err(e) = std::fs::metadata(p) {
+                    let why = if e.kind() == std::io::ErrorKind::NotFound {
+                        "does not exist".to_string()
+                    } else {
+                        format!("cannot be checked: {}", e.kind())
+                    };
+                    out.push(format!("[global.sandbox] {field} {} {why}", p.display()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `[global.sandbox] mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    /// Apply what the platform supports; a supported mechanism that fails stops the start.
+    #[default]
+    Enforce,
+    /// Apply what can be applied, warn about the rest.
+    BestEffort,
+    /// Apply no confinement (capabilities are still dropped).
+    Off,
 }
 
 /// Serving limits and client-side timeouts.

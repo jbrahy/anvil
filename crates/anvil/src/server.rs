@@ -723,20 +723,113 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
 /// once the old process's ACME has stopped. A process whose sockets a later upgrade takes
 /// over drains and returns.
 pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) -> io::Result<()> {
+    let opened = open(loaded, &policy, from)?;
+    run_opened(loaded, policy, opened).await
+}
+
+/// What `open` set up for `run_opened`: everything `anvil run` does before serving that
+/// needs no async runtime and must come before the process is confined.
+pub struct Opened {
+    sockets: Sockets,
+    certs: Certs,
+    /// `[global] admin_socket`, made but not yet at its path.
+    admin: Option<(PathBuf, crate::admin::Staged)>,
+    /// Set by `confine`: what a reload may still read and bind.
+    pub(crate) guard: Option<crate::sandbox::Guard>,
+    /// Set by `confine`: the capabilities are gone.
+    pub(crate) confined: bool,
+}
+
+/// The listening sockets `open` took, or where a binary upgrade will take them from.
+enum Sockets {
+    /// Bound, or passed by systemd, each with its listener's name, in config order.
+    Ready(Vec<(String, std::net::TcpListener)>),
+    /// Taken over from the anvil serving this admin socket, once confined.
+    Upgrade(PathBuf),
+}
+
+/// The certificate store and everything read from credential and trust root files at
+/// startup.
+struct Certs {
+    acme: Option<anvil_acme::AcmeSettings>,
+    store: Option<anvil_acme::store::ManagedStore>,
+    resolver: Option<Arc<anvil_tls::SniResolver>>,
+    dns: crate::runtime::Dns,
+    /// The ACME client's trust roots, with `[acme] ca_roots_file`.
+    acme_roots: Option<rustls::RootCertStore>,
+}
+
+/// The first half of `run_with`, needing no async runtime and starting no thread: the
+/// listening sockets are bound (or taken from systemd; a binary upgrade takes them later),
+/// the certificate store is loaded, the DNS-01 credentials and the ACME trust roots are
+/// read, and the admin socket is made (not yet placed). Everything here may need a
+/// capability the process gives up afterwards.
+pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Result<Opened> {
+    let (sockets, upgrade_from) = match from {
+        Listeners::Bind => (Sockets::Ready(bind_all(loaded)?), None),
+        Listeners::Systemd(passed) => (Sockets::Ready(from_systemd(loaded, passed)?), None),
+        Listeners::Upgrade(path) => (Sockets::Upgrade(path.clone()), Some(path)),
+    };
+    let certs = open_certs(loaded, policy)?;
+    let global = &loaded.config.global;
+    let admin = match &global.admin_socket {
+        Some(path) => {
+            // The live socket of the process upgraded from is replaced, once it committed.
+            let takeover = upgrade_from
+                .as_ref()
+                .is_some_and(|from| same_socket(from, path));
+            let staged = crate::admin::stage(path, global.admin_group.as_deref(), takeover)
+                .map_err(|e| admin_error(path, e))?;
+            Some((path.clone(), staged))
+        }
+        None => None,
+    };
+    Ok(Opened {
+        sockets,
+        certs,
+        admin,
+        guard: None,
+        confined: false,
+    })
+}
+
+fn admin_error(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("admin socket {}: {e}", path.display()))
+}
+
+/// The second half of `run_with`, in a tokio runtime: serves what `open` set up (taking the
+/// sockets over first in a binary upgrade) until stopped, then drains.
+pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -> io::Result<()> {
     // Installed first, so a SIGHUP never takes its default action (exit) once serving.
     let hangups = hangups()?;
+    // `anvil run` blocked SIGHUP until now: one sent while it started is a reload once it
+    // serves.
+    unblock_hangups();
+    let Opened {
+        sockets,
+        certs,
+        admin,
+        guard,
+        confined,
+    } = opened;
     let limits = &loaded.config.global.limits;
     let mut handoff = None;
-    let sockets = match from {
-        Listeners::Bind => bind_all(loaded).await?,
-        Listeners::Systemd(passed) => from_systemd(loaded, passed)?,
-        Listeners::Upgrade(path) => {
+    let sockets = match sockets {
+        Sockets::Ready(ready) => {
+            let mut sockets = Vec::with_capacity(ready.len());
+            for (name, socket) in ready {
+                sockets.push((name, TcpListener::from_std(socket)?));
+            }
+            sockets
+        }
+        Sockets::Upgrade(path) => {
             let mut h = crate::upgrade::request_handoff(&path, limits.upgrade_timeout.0)
                 .await
                 .map_err(|e| {
                     io::Error::new(e.kind(), format!("upgrade from {}: {e}", path.display()))
                 })?;
-            let sockets = from_handoff(loaded, std::mem::take(&mut h.received)).await?;
+            let received = std::mem::take(&mut h.received);
+            let sockets = from_handoff(loaded, received, confined).await?;
             handoff = Some((path, h));
             sockets
         }
@@ -753,28 +846,20 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
         }
         None => (None, None),
     };
-    let Prepared { reload, listeners } = prepare_with(loaded, policy, sockets, acme_gate)?;
+    let Prepared { reload, listeners } = prepare_with(loaded, policy, certs, sockets, acme_gate)?;
+    if let Some(guard) = guard {
+        reload.set_guard(guard);
+    }
     let log = AccessLog::new(Box::new(io::stdout()));
-    let global = &loaded.config.global;
-    let admin = match &global.admin_socket {
-        Some(path) => {
-            let group = global.admin_group.as_deref();
-            // The live socket of the process upgraded from is replaced, once it committed.
-            let takeover = handoff
-                .as_ref()
-                .is_some_and(|(from, _)| same_socket(from, path));
-            let named = |e: io::Error| {
-                io::Error::new(e.kind(), format!("admin socket {}: {e}", path.display()))
-            };
-            let staged = crate::admin::stage(path, group, takeover)
-                .await
-                .map_err(named)?;
-            // Without a handoff it is put in place now, before anything is accepted.
-            match handoff {
-                Some(_) => Some((path, Err(staged))),
-                None => Some((path, Ok(staged.place().map_err(named)?))),
+    let admin = match admin {
+        // Without a handoff it is put in place now, before anything is accepted.
+        Some((path, staged)) => match handoff {
+            Some(_) => Some((path, Err(staged))),
+            None => {
+                let placed = staged.place().map_err(|e| admin_error(&path, e))?;
+                Some((path, Ok(placed)))
             }
-        }
+        },
         None => None,
     };
     // Installed before the listeners are announced, and kept: a signal is never missed.
@@ -788,7 +873,7 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
     reload.dns_ready(dns_wait).await;
     let serving = start_serving(&reload, listeners, log.clone());
     let take_over = TakeOver {
-        admin: admin.map(|(p, a)| (p.to_path_buf(), a)),
+        admin,
         reload: reload.clone(),
         log: log.clone(),
     };
@@ -1036,18 +1121,74 @@ fn serve_alone(acme_go: Option<tokio::sync::oneshot::Sender<()>>) {
     eprintln!("anvil: upgrade complete: serving alone, ACME (if configured) runs here");
 }
 
-/// Every configured address, bound, in config order.
-async fn bind_all(loaded: &LoadedConfig) -> io::Result<Vec<(String, TcpListener)>> {
+/// Every configured address, bound, in config order. Needs no async runtime.
+fn bind_all(loaded: &LoadedConfig) -> io::Result<Vec<(String, std::net::TcpListener)>> {
     let mut sockets = Vec::new();
     for l in &loaded.config.listeners {
         for addr in &l.bind {
-            let socket = TcpListener::bind(addr.as_str())
-                .await
+            let socket = bind_std(addr)
                 .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
             sockets.push((l.name.clone(), socket));
         }
     }
     Ok(sockets)
+}
+
+/// Binds `addr` as `tokio::net::TcpListener::bind` does (each address it names in turn,
+/// address reuse, a 1024 backlog), non-blocking, with no async runtime.
+fn bind_std(addr: &str) -> io::Result<std::net::TcpListener> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for a in addr.to_socket_addrs()? {
+        match listen_on(a) {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
+    }))
+}
+
+fn listen_on(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = new_socket(family, SocketType::STREAM)?;
+    sockopt::set_socket_reuseaddr(&fd, true)?;
+    rustix::net::bind(&fd, &addr)?;
+    rustix::net::listen(&fd, 1024)?;
+    Ok(std::net::TcpListener::from(fd))
+}
+
+/// A non-blocking, close-on-exec socket.
+pub(crate) fn new_socket(
+    family: rustix::net::AddressFamily,
+    kind: rustix::net::SocketType,
+) -> io::Result<std::os::fd::OwnedFd> {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use rustix::net::SocketFlags;
+        Ok(rustix::net::socket_with(
+            family,
+            kind,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let fd = rustix::net::socket(family, kind, None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        Ok(fd)
+    }
 }
 
 /// The address a `bind` entry names, when other sockets can be matched to it (a literal
@@ -1072,7 +1213,7 @@ fn take_bound(
 fn from_systemd(
     loaded: &LoadedConfig,
     mut passed: Vec<std::net::TcpListener>,
-) -> io::Result<Vec<(String, TcpListener)>> {
+) -> io::Result<Vec<(String, std::net::TcpListener)>> {
     let mut sockets = Vec::new();
     for l in &loaded.config.listeners {
         for bind in &l.bind {
@@ -1084,7 +1225,7 @@ fn from_systemd(
                         l.name
                     ))
                 })?;
-            sockets.push((l.name.clone(), TcpListener::from_std(socket)?));
+            sockets.push((l.name.clone(), socket));
         }
     }
     if !passed.is_empty() {
@@ -1104,10 +1245,12 @@ fn from_systemd(
 }
 
 /// After a handoff: each configured address served on the handed socket bound to it, or
-/// bound now when none is; a handed socket no listener binds is closed.
+/// bound now when none is; a handed socket no listener binds is closed. `confined`: the
+/// capabilities are gone, which a failure to bind then says.
 async fn from_handoff(
     loaded: &LoadedConfig,
     received: Vec<crate::upgrade::Received>,
+    confined: bool,
 ) -> io::Result<Vec<(String, TcpListener)>> {
     let mut handed: Vec<std::net::TcpListener> = Vec::new();
     let mut names = Vec::new();
@@ -1127,7 +1270,7 @@ async fn from_handoff(
                 }
                 None => TcpListener::bind(bind.as_str())
                     .await
-                    .map_err(|e| io::Error::new(e.kind(), format!("bind {bind}: {e}")))?,
+                    .map_err(|e| unhanded_bind_error(bind, &e, confined))?,
             };
             sockets.push((l.name.clone(), socket));
         }
@@ -1142,6 +1285,20 @@ async fn from_handoff(
         eprintln!("anvil: listener {name:?} on {shown} handed over but not configured: closed");
     }
     Ok(sockets)
+}
+
+/// Why an address the old process did not hand over could not be bound. Once confined, a
+/// permission failure is the capabilities given up before the handoff (D7): the address
+/// needs the running anvil to bind it first, or a restart.
+fn unhanded_bind_error(bind: &str, e: &io::Error, confined: bool) -> io::Error {
+    let hint = if confined && e.kind() == io::ErrorKind::PermissionDenied {
+        " (this anvil gave up its capabilities before the upgrade handoff, so an address the \
+         running anvil does not hand over must be bindable without privilege: add it to the \
+         running anvil with a reload first, or restart instead of upgrading)"
+    } else {
+        ""
+    };
+    io::Error::new(e.kind(), format!("bind {bind}: {e}{hint}"))
 }
 
 /// Whether admin socket paths `a` and `b` are the same file name in the same directory.
@@ -1170,17 +1327,14 @@ pub fn prepare(
     policy: Policy,
     sockets: Vec<(String, TcpListener)>,
 ) -> io::Result<Prepared> {
-    prepare_with(loaded, policy, sockets, None)
+    let certs = open_certs(loaded, &policy)?;
+    prepare_with(loaded, policy, certs, sockets, None)
 }
 
-/// `prepare`; with `acme_gate`, the ACME scheduler waits for it before it loads its
-/// account, and never starts if it is dropped unsent.
-fn prepare_with(
-    loaded: &LoadedConfig,
-    policy: Policy,
-    sockets: Vec<(String, TcpListener)>,
-    acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> io::Result<Prepared> {
+/// The part of `prepare` that needs no async runtime and starts no thread: the ACME store
+/// opened (created mode 700 if absent), the certificate store loaded, the DNS-01 provider
+/// credentials and the ACME trust roots read. Any error stops the start.
+fn open_certs(loaded: &LoadedConfig, policy: &Policy) -> io::Result<Certs> {
     let acme = loaded.config.acme.as_ref().map(acme_settings);
     // Opened (created mode 700 if absent) before the resolver loads `<store>/certs`.
     let store = match &acme {
@@ -1193,11 +1347,51 @@ fn prepare_with(
     let resolver = if loaded.config.listeners.iter().any(|l| l.tls.is_some()) {
         Some(cert_resolver(
             loaded,
-            &crate::runtime::planned_dirs(&policy),
+            &crate::runtime::planned_dirs(policy),
         )?)
     } else {
         None
     };
+    // The DNS-01 providers (their credentials are read here) and the resolver for the
+    // address check.
+    let dns = match &acme {
+        Some(s) => anvil_acme::dns::solver_from_settings(s)
+            .map_err(io::Error::other)?
+            .map(Arc::new),
+        None => None,
+    };
+    let acme_roots = match &acme {
+        Some(s) => Some(
+            anvil_acme::roots_with_extra(s.ca_roots_file.as_deref())
+                .map_err(|e| io::Error::other(format!("acme: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(Certs {
+        acme,
+        store,
+        resolver,
+        dns,
+        acme_roots,
+    })
+}
+
+/// `prepare` with `certs` already opened; with `acme_gate`, the ACME scheduler waits for it
+/// before it loads its account, and never starts if it is dropped unsent.
+fn prepare_with(
+    loaded: &LoadedConfig,
+    policy: Policy,
+    certs: Certs,
+    sockets: Vec<(String, TcpListener)>,
+    acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> io::Result<Prepared> {
+    let Certs {
+        acme,
+        store,
+        resolver,
+        dns,
+        acme_roots,
+    } = certs;
     let challenges = acme.as_ref().map(|_| Arc::new(AcmeChallenges::new()));
     if let (Some(r), Some(c)) = (&resolver, &challenges) {
         r.set_alpn_source(c.clone());
@@ -1230,18 +1424,12 @@ fn prepare_with(
             }
         })
         .collect();
-    // The DNS-01 providers (their credentials are read here) and the resolver for the
-    // address check. Any error stops the start.
-    let dns = match &acme {
-        Some(s) => anvil_acme::dns::solver_from_settings(s)
-            .map_err(io::Error::other)?
-            .map(Arc::new),
-        None => None,
-    };
     let plan = crate::runtime::acme_plan(&policy);
     let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
     reload.set_wiring(wiring);
-    if let (Some(settings), Some(store), Some(challenges)) = (acme, store, challenges) {
+    if let (Some(settings), Some(store), Some(challenges), Some(roots)) =
+        (acme, store, challenges, acme_roots)
+    {
         let control = Arc::new(AcmeControl::default());
         control.set_plan(plan);
         control.set_dns(dns);
@@ -1250,10 +1438,11 @@ fn prepare_with(
             settings,
             store,
             challenges,
+            roots,
             control,
             reload.clone(),
             acme_gate,
-        )?;
+        );
     }
     Ok(Prepared { reload, listeners })
 }
@@ -1315,12 +1504,11 @@ fn start_acme(
     settings: anvil_acme::AcmeSettings,
     store: anvil_acme::store::ManagedStore,
     challenges: Arc<AcmeChallenges>,
+    roots: rustls::RootCertStore,
     control: Arc<AcmeControl>,
     reload: ReloadHandle,
     gate: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> io::Result<()> {
-    let roots = anvil_acme::roots_with_extra(settings.ca_roots_file.as_deref())
-        .map_err(|e| io::Error::other(format!("acme: {e}")))?;
+) {
     tokio::spawn(async move {
         // Dropped unsent (a handoff that was not committed): ACME never starts here.
         if let Some(gate) = gate {
@@ -1363,7 +1551,6 @@ fn start_acme(
         );
         control.attach(handle);
     });
-    Ok(())
 }
 
 /// The SIGHUP stream.
@@ -1376,6 +1563,34 @@ fn hangups() -> io::Result<tokio::signal::unix::Signal> {
 #[cfg(not(unix))]
 fn hangups() -> io::Result<()> {
     Ok(())
+}
+
+/// Set once `block_hangups` blocked SIGHUP.
+static HANGUPS_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For `anvil run`, as its first step, while the process has one thread: blocks SIGHUP, so
+/// one sent while it starts (before `run_opened` installs the handler) stays pending instead
+/// of ending the process. Threads created later inherit the block; once the handler is
+/// installed, `run_opened` unblocks it on the thread it runs on (the main thread, which
+/// `block_on` polls on), so SIGHUP is delivered there and becomes a reload.
+pub fn block_hangups() -> io::Result<()> {
+    hangup_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK)?;
+    HANGUPS_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+fn unblock_hangups() {
+    if HANGUPS_BLOCKED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        && let Err(e) = hangup_mask(nix::sys::signal::SigmaskHow::SIG_UNBLOCK)
+    {
+        eprintln!("anvil: SIGHUP stays blocked, so it will not reload: {e}");
+    }
+}
+
+fn hangup_mask(how: nix::sys::signal::SigmaskHow) -> io::Result<()> {
+    let mut set = nix::sys::signal::SigSet::empty();
+    set.add(nix::sys::signal::Signal::SIGHUP);
+    nix::sys::signal::pthread_sigmask(how, Some(&set), None).map_err(io::Error::from)
 }
 
 /// Reloads on every SIGHUP, reporting to stderr. Never returns.
@@ -1478,6 +1693,25 @@ mod tests {
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(500), "{took:?}");
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// D7: an upgrading anvil has no capabilities left when it binds what the old one did
+    /// not hand over. Regression that fails it: the permission error says nothing of why,
+    /// or the hint is given where capabilities play no part.
+    #[test]
+    fn unhanded_privileged_bind_says_why() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let e = unhanded_bind_error("0.0.0.0:80", &denied, true);
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let text = e.to_string();
+        assert!(text.starts_with("bind 0.0.0.0:80: "), "{text}");
+        assert!(text.contains("capabilities"), "{text}");
+        assert!(text.contains("restart"), "{text}");
+        let unconfined = unhanded_bind_error("0.0.0.0:80", &denied, false).to_string();
+        assert!(!unconfined.contains("capabilities"), "{unconfined}");
+        let in_use = io::Error::from(io::ErrorKind::AddrInUse);
+        let busy = unhanded_bind_error("0.0.0.0:80", &in_use, true).to_string();
+        assert!(!busy.contains("capabilities"), "{busy}");
     }
 
     /// Regression that fails it: the report of a stuck listener is written on the waiting

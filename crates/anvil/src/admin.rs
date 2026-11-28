@@ -133,7 +133,6 @@ pub async fn admin_listen(
     log: AccessLog,
 ) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
     let listener = stage(socket_path, group, false)
-        .await
         .and_then(Staged::place)
         .map_err(|e| {
             let path = socket_path.display();
@@ -151,9 +150,11 @@ pub(crate) fn admin_serve(
     accept(listener, Arc::new(Context { handle, log }))
 }
 
-/// An admin socket made, with its group and mode, but not yet at its path.
+/// An admin socket made, with its group and mode, but not yet at its path. Made without an
+/// async runtime (before capabilities are dropped: giving it to `admin_group` may need one);
+/// `place` needs one.
 pub(crate) struct Staged {
-    listener: UnixListener,
+    listener: std::os::unix::net::UnixListener,
     /// Removed when dropped, with whatever is left in it.
     _private: tempfile::TempDir,
     held: std::fs::File,
@@ -162,11 +163,14 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Moves the socket to its path (replacing what is there) and returns it.
+    /// Moves the socket to its path (replacing what is there) and returns it. Needs a tokio
+    /// runtime.
     pub(crate) fn place(self) -> io::Result<UnixListener> {
+        self.listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(self.listener)?;
         // Between the two held directories, so neither is looked up again.
         renameat(&self.held, MADE, &self.directory, self.name.as_os_str())?;
-        Ok(self.listener)
+        Ok(listener)
     }
 }
 
@@ -174,8 +178,8 @@ impl Staged {
 /// there: the directory checks, the bind in a private directory, the group and mode.
 /// `takeover`: the socket at the path belongs to the anvil this one is taking over from,
 /// so that it is served is expected; anything there that is not a socket is still
-/// refused.
-pub(crate) async fn stage(path: &Path, group: Option<&str>, takeover: bool) -> io::Result<Staged> {
+/// refused. Needs no async runtime and starts no thread.
+pub(crate) fn stage(path: &Path, group: Option<&str>, takeover: bool) -> io::Result<Staged> {
     let gid = group
         .map(anvil_policy::group_id)
         .transpose()
@@ -190,7 +194,7 @@ pub(crate) async fn stage(path: &Path, group: Option<&str>, takeover: bool) -> i
     if takeover {
         only_a_socket(path)?;
     } else {
-        check_existing(path).await?;
+        check_existing(path)?;
     }
     // Removed when dropped, with whatever a failure left in it.
     let private = tempfile::Builder::new()
@@ -199,7 +203,7 @@ pub(crate) async fn stage(path: &Path, group: Option<&str>, takeover: bool) -> i
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let held = open_directory(private.path(), false)?;
-    let listener = UnixListener::bind(private.path().join(MADE))?;
+    let listener = std::os::unix::net::UnixListener::bind(private.path().join(MADE))?;
     set_access(&held, gid)?;
     Ok(Staged {
         listener,
@@ -319,8 +323,9 @@ fn apply_access(private: &std::fs::File, gid: Option<u32>) -> io::Result<()> {
     Ok(())
 }
 
-/// Ok when `path` is free or holds a socket nothing serves.
-async fn check_existing(path: &Path) -> io::Result<()> {
+/// Ok when `path` is free or holds a socket nothing serves. Blocks up to `PROBE_TIMEOUT`.
+fn check_existing(path: &Path) -> io::Result<()> {
+    use rustix::io::Errno as E;
     // Not following links: a symlink is not a socket.
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -333,27 +338,39 @@ async fn check_existing(path: &Path) -> io::Result<()> {
             "the path exists and is not a socket",
         ));
     }
-    match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
-        Ok(Ok(_)) => Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another process is listening on it",
-        )),
-        Ok(Err(e))
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            Ok(())
+    let address = rustix::net::SocketAddrUnix::new(path)?;
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    loop {
+        // Non-blocking: a server whose backlog is full is asked again until the deadline.
+        let probe = crate::server::new_socket(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+        )?;
+        match rustix::net::connect(&probe, &address) {
+            Ok(()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another process is listening on it",
+                ));
+            }
+            Err(E::CONNREFUSED | E::NOENT) => return Ok(()),
+            Err(E::AGAIN | E::INPROGRESS) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(E::AGAIN | E::INPROGRESS) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another process holds it and does not answer",
+                ));
+            }
+            Err(e) => {
+                let e = io::Error::from(e);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot tell whether another process is listening on it: {e}"),
+                ));
+            }
         }
-        Ok(Err(e)) => Err(io::Error::new(
-            e.kind(),
-            format!("cannot tell whether another process is listening on it: {e}"),
-        )),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another process holds it and does not answer",
-        )),
     }
 }
 

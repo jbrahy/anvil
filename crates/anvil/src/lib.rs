@@ -14,6 +14,7 @@ mod h2;
 mod handlers;
 mod payment;
 mod runtime;
+mod sandbox;
 mod server;
 mod stick;
 mod systemd;
@@ -27,7 +28,9 @@ pub use admin::{
 };
 pub use handlers::{HandlerSetup, compile_policy};
 pub use runtime::{ListenerChange, ReloadHandle, ReloadOutcome, reload_on};
+pub use sandbox::{build_envelope, confine};
 pub use server::{
-    Http01, ListenerSpec, Listeners, Prepared, prepare, run, run_with, serve, spawn_conn,
+    Http01, ListenerSpec, Listeners, Opened, Prepared, block_hangups, open, prepare, run,
+    run_opened, run_with, serve, spawn_conn,
 };
 pub use systemd::systemd_listeners;

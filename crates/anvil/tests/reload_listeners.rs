@@ -80,8 +80,10 @@ impl Anvil {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("admin.sock");
         let config = dir.path().join("anvil.toml");
+        // These tests bind new ports by reload, which the sandbox refuses where Landlock can
+        // confine ports (D5: listener ports are fixed at startup); `sandbox_run` tests that.
         let top = format!(
-            "[global]\nadmin_socket = \"{}\"\n\n{top}\n",
+            "[global]\nadmin_socket = \"{}\"\n\n[global.sandbox]\nmode = \"off\"\n\n{top}\n",
             socket.display()
         );
         std::fs::write(&config, format!("{top}{rest}")).unwrap();

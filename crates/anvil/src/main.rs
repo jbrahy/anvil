@@ -122,9 +122,22 @@ fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
         })
 }
 
+/// `anvil run`. Until the async runtime is built the process has one thread, and every step
+/// that needs a capability or wider access than the sandbox leaves comes first (D1): SIGHUP
+/// blocked, systemd's sockets taken, the config loaded and compiled, the listeners bound,
+/// the certificates, credential and trust root files read and the admin socket made
+/// (`anvil::open`); then the capabilities are dropped and the sandbox applied
+/// (`anvil::confine`); only then is the runtime built and everything else run
+/// (`anvil::run_opened`, which takes the sockets over first in a binary upgrade).
 fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
-    // Invariant: this is the first thing `anvil run` does, while the process has one thread
-    // (taking systemd's sockets edits the environment). Nothing before it may spawn one.
+    // First, on the only thread: every thread inherits the block, and `run_opened` lifts it
+    // once its handler is installed, so a SIGHUP during startup is a reload once serving.
+    if let Err(e) = anvil::block_hangups() {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
+    // Invariant: this comes before anything that may spawn a thread (taking systemd's
+    // sockets edits the environment).
     let passed = match anvil::systemd_listeners() {
         Ok(passed) => passed,
         Err(e) => {
@@ -154,8 +167,20 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         .with_ansi(false)
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .init();
-    let result = tokio::runtime::Runtime::new()
-        .and_then(|rt| rt.block_on(anvil::run_with(&loaded, policy, listeners)));
+    // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
+    let workers = worker_threads();
+    let result = anvil::open(&loaded, &policy, listeners)
+        .and_then(|mut opened| {
+            anvil::confine(&loaded, &mut opened)?;
+            Ok(opened)
+        })
+        .and_then(|opened| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .and_then(|rt| rt.block_on(anvil::run_opened(&loaded, policy, opened)))
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -163,6 +188,16 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The runtime's worker threads, as tokio would choose them: `TOKIO_WORKER_THREADS` when
+/// it is a positive number, else one per CPU available to the process.
+fn worker_threads() -> usize {
+    std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
 fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {

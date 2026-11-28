@@ -452,6 +452,10 @@ struct Inner {
     handed_off: watch::Sender<HandedOff>,
     /// This process's random instance id.
     instance: String,
+    /// `[global.sandbox]` as started; changing it takes a restart.
+    sandbox: anvil_config::schema::Sandbox,
+    /// Set when `anvil run` confined the process: what reloads may still read and bind.
+    guard: OnceLock<crate::sandbox::Guard>,
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -644,6 +648,8 @@ impl ReloadHandle {
                 handoff: Arc::new(AtomicBool::new(false)),
                 handed_off: watch::channel(HandedOff::No).0,
                 instance: new_instance(),
+                sandbox: loaded.config.global.sandbox.clone(),
+                guard: OnceLock::new(),
             }),
         })
     }
@@ -953,6 +959,7 @@ impl ReloadHandle {
             .clone();
         // The running handlers stay, so the policy is compiled against their names.
         let handlers = self.inner.runtime.load().handlers.names();
+        let guard = self.inner.guard.get().cloned();
         let (next, policy, entries) = tokio::task::spawn_blocking(move || {
             let text = |d: Vec<anvil_config::Diagnostic>| {
                 MapError::Failed(d.iter().map(ToString::to_string).collect())
@@ -962,6 +969,14 @@ impl ReloadHandle {
                 DataKind::List => &loaded.data.lists,
             };
             let path = files.get(&name).ok_or(MapError::Unknown)?.path.clone();
+            // Checked again each time: a link may now lead outside the sandbox.
+            let what = match kind {
+                DataKind::Map => format!("map {name:?} file"),
+                DataKind::List => format!("list {name:?} file"),
+            };
+            if let Some(why) = guard.as_ref().and_then(|g| g.check_read(&what, &path)) {
+                return Err(MapError::Failed(vec![why]));
+            }
             let file = match kind {
                 DataKind::Map => anvil_config::read_map_file(&path),
                 DataKind::List => anvil_config::read_list_file(&path),
@@ -1076,6 +1091,16 @@ impl ReloadHandle {
             Some(dir) => format!("certificate {dir} written but not loaded"),
             None => "certificate store not loaded again".to_string(),
         };
+        if let Some(guard) = self.inner.guard.get() {
+            // The store, and what was written in it (a link may lead outside the sandbox).
+            let refused = guard
+                .check_read("certificate store", &path)
+                .or_else(|| written.and_then(|d| guard.check_read("certificate", &path.join(d))));
+            if let Some(why) = refused {
+                eprintln!("anvil: {what}, keeping the running certificates: {why}");
+                return;
+            }
+        }
         match load_certs(&path, default.as_deref(), &planned) {
             Err(e) => eprintln!("anvil: {what}, keeping the running certificates: {e}"),
             Ok((store, skipped)) => {
@@ -1272,6 +1297,12 @@ impl ReloadHandle {
     pub(crate) fn wiring(&self) -> Option<Wiring> {
         self.inner.wiring.get().cloned()
     }
+
+    /// From now on, a reload, `reload-map` or certificate load that needs a path or port
+    /// outside `guard` is refused.
+    pub(crate) fn set_guard(&self, guard: crate::sandbox::Guard) {
+        let _ = self.inner.guard.set(guard);
+    }
 }
 
 /// Everything a reload loaded and checked besides the policy, before any of it is
@@ -1293,9 +1324,24 @@ impl Inner {
         let text = |d: Vec<anvil_config::Diagnostic>| -> Vec<String> {
             d.iter().map(ToString::to_string).collect()
         };
+        // Before any file the new config names is read: one outside the sandbox could not
+        // be, and the error would not say why.
+        if let Some(guard) = self.guard.get() {
+            let refused = guard.check_config_file(&self.path);
+            if !refused.is_empty() {
+                return Err(refused);
+            }
+        }
         let loaded = anvil_config::load(&self.path).map_err(text)?;
         let mut errors = Vec::new();
         let mut diagnostics = Vec::new();
+        if loaded.config.global.sandbox != self.sandbox {
+            errors.push(
+                "[global.sandbox] changed; a sandbox change takes a restart (or a binary \
+                 upgrade)"
+                    .to_string(),
+            );
+        }
         let listeners = listener_keys(&loaded.config.listeners);
         let has_tls = loaded.config.listeners.iter().any(|l| l.tls.is_some());
         if self.resolver.is_none() {

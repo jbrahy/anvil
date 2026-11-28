@@ -167,7 +167,17 @@ pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
     let config = parse_str(&src, config_path).map_err(|d| vec![d])?;
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut data = DataSet::default();
-    let mut errors = Vec::new();
+    let mut errors: Vec<Diagnostic> = config
+        .global
+        .sandbox
+        .problems()
+        .into_iter()
+        .map(|message| Diagnostic {
+            file: config_path.to_path_buf(),
+            line: None,
+            message,
+        })
+        .collect();
     for (name, def) in &config.maps {
         match read_map_file(&base.join(&def.file)) {
             Ok(f) => {

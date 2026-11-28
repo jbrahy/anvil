@@ -11,9 +11,14 @@ publish = false
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+caps = "0.5.6"
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 
 [[test]]
 name = "single_thread"
+harness = false
+
+[[test]]
+name = "caps"
 harness = false

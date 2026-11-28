@@ -1054,7 +1054,14 @@ fn second_handoff_reload_and_drain_wait_or_are_refused() {
     let backend = Backend::new();
     let rig = Rig::new();
     let port = free_port();
-    let (mut a, config) = start_old(&rig, "upgrade_timeout = \"3s\"", port, backend.port);
+    // The reload below binds a new port, which the sandbox refuses where Landlock can
+    // confine ports (D5); this test is about the handoff lock, so the sandbox is off.
+    let (mut a, config) = start_old(
+        &rig,
+        "upgrade_timeout = \"3s\"\n\n[global.sandbox]\nmode = \"off\"",
+        port,
+        backend.port,
+    );
     let mut first = Double::begin(&rig.socket);
     let taken = first.take_all();
 
@@ -1125,8 +1132,9 @@ fn upgrade_new_process_bad_config_never_acks() {
     let mut b = Proc::spawn(upgrade(&broken, &rig.socket));
     assert_eq!(b.exit().code(), Some(1));
 
-    // A config that loads, but whose TLS certificates do not: B fails after it received
-    // the sockets and before it acknowledges.
+    // A config that loads, but whose TLS certificates do not: B fails before it asks, as
+    // certificates are loaded before the process is confined and the handoff comes after
+    // (3d, D1 and D7).
     let no_certs = rig.dir.path().join("missing-certs");
     let config_b = rig.write(
         "b.toml",
@@ -1140,6 +1148,25 @@ fn upgrade_new_process_bad_config_never_acks() {
     );
     let mut b = Proc::spawn(upgrade(&config_b, &rig.socket));
     assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
+    assert!(a.running());
+    for _ in 0..5 {
+        assert_eq!(who(port), "A");
+    }
+
+    // A config whose extra address cannot be bound (another socket holds it): B fails after
+    // it received the sockets and before it acknowledges.
+    let held = ports::locked(|| TcpListener::bind("127.0.0.1:0")).unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let config_b = rig.write(
+        "b2.toml",
+        &rig.socket,
+        "",
+        &(site(backend.port)
+            + &listener("web", port, "B", false)
+            + &listener("extra", held_port, "B", false)),
+    );
+    let mut b = Proc::spawn(upgrade(&config_b, &rig.socket));
+    assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
     assert_eq!(a.admin_outcome("upgrade-handoff"), "error");
     assert!(a.running());
     for _ in 0..5 {
@@ -1147,6 +1174,7 @@ fn upgrade_new_process_bad_config_never_acks() {
     }
     let r = admin(&rig.socket, json!({ "cmd": "show-config" }));
     assert_eq!(r["drain"], "serving", "{r}");
+    drop(held);
 }
 
 /// What a fake old process does once the new one said `ready`.

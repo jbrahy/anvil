@@ -856,7 +856,8 @@ fn shutdown_writes_the_queued_log_before_exit() {
     // Not read until after the signal: the pipe fills and lines queue in anvil.
     let stdout = child.stdout.take().unwrap();
     let err = lines_of(child.stderr.take().unwrap());
-    assert!(err.recv_timeout(WAIT).unwrap().contains("listener"));
+    // The sandbox report comes first.
+    while !err.recv_timeout(WAIT).unwrap().contains("listener") {}
     // About 400 KB of log lines, far over a pipe's buffer.
     let long = "x".repeat(4000);
     for _ in 0..100 {
@@ -1121,8 +1122,10 @@ fn tunnel_runs_through_a_drain_and_is_cut_at_the_cap() {
 fn tunnel_outlives_the_retirement_of_its_listener() {
     let a = Backend::new("a");
     let (p, q) = (free_port(), free_port());
+    // The reload binds a new port, which the sandbox refuses where Landlock can confine
+    // ports (D5); this test is about the tunnel, so the sandbox is off.
     let anvil = Anvil::start(
-        "drain_cap = \"1s\"",
+        "drain_cap = \"1s\"\n\n[global.sandbox]\nmode = \"off\"",
         &(pool(&[a.port], "") + &listener("p", p, false)),
         1,
     );
