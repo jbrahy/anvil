@@ -320,7 +320,7 @@ pub(crate) async fn handler_parts(
         decision.client_ip,
     );
     let response = runner
-        .run(handler, request, rt.handlers.client().clone())
+        .run(handler, request)
         .await
         .map_err(|failure| match failure {
             Failure::Busy => (StatusCode::SERVICE_UNAVAILABLE, Term::HandlerLimit),

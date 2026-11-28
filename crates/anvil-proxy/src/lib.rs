@@ -5,13 +5,16 @@ mod connector;
 mod dns;
 mod headers;
 mod health;
+mod outbound;
 pub mod tunnel;
 mod upstream;
 
+pub use connector::Stream;
 pub use dns::{Lookup, Resolve, SystemResolver};
 pub use headers::{
     PendingUpgrade, accept_upgrade, apply_response_ops, check_upstream_response,
     is_upgrade_request, upstream_request_headers,
 };
 pub use health::AdminState;
+pub use outbound::OutboundTls;
 pub use upstream::{BoxError, ProxyBody, ProxyError, ServerStatus, UnknownServer, Upstreams};

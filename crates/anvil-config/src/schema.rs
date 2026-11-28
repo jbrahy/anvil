@@ -28,7 +28,56 @@ pub struct Config {
     pub acme: Option<Acme>,
     #[serde(default)]
     pub x402: Option<X402>,
+    #[serde(default)]
+    pub handlers: Handlers,
     pub listeners: Vec<Listener>,
+}
+
+/// Settings of the built-in handlers. A handler without its block is not registered, so
+/// a rule naming it does not validate.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handlers {
+    pub click_redirect: Option<ClickRedirect>,
+}
+
+/// `[handlers.click_redirect]`. Checked and bounded where the handler is built
+/// (`anvil-handlers`), at validate, startup and every reload.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClickRedirect {
+    /// http or https URL of the click server, without userinfo or fragment. The token is
+    /// added as the query parameter `token`.
+    pub click_server_url: String,
+    /// What the request path starts with; the rest is the token.
+    #[serde(default = "default_token_prefix")]
+    pub token_prefix: String,
+    /// A name without a dot matches any label of a host; with a dot, that host and its
+    /// subdomains.
+    #[serde(default = "default_blocked_domains")]
+    pub blocked_domains: Vec<String>,
+    /// Hosts, matched exactly, whose certificates are not verified.
+    #[serde(default)]
+    pub insecure_hosts: Vec<String>,
+}
+
+/// The click server URL may carry a key, so it is left out.
+impl std::fmt::Debug for ClickRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickRedirect")
+            .field("token_prefix", &self.token_prefix)
+            .field("blocked_domains", &self.blocked_domains)
+            .field("insecure_hosts", &self.insecure_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_token_prefix() -> String {
+    "/A".to_string()
+}
+
+fn default_blocked_domains() -> Vec<String> {
+    ["google", "bing", "yahoo"].map(String::from).to_vec()
 }
 
 /// Settings for the `x402` action: what a payment-gated request is offered.

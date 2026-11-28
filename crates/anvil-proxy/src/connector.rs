@@ -165,7 +165,8 @@ impl Service<Uri> for UpstreamConnector {
     }
 }
 
-pub(crate) enum Stream {
+/// A connection to a server, cleartext or TLS.
+pub enum Stream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }

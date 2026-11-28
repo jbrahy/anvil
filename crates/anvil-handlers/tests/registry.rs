@@ -1,8 +1,8 @@
 //! The handler registry, the read-only request view and the runner's bounds.
 
 use anvil_handlers::{
-    Failure, GuardedClient, Handler, HandlerFuture, HandlerRegistry, HandlerRequest,
-    MAX_RESPONSE_BODY, Response, Runner, builtin,
+    Failure, Handler, HandlerFuture, HandlerRegistry, HandlerRequest, MAX_RESPONSE_BODY, Response,
+    Runner, builtin,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 struct Fixed(fn() -> Response);
 
 impl Handler for Fixed {
-    fn handle<'a>(&'a self, _: &'a HandlerRequest, _: &'a GuardedClient) -> HandlerFuture<'a> {
+    fn handle<'a>(&'a self, _: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async { (self.0)() })
     }
 }
@@ -36,7 +36,7 @@ impl Drop for OnDrop {
 }
 
 impl Handler for Hang {
-    fn handle<'a>(&'a self, _: &'a HandlerRequest, _: &'a GuardedClient) -> HandlerFuture<'a> {
+    fn handle<'a>(&'a self, _: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async {
             let _guard = OnDrop(self.dropped.clone());
             self.started.notify_one();
@@ -48,7 +48,7 @@ impl Handler for Hang {
 struct Panics;
 
 impl Handler for Panics {
-    fn handle<'a>(&'a self, _: &'a HandlerRequest, _: &'a GuardedClient) -> HandlerFuture<'a> {
+    fn handle<'a>(&'a self, _: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async { panic!("handler under test panics") })
     }
 }
@@ -69,7 +69,7 @@ fn request() -> HandlerRequest {
 }
 
 async fn run(runner: &Runner, handler: Arc<dyn Handler>) -> Result<Response, Failure> {
-    runner.run(handler, request(), GuardedClient::new()).await
+    runner.run(handler, request()).await
 }
 
 fn runner(max: usize) -> Runner {

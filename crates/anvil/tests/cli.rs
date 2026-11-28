@@ -75,6 +75,38 @@ fn an_unregistered_handler_is_refused_by_validate_explain_and_run() {
     }
 }
 
+/// Regression: `click_redirect` is registered without its `[handlers.click_redirect]`
+/// block (so it would run with no click server), or not registered with it, or a bad block
+/// validates. An error never repeats the click server URL.
+#[test]
+fn click_redirect_needs_its_block_and_a_valid_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    let rules = "[[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\n\
+                 [[listeners.rules]]\nthen = [{ handler = \"click_redirect\" }]\n";
+    let validate = |config: &str| {
+        std::fs::write(&path, config).unwrap();
+        anvil()
+            .args(["validate", path.to_str().unwrap()])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+    };
+    validate(rules).code(1).stderr(predicates::str::contains(
+        "unknown handler \"click_redirect\"",
+    ));
+    let block = "[handlers.click_redirect]\nclick_server_url = \"http://click.internal:8080/c\"\n";
+    validate(&format!("{block}{rules}"))
+        .code(0)
+        .stdout(predicates::str::starts_with("ok:"));
+    let bad = "[handlers.click_redirect]\nclick_server_url = \"ftp://k3y.internal/c\"\n";
+    validate(&format!("{bad}{rules}"))
+        .code(1)
+        .stderr(predicates::str::contains(
+            "click_server_url must be http or https",
+        ))
+        .stderr(predicates::str::contains("k3y").not());
+}
+
 #[test]
 fn ai_crawler_goes_to_x402() {
     let out = explain(&[

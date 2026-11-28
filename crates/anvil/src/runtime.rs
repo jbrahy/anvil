@@ -1733,7 +1733,6 @@ then = [{ site = "a" }]
             fn handle<'a>(
                 &'a self,
                 _: &'a anvil_handlers::HandlerRequest,
-                _: &'a anvil_handlers::GuardedClient,
             ) -> anvil_handlers::HandlerFuture<'a> {
                 Box::pin(std::future::pending())
             }

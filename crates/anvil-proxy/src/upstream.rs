@@ -420,7 +420,7 @@ fn fixed_name(t: &UpstreamTls) -> Option<ServerName<'static>> {
         .flatten()
 }
 
-fn system_roots() -> RootCertStore {
+pub(crate) fn system_roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     let found = rustls_native_certs::load_native_certs();
     for e in &found.errors {
@@ -437,14 +437,8 @@ fn client_config(
     provider: &Arc<CryptoProvider>,
     system_roots: Option<&RootCertStore>,
 ) -> ClientConfig {
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default protocol versions");
     if !t.verify {
-        return builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider.clone())))
-            .with_no_client_auth();
+        return unverified_config(provider);
     }
     let mut roots = system_roots.cloned().unwrap_or_else(RootCertStore::empty);
     if let Some(path) = &t.ca_file {
@@ -456,7 +450,29 @@ fn client_config(
             Err(e) => tracing::error!(error = %e, "upstream tls ca_file could not be read"),
         }
     }
-    builder.with_root_certificates(roots).with_no_client_auth()
+    verifying_config(provider, roots)
+}
+
+/// TLS 1.2 and 1.3, no ALPN, verified against `roots`.
+pub(crate) fn verifying_config(
+    provider: &Arc<CryptoProvider>,
+    roots: RootCertStore,
+) -> ClientConfig {
+    ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// TLS 1.2 and 1.3, no ALPN, any certificate (`AcceptAnyCert`).
+pub(crate) fn unverified_config(provider: &Arc<CryptoProvider>) -> ClientConfig {
+    ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider.clone())))
+        .with_no_client_auth()
 }
 
 /// `verify = false`: accepts any certificate chain and name, but still checks that the

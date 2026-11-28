@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Extra trust roots for the outbound TLS of handlers, for tests only.
+test-seam = []
+
 [dependencies]
 anvil-config = { version = "0.1.0", path = "../anvil-config" }
 anvil-message = { version = "0.1.0", path = "../anvil-message" }

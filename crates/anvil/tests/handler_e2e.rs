@@ -5,9 +5,7 @@
 mod common;
 
 use anvil::{AccessLog, HandlerSetup, ListenerSpec, ReloadHandle, serve};
-use anvil_handlers::{
-    Builder, GuardedClient, Handler, HandlerFuture, HandlerRegistry, HandlerRequest, Response,
-};
+use anvil_handlers::{Builder, Handler, HandlerFuture, HandlerRegistry, HandlerRequest, Response};
 use anvil_policy::Policy;
 use bytes::Bytes;
 use common::x402::{self as pay, PROTOS, Proto};
@@ -89,7 +87,7 @@ impl Drop for Ended {
 }
 
 impl Handler for Echo {
-    fn handle<'a>(&'a self, req: &'a HandlerRequest, _: &'a GuardedClient) -> HandlerFuture<'a> {
+    fn handle<'a>(&'a self, req: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async move {
             let _ended = Ended(self.probe.clone());
             self.probe.seen.lock().unwrap().push(Seen {

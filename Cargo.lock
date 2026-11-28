@@ -171,10 +171,23 @@ name = "anvil-handlers"
 version = "0.1.0"
 dependencies = [
  "anvil-config",
+ "anvil-handlers",
  "anvil-message",
+ "anvil-proxy",
  "bytes",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

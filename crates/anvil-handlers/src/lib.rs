@@ -2,7 +2,15 @@
 //! action. This crate holds the [`Handler`] trait, the per config snapshot
 //! [`HandlerRegistry`] and the [`Runner`] that bounds every call. A handler gets a
 //! read-only view of the request and nothing of the server: no upstream pools, no
-//! connection.
+//! connection. A handler that calls out owns a [`GuardedClient`], given to it when it is
+//! built.
+
+pub mod click_redirect;
+mod client;
+
+#[doc(hidden)]
+pub use client::DialHook;
+pub use client::GuardedClient;
 
 use anvil_config::Config;
 use anvil_message::strip_hop_by_hop;
@@ -39,25 +47,7 @@ pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>
 /// limit passes, so a handler must be safe to cancel at any await, and must not block its
 /// thread (neither can then stop it).
 pub trait Handler: Send + Sync {
-    fn handle<'a>(
-        &'a self,
-        request: &'a HandlerRequest,
-        client: &'a GuardedClient,
-    ) -> HandlerFuture<'a>;
-}
-
-/// A handler's outbound HTTP client. It has no way to send anything yet: the guarded
-/// connector (public addresses only) comes with the first handler that calls out, and no
-/// unguarded client may be put here.
-#[derive(Debug, Clone, Default)]
-pub struct GuardedClient {
-    _private: (),
-}
-
-impl GuardedClient {
-    pub fn new() -> GuardedClient {
-        GuardedClient::default()
-    }
+    fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a>;
 }
 
 /// A read-only view of one request: its own copy, so nothing done with it reaches the
@@ -134,7 +124,6 @@ impl fmt::Debug for HandlerRequest {
 #[derive(Default)]
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, Arc<dyn Handler>>,
-    client: GuardedClient,
 }
 
 impl HandlerRegistry {
@@ -162,19 +151,22 @@ impl HandlerRegistry {
     pub fn names(&self) -> BTreeSet<String> {
         self.handlers.keys().cloned().collect()
     }
-
-    /// The client these handlers are given.
-    pub fn client(&self) -> &GuardedClient {
-        &self.client
-    }
 }
 
 /// Builds the registry of one config snapshot: at `validate`, startup and every reload.
 pub type Builder = Arc<dyn Fn(&Config) -> Result<HandlerRegistry, String> + Send + Sync>;
 
-/// The handlers anvil ships, as `config` configures them. None yet.
-pub fn builtin(_config: &Config) -> Result<HandlerRegistry, String> {
-    Ok(HandlerRegistry::new())
+/// The handlers anvil ships, as `config` configures them: each one whose block is present.
+/// Nothing is resolved or dialed here.
+pub fn builtin(config: &Config) -> Result<HandlerRegistry, String> {
+    let mut registry = HandlerRegistry::new();
+    if let Some(block) = &config.handlers.click_redirect {
+        let cfg = click_redirect::ClickRedirectConfig::from_schema(block)
+            .map_err(|e| format!("[handlers.click_redirect] {}", e.join("; ")))?;
+        let handler = click_redirect::ClickRedirectHandler::new(cfg, GuardedClient::system());
+        registry.register("click_redirect", Arc::new(handler))?;
+    }
+    Ok(registry)
 }
 
 /// Why a handler call produced no usable answer.
@@ -213,7 +205,6 @@ impl Runner {
         &self,
         handler: Arc<dyn Handler>,
         request: HandlerRequest,
-        client: GuardedClient,
     ) -> Result<Response, Failure> {
         // Never waits for a slot.
         let permit = self
@@ -223,7 +214,7 @@ impl Runner {
             .map_err(|_| Failure::Busy)?;
         let mut task = Task(tokio::spawn(async move {
             let _slot = permit;
-            handler.handle(&request, &client).await
+            handler.handle(&request).await
         }));
         match tokio::time::timeout(self.limit, &mut task.0).await {
             Err(_) => Err(Failure::Timeout),
