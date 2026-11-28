@@ -237,6 +237,7 @@ impl ListenerSupervisor {
             tls,
             http01,
             Signals {
+                _accepting: conns.accepting(),
                 conns: conns.clone(),
                 stopped,
                 after,
@@ -509,6 +510,8 @@ struct Signals {
     after: Option<watch::Receiver<()>>,
     /// Dropped when the loop ends (or is aborted), closing `Running::done`.
     _finished: watch::Sender<()>,
+    /// The loop's place among `conns`' requesters, given up when it ends.
+    _accepting: crate::core::Requester,
     /// The group every connection it accepts joins.
     conns: Arc<ConnGroup>,
 }

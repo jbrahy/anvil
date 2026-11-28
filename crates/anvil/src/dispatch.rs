@@ -3,7 +3,7 @@
 use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
-    ConnGroup, ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
+    ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
     handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
@@ -129,7 +129,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         let start = Instant::now();
         let close = request(
             &shared,
-            group.group(),
+            &mut group,
             &listener,
             &mut conn,
             &head,
@@ -153,7 +153,7 @@ pub(crate) async fn handle_conn<IO: AsyncRead + AsyncWrite + Unpin + Send>(
 #[allow(clippy::too_many_arguments)]
 async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
-    group: &ConnGroup,
+    member: &mut ConnHandle,
     listener: &str,
     conn: &mut H1Conn<IO>,
     head: &RequestHead,
@@ -162,7 +162,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     conn_tables: &ConnTables,
     start: Instant,
 ) -> bool {
-    let rt = group.runtime(shared, listener);
+    let rt = member.group().runtime(shared, listener);
     let facts = RequestFacts {
         method: &head.method,
         host: &head.valid.host,
@@ -281,6 +281,9 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 Ok(upstream) => {
                     // A 101 counts as no error: the tunnel owes the tables nothing.
                     applied.answered(StatusCode::SWITCHING_PROTOCOLS.as_u16());
+                    // No request follows on this connection: a retired listener's snapshot
+                    // is not kept for it.
+                    member.tunnel();
                     let headers = &switch.headers;
                     relay(shared, conn, headers, upstream, idle, entry, start).await;
                     return true;

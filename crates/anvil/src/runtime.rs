@@ -1495,6 +1495,39 @@ then = [{ site = "a" }]
         );
     }
 
+    /// Regression caught: a retired group's kept snapshot is released while a connection
+    /// can still join it (its accept loop has not ended), so a connection accepted in that
+    /// window is answered against a policy without its listener (404); or it is kept on
+    /// once no member can send a request (tunnels alone are left).
+    #[tokio::test]
+    async fn a_retired_group_keeps_its_snapshot_while_a_request_can_still_come() {
+        let src = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n\
+                   [[listeners.rules]]\nthen = [{ respond = { status = 200 } }]\n";
+        let permits = Arc::new(Semaphore::new(1));
+        let rt = Runtime::new(
+            policy(src),
+            HandlerRegistry::new(),
+            None,
+            None,
+            None,
+            &permits,
+        );
+        let rt = Arc::new(rt.unwrap());
+        let weak = Arc::downgrade(&rt);
+        let group = crate::core::ConnGroup::new();
+        let accepting = group.accepting();
+        let mut tunnel = group.join();
+        tunnel.tunnel();
+        group.close_after_in_flight(Some(rt));
+        // The accept loop has not stopped yet: what it accepts now still joins.
+        let late = group.join();
+        drop(accepting);
+        assert!(weak.upgrade().is_some(), "released while a member can send");
+        drop(late);
+        assert!(weak.upgrade().is_none(), "kept with only a tunnel left");
+        drop(tunnel);
+    }
+
     /// Records every order and issues nothing.
     struct NoIssue(Mutex<Vec<Vec<String>>>);
 

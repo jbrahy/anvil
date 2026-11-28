@@ -547,3 +547,86 @@ async fn upgrade_tunnels_over_tls() {
     let end = tokio::time::timeout(WAIT, c.stream.read(&mut rest)).await;
     assert!(matches!(end, Ok(Ok(0))), "no clean close: {end:?}");
 }
+
+/// Listener `ws` (first, so it is `Anvil::addr`) to upstream `ws` at `ws`, when `with_ws`;
+/// listener `http` to upstream `app` at `app`, health checked at `path` every 100ms.
+fn two_listeners(
+    ws: std::net::SocketAddr,
+    app: std::net::SocketAddr,
+    path: &str,
+    with_ws: bool,
+) -> String {
+    let ws_part = format!(
+        r#"
+[upstreams.ws]
+servers = ["{ws}"]
+timeout = "5s"
+
+[sites.ws]
+upstream = "ws"
+
+[[listeners]]
+name = "ws"
+bind = ["127.0.0.1:0"]
+default_site = "ws"
+"#
+    );
+    format!(
+        r#"
+[upstreams.app]
+servers = ["{app}"]
+health = {{ path = "{path}", interval = "100ms", timeout = "50ms" }}
+
+[sites.app]
+upstream = "app"
+{}
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+"#,
+        if with_ws { ws_part.as_str() } else { "" }
+    )
+}
+
+/// Regression caught: a tunnel on a listener that a reload removed keeps the whole old
+/// config snapshot alive for as long as it runs (its health checks keep probing, perhaps
+/// a removed server; its DNS refreshes, ASN database, handlers and idle pooled
+/// connections stay), or the reload cuts the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_on_a_removed_listener_lets_the_old_snapshot_go() {
+    let up = Backend::new().await;
+    let checked = upstream(|_| ok("")).await;
+    let count = |path: &str| {
+        let line = format!("GET {path} HTTP/1.1");
+        checked
+            .seen()
+            .iter()
+            .filter(|r| r.request_line() == line)
+            .count()
+    };
+    let a = start(&two_listeners(up.addr(), checked.addr, "/a", true)).await;
+    let (mut c, mut u) = tunnel(&a, &up).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(count("/a") >= 2, "the first checks run");
+    std::fs::write(
+        &a.config_path,
+        two_listeners(up.addr(), checked.addr, "/b", false),
+    )
+    .unwrap();
+    a.reload.reload().await.expect("the reload applies");
+    // Let a probe already on the wire land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = count("/a");
+    let b = count("/b");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        count("/a"),
+        before,
+        "the old snapshot's checks still run: the tunnel pins it"
+    );
+    assert!(count("/b") >= b + 3, "the new checks run");
+    // The tunnel itself lives on, both ways.
+    echo(&mut c, &mut u).await;
+    echo(&mut c, &mut u).await;
+}

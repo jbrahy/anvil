@@ -53,9 +53,8 @@ pub(crate) struct ConnGroup {
     closing: Arc<AtomicBool>,
     /// `true` once closing; each connection holds a receiver while it runs.
     tx: tokio::sync::watch::Sender<bool>,
-    /// The snapshot that still knows this listener, for the requests a retired connection
-    /// still serves once the running config no longer has it.
-    keep: std::sync::OnceLock<Arc<Runtime>>,
+    /// Who can still send a request, and the snapshot kept for them.
+    requesters: std::sync::Mutex<Requesters>,
     /// Set before closing when another process took the socket over (a binary upgrade):
     /// no connection is closed for being idle (one that has not sent its first request,
     /// or an idle keep-alive one, may be sending one now); each next request is answered
@@ -74,26 +73,48 @@ impl ConnGroup {
         Arc::new(ConnGroup {
             closing: Arc::new(AtomicBool::new(false)),
             tx: tokio::sync::watch::channel(false).0,
-            keep: std::sync::OnceLock::new(),
+            requesters: std::sync::Mutex::default(),
             handed_off: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
         })
     }
 
-    /// A handle for one connection, held while it runs.
+    /// A handle for one connection, held while it runs. Only the accept loop joins, while
+    /// it holds its own [`ConnGroup::accepting`] place.
     pub(crate) fn join(self: &Arc<ConnGroup>) -> ConnHandle {
         ConnHandle {
             group: self.clone(),
             rx: self.tx.subscribe(),
+            requester: Some(self.requester()),
         }
+    }
+
+    /// The accept loop's place among the requesters, held while it runs: until it ends a
+    /// new connection can still join, so the kept snapshot stays.
+    pub(crate) fn accepting(self: &Arc<ConnGroup>) -> Requester {
+        self.requester()
+    }
+
+    fn requester(self: &Arc<ConnGroup>) -> Requester {
+        self.lock().count += 1;
+        Requester(self.clone())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Requesters> {
+        self.requesters.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Every connection closes once its in-flight requests are answered (idle ones at
     /// once). `keep` serves their remaining requests when the running config lacks their
-    /// listener. Set `keep` before a snapshot without the listener is stored.
+    /// listener, until no connection of the group can send one any more (each has ended
+    /// or become a tunnel, and the accept loop has ended). Set `keep` before a snapshot
+    /// without the listener is stored. The first `keep` given stays.
     pub(crate) fn close_after_in_flight(&self, keep: Option<Arc<Runtime>>) {
-        if let Some(keep) = keep {
-            let _ = self.keep.set(keep);
+        {
+            let mut r = self.lock();
+            if r.count > 0 && r.keep.is_none() {
+                r.keep = keep;
+            }
         }
         self.closing.store(true, Ordering::SeqCst);
         self.tx.send_replace(true);
@@ -127,7 +148,32 @@ impl ConnGroup {
         if rt.policy.has_listener(listener) {
             return rt;
         }
-        self.keep.get().cloned().unwrap_or(rt)
+        self.lock().keep.clone().unwrap_or(rt)
+    }
+}
+
+/// The accept loop and the members that can still send a request, counted, and the
+/// snapshot kept for their requests. The snapshot goes once the count is 0: a tunnel on a
+/// retired listener never sends another request, so it must not keep the old config's
+/// health checks, DNS refreshes, handlers and pools alive for as long as it runs.
+#[derive(Default)]
+struct Requesters {
+    count: usize,
+    keep: Option<Arc<Runtime>>,
+}
+
+/// One place among a group's requesters, given up when dropped.
+pub(crate) struct Requester(Arc<ConnGroup>);
+
+impl Drop for Requester {
+    fn drop(&mut self) {
+        let released = {
+            let mut r = self.0.lock();
+            r.count -= 1;
+            if r.count == 0 { r.keep.take() } else { None }
+        };
+        // The last reference to an old snapshot may go here: dropped outside the lock.
+        drop(released);
     }
 }
 
@@ -135,9 +181,17 @@ impl ConnGroup {
 pub(crate) struct ConnHandle {
     group: Arc<ConnGroup>,
     rx: tokio::sync::watch::Receiver<bool>,
+    /// `None` once the connection can send no more requests (it became a tunnel).
+    requester: Option<Requester>,
 }
 
 impl ConnHandle {
+    /// The connection became a tunnel: it sends no more requests, so it no longer keeps
+    /// a retired listener's snapshot. It stays a member: drain and handoff still cut it.
+    pub(crate) fn tunnel(&mut self) {
+        self.requester = None;
+    }
+
     pub(crate) fn group(&self) -> &Arc<ConnGroup> {
         &self.group
     }
