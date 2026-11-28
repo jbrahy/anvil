@@ -30,7 +30,53 @@ pub struct Config {
     pub x402: Option<X402>,
     #[serde(default)]
     pub handlers: Handlers,
+    #[serde(default)]
+    pub asn: Option<Asn>,
     pub listeners: Vec<Listener>,
+}
+
+/// `[asn]`: the IP-to-ASN database the `asn` matcher reads, and its lookup cache.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asn {
+    /// A MaxMind DB format ASN database (GeoLite2-ASN or one shaped like it). Relative to
+    /// the config file's directory. Read whole into memory at load and on every `reload`,
+    /// never fetched or refreshed by anvil.
+    pub database: PathBuf,
+    /// Most cached lookups, 1 to 1,000,000; default 10,000.
+    pub asn_cache_size: Option<usize>,
+    /// How long a cached lookup is used before the database is asked again, 1s to 24h;
+    /// default 10m.
+    pub asn_cache_ttl: Option<Duration>,
+}
+
+impl Asn {
+    pub const DEFAULT_CACHE_SIZE: usize = 10_000;
+    pub const MAX_CACHE_SIZE: usize = 1_000_000;
+    pub const DEFAULT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+    pub fn cache_size(&self) -> usize {
+        self.asn_cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE)
+    }
+
+    pub fn cache_ttl(&self) -> std::time::Duration {
+        self.asn_cache_ttl.map_or(Self::DEFAULT_CACHE_TTL, |d| d.0)
+    }
+
+    /// Every out-of-bounds value. The duration type already refuses zero and over 24h.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !(1..=Self::MAX_CACHE_SIZE).contains(&self.cache_size()) {
+            out.push(format!(
+                "asn_cache_size must be from 1 to {}",
+                Self::MAX_CACHE_SIZE
+            ));
+        }
+        if self.cache_ttl() < std::time::Duration::from_secs(1) {
+            out.push("asn_cache_ttl must be from 1s to 24h".to_string());
+        }
+        out
+    }
 }
 
 /// Settings of the built-in handlers. A handler without its block is not registered, so
@@ -915,6 +961,7 @@ pub struct Match {
     /// True when the User-Agent contains a bot token; false when it does not.
     pub bot: Option<bool>,
     pub rate: Option<RateMatch>,
+    pub asn: Option<AsnMatch>,
     pub all: Option<Vec<Match>>,
     pub any: Option<Vec<Match>>,
     pub not: Option<Box<Match>>,
@@ -964,6 +1011,22 @@ pub struct QueryMatch {
     pub param: String,
     pub exact: Option<String>,
     pub present: Option<bool>,
+}
+
+/// The client IP's AS number, from the `[asn]` database: exactly one of `in` and
+/// `not_in`, each a non-empty list of AS numbers. Same shape rule as `HeaderMatch`.
+///
+/// An address the database has no AS number for (no record, a record without a number, a
+/// private or loopback address, an IPv6 address in an IPv4-only database, or a record that
+/// fails to decode) never matches `in` and always matches `not_in`. So `in` used as a
+/// blocklist lets such clients through, and `not_in` used as an allowlist in front of a
+/// deny blocks them, local health checks included.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsnMatch {
+    #[serde(rename = "in")]
+    pub r#in: Option<Vec<u32>>,
+    pub not_in: Option<Vec<u32>>,
 }
 
 /// `List("@name")` refers to a list.

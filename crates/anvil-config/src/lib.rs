@@ -7,7 +7,10 @@ pub mod schema;
 
 use std::path::Path;
 
-pub use data::{DataSet, LoadedConfig, RawEntry, RawFile, load, read_list_file, read_map_file};
+pub use data::{
+    BinaryFile, DataSet, LoadedConfig, MAX_ASN_DATABASE_BYTES, RawEntry, RawFile, load,
+    read_asn_database, read_list_file, read_map_file,
+};
 pub use diag::Diagnostic;
 pub use duration::{Duration, LongDuration};
 pub use schema::Config;

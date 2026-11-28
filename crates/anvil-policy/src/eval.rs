@@ -269,6 +269,11 @@ impl Policy {
         &self.data.tables
     }
 
+    /// Entries in this policy's ASN cache, when the config has `[asn]`.
+    pub fn asn_cache_len(&self) -> Option<usize> {
+        self.data.asn.as_ref().map(|a| a.cache.len())
+    }
+
     pub fn evaluate(
         &self,
         listener: &str,
@@ -419,7 +424,11 @@ impl Policy {
                 tracked: &w.tracked,
                 hits: Default::default(),
             };
-            let hit = rule.matcher.matches_with(req, &w.state, &self.data, &env);
+            // `explain` reads the ASN cache without changing it.
+            let read_only = w.trace.is_some();
+            let hit = rule
+                .matcher
+                .matches_with(req, &w.state, &self.data, &env, read_only);
             let last_hit = env.hits.into_inner().pop();
             if !hit {
                 if let Some(t) = w.trace.as_deref_mut() {

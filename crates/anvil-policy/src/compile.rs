@@ -111,6 +111,11 @@ pub struct Data {
     pub bots: BotTokens,
     /// Compiled `[stick_tables]`.
     pub tables: BTreeMap<String, crate::stick::StickSpec>,
+    /// The `[asn]` database and its cache, when `[asn]` is set and its database opened.
+    pub(crate) asn: Option<std::sync::Arc<crate::asn_cache::AsnData>>,
+    /// `[asn]` is set (whether or not its database opened), so an `asn` matcher is
+    /// not reported a second time for the same problem.
+    pub(crate) asn_declared: bool,
 }
 
 /// How anvil authenticates to the facilitator. Holds the path only; the secret is read where
@@ -343,6 +348,34 @@ fn compile_data_all(cfg: &Config, data: &DataSet) -> (Data, Vec<Diagnostic>) {
                     message: format!("stick_table {name:?}: key header is not a valid header name"),
                 }),
             }
+        }
+    }
+    if let Some(a) = &cfg.asn {
+        out.asn_declared = true;
+        let diag = |file: PathBuf, message: String| Diagnostic {
+            file,
+            line: None,
+            message,
+        };
+        for m in a.problems() {
+            errors.push(diag(PathBuf::new(), format!("asn: {m}")));
+        }
+        match &data.asn {
+            Some(file) => match crate::asn_cache::AsnLookup::from_bytes(file.bytes.clone()) {
+                Ok(lookup) => {
+                    let cache = crate::asn_cache::AsnCache::new(
+                        a.cache_size(),
+                        a.cache_ttl(),
+                        std::sync::Arc::new(anvil_stick::SystemClock::new()),
+                    );
+                    out.asn = Some(std::sync::Arc::new(crate::asn_cache::AsnData {
+                        lookup,
+                        cache,
+                    }));
+                }
+                Err(m) => errors.push(diag(file.path.clone(), m)),
+            },
+            None => errors.push(missing(&a.database.display().to_string(), "asn database")),
         }
     }
     if let Some(x) = &cfg.x402 {

@@ -2,6 +2,7 @@
 //! matchers and normalized map and list data.
 
 mod admin;
+mod asn_cache;
 mod bots;
 mod certnames;
 mod compile;
@@ -13,6 +14,7 @@ mod stick;
 mod template;
 
 pub use admin::{DataFile, group_id};
+pub use asn_cache::{AsnCache, AsnLookup, AsnSource};
 pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{CompiledList, CompiledX402, Data, HostMap, X402Auth, compile_data};

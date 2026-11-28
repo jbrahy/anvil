@@ -89,6 +89,10 @@ pub(crate) fn digest(loaded: &LoadedConfig) -> String {
     // Hashed as it is written: the text of every map and list is never held at once.
     // Writing to the hash cannot fail.
     let _ = write!(sha, "{:?}\n{:?}", loaded.config, loaded.data);
+    // The data's Debug shows the database's size only: its bytes are hashed as they are.
+    if let Some(db) = &loaded.data.asn {
+        sha.0.update(&db.bytes);
+    }
     let hash = sha.0.finish();
     hash.as_ref().iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");

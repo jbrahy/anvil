@@ -1,9 +1,30 @@
 //! Raw map and list file reading. Keys and values stay exactly as written;
-//! normalizing them is the policy crate's job.
+//! normalizing them is the policy crate's job. The `[asn]` database is read as bytes;
+//! parsing it is the policy crate's job too.
 
 use crate::{Config, Diagnostic, parse_str};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The largest `[asn]` database read: 256 MiB. A GeoLite2-ASN file is around 10 MB; a
+/// reload holds a second copy until requests on the old config finish.
+pub const MAX_ASN_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A file read whole as bytes. `Debug` shows the path and the size, never the bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BinaryFile {
+    pub path: PathBuf,
+    pub bytes: Arc<[u8]>,
+}
+
+impl fmt::Debug for BinaryFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BinaryFile({:?}, {} bytes)", self.path, self.bytes.len())
+    }
+}
 
 /// One data line. `value` is `None` for list files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +48,8 @@ pub struct DataSet {
     pub bot_list: Option<RawFile>,
     /// `[x402].bot_list_extra`, when set.
     pub bot_list_extra: Option<RawFile>,
+    /// `[asn].database`, when `[asn]` is set.
+    pub asn: Option<BinaryFile>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +111,47 @@ pub fn read_list_file(path: &Path) -> Result<RawFile, Vec<Diagnostic>> {
     read_fields(path, 1)
 }
 
+/// Read an `[asn]` database: a regular file (a symlink to one is followed) of at most
+/// `MAX_ASN_DATABASE_BYTES`. A directory, device, FIFO or socket is refused without being
+/// opened, so a FIFO or `/dev/zero` cannot stall the read.
+pub fn read_asn_database(path: &Path) -> Result<BinaryFile, Vec<Diagnostic>> {
+    let diag = |message: String| {
+        vec![Diagnostic {
+            file: path.to_path_buf(),
+            line: None,
+            message,
+        }]
+    };
+    let too_big = || diag("is larger than 256 MiB; that is not an ASN database".to_string());
+    let meta = std::fs::metadata(path).map_err(|e| diag(format!("cannot read file: {e}")))?;
+    if !meta.is_file() {
+        return Err(diag("is not a regular file".to_string()));
+    }
+    if meta.len() > MAX_ASN_DATABASE_BYTES {
+        return Err(too_big());
+    }
+    let file = std::fs::File::open(path).map_err(|e| diag(format!("cannot read file: {e}")))?;
+    // The path may have been replaced between the two checks: check what was opened.
+    let meta = file
+        .metadata()
+        .map_err(|e| diag(format!("cannot read file: {e}")))?;
+    if !meta.is_file() {
+        return Err(diag("is not a regular file".to_string()));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    // One byte past the cap tells a file that grew since the check from one that fits.
+    file.take(MAX_ASN_DATABASE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| diag(format!("cannot read file: {e}")))?;
+    if bytes.len() as u64 > MAX_ASN_DATABASE_BYTES {
+        return Err(too_big());
+    }
+    Ok(BinaryFile {
+        path: path.to_path_buf(),
+        bytes: Arc::from(bytes),
+    })
+}
+
 /// Load a config file and every map and list it references. Relative `file`
 /// paths resolve against the config file's directory. A config that does not
 /// parse yields its single diagnostic and no data files are read; otherwise
@@ -131,6 +195,12 @@ pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
                     Err(e) => errors.extend(e),
                 }
             }
+        }
+    }
+    if let Some(a) = &config.asn {
+        match read_asn_database(&base.join(&a.database)) {
+            Ok(f) => data.asn = Some(f),
+            Err(e) => errors.extend(e),
         }
     }
     if errors.is_empty() {

@@ -5,7 +5,8 @@ use crate::stick::{NoRate, RateCounter, RateEnv};
 use crate::{CompiledList, Data, Host, NormalizedPath};
 use anvil_config::Diagnostic;
 use anvil_config::schema::{
-    HeaderMatch, HostMatch, IpMatch, Match, OneOrMany, PathMatch, QueryMatch, RateMatch, VarMatch,
+    AsnMatch, HeaderMatch, HostMatch, IpMatch, Match, OneOrMany, PathMatch, QueryMatch, RateMatch,
+    VarMatch,
 };
 use http::header::HeaderName;
 use ipnet::IpNet;
@@ -14,6 +15,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 const MAX_REGEX_LEN: usize = 1024;
+/// The most AS numbers one `asn` matcher lists.
+const MAX_ASN_LIST: usize = 100_000;
 
 #[derive(Debug)]
 pub struct RequestFacts<'a> {
@@ -96,6 +99,8 @@ enum Inner {
     Var(String, String),
     Bot(bool),
     Rate(String, RateCounter, u64),
+    /// Sorted, deduplicated AS numbers; true for `not_in`.
+    Asn(Vec<u32>, bool),
     And(Vec<Inner>),
     Or(Vec<Inner>),
     Not(Box<Inner>),
@@ -331,6 +336,39 @@ impl Ctx<'_> {
         out.push(Inner::Rate(r.table.clone(), c, r.above));
     }
 
+    fn asn(&mut self, a: &AsnMatch, out: &mut Vec<Inner>) {
+        if !self.data.asn_declared {
+            self.err("asn needs an [asn] section with a database".to_string());
+            return;
+        }
+        let (list, negate) = match (&a.r#in, &a.not_in) {
+            (Some(l), None) => (l, false),
+            (None, Some(l)) => (l, true),
+            (i, n) => {
+                let found = usize::from(i.is_some()) + usize::from(n.is_some());
+                self.err(format!(
+                    "asn needs exactly one of in, not_in (found {found})"
+                ));
+                return;
+            }
+        };
+        if list.is_empty() {
+            self.err("asn list must not be empty".to_string());
+            return;
+        }
+        if list.len() > MAX_ASN_LIST {
+            self.err(format!(
+                "asn list has {} AS numbers; at most {MAX_ASN_LIST}",
+                list.len()
+            ));
+            return;
+        }
+        let mut list = list.clone();
+        list.sort_unstable();
+        list.dedup();
+        out.push(Inner::Asn(list, negate));
+    }
+
     fn compile(&mut self, m: &Match) -> Inner {
         let mut parts = Vec::new();
         if let Some(h) = &m.host {
@@ -359,6 +397,9 @@ impl Ctx<'_> {
         }
         if let Some(r) = &m.rate {
             self.rate(r, &mut parts);
+        }
+        if let Some(a) = &m.asn {
+            self.asn(a, &mut parts);
         }
         if let Some(all) = &m.all {
             parts.push(Inner::And(all.iter().map(|c| self.compile(c)).collect()));
@@ -424,19 +465,22 @@ impl Matcher {
         }
     }
 
-    /// Evaluate with no stick tables read: a `rate` matcher is false.
+    /// Evaluate with no stick tables read: a `rate` matcher is false. The ASN cache is
+    /// read, not written.
     pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
-        eval(&self.0, req, state, data, &NoRate)
+        eval(&self.0, req, state, data, &NoRate, true)
     }
 
+    /// `read_only` leaves the ASN cache as it is (for `explain`).
     pub(crate) fn matches_with(
         &self,
         req: &RequestFacts,
         state: &EvalState,
         data: &Data,
         env: &dyn RateEnv,
+        read_only: bool,
     ) -> bool {
-        eval(&self.0, req, state, data, env)
+        eval(&self.0, req, state, data, env, read_only)
     }
 
     /// True when the matcher accepts every request (an empty `Match`).
@@ -453,7 +497,11 @@ impl Matcher {
 
 fn reads_state(i: &Inner) -> bool {
     match i {
-        Inner::Var(..) | Inner::SrcList(_) | Inner::SrcCidrs(_) | Inner::Rate(..) => true,
+        Inner::Var(..)
+        | Inner::SrcList(_)
+        | Inner::SrcCidrs(_)
+        | Inner::Rate(..)
+        | Inner::Asn(..) => true,
         Inner::And(v) | Inner::Or(v) => v.iter().any(reads_state),
         Inner::Not(c) => reads_state(c),
         Inner::HostExact(_)
@@ -474,7 +522,15 @@ fn match_all(i: &Inner) -> bool {
     matches!(i, Inner::And(v) if v.iter().all(match_all))
 }
 
-fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data, env: &dyn RateEnv) -> bool {
+fn eval(
+    i: &Inner,
+    req: &RequestFacts,
+    state: &EvalState,
+    data: &Data,
+    env: &dyn RateEnv,
+    read_only: bool,
+) -> bool {
+    let eval = |c: &Inner| eval(c, req, state, data, env, read_only);
     match i {
         Inner::HostExact(h) => req.host == h,
         Inner::HostList(n) => matches!(
@@ -512,10 +568,20 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data, env: &dyn
             }
             hit
         }
+        // The client IP as `set_real_ip` left it, the same value a `src_ip` key uses.
+        // No AS number matches no `in` list and every `not_in` list.
+        Inner::Asn(list, negate) => match data
+            .asn
+            .as_ref()
+            .and_then(|a| a.get(state.client_ip, read_only))
+        {
+            Some(n) => list.binary_search(&n).is_ok() != *negate,
+            None => *negate,
+        },
         // Rate hits are kept only for the branches that made the matcher true.
         Inner::And(v) => {
             let mark = env.mark();
-            let ok = v.iter().all(|c| eval(c, req, state, data, env));
+            let ok = v.iter().all(eval);
             if !ok {
                 env.reset(mark);
             }
@@ -524,7 +590,7 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data, env: &dyn
         Inner::Or(v) => {
             let mark = env.mark();
             for c in v {
-                if eval(c, req, state, data, env) {
+                if eval(c) {
                     return true;
                 }
                 env.reset(mark);
@@ -533,7 +599,7 @@ fn eval(i: &Inner, req: &RequestFacts, state: &EvalState, data: &Data, env: &dyn
         }
         Inner::Not(c) => {
             let mark = env.mark();
-            let ok = eval(c, req, state, data, env);
+            let ok = eval(c);
             env.reset(mark);
             !ok
         }

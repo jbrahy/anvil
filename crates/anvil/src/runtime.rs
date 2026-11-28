@@ -1769,6 +1769,57 @@ then = [{ site = "a" }]
         assert!(Arc::ptr_eq(&before.handlers, &after.handlers));
     }
 
+    /// Regression caught: `reload-map` reads the `[asn]` database file again, so a file
+    /// replaced or removed on disk changes (or breaks) answers without a `reload`.
+    #[tokio::test]
+    async fn reload_map_keeps_the_asn_database_as_last_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anvil.toml");
+        let db = tmp.path().join("db.mmdb");
+        let list = tmp.path().join("lo.txt");
+        std::fs::write(
+            &db,
+            include_bytes!("../../anvil-policy/tests/fixtures/test-asn.mmdb"),
+        )
+        .unwrap();
+        std::fs::write(&list, "127.0.0.0/8\n").unwrap();
+        std::fs::write(
+            &path,
+            "[asn]\ndatabase = \"db.mmdb\"\n[lists.lo]\nfile = \"lo.txt\"\nkind = \"cidr\"\n\
+             [[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\n\
+             match = { asn = { in = [64500] } }\nthen = [{ respond = { status = 418 } }]\n",
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let handle = ReloadHandle::new(&loaded, Policy::compile(&loaded).unwrap(), None).unwrap();
+        let status = |policy: &Policy| {
+            let (method, headers) = (http::Method::GET, http::HeaderMap::new());
+            let host = anvil_policy::Host::parse("a.test").unwrap();
+            let path = anvil_policy::NormalizedPath::parse("/").unwrap();
+            let facts = anvil_policy::RequestFacts {
+                method: &method,
+                host: &host,
+                path: &path,
+                query: None,
+                headers: &headers,
+                peer_ip: "192.0.2.9".parse().unwrap(),
+            };
+            match policy
+                .evaluate("l", &facts, &anvil_policy::NoCounters)
+                .outcome
+            {
+                anvil_policy::Outcome::Respond { status, .. } => status.as_u16(),
+                _ => 0,
+            }
+        };
+        assert_eq!(status(&handle.runtime().load_full().policy), 418);
+        std::fs::remove_file(&db).unwrap();
+        std::fs::write(&list, "127.0.0.0/8\n10.0.0.0/8\n").unwrap();
+        let reloaded = handle.reload_map(DataKind::List, "lo".into()).await;
+        assert!(matches!(reloaded, Ok(2)), "{reloaded:?}");
+        assert_eq!(status(&handle.runtime().load_full().policy), 418);
+    }
+
     /// Regression caught: a planned default certificate whose directory is empty (or a link
     /// that leads nowhere) stops startup, though the scheduler would issue into it.
     #[test]
