@@ -33,6 +33,8 @@ struct Index {
     /// Keyed by the part after `*.`, latest `not_after` first.
     wildcard: HashMap<String, Vec<Slot>>,
     default: Option<Slot>,
+    /// Every loaded certificate: directory name and expiry.
+    loaded: Vec<(String, SystemTime)>,
 }
 
 /// The first slot of `slots` (latest first) that has not expired at `now`.
@@ -58,6 +60,11 @@ impl Index {
             slots.sort_by_key(|s| std::cmp::Reverse(s.not_after));
         }
         ix.default = store.default_entry().map(|e| Slot::new(e));
+        ix.loaded = store
+            .entries()
+            .iter()
+            .map(|e| (e.name.clone(), e.not_after))
+            .collect();
         ix
     }
 
@@ -130,6 +137,11 @@ impl SniResolver {
     /// (same lookup as the handshake, including the default).
     pub fn names_for(&self, sni: Option<&str>) -> Option<Arc<[String]>> {
         self.index.load().pick(sni).map(|s| s.names.clone())
+    }
+
+    /// The loaded certificates as `(directory name, expiry)`, by name.
+    pub fn loaded(&self) -> Vec<(String, SystemTime)> {
+        self.index.load().loaded.clone()
     }
 
     /// The certificate this resolver would pick for `sni`.

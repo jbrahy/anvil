@@ -9,4 +9,4 @@ mod table;
 mod window;
 
 pub use clock::{Clock, FakeClock, SystemClock};
-pub use table::{Counter, CounterSpec, Key, Table, TableSpec};
+pub use table::{Counter, CounterSpec, Key, Table, TableSpec, TableStats};

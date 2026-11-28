@@ -1,0 +1,1082 @@
+//! The admin Unix socket, driven the way an operator drives it: a real `anvil run` child
+//! process, the wire protocol over a raw `UnixStream`, and the `anvil admin` command.
+//! Loopback and temporary directories only.
+//!
+//! No assertion here formats a stick table key or a response that could hold one.
+#![cfg(unix)]
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(10);
+const BIN: &str = env!("CARGO_BIN_EXE_anvil");
+
+/// One listener answering every request itself.
+const LISTENER: &str = r#"
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+
+[[listeners.rules]]
+then = [{ respond = { status = 200, body = "ok" } }]
+"#;
+
+fn lines_of(r: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(r).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// A running `anvil run`, killed when dropped.
+struct Anvil {
+    child: Child,
+    out: Receiver<String>,
+    err: Receiver<String>,
+    /// Every stderr line seen while waiting.
+    seen: Vec<String>,
+}
+
+impl Drop for Anvil {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Anvil {
+    fn start(config: &Path) -> Anvil {
+        let mut child = Command::new(BIN)
+            .arg("run")
+            .arg(config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = lines_of(child.stdout.take().unwrap());
+        let err = lines_of(child.stderr.take().unwrap());
+        Anvil {
+            child,
+            out,
+            err,
+            seen: Vec::new(),
+        }
+    }
+
+    /// The next stderr line containing `needle`.
+    fn wait_err(&mut self, needle: &str) -> String {
+        let end = Instant::now() + WAIT;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.err.recv_timeout(left) {
+                Ok(l) => {
+                    self.seen.push(l.clone());
+                    if l.contains(needle) {
+                        return l;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "no stderr line containing {needle:?}; saw {}",
+                        self.seen.join("\n")
+                    )
+                }
+            }
+        }
+    }
+
+    /// The address of the first listener announced.
+    fn listener(&mut self) -> String {
+        let line = self.wait_err("anvil: listener");
+        line.rsplit(" on ").next().unwrap().trim().to_string()
+    }
+
+    /// Waits for the process to exit on its own and returns whether it succeeded, with
+    /// everything it wrote to stderr.
+    fn exit(mut self) -> (bool, String) {
+        let end = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "anvil kept running");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while let Ok(l) = self.err.recv_timeout(Duration::from_secs(2)) {
+            self.seen.push(l);
+        }
+        (status.success(), self.seen.join("\n"))
+    }
+}
+
+/// A scratch directory with a config whose admin socket is `<dir>/admin.sock`.
+struct Rig {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    socket: PathBuf,
+}
+
+impl Rig {
+    /// `global` is extra lines of `[global]`; `rest` is the rest of the config.
+    fn new(global: &str, rest: &str) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("admin.sock");
+        let config = dir.path().join("anvil.toml");
+        let text = format!(
+            "[global]\nadmin_socket = \"{}\"\n{global}\n{rest}",
+            socket.display()
+        );
+        std::fs::write(&config, text).unwrap();
+        Rig {
+            dir,
+            config,
+            socket,
+        }
+    }
+
+    /// Starts anvil and waits for the admin socket and the first listener.
+    fn start(&self) -> (Anvil, String) {
+        let mut anvil = Anvil::start(&self.config);
+        anvil.wait_err("anvil: admin socket on");
+        let addr = anvil.listener();
+        (anvil, addr)
+    }
+}
+
+fn connect(socket: &Path) -> UnixStream {
+    let s = UnixStream::connect(socket).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.set_write_timeout(Some(WAIT)).unwrap();
+    s
+}
+
+/// Everything the server writes until it closes.
+fn read_all(s: &mut UnixStream) -> String {
+    let mut out = Vec::new();
+    // A reset after the response (unread request bytes) still leaves the response read.
+    let end = s.read_to_end(&mut out);
+    if let Err(e) = end {
+        assert!(
+            e.kind() == std::io::ErrorKind::ConnectionReset,
+            "admin read failed: {}",
+            e.kind()
+        );
+    }
+    // The error would hold the bytes, so it is not formatted.
+    let Ok(text) = String::from_utf8(out) else {
+        panic!("the response is not UTF-8")
+    };
+    text
+}
+
+/// Sends `bytes` and returns the single response line as JSON.
+fn exchange(socket: &Path, bytes: &[u8]) -> Value {
+    let mut s = connect(socket);
+    let _ = s.write_all(bytes);
+    one_line(&read_all(&mut s))
+}
+
+/// The response is exactly one line, then the connection closes.
+fn one_line(text: &str) -> Value {
+    assert!(
+        text.ends_with('\n') && text.matches('\n').count() == 1,
+        "the response is not exactly one line"
+    );
+    serde_json::from_str(text).expect("the response is not JSON")
+}
+
+fn ask(socket: &Path, request: Value) -> Value {
+    exchange(socket, format!("{request}\n").as_bytes())
+}
+
+fn ok(socket: &Path, cmd: &str) -> Value {
+    let r = ask(socket, json!({ "cmd": cmd }));
+    assert_eq!(r["ok"], true, "{cmd} failed");
+    r
+}
+
+fn assert_refused(r: &Value) {
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "no error text"
+    );
+}
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().unwrap()
+}
+
+fn http_get(addr: &str, extra: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.write_all(
+        format!("GET / HTTP/1.1\r\nHost: x.test\r\n{extra}Connection: close\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// The names in `dir` other than the files a test wrote.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn id(flag: &str) -> String {
+    let out = Command::new("id").arg(flag).output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+// Socket creation and permissions.
+
+/// Security. Regression that fails it: the socket's mode is left to the umask (no explicit
+/// chmod), or the private staging directory is left behind.
+#[test]
+fn admin_socket_default_permissions_owner_only() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    let meta = std::fs::symlink_metadata(&rig.socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(mode(&rig.socket), 0o600);
+    // `user` is unset: the running uid, which owns the directory the test made.
+    assert_eq!(meta.uid(), std::fs::metadata(rig.dir.path()).unwrap().uid());
+    assert_eq!(entries(rig.dir.path()), ["admin.sock", "anvil.toml"]);
+}
+
+/// Security. Regression that fails it: `admin_group` is ignored (mode stays 0600, or the
+/// socket keeps the group it inherited instead of being chowned).
+#[test]
+fn admin_socket_group_opt_in() {
+    let group = id("-gn");
+    let gid: u32 = id("-g").parse().unwrap();
+    let rig = Rig::new(&format!("admin_group = \"{group}\""), LISTENER);
+    // New files take the directory's group (BSD, or setgid on Linux): give the directory
+    // another of this user's groups, so only an explicit chown yields the configured one.
+    let other = id("-G")
+        .split_whitespace()
+        .map(|g| g.parse::<u32>().unwrap())
+        .filter(|&g| g != gid)
+        .find(|&g| std::os::unix::fs::chown(rig.dir.path(), None, Some(g)).is_ok());
+    if other.is_some() {
+        std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(0o2700)).unwrap();
+    } else {
+        eprintln!("no secondary group: the chown itself is not observable here");
+    }
+    let (_anvil, _) = rig.start();
+    assert_eq!(mode(&rig.socket), 0o660);
+    assert_eq!(std::fs::metadata(&rig.socket).unwrap().gid(), gid);
+    assert_eq!(ok(&rig.socket, "show-config")["ok"], true);
+}
+
+/// Security. Regression that fails it: a default admin socket is created without
+/// `[global] admin_socket`.
+#[test]
+fn admin_socket_absent_without_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("anvil.toml");
+    std::fs::write(&config, LISTENER).unwrap();
+    let mut anvil = Anvil::start(&config);
+    anvil.listener();
+    assert!(
+        !anvil.seen.iter().any(|l| l.contains("admin socket")),
+        "an admin socket was announced"
+    );
+    assert_eq!(entries(dir.path()), ["anvil.toml"]);
+    let socket = dir.path().join("admin.sock");
+    let out = cli(&["admin", "show-config", "--socket", socket.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("cannot connect to admin socket"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+/// Security. Regression that fails it: the group is only looked up when it is used, or an
+/// unknown one is ignored and the socket stays owner-only.
+#[test]
+fn unknown_admin_group_is_startup_error() {
+    let rig = Rig::new("admin_group = \"anvil-no-such-group\"", LISTENER);
+    let out = cli(&["validate", rig.config.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("admin_group") && err.contains("anvil-no-such-group"),
+        "{err}"
+    );
+    let (success, err) = Anvil::start(&rig.config).exit();
+    assert!(!success);
+    assert!(err.contains("admin_group"), "{err}");
+    assert!(std::fs::symlink_metadata(&rig.socket).is_err());
+}
+
+/// Security. Regression that fails it: startup replaces whatever holds the path, taking
+/// the socket from a running process.
+#[test]
+fn live_admin_socket_refuses_start() {
+    let rig = Rig::new("", LISTENER);
+    let other = UnixListener::bind(&rig.socket).unwrap();
+    let inode = std::fs::metadata(&rig.socket).unwrap().ino();
+    let (success, err) = Anvil::start(&rig.config).exit();
+    assert!(!success);
+    assert!(err.contains("another process is listening"), "{err}");
+    assert_eq!(std::fs::metadata(&rig.socket).unwrap().ino(), inode);
+    assert_eq!(entries(rig.dir.path()), ["admin.sock", "anvil.toml"]);
+    drop(other);
+}
+
+/// Regression caught: the socket left by a stopped process blocks the next start.
+#[test]
+fn stale_admin_socket_is_replaced() {
+    let rig = Rig::new("", LISTENER);
+    drop(UnixListener::bind(&rig.socket).unwrap());
+    std::fs::set_permissions(&rig.socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (_anvil, _) = rig.start();
+    assert_eq!(mode(&rig.socket), 0o600);
+    ok(&rig.socket, "show-config");
+}
+
+/// Security. Regression that fails it: startup renames over a path that is not a socket (a
+/// file an operator keeps there, or a symlink).
+#[test]
+fn non_socket_at_admin_path_refuses_start() {
+    let rig = Rig::new("", LISTENER);
+    std::fs::write(&rig.socket, "keep me").unwrap();
+    let (success, err) = Anvil::start(&rig.config).exit();
+    assert!(!success);
+    assert!(err.contains("is not a socket"), "{err}");
+    assert_eq!(std::fs::read_to_string(&rig.socket).unwrap(), "keep me");
+
+    // A symlink to a stale socket is still not a socket.
+    std::fs::remove_file(&rig.socket).unwrap();
+    let target = rig.dir.path().join("elsewhere");
+    drop(UnixListener::bind(&target).unwrap());
+    std::os::unix::fs::symlink(&target, &rig.socket).unwrap();
+    let (success, err) = Anvil::start(&rig.config).exit();
+    assert!(!success);
+    assert!(err.contains("is not a socket"), "{err}");
+    assert!(
+        std::fs::symlink_metadata(&rig.socket)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// Security. Regression that fails it: the socket is created in a directory where other
+/// users can swap it for their own.
+#[test]
+fn admin_socket_in_a_shared_writable_directory_refuses_start() {
+    for bits in [0o777, 0o770] {
+        let rig = Rig::new("", LISTENER);
+        std::fs::set_permissions(rig.dir.path(), std::fs::Permissions::from_mode(bits)).unwrap();
+        let (success, err) = Anvil::start(&rig.config).exit();
+        assert!(!success);
+        assert!(err.contains("writable by"), "{err}");
+        assert!(std::fs::symlink_metadata(&rig.socket).is_err());
+    }
+}
+
+/// Security. Regression that fails it: a reload accepts a new `admin_socket` or
+/// `admin_group` and reports success while the old socket and permissions stay.
+#[test]
+fn reload_refuses_an_admin_socket_change() {
+    let rig = Rig::new("", LISTENER);
+    let (mut anvil, _) = rig.start();
+    let group = id("-gn");
+    let text = std::fs::read_to_string(&rig.config).unwrap();
+    std::fs::write(
+        &rig.config,
+        text.replacen(
+            "[global]\n",
+            &format!("[global]\nadmin_group = \"{group}\"\n"),
+            1,
+        ),
+    )
+    .unwrap();
+    let pid = anvil.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    anvil.wait_err("anvil: reload failed");
+    anvil.wait_err("admin_socket or admin_group changed");
+}
+
+// Show commands.
+
+const SITES: &str = r#"
+[maps.hosts]
+file = "hosts.map"
+
+[lists.blocked]
+file = "blocked.lst"
+kind = "string"
+
+[upstreams.app]
+servers = ["127.0.0.1:9", "127.0.0.1:10"]
+
+[upstreams.other]
+servers = ["127.0.0.1:11"]
+
+[sites.mapped-site-value]
+upstream = "app"
+
+[sites.b]
+upstream = "other"
+"#;
+
+/// A rig with a map, a list, two upstreams and two sites.
+fn data_rig() -> Rig {
+    let rig = Rig::new("", &format!("{SITES}\n{LISTENER}"));
+    std::fs::write(
+        rig.dir.path().join("hosts.map"),
+        "mapped-key.test mapped-site-value\nsecond.test b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.dir.path().join("blocked.lst"),
+        "listed-entry-one\nlisted-entry-two\nlisted-entry-three\n",
+    )
+    .unwrap();
+    rig
+}
+
+#[test]
+fn show_config_matches_validate_counts() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-config");
+    let line = format!(
+        "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)\n",
+        r["listeners"],
+        r["sites"],
+        r["upstreams"],
+        r["maps"],
+        r["map_entries"],
+        r["lists"],
+        r["list_entries"]
+    );
+    let out = cli(&["validate", rig.config.to_str().unwrap()]);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), line);
+    assert_eq!(r["config"], rig.config.to_str().unwrap());
+    assert!(
+        r["loaded_at"]
+            .as_str()
+            .is_some_and(|t| t.len() == 24 && t.ends_with('Z'))
+    );
+    assert!(
+        r["policy_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+}
+
+/// The hash and load time follow the running snapshot, not the file.
+#[test]
+fn show_config_hash_changes_only_on_reload() {
+    let rig = data_rig();
+    let (mut anvil, _) = rig.start();
+    let before = ok(&rig.socket, "show-config");
+    std::fs::write(rig.dir.path().join("blocked.lst"), "other\n").unwrap();
+    assert_eq!(ok(&rig.socket, "show-config"), before);
+    let pid = anvil.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    anvil.wait_err("anvil: reloaded");
+    let after = ok(&rig.socket, "show-config");
+    assert_ne!(after["policy_hash"], before["policy_hash"]);
+    assert_eq!(after["list_entries"], 1);
+}
+
+/// Security. Regression that fails it: `show-maps` reports a map or list entry.
+#[test]
+fn show_maps_lists_paths_and_counts() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-maps");
+    let path = |f: &str| rig.dir.path().join(f).display().to_string();
+    assert_eq!(
+        r["maps"],
+        json!([{ "name": "hosts", "file": path("hosts.map"), "entries": 2 }])
+    );
+    assert_eq!(
+        r["lists"],
+        json!([{ "name": "blocked", "file": path("blocked.lst"), "entries": 3 }])
+    );
+    // Names, paths and counts only: no entry of either file.
+    let text = r.to_string();
+    for data in ["mapped-key", "mapped-site-value", "listed-entry"] {
+        assert!(!text.contains(data), "show-maps holds file data");
+    }
+}
+
+#[test]
+fn show_server_lists_every_server() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-server");
+    assert_eq!(
+        r["servers"],
+        json!([
+            { "upstream": "app", "address": "127.0.0.1:9", "state": "up" },
+            { "upstream": "app", "address": "127.0.0.1:10", "state": "up" },
+            { "upstream": "other", "address": "127.0.0.1:11", "state": "up" },
+        ])
+    );
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StickResponse {
+    ok: bool,
+    tables: Vec<StickRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StickRow {
+    table: String,
+    size: u64,
+    entries: u64,
+    evictions: u64,
+    totals: StickCounts,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StickCounts {
+    http_req: Option<u64>,
+    http_err: Option<u64>,
+    conn_cur: Option<u64>,
+    #[serde(default)]
+    gpc: Vec<u64>,
+}
+
+const STICK: &str = r#"
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)", "http_err_rate(1m)", "conn_cur"]
+size = 100
+expire = "2m"
+
+[stick_tables.per_token]
+key = { header = "x-token" }
+store = ["http_req_rate(1m)"]
+size = 1
+expire = "2m"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+
+[[listeners.rules]]
+then = [{ track = "per_ip" }]
+
+[[listeners.rules]]
+then = [{ track = "per_token" }]
+
+[[listeners.rules]]
+then = [{ respond = { status = 200, body = "ok" } }]
+"#;
+
+/// Security. Regression that fails it: `show-stick` reports entries (top keys, a dump) or
+/// any other field that holds a table key.
+#[test]
+fn show_stick_never_contains_raw_key() {
+    const KEY: &str = "stick-key-7f3a91c2e5";
+    const OTHER: &str = "stick-key-second-40bd";
+    let rig = Rig::new("", STICK);
+    let (_anvil, addr) = rig.start();
+    // `per_token` holds one key: the second evicts the first.
+    for key in [KEY, OTHER, KEY] {
+        let r = http_get(&addr, &format!("X-Token: {key}\r\n"));
+        assert!(r.starts_with("HTTP/1.1 200"), "request not served");
+    }
+    let mut s = connect(&rig.socket);
+    s.write_all(b"{\"cmd\":\"show-stick\"}\n").unwrap();
+    let text = read_all(&mut s);
+    for secret in [KEY, OTHER, "127.0.0.1", "7f000001", "127,0,0,1"] {
+        assert!(!text.contains(secret), "show-stick holds a table key");
+    }
+    // A field outside these types fails to parse: nothing here can hold a key.
+    let Ok(r) = serde_json::from_str::<StickResponse>(&text) else {
+        panic!("show-stick has an unexpected shape")
+    };
+    assert!(r.ok);
+    let [ip, token] = &r.tables[..] else {
+        panic!("expected two tables")
+    };
+    assert_eq!(ip.table, "per_ip");
+    assert_eq!((ip.size, ip.entries, ip.evictions), (100, 1, 0));
+    assert_eq!(ip.totals.http_req, Some(3));
+    assert_eq!(ip.totals.http_err, Some(0));
+    assert!(ip.totals.conn_cur.is_some());
+    assert!(ip.totals.gpc.is_empty());
+    assert_eq!(token.table, "per_token");
+    assert_eq!((token.size, token.entries, token.evictions), (1, 1, 2));
+    assert_eq!(token.totals.http_req, Some(3));
+    assert_eq!(token.totals.http_err, None);
+    assert_eq!(token.totals.conn_cur, None);
+}
+
+/// Port 9 answers nothing, so the ACME account load only ever retries: no order, no DNS
+/// query. The `[acme.dns]` provider makes every name issuable by dns-01.
+fn acme_rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let config = dir.path().join("anvil.toml");
+    let creds = dir.path().join("cf");
+    std::fs::write(&creds, "not-a-real-token-93ab\n").unwrap();
+    std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = dir.path().join("store");
+    let text = format!(
+        r#"[global]
+admin_socket = "{socket}"
+
+[upstreams.up]
+servers = ["127.0.0.1:9"]
+
+[sites.a]
+upstream = "up"
+
+[acme]
+email = "ops@example.com"
+ca = "https://127.0.0.1:9/dir"
+store = "{store}"
+http_port = 80
+tls_port = 443
+dns_resolvers = ["127.0.0.1:9"]
+
+[[listeners]]
+name = "https"
+bind = ["127.0.0.1:0"]
+tls = "auto"
+
+[[listeners.rules]]
+match = {{ host = "example.com" }}
+then = [{{ site = "a" }}]
+
+[[listeners.rules]]
+match = {{ host = {{ suffix = ".example.org" }} }}
+then = [{{ site = "a" }}]
+
+[[listeners.rules]]
+match = {{ host = "x.y.example.org" }}
+then = [{{ site = "a" }}]
+
+[[listeners.rules]]
+match = {{ host = {{ suffix = "bare.example.net" }} }}
+then = [{{ site = "a" }}]
+"#,
+        socket = socket.display(),
+        store = store.display(),
+    );
+    let dns = format!(
+        "\n[acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = \"{}\"\n\
+         endpoint = \"http://127.0.0.1:9\"\n",
+        creds.display()
+    );
+    std::fs::write(&config, text + &dns).unwrap();
+    Rig {
+        dir,
+        config,
+        socket,
+    }
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().expect("not a string")
+}
+
+/// Security. Regression that fails it: `show-certs` reports the contents of a credential
+/// file.
+#[test]
+fn show_certs_mirrors_validate_verbose() {
+    let rig = acme_rig();
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-certs");
+    let mut want = vec![format!(
+        "certificates: {} names in {} certificates, {} cannot be issued",
+        r["names"],
+        r["planned"],
+        r["unissuable"].as_array().unwrap().len()
+    )];
+    for n in r["issuable"].as_array().unwrap() {
+        let how: Vec<&str> = n["challenges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        want.push(format!("  {}: {}", text(&n["name"]), how.join(", ")));
+    }
+    for n in r["unissuable"].as_array().unwrap() {
+        want.push(format!(
+            "  {}: cannot be issued: {}",
+            text(&n["name"]),
+            text(&n["reason"])
+        ));
+    }
+    let out = cli(&["validate", "-v", rig.config.to_str().unwrap()]);
+    let printed: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .skip_while(|l| !l.starts_with("certificates:"))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        printed.len() > 3,
+        "the config yields too few lines to compare"
+    );
+    assert_eq!(want, printed);
+    // Nothing issued yet: every planned certificate is listed without one.
+    let certs = r["certificates"].as_array().unwrap();
+    assert_eq!(certs.len() as u64, r["planned"].as_u64().unwrap());
+    for c in certs {
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["not_after"], Value::Null);
+        assert_eq!(c["last_attempt"], Value::Null);
+    }
+    assert!(
+        !r.to_string().contains("not-a-real-token"),
+        "show-certs holds a credential"
+    );
+}
+
+/// Writes `<store>/<name>` with a self-signed certificate expiring at `not_after`.
+fn write_cert(store: &Path, name: &str, not_after: time::OffsetDateTime) -> String {
+    let dir = store.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.not_before = not_after - time::Duration::days(90);
+    params.not_after = not_after;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    std::fs::write(dir.join("fullchain.pem"), cert.pem()).unwrap();
+    let key_path = dir.join("privkey.pem");
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    key.serialize_pem()
+}
+
+/// Certificates from `[tls] cert_dir` are reported from the live resolver.
+///
+/// Security. Regression that fails it: `show-certs` reports private key material.
+#[test]
+fn show_certs_reports_loaded_certificates() {
+    let certs = tempfile::tempdir().unwrap();
+    let year = |y: i32| {
+        time::Date::from_calendar_date(y, time::Month::March, 5)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+    };
+    let key = write_cert(certs.path(), "new.test", year(2090));
+    write_cert(certs.path(), "old.test", year(2001));
+    let rig = Rig::new(
+        "",
+        &format!(
+            "[tls]\ncert_dir = \"{}\"\n{}",
+            certs.path().display(),
+            LISTENER.replace(
+                "bind = [\"127.0.0.1:0\"]",
+                "bind = [\"127.0.0.1:0\"]\ntls = \"auto\""
+            )
+        ),
+    );
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-certs");
+    assert_eq!(r["acme"], false);
+    assert_eq!(
+        r["certificates"],
+        json!([
+            { "name": "new.test", "status": "valid",
+              "not_after": "2090-03-05T00:00:00.000Z", "last_attempt": null },
+            { "name": "old.test", "status": "error",
+              "not_after": "2001-03-05T00:00:00.000Z", "last_attempt": null },
+        ])
+    );
+    let body = key.lines().nth(1).unwrap();
+    assert!(
+        !r.to_string().contains(body),
+        "show-certs holds key material"
+    );
+}
+
+// The wire protocol.
+
+#[test]
+fn malformed_request_gets_ok_false_not_a_crash() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    for line in [
+        &b"not json\n"[..],
+        b"\n",
+        b"[1,2]\n",
+        b"\"show-config\"\n",
+        b"{\"verb\":\"show-config\"}\n",
+        b"{\"cmd\":5}\n",
+        b"{\"cmd\":\"no-such-command\"}\n",
+        b"{\"cmd\":\"show-config\",\"extra\":1}\n",
+        b"{\"cmd\":\"show-config\"} trailing\n",
+        b"\xff\xfe\n",
+    ] {
+        assert_refused(&exchange(&rig.socket, line));
+    }
+    // A client that stops without ending its line: nothing runs.
+    let mut s = connect(&rig.socket);
+    s.write_all(b"{\"cmd\":\"show-config\"}").unwrap();
+    s.shutdown(Shutdown::Write).unwrap();
+    assert_refused(&one_line(&read_all(&mut s)));
+    ok(&rig.socket, "show-config");
+}
+
+/// Security. Regression that fails it: an error message quotes what the client sent (a
+/// serde message, or the unknown command's name).
+#[test]
+fn admin_errors_never_echo_the_request() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    for line in [
+        "{\"cmd\":\"echo-me-5521\"}\n",
+        "\"echo-me-5521\"\n",
+        "{\"cmd\":{\"echo-me-5521\":1}}\n",
+        "{\"cmd\":\"show-config\",\"echo-me-5521\":\"echo-me-5521\"}\n",
+        "{\"cmd\":\"set-server\",\"state\":\"echo-me-5521\"}\n",
+    ] {
+        let r = exchange(&rig.socket, line.as_bytes());
+        assert_refused(&r);
+        assert!(!r.to_string().contains("echo-me"), "the request is echoed");
+    }
+}
+
+/// Security. Regression that fails it: the request line is read without a bound.
+#[test]
+fn oversize_request_line_is_refused() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    // A valid command of exactly 64 KiB (newline excluded) is read; one byte more is not.
+    let sized = |len: usize| {
+        let head = "{\"cmd\":\"show-config\"";
+        format!("{head}{}}}\n", " ".repeat(len - head.len() - 1))
+    };
+    assert_eq!(exchange(&rig.socket, sized(65_536).as_bytes())["ok"], true);
+    assert_refused(&exchange(&rig.socket, sized(65_537).as_bytes()));
+    // A line that never ends is answered without waiting for more.
+    let mut s = connect(&rig.socket);
+    let start = Instant::now();
+    let _ = s.write_all(&vec![b'a'; 70_000]);
+    assert_refused(&one_line(&read_all(&mut s)));
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "waited for the line"
+    );
+}
+
+/// Security. Regression that fails it: reading the request has no timeout.
+#[test]
+fn slow_request_times_out() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    let mut s = connect(&rig.socket);
+    s.write_all(b"{\"cmd\":").unwrap();
+    assert_refused(&one_line(&read_all(&mut s)));
+}
+
+/// Security. Regression that fails it: admin connections are not capped.
+#[test]
+fn admin_connections_are_capped() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    let held: Vec<UnixStream> = (0..64)
+        .map(|_| {
+            let mut s = connect(&rig.socket);
+            s.write_all(b"{").unwrap();
+            s
+        })
+        .collect();
+    // Over the cap: closed at once, with no answer.
+    let mut extra = connect(&rig.socket);
+    let _ = extra.write_all(b"{\"cmd\":\"show-config\"}\n");
+    let start = Instant::now();
+    assert!(read_all(&mut extra).is_empty(), "served over the cap");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "held over the cap"
+    );
+    drop(held);
+    // The slots come back.
+    let end = Instant::now() + WAIT;
+    loop {
+        let mut s = connect(&rig.socket);
+        let _ = s.write_all(b"{\"cmd\":\"show-config\"}\n");
+        if !read_all(&mut s).is_empty() {
+            break;
+        }
+        assert!(Instant::now() < end, "no slot was released");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Regression caught: connections are served one at a time, so one idle client blocks the
+/// operator.
+#[test]
+fn two_concurrent_admin_connections_both_served() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let mut a = connect(&rig.socket);
+    a.write_all(b"{\"cmd\":\"show-maps\"").unwrap();
+    // B completes while A's request is still unfinished.
+    let start = Instant::now();
+    let b = ok(&rig.socket, "show-config");
+    assert!(start.elapsed() < Duration::from_secs(3), "B waited for A");
+    a.write_all(b"}\n").unwrap();
+    let a = one_line(&read_all(&mut a));
+    assert_eq!(a["maps"][0]["name"], "hosts");
+    assert!(a.get("policy_hash").is_none());
+    assert_eq!(b["maps"], 1);
+}
+
+const STATE_COMMANDS: [&str; 6] = [
+    "reload",
+    "reload-map",
+    "renew-cert",
+    "set-server",
+    "drain",
+    "upgrade-handoff",
+];
+
+/// Security. Regression that fails it: `show-*` commands are logged, a state-changing
+/// command is not, or the line holds an argument's value.
+#[test]
+fn show_commands_not_logged() {
+    let rig = Rig::new("", LISTENER);
+    let (anvil, _) = rig.start();
+    for cmd in [
+        "show-config",
+        "show-certs",
+        "show-maps",
+        "show-stick",
+        "show-server",
+    ] {
+        ok(&rig.socket, cmd);
+    }
+    // Neither is a command.
+    ask(&rig.socket, json!({ "cmd": "nonsense" }));
+    exchange(&rig.socket, b"junk\n");
+    for cmd in STATE_COMMANDS {
+        let r = ask(
+            &rig.socket,
+            json!({ "cmd": cmd, "name": "argument-value-6c1d" }),
+        );
+        assert_refused(&r);
+        assert!(text(&r["error"]).contains("not implemented yet"));
+        // The first line after the show commands belongs to the first state change.
+        let line = anvil.out.recv_timeout(WAIT).expect("no log line");
+        assert!(!line.contains("argument-value"), "an argument was logged");
+        let line: Value = serde_json::from_str(&line).unwrap();
+        let mut keys: Vec<&String> = line.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["command", "event", "outcome", "ts"]);
+        assert_eq!(line["event"], "admin");
+        assert_eq!(line["command"], cmd);
+        assert_eq!(line["outcome"], "error");
+    }
+    assert!(anvil.out.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+// `anvil admin`.
+
+#[test]
+fn admin_command_prints_response_and_exits_by_ok() {
+    let rig = Rig::new("", LISTENER);
+    let (anvil, _) = rig.start();
+    let socket = rig.socket.to_str().unwrap();
+    let out = cli(&["admin", "show-config", "--socket", socket]);
+    assert_eq!(out.status.code(), Some(0));
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(printed.lines().count() > 3, "not pretty-printed");
+    let r: Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["listeners"], 1);
+    // Fields before and after `--socket`, in both spellings.
+    let eq = format!("--socket={socket}");
+    for args in [
+        &["admin", "drain", "--name", "x", "--socket", socket][..],
+        &["admin", "drain", "--socket", socket, "--name=x"],
+        &["admin", &eq, "drain", "--name", "x"],
+        &["admin", "drain", &eq],
+    ] {
+        let out = cli(args);
+        assert_eq!(out.status.code(), Some(1));
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["error"], "drain is not implemented yet");
+        anvil
+            .out
+            .recv_timeout(WAIT)
+            .expect("drain did not reach the server");
+    }
+    // `--field value` pairs become request fields: show commands take none.
+    let out = cli(&["admin", "show-config", "--name", "x", "--socket", socket]);
+    assert_eq!(out.status.code(), Some(1));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["error"], "show-config takes no fields");
+}
+
+#[test]
+fn admin_command_rejects_bad_arguments() {
+    for args in [
+        &["admin", "drain", "stray"][..],
+        &["admin", "drain", "--name"],
+        &["admin", "drain", "--name", "a", "--name", "b"],
+        &["admin", "drain", "--cmd", "reload"],
+        &["admin", "drain", "--socket", "/a", "--socket", "/b"],
+    ] {
+        let out = cli(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.starts_with("error:"), "{err}");
+    }
+    let help = cli(&["admin", "--help"]);
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("/run/anvil/admin.sock")
+    );
+}

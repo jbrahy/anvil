@@ -1,9 +1,10 @@
 //! The `anvil` command line: validate a config, explain a routing decision, or run the server.
 
 use anvil_config::LoadedConfig;
-use anvil_policy::{Challenge, HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,6 +27,19 @@ enum Command {
     },
     /// Serve every listener (HTTPS where configured) until Ctrl-C or SIGTERM.
     Run { config: PathBuf },
+    /// Send one command to a running anvil's admin socket and print the response.
+    /// Exits 0 when the response says ok, else 1.
+    Admin {
+        /// show-config, show-certs, show-maps, show-stick, show-server, reload,
+        /// reload-map, renew-cert, set-server, drain or upgrade-handoff.
+        cmd: String,
+        /// The command's fields, as `--field value` pairs.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        fields: Vec<String>,
+        /// The admin socket [default: /run/anvil/admin.sock].
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Bring certificates from another tool into anvil's store.
     Import {
         #[command(subcommand)]
@@ -113,6 +127,39 @@ fn run(config: &Path) -> ExitCode {
     }
 }
 
+fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {
+    let parsed = anvil::parse_admin_args(cmd, fields).and_then(|(request, named)| {
+        if socket.is_some() && named.is_some() {
+            return Err("--socket is given twice".to_string());
+        }
+        let socket = socket.or(named);
+        Ok((
+            request,
+            socket.unwrap_or_else(|| anvil::DEFAULT_ADMIN_SOCKET.into()),
+        ))
+    });
+    let (request, socket) = match parsed {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let response = anvil::admin_send(&socket, &request).and_then(|response| {
+        let text = serde_json::to_string_pretty(&response)?;
+        writeln!(std::io::stdout(), "{text}")?;
+        Ok(response["ok"] == true)
+    });
+    match response {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// The `certificates:` line, and with `-v` every name and its challenges or reason.
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
@@ -126,15 +173,7 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
         return;
     }
     for c in &plan.certs {
-        let how: Vec<&str> = c
-            .challenges
-            .iter()
-            .map(|ch| match ch {
-                Challenge::Dns01 => "dns-01",
-                Challenge::TlsAlpn01 => "tls-alpn-01",
-                Challenge::Http01 => "http-01",
-            })
-            .collect();
+        let how: Vec<&str> = c.challenges.iter().map(|ch| ch.name()).collect();
         for n in &c.names {
             println!("  {n}: {}", how.join(", "));
         }
@@ -197,6 +236,11 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run { config } => run(&config),
+        Command::Admin {
+            cmd,
+            fields,
+            socket,
+        } => admin(cmd, &fields, socket),
         Command::Import {
             from:
                 ImportFrom::Certbot {

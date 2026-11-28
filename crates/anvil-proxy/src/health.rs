@@ -46,6 +46,15 @@ impl ServerState {
         }
     }
 
+    /// Whether `is_up` would say yes now, changing nothing.
+    pub(crate) fn looks_up(&self) -> bool {
+        if self.up.load(Ordering::Acquire) {
+            return true;
+        }
+        let until = self.down_until_ms.load(Ordering::Acquire);
+        self.passive_expiry && until != 0 && self.now_ms() >= until
+    }
+
     pub(crate) fn is_up(&self) -> bool {
         if self.up.load(Ordering::Acquire) {
             return true;

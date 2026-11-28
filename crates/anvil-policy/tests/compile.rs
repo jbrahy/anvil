@@ -1201,3 +1201,79 @@ fn unreadable_bot_list_reported() {
     let src = x402_src(&format!("{X402_OK}bot_list = \"b.list\"\n"), X402_RULE);
     one(&src, "bot_list");
 }
+
+/// A config with `[global]` lines and one listener, compiled.
+fn global(lines: &str) -> Result<Policy, Vec<Diagnostic>> {
+    compile(
+        &format!("[global]\n{lines}\n[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n"),
+        &[],
+    )
+}
+
+fn global_error(lines: &str) -> String {
+    let errors = match global(lines) {
+        Ok(_) => panic!("{lines:?} compiled"),
+        Err(e) => e,
+    };
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A `[global] admin_socket` line naming a path under the temporary directory.
+fn socket_line(file: &str) -> String {
+    let dir = std::env::temp_dir().display().to_string();
+    format!("admin_socket = \"{}/{file}\"", dir.trim_end_matches('/'))
+}
+
+#[test]
+fn drain_cap_is_bounded() {
+    for good in ["1s", "30s", "10m"] {
+        assert!(global(&format!("[global.limits]\ndrain_cap = \"{good}\"")).is_ok());
+    }
+    for bad in ["999ms", "601s", "11m"] {
+        let e = global_error(&format!("[global.limits]\ndrain_cap = \"{bad}\""));
+        assert!(e.contains("drain_cap"), "{e}");
+    }
+}
+
+/// Security. Regression that fails it: a relative socket path (created wherever the
+/// process happens to start), a missing parent or a path the OS cannot bind passes.
+#[test]
+fn admin_socket_path_is_validated() {
+    assert!(global(&socket_line("a.sock")).is_ok());
+    for bad in [
+        "admin_socket = \"\"".to_string(),
+        "admin_socket = \"admin.sock\"".to_string(),
+        "admin_socket = \"/\"".to_string(),
+        socket_line("no-such-dir-91ac/a.sock"),
+        socket_line(".."),
+        socket_line("a.sock/"),
+        socket_line(&"s".repeat(120)),
+    ] {
+        let e = global_error(&bad);
+        assert!(e.contains("admin_socket"), "{bad:?}: {e}");
+    }
+}
+
+/// Security. Regression that fails it: an unknown group, or a group with no socket to
+/// apply it to, passes.
+#[test]
+fn admin_group_is_resolved() {
+    let sock = socket_line("a.sock");
+    let out = std::process::Command::new("id")
+        .arg("-gn")
+        .output()
+        .unwrap();
+    let mine = String::from_utf8(out.stdout).unwrap();
+    let mine = mine.trim();
+    assert!(global(&format!("{sock}\nadmin_group = \"{mine}\"")).is_ok());
+    for bad in ["anvil-no-such-group", "", "a\\u0000b"] {
+        let e = global_error(&format!("{sock}\nadmin_group = \"{bad}\""));
+        assert!(e.contains("admin_group"), "{e}");
+    }
+    let e = global_error(&format!("admin_group = \"{mine}\""));
+    assert!(e.contains("admin_socket"), "{e}");
+}

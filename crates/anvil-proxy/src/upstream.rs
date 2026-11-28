@@ -158,6 +158,16 @@ impl Upstreams {
         }
     }
 
+    /// Every server as `(upstream, address, takes traffic)`, by upstream name and then
+    /// config order. Reading changes nothing.
+    pub fn servers(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.pools.iter().flat_map(|(name, pool)| {
+            pool.servers
+                .iter()
+                .map(move |s| (name.as_str(), s.addr.as_str(), s.looks_up()))
+        })
+    }
+
     /// Sends `req` (origin-form URI) to a server of upstream `name`, chosen by the
     /// connector. `host` is the request's validated Host: for a TLS upstream with
     /// `sni = "host"` it is the SNI name and the pool key, and it has no other effect.

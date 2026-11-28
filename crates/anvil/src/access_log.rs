@@ -1,4 +1,5 @@
-//! The access log: one JSON object per line. It never holds a query string, a request
+//! The access log: one JSON object per line, for requests and for state-changing admin
+//! commands. It never holds a query string, a request
 //! header or a body.
 
 use serde::Serialize;
@@ -167,6 +168,26 @@ impl AccessLog {
             return;
         };
         line.push(b'\n');
+        self.push(line);
+    }
+
+    /// Queues the line of one state-changing admin command: its name and outcome only,
+    /// never an argument.
+    pub(crate) fn admin(&self, command: &'static str, ok: bool) {
+        let line = AdminLine {
+            ts: rfc3339_millis(time::OffsetDateTime::now_utc()),
+            event: "admin",
+            command,
+            outcome: if ok { "ok" } else { "error" },
+        };
+        if let Ok(mut line) = serde_json::to_vec(&line) {
+            line.push(b'\n');
+            self.push(line);
+        }
+    }
+
+    /// Queues one whole line.
+    fn push(&self, line: Vec<u8>) {
         *self.state.pending.lock().unwrap_or_else(|p| p.into_inner()) += 1;
         match self.tx.try_send(line) {
             Ok(()) => {}
@@ -269,7 +290,7 @@ pub(crate) fn millis(d: std::time::Duration) -> u64 {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-fn rfc3339_millis(t: time::OffsetDateTime) -> String {
+pub(crate) fn rfc3339_millis(t: time::OffsetDateTime) -> String {
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         t.year(),
@@ -327,6 +348,15 @@ pub(crate) enum X402Log {
     SettleFailed,
     /// Verified, the response was not 2xx or 3xx: sent without settling.
     NotSettled,
+}
+
+/// One state-changing admin command.
+#[derive(Serialize)]
+struct AdminLine {
+    ts: String,
+    event: &'static str,
+    command: &'static str,
+    outcome: &'static str,
 }
 
 /// One request. `status` is null when no response was written; `method`, `host` and

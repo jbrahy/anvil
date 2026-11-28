@@ -1,0 +1,83 @@
+//! What the admin API needs from a compiled config: checks of `[global] admin_socket` and
+//! `admin_group`, the loaded data files and a digest of what was loaded.
+
+use anvil_config::LoadedConfig;
+use anvil_config::schema::Global;
+use std::fmt::Write;
+use std::os::unix::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// The longest path, relative to the socket's directory, used while the socket is being
+/// created: a private directory `.a<6 random>` holding the socket `s`.
+const STAGING: &str = ".aXXXXXX/s";
+
+/// One loaded map or list: names, the path and a count, never an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataFile {
+    pub name: String,
+    pub file: PathBuf,
+    pub entries: usize,
+}
+
+/// The gid of the group `name`, from the host's group database.
+pub fn group_id(name: &str) -> Result<u32, String> {
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return Err(format!("admin_group {name:?} is not a group name"));
+    }
+    match nix::unistd::Group::from_name(name) {
+        Ok(Some(g)) => Ok(g.gid.as_raw()),
+        Ok(None) => Err(format!("admin_group {name:?}: no such group on this host")),
+        Err(e) => Err(format!("admin_group {name:?} cannot be looked up: {e}")),
+    }
+}
+
+/// Every problem with the admin fields of `[global]`.
+pub(crate) fn problems(global: &Global) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(path) = &global.admin_socket
+        && let Some(why) = socket_problem(path)
+    {
+        out.push(format!("admin_socket {path:?} {why}"));
+    }
+    if let Some(group) = &global.admin_group {
+        if global.admin_socket.is_none() {
+            out.push("admin_group needs admin_socket".to_string());
+        }
+        if let Err(e) = group_id(group) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn socket_problem(path: &Path) -> Option<&'static str> {
+    if !path.is_absolute() {
+        return Some("must be an absolute path");
+    }
+    let text = path.as_os_str().as_encoded_bytes();
+    let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
+        return Some("must name a file");
+    };
+    if text.ends_with(b"/") || text.ends_with(b"/.") {
+        return Some("must name a file");
+    }
+    if !parent.is_dir() {
+        return Some("has no parent directory: create it first");
+    }
+    let fits = |p: &Path| SocketAddr::from_pathname(p).is_ok();
+    if !fits(path) || !fits(&parent.join(STAGING)) {
+        return Some("is too long for a Unix socket path");
+    }
+    None
+}
+
+/// SHA-256 (hex) of the loaded config and every map and list entry. It identifies what is
+/// running, for one anvil version; it covers no certificate or credential file.
+pub(crate) fn digest(loaded: &LoadedConfig) -> String {
+    let text = format!("{:?}\n{:?}", loaded.config, loaded.data);
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    hash.as_ref().iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}

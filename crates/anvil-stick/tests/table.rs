@@ -228,3 +228,29 @@ fn concurrent_tracks_are_counted() {
     }
     assert!(t.read(&k, Counter::ReqRate) == 80_000);
 }
+
+#[test]
+fn stats_count_events_and_evictions() {
+    let (t, c) = table(1, 10 * MIN);
+    let (a, b) = (key(1), key(2));
+    t.track(&a);
+    t.err(&a);
+    t.inc_gpc(&a, 1);
+    t.inc_gpc(&a, 9);
+    t.track(&b);
+    assert!(t.conn_open(&b));
+    // The only slot holds an open connection: nothing is stored or counted.
+    t.track(&a);
+    let s = t.stats();
+    assert_eq!((s.capacity, s.entries, s.evictions), (1, 1, 1));
+    assert_eq!((s.req, s.err, s.conn_cur), (Some(2), Some(1), Some(1)));
+    assert_eq!(s.gpc, vec![0, 1]);
+    t.conn_close(&b);
+    t.conn_close(&b);
+    // Expiry is not an eviction, and the event totals stay.
+    c.advance(20 * MIN);
+    t.track(&a);
+    let s = t.stats();
+    assert_eq!((s.entries, s.evictions), (1, 1));
+    assert_eq!((s.req, s.conn_cur), (Some(3), Some(0)));
+}

@@ -208,3 +208,31 @@ fn x402_section_defaults_and_strictness() {
     let unknown = ok.replace("[x402]\n", "[x402]\nbogus = 1\n");
     assert!(anvil_config::parse_str(&unknown, Path::new("t.toml")).is_err());
 }
+
+#[test]
+fn global_admin_fields_parse_and_default() {
+    let min = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n";
+    let c = anvil_config::parse_str(min, Path::new("t.toml")).unwrap();
+    assert_eq!(c.global.admin_socket, None);
+    assert_eq!(c.global.admin_group, None);
+    assert_eq!(c.global.limits.drain_cap.0.as_secs(), 30);
+
+    let set = format!(
+        "[global]\nadmin_socket = \"/run/anvil/admin.sock\"\nadmin_group = \"ops\"\n\
+         [global.limits]\ndrain_cap = \"2m\"\n{min}"
+    );
+    let c = anvil_config::parse_str(&set, Path::new("t.toml")).unwrap();
+    assert_eq!(
+        c.global.admin_socket.as_deref(),
+        Some(Path::new("/run/anvil/admin.sock"))
+    );
+    assert_eq!(c.global.admin_group.as_deref(), Some("ops"));
+    assert_eq!(c.global.limits.drain_cap.0.as_secs(), 120);
+}
+
+#[test]
+fn global_rejects_unknown_admin_field() {
+    let src = "[global]\nadmin_sockets = \"/x\"\n[[listeners]]\nname = \"a\"\nbind = []\n";
+    let e = anvil_config::parse_str(src, Path::new("t.toml")).unwrap_err();
+    assert!(e.message.contains("admin_sockets"), "{}", e.message);
+}

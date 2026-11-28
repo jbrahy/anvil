@@ -1,6 +1,7 @@
 //! Request policy primitives: strict host and path normalization, compiled
 //! matchers and normalized map and list data.
 
+mod admin;
 mod bots;
 mod certnames;
 mod compile;
@@ -11,6 +12,7 @@ mod path;
 mod stick;
 mod template;
 
+pub use admin::{DataFile, group_id};
 pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{CompiledList, CompiledX402, Data, HostMap, X402Auth, compile_data};

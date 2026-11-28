@@ -226,6 +226,10 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub struct Global {
     pub user: Option<String>,
+    /// Unix socket of the admin API; without it there is no admin API. Absolute path.
+    pub admin_socket: Option<PathBuf>,
+    /// Group that may also use the admin socket (mode 660 instead of 600).
+    pub admin_group: Option<String>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -246,6 +250,8 @@ pub struct Limits {
     pub max_connections_per_ip: Option<usize>,
     /// Most requests the `tarpit` action holds at once; 0 answers at once.
     pub max_tarpit: usize,
+    /// Longest a graceful drain waits for in-flight requests: 1s to 10m.
+    pub drain_cap: Duration,
 }
 
 impl Default for Limits {
@@ -263,6 +269,7 @@ impl Default for Limits {
             max_connections: 8000,
             max_connections_per_ip: None,
             max_tarpit: 1024,
+            drain_cap: secs(30),
         }
     }
 }

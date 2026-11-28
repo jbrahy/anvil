@@ -15,6 +15,17 @@ pub enum Challenge {
     Http01,
 }
 
+impl Challenge {
+    /// The ACME name of the challenge.
+    pub fn name(self) -> &'static str {
+        match self {
+            Challenge::Dns01 => "dns-01",
+            Challenge::TlsAlpn01 => "tls-alpn-01",
+            Challenge::Http01 => "http-01",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedCert {
     /// Store directory name: the first name, with `*.` written as `_wildcard.`.

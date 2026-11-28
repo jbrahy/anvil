@@ -96,6 +96,36 @@ struct Node {
     linked: bool,
 }
 
+/// Events counted since the table was made, kept per shard under its lock.
+#[derive(Default)]
+struct Tally {
+    evicted: u64,
+    req: u64,
+    err: u64,
+    /// Connections open now: the sum of every entry's `conn`.
+    conn: u64,
+    gpc: Vec<u64>,
+}
+
+/// What a table holds and has counted. Numbers only: nothing here can hold a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableStats {
+    /// Most entries.
+    pub capacity: usize,
+    /// Entries held now.
+    pub entries: usize,
+    /// Entries dropped to make room for another (expiry is not counted).
+    pub evictions: u64,
+    /// Requests counted since the table was made; `None` when not stored.
+    pub req: Option<u64>,
+    /// Errors counted since the table was made; `None` when not stored.
+    pub err: Option<u64>,
+    /// Connections open now; `None` when not stored.
+    pub conn_cur: Option<u64>,
+    /// Per general purpose counter, increments since the table was made.
+    pub gpc: Vec<u64>,
+}
+
 /// Window lengths and presence of each counter, fixed at construction.
 #[derive(Clone, Copy)]
 struct Layout {
@@ -114,6 +144,7 @@ struct Shard {
     head: usize, // most recently touched
     tail: usize, // least recently touched
     last_sweep: u64,
+    tally: Tally,
 }
 
 impl Shard {
@@ -126,6 +157,7 @@ impl Shard {
             head: NIL,
             tail: NIL,
             last_sweep: 0,
+            tally: Tally::default(),
         }
     }
 
@@ -219,6 +251,7 @@ impl Shard {
                 return None;
             }
             self.remove(self.tail);
+            self.tally.evicted = self.tally.evicted.saturating_add(1);
         }
         let k: Arc<[u8]> = Arc::from(key.as_bytes());
         let entry = Entry {
@@ -328,32 +361,40 @@ impl Table {
 
     /// Applies `f` to the entry for `key`, creating it if needed and
     /// touching it. A no-op (false) when the shard cannot take the key.
-    fn update(&self, key: &Key, f: impl FnOnce(&mut Entry, u64, &Layout)) -> bool {
+    fn update(&self, key: &Key, f: impl FnOnce(&mut Entry, &mut Tally, u64, &Layout)) -> bool {
         let (now, expire) = (self.clock.now_ms(), self.expire());
         let mut s = self.shard(key).lock();
         s.sweep(now, expire);
         let Some(i) = s.find_or_insert(key, now, expire, &self.layout) else {
             return false;
         };
-        f(&mut s.nodes[i].entry, now, &self.layout);
+        let shard = &mut *s;
+        f(
+            &mut shard.nodes[i].entry,
+            &mut shard.tally,
+            now,
+            &self.layout,
+        );
         s.touch(i, now);
         true
     }
 
     /// Raises the request rate, creating the entry.
     pub fn track(&self, key: &Key) {
-        self.update(key, |e, now, l| {
+        self.update(key, |e, t, now, l| {
             if let Some(w) = l.req {
                 e.req.add(now, w);
+                t.req = t.req.saturating_add(1);
             }
         });
     }
 
     /// Raises the error rate, creating the entry.
     pub fn err(&self, key: &Key) {
-        self.update(key, |e, now, l| {
+        self.update(key, |e, t, now, l| {
             if let Some(w) = l.err {
                 e.err.add(now, w);
+                t.err = t.err.saturating_add(1);
             }
         });
     }
@@ -363,7 +404,10 @@ impl Table {
         if !self.layout.conn {
             return false;
         }
-        self.update(key, |e, _, _| e.conn = e.conn.saturating_add(1))
+        self.update(key, |e, t, _, _| {
+            e.conn = e.conn.saturating_add(1);
+            t.conn = t.conn.saturating_add(1);
+        })
     }
 
     /// Lowers `conn_cur`; a no-op on an absent key, saturating at zero.
@@ -372,8 +416,10 @@ impl Table {
         let mut s = self.shard(key).lock();
         s.sweep(now, expire);
         if let Some(i) = s.find(key.as_bytes(), now, expire) {
-            let e = &mut s.nodes[i].entry;
-            e.conn = e.conn.saturating_sub(1);
+            if s.nodes[i].entry.conn > 0 {
+                s.nodes[i].entry.conn -= 1;
+                s.tally.conn = s.tally.conn.saturating_sub(1);
+            }
             s.touch(i, now);
         }
     }
@@ -383,7 +429,13 @@ impl Table {
         if i >= self.layout.gpc_n {
             return;
         }
-        self.update(key, |e, now, l| e.gpc[i].add(now, l.gpc_w));
+        self.update(key, |e, t, now, l| {
+            e.gpc[i].add(now, l.gpc_w);
+            if t.gpc.len() <= i {
+                t.gpc.resize(i + 1, 0);
+            }
+            t.gpc[i] = t.gpc[i].saturating_add(1);
+        });
     }
 
     /// Reads a counter. Never creates an entry and never touches one.
@@ -412,6 +464,38 @@ impl Table {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Totals over every shard, each locked in turn; never walks the entries.
+    pub fn stats(&self) -> TableStats {
+        let l = &self.layout;
+        let mut out = TableStats {
+            capacity: 0,
+            entries: 0,
+            evictions: 0,
+            req: l.req.map(|_| 0),
+            err: l.err.map(|_| 0),
+            conn_cur: l.conn.then_some(0),
+            gpc: vec![0; l.gpc_n],
+        };
+        let add = |sum: &mut Option<u64>, n: u64| {
+            if let Some(s) = sum {
+                *s = s.saturating_add(n);
+            }
+        };
+        for shard in &self.shards {
+            let s = shard.lock();
+            out.capacity += s.cap;
+            out.entries += s.map.len();
+            out.evictions = out.evictions.saturating_add(s.tally.evicted);
+            add(&mut out.req, s.tally.req);
+            add(&mut out.err, s.tally.err);
+            add(&mut out.conn_cur, s.tally.conn);
+            for (sum, n) in out.gpc.iter_mut().zip(&s.tally.gpc) {
+                *sum = sum.saturating_add(*n);
+            }
+        }
+        out
     }
 
     /// Changes the expiry; applies to entries already held.

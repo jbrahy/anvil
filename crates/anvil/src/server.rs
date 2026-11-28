@@ -2,6 +2,7 @@
 
 use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
+use crate::admin::admin_listen;
 use crate::core::Shared;
 use crate::dispatch::{Transport, handle_conn};
 use crate::runtime::{AcmeControl, ReloadHandle};
@@ -239,7 +240,8 @@ async fn handshake(
 /// `anvil run`: binds every listener address, logs to stdout and serves until Ctrl-C or
 /// SIGTERM. TLS listeners share one certificate store read from the config's `[tls]` (or
 /// `[acme] store`). On Unix, SIGHUP reloads the config file and the certificate store; the
-/// outcome goes to stderr.
+/// outcome goes to stderr. With `[global] admin_socket`, serves the admin API there; a
+/// socket that cannot be created stops the start.
 pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
     // Installed first, so a SIGHUP never takes its default action (exit) once serving.
     let hangups = hangups()?;
@@ -257,17 +259,34 @@ pub async fn run(loaded: &LoadedConfig, policy: Policy) -> io::Result<()> {
         bound.push((name.clone(), socket.local_addr()?));
     }
     let Prepared { reload, listeners } = prepare(loaded, policy, sockets)?;
+    let log = AccessLog::new(Box::new(io::stdout()));
+    let global = &loaded.config.global;
+    let admin = match &global.admin_socket {
+        Some(path) => {
+            let group = global.admin_group.as_deref();
+            let server = admin_listen(path, group, reload.clone(), log.clone()).await?;
+            eprintln!("anvil: admin socket on {}", path.display());
+            Some(server)
+        }
+        None => None,
+    };
     // Announced once the certificates have loaded, so the store's warnings come first.
     for (name, addr) in bound {
         eprintln!("anvil: listener {name:?} on {addr}");
     }
     let reloads = reload_signals(reload.clone(), hangups);
-    let log = AccessLog::new(Box::new(io::stdout()));
     let acme = reload.clone();
+    let admin = async {
+        match admin {
+            Some(server) => server.await,
+            None => std::future::pending().await,
+        }
+    };
     let result = tokio::select! {
         r = serve(reload, listeners, log.clone()) => r,
         r = shutdown_signal() => r,
         r = reloads => r,
+        r = admin => r,
     };
     // Held tarpit requests answer now, before anything else shuts down.
     acme.shutdown_tarpits().await;

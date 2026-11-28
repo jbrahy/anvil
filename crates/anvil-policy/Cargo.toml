@@ -11,6 +11,7 @@ anvil-stick = { version = "0.1.0", path = "../anvil-stick" }
 aws-lc-rs = "1.19.0"
 http = "1.5.0"
 ipnet = "2.12.2"
+nix = { version = "0.32.0", default-features = false, features = ["user"] }
 regex = "1.13.2"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 thiserror = "2.0.21"

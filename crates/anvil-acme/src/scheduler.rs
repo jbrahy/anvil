@@ -314,6 +314,8 @@ struct Track {
     /// An order for it has ended since it was last issued: it is no longer a name never
     /// ordered (a fall-through to the next challenge waits behind those).
     attempted: bool,
+    /// When the last order (or DNS-01 round without one) started, in this run.
+    last_attempt: Option<OffsetDateTime>,
     /// This round skipped DNS-01 without an order (no provider serves a zone): the next
     /// challenge is still the round's first order.
     dns_skipped: bool,
@@ -1258,6 +1260,7 @@ impl Shared {
             let challenge = challenges[index];
             if let Some(preflight) = preflight {
                 // DNS-01 is this certificate's only challenge: a failed round, no order.
+                track.last_attempt = Some(now);
                 st.busy_dirs.insert(dir.clone());
                 st.busy_names.extend(names.iter().cloned());
                 jobs.push(Job {
@@ -1312,6 +1315,7 @@ impl Shared {
                 _ => None,
             };
             let challenge_index = track.challenge;
+            track.last_attempt = Some(now);
             st.busy_dirs.insert(dir.clone());
             st.busy_names.extend(names.iter().cloned());
             jobs.push(Job {
@@ -1736,6 +1740,7 @@ impl Shared {
                 Outcome::Issued => {
                     *track = Track {
                         restored: true,
+                        last_attempt: track.last_attempt,
                         ..Track::default()
                     };
                     st.ari_checked.insert(job.dir.clone(), now);
@@ -1997,6 +2002,17 @@ impl Scheduler {
     }
 }
 
+/// What the scheduler is doing about one certificate directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    /// An order (or the write of its certificate) is running now.
+    pub in_flight: bool,
+    /// Failed rounds since the last issuance.
+    pub failures: u32,
+    /// When the last order started; `None` when none has since this process started.
+    pub last_attempt: Option<OffsetDateTime>,
+}
+
 /// Controls a scheduler. Dropping it stops the tick loop; orders in flight finish.
 pub struct SchedulerHandle {
     shared: Arc<Shared>,
@@ -2046,6 +2062,23 @@ impl SchedulerHandle {
             }
         }
         self.shared.wake.notify_one();
+    }
+
+    /// What is known of each certificate directory the scheduler has looked at.
+    pub fn activity(&self) -> BTreeMap<String, Activity> {
+        let st = lock(&self.shared.state);
+        let known = st.tracks.keys().chain(&st.busy_dirs);
+        known
+            .map(|dir| {
+                let t = st.tracks.get(dir);
+                let activity = Activity {
+                    in_flight: st.busy_dirs.contains(dir),
+                    failures: t.map_or(0, |t| t.failures),
+                    last_attempt: t.and_then(|t| t.last_attempt),
+                };
+                (dir.clone(), activity)
+            })
+            .collect()
     }
 
     /// How long a tick waits for its DNS checks (a minute by default). For tests.

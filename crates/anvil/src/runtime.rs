@@ -29,6 +29,8 @@ pub struct Runtime {
     pub(crate) body_gap: BTreeMap<String, Duration>,
     /// The facilitator client; set exactly when the config has an `[x402]` section.
     pub(crate) facilitator: Option<Facilitator>,
+    /// When this snapshot was built.
+    pub(crate) loaded_at: time::OffsetDateTime,
 }
 
 impl Runtime {
@@ -60,6 +62,7 @@ impl Runtime {
             upstreams,
             body_gap,
             facilitator,
+            loaded_at: time::OffsetDateTime::now_utc(),
         })
     }
 }
@@ -99,6 +102,12 @@ fn read_credentials(path: &Path) -> Result<FacilitatorAuth, String> {
         key_id: key_id.to_owned(),
         key_secret: key_secret.to_owned(),
     })
+}
+
+/// `[global] admin_socket` and `admin_group`.
+fn admin_settings(config: &anvil_config::Config) -> (Option<PathBuf>, Option<String>) {
+    let g = &config.global;
+    (g.admin_socket.clone(), g.admin_group.clone())
 }
 
 /// What a reload may not change: listener names, binds and TLS on or off, in order.
@@ -233,6 +242,12 @@ impl AcmeControl {
         }
     }
 
+    /// What the scheduler is doing per certificate directory; empty before it starts.
+    pub(crate) fn activity(&self) -> BTreeMap<String, anvil_acme::scheduler::Activity> {
+        let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.0.as_ref().map(|h| h.activity()).unwrap_or_default()
+    }
+
     /// The store directories of the latest plan.
     pub(crate) fn planned_dirs(&self) -> Vec<String> {
         let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -254,6 +269,8 @@ struct Inner {
     limits: Limits,
     /// `[acme]` as started; changing it takes a restart.
     acme_config: Option<anvil_config::schema::Acme>,
+    /// `[global] admin_socket` and `admin_group` as started; the socket is bound once.
+    admin: (Option<PathBuf>, Option<String>),
     /// The running ACME scheduler, fed a new plan on every reload.
     acme: OnceLock<Arc<AcmeControl>>,
     /// Where the live certificates load from, and the default certificate, as of the last
@@ -333,6 +350,7 @@ impl ReloadHandle {
                 listeners: listener_keys(&loaded.config.listeners),
                 limits,
                 acme_config: loaded.config.acme.clone(),
+                admin: admin_settings(&loaded.config),
                 acme: OnceLock::new(),
                 certs: Mutex::new(certs),
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
@@ -415,6 +433,30 @@ impl ReloadHandle {
         rt.policy.explain(listener, facts, &view)
     }
 
+    /// The config file given at startup.
+    pub(crate) fn config_path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// The live certificates as `(directory name, expiry)`: those the TLS listeners serve
+    /// or, with `[acme]` and no TLS listener, those the managed store holds.
+    pub(crate) fn certificates(&self) -> Vec<(String, std::time::SystemTime)> {
+        match (&self.inner.resolver, &self.inner.acme_config) {
+            (Some(resolver), _) => resolver.loaded(),
+            (None, Some(acme)) => anvil_acme::store::read_metas(&acme.store)
+                .into_iter()
+                .map(|(dir, meta)| (dir, meta.not_after.into()))
+                .collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// What the ACME scheduler is doing per certificate directory.
+    pub(crate) fn acme_activity(&self) -> BTreeMap<String, anvil_acme::scheduler::Activity> {
+        let acme = self.inner.acme.get();
+        acme.map(|a| a.activity()).unwrap_or_default()
+    }
+
     pub(crate) fn limits(&self) -> &Limits {
         &self.inner.limits
     }
@@ -494,8 +536,9 @@ impl ReloadHandle {
     /// Loads and compiles the config file, loads the certificate store and, with
     /// `[acme.dns]`, reads the DNS provider credentials again. Any error (a credentials
     /// file other users can read included) keeps the running config, certificates and
-    /// providers and returns every error; a change to the listeners, `[global.limits]` or
-    /// `[acme]` is refused (they take a restart). Certificate
+    /// providers and returns every error; a change to the listeners, `[global.limits]`,
+    /// `[global] admin_socket` or `admin_group`, or `[acme]` is refused (they take a
+    /// restart). Certificate
     /// directories other than the default that fail to load are skipped with a warning on
     /// stderr, as at startup.
     pub async fn reload(&self) -> Result<(), Vec<String>> {
@@ -567,6 +610,13 @@ impl Inner {
         }
         if loaded.config.global.limits != self.limits {
             errors.push("[global.limits] changed; a limits change takes a restart".to_string());
+        }
+        if admin_settings(&loaded.config) != self.admin {
+            errors.push(
+                "[global] admin_socket or admin_group changed; an admin socket change takes a \
+                 restart"
+                    .to_string(),
+            );
         }
         if loaded.config.acme != self.acme_config {
             errors.push("[acme] changed; an [acme] change takes a restart".to_string());

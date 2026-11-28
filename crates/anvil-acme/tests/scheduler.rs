@@ -1026,6 +1026,46 @@ async fn in_flight_order_finishes_after_plan_change() {
     );
 }
 
+/// What the admin API reports per certificate: an order in flight, failures since the last
+/// issuance and when the last order started.
+#[tokio::test]
+async fn activity_reports_in_flight_failures_and_last_attempt() {
+    let (good, bad) = ("good.example", "bad.example");
+    let rig = Rig::new(
+        |_| {},
+        |clock| {
+            FakeIssuer::with(
+                clock,
+                false,
+                Box::new(move |c: &Call| (c.names[0] == bad).then(challenge_failed)),
+            )
+        },
+    );
+    assert!(rig.sched.activity().is_empty());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *rig.issuer.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    rig.sched.set_plan(vec![req(good)]);
+    tokio::join!(rig.sched.run_once(), async {
+        entered.notified().await;
+        let a = rig.sched.activity()[good];
+        assert!(a.in_flight);
+        assert_eq!((a.failures, a.last_attempt), (0, Some(t0())));
+        release.notify_one();
+    });
+    *rig.issuer.gate.lock().unwrap() = None;
+    let a = rig.sched.activity()[good];
+    assert!(!a.in_flight);
+    assert_eq!((a.failures, a.last_attempt), (0, Some(t0())));
+
+    rig.clock.advance(Duration::minutes(1));
+    rig.sched.set_plan(vec![req(good), req(bad)]);
+    rig.settle().await;
+    let a = rig.sched.activity()[bad];
+    assert!(!a.in_flight && a.failures > 0);
+    assert_eq!(a.last_attempt, Some(t0() + Duration::minutes(1)));
+}
+
 /// Regression caught: the CA issues but the store write fails, and the scheduler orders
 /// again (falling through to the next challenge, or a new order each round): every round
 /// spends a certificate of the CA's duplicate-certificate limit. The issued certificate is

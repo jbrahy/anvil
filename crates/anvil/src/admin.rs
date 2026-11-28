@@ -1,0 +1,680 @@
+//! The admin API on a Unix socket, and the client side of `anvil admin`.
+//!
+//! One connection is one request and one response, each one line of JSON. Every limit is
+//! fixed: the request line, the time to send it and take the answer, and the connections
+//! served at once.
+//!
+//! Nothing here puts a stick table key, a map or list entry, a credential or key material
+//! in a response or a log line, and no error text repeats what a client sent.
+
+use crate::access_log::{AccessLog, rfc3339_millis};
+use crate::runtime::ReloadHandle;
+use crate::server::spawn_conn;
+use anvil_acme::scheduler::Activity;
+use anvil_policy::DataFile;
+use anvil_stick::TableStats;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use time::OffsetDateTime;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
+
+/// Where `anvil admin` connects without `--socket`.
+pub const DEFAULT_ADMIN_SOCKET: &str = "/run/anvil/admin.sock";
+/// Most bytes of a request line, the newline excluded.
+const MAX_REQUEST: usize = 64 * 1024;
+/// Connections served at once; one more is closed unanswered.
+const MAX_CONNECTIONS: usize = 64;
+/// How long a client has to send its request, and again to take the response.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long startup waits to learn whether a socket already at the path is served.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Pause after a failed accept (for example out of file descriptors).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How long `anvil admin` waits for the server.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most bytes of a response `anvil admin` reads.
+const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+
+/// One request: the command and its fields.
+#[derive(Serialize, Deserialize)]
+pub struct AdminRequest {
+    pub cmd: String,
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+impl fmt::Debug for AdminRequest {
+    /// Shows how many fields there are, never what a client sent.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminRequest")
+            .field("fields", &self.fields.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One response: `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AdminResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub body: Map<String, Value>,
+}
+
+impl AdminResponse {
+    /// A success carrying the fields of `body`, which serializes as a JSON object.
+    fn success(body: &impl Serialize) -> AdminResponse {
+        match serde_json::to_value(body) {
+            Ok(Value::Object(body)) => AdminResponse {
+                ok: true,
+                error: None,
+                body,
+            },
+            _ => AdminResponse::failure("the response could not be built"),
+        }
+    }
+
+    fn failure(error: impl Into<String>) -> AdminResponse {
+        AdminResponse {
+            ok: false,
+            error: Some(error.into()),
+            body: Map::new(),
+        }
+    }
+}
+
+/// What every connection reads and writes.
+struct Context {
+    handle: ReloadHandle,
+    log: AccessLog,
+}
+
+/// Creates the admin socket at `socket_path` (mode 600, or 660 and owned by `group`) and
+/// returns the future that serves it until dropped. The socket is made in a private
+/// directory and renamed into place, so it is never reachable with a looser mode. A stale
+/// socket at the path is replaced; a served one, or anything that is not a socket, is an
+/// error. The socket file is left behind on exit (another process may own the path by
+/// then). State-changing commands are logged to `log`. Needs a tokio runtime.
+pub async fn admin_listen(
+    socket_path: &Path,
+    group: Option<&str>,
+    handle: ReloadHandle,
+    log: AccessLog,
+) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
+    let listener = bind(socket_path, group).await.map_err(|e| {
+        let path = socket_path.display();
+        io::Error::new(e.kind(), format!("admin socket {path}: {e}"))
+    })?;
+    Ok(accept(listener, Arc::new(Context { handle, log })))
+}
+
+async fn bind(path: &Path, group: Option<&str>) -> io::Result<UnixListener> {
+    let gid = group
+        .map(anvil_policy::group_id)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("has no parent directory"))?;
+    // Who can write the directory can replace the socket with their own.
+    let mode = std::fs::metadata(parent)?.permissions().mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(io::Error::other(format!(
+            "{} is writable by group or others and not sticky",
+            parent.display()
+        )));
+    }
+    check_existing(path).await?;
+    // Removed when dropped, with whatever a failure left in it.
+    let private = tempfile::Builder::new()
+        .prefix(".a")
+        .rand_bytes(6)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let made = private.path().join("s");
+    let listener = UnixListener::bind(&made)?;
+    if let Some(gid) = gid {
+        std::os::unix::fs::chown(&made, None, Some(gid))
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot give it to the group: {e}")))?;
+    }
+    let mode = if gid.is_some() { 0o660 } else { 0o600 };
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&made, path)?;
+    Ok(listener)
+}
+
+/// Ok when `path` is free or holds a socket nothing serves.
+async fn check_existing(path: &Path) -> io::Result<()> {
+    // Not following links: a symlink is not a socket.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the path exists and is not a socket",
+        ));
+    }
+    match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Ok(_)) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another process is listening on it",
+        )),
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(Err(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("cannot tell whether another process is listening on it: {e}"),
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another process holds it and does not answer",
+        )),
+    }
+}
+
+async fn accept(listener: UnixListener, context: Arc<Context>) -> io::Result<()> {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                eprintln!("anvil: accept on the admin socket: {e}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        // Over the cap: close at once.
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let context = context.clone();
+        spawn_conn(async move {
+            let _permit = permit;
+            serve_one(&context, stream).await;
+        });
+    }
+}
+
+/// Reads one line, answers it with one line and closes.
+async fn serve_one(context: &Context, stream: UnixStream) {
+    let (read, mut write) = stream.into_split();
+    // One byte past the bound for the newline.
+    let mut read = BufReader::new(read.take(MAX_REQUEST as u64 + 1));
+    let mut line = Vec::new();
+    let response = match tokio::time::timeout(IO_TIMEOUT, read.read_until(b'\n', &mut line)).await {
+        Err(_) => AdminResponse::failure("timed out reading the request"),
+        Ok(Err(_)) => return,
+        Ok(Ok(_)) => match line.strip_suffix(b"\n") {
+            // A parser's message can quote the input, so it is not passed on.
+            Some(request) => match serde_json::from_slice(request) {
+                Ok(request) => dispatch(context, &request),
+                Err(_) => {
+                    AdminResponse::failure("the request is not a JSON object with a string \"cmd\"")
+                }
+            },
+            None if line.len() > MAX_REQUEST => {
+                AdminResponse::failure(format!("the request line is over {MAX_REQUEST} bytes"))
+            }
+            // Never acted on: the client may have stopped half way.
+            None => AdminResponse::failure("the request line has no newline"),
+        },
+    };
+    let Ok(mut out) = serde_json::to_vec(&response) else {
+        return;
+    };
+    out.push(b'\n');
+    let _ = tokio::time::timeout(IO_TIMEOUT, async {
+        write.write_all(&out).await?;
+        write.shutdown().await
+    })
+    .await;
+}
+
+fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let handle = &context.handle;
+    match request.cmd.as_str() {
+        "show-config" => show(request, "show-config", || show_config(handle)),
+        "show-certs" => show(request, "show-certs", || show_certs(handle)),
+        "show-maps" => show(request, "show-maps", || show_maps(handle)),
+        "show-stick" => show(request, "show-stick", || show_stick(handle)),
+        "show-server" => show(request, "show-server", || show_server(handle)),
+        "reload" => not_yet(context, "reload"),
+        "reload-map" => not_yet(context, "reload-map"),
+        "renew-cert" => not_yet(context, "renew-cert"),
+        "set-server" => not_yet(context, "set-server"),
+        "drain" => not_yet(context, "drain"),
+        "upgrade-handoff" => not_yet(context, "upgrade-handoff"),
+        _ => AdminResponse::failure("unknown command"),
+    }
+}
+
+/// A read-only command: it takes no fields and is not logged.
+fn show(
+    request: &AdminRequest,
+    name: &'static str,
+    run: impl FnOnce() -> AdminResponse,
+) -> AdminResponse {
+    if request.fields.is_empty() {
+        run()
+    } else {
+        AdminResponse::failure(format!("{name} takes no fields"))
+    }
+}
+
+/// A state-changing command that has no body yet. Logged like any other: the command's
+/// name and the outcome, never an argument.
+fn not_yet(context: &Context, command: &'static str) -> AdminResponse {
+    let response = AdminResponse::failure(format!("{command} is not implemented yet"));
+    context.log.admin(command, response.ok);
+    response
+}
+
+#[derive(Serialize)]
+struct ConfigReport {
+    config: String,
+    loaded_at: String,
+    listeners: usize,
+    sites: usize,
+    upstreams: usize,
+    maps: usize,
+    map_entries: usize,
+    lists: usize,
+    list_entries: usize,
+    policy_hash: String,
+}
+
+fn show_config(handle: &ReloadHandle) -> AdminResponse {
+    let runtime = handle.runtime().load_full();
+    let s = runtime.policy.summary();
+    AdminResponse::success(&ConfigReport {
+        config: handle.config_path().display().to_string(),
+        loaded_at: rfc3339_millis(runtime.loaded_at),
+        listeners: s.listeners,
+        sites: s.sites,
+        upstreams: s.upstreams,
+        maps: s.maps,
+        map_entries: s.map_entries,
+        lists: s.lists,
+        list_entries: s.list_entries,
+        policy_hash: runtime.policy.digest().to_owned(),
+    })
+}
+
+/// A map or list: its name, file and entry count, never an entry.
+#[derive(Serialize)]
+struct FileReport {
+    name: String,
+    file: String,
+    entries: usize,
+}
+
+#[derive(Serialize)]
+struct MapsReport {
+    maps: Vec<FileReport>,
+    lists: Vec<FileReport>,
+}
+
+fn show_maps(handle: &ReloadHandle) -> AdminResponse {
+    let runtime = handle.runtime().load_full();
+    let rows = |files: &[DataFile]| {
+        files
+            .iter()
+            .map(|f| FileReport {
+                name: f.name.clone(),
+                file: f.file.display().to_string(),
+                entries: f.entries,
+            })
+            .collect()
+    };
+    AdminResponse::success(&MapsReport {
+        maps: rows(runtime.policy.map_files()),
+        lists: rows(runtime.policy.list_files()),
+    })
+}
+
+#[derive(Serialize)]
+struct ServerReport<'a> {
+    upstream: &'a str,
+    address: &'a str,
+    state: &'static str,
+}
+
+#[derive(Serialize)]
+struct ServersReport<'a> {
+    servers: Vec<ServerReport<'a>>,
+}
+
+fn show_server(handle: &ReloadHandle) -> AdminResponse {
+    let runtime = handle.runtime().load_full();
+    let servers = runtime
+        .upstreams
+        .servers()
+        .map(|(upstream, address, up)| ServerReport {
+            upstream,
+            address,
+            state: if up { "up" } else { "down" },
+        })
+        .collect();
+    AdminResponse::success(&ServersReport { servers })
+}
+
+/// One stick table: its configured name and numbers. No field can hold a key.
+#[derive(Serialize)]
+struct StickTableReport {
+    table: String,
+    size: usize,
+    entries: usize,
+    evictions: u64,
+    totals: StickTotals,
+}
+
+/// Per stored counter; a counter the table does not store is left out.
+#[derive(Serialize)]
+struct StickTotals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_req: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_err: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conn_cur: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gpc: Vec<u64>,
+}
+
+impl StickTableReport {
+    fn new(table: String, stats: TableStats) -> StickTableReport {
+        StickTableReport {
+            table,
+            size: stats.capacity,
+            entries: stats.entries,
+            evictions: stats.evictions,
+            totals: StickTotals {
+                http_req: stats.req,
+                http_err: stats.err,
+                conn_cur: stats.conn_cur,
+                gpc: stats.gpc,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StickReport {
+    tables: Vec<StickTableReport>,
+}
+
+fn show_stick(handle: &ReloadHandle) -> AdminResponse {
+    let tables = handle
+        .tables()
+        .load()
+        .iter()
+        .map(|(name, table)| StickTableReport::new(name.clone(), table.stats()))
+        .collect();
+    AdminResponse::success(&StickReport { tables })
+}
+
+#[derive(Serialize)]
+struct IssuableName {
+    name: String,
+    challenges: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct UnissuableName {
+    name: String,
+    reason: &'static str,
+}
+
+/// One certificate directory.
+#[derive(Serialize)]
+struct CertReport {
+    name: String,
+    /// `valid`, `renewing` or `error`.
+    status: &'static str,
+    not_after: Option<String>,
+    last_attempt: Option<String>,
+}
+
+/// The `[acme]` plan as `validate -v` prints it, and every certificate planned or loaded.
+#[derive(Serialize)]
+struct CertsReport {
+    acme: bool,
+    /// Names in the planned certificates.
+    names: usize,
+    /// Planned certificates.
+    planned: usize,
+    issuable: Vec<IssuableName>,
+    unissuable: Vec<UnissuableName>,
+    certificates: Vec<CertReport>,
+}
+
+fn show_certs(handle: &ReloadHandle) -> AdminResponse {
+    let runtime = handle.runtime().load_full();
+    let plan = anvil_policy::cert_names(&runtime.policy);
+    let issuable: Vec<IssuableName> = plan
+        .certs
+        .iter()
+        .flat_map(|c| {
+            c.names.iter().map(|n| IssuableName {
+                name: n.clone(),
+                challenges: c.challenges.iter().map(|ch| ch.name()).collect(),
+            })
+        })
+        .collect();
+    let mut expiry: BTreeMap<String, Option<SystemTime>> =
+        plan.certs.iter().map(|c| (c.dir.clone(), None)).collect();
+    for (name, not_after) in handle.certificates() {
+        expiry.insert(name, Some(not_after));
+    }
+    let activity = handle.acme_activity();
+    let now = SystemTime::now();
+    let certificates = expiry
+        .into_iter()
+        .map(|(name, not_after)| {
+            let activity = activity.get(&name).copied();
+            CertReport {
+                status: status(not_after, activity, now),
+                not_after: not_after.map(|t| rfc3339_millis(OffsetDateTime::from(t))),
+                last_attempt: activity.and_then(|a| a.last_attempt).map(rfc3339_millis),
+                name,
+            }
+        })
+        .collect();
+    AdminResponse::success(&CertsReport {
+        acme: runtime.policy.has_acme(),
+        names: issuable.len(),
+        planned: plan.certs.len(),
+        issuable,
+        unissuable: plan
+            .unissuable
+            .into_iter()
+            .map(|(name, reason)| UnissuableName { name, reason })
+            .collect(),
+        certificates,
+    })
+}
+
+/// `renewing` while an order runs; else `error` when the last round failed or there is no
+/// unexpired certificate; else `valid`.
+fn status(
+    not_after: Option<SystemTime>,
+    activity: Option<Activity>,
+    now: SystemTime,
+) -> &'static str {
+    if activity.is_some_and(|a| a.in_flight) {
+        "renewing"
+    } else if activity.is_some_and(|a| a.failures > 0) || not_after.is_none_or(|t| t <= now) {
+        "error"
+    } else {
+        "valid"
+    }
+}
+
+/// `anvil admin <cmd> [--field value ...] [--socket <path>]`: the request the arguments
+/// after the command spell, and the socket if they name one. Every field is a string.
+pub fn parse_admin_args(
+    cmd: String,
+    args: &[String],
+) -> Result<(AdminRequest, Option<PathBuf>), String> {
+    let mut fields = Map::new();
+    let mut socket = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let name = arg
+            .strip_prefix("--")
+            .filter(|n| !n.is_empty() && !n.starts_with('='))
+            .ok_or("arguments after the command are --field value pairs")?;
+        let (name, value) = match name.split_once('=') {
+            Some((name, value)) => (name, value.to_owned()),
+            None => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--{name} needs a value"))?;
+                (name, value.clone())
+            }
+        };
+        let repeated = if name == "socket" {
+            socket.replace(PathBuf::from(value)).is_some()
+        } else if name == "cmd" {
+            return Err("--cmd is not a field: the command comes first".to_string());
+        } else {
+            fields
+                .insert(name.to_owned(), Value::String(value))
+                .is_some()
+        };
+        if repeated {
+            return Err(format!("--{name} is given twice"));
+        }
+    }
+    Ok((AdminRequest { cmd, fields }, socket))
+}
+
+/// Sends `request` to the admin socket and returns the response object.
+pub fn admin_send(socket: &Path, request: &AdminRequest) -> io::Result<Value> {
+    let fail = |what: &str, e: &io::Error| {
+        let path = socket.display();
+        io::Error::new(e.kind(), format!("{what} admin socket {path}: {e}"))
+    };
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| fail("cannot connect to", &e))?;
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    line.push(b'\n');
+    // A server that refuses the request may close before taking all of it: its answer,
+    // if there is one, says why.
+    let sent = stream.write_all(&line);
+    let mut answer = Vec::new();
+    let read = stream.take(MAX_RESPONSE).read_to_end(&mut answer);
+    if let Ok(value @ Value::Object(_)) = serde_json::from_slice(&answer) {
+        return Ok(value);
+    }
+    sent.map_err(|e| fail("cannot write to", &e))?;
+    read.map_err(|e| fail("cannot read from", &e))?;
+    Err(io::Error::other(format!(
+        "no response from admin socket {}",
+        socket.display()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Security. Regression that fails it: a field that could hold a table key is added to
+    /// the `show-stick` report or to the table statistics it is built from. Both are taken
+    /// apart without `..`, so a new field does not compile until it is looked at here.
+    #[test]
+    fn show_stick_report_has_only_a_name_and_numbers() {
+        let stats = TableStats {
+            capacity: 1,
+            entries: 2,
+            evictions: 3,
+            req: Some(4),
+            err: Some(5),
+            conn_cur: Some(6),
+            gpc: vec![7],
+        };
+        let TableStats {
+            capacity: _,
+            entries: _,
+            evictions: _,
+            req: _,
+            err: _,
+            conn_cur: _,
+            gpc: _,
+        } = stats.clone();
+        let StickTableReport {
+            table,
+            size,
+            entries,
+            evictions,
+            totals,
+        } = StickTableReport::new("configured".to_string(), stats);
+        let StickTotals {
+            http_req,
+            http_err,
+            conn_cur,
+            gpc,
+        } = totals;
+        // The one string is the configured table name.
+        assert_eq!(table, "configured");
+        let numbers: (usize, usize, u64) = (size, entries, evictions);
+        assert_eq!(numbers, (1, 2, 3));
+        let counters: [Option<u64>; 3] = [http_req, http_err, conn_cur];
+        assert_eq!(counters, [Some(4), Some(5), Some(6)]);
+        let gpc: Vec<u64> = gpc;
+        assert_eq!(gpc, [7]);
+    }
+
+    #[test]
+    fn certificate_status() {
+        let now = SystemTime::now();
+        let later = Some(now + Duration::from_secs(60));
+        let activity = |in_flight, failures| {
+            Some(Activity {
+                in_flight,
+                failures,
+                last_attempt: None,
+            })
+        };
+        assert_eq!(status(later, None, now), "valid");
+        assert_eq!(status(later, activity(false, 0), now), "valid");
+        assert_eq!(status(later, activity(true, 3), now), "renewing");
+        assert_eq!(status(None, activity(true, 0), now), "renewing");
+        assert_eq!(status(later, activity(false, 1), now), "error");
+        assert_eq!(status(None, None, now), "error");
+        assert_eq!(status(Some(now), None, now), "error");
+    }
+
+    /// Security. Regression that fails it: `Debug` of a request prints what a client sent.
+    #[test]
+    fn request_debug_hides_content() {
+        let (request, _) = parse_admin_args(
+            "secret-command".to_string(),
+            &["--name".to_string(), "secret-value".to_string()],
+        )
+        .unwrap();
+        assert!(!format!("{request:?}").contains("secret"));
+    }
+}

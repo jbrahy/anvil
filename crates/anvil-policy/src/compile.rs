@@ -1,6 +1,7 @@
 //! Normalization of raw map and list data into lookup structures.
 
 use crate::Host;
+use crate::admin::DataFile;
 use crate::bots::BotTokens;
 use crate::eval::{
     CompiledAction, CompiledListener, CompiledRule, CompiledSite, Payment, Policy, ResponseOp,
@@ -674,6 +675,9 @@ impl Compiler<'_> {
         if l.max_tarpit > 100_000 {
             msgs.push("max_tarpit must be at most 100000".to_string());
         }
+        if !(1000..=600_000).contains(&l.drain_cap.0.as_millis()) {
+            msgs.push("drain_cap must be from 1s to 10m".to_string());
+        }
         if l.max_connections > 1_000_000 {
             msgs.push("max_connections must be at most 1000000".to_string());
         }
@@ -1260,6 +1264,9 @@ impl Policy {
         }
         c.map_values_name_sites();
         c.limits_and_upstreams();
+        for m in crate::admin::problems(&cfg.global) {
+            c.err("global", m);
+        }
         c.tls_and_acme();
         let mut sites = BTreeMap::new();
         for (name, site) in &cfg.sites {
@@ -1330,7 +1337,36 @@ impl Policy {
             lists: data.lists.len(),
             list_entries: data.lists.values().map(list_len).sum(),
         };
+        // A file's path as it was read; the config's own spelling when nothing recorded it.
+        let file = |read: Option<&RawFile>, written: &PathBuf| {
+            read.map_or_else(|| written.clone(), |f| f.path.clone())
+        };
+        let maps = data
+            .maps
+            .iter()
+            .filter_map(|(name, m)| {
+                Some(DataFile {
+                    name: name.clone(),
+                    file: file(loaded.data.maps.get(name), &cfg.maps.get(name)?.file),
+                    entries: m.len(),
+                })
+            })
+            .collect();
+        let lists = data
+            .lists
+            .iter()
+            .filter_map(|(name, l)| {
+                Some(DataFile {
+                    name: name.clone(),
+                    file: file(loaded.data.lists.get(name), &cfg.lists.get(name)?.file),
+                    entries: list_len(l),
+                })
+            })
+            .collect();
         Ok(Policy {
+            maps,
+            lists,
+            digest: crate::admin::digest(loaded),
             listeners,
             sites,
             data,

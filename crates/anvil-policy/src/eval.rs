@@ -169,6 +169,9 @@ pub struct Policy {
     pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
     pub(crate) x402: Option<crate::compile::CompiledX402>,
     pub(crate) acme: Option<anvil_config::schema::Acme>,
+    pub(crate) maps: Vec<crate::admin::DataFile>,
+    pub(crate) lists: Vec<crate::admin::DataFile>,
+    pub(crate) digest: String,
 }
 
 /// Mutable evaluation context shared by both phases.
@@ -216,6 +219,21 @@ impl Policy {
 
     pub fn summary(&self) -> Summary {
         self.summary.clone()
+    }
+
+    /// The loaded maps, by name.
+    pub fn map_files(&self) -> &[crate::admin::DataFile] {
+        &self.maps
+    }
+
+    /// The loaded lists, by name.
+    pub fn list_files(&self) -> &[crate::admin::DataFile] {
+        &self.lists
+    }
+
+    /// SHA-256 (hex) of the config and data this policy was compiled from.
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     /// True when the config declares a listener with this name.
