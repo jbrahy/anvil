@@ -957,6 +957,19 @@ impl ReloadHandle {
     /// under the reload lock.
     #[doc(hidden)]
     pub fn certs_written(&self, dir: &str) {
+        self.swap_certs(Some(dir));
+    }
+
+    /// Loads the whole certificate store again and swaps it in, for what another process
+    /// wrote since it was loaded (the old process's ACME, after a binary upgrade). When it
+    /// does not load, the running certificates stay and the reason goes to stderr. Blocks
+    /// (call it off the async workers); runs under the reload lock.
+    pub(crate) fn reload_certs(&self) {
+        self.swap_certs(None);
+    }
+
+    /// `certs_written(dir)` with `written`, else `reload_certs`.
+    fn swap_certs(&self, written: Option<&str>) {
         let _one = self.inner.lock.blocking_lock();
         let Some(resolver) = &self.inner.resolver else {
             return;
@@ -976,14 +989,17 @@ impl ReloadHandle {
             .get()
             .map(|a| a.planned_dirs())
             .unwrap_or_default();
+        let what = match written {
+            Some(dir) => format!("certificate {dir} written but not loaded"),
+            None => "certificate store not loaded again".to_string(),
+        };
         match load_certs(&path, default.as_deref(), &planned) {
-            Err(e) => eprintln!(
-                "anvil: certificate {dir} written but not loaded, keeping the running certificates: {e}"
-            ),
+            Err(e) => eprintln!("anvil: {what}, keeping the running certificates: {e}"),
             Ok((store, skipped)) => {
-                if let Some(e) = skipped
-                    .iter()
-                    .find(|e| e.dir.file_name().is_some_and(|n| n == dir))
+                if let Some(dir) = written
+                    && let Some(e) = skipped
+                        .iter()
+                        .find(|e| e.dir.file_name().is_some_and(|n| n == dir))
                 {
                     eprintln!(
                         "anvil: certificate {dir} written but not loaded, keeping the running certificates: {}",

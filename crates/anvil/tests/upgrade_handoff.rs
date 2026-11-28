@@ -1555,6 +1555,68 @@ fn silence_after_ready_serves_until_the_old_one_is_gone() {
     b.saw(ALONE);
 }
 
+/// Whether a TLS handshake on `port` with SNI `name` gets a certificate for `name` that
+/// `ca` signed.
+fn serves(port: u16, ca: &common::Ca, name: &str) -> bool {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(common::tls_connect(
+        addr(port),
+        ca.client_config(&[b"http/1.1"]),
+        name,
+    ))
+    .is_ok()
+}
+
+/// I1. Regression that fails it: a certificate the old process's ACME writes into the
+/// store after the new process loaded it (an order that was installing when the handoff
+/// went through) is never loaded by the new process, which then serves the certificate
+/// it loaded until that expires (its own scheduler finds the new one valid on disk and
+/// does not swap it in).
+#[test]
+fn a_certificate_the_old_process_writes_after_the_handoff_is_served() {
+    let rig = Rig::new();
+    let backend = Backend::new();
+    let mut fake = FakeOld::start(&rig.socket, AfterReady::Eof, ("draining", "committed"));
+    let store = rig.dir.path().join("store");
+    anvil_acme::store::ManagedStore::open(&store).unwrap();
+    let certs = store.join("certs");
+    let ca = common::Ca::new();
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    // Loopback only: nothing answers there, so the account never loads.
+    let acme = format!(
+        "[acme]\nemail = \"ops@example.test\"\nca = \"https://127.0.0.1:9/dir\"\n\
+         staging_ca = \"https://127.0.0.1:9/dir\"\nstore = \"{}\"\nhttp_port = {}\n\
+         tls_port = {}\n\n[tls]\ndefault_cert = \"a\"\n\n",
+        store.display(),
+        free_port(),
+        fake.port
+    );
+    let config = rig.write(
+        "b.toml",
+        &rig.socket,
+        "upgrade_timeout = \"1s\"",
+        &(acme + &site(backend.port) + &listener("web", fake.port, "B", true)),
+    );
+    let mut b = Proc::spawn(upgrade(&config, &rig.socket));
+    b.saw("anvil: listener");
+    fake.handed();
+    b.saw("outcome unknown");
+    assert!(serves(fake.port, &ca, "a.test"));
+    // The old process's ACME, still running, writes a certificate.
+    ca.write_leaf(&certs, "b", &["b.test"]);
+    assert!(!serves(fake.port, &ca, "b.test"), "loaded before the write");
+    fake.gone();
+    b.saw(ALONE);
+    eventually(
+        "the certificate the old process wrote is never served",
+        || serves(fake.port, &ca, "b.test"),
+    );
+    assert!(serves(fake.port, &ca, "a.test"));
+}
+
 /// Regression that fails it: an explicit refusal after `ready` is not taken as one (the
 /// new process keeps serving beside an old one that serves on), or the new process takes
 /// something over first.

@@ -1297,7 +1297,8 @@ pub(crate) fn acme_settings(a: &anvil_config::schema::Acme) -> anvil_acme::AcmeS
 
 /// Loads (or registers) the account in the background, retrying with backoff, then starts
 /// the scheduler and hands it to `control`. With `gate`, nothing starts before it fires,
-/// and nothing at all if it is dropped.
+/// and nothing at all if it is dropped; once it fires, the certificate store is loaded
+/// again first.
 fn start_acme(
     settings: anvil_acme::AcmeSettings,
     store: anvil_acme::store::ManagedStore,
@@ -1310,10 +1311,15 @@ fn start_acme(
         .map_err(|e| io::Error::other(format!("acme: {e}")))?;
     tokio::spawn(async move {
         // Dropped unsent (a handoff that was not committed): ACME never starts here.
-        if let Some(gate) = gate
-            && gate.await.is_err()
-        {
-            return;
+        if let Some(gate) = gate {
+            if gate.await.is_err() {
+                return;
+            }
+            // The old process's ACME can no longer write the store, but may have since it
+            // was loaded here (an order installing through the handoff): load it again, so
+            // what it wrote is served (this scheduler finds it valid and does not order).
+            let reload = reload.clone();
+            let _ = tokio::task::spawn_blocking(move || reload.reload_certs()).await;
         }
         let url = settings.directory_url();
         let mut wait = Duration::from_secs(5);
