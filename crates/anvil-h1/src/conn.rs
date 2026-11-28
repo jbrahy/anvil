@@ -2,8 +2,10 @@
 
 use std::fmt;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anvil_message::Reject;
@@ -11,7 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{HeaderMap, StatusCode};
 use http_body::Body;
 use http_body_util::BodyExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::body::{BodySender, BoxError};
@@ -19,7 +21,9 @@ use crate::chunked::{Chunk, ChunkedDecoder};
 use crate::head::{
     BodyFraming, HeadError, HeadLimits, RequestHead, parse_head, request_line_version,
 };
-use crate::response::{LAST_CHUNK, ResponseFraming, encode_chunk, encode_head};
+use crate::response::{
+    LAST_CHUNK, ResponseFraming, encode_chunk, encode_head, encode_switching_head,
+};
 
 const READ_CHUNK: usize = 16 * 1024;
 /// Lingering close: stop discarding client bytes after this long or this many bytes.
@@ -388,6 +392,24 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         Ok(written)
     }
 
+    /// The 101 head, with `headers` as the switch needs them (see
+    /// `encode_switching_head`). No `Connection: close` is added, closing or not: what
+    /// follows is the new protocol, on `raw`.
+    pub async fn write_switching(&mut self, headers: &HeaderMap) -> Result<(), ConnError> {
+        let mut out = BytesMut::new();
+        encode_switching_head(headers, &mut out);
+        self.write_all(&out).await
+    }
+
+    /// The client stream after a 101: first the bytes already read past the request head,
+    /// then the connection itself. No further request may be read from this connection.
+    pub fn raw(&mut self) -> Raw<'_, IO> {
+        Raw {
+            buf: &mut self.buf,
+            io: &mut self.io,
+        }
+    }
+
     /// An empty-body response with `Content-Length: 0` and `Connection: close`.
     pub async fn write_error(&mut self, status: StatusCode) -> Result<(), ConnError> {
         let mut out = BytesMut::new();
@@ -436,6 +458,46 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
             Ok(r) => Ok(r?),
             Err(_) => Err(ConnError::BodyTimeout),
         }
+    }
+}
+
+/// A connection as a plain byte stream (`H1Conn::raw`).
+pub struct Raw<'a, IO> {
+    buf: &'a mut BytesMut,
+    io: &'a mut IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Raw<'_, IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.buf.is_empty() {
+            return Pin::new(&mut *this.io).poll_read(cx, out);
+        }
+        let n = this.buf.len().min(out.remaining());
+        out.put_slice(&this.buf.split_to(n));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Raw<'_, IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().io).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_shutdown(cx)
     }
 }
 

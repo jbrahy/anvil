@@ -80,6 +80,8 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
+    /// Connections open to the upstream, for `max_connections` (see the connector).
+    live: Arc<AtomicUsize>,
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: Client<UpstreamConnector, ProxyBody>,
@@ -119,7 +121,8 @@ impl Upstreams {
 
     /// Like `from_config`, for a reload: a server that `previous` also has, by upstream
     /// name and address, keeps its admin state and open connection count (shared, so a
-    /// later change reaches both). Others start `Up`.
+    /// later change reaches both). Others start `Up`. An upstream that `previous` also
+    /// has, by name, keeps its count against `max_connections`.
     pub fn replacing(
         upstreams: &BTreeMap<String, Upstream>,
         previous: Option<&Upstreams>,
@@ -162,11 +165,16 @@ impl Upstreams {
                 if let Some(hc) = &u.health {
                     checks.push(spawn_checks(&servers, hc, tls.clone()));
                 }
+                let live = previous
+                    .and_then(|p| p.pools.get(name))
+                    .map(|p| p.live.clone())
+                    .unwrap_or_default();
                 let conn = UpstreamConnector::new(
                     servers.clone(),
                     connect_timeout,
                     u.max_connections
                         .map_or(DEFAULT_MAX_CONNECTIONS, |n| n as usize),
+                    live.clone(),
                     tls,
                 );
                 let client = Client::builder(TokioExecutor::new())
@@ -189,6 +197,7 @@ impl Upstreams {
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
                     servers,
+                    live,
                     next: AtomicUsize::new(0),
                     client,
                 };

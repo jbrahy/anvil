@@ -1239,6 +1239,39 @@ fn drain_cap_is_bounded() {
     }
 }
 
+/// Regression caught: a listener's `upgrade_idle_timeout` is unbounded (or ignored), or
+/// its default is lost.
+#[test]
+fn upgrade_idle_timeout_is_bounded_and_defaults_to_10m() {
+    let listener = |line: &str| {
+        compile(
+            &format!("[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n{line}\n"),
+            &[],
+        )
+    };
+    let secs = std::time::Duration::from_secs;
+    assert_eq!(listener("").unwrap().upgrade_idle_timeout("a"), secs(600));
+    for (good, want) in [("1s", 1), ("90s", 90), ("24h", 86_400)] {
+        let p = listener(&format!("upgrade_idle_timeout = \"{good}\"")).unwrap();
+        assert_eq!(p.upgrade_idle_timeout("a"), secs(want), "{good}");
+    }
+    for bad in ["1ms", "999ms"] {
+        let errors = listener(&format!("upgrade_idle_timeout = \"{bad}\"")).err();
+        let text = format!("{errors:?}");
+        assert!(text.contains("upgrade_idle_timeout"), "{bad}: {text}");
+    }
+    // Refused while the file is read.
+    for bad in ["0s", "25h", "86401s", "never"] {
+        let src = format!(
+            "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\nupgrade_idle_timeout = \"{bad}\"\n"
+        );
+        assert!(
+            parse_str(&src, Path::new("t.toml")).is_err(),
+            "{bad} parsed"
+        );
+    }
+}
+
 #[test]
 fn upgrade_timeout_is_bounded() {
     for good in ["1s", "30s", "10m"] {

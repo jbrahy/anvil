@@ -474,7 +474,7 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
 - The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
 - Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. The original path and query are forwarded upstream.
-- Hop-by-hop headers and fields named by `Connection` are stripped in both directions. Upstream informational responses, including 101 upgrades, are rejected. HTTP trailers are not forwarded.
+- Hop-by-hop headers and fields named by `Connection` are stripped in both directions, except for an [HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) such as WebSocket. Upstream informational responses are rejected, except the 101 that answers such an upgrade. HTTP trailers are not forwarded.
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
 - Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
 - Anvil answers HTTP/1 `Expect: 100-continue`; unsupported or repeated expectations receive 417. HTTP/2 accepts the expectation but does not emit an interim 100 response, so clients must not wait for one.
@@ -502,7 +502,7 @@ Example:
 | `method`, `host`, `path` | Parsed request values; path excludes the query. Fields can be null when parsing failed early. |
 | `status` | Status written to the client, or null if no response was written. |
 | `bytes` | Response body bytes sent. |
-| `outcome` | `proxy`, `redirect`, `respond`, `deny`, or `error`. |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `upgrade`, or `error`. An `upgrade` line has [three more keys](docs/running.md#websocket-and-http1-upgrades). |
 | `upstream` | Selected upstream name or null. |
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling. |
@@ -649,7 +649,7 @@ The design documents describe a broader roadmap. The following are **not impleme
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
 - Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
-- WebSocket or generic HTTP upgrade tunneling.
+- WebSocket over HTTP/2 (extended CONNECT). Upgrades over HTTP/1.1 are passed through.
 - Least-connections, weighted, or hash-based balancing.
 - Sandboxing and privilege dropping. Run Anvil with only the OS privileges it needs.
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).

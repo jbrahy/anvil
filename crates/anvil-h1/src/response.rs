@@ -86,6 +86,22 @@ pub fn encode_head(
     out.put_slice(b"\r\n");
 }
 
+/// Writes the head of a 101: every header in `headers`, `Connection` included, except the
+/// framing fields. The caller sets `Connection` and `Upgrade`.
+pub fn encode_switching_head(headers: &HeaderMap, out: &mut BytesMut) {
+    out.put_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    for (name, value) in headers {
+        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+            continue;
+        }
+        out.put_slice(name.as_str().as_bytes());
+        out.put_slice(b": ");
+        out.put_slice(value.as_bytes());
+        out.put_slice(b"\r\n");
+    }
+    out.put_slice(b"\r\n");
+}
+
 /// Appends one chunk. Empty data writes nothing, since a zero-size chunk would end the body.
 pub fn encode_chunk(data: &[u8], out: &mut BytesMut) {
     if data.is_empty() {

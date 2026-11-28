@@ -4,8 +4,12 @@
 mod connector;
 mod headers;
 mod health;
+pub mod tunnel;
 mod upstream;
 
-pub use headers::{apply_response_ops, check_upstream_response, upstream_request_headers};
+pub use headers::{
+    PendingUpgrade, accept_upgrade, apply_response_ops, check_upstream_response,
+    is_upgrade_request, upstream_request_headers,
+};
 pub use health::AdminState;
 pub use upstream::{BoxError, ProxyBody, ProxyError, ServerStatus, UnknownServer, Upstreams};

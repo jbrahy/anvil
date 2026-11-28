@@ -638,6 +638,9 @@ pub struct Listener {
     pub bind: Vec<String>,
     pub tls: Option<String>,
     pub default_site: Option<String>,
+    /// How long an upgraded connection (a WebSocket) may carry no bytes before it is
+    /// closed; default 10m, 1s to 24h.
+    pub upgrade_idle_timeout: Option<Duration>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     #[serde(default)]

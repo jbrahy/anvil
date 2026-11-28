@@ -613,7 +613,8 @@ the SNI or a header.
 ### max_connections
 
 The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
-to 100000, default 1024. Past it a new connection fails at once with 502
+to 100000, default 1024. A reload keeps the count (by upstream name): connections still open
+from before it, tunnels included, count against the new limit. Past it a new connection fails at once with 502
 (`upstream_limit`) instead of queueing. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
@@ -675,9 +676,9 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   TLS connection keeps the certificate its handshake chose.
 - **Upstream connections during a reload.** The old and new upstream clients coexist
   until the old in-flight requests finish and the old pooled connections close (idle
-  ones after at most 90s). Until then the live connections to one upstream can exceed its
-  `max_connections` by one extra cap for each old snapshot still held by an in-flight
-  body, and the old health checks keep running for as long.
+  ones after at most 90s). They share one count against the upstream's `max_connections`,
+  so until then the old connections leave less room for new ones, and the old health
+  checks keep running for as long.
   A long response (a big download or a slow stream) keeps the old config and its upstream
   client alive until it finishes.
 
@@ -1304,6 +1305,53 @@ match = { rate = { table = "scanners", counter = "http_err_rate", above = 20 } }
 then = [{ tarpit = { status = 429, delay = "10s" } }]
 ```
 
+## WebSocket and HTTP/1 upgrades
+
+An upgrade (WebSocket, or any other protocol over `Upgrade`) is passed through on HTTP/1.1,
+cleartext or TLS. HTTP/2 requests are unchanged: extended CONNECT is not supported.
+
+```toml
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+upgrade_idle_timeout = "10m"   # default 10m, 1s to 24h
+```
+
+A request is an upgrade candidate when all of these hold. Otherwise `Connection` and
+`Upgrade` are stripped, as for any request.
+
+- It is HTTP/1.1 and has no body (no `Content-Length` above 0, not chunked).
+- `Connection` names `upgrade` and nothing besides `keep-alive` and `close`.
+- `Upgrade` lists at least one well-formed protocol, and none of them is `h2c`.
+- No payment is required of it (the [x402 payment gate](#x402-payment-gate) never tunnels).
+
+A candidate is an ordinary request until the upstream answers: rules, rate limits and header
+operations apply, `Connection` and `Upgrade` go upstream as the client sent them, and the
+upstream's `timeout` bounds the wait for the response head. Any answer other than 101 is
+relayed as usual and the connection stays open. A 101 is relayed only when it is HTTP/1.1,
+its `Connection` names `upgrade`, and its `Upgrade` lists only protocols the client listed
+(compared whole, without case); otherwise, and for any 101 to a request that is not a
+candidate, the client gets 502 and the upstream connection is closed. Response header
+operations apply to the 101, except that anvil writes its `Connection` and `Upgrade` itself.
+
+After the 101 the connection is a tunnel: bytes are relayed both ways, unread and unlogged.
+The upstream's `timeout` no longer applies. A tunnel ends when:
+
+- a side closes or fails: the close is passed on, and the other direction has 5 seconds to
+  finish;
+- no byte crosses either way for `upgrade_idle_timeout`, or one side accepts none of what
+  waits for it for that long;
+- a [process drain](#process-drain) (also the one after a binary upgrade) reaches
+  `drain_cap`. A drain, or a reload that retires the listener, does not close it before.
+
+Until it ends it counts against `max_connections`, `max_connections_per_ip`, `conn_cur`, the
+upstream's `max_connections` and its open connections, and its upstream connection is never
+reused. A reload applies a new `upgrade_idle_timeout` to new tunnels only.
+
+The access log writes one line when the tunnel ends, with `outcome` `upgrade`, `status` 101,
+`bytes_client_to_upstream`, `bytes_upstream_to_client` and `tunnel_ms`.
+
 ## Timeouts toward an upstream
 
 An upstream's `timeout` (default 60s) covers DNS resolution, connecting, sending the
@@ -1324,7 +1372,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
-| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit` or `error` (anvil generated an error). |
+| `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
 | `upstream` | Upstream name, or null. |
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort` or `no_server` (every server of the upstream is down, status 503). |
 | `dur_ms` | From the end of the request head to the end of the response. |
@@ -1332,6 +1380,16 @@ frames; when a gap runs out the client connection is closed and the log says
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
+
+An `upgrade` line, written when the tunnel ends, also has these three keys; no other line
+has them. Its `dur_ms` includes the tunnel, `bytes` is 0, and `term` is `ok` (a side
+closed), `timeout` (idle, or cut at the drain's cap), `client_abort` or `upstream_abort`.
+
+| Field | Meaning |
+|---|---|
+| `bytes_client_to_upstream` | Tunnel bytes delivered to the upstream. |
+| `bytes_upstream_to_client` | Tunnel bytes delivered to the client. |
+| `tunnel_ms` | From the 101 to the end of the tunnel. |
 
 Idle keep-alive connections that close without a request are not logged.
 

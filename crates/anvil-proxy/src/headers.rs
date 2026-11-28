@@ -3,11 +3,15 @@
 use crate::upstream::ProxyError;
 use anvil_message::{Reject, ValidRequest, strip_hop_by_hop};
 use anvil_policy::{Decision, EvalState, HeaderOp, RequestFacts, ResponseOp};
-use http::header::{CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 use hyper::body::Incoming;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Builds the header map sent upstream.
 ///
@@ -15,12 +19,15 @@ use std::net::IpAddr;
 /// backends fold into `-`), strips hop-by-hop fields, drops the client's
 /// framing headers (hyper derives framing from the body), replaces
 /// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded`, sets Host
-/// from the validated request, then applies the decision's request ops.
+/// from the validated request, then applies the decision's request ops. With `upgrade`
+/// (an upgrade candidate, see `is_upgrade_request`) the client's `Connection` and
+/// `Upgrade` are kept as sent.
 pub fn upstream_request_headers(
     client: &HeaderMap,
     valid: &ValidRequest,
     decision: &Decision,
     scheme: &'static str,
+    upgrade: bool,
 ) -> Result<HeaderMap, Reject> {
     let mut h = HeaderMap::with_capacity(client.len() + 3);
     for (name, value) in client {
@@ -29,6 +36,13 @@ pub fn upstream_request_headers(
         }
     }
     strip_hop_by_hop(&mut h);
+    if upgrade {
+        for name in [CONNECTION, UPGRADE] {
+            for value in client.get_all(&name) {
+                h.append(name.clone(), value.clone());
+            }
+        }
+    }
     h.remove(CONTENT_LENGTH);
     h.remove(TRANSFER_ENCODING);
     h.remove(http::header::FORWARDED);
@@ -131,6 +145,112 @@ pub fn apply_response_ops(
     }
 }
 
+/// The comma-separated members of every `name` field, trimmed, empty ones left out.
+fn members<'a>(headers: &'a HeaderMap, name: &HeaderName) -> impl Iterator<Item = &'a [u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|m| !m.is_empty())
+}
+
+/// An `Upgrade` member: `name` or `name/version`, both tokens.
+fn is_protocol(member: &[u8]) -> bool {
+    let mut parts = member.split(|&b| b == b'/');
+    let token = |p: &[u8]| HeaderName::from_bytes(p).is_ok();
+    parts.next().is_some_and(token) && parts.next().is_none_or(token) && parts.next().is_none()
+}
+
+/// Whether the headers ask for an upgrade anvil passes through: `Connection` names the
+/// `upgrade` token and nothing besides `keep-alive` and `close`, and `Upgrade` lists at
+/// least one protocol, all well formed and none of them `h2c` (an HTTP/2 connection to
+/// the upstream that no rule would see). Tokens compare without case. The caller adds
+/// what the headers do not say: HTTP/1.1, no request body, not payment-gated.
+pub fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    let mut upgrade = false;
+    for token in members(headers, &CONNECTION) {
+        if token.eq_ignore_ascii_case(b"upgrade") {
+            upgrade = true;
+        } else if !token.eq_ignore_ascii_case(b"keep-alive")
+            && !token.eq_ignore_ascii_case(b"close")
+        {
+            return false;
+        }
+    }
+    let mut protocols = members(headers, &UPGRADE).peekable();
+    upgrade
+        && protocols.peek().is_some()
+        && protocols.all(|p| {
+            let name = p.split(|&b| b == b'/').next().unwrap_or(p);
+            is_protocol(p) && !name.eq_ignore_ascii_case(b"h2c")
+        })
+}
+
+/// Whether a 101 answers the upgrade `asked` (the client's headers) asked for: HTTP/1.1,
+/// `Connection` naming `upgrade`, and `Upgrade` listing only protocols the client listed
+/// (compared whole, version included, without case).
+fn switches_as_asked(version: Version, answer: &HeaderMap, asked: &HeaderMap) -> bool {
+    let mut protocols = members(answer, &UPGRADE).peekable();
+    version == Version::HTTP_11
+        && members(answer, &CONNECTION).any(|t| t.eq_ignore_ascii_case(b"upgrade"))
+        && protocols.peek().is_some()
+        && protocols.all(|p| members(asked, &UPGRADE).any(|a| a.eq_ignore_ascii_case(p)))
+}
+
+/// The upstream connection of a 101, once hyper hands it over. Dropping it closes the
+/// connection.
+pub struct PendingUpgrade {
+    on: OnUpgrade,
+    /// The upstream's `Upgrade` values, as it sent them.
+    protocols: Vec<HeaderValue>,
+}
+
+/// How long hyper may take to hand over a connection after its 101.
+const HANDOVER_WAIT: Duration = Duration::from_secs(5);
+
+impl PendingUpgrade {
+    /// Replaces whatever `headers` say about the switch with `Connection: upgrade` and
+    /// the upstream's `Upgrade`, and removes any framing field: no response op can drop,
+    /// forge or add to them.
+    pub fn set_switch_headers(&self, headers: &mut HeaderMap) {
+        strip_hop_by_hop(headers);
+        headers.remove(CONTENT_LENGTH);
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        for p in &self.protocols {
+            headers.append(UPGRADE, p.clone());
+        }
+    }
+
+    /// The raw upstream stream, starting with whatever it sent after the 101 head. It
+    /// holds the connection's `max_connections` slot and open count until dropped, and
+    /// never returns to the pool.
+    pub async fn io(self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send, ProxyError> {
+        match tokio::time::timeout(HANDOVER_WAIT, self.on).await {
+            Ok(Ok(upgraded)) => Ok(TokioIo::new(upgraded)),
+            _ => Err(ProxyError::Protocol),
+        }
+    }
+}
+
+/// Takes the connection of a 101 that answers the upgrade `asked` for, stripping
+/// hop-by-hop fields from the response. Any other 101 is a protocol error; the caller
+/// drops the response, which closes the upstream connection.
+pub fn accept_upgrade(
+    resp: &mut http::Response<Incoming>,
+    asked: &HeaderMap,
+) -> Result<PendingUpgrade, ProxyError> {
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS
+        || !switches_as_asked(resp.version(), resp.headers(), asked)
+    {
+        return Err(ProxyError::Protocol);
+    }
+    let protocols = resp.headers().get_all(UPGRADE).iter().cloned().collect();
+    let on = hyper::upgrade::on(&mut *resp);
+    strip_hop_by_hop(resp.headers_mut());
+    Ok(PendingUpgrade { on, protocols })
+}
+
 /// Rejects any 1xx response (including 101) and strips hop-by-hop fields.
 pub fn check_upstream_response(resp: &mut http::Response<Incoming>) -> Result<(), ProxyError> {
     if resp.status().is_informational() {
@@ -189,7 +309,8 @@ mod tests {
             ("x-forwarded-for", "1.2.3.4"),
             ("x-forwarded-proto", "https"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         let xff: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
         assert_eq!(xff, vec!["203.0.113.9"]);
         assert_eq!(
@@ -201,7 +322,8 @@ mod tests {
     #[test]
     fn forwarded_header_removed() {
         let c = hm(&[("forwarded", "for=1.2.3.4")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         assert!(h.get("forwarded").is_none());
     }
 
@@ -215,7 +337,8 @@ mod tests {
             ("upgrade", "websocket"),
             ("x-keep", "yes"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         for n in ["connection", "x-secret", "keep-alive", "te", "upgrade"] {
             assert!(h.get(n).is_none(), "{n}");
         }
@@ -225,14 +348,16 @@ mod tests {
     #[test]
     fn connection_naming_host_keeps_host() {
         let c = hm(&[("host", "a.test"), ("connection", "host")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         assert_eq!(h["host"], "a.test");
     }
 
     #[test]
     fn underscore_header_names_dropped() {
         let c = hm(&[("x_forwarded_for", "6.6.6.6"), ("x-ok", "1")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         assert!(h.get("x_forwarded_for").is_none());
         assert_eq!(h["x-ok"], "1");
     }
@@ -240,7 +365,8 @@ mod tests {
     #[test]
     fn client_framing_headers_removed() {
         let c = hm(&[("content-length", "0005"), ("transfer-encoding", "chunked")]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         assert!(h.get("content-length").is_none());
         assert!(h.get("transfer-encoding").is_none());
     }
@@ -255,7 +381,8 @@ mod tests {
             ("true-client-ip", "6.6.6.6"),
             ("cf-connecting-ip", "6.6.6.6"),
         ]);
-        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http").unwrap();
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
         assert_eq!(
             h.get_all("x-real-ip").iter().collect::<Vec<_>>(),
             vec!["203.0.113.9"]
@@ -274,8 +401,8 @@ mod tests {
     #[test]
     fn del_host_op_keeps_client_host() {
         let ops = vec![HeaderOp::Del(HeaderName::from_static("host"))];
-        let h =
-            upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http").unwrap();
+        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http", false)
+            .unwrap();
         assert_eq!(h["host"], "a.test");
     }
 
@@ -285,8 +412,8 @@ mod tests {
             HeaderName::from_static("host"),
             Template::parse("backend.internal").unwrap(),
         )];
-        let h =
-            upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http").unwrap();
+        let h = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http", false)
+            .unwrap();
         assert_eq!(h["host"], "backend.internal");
     }
 
@@ -298,6 +425,7 @@ mod tests {
             &valid("a.test"),
             &decision(ops),
             "http",
+            false,
         )
         .unwrap();
         assert!(h.get("x-drop").is_none());
@@ -309,7 +437,7 @@ mod tests {
             HeaderName::from_static("x-bad"),
             Template::parse("a\u{1}b").unwrap(),
         )];
-        let r = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http")
+        let r = upstream_request_headers(&hm(&[]), &valid("a.test"), &decision(ops), "http", false)
             .unwrap_err();
         assert_eq!(r.status, http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(r.reason, "request header render");

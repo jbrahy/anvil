@@ -155,6 +155,8 @@ pub(crate) struct CompiledListener {
     /// Ports of the valid `bind` addresses.
     pub(crate) ports: Vec<u16>,
     pub(crate) default_site: Option<String>,
+    /// How long an upgraded connection may carry no bytes.
+    pub(crate) upgrade_idle: std::time::Duration,
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) response: Vec<ResponseOp>,
 }
@@ -239,6 +241,14 @@ impl Policy {
     /// True when the config declares a listener with this name.
     pub fn has_listener(&self, name: &str) -> bool {
         self.listeners.contains_key(name)
+    }
+
+    /// How long an upgraded connection of listener `name` may carry no bytes (zero for a
+    /// listener the config does not declare, which serves no request).
+    pub fn upgrade_idle_timeout(&self, name: &str) -> std::time::Duration {
+        self.listeners
+            .get(name)
+            .map_or_else(Default::default, |l| l.upgrade_idle)
     }
 
     /// The compiled `[stick_tables]`.

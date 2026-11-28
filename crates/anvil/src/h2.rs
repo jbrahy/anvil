@@ -602,7 +602,7 @@ async fn proxy(
         )
     };
     // Header rewrite errors come from here; `send_upstream` itself only fails as a proxy.
-    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https") {
+    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https", false) {
         Ok(r) => r,
         Err(e) => {
             log.fail(e.term());

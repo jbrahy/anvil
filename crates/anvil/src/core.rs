@@ -8,7 +8,8 @@ use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
-    ProxyBody, ProxyError, apply_response_ops, check_upstream_response, upstream_request_headers,
+    PendingUpgrade, ProxyBody, ProxyError, accept_upgrade, apply_response_ops,
+    check_upstream_response, is_upgrade_request, upstream_request_headers,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -397,18 +398,26 @@ pub(crate) struct UpstreamReq<'a> {
     facts: &'a RequestFacts<'a>,
     /// The request's validated Host: the upstream TLS SNI when `sni = "host"`.
     host: Host,
+    /// An upgrade candidate: `Connection` and `Upgrade` go upstream and a matching 101
+    /// is accepted.
+    upgrade: bool,
 }
 
 impl<'a> UpstreamReq<'a> {
     /// Rewrites the client headers (`scheme` is the client-facing `http` or `https`) and
-    /// builds the target. Fails before anything is sent.
+    /// builds the target. Fails before anything is sent. `upgradable` says the request
+    /// could carry a tunnel (HTTP/1.1 with no body); it is an upgrade candidate when its
+    /// headers also ask for one and no payment is required of it.
     pub(crate) fn new(
         valid: &ValidRequest,
         facts: &'a RequestFacts<'a>,
         decision: &'a Decision,
         scheme: &'static str,
+        upgradable: bool,
     ) -> Result<Self, UpstreamError> {
-        let mut headers = upstream_request_headers(facts.headers, valid, decision, scheme)
+        // A payment is settled against a response; a tunnel has none.
+        let upgrade = upgradable && decision.payment.is_none() && is_upgrade_request(facts.headers);
+        let mut headers = upstream_request_headers(facts.headers, valid, decision, scheme, upgrade)
             .map_err(|r| UpstreamError::Reject(r.status, Term::BadRequest))?;
         // anvil answers `Expect` itself, so the upstream never sees it.
         headers.remove(EXPECT);
@@ -430,6 +439,7 @@ impl<'a> UpstreamReq<'a> {
             decision,
             facts,
             host: valid.host.clone(),
+            upgrade,
         })
     }
 }
@@ -461,6 +471,9 @@ pub(crate) struct UpstreamResp {
     pub body: FrameGap,
     pub content_length: Option<u64>,
     pub progress: Arc<Progress>,
+    /// Set for a 101 that answers an upgrade candidate: `headers` are then the 101
+    /// head's, and the body is empty.
+    pub upgrade: Option<PendingUpgrade>,
 }
 
 /// Sends the request upstream and prepares the answer for the client. The response body
@@ -478,6 +491,7 @@ pub(crate) async fn send_upstream(
         decision,
         facts,
         host,
+        upgrade,
     } = req;
     let mut request = Request::new(body);
     *request.method_mut() = method.clone();
@@ -488,11 +502,19 @@ pub(crate) async fn send_upstream(
         .send(upstream, &host, request)
         .await
         .map_err(UpstreamError::Proxy)?;
-    check_upstream_response(&mut resp).map_err(UpstreamError::Proxy)?;
+    // An error drops the response, and with it the connection of a 101 nobody asked for.
+    let upgrade = if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        Some(accept_upgrade(&mut resp, facts.headers).map_err(UpstreamError::Proxy)?)
+    } else {
+        check_upstream_response(&mut resp).map_err(UpstreamError::Proxy)?;
+        None
+    };
     let (parts, incoming) = resp.into_parts();
     let status = parts.status;
     let mut headers = parts.headers;
-    let content_length = if status == StatusCode::NO_CONTENT {
+    let content_length = if upgrade.is_some() {
+        None
+    } else if status == StatusCode::NO_CONTENT {
         // RFC 9110 8.6: no Content-Length on a 204.
         headers.remove(CONTENT_LENGTH);
         None
@@ -510,6 +532,10 @@ pub(crate) async fn send_upstream(
         facts,
         decision.client_ip,
     );
+    // After the ops, so none of them changes the switch itself.
+    if let Some(up) = &upgrade {
+        up.set_switch_headers(&mut headers);
+    }
     let gap = rt
         .body_gap
         .get(upstream)
@@ -528,6 +554,7 @@ pub(crate) async fn send_upstream(
         body,
         content_length,
         progress,
+        upgrade,
     })
 }
 
@@ -608,6 +635,59 @@ mod tests {
     use super::*;
     use anvil_policy::{Host, NormalizedPath, Template};
     use http::HeaderName;
+
+    /// Regression caught: a payment-gated request is tunneled (the payment is settled
+    /// against a response status, which a tunnel never gives), or a request that cannot
+    /// carry a tunnel keeps its upgrade headers.
+    #[test]
+    fn paid_and_unupgradable_requests_are_no_upgrade_candidates() {
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("connection", HeaderValue::from_static("upgrade"));
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        let valid = ValidRequest {
+            host: host.clone(),
+            host_header: HeaderValue::from_static("a.test"),
+            path: path.clone(),
+            query: None,
+        };
+        let mut decision = Decision {
+            outcome: Outcome::Proxy {
+                site: "s".into(),
+                upstream: "u".into(),
+            },
+            payment: None,
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops: vec![],
+            response_ops: vec![],
+            tracks: vec![],
+            limited: None,
+        };
+        let check = |decision: &Decision, upgradable: bool, want: bool| {
+            let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
+                panic!("the request builds");
+            };
+            assert_eq!(req.upgrade, want);
+            assert_eq!(req.headers.contains_key("upgrade"), want);
+            assert_eq!(req.headers.contains_key("connection"), want);
+        };
+        check(&decision, true, true);
+        check(&decision, false, false);
+        decision.payment = Some(anvil_policy::Payment {
+            amount_atomic: 1,
+            price: "0.000001".into(),
+        });
+        check(&decision, true, false);
+    }
 
     #[test]
     fn error_parts_applies_only_always_ops() {

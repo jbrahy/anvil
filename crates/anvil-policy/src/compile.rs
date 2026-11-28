@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+/// A listener's `upgrade_idle_timeout` when the config sets none.
+const DEFAULT_UPGRADE_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Host to site-name map. Values are site names.
 #[derive(Debug, Clone, Default)]
 pub struct HostMap {
@@ -1311,7 +1314,16 @@ impl Policy {
             {
                 c.err(&owner, format!("unknown default_site {d:?}"));
             }
+            // The duration type already refuses zero and over 24h.
+            let upgrade_idle = l.upgrade_idle_timeout.map_or(DEFAULT_UPGRADE_IDLE, |d| d.0);
+            if upgrade_idle < std::time::Duration::from_secs(1) {
+                c.err(
+                    &owner,
+                    "upgrade_idle_timeout must be from 1s to 24h".to_string(),
+                );
+            }
             let compiled = CompiledListener {
+                upgrade_idle,
                 tls_auto: l.tls.as_deref() == Some("auto"),
                 ports: l
                     .bind

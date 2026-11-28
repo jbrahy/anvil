@@ -360,6 +360,15 @@ impl Backend {
                             }
                             "/slow" => std::thread::sleep(Duration::from_millis(600)),
                             "/never" => std::thread::sleep(Duration::from_secs(120)),
+                            // Switches protocols and echoes.
+                            "/ws" => {
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 101 Switching Protocols\r\n\
+                                      Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                                );
+                                let _ = std::io::copy(&mut &s, &mut &s);
+                                return;
+                            }
                             _ => {}
                         }
                         let out = format!(
@@ -1058,4 +1067,93 @@ async fn drain_before_serve_accepts_nothing() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!serving.is_finished());
+}
+
+// Upgraded connections (tunnels).
+
+/// A tunnel through the listener on `port`.
+fn tunnel(port: u16) -> TcpStream {
+    let mut s = connect(port);
+    s.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: x.test\r\nConnection: Upgrade\r\n\
+          Upgrade: websocket\r\n\r\n",
+    )
+    .unwrap();
+    let (head, _) = read_response(&mut s);
+    assert_eq!(status(&head), 101, "{head}");
+    assert!(!says_close(&head), "{head}");
+    s
+}
+
+fn echo(s: &mut TcpStream) {
+    s.write_all(b"ping").unwrap();
+    let mut back = [0u8; 4];
+    s.read_exact(&mut back).expect("the tunnel was closed");
+    assert_eq!(&back, b"ping");
+}
+
+/// Regression that fails it: a drain closes a tunnel as if it were idle between requests,
+/// the cap does not cut it (shutdown waits for the tunnel), the cut tunnel's log line is
+/// lost, or the upstream's open connection is not counted while the tunnel runs.
+#[test]
+fn tunnel_runs_through_a_drain_and_is_cut_at_the_cap() {
+    let a = Backend::new("a");
+    let p = free_port();
+    let mut anvil = Anvil::start(
+        "drain_cap = \"2s\"",
+        &(pool(&[a.port], "") + &listener("p", p, false)),
+        1,
+    );
+    let mut s = tunnel(p);
+    echo(&mut s);
+    assert_eq!(anvil.server("pool", a.port)["open_connections"], 1);
+
+    let since = Instant::now();
+    anvil.signal("-TERM");
+    eventually("the listener stays open", || {
+        TcpStream::connect(addr(p)).is_err()
+    });
+    // Quiet for a while, then still relaying.
+    std::thread::sleep(Duration::from_millis(800));
+    echo(&mut s);
+    assert!(rest_of(&mut s).is_empty());
+    assert!(
+        since.elapsed() >= Duration::from_millis(1900),
+        "cut before the cap"
+    );
+    let line = anvil.log_line("/ws");
+    assert_eq!(line["outcome"], "upgrade", "{line}");
+    assert_eq!(line["status"], 101, "{line}");
+    assert_eq!(line["term"], "timeout", "{line}");
+    assert_eq!(line["bytes_client_to_upstream"], 8, "{line}");
+    assert_eq!(line["bytes_upstream_to_client"], 8, "{line}");
+    assert!(line["tunnel_ms"].as_u64().unwrap() >= 1900, "{line}");
+    assert!(anvil.exit().success());
+    assert!(since.elapsed() < PROMPT, "shutdown waited past the cap");
+}
+
+/// Regression that fails it: a reload that retires the listener cuts its tunnels (at once,
+/// or after `drain_cap`, which is for the process drain only).
+#[test]
+fn tunnel_outlives_the_retirement_of_its_listener() {
+    let a = Backend::new("a");
+    let (p, q) = (free_port(), free_port());
+    let anvil = Anvil::start(
+        "drain_cap = \"1s\"",
+        &(pool(&[a.port], "") + &listener("p", p, false)),
+        1,
+    );
+    let mut s = tunnel(p);
+    let r = anvil.reload(&(pool(&[a.port], "") + &listener("q", q, false)));
+    assert_eq!(r["ok"], true, "{r}");
+    eventually("the retired listener stays open", || {
+        TcpStream::connect(addr(p)).is_err()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    echo(&mut s);
+    assert_eq!(anvil.server("pool", a.port)["open_connections"], 1);
+    drop(s);
+    eventually("the upstream connection stays open", || {
+        anvil.server("pool", a.port)["open_connections"] == 0
+    });
 }

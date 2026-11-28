@@ -19,11 +19,11 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
@@ -40,9 +40,11 @@ pub(crate) enum Sni {
 pub(crate) struct UpstreamConnector {
     servers: Arc<[Arc<ServerState>]>,
     connect_timeout: Duration,
-    /// One permit per live connection, so client-chosen pool keys cannot pile up
-    /// connections without bound.
-    permits: Arc<Semaphore>,
+    /// Live connections to the upstream, capped at `max_connections` so client-chosen
+    /// pool keys cannot pile up connections without bound. Shared with the connectors a
+    /// reload builds for the same upstream: a connection opened before it still counts.
+    live: Arc<AtomicUsize>,
+    max_connections: usize,
     /// `None` is cleartext.
     tls: Option<(TlsConnector, Sni)>,
 }
@@ -52,12 +54,14 @@ impl UpstreamConnector {
         servers: Vec<Arc<ServerState>>,
         connect_timeout: Duration,
         max_connections: usize,
+        live: Arc<AtomicUsize>,
         tls: Option<(TlsConnector, Sni)>,
     ) -> Self {
         Self {
             servers: servers.into(),
             connect_timeout,
-            permits: Arc::new(Semaphore::new(max_connections)),
+            live,
+            max_connections,
             tls,
         }
     }
@@ -115,13 +119,9 @@ impl Service<Uri> for UpstreamConnector {
             // A server that went down after `send` chose it: answer at once, without
             // dialing or taking a permit.
             let server = this.server_for(&uri)?;
-            // Held by the returned `Conn`, so it is released when hyper drops the
-            // connection. Never waits: a full upstream is a fast 502.
-            let permit = this
-                .permits
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| ProxyError::Limit)?;
+            // Held by the returned `Conn`, so it is released when the connection is
+            // dropped. Never waits: a full upstream is a fast 502.
+            let permit = Permit::take(&this.live, this.max_connections).ok_or(ProxyError::Limit)?;
             let name = match &this.tls {
                 None => None,
                 Some((_, Sni::Fixed(n))) => Some(n.clone()),
@@ -212,11 +212,31 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// One of the upstream's `max_connections`, given back when dropped.
+struct Permit(Arc<AtomicUsize>);
+
+impl Permit {
+    /// `None` when `max` are taken (or more, after a reload lowered it).
+    fn take(live: &Arc<AtomicUsize>, max: usize) -> Option<Permit> {
+        live.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then(|| n + 1)
+        })
+        .ok()
+        .map(|_| Permit(live.clone()))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The permit and the server's open count are held for the life of the connection and
 /// released when it drops.
 pub(crate) struct Conn(
     TokioIo<Stream>,
-    #[allow(dead_code)] OwnedSemaphorePermit,
+    #[allow(dead_code)] Permit,
     #[allow(dead_code)] Open,
 );
 
@@ -293,7 +313,7 @@ mod tests {
     }
 
     fn connector(servers: Vec<Arc<ServerState>>) -> UpstreamConnector {
-        UpstreamConnector::new(servers, Duration::from_secs(1), 10, None)
+        UpstreamConnector::new(servers, Duration::from_secs(1), 10, Arc::default(), None)
     }
 
     /// Regression caught: the connector picks a server itself (or follows a stale choice

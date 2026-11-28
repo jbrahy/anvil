@@ -325,6 +325,8 @@ pub(crate) enum OutcomeKind {
     Acme,
     /// A `tarpit` action's answer.
     Tarpit,
+    /// A 101 from the upstream, then the tunnel: logged when the tunnel ends.
+    Upgrade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -399,6 +401,14 @@ pub(crate) struct Entry<'a> {
     /// `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null
     /// otherwise. Names only: never a key.
     pub limited: Option<String>,
+    /// The three keys of an `upgrade` line (absent on every other): the bytes delivered
+    /// each way through the tunnel, and how long it ran. Counts only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_client_to_upstream: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_upstream_to_client: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_ms: Option<u64>,
 }
 
 impl<'a> Entry<'a> {
@@ -422,6 +432,9 @@ impl<'a> Entry<'a> {
             x402: None,
             payer: None,
             limited: None,
+            bytes_client_to_upstream: None,
+            bytes_upstream_to_client: None,
+            tunnel_ms: None,
         }
     }
 }

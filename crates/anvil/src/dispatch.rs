@@ -4,7 +4,7 @@ use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
     ConnGroup, ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
-    host_covered, local_parts, log_entry, send_upstream, tarpit_delay,
+    host_covered, local_parts, log_entry, proxy_term, send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -14,9 +14,10 @@ use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
 use anvil_policy::{Decision, Outcome, RequestFacts};
-use anvil_proxy::ProxyBody;
+use anvil_proxy::tunnel::{self, Meter, TunnelEnd};
+use anvil_proxy::{PendingUpgrade, ProxyBody};
 use bytes::Bytes;
-use http::{StatusCode, Version};
+use http::{HeaderMap, StatusCode, Version};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
@@ -24,7 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// The scheme the client used and, on TLS, the DNS names of the certificate chosen at the
@@ -252,7 +253,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         paid: paid.as_ref(),
         force_close: held,
     };
-    let close = match &decision.outcome {
+    let after = match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             proxy(
                 &rt,
@@ -264,11 +265,110 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             )
             .await
         }
-        _ => local(&rt, req, &mut entry).await,
+        _ => After::Answered(local(&rt, req, &mut entry).await),
+    };
+    let close = match after {
+        After::Answered(close) => close,
+        After::Switch(switch) => {
+            let idle = rt.policy.upgrade_idle_timeout(listener);
+            // A tunnel may run for hours: it holds no snapshot (a reloaded-away one would
+            // keep checking its upstreams' health).
+            drop(rt);
+            match switch.pending.io().await {
+                Ok(upstream) => {
+                    // A 101 counts as no error: the tunnel owes the tables nothing.
+                    applied.answered(StatusCode::SWITCHING_PROTOCOLS.as_u16());
+                    let headers = &switch.headers;
+                    relay(shared, conn, headers, upstream, idle, entry, start).await;
+                    return true;
+                }
+                Err(e) => {
+                    fail(&mut entry, proxy_term(e));
+                    error_response(conn, e.status(), &decision, &facts, &mut entry).await
+                }
+            }
+        }
     };
     answered(&mut applied, &entry);
     shared.log.record(entry, start);
     close
+}
+
+/// What is left to do once a request's exchange is over.
+enum After {
+    /// The answer is written (or never will be); true when the connection must close.
+    Answered(bool),
+    /// The upstream switched protocols: relay the 101, then run the tunnel.
+    Switch(Box<Switch>),
+}
+
+struct Switch {
+    headers: HeaderMap,
+    pending: PendingUpgrade,
+}
+
+/// Writes the log line of a tunnel when dropped: when the tunnel ends, or when a drain
+/// whose cap passed drops the connection with the tunnel in it.
+struct TunnelLog<'a> {
+    shared: &'a Shared,
+    entry: Option<Entry<'a>>,
+    meter: Meter,
+    start: Instant,
+    began: Instant,
+}
+
+impl Drop for TunnelLog<'_> {
+    fn drop(&mut self) {
+        let Some(mut entry) = self.entry.take() else {
+            return;
+        };
+        entry.bytes_client_to_upstream = Some(self.meter.client_to_upstream());
+        entry.bytes_upstream_to_client = Some(self.meter.upstream_to_client());
+        entry.tunnel_ms = Some(millis(self.began.elapsed()));
+        self.shared.log.record(entry, self.start);
+    }
+}
+
+/// Relays the 101 and then bytes both ways until the tunnel ends, and logs the request.
+/// The connection closes afterwards. Everything the connection holds (its slots, its
+/// `conn_cur` keys, its place in a drain) it holds until this returns.
+async fn relay<'a, IO, U>(
+    shared: &'a Shared,
+    conn: &mut H1Conn<IO>,
+    headers: &HeaderMap,
+    upstream: U,
+    idle: Duration,
+    mut entry: Entry<'a>,
+    start: Instant,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite,
+{
+    if conn.write_switching(headers).await.is_err() {
+        entry.term = Term::ClientAbort;
+        shared.log.record(entry, start);
+        return;
+    }
+    entry.outcome = OutcomeKind::Upgrade;
+    entry.status = Some(StatusCode::SWITCHING_PROTOCOLS.as_u16());
+    // What the line says if the tunnel is dropped before it ends: the drain's cap passed.
+    entry.term = Term::Timeout;
+    let mut log = TunnelLog {
+        shared,
+        entry: Some(entry),
+        meter: Meter::default(),
+        start,
+        began: Instant::now(),
+    };
+    let stats = tunnel::run(conn.raw(), upstream, idle, &log.meter).await;
+    if let Some(entry) = &mut log.entry {
+        entry.term = match stats.end {
+            TunnelEnd::Closed => Term::Ok,
+            TunnelEnd::Idle => Term::Timeout,
+            TunnelEnd::ClientError => Term::ClientAbort,
+            TunnelEnd::UpstreamError => Term::UpstreamAbort,
+        };
+    }
 }
 
 /// Error accounting for an answer written whole (a local answer, or a proxied one whose
@@ -440,7 +540,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     scheme: &'static str,
     entry: &mut Entry<'_>,
     applied: &mut Applied,
-) -> bool {
+) -> After {
     let Req {
         conn,
         head,
@@ -449,11 +549,17 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         paid,
         ..
     } = req;
-    let upstream_req = match UpstreamReq::new(&head.valid, facts, decision, scheme) {
+    let upstream_req = match UpstreamReq::new(
+        &head.valid,
+        facts,
+        decision,
+        scheme,
+        head.version == Version::HTTP_11 && !unread_body(head),
+    ) {
         Ok(r) => r,
         Err(e) => {
             fail(entry, e.term());
-            return error_response(conn, e.status(), decision, facts, entry).await;
+            return After::Answered(error_response(conn, e.status(), decision, facts, entry).await);
         }
     };
     let (tx, rx) = body_channel();
@@ -468,7 +574,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
 
     if head.expect_continue && conn.write_continue().await.is_err() {
         fail(entry, Term::ClientAbort);
-        return true;
+        return After::Answered(true);
     }
 
     // The body pump and the upstream exchange run together in this task. Whichever side
@@ -513,23 +619,31 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             // The client side failed first. Answer a Reject (400/413); otherwise close.
             if let Some(Err(ConnError::Reject(r))) = pump {
                 fail(entry, Term::BadRequest);
-                return error_response(conn, r.status, decision, facts, entry).await;
+                return After::Answered(
+                    error_response(conn, r.status, decision, facts, entry).await,
+                );
             }
             if let Some(Err(ConnError::BodyTooSlow)) = pump {
                 fail(entry, Term::Timeout);
-                return error_response(conn, StatusCode::REQUEST_TIMEOUT, decision, facts, entry)
-                    .await;
+                let status = StatusCode::REQUEST_TIMEOUT;
+                return After::Answered(error_response(conn, status, decision, facts, entry).await);
             }
             fail(entry, Term::ClientAbort);
-            return true;
+            return After::Answered(true);
         }
         Some(Err(e)) => {
             fail(entry, e.term());
-            return error_response(conn, e.status(), decision, facts, entry).await;
+            return After::Answered(error_response(conn, e.status(), decision, facts, entry).await);
         }
         Some(Ok(resp)) => resp,
     };
     let mut resp = resp;
+    if let Some(pending) = resp.upgrade.take() {
+        return After::Switch(Box::new(Switch {
+            headers: resp.headers,
+            pending,
+        }));
+    }
     if let Some(v) = paid {
         payment::strip_upstream(&mut resp.headers);
         let settled = payment::settle(rt, v, resp.status, decision, facts).await;
@@ -545,7 +659,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 let close = !head.keep_alive || !body_complete;
                 let close = send_parts(conn, head, parts, close, entry).await;
                 drop(tx);
-                return close;
+                return After::Answered(close);
             }
             Settled::Skipped => {}
         }
@@ -573,7 +687,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         Ok(n) => {
             entry.status = Some(status.as_u16());
             entry.bytes = n;
-            close
+            After::Answered(close)
         }
         Err(e) => {
             // `write_response` polls the body only after the head was written.
@@ -585,7 +699,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 ConnError::UpstreamBody => Term::UpstreamAbort,
                 _ => Term::ClientAbort,
             };
-            true
+            After::Answered(true)
         }
     }
 }
