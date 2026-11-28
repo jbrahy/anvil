@@ -105,7 +105,7 @@ trait Platform {
     fn covers_all_threads(&self, capability: SandboxCapability) -> bool;
     /// Confines the process with Landlock ABI `abi` (2 or later); the partial-support note.
     fn landlock(&self, envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String>;
-    /// Installs the seccomp filters (clone3 ENOSYS, then the allowlist).
+    /// Installs the seccomp filters (the one answering ENOSYS, then the allowlist).
     fn seccomp(&self) -> Result<seccomp::Installed, String>;
 }
 
@@ -210,6 +210,44 @@ impl Platform for Detected {
 
     fn seccomp(&self) -> Result<seccomp::Installed, String> {
         Host.seccomp()
+    }
+}
+
+/// What [`apply_with`] would report for `mode` on a host with `support`, **applying
+/// nothing**: no ruleset, no filter, no `no_new_privs`, no thread requirement. For showing
+/// an operator what a start would do. The decisions (what is skipped and why, what is
+/// partial or unverified, a blocked seccomp failing enforce) are the ones [`apply_with`]
+/// makes; a rule or filter the kernel would refuse cannot be foreseen.
+pub fn preview(
+    envelope: &SandboxEnvelope,
+    mode: SandboxMode,
+    support: SandboxSupport,
+) -> Result<SandboxReport, SandboxError> {
+    apply_on(&DryRun(support), envelope, mode)
+}
+
+/// A host on which every mechanism `support` offers succeeds and nothing happens.
+struct DryRun(SandboxSupport);
+
+impl Platform for DryRun {
+    fn support(&self) -> SandboxSupport {
+        self.0
+    }
+
+    fn thread_count(&self) -> std::io::Result<usize> {
+        Ok(1)
+    }
+
+    fn covers_all_threads(&self, _capability: SandboxCapability) -> bool {
+        false
+    }
+
+    fn landlock(&self, _envelope: &SandboxEnvelope, abi: u8) -> Result<Option<String>, String> {
+        Ok(landlock::partial_note(abi))
+    }
+
+    fn seccomp(&self) -> Result<seccomp::Installed, String> {
+        seccomp::planned()
     }
 }
 
@@ -398,6 +436,43 @@ mod tests {
 
     fn skipped(report: &SandboxReport) -> Vec<SandboxCapability> {
         report.skipped.iter().map(|(c, _)| *c).collect()
+    }
+
+    /// Regression: the preview deciding differently from a start (a skip, a partial note
+    /// or a blocked seccomp it does not report).
+    #[test]
+    fn preview_decides_as_apply_does() {
+        let blocked = SandboxSupport {
+            landlock_abi: Some(3),
+            seccomp: SeccompSupport::Blocked { errno: 1 },
+        };
+        let refused = SandboxSupport {
+            landlock_abi: Some(1),
+            seccomp: SeccompSupport::Refused { errno: 22 },
+        };
+        let old = SandboxSupport {
+            landlock_abi: Some(3),
+            seccomp: SeccompSupport::Absent,
+        };
+        for support in [NOTHING, old, blocked, refused] {
+            for mode in [
+                SandboxMode::Enforce,
+                SandboxMode::BestEffort,
+                SandboxMode::Off,
+            ] {
+                let mut platform = fake(support, Some(1));
+                platform.landlock_result =
+                    Ok(landlock::partial_note(support.landlock_abi.unwrap_or(0)));
+                assert_eq!(
+                    preview(&SandboxEnvelope::default(), mode, support),
+                    run(&platform, mode),
+                    "{support:?} {mode:?}"
+                );
+            }
+        }
+        let report = preview(&SandboxEnvelope::default(), SandboxMode::Enforce, old).unwrap();
+        assert_eq!(report.applied, [Landlock]);
+        assert!(report.partial[0].1.contains("ABI 4"), "{report:?}");
     }
 
     #[test]

@@ -998,6 +998,7 @@ fn show_certs_mirrors_validate_verbose() {
         .unwrap()
         .lines()
         .skip_while(|l| !l.starts_with("certificates:"))
+        .take_while(|l| !l.starts_with("sandbox preview"))
         .map(str::to_string)
         .collect();
     assert!(

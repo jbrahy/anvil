@@ -1303,8 +1303,8 @@ async fn from_handoff(
 fn unhanded_bind_error(bind: &str, e: &io::Error, confined: bool) -> io::Error {
     let hint = if confined && e.kind() == io::ErrorKind::PermissionDenied {
         " (this anvil gave up its capabilities before the upgrade handoff, so an address the \
-         running anvil does not hand over must be bindable without privilege: add it to the \
-         running anvil with a reload first, or restart instead of upgrading)"
+         running anvil does not hand over must be bindable without privilege: restart instead \
+         of upgrading)"
     } else {
         ""
     };

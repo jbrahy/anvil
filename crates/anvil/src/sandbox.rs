@@ -6,6 +6,7 @@ use crate::server::Opened;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Config, SandboxMode as ConfigMode};
 use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport};
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -235,6 +236,21 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(std::path::absolute(path)?)
 }
 
+fn is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// `path`, which does not exist, made absolute and resolved as far as it does exist.
+fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    for a in path.ancestors().skip(1) {
+        if let (Ok(resolved), Ok(rest)) = (std::fs::canonicalize(a), path.strip_prefix(a)) {
+            return Ok(resolved.join(rest));
+        }
+    }
+    Ok(path)
+}
+
 /// `BROAD` and the home directory, resolved (those that exist), `/` always.
 fn broad_dirs() -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/")];
@@ -298,6 +314,8 @@ fn link_targets(dir: &Path) -> Vec<PathBuf> {
 struct Plan {
     envelope: SandboxEnvelope,
     warnings: Vec<String>,
+    /// Why a path is in the envelope when the path alone does not say, for the preview.
+    notes: BTreeMap<PathBuf, String>,
 }
 
 /// Collects the grants while the envelope is built.
@@ -307,6 +325,10 @@ struct Grants<'a> {
     write: Vec<PathBuf>,
     sockets: Vec<PathBuf>,
     warnings: Vec<String>,
+    notes: BTreeMap<PathBuf, String>,
+    /// For the preview: a missing directory that `anvil run` creates before it builds the
+    /// envelope (the ACME store) is no error.
+    preview: bool,
 }
 
 fn cannot(what: &str, path: &Path, why: impl std::fmt::Display) -> io::Error {
@@ -346,6 +368,9 @@ impl Grants<'_> {
                 && !is_root(&dir)
                 && !self.broad.contains(&dir)
             {
+                self.notes.entry(dir.clone()).or_insert_with(|| {
+                    format!("holds a link on the way to {what} {}", path.display())
+                });
                 self.read.push(dir);
             }
         }
@@ -379,16 +404,33 @@ impl Grants<'_> {
                         if is_root(&t) {
                             return Err(cannot(&n.what, &n.path, "a link in it leads to /"));
                         }
+                        self.notes
+                            .entry(t.clone())
+                            .or_insert_with(|| format!("a link in {} leads here", n.what));
                         self.read.push(t);
                     } else {
                         let what = format!("{} link target", n.what);
+                        if let Some(dir) = t.parent() {
+                            self.notes
+                                .entry(dir.to_path_buf())
+                                .or_insert_with(|| format!("a link in {} leads here", n.what));
+                        }
                         self.resolved_file(&what, &t.clone(), t);
                     }
                 }
                 self.read.push(dir);
             }
             Use::DirReadWrite => {
-                let dir = self.dir(&n.what, &n.path)?;
+                let dir = if self.preview && is_missing(&n.path) {
+                    let dir = resolve_missing(&n.path).map_err(|e| cannot(&n.what, &n.path, e))?;
+                    self.notes.insert(
+                        dir.clone(),
+                        "does not exist yet: anvil run creates it".to_string(),
+                    );
+                    dir
+                } else {
+                    self.dir(&n.what, &n.path)?
+                };
                 self.write.push(dir);
             }
             Use::SocketDir => {
@@ -420,6 +462,11 @@ pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
 }
 
 fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
+    plan_with(loaded, broad, false)
+}
+
+/// [`plan`], or for the preview the same with a not yet created ACME store allowed.
+fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Result<Plan> {
     let config = &loaded.config;
     let (needs, ports) = needs(config, &loaded.config_path);
     let mut g = Grants {
@@ -428,6 +475,8 @@ fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
         write: Vec::new(),
         sockets: Vec::new(),
         warnings: Vec::new(),
+        notes: BTreeMap::new(),
+        preview,
     };
     for n in &needs {
         g.need(n)?;
@@ -481,6 +530,7 @@ fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
             .with_socket_dirs(g.sockets)
             .with_connect_sockets(connect),
         warnings: g.warnings,
+        notes: g.notes,
     })
 }
 
@@ -490,6 +540,35 @@ fn mode(m: ConfigMode) -> SandboxMode {
         ConfigMode::BestEffort => SandboxMode::BestEffort,
         ConfigMode::Off => SandboxMode::Off,
     }
+}
+
+/// What running as root means, said at startup when anvil does and by the preview.
+const ROOT_NOTE: &str = "with its capabilities dropped it still owns root's files, and \
+                         [global] user is not applied";
+
+/// Everything a start decides about the sandbox before it changes anything, shared by
+/// `confine` and the preview so they cannot differ: the envelope (with an upgrade's old
+/// admin socket), the identity of its paths, and, where the sandbox confines, a dedicated
+/// admin socket directory.
+fn startup_plan(
+    loaded: &LoadedConfig,
+    support: SandboxSupport,
+    upgrade_socket: Option<&Path>,
+    preview: bool,
+) -> io::Result<Plan> {
+    let mut plan = plan_with(loaded, &broad_dirs(), preview)?;
+    // An upgrade connects to the old anvil's admin socket after confinement (D7). One
+    // that is not there gets no grant: connecting fails with its own error.
+    if let Some(old) = upgrade_socket.and_then(|p| resolve(p).ok()) {
+        let mut sockets = plan.envelope.connect_sockets.clone();
+        sockets.push(old);
+        plan.envelope = plan.envelope.with_connect_sockets(sockets);
+    }
+    plan.envelope = with_identities(plan.envelope)?;
+    if confines(loaded.config.global.sandbox.mode, support) {
+        dedicated_socket_dirs(&plan.envelope, &shared_socket_dirs())?;
+    }
+    Ok(plan)
 }
 
 /// For `anvil run`, between `open` and building the async runtime, while the process has one
@@ -502,77 +581,83 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let settings = &loaded.config.global.sandbox;
     let support = anvil_sandbox::detect();
     let Plan {
-        mut envelope,
-        warnings,
-    } = plan(loaded, &broad_dirs())?;
-    // An upgrade connects to the old anvil's admin socket after confinement (D7). One
-    // that is not there gets no grant: connecting fails with its own error.
-    if let Some(old) = opened.upgrade_socket().and_then(|p| resolve(p).ok()) {
-        let mut sockets = envelope.connect_sockets.clone();
-        sockets.push(old);
-        envelope = envelope.with_connect_sockets(sockets);
-    }
-    let envelope = with_identities(envelope)?;
-    if confines(settings.mode, support) {
-        dedicated_socket_dirs(&envelope, &shared_socket_dirs())?;
-    }
+        envelope, warnings, ..
+    } = startup_plan(loaded, support, opened.upgrade_socket(), false)?;
     for w in &warnings {
         tracing::warn!("{w}");
     }
     if nix::unistd::geteuid().is_root() {
-        tracing::warn!(
-            "sandbox: anvil runs as root (uid 0): with its capabilities dropped it still owns \
-             root's files, and [global] user is not applied"
-        );
+        tracing::warn!("sandbox: anvil runs as root (uid 0): {ROOT_NOTE}");
     }
     anvil_sandbox::drop_capabilities().map_err(io::Error::other)?;
     if cfg!(target_os = "linux") {
         opened.confined = true;
-        tracing::info!("sandbox: capabilities dropped");
     }
     let report = anvil_sandbox::apply_with(&envelope, mode(settings.mode), support)
         .map_err(io::Error::other)?;
-    log_report(settings.mode, &report, &envelope);
-    // Only what Landlock really confines is guarded (best-effort may have skipped it).
-    if report
-        .applied
-        .contains(&anvil_sandbox::SandboxCapability::Landlock)
-    {
-        opened.guard = Guard::new(&envelope, settings.mode, support);
-    }
-    if let Some(g) = &opened.guard {
-        tracing::info!(
-            "sandbox: a reload that needs {} outside the envelope fixed at startup is refused",
-            if g.ports.is_some() {
-                "a path or a port"
-            } else {
-                "a path"
-            }
-        );
+    opened.guard = guard_for(&envelope, settings.mode, support, &report);
+    for (level, line) in report_lines(settings.mode, &report, &envelope, opened.guard.as_ref()) {
+        match level {
+            Level::Info => tracing::info!("{line}"),
+            Level::Warn => tracing::warn!("{line}"),
+        }
     }
     Ok(())
 }
 
-fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelope) {
+/// The reload guard: only what Landlock really confines is guarded (best-effort may have
+/// skipped it).
+fn guard_for(
+    envelope: &SandboxEnvelope,
+    mode: ConfigMode,
+    support: SandboxSupport,
+    report: &SandboxReport,
+) -> Option<Guard> {
+    report
+        .applied
+        .contains(&anvil_sandbox::SandboxCapability::Landlock)
+        .then(|| Guard::new(envelope, mode, support))
+        .flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Info,
+    Warn,
+}
+
+/// The lines a start logs once confined, in order; the preview shows the same ones.
+fn report_lines(
+    mode: ConfigMode,
+    report: &SandboxReport,
+    envelope: &SandboxEnvelope,
+    guard: Option<&Guard>,
+) -> Vec<(Level, String)> {
+    let mut out = Vec::new();
+    if cfg!(target_os = "linux") {
+        out.push((Level::Info, "sandbox: capabilities dropped".to_string()));
+    }
     if mode == ConfigMode::Off {
-        tracing::warn!("sandbox: mode = \"off\": no Landlock or seccomp confinement is applied");
-        return;
+        out.push((
+            Level::Warn,
+            "sandbox: mode = \"off\": no Landlock or seccomp confinement is applied".to_string(),
+        ));
+        return out;
     }
     for c in &report.applied {
-        match c {
-            anvil_sandbox::SandboxCapability::Landlock => tracing::info!(
-                "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} socket \
-                 directories, {} Unix sockets to connect to, {} ports)",
+        let detail = match c {
+            anvil_sandbox::SandboxCapability::Landlock => format!(
+                "{} read-only paths, {} read-write paths, {} socket directories, {} Unix \
+                 sockets to connect to, {} ports",
                 envelope.read_only.len(),
                 envelope.read_write.len(),
                 envelope.socket_dirs.len(),
                 envelope.connect_sockets.len(),
                 envelope.bind_ports.len()
             ),
-            anvil_sandbox::SandboxCapability::Seccomp => tracing::info!(
-                "sandbox: {c} applied ({} system calls allowed for {} with {}; any other \
-                 kills anvil with SIGSYS, which the kernel logs as audit type 1326 naming \
-                 the call)",
+            anvil_sandbox::SandboxCapability::Seccomp => format!(
+                "{} system calls allowed for {} with {}; any other kills anvil with SIGSYS, \
+                 which the kernel logs as audit type 1326 naming the call",
                 report.seccomp_syscalls,
                 std::env::consts::ARCH,
                 if cfg!(target_env = "musl") {
@@ -581,17 +666,155 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
                     "glibc"
                 }
             ),
-        }
+        };
+        out.push((Level::Info, format!("sandbox: {c} applied ({detail})")));
     }
     for (c, why) in &report.partial {
-        tracing::warn!("sandbox: {c} applied in part: {why}");
+        out.push((Level::Warn, format!("sandbox: {c} applied in part: {why}")));
     }
     for (c, why) in &report.unverified {
-        tracing::warn!("sandbox: {c} applied but unverified: {why}");
+        out.push((
+            Level::Warn,
+            format!("sandbox: {c} applied but unverified: {why}"),
+        ));
     }
     for (c, why) in &report.skipped {
-        tracing::warn!("sandbox: {c} skipped: {why}");
+        out.push((Level::Warn, format!("sandbox: {c} skipped: {why}")));
     }
+    if let Some(g) = guard {
+        let what = if g.ports.is_some() {
+            "a path or a port"
+        } else {
+            "a path"
+        };
+        out.push((
+            Level::Info,
+            format!(
+                "sandbox: a reload that needs {what} outside the envelope fixed at startup is \
+                 refused"
+            ),
+        ));
+    }
+    out
+}
+
+/// What `anvil run` would do to sandbox itself on this host with this config, as lines for
+/// `anvil validate -v`. Changes nothing: no capability is dropped, nothing is confined,
+/// bound or created. Paths are resolved as the calling user, from its working directory and
+/// environment.
+pub fn sandbox_preview(loaded: &LoadedConfig) -> Vec<String> {
+    preview_with(loaded, anvil_sandbox::detect())
+}
+
+fn preview_with(loaded: &LoadedConfig, support: SandboxSupport) -> Vec<String> {
+    let settings = &loaded.config.global.sandbox;
+    let mut out = vec![
+        "sandbox preview (validate changes nothing; paths are resolved as this user, from \
+         this directory and environment):"
+            .to_string(),
+    ];
+    let name = match settings.mode {
+        ConfigMode::Enforce => "enforce",
+        ConfigMode::BestEffort => "best-effort",
+        ConfigMode::Off => "off",
+    };
+    out.push(format!("  mode: {name}"));
+    let landlock = match support.landlock_abi {
+        Some(abi) => format!("Landlock ABI {abi}"),
+        None => "no Landlock".to_string(),
+    };
+    let seccomp = match support.seccomp.reason() {
+        Some(why) => format!("no seccomp ({why})"),
+        None => "seccomp available".to_string(),
+    };
+    out.push(format!("  this host: {landlock}; {seccomp}"));
+    let planned = startup_plan(loaded, support, None, true).and_then(|plan| {
+        let report = anvil_sandbox::preview(&plan.envelope, mode(settings.mode), support)
+            .map_err(io::Error::other)?;
+        Ok((plan, report))
+    });
+    match planned {
+        Err(e) => out.push(format!("  anvil run would stop with: {e}")),
+        Ok((plan, report)) => {
+            let guard = guard_for(&plan.envelope, settings.mode, support, &report);
+            out.push("  anvil run would log:".to_string());
+            let warnings = plan.warnings.iter().map(|w| (Level::Warn, w.clone()));
+            let lines = report_lines(settings.mode, &report, &plan.envelope, guard.as_ref());
+            for (level, line) in warnings.chain(lines) {
+                let level = match level {
+                    Level::Info => "info",
+                    Level::Warn => "warn",
+                };
+                out.push(format!("    {level} {line}"));
+            }
+            let enforced = report
+                .applied
+                .contains(&anvil_sandbox::SandboxCapability::Landlock);
+            out.extend(envelope_lines(&plan, enforced));
+        }
+    }
+    let from_env: Vec<&str> = ["SSL_CERT_FILE", "SSL_CERT_DIR", "NOTIFY_SOCKET"]
+        .into_iter()
+        .filter(|v| std::env::var_os(v).is_some())
+        .collect();
+    if !from_env.is_empty() {
+        out.push(format!(
+            "  note: {} (set here) can add paths; anvil run reads its own environment",
+            from_env.join(", ")
+        ));
+    }
+    out.push(
+        "  note: anvil run --upgrade-from also grants connecting to the old admin socket"
+            .to_string(),
+    );
+    out.push(format!(
+        "  note: if anvil run starts as root (uid 0), {ROOT_NOTE}"
+    ));
+    out
+}
+
+/// Every path and port of the envelope under the rights it gets.
+fn envelope_lines(plan: &Plan, enforced: bool) -> Vec<String> {
+    let e = &plan.envelope;
+    let mut out = vec![if enforced {
+        "  envelope Landlock would enforce:".to_string()
+    } else {
+        "  envelope (NOT enforced here: Landlock would not be applied):".to_string()
+    }];
+    for (title, paths) in [
+        ("read-only", &e.read_only),
+        ("read-write", &e.read_write),
+        (
+            "admin socket directories (socket rights only)",
+            &e.socket_dirs,
+        ),
+        ("Unix sockets to connect to", &e.connect_sockets),
+    ] {
+        out.push(format!("    {title} ({}):", paths.len()));
+        for p in paths {
+            // A path that is not there is the directory `run` creates.
+            let kind = match std::fs::metadata(p) {
+                Ok(m) if !m.is_dir() => "file only",
+                _ => "directory",
+            };
+            let note = plan
+                .notes
+                .get(p)
+                .map(|n| format!("  ({n})"))
+                .unwrap_or_default();
+            out.push(format!("      {kind:<9} {}{note}", p.display()));
+        }
+    }
+    let ports: Vec<String> = e
+        .bind_ports
+        .iter()
+        .map(|p| match p {
+            0 => "0 (any ephemeral port)".to_string(),
+            p => p.to_string(),
+        })
+        .collect();
+    out.push(format!("    TCP bind ports: {}", ports.join(", ")));
+    out
 }
 
 /// Whether the sandbox can confine paths here: a mode other than `off` on a kernel with
@@ -647,7 +870,7 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// rules fails the start instead of widening the sandbox. A path that is a link now (it
 /// was resolved, so it was swapped) is refused here already; one that is gone is left out.
 fn with_identities(envelope: SandboxEnvelope) -> io::Result<SandboxEnvelope> {
-    let mut ids = std::collections::BTreeMap::new();
+    let mut ids = BTreeMap::new();
     for p in envelope
         .read_only
         .iter()
@@ -1364,5 +1587,138 @@ mod tests {
         assert!(paths_only.ports.is_none());
         let both = Guard::new(&e, ConfigMode::Enforce, with(Some(4))).unwrap();
         assert_eq!(both.ports, Some(vec![80]));
+    }
+
+    const NO_SANDBOX: SandboxSupport = SandboxSupport {
+        landlock_abi: None,
+        seccomp: anvil_sandbox::SeccompSupport::Absent,
+    };
+
+    /// Regression: the preview silent about (or passing) a config a start refuses where
+    /// the sandbox confines, or reporting a refusal where it does not.
+    #[test]
+    fn preview_reports_a_refused_start_as_startup_would() {
+        let (_tmp, dir) = canonical_tempdir();
+        let loaded = loaded_from(
+            &dir,
+            &format!(
+                "[global]\nadmin_socket = {:?}\n{LISTENERS}",
+                dir.join("admin.sock").display().to_string()
+            ),
+        );
+        let refused = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        let startup = startup_plan(&loaded, LANDLOCK_ONLY, None, false)
+            .err()
+            .unwrap();
+        assert!(
+            refused.contains(&format!("anvil run would stop with: {startup}")),
+            "{refused}"
+        );
+        assert!(refused.contains("a directory of its own"), "{refused}");
+        assert!(!refused.contains("would log"), "{refused}");
+        let fine = preview_with(&loaded, NO_SANDBOX).join("\n");
+        assert!(!fine.contains("would stop"), "{fine}");
+        assert!(fine.contains("Landlock skipped"), "{fine}");
+        assert!(fine.contains("NOT enforced here"), "{fine}");
+    }
+
+    /// Landlock to preview on any platform (a preview applies nothing). No seccomp: its
+    /// allowlist exists in Linux builds only.
+    const LANDLOCK_ONLY: SandboxSupport = SandboxSupport {
+        landlock_abi: Some(10),
+        seccomp: anvil_sandbox::SeccompSupport::Absent,
+    };
+
+    /// Regression: a seccomp that an outer filter denies (a failed start in enforce) shown
+    /// as an ordinary skip.
+    #[test]
+    fn preview_reports_a_blocked_seccomp() {
+        let (_tmp, dir) = canonical_tempdir();
+        let loaded = loaded_from(&dir, LISTENERS);
+        let blocked = SandboxSupport {
+            landlock_abi: None,
+            seccomp: anvil_sandbox::SeccompSupport::Blocked { errno: 1 },
+        };
+        let text = preview_with(&loaded, blocked).join("\n");
+        assert!(
+            text.contains("anvil run would stop with: sandbox: cannot apply seccomp"),
+            "{text}"
+        );
+    }
+
+    /// Regression: the preview failing on the ACME store `anvil run` creates before it
+    /// builds the envelope, creating it itself, or startup planning accepting it missing.
+    #[test]
+    fn preview_allows_a_store_that_run_creates() {
+        let (_tmp, dir) = canonical_tempdir();
+        let store = dir.join("state/store");
+        let loaded = loaded_from(
+            &dir,
+            &format!(
+                "[upstreams.u]\nservers = [\"127.0.0.1:9\"]\n[sites.s]\nupstream = \"u\"\n\
+                 [acme]\nemail = \"a@example.com\"\nstore = {:?}\n[[listeners]]\nname = \
+                 \"h\"\nbind = [\"127.0.0.1:8443\"]\ntls = \"auto\"\n\
+                 default_site = \"s\"\n",
+                store.display().to_string()
+            ),
+        );
+        let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        assert!(
+            text.contains(&format!(
+                "{}  (does not exist yet: anvil run creates it)",
+                store.display()
+            )),
+            "{text}"
+        );
+        assert!(!dir.join("state").exists(), "the preview created the store");
+        assert!(startup_plan(&loaded, LANDLOCK_ONLY, None, false).is_err());
+    }
+
+    /// Regression: the preview listing paths without their rights category, or without
+    /// why a link or a file in a broad directory is granted as it is.
+    #[test]
+    fn preview_lists_rights_links_and_single_files() {
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        let releases = dir.join("releases");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&releases).unwrap();
+        std::fs::write(releases.join("m.map"), "a b\n").unwrap();
+        std::os::unix::fs::symlink(releases.join("m.map"), conf.join("m.map")).unwrap();
+        let sock = dir.join("sock");
+        std::fs::create_dir(&sock).unwrap();
+        let loaded = loaded_from(
+            &conf,
+            &format!(
+                "[global]\nadmin_socket = {:?}\n[maps.m]\nfile = \"m.map\"\nmatch = \
+                 \"exact\"\n{LISTENERS}",
+                sock.join("admin.sock").display().to_string()
+            ),
+        );
+        let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        for want in [
+            "mode: enforce".to_string(),
+            "this host: Landlock ABI 10; no seccomp (".to_string(),
+            "info sandbox: Landlock applied (".to_string(),
+            "envelope Landlock would enforce:".to_string(),
+            format!(
+                "directory {}  (holds a link on the way to map",
+                conf.display()
+            ),
+            format!("directory {}\n", releases.display()),
+            "admin socket directories (socket rights only) (1):".to_string(),
+            format!("directory {}", sock.display()),
+            "TCP bind ports: 0 (any ephemeral port), 8080, 9443".to_string(),
+            "starts as root (uid 0)".to_string(),
+        ] {
+            assert!(text.contains(&want), "missing {want:?} in\n{text}");
+        }
+        let plan = plan(&loaded, std::slice::from_ref(&releases)).unwrap();
+        let alone = envelope_lines(&plan, true).join("\n");
+        assert!(
+            alone.contains(&format!("file only {}", releases.join("m.map").display())),
+            "{alone}"
+        );
+        assert!(plan.warnings[0].contains("only the file itself"));
     }
 }

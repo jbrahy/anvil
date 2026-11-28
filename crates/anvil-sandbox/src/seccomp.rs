@@ -2,8 +2,9 @@
 //! architecture, derived from strace of the real server (see the Task 4 report).
 //!
 //! Two filters are installed, in this order, on the single thread before any other exists:
-//! 1. `clone3` answers ENOSYS and everything else is allowed. glibc then falls back to
-//!    `clone`, whose flags (unlike `clone3`'s, which sit in memory) a filter can check.
+//! 1. `clone3` answers ENOSYS (on musl builds `tkill` too, see below) and everything else
+//!    is allowed. glibc then falls back to `clone`, whose flags (unlike `clone3`'s, which
+//!    sit in memory) a filter can check.
 //! 2. The allowlist: any other call, or a call from another ABI (audit architecture, or the
 //!    x32 bit on x86_64), kills the whole process (`SECCOMP_RET_KILL_PROCESS`). It allows
 //!    `clone3`, because the strictest answer of all filters wins and a kill there would
@@ -33,6 +34,24 @@ pub(crate) fn unsupported_arch() -> Option<String> {
             "this build has no seccomp allowlist for the {} architecture",
             std::env::consts::ARCH
         ))
+    }
+}
+
+/// What [`apply_seccomp`] would report, installing nothing.
+pub(crate) fn planned() -> Result<Installed, String> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    {
+        Ok(linux::planned())
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    {
+        Err(unsupported_arch().unwrap_or_else(|| "not Linux".to_owned()))
     }
 }
 
@@ -384,7 +403,7 @@ pub(crate) mod linux {
             ARCH,
         )
         .and_then(BpfProgram::try_from)
-        .map_err(|e| format!("building the clone3 filter: {e}"))?;
+        .map_err(|e| format!("building the ENOSYS filter: {e}"))?;
         let allow = SeccompFilter::new(
             rules(pid),
             SeccompAction::KillProcess,
@@ -400,17 +419,22 @@ pub(crate) mod linux {
         // Both are built before either is installed, so a build error changes nothing.
         let [enosys, allow] = programs(std::process::id())?;
         seccompiler::apply_filter(&enosys)
-            .map_err(|e| format!("installing the clone3 filter: {e}"))?;
+            .map_err(|e| format!("installing the ENOSYS filter: {e}"))?;
         seccompiler::apply_filter(&allow).map_err(|e| {
             format!(
-                "installing the allowlist: {e} (only the clone3 filter is in place, which \
-                 glibc answers by falling back to clone)"
+                "installing the allowlist: {e} (only the first filter is in place, which \
+                 allows every call but the ones it answers with ENOSYS)"
             )
         })?;
-        Ok(super::Installed {
+        Ok(planned())
+    }
+
+    /// What installing the filters in this process reports.
+    pub(super) fn planned() -> super::Installed {
+        super::Installed {
             syscalls: rules(std::process::id()).len(),
             unverified: UNVERIFIED.map(str::to_owned),
-        })
+        }
     }
 }
 
@@ -625,7 +649,8 @@ mod tests {
                 libc::SYS_fchownat,
                 libc::SYS_linkat,
             ];
-            // musl's abort uses tkill (SIGABRT only, checked in arguments_are_checked).
+            // On musl the first filter answers tkill with ENOSYS and the allowlist lets it
+            // through only so that answer wins (checked in arguments_are_checked).
             #[cfg(not(target_env = "musl"))]
             never.push(libc::SYS_tkill);
             // The libc crate has no musl aarch64 constant for it.
@@ -1016,7 +1041,7 @@ mod tests {
         pub(super) fn the_programs_fit_and_are_installed_in_order() {
             let [enosys, allow] = programs(PID).unwrap();
             assert!(allow.len() < 4096, "{}", allow.len());
-            // The first answers only clone3, the second never with ENOSYS.
+            // The first answers clone3 (and musl's tkill), the second never with ENOSYS.
             assert_eq!(run(&enosys, AUDIT_ARCH, libc::SYS_clone3, NONE), ENOSYS);
             assert_eq!(run(&enosys, AUDIT_ARCH, libc::SYS_execve, NONE), ALLOW);
             assert_eq!(run(&allow, AUDIT_ARCH, libc::SYS_clone3, NONE), ALLOW);

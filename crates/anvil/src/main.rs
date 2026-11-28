@@ -21,7 +21,8 @@ enum Command {
     /// Load and compile a config, reporting every error.
     Validate {
         config: PathBuf,
-        /// List every certificate name and why a name cannot be issued.
+        /// Also print table memory, every certificate name (and why one cannot be
+        /// issued) and what `run` would sandbox on this host.
         #[arg(short, long)]
         verbose: bool,
     },
@@ -426,6 +427,11 @@ fn main() -> ExitCode {
                 }
                 if let Some(acme) = &loaded.config.acme {
                     cert_warnings(acme, &policy, verbose);
+                }
+                if verbose {
+                    for line in anvil::sandbox_preview(&loaded) {
+                        println!("{line}");
+                    }
                 }
                 ExitCode::SUCCESS
             }

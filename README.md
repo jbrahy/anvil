@@ -2,9 +2,9 @@
 
 Anvil is a security-focused reverse proxy and edge router written in Rust. It terminates HTTP and HTTPS, applies ordered routing policies, and forwards requests to explicitly configured HTTP/1.1 upstreams.
 
-The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
+The workspace forbids unsafe Rust (except one reviewed system call probe in the `anvil-sandbox` crate) and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). WebSocket and HTTP/1.1 upgrade pass-through, `dns_ttl` re-resolution of hostname upstreams, the `click_redirect` handler (its click server protocol is [not yet verified](docs/running.md#click_redirect)) and ASN blocking are implemented (tested on loopback only). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). WebSocket and HTTP/1.1 upgrade pass-through, `dns_ttl` re-resolution of hostname upstreams, the `click_redirect` handler (its click server protocol is [not yet verified](docs/running.md#click_redirect)) and ASN blocking are implemented (tested on loopback only). On Linux, `anvil run` drops its capabilities and confines itself with Landlock and seccomp (tested on aarch64 only; x86_64 is unverified, and it does not change user); see [Sandbox](docs/running.md#sandbox). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -25,7 +25,8 @@ The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, sha
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
 - On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
-- `validate` and `explain` commands for checking configuration and tracing routing without starting listeners.
+- On Linux, a [sandbox](docs/running.md#sandbox) applied before serving: all capabilities dropped, Landlock limits on files and listening ports, and a seccomp system call allowlist.
+- `validate` and `explain` commands for checking configuration and tracing routing without starting listeners; `validate -v` previews the sandbox.
 
 ## Requirements
 
@@ -92,7 +93,7 @@ Access logs are JSON on stdout, so they are separate from startup and error mess
 ## Command line
 
 ```text
-anvil validate <CONFIG>
+anvil validate [-v] <CONFIG>
 anvil run <CONFIG> [--upgrade-from <ADMIN_SOCKET>]
 anvil reload [--socket <PATH>]
 anvil admin <CMD> [--field value ...] [--socket <PATH>]
@@ -107,7 +108,7 @@ Loads TOML and every referenced map, list and ASN database, compiles the policy,
 ok: 1 listeners, 1 sites, 1 upstreams, 0 maps (0 entries), 0 lists (0 entries)
 ```
 
-Configuration errors exit with status 1. `run` performs the same validation before binding any socket.
+Configuration errors exit with status 1. `run` performs the same validation before binding any socket. `-v` also prints table memory, certificate names and what `run` would [sandbox](docs/running.md#preview-with-validate--v) on this host.
 
 ### `run`, `reload` and `admin`
 
@@ -180,7 +181,8 @@ The main sections are:
 
 | Section | Purpose |
 |---|---|
-| `[global]` | Process settings: `admin_socket` and `admin_group` (see [Operations](docs/running.md#the-admin-socket)). `user` is accepted but not currently used to drop privileges. |
+| `[global]` | Process settings: `admin_socket` and `admin_group` (see [Operations](docs/running.md#the-admin-socket)). `user` is accepted but not used: anvil does not change user. |
+| `[global.sandbox]` | [Sandbox](docs/running.md#sandbox) mode (`enforce`, `best-effort`, `off`) and extra paths. |
 | `[global.limits]` | Client connection, header, body, and timeout limits. |
 | `[trusted_proxies.<name>]` | Named CIDR list and header used by `set_real_ip`. |
 | `[maps.<name>]` | External host-to-site map, exact or suffix matching. |
@@ -484,7 +486,7 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
 - Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
 - Anvil answers HTTP/1 `Expect: 100-continue`; unsupported or repeated expectations receive 417. HTTP/2 accepts the expectation but does not emit an interim 100 response, so clients must not wait for one.
-- Each connection runs in its own task. Release builds retain overflow checks, and unsafe Rust is forbidden throughout the workspace.
+- Each connection runs in its own task. Release builds retain overflow checks, and unsafe Rust is forbidden in every crate that handles traffic (`anvil-sandbox` alone allows one reviewed block).
 
 Some malformed HTTP/2 requests are rejected by the protocol library before reaching Anvil's handler. Those rejections do not produce application access-log entries.
 
@@ -542,11 +544,11 @@ Reload can change:
 - The certificate store and default certificate.
 - Listeners: names, bind addresses and TLS on or off, within the limits below.
 
-Reload **cannot** change `[global.limits]`, `admin_socket`, `admin_group` or `[acme]`, or add a first TLS listener to an Anvil started without one; use a restart or a binary upgrade. A new bind address that overlaps a removed one without being equal to it can need two reloads. Every reload is refused once a process drain has begun. See [Operations](docs/running.md#reload-sighup-and-anvil-reload).
+Reload **cannot** change `[global.limits]`, `[global.sandbox]`, `admin_socket`, `admin_group` or `[acme]`, or add a first TLS listener to an Anvil started without one; use a restart or a binary upgrade. Where the Linux sandbox applies, a reload also cannot bind a new port or read a path outside the [sandbox fixed at startup](docs/running.md#what-a-reload-can-no-longer-do). A new bind address that overlaps a removed one without being equal to it can need two reloads. Every reload is refused once a process drain has begun. See [Operations](docs/running.md#reload-sighup-and-anvil-reload).
 
 Each request keeps the configuration snapshot it started with. The next HTTP/1 keep-alive request or HTTP/2 stream sees the new snapshot, except on a removed, renamed or rebound listener, whose connections finish what is in flight and close. Existing TLS connections retain the certificate selected during their handshake. Old upstream pools and health checks remain alive until in-flight responses finish and old pooled connections expire.
 
-Stop with Ctrl-C or SIGTERM: Anvil stops accepting, lets requests in flight finish for up to `drain_cap`, then exits; a second signal cuts them at once. See [Draining](docs/running.md#draining). Before sending SIGHUP during scripted startup, wait for the listener-ready message on stderr; installing the handler is part of server startup. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
+Stop with Ctrl-C or SIGTERM: Anvil stops accepting, lets requests in flight finish for up to `drain_cap`, then exits; a second signal cuts them at once. See [Draining](docs/running.md#draining). A SIGHUP sent while Anvil is starting is held and reloads once it serves; scripts that edit the config and signal should wait for the listener-ready message on stderr first. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
 
 ## x402 payment gate
 
@@ -650,6 +652,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 | `anvil-x402` | x402 payment types, local payment checks, the facilitator client, and CDP token signing. |
 | `anvil-handlers` | The handler trait and registry, `click_redirect`, and its guarded outbound client. |
 | `anvil-tls` | Static certificate store, SNI resolver, wildcard matching, and server TLS configuration. |
+| `anvil-sandbox` | Capability drop, Landlock and seccomp confinement, and its preview. |
 
 ## Current limitations
 
@@ -662,7 +665,7 @@ The design documents describe a broader roadmap. The following are **not impleme
 - Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.
 - Handlers other than `click_redirect`.
 - Least-connections, weighted, or hash-based balancing.
-- Sandboxing and privilege dropping. Run Anvil with only the OS privileges it needs.
+- Switching user (`[global] user`), an SELinux policy, and any sandbox outside Linux. The Linux [sandbox](docs/running.md#sandbox) is unverified on x86_64. Run Anvil as an unprivileged user.
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).
 - HTTP/3, raw TCP proxying, and PROXY protocol support.
 

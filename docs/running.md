@@ -13,6 +13,8 @@ request's Host must be a name the connection's certificate covers (exact, or one
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
 
+On Linux, `anvil run` also confines itself before serving; see [Sandbox](#sandbox).
+
 The access log goes to stdout, one JSON object per request (plus one per state-changing
 admin command, see [Admin log lines](#admin-log-lines)). Startup and accept errors go to
 stderr. The log never contains a query string, a request header or a body.
@@ -718,7 +720,8 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
   `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
   listener when anvil started without one; and any reload once a
-  [process drain](#process-drain) has begun.
+  [process drain](#process-drain) has begun. A change to `[global.sandbox]`, and on Linux a
+  new port or path outside the [sandbox](#what-a-reload-can-no-longer-do), is refused too.
 - **Any error keeps the old config, certificates and listeners**: a config that does not
   load or compile, a refused change, a default certificate that fails to load, or a new
   address that cannot be bound. A failed reload applies nothing.
@@ -743,7 +746,7 @@ scratch=$(mktemp -d /tmp/anvil-reload-demo.XXXXXX)
 cp examples/local-demo/anvil.toml "$scratch/anvil.toml"
 target/debug/anvil run "$scratch/anvil.toml" 2>"$scratch/stderr" >/dev/null &
 pid=$!
-# Wait for the listener line: SIGHUP is handled from then on (before it, it would end anvil).
+# Wait for the listener line, so the first request has a listener to reach.
 until grep -q listener "$scratch/stderr"; do sleep 0.1; done
 curl -s -w '\n' http://127.0.0.1:18088/healthz           # ok
 sed -i.bak 's/body = "ok"/body = "reloaded"/' "$scratch/anvil.toml"
@@ -796,9 +799,11 @@ four settings: it takes a restart or a binary upgrade.
   owned by root or that user. POSIX modes only: ACLs are not read. The check runs at startup.
 - `admin_group` members need search (execute) permission on the directories above the socket.
   Mode 0755 does that; do not make the directory group writable.
-- anvil does not drop privileges (`[global] user` is accepted and not used). So starting as
-  root with a socket directory owned by a service user is refused: either start anvil as that
-  user, or make the directory root's.
+- anvil does not change user (`[global] user` is accepted and not used; capabilities are
+  [dropped](#capabilities-and-the-user)). So starting as root with a socket directory owned by a
+  service user is refused: either start anvil as that user, or make the directory root's.
+- On Linux with Landlock the directory must also hold nothing else anvil uses and not be a
+  shared one: see [The admin socket needs its own directory](#the-admin-socket-needs-its-own-directory).
 - `admin_group` must exist on the host and needs `admin_socket`. anvil must be able to give
   the socket to it (as root or as a member of the group), else the start fails with
   `cannot give it to the group`.
@@ -906,8 +911,10 @@ new connections once the reload has answered (but see socket activation under
 config and then close (HTTP/1 with `Connection: close`, HTTP/2 with GOAWAY); idle ones close at
 once, so after a rename clients reconnect.
 
-Two limits:
+Limits:
 
+- A new port, or a new port below 1024, may need a restart: see the
+  [sandbox](#what-a-reload-can-no-longer-do) (capabilities are dropped on Linux in every mode).
 - A new bind that overlaps one being removed without being equal to it (`127.0.0.1:8080` and
   `0.0.0.0:8080`) has to be bound while the old socket is still open. Expect Linux to refuse
   that, with a hint to remove it in one reload and add the new one in the next (a short gap on
@@ -997,6 +1004,9 @@ What the new process takes and what it does not:
 
 - It loads config, certificates and credentials fresh. So an upgrade (even to the same binary)
   can apply changes a reload refuses, such as `[global.limits]`.
+- It builds its own [sandbox](#upgrades) from its config and confines itself before it takes the
+  sockets, so an upgrade can add the paths and ports a reload refuses. A new address below 1024
+  cannot be bound then (restart instead).
 - A handed socket is matched to a configured `bind` by address. A new address is bound fresh,
   a handed address the config no longer binds is closed, and port 0 always gets a new port. A
   new bind that overlaps an old one without being equal to it is bound fresh while the old
@@ -1063,7 +1073,8 @@ TimeoutStopSec=60
 - `ExecReload` is a config and listener reload, **never a binary upgrade**. It needs
   `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`.
 - `User=` makes the owner of the `RuntimeDirectory` the user anvil starts as. The capability
-  is for ports below 1024.
+  is for binding ports below 1024 at startup; anvil [drops it](#capabilities-and-the-user) once
+  bound, so adding such a port later takes `systemctl restart`.
 - Set `TimeoutStopSec` above `drain_cap` plus about 20 seconds for the rest of shutdown.
 
 **A binary upgrade under systemd is not supported in this release** as an operator would
@@ -1091,8 +1102,10 @@ fails.
 
 ### Try it
 
-On loopback, with the operations example and two throwaway servers. The `sed` line moves the
-admin socket into a private scratch directory. Run from the repository root:
+On loopback, with the operations example and two throwaway servers. The first `sed` moves the
+admin socket into a private scratch directory of its own. A reload changes a response; the new
+port is then picked up by the binary upgrade, because on Linux the [sandbox](#sandbox) refuses a
+reload that binds a port the running process did not start with. Run from the repository root:
 
 ```sh
 cargo build -p anvil
@@ -1113,10 +1126,13 @@ sleep 1
 "$anvil" admin show-config --socket "$sock"
 "$anvil" admin set-server --upstream app --addr 127.0.0.1:9102 --state drain --socket "$sock"
 curl -s http://127.0.0.1:18090/id; curl -s http://127.0.0.1:18090/id      # one, one
+sed -i.bak 's|body = "ok"|body = "reloaded"|' "$scratch/anvil.toml"
+"$anvil" reload --socket "$sock"                # reloaded
+curl -s -w '\n' http://127.0.0.1:18090/healthz  # reloaded
+
+# A second port: a new process takes it, with a sandbox built from this config.
 sed -i.bak 's|bind = \["127.0.0.1:18090"\]|bind = ["127.0.0.1:18090", "127.0.0.1:18091"]|' \
   "$scratch/anvil.toml"
-"$anvil" reload --socket "$sock"                # reloaded, listener "http" on 127.0.0.1:18091
-
 "$anvil" run "$scratch/anvil.toml" --upgrade-from "$sock" \
   >"$scratch/new.out" 2>"$scratch/new.err" & new=$!
 until grep -q 'upgrade complete' "$scratch/new.err"; do sleep 0.1; done
@@ -1133,6 +1149,254 @@ kill "$new" "$one" "$two"
 target="$scratch"
 case "$target" in /tmp/anvil-ops-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
+
+## Sandbox
+
+On Linux, `anvil run` confines itself before it accepts a connection: it drops every capability,
+limits the files it can open and the ports it can bind (Landlock), and limits the system calls it
+can make (seccomp). This is defense in depth: if a bug in anvil is ever used to run an
+attacker's code, that code can reach only what the config already needs. `examples/sandbox/anvil.toml`
+is a loopback config with a `[global.sandbox]` section:
+
+```toml
+[global.sandbox]
+mode = "enforce"                        # "enforce" (default) | "best-effort" | "off"
+extra_read = ["/etc/hosts"]             # also readable (absolute paths that exist)
+extra_read_write = []                   # also readable and writable
+```
+
+Each list holds at most 256 absolute paths, each existing when the config is loaded (`validate`,
+startup and reload check this in every mode); `/` is refused.
+
+### Startup order
+
+1. The config is loaded and compiled.
+2. Listeners are bound, or taken from systemd. Ports below 1024 need their privilege here.
+3. The certificate store is loaded (the `[acme] store` is created if absent), the DNS provider
+   credentials and ACME trust roots are read, and the admin socket is made.
+4. While the process still has one thread: the envelope is built and checked, every capability is
+   dropped, then Landlock and then seccomp are applied, and the result is logged.
+5. The async runtime starts. A binary upgrade takes the sockets over now; the x402 credentials are
+   read, health checks start, anvil serves and sends `READY=1`.
+
+The sandbox is applied once. Nothing changes it until the process ends: not a reload, not SIGHUP.
+A SIGHUP sent during startup is held and becomes a reload once anvil serves. If something has
+already started a second thread by step 4 (a preloaded library, say), anvil refuses to start on
+Linux, in every mode: capabilities and confinement would not cover that thread.
+
+### Capabilities and the user
+
+Every capability is cleared (effective, permitted, inheritable and ambient sets, and the bounding
+set when anvil holds `CAP_SETPCAP`), **in every mode, `off` included**; failing to is a startup
+error. After startup, then:
+
+- no new port below 1024 can be bound (on a host where such ports need privilege), by a reload or
+  by an upgrade that was not handed the socket;
+- a root anvil can no longer read other users' files that their mode denies it. Certificates load
+  before the drop, so startup can succeed where a later reload fails. The x402 credentials file is
+  read after the drop.
+
+**anvil does not change user.** `[global] user` is accepted and not applied. An anvil started as
+root stays uid 0: it keeps ownership of root's files (it logs a warning saying so), and only
+Landlock limits which of them it can open; where Landlock is absent, it can open all of them. Run
+anvil as an unprivileged user (see [systemd](#systemd)).
+
+### The envelope
+
+The envelope is the list of what stays reachable. anvil derives it from the config it starts with,
+plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
+
+| Rights | What is in it |
+|---|---|
+| Read only | The directory of the config file, of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
+| Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
+| Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
+| Bind TCP | Every port in a listener's `bind` (port 0 allows any ephemeral port). |
+
+System paths (those that exist): `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`,
+`/etc/host.conf`, `/etc/gai.conf`, `/etc/passwd`, `/etc/group`, `/etc/ld.so.cache`,
+`/dev/urandom`, `/dev/random`; the trust stores `/etc/ssl`, `/etc/pki`, `/etc/ca-certificates`,
+`/etc/security/certificates`, `/usr/share/ca-certificates` and
+`/usr/local/share/ca-certificates`; the libraries in `/lib`, `/lib64`, `/usr/lib` and
+`/usr/lib64`; `/run/systemd/resolve`; and `/proc/self`.
+
+How paths are granted:
+
+- **Directories, not files**, for what the config names, so that replacing a file by writing a new
+  one and renaming it over the old keeps working. Everything else in that directory, and beneath
+  it, is readable too: keep credentials in a directory of their own.
+- **Broad directories are not granted.** A named file that sits directly in `/`, `/etc`, `/root`,
+  `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv` or `$HOME` is granted alone, with a
+  startup warning: replacing it with a new file then takes a restart. An `extra_read` or
+  `extra_read_write` directory is granted as written, broad or not.
+- **Links** are resolved. A file reached through links grants the target's directory and the
+  directory holding each link (so `current -> releases/7` can be pointed at `releases/8` beside
+  it). In `[tls] cert_dir`, links are followed from its entries and one level below (at most 4096
+  entries), which covers certbot's `live/<name>/*.pem` into `archive/<name>/`. A link's directory
+  can be wider than you expect: a link whose target sits in `/var/lib` grants all of `/var/lib`
+  read only. Check the preview.
+- **System files are granted as files.** If one is replaced by a rename while anvil runs (a DHCP
+  client rewriting `/etc/resolv.conf`, `useradd` rewriting `/etc/passwd` and `/etc/group`), anvil
+  cannot read the new file until it restarts: expect it to affect name lookups, or the
+  `admin_group` lookup of a reload (not tested). A `resolv.conf` that links into
+  `/run/systemd/resolve` is not affected.
+- Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files against the
+  config's directory, the others against the working directory.
+- Nothing grants executing a program. The config has no document roots or log files today: the
+  access log is stdout, opened before anvil starts.
+
+Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
+arbitrary addresses.
+
+### The admin socket needs its own directory
+
+Where Landlock applies, anvil refuses to start if the admin socket's directory is `/`, `/run`,
+`/var/run`, `/tmp`, `/var/tmp`, `/etc`, `/root`, `/home` or `$HOME`, or if it holds anything else
+in the envelope (the config, a map, the store). anvil can remove and rename anything beneath that
+directory, so use one that holds the socket alone, such as `/run/anvil/` (`RuntimeDirectory=anvil`
+under systemd). The [permission rules](#permissions) apply as well. With `mode = "off"`, or
+without Landlock (macOS), this is not checked.
+
+### Modes
+
+| `mode` | Landlock and seccomp | When one cannot be applied | Reload guard |
+|---|---|---|---|
+| `enforce` (default) | Applied where the platform has them | A supported mechanism that fails stops the start, and so does a seccomp call an outer filter or security policy denies (EPERM and the like) | Yes, with Landlock |
+| `best-effort` | Applied where possible | Skipped with a warning (Landlock as a whole, never in part) | Only if Landlock applied |
+| `off` | **Neither: this removes the sandbox** | | No |
+
+In every mode capabilities are dropped, and the envelope is built, so a configured path that is
+missing stops the start (under `off` too).
+
+A platform that lacks a mechanism never stops the start, in any mode: macOS, a kernel without
+Landlock or with only ABI 1, a kernel without seccomp or its kill-process action, an emulator that
+refuses seccomp, or an architecture other than x86_64 and aarch64. Each is a `warn` line. An outer
+filter that answers the seccomp call with "not implemented" or "not supported" cannot be told
+apart from such a kernel, and is skipped even under `enforce`. So read the startup log, and do
+not assume `enforce` means confined.
+
+Use `off` only for development or to find out whether the sandbox causes a problem. On a
+production host it removes this protection, and that is the operator's decision to make.
+
+### Reading the startup report
+
+The lines go to stderr. From a Linux 7.2 aarch64 host running the example:
+
+```text
+INFO anvil::sandbox: sandbox: capabilities dropped
+INFO anvil::sandbox: sandbox: Landlock applied (17 read-only paths, 1 read-write paths, 0 socket directories, 0 Unix sockets to connect to, 1 ports)
+INFO anvil::sandbox: sandbox: seccomp applied (76 system calls allowed for aarch64 with glibc; any other kills anvil with SIGSYS, which the kernel logs as audit type 1326 naming the call)
+INFO anvil::sandbox: sandbox: a reload that needs a path or a port outside the envelope fixed at startup is refused
+```
+
+On macOS:
+
+```text
+WARN anvil::sandbox: sandbox: Landlock skipped: not Linux
+WARN anvil::sandbox: sandbox: seccomp skipped: not Linux
+```
+
+| Line | Meaning |
+|---|---|
+| `capabilities dropped` | Every capability set is empty (Linux). |
+| `Landlock applied (...)` | The counts of the envelope now enforced. |
+| `Landlock applied in part: ...` | An older kernel: the named things are not restricted. Ports need ABI 4 (Linux 6.7), Unix socket connects ABI 9. |
+| `seccomp applied (N system calls allowed for ARCH with LIBC; ...)` | The system call filter is on. |
+| `seccomp applied but unverified: ...` | x86_64: this list has never run on a real x86_64 kernel. |
+| `... skipped: <why>` | That protection is **not** active. |
+| `a reload that needs a path or a port outside the envelope ... is refused` | The [reload limits](#what-a-reload-can-no-longer-do) apply (`a path` alone below ABI 4). |
+| `<file> is directly in <dir>, too broad to grant ...` | That file alone is granted; replacing it takes a restart. |
+| `anvil runs as root (uid 0) ...` | See [Capabilities and the user](#capabilities-and-the-user). |
+
+### Preview with `validate -v`
+
+`anvil validate -v <config>` ends with what `anvil run` would do on this host: the mode, what the
+kernel offers, the lines it would log (what would be skipped and why, and any warning), and every
+path and port of the envelope with its rights and, where it is not obvious, why it is there. It
+drops nothing, confines nothing, binds nothing and creates nothing. `/proc/self` shows with the
+previewing process's own number, and an `[acme] store` that does not exist yet is marked as one
+`run` creates. A start that the sandbox would
+refuse shows as `anvil run would stop with: ...`; **the exit status still reports only whether the
+config validates**.
+
+Run it on the target host, as the user, from the working directory and with the environment
+anvil will have: `$HOME`, relative paths, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `NOTIFY_SOCKET` all
+change the result. It cannot foresee a rule or filter the kernel refuses to install.
+
+### What a reload can no longer do
+
+When Landlock is applied, a reload (SIGHUP, `anvil reload`) that needs something outside the
+envelope is refused as a whole, naming it, and the running config stays:
+
+| Change | Refused with |
+|---|---|
+| A `bind` on a port not bound at startup (ABI 4 or later) | `port N is outside the sandbox fixed at startup` |
+| A map, list, credential, database, CA file or certificate directory outside the envelope | `... is outside the sandbox fixed at startup; reading it takes a restart` |
+| A certificate link leading outside it (a new certbot lineage) | `a link in it leads to ..., which is outside the sandbox` |
+| A granted directory renamed away and a new one made in its place | `was replaced by a new one since startup` |
+| A file granted alone that was replaced | `was replaced by a new file since startup` |
+| A moved admin socket | `moving the admin socket takes a restart` |
+| A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
+| Any change to `[global.sandbox]` (refused in every mode, with or without Landlock) | `[global.sandbox] changed` |
+
+`reload-map` and the loading of a newly issued certificate follow the same limits. A link
+re-pointed to a target inside the envelope (a Kubernetes `..data` swap, `current -> releases/N`
+beside the old release) is accepted. The system files are not checked by this guard.
+
+To apply such a change, **restart anvil, or do a [binary upgrade](#binary-upgrade)**: the new
+process builds its own envelope from the config it starts with. To avoid it, name in advance what
+reloads will need in `extra_read`, or keep it in a directory the config already uses.
+
+### Upgrades
+
+A binary upgrade does not hand the sandbox over. The new process loads its config, confines itself
+from that config, and only then takes the sockets over, so it can add paths and ports. It may
+connect to the old admin socket, signal the old pid with signal 0 only, and notify systemd. It has
+no capabilities by then: **a privileged address the old process does not hand over cannot be
+bound**, and the upgrade fails before the old process stops serving. Restart instead.
+
+### Diagnosing a seccomp kill
+
+A system call outside the list ends the whole process at once with SIGSYS:
+
+- a shell reports exit status 159; systemd logs `code=dumped, status=31/SYS` (or `code=killed`);
+- the kernel writes an audit record `type=1326 ... sig=31 arch=... syscall=<n> ...`, in
+  `/var/log/audit/audit.log`, or in `journalctl -k` or `dmesg` without auditd. `ausyscall <n>`
+  (for the `arch` shown) names the call.
+
+That is a bug in anvil's list (or a library on your host doing something anvil's tests never saw):
+report the architecture, C library and call. `best-effort` does not help, since it installs the
+same filter; only `mode = "off"` removes it, and Landlock with it.
+
+On a **musl** build, an abort (a failed allocation, a panic while panicking,
+`std::process::abort`) ends by SIGSEGV (or SIGILL), not SIGABRT: the filter does not deliver the
+signal musl's abort sends, and musl then crashes on purpose. A glibc build dies by SIGABRT.
+
+### Diagnosing a Landlock denial
+
+Landlock does not kill; the operation fails with `Permission denied (os error 13)` although the
+file's mode and owner allow it. A reload usually names the path first (the guard above). Compare
+the failing path or port with the envelope `validate -v` prints; add the path to `extra_read` (or
+`extra_read_write`) and restart. The startup log says whether Landlock was applied.
+
+### Limits
+
+- **x86_64 is unverified.** No x86_64 kernel has run the seccomp filter, with glibc or musl, and
+  Landlock confinement has not been exercised on x86_64 either. A missing call kills anvil. Run
+  anvil's Linux tests on a real x86_64 host before relying on it. Tested: aarch64, Linux 7.2,
+  glibc 2.41 and musl.
+- **Root** keeps root's file ownership (see above).
+- **Name service modules** other than `files` and `dns` (systemd, myhostname, sss, ldap) have not
+  run confined. They may need a path, a socket or a system call the sandbox denies. With glibc
+  before 2.38 on an aarch64 CPU with BTI, loading such a module would be killed.
+- **UDP, outgoing TCP and abstract Unix sockets are not restricted**, nor are pathname Unix socket
+  connects below Landlock ABI 9. Landlock does not stop signals; seccomp allows signal 0 to other
+  processes and aborting itself.
+- **Write-xor-execute is partial.** Memory cannot be made executable after the fact, and only a
+  file can be mapped executable, but a file anvil may write could be written and then mapped.
+- **No SELinux policy module** is provided, and anvil has not been tried under an enforcing
+  SELinux domain.
 
 ## Rate limits and tarpit
 

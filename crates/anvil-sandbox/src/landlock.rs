@@ -22,7 +22,6 @@ use crate::SandboxEnvelope;
 
 /// What the kernel's Landlock ABI `abi` (2 or later) leaves unrestricted that a newer one
 /// would restrict, one phrase each; empty when nothing is missing.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn unrestricted(abi: u8) -> Vec<String> {
     let mut out = Vec::new();
     for (since, what) in [
@@ -44,12 +43,10 @@ pub(crate) fn unrestricted(abi: u8) -> Vec<String> {
 }
 
 /// The newest Landlock ABI the `landlock` crate in this build knows.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) const KNOWN_ABI: u8 = 10;
 
 /// The partial-support note for `abi`, `None` when the ABI restricts everything this build
 /// would.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn partial_note(abi: u8) -> Option<String> {
     let missing = unrestricted(abi);
     (!missing.is_empty()).then(|| {

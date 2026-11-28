@@ -1,0 +1,36 @@
+# Sandbox demo on loopback: anvil on 127.0.0.1:18092 answering for itself, no upstream.
+# See docs/running.md, "Sandbox".
+#
+#   anvil validate -v examples/sandbox/anvil.toml   # what `run` would sandbox here
+#   anvil run examples/sandbox/anvil.toml           # logs what was applied and skipped
+#
+# On Linux, `run` confines itself with Landlock and seccomp. On macOS both are skipped with
+# a warning and anvil serves unconfined.
+
+[global.sandbox]
+# "enforce" (the default): apply what this platform supports, and refuse to start if a
+# supported part cannot be applied. "best-effort": warn and go on instead. "off": no
+# Landlock or seccomp (capabilities are still dropped); not for production.
+mode = "enforce"
+# The sandbox already allows what the config names (here, this file's directory) and the
+# usual system files. List here what anvil needs that the config does not name: absolute
+# paths that exist. /etc/hosts exists on Linux and macOS and is granted anyway, so this line
+# only shows the form.
+extra_read = ["/etc/hosts"]
+# extra_read_write = ["/var/lib/anvil/extra"]
+
+# An admin socket needs a directory of its own, holding nothing else anvil uses, or a
+# sandboxed `run` refuses to start. `validate` needs the directory to exist.
+# [global]
+# admin_socket = "/run/anvil/admin.sock"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:18092"]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+
+[[listeners.rules]]
+then = [{ respond = { status = 200, body = "sandboxed" } }]
