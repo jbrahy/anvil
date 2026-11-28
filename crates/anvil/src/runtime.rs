@@ -431,6 +431,8 @@ struct Inner {
     handoff: Arc<AtomicBool>,
     /// Where a handoff that this process gave its sockets in stands.
     handed_off: watch::Sender<HandedOff>,
+    /// This process's random instance id.
+    instance: String,
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -441,6 +443,39 @@ pub(crate) enum HandedOff {
     Committed,
     /// The old side's last words are written and its ACME is stopped: it may exit.
     Finished,
+}
+
+/// `none`, `under_way` or `committed`. The flag is read first: a commit is stored while
+/// the flag is set, and the flag cleared only after, so a cleared flag read here means a
+/// commit (if any) is already visible in `handed`.
+pub(crate) fn upgrade_phase(flag: &AtomicBool, handed: &watch::Sender<HandedOff>) -> &'static str {
+    upgrade_phase_with(flag, handed, || {})
+}
+
+/// `upgrade_phase`, running `between` between its two reads (a test makes a commit
+/// happen there).
+fn upgrade_phase_with(
+    flag: &AtomicBool,
+    handed: &watch::Sender<HandedOff>,
+    between: impl FnOnce(),
+) -> &'static str {
+    let under_way = flag.load(Ordering::SeqCst);
+    between();
+    if *handed.borrow() >= HandedOff::Committed {
+        "committed"
+    } else if under_way {
+        "under_way"
+    } else {
+        "none"
+    }
+}
+
+/// A random id for this process (the standard library's per-process random hash keys).
+fn new_instance() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::hash::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    format!("{:016x}", h.finish())
 }
 
 /// Clears the handoff flag when dropped.
@@ -538,6 +573,7 @@ impl ReloadHandle {
                 lock: tokio::sync::Mutex::new(()),
                 handoff: Arc::new(AtomicBool::new(false)),
                 handed_off: watch::channel(HandedOff::No).0,
+                instance: new_instance(),
             }),
         })
     }
@@ -688,14 +724,17 @@ impl ReloadHandle {
     }
 
     /// `none`, `under_way` or `committed`: how a handoff of this process's sockets stands.
-    pub(crate) fn upgrade_phase(&self) -> &'static str {
-        if *self.inner.handed_off.borrow() >= HandedOff::Committed {
-            "committed"
-        } else if self.inner.handoff.load(Ordering::SeqCst) {
-            "under_way"
-        } else {
-            "none"
-        }
+    /// `(upgrade, drain)` as one snapshot: the upgrade phase (`upgrade_phase`) is read
+    /// before the drain phase, so `none` with `serving` is never seen for a handoff that
+    /// committed.
+    pub(crate) fn upgrade_snapshot(&self) -> (&'static str, &'static str) {
+        let upgrade = upgrade_phase(&self.inner.handoff, &self.inner.handed_off);
+        (upgrade, self.inner.drain.phase())
+    }
+
+    /// This process's instance id, reported in a handoff and by `show-config`.
+    pub(crate) fn instance(&self) -> &str {
+        &self.inner.instance
     }
 
     /// Completes once a handoff committed.
@@ -1279,6 +1318,26 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    /// N2. Regression that fails it: the upgrade phase reads the commit before the flag,
+    /// so a commit and the flag's clearing between the two reads give `none` for a
+    /// handoff that committed (and a new process would drain and exit too).
+    #[test]
+    fn a_commit_between_the_reads_is_never_none() {
+        let flag = AtomicBool::new(true);
+        let handed = watch::channel(HandedOff::No).0;
+        let phase = upgrade_phase_with(&flag, &handed, || {
+            handed.send_replace(HandedOff::Committed);
+            flag.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(phase, "committed");
+        // And the ordinary readings.
+        assert_eq!(upgrade_phase(&flag, &handed), "committed");
+        let (flag, handed) = (AtomicBool::new(false), watch::channel(HandedOff::No).0);
+        assert_eq!(upgrade_phase(&flag, &handed), "none");
+        flag.store(true, Ordering::SeqCst);
+        assert_eq!(upgrade_phase(&flag, &handed), "under_way");
+    }
     use super::*;
 
     fn policy(src: &str) -> Policy {

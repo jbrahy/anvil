@@ -800,18 +800,18 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
                 announce(bound);
                 notify_main_pid();
                 let wait = limits.upgrade_timeout.0;
-                drop(give_up);
+                drop((give_up, from));
+                let old = h.old.clone();
                 tokio::spawn(async move {
                     if !(closed && h.acme_stopped(wait).await) {
                         eprintln!(
                             "anvil: the old anvil did not say its ACME stopped; starting ACME \
-                             once it has exited"
+                             once it (pid {}) has exited",
+                            shown_pid(&old)
                         );
-                        crate::upgrade::wait_gone(&from).await;
+                        old.wait_gone().await;
                     }
-                    if let Some(go) = acme_go {
-                        let _ = go.send(());
-                    }
+                    serve_alone(acme_go);
                 });
             }
             crate::upgrade::Outcome::Unknown(why) => {
@@ -821,8 +821,9 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
                      socket shows how it stands"
                 );
                 announce(bound);
-                drop(h);
-                tokio::spawn(resolve(from, take_over, acme_go, give_up));
+                let old = h.old.clone();
+                drop((h, from));
+                tokio::spawn(resolve(old, take_over, acme_go, give_up));
             }
         },
     }
@@ -935,47 +936,81 @@ impl TakeOver {
     }
 }
 
-/// After an upgrade whose outcome is unknown: watches the old process's admin socket at
-/// `from` until it says how it stands. Gone: this process takes over (admin socket, main
-/// pid, ACME). Committed or draining: it waits for it to be gone. Not committed and
-/// serving: this process drains and fails through `give_up`. Under way or unclear: it
+/// After an upgrade whose outcome is unknown: watches the old process (its pid, and its
+/// admin socket answers that carry its instance id) until it shows how it stands.
+/// Committed: this process takes over the admin socket and systemd's main pid at once,
+/// and ACME once the old one is gone. Gone: it takes over everything. Draining without a
+/// commit: it waits for it to be gone. Not committed and serving: it drains and fails
+/// through `give_up`. Under way or unclear (its own answer, a third process's, none): it
 /// looks again.
 async fn resolve(
-    from: PathBuf,
+    old: crate::upgrade::Old,
     take_over: TakeOver,
     acme_go: Option<tokio::sync::oneshot::Sender<()>>,
     give_up: tokio::sync::oneshot::Sender<io::Error>,
 ) {
     use crate::upgrade::OldState;
+    let mut take_over = Some(take_over);
     let mut said = false;
     loop {
-        match crate::upgrade::probe(&from).await {
+        match old.look().await {
             OldState::Gone => break,
             OldState::NotCommitted => {
                 eprintln!(
                     "anvil: the old anvil did not commit the upgrade and serves on; this one \
                      drains and exits"
                 );
-                take_over.reload.begin_handed_off_drain();
+                if let Some(t) = take_over {
+                    t.reload.begin_handed_off_drain();
+                }
                 let _ = give_up.send(io::Error::other(
                     "upgrade handoff not committed by the running anvil, which serves on",
                 ));
                 return;
             }
-            OldState::Committed | OldState::Draining if !said => {
-                eprintln!("anvil: the old anvil is draining; taking over once it has exited");
+            // As good as `committed` on the wire: the admin socket and main pid now.
+            OldState::Committed => {
+                if let Some(t) = take_over.take() {
+                    eprintln!(
+                        "anvil: the old anvil committed the upgrade; taking over its admin \
+                         socket now, ACME once it (pid {}) has exited",
+                        shown_pid(&old)
+                    );
+                    t.run();
+                    notify_main_pid();
+                }
+            }
+            OldState::Draining if !said => {
+                eprintln!(
+                    "anvil: the old anvil is draining; taking over once it (pid {}) has exited",
+                    shown_pid(&old)
+                );
                 said = true;
             }
             _ => {}
         }
         tokio::time::sleep(crate::upgrade::POLL).await;
     }
-    eprintln!("anvil: the old anvil is gone; taking over");
-    take_over.run();
-    notify_main_pid();
+    if let Some(t) = take_over {
+        eprintln!("anvil: the old anvil is gone; taking over");
+        t.run();
+        notify_main_pid();
+    }
+    serve_alone(acme_go);
+}
+
+/// The old process's pid as a message shows it.
+fn shown_pid(old: &crate::upgrade::Old) -> String {
+    old.pid().map_or_else(|| "?".to_string(), |p| p.to_string())
+}
+
+/// The old process's ACME has stopped (or it is gone): this one starts its own, and
+/// serves alone.
+fn serve_alone(acme_go: Option<tokio::sync::oneshot::Sender<()>>) {
     if let Some(go) = acme_go {
         let _ = go.send(());
     }
+    eprintln!("anvil: upgrade complete: serving alone, ACME (if configured) runs here");
 }
 
 /// Every configured address, bound, in config order.

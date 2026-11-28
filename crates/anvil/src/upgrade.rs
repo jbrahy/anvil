@@ -263,6 +263,9 @@ struct Hello {
     listeners: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// The old process's instance id, with the listener count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance: Option<String>,
 }
 
 /// What travels with each listening socket. The new process trusts none of it for
@@ -315,6 +318,7 @@ pub(crate) async fn serve_handoff(
                 ok: false,
                 listeners: None,
                 error: Some(why),
+                instance: None,
             };
             let _ = wire.send(&answer, Instant::now() + LAST_WORD).await;
         }
@@ -378,6 +382,7 @@ async fn hand_over(
         ok: true,
         listeners: Some(handed.len()),
         error: None,
+        instance: Some(handle.instance().to_string()),
     };
     wire.send(&hello, deadline).await?;
     wire.expect::<Ack>(deadline).await?;
@@ -421,6 +426,8 @@ pub(crate) struct Received {
 pub(crate) struct Handoff {
     wire: Wire,
     pub(crate) received: Vec<Received>,
+    /// The process the sockets came from.
+    pub(crate) old: Old,
 }
 
 /// The new process's side up to holding the sockets: connects to `socket`, asks for the
@@ -431,7 +438,8 @@ pub(crate) async fn request_handoff(socket: &Path, within: Duration) -> io::Resu
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket))
         .await
         .map_err(|_| fail("timed out connecting"))??;
-    let peer = stream.peer_cred().ok().map(|c| c.uid());
+    let cred = stream.peer_cred().ok();
+    let peer = cred.map(|c| c.uid());
     if !same_user_or_root(peer, euid()) {
         return Err(fail(
             "the admin socket is served by neither root nor this user",
@@ -446,6 +454,16 @@ pub(crate) async fn request_handoff(socket: &Path, within: Duration) -> io::Resu
         return Err(fail(format!("the running anvil refused: {why}")));
     }
     let count = hello.listeners.ok_or_else(|| fail("no listener count"))?;
+    let instance = hello
+        .instance
+        .filter(|i| !i.is_empty() && i.len() <= 64)
+        .ok_or_else(|| fail("no instance id"))?;
+    let old = Old {
+        pid: cred.and_then(|c| c.pid()),
+        uid: peer.unwrap_or(0),
+        instance,
+        socket: socket.to_path_buf(),
+    };
     if count > MAX_LISTENERS {
         return Err(fail(format!("more than {MAX_LISTENERS} listening sockets")));
     }
@@ -465,7 +483,11 @@ pub(crate) async fn request_handoff(socket: &Path, within: Duration) -> io::Resu
         });
         wire.send(&Ack { ack: True }, deadline).await?;
     }
-    Ok(Handoff { wire, received })
+    Ok(Handoff {
+        wire,
+        received,
+        old,
+    })
 }
 
 /// What the old process answered to `ready`.
@@ -500,6 +522,7 @@ impl Handoff {
                 ok: false,
                 listeners: None,
                 error,
+                instance: None,
             }) => Outcome::Refused(error.unwrap_or_default()),
             _ => Outcome::Unknown("an answer that is neither a commit nor a refusal".to_string()),
         }
@@ -520,10 +543,10 @@ impl Handoff {
     }
 }
 
-/// The old process as its admin socket shows it, after a handoff whose outcome is unknown.
+/// The old process as the new one knows it, after a handoff whose outcome it waits on.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OldState {
-    /// Nothing listens on the socket: the old process is gone.
+    /// Its process no longer exists.
     Gone,
     /// It committed the handoff (it drains to exit).
     Committed,
@@ -533,59 +556,98 @@ pub(crate) enum OldState {
     NotCommitted,
     /// No handoff committed, but it drains (a signal or the `drain` command): it goes.
     Draining,
-    /// No answer that says: try again.
+    /// It lives, but its admin socket says nothing about it: no answer, a refusal, no
+    /// socket, or an answer from another process (this one, or a third anvil). Look again.
     Unclear,
+}
+
+/// The process this one upgraded from, identified positively: the pid and uid the kernel
+/// gave for the handoff connection's peer, and the random instance id it sent.
+#[derive(Clone, Debug)]
+pub(crate) struct Old {
+    pid: Option<i32>,
+    uid: u32,
+    instance: String,
+    socket: std::path::PathBuf,
 }
 
 /// How long one look at the old process's admin socket may take.
 const PROBE_WAIT: Duration = Duration::from_secs(2);
 
-/// Asks the anvil on `socket` (`show-config`) where it stands.
-pub(crate) async fn probe(socket: &Path) -> OldState {
-    let stream = match tokio::time::timeout(PROBE_WAIT, UnixStream::connect(socket)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e))
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
+impl Old {
+    /// Whether the old process may still exist. Signal 0 to its pid: no such process is
+    /// gone; a refusal (EPERM) is a process of another user, which is the old one only if
+    /// that ran as another user (root), else its pid was reused; anything else counts as
+    /// alive. A pid reused by a process of the same user (or the old one a zombie) keeps
+    /// this waiting: never too early, only too long. Without a pid (a platform that gives
+    /// none) the socket decides: nothing listening is gone.
+    fn alive(&self) -> Option<bool> {
+        let pid = self.pid?;
+        Some(
+            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+                Ok(()) => true,
+                Err(nix::errno::Errno::ESRCH) => false,
+                Err(nix::errno::Errno::EPERM) => self.uid != euid(),
+                Err(_) => true,
+            },
+        )
+    }
+
+    /// Where the old process stands. Only an answer carrying its instance id counts as
+    /// its own; nothing about the socket alone makes it gone while its pid lives.
+    pub(crate) async fn look(&self) -> OldState {
+        let alive = self.alive();
+        if alive == Some(false) {
             return OldState::Gone;
         }
-        _ => return OldState::Unclear,
-    };
-    let peer = stream.peer_cred().ok().map(|c| c.uid());
-    if !same_user_or_root(peer, euid()) {
-        return OldState::Unclear;
+        let stream = match tokio::time::timeout(PROBE_WAIT, UnixStream::connect(&self.socket)).await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e))
+                if alive.is_none()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+            {
+                return OldState::Gone;
+            }
+            _ => return OldState::Unclear,
+        };
+        let mut wire = Wire::new(stream);
+        let deadline = Instant::now() + PROBE_WAIT;
+        let request = serde_json::json!({ "cmd": "show-config" });
+        if wire.send(&request, deadline).await.is_err() {
+            return OldState::Unclear;
+        }
+        let Ok((line, fds)) = wire.recv(deadline).await else {
+            return OldState::Unclear;
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            return OldState::Unclear;
+        };
+        if !fds.is_empty() || v["ok"] != true || v["instance"] != self.instance.as_str() {
+            return OldState::Unclear;
+        }
+        match (v["upgrade"].as_str(), v["drain"].as_str()) {
+            (Some("committed"), _) => OldState::Committed,
+            (Some("under_way"), _) => OldState::UnderWay,
+            (Some("none"), Some("serving")) => OldState::NotCommitted,
+            (Some("none"), Some(_)) => OldState::Draining,
+            _ => OldState::Unclear,
+        }
     }
-    let mut wire = Wire::new(stream);
-    let deadline = Instant::now() + PROBE_WAIT;
-    let request = serde_json::json!({ "cmd": "show-config" });
-    if wire.send(&request, deadline).await.is_err() {
-        return OldState::Unclear;
-    }
-    let Ok((line, fds)) = wire.recv(deadline).await else {
-        return OldState::Unclear;
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
-        return OldState::Unclear;
-    };
-    if !fds.is_empty() || v["ok"] != true {
-        return OldState::Unclear;
-    }
-    match (v["upgrade"].as_str(), v["drain"].as_str()) {
-        (Some("committed"), _) => OldState::Committed,
-        (Some("under_way"), _) => OldState::UnderWay,
-        (Some("none"), Some("serving")) => OldState::NotCommitted,
-        (Some("none"), Some(_)) => OldState::Draining,
-        _ => OldState::Unclear,
-    }
-}
 
-/// Waits until nothing listens on `socket` any more.
-pub(crate) async fn wait_gone(socket: &Path) {
-    while probe(socket).await != OldState::Gone {
-        tokio::time::sleep(POLL).await;
+    /// Waits until the old process is gone.
+    pub(crate) async fn wait_gone(&self) {
+        while self.look().await != OldState::Gone {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// The old process's pid, for messages.
+    pub(crate) fn pid(&self) -> Option<i32> {
+        self.pid
     }
 }
 
@@ -615,6 +677,37 @@ fn listening_tcp(fd: OwnedFd) -> io::Result<std::net::TcpListener> {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    fn old(pid: Option<i32>, uid: u32) -> Old {
+        Old {
+            pid,
+            uid,
+            instance: "x".to_string(),
+            socket: std::path::PathBuf::from("/nonexistent/anvil-test.sock"),
+        }
+    }
+
+    /// N1, N5. Regression that fails it: liveness of the old process is judged by
+    /// anything but its pid: a process that ended (and was reaped) reads as alive, a live
+    /// one as gone, or a refusal (EPERM) is read the wrong way: alive when the old process
+    /// ran as another user (root), reused when it ran as this one.
+    #[test]
+    fn old_process_liveness_is_its_pid() {
+        let me = std::process::id() as i32;
+        assert_eq!(old(Some(me), euid()).alive(), Some(true));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let ended = child.id() as i32;
+        child.wait().unwrap();
+        assert_eq!(old(Some(ended), euid()).alive(), Some(false));
+        assert_eq!(old(None, euid()).alive(), None);
+        // Where pid 1 belongs to another user (not in a container run as its user), the
+        // refusal decides by the old process's uid.
+        let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(1), None);
+        if probe == Err(nix::errno::Errno::EPERM) {
+            assert_eq!(old(Some(1), euid().wrapping_add(1)).alive(), Some(true));
+            assert_eq!(old(Some(1), euid()).alive(), Some(false));
+        }
+    }
 
     /// Security. Regression that fails it: another local user (an `admin_group` member
     /// included) may take the listening sockets, or a peer whose uid is unknown may.
@@ -675,6 +768,7 @@ mod tests {
                 ok: true,
                 listeners: Some(1),
                 error: None,
+                instance: Some("fake".to_string()),
             };
             old.send(&hello, soon()).await.unwrap();
             let _ = old.recv(soon()).await;

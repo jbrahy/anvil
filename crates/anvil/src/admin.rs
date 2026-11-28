@@ -616,9 +616,13 @@ struct ConfigReport {
     client_connections: usize,
     /// `none`, `under_way` or `committed`: a binary upgrade handoff of the listeners.
     upgrade: &'static str,
+    /// This process's random instance id: tells an upgrading process whether the socket
+    /// still belongs to the process it took over from.
+    instance: String,
 }
 
 fn show_config(handle: &ReloadHandle) -> AdminResponse {
+    let (upgrade, drain) = handle.upgrade_snapshot();
     let runtime = handle.runtime().load_full();
     let s = runtime.policy.summary();
     AdminResponse::success(&ConfigReport {
@@ -632,9 +636,10 @@ fn show_config(handle: &ReloadHandle) -> AdminResponse {
         lists: s.lists,
         list_entries: s.list_entries,
         policy_hash: runtime.policy.digest().to_owned(),
-        drain: handle.drain().phase(),
+        drain,
         client_connections: handle.drain().connections(),
-        upgrade: handle.upgrade_phase(),
+        upgrade,
+        instance: handle.instance().to_string(),
     })
 }
 
