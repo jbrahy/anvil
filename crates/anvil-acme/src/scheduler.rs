@@ -422,6 +422,9 @@ struct State {
     cannot_renew: HashMap<String, OffsetDateTime>,
     /// Planned directories found holding no certificate, already logged.
     absent: HashSet<String>,
+    /// Planned directories an operator asked to renew now (`renew`): due at once, until an
+    /// attempt starts. Limits and backoff still apply.
+    forced: HashSet<String>,
     /// Answers DNS-01 and the address check; `None` when neither is configured.
     dns: Option<Arc<DnsSolver>>,
     /// Zone answers by name, with when they were found.
@@ -1091,7 +1094,8 @@ impl Shared {
             {
                 continue;
             }
-            if track.failures == 0 && due.is_some_and(|t| t > now) {
+            // Not due yet, unless an operator asked for it: then only this check is skipped.
+            if track.failures == 0 && due.is_some_and(|t| t > now) && !st.forced.contains(&dir) {
                 continue;
             }
             if track.challenge >= challenges.len() {
@@ -1261,6 +1265,7 @@ impl Shared {
             if let Some(preflight) = preflight {
                 // DNS-01 is this certificate's only challenge: a failed round, no order.
                 track.last_attempt = Some(now);
+                st.forced.remove(&dir);
                 st.busy_dirs.insert(dir.clone());
                 st.busy_names.extend(names.iter().cloned());
                 jobs.push(Job {
@@ -1316,6 +1321,7 @@ impl Shared {
             };
             let challenge_index = track.challenge;
             track.last_attempt = Some(now);
+            st.forced.remove(&dir);
             st.busy_dirs.insert(dir.clone());
             st.busy_names.extend(names.iter().cloned());
             jobs.push(Job {
@@ -1364,6 +1370,8 @@ impl Shared {
         st.expired.retain(|d, _| relevant.contains(d));
         st.ari_checked.retain(|d, _| relevant.contains(d));
         st.cannot_renew.retain(|d, _| relevant.contains(d));
+        let plan = &st.plan;
+        st.forced.retain(|d| plan.iter().any(|c| &c.dir == d));
         st.zones.retain(|_, (at, _)| now - *at < DNS_VERDICT_TTL);
         st.addresses.retain(|_, v| now - v.at < ADDRESS_RECHECK);
 
@@ -1989,6 +1997,7 @@ impl Scheduler {
                     ari_checked: HashMap::new(),
                     cannot_renew: HashMap::new(),
                     absent: HashSet::new(),
+                    forced: HashSet::new(),
                     dns,
                     zones: HashMap::new(),
                     addresses: HashMap::new(),
@@ -2062,6 +2071,22 @@ impl SchedulerHandle {
             }
         }
         self.shared.wake.notify_one();
+    }
+
+    /// Ask for an attempt on planned certificate directory `dir` now, outside its renewal
+    /// schedule, and tick at once. It is not a bypass: the hourly, concurrent and weekly
+    /// order limits, a failing certificate's backoff and a give-up all still hold, and the
+    /// attempt waits for them. False, and nothing asked, when `dir` is not in the plan.
+    pub fn renew(&self, dir: &str) -> bool {
+        {
+            let mut st = lock(&self.shared.state);
+            if !st.plan.iter().any(|c| c.dir == dir) {
+                return false;
+            }
+            st.forced.insert(dir.to_string());
+        }
+        self.shared.wake.notify_one();
+        true
     }
 
     /// What is known of each certificate directory the scheduler has looked at.

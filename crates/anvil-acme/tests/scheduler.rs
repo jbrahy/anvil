@@ -3009,3 +3009,98 @@ mod dns01 {
             .is_some_and(|v| v["failing"].as_object().is_some_and(|m| !m.is_empty()))
     }
 }
+
+/// `count` young (not yet due) managed certificates `young-<i>.example`, all planned.
+fn young_rig(cfg: impl FnOnce(&mut AcmeSettings), count: usize) -> (Rig, Vec<String>) {
+    let t = t0();
+    let names: Vec<String> = (0..count).map(|i| format!("young-{i}.example")).collect();
+    let seeded = names.clone();
+    let rig = Rig::seeded(cfg, FakeIssuer::new, move |store| {
+        for n in &seeded {
+            Seed::new(
+                n,
+                &[n.as_str()],
+                t - Duration::days(10),
+                t + Duration::days(80),
+            )
+            .write(store);
+        }
+    });
+    rig.sched.set_plan(names.iter().map(|n| req(n)).collect());
+    (rig, names)
+}
+
+/// Regression caught: `renew` does nothing for a certificate that is not due (the
+/// operator's forced renewal never orders), keeps ordering it after the attempt, or accepts
+/// a directory the plan does not hold.
+#[tokio::test]
+async fn renew_orders_a_certificate_not_yet_due() {
+    let (rig, names) = young_rig(|_| {}, 1);
+    rig.settle().await;
+    assert!(
+        rig.issuer.calls().is_empty(),
+        "a young certificate was ordered"
+    );
+    assert!(rig.sched.renew(&names[0]));
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for(&names[0]).len(), 1);
+    // One attempt per request.
+    rig.clock.advance(Duration::minutes(5));
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for(&names[0]).len(), 1);
+    assert!(!rig.sched.renew("not-planned.example"));
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls().len(), 1);
+}
+
+/// Security (CA rate limits). Regression caught: `renew` bypasses the hourly order limit,
+/// so an operator (or a script calling the admin socket in a loop) can spend the CA's
+/// rate limits; or a refused request is dropped instead of waiting for the limit.
+#[tokio::test]
+async fn renew_never_exceeds_the_order_limits() {
+    let (rig, names) = young_rig(
+        |c| {
+            c.orders_per_hour = 2;
+            c.per_domain_per_week = 1000;
+        },
+        4,
+    );
+    for _ in 0..3 {
+        for n in &names {
+            assert!(rig.sched.renew(n));
+        }
+        rig.settle().await;
+    }
+    assert_eq!(rig.issuer.calls().len(), 2, "over the hourly limit");
+    // The others wait for the limit, then go.
+    rig.clock.advance(Duration::minutes(61));
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls().len(), 4);
+    assert_eq!(names_ordered(&rig.issuer).len(), 4);
+}
+
+/// Security (CA rate limits). Regression caught: `renew` skips a failing certificate's
+/// backoff, so a certificate the CA keeps refusing is ordered again at once on request.
+#[tokio::test]
+async fn renew_respects_backoff() {
+    let t = t0();
+    let name = "backoff.example";
+    let rig = Rig::seeded(
+        |_| {},
+        FakeIssuer::new,
+        |store| {
+            let names = [name];
+            let mut x = Seed::new(name, &names, t - Duration::days(10), t + Duration::days(80));
+            x.failures = 2;
+            x.next_attempt = Some(t + Duration::hours(1));
+            x.write(store);
+        },
+    );
+    rig.sched.set_plan(vec![req(name)]);
+    assert!(rig.sched.renew(name));
+    rig.settle().await;
+    assert!(rig.issuer.calls().is_empty(), "ordered during its backoff");
+    rig.clock.advance(Duration::hours(1));
+    rig.settle().await;
+    assert_eq!(rig.issuer.calls_for(name).len(), 1);
+}

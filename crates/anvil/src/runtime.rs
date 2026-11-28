@@ -3,6 +3,7 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
+use crate::server::{ListenerSupervisor, Wiring};
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
@@ -11,10 +12,11 @@ use anvil_tls::{CertStore, SniResolver};
 use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig};
 use arc_swap::ArcSwap;
 use rustls::RootCertStore;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -24,11 +26,13 @@ pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// One config snapshot. Dropping the last reference stops its upstreams' health checks.
 pub struct Runtime {
     pub(crate) policy: Policy,
-    pub(crate) upstreams: Upstreams,
+    /// Shared with a snapshot that `reload-map` builds from this one, so its health state
+    /// and connection pools carry over.
+    pub(crate) upstreams: Arc<Upstreams>,
     /// Per upstream: the longest gap allowed between response body frames.
     pub(crate) body_gap: BTreeMap<String, Duration>,
     /// The facilitator client; set exactly when the config has an `[x402]` section.
-    pub(crate) facilitator: Option<Facilitator>,
+    pub(crate) facilitator: Option<Arc<Facilitator>>,
     /// When this snapshot was built.
     pub(crate) loaded_at: time::OffsetDateTime,
 }
@@ -46,9 +50,11 @@ impl Runtime {
     ) -> Result<Runtime, String> {
         let facilitator = match policy.x402() {
             None => None,
-            Some(x) => Some(facilitator(x, roots)?.with_permits(permits.clone())),
+            Some(x) => Some(Arc::new(
+                facilitator(x, roots)?.with_permits(permits.clone()),
+            )),
         };
-        let upstreams = Upstreams::from_config(policy.upstreams());
+        let upstreams = Arc::new(Upstreams::from_config(policy.upstreams()));
         let body_gap = policy
             .upstreams()
             .iter()
@@ -110,14 +116,95 @@ fn admin_settings(config: &anvil_config::Config) -> (Option<PathBuf>, Option<Str
     (g.admin_socket.clone(), g.admin_group.clone())
 }
 
-/// What a reload may not change: listener names, binds and TLS on or off, in order.
-type ListenerKey = (String, Vec<String>, bool);
+/// One bound address of a listener: its name, the `bind` entry as written and TLS on or
+/// off. A reload compares these to find what to bind and what to close.
+pub(crate) type ListenerKey = (String, String, bool);
 
 fn listener_keys(listeners: &[Listener]) -> Vec<ListenerKey> {
     listeners
         .iter()
-        .map(|l| (l.name.clone(), l.bind.clone(), l.tls.is_some()))
+        .flat_map(|l| {
+            l.bind
+                .iter()
+                .map(|b| (l.name.clone(), b.clone(), l.tls.is_some()))
+        })
         .collect()
+}
+
+/// One listener address a reload starts or stops serving. A changed `bind` (or TLS turned
+/// on or off) is the old address removed and the new one added, under the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "lowercase")]
+pub enum ListenerChange {
+    Added {
+        listener: String,
+        bind: String,
+        tls: bool,
+    },
+    Removed {
+        listener: String,
+        bind: String,
+    },
+}
+
+/// What a successful reload did: its warnings (an empty list when there were none) and
+/// the listener addresses it added and removed, removals first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    pub diagnostics: Vec<String>,
+    pub listener_changes: Vec<ListenerChange>,
+}
+
+impl ReloadOutcome {
+    /// The outcome as `anvil: ...` lines, after the `anvil: reloaded` line. Warnings are
+    /// not repeated: they went to stderr as they were found.
+    fn change_lines(&self) -> impl Iterator<Item = String> {
+        self.listener_changes.iter().map(|c| match c {
+            ListenerChange::Added { listener, bind, .. } => {
+                format!("anvil: listener {listener:?} on {bind}")
+            }
+            ListenerChange::Removed { listener, bind } => {
+                format!("anvil: listener {listener:?} on {bind} closed")
+            }
+        })
+    }
+}
+
+/// A `[maps]` or a `[lists]` entry, for `reload-map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataKind {
+    Map,
+    List,
+}
+
+/// Why `reload-map` kept the running data.
+#[derive(Debug)]
+pub(crate) enum MapError {
+    /// The config declares no such map or list.
+    Unknown,
+    /// The file did not load or compile; every problem found.
+    Failed(Vec<String>),
+}
+
+/// The addresses to close (in `old`, not in `new`) then the ones to bind (in `new`, not in
+/// `old`), each in config order. Pure: nothing is bound or closed here.
+pub(crate) fn listener_changes(old: &[ListenerKey], new: &[ListenerKey]) -> Vec<ListenerChange> {
+    let removed = old
+        .iter()
+        .filter(|k| !new.contains(k))
+        .map(|(listener, bind, _)| ListenerChange::Removed {
+            listener: listener.clone(),
+            bind: bind.clone(),
+        });
+    let added = new
+        .iter()
+        .filter(|k| !old.contains(k))
+        .map(|(listener, bind, tls)| ListenerChange::Added {
+            listener: listener.clone(),
+            bind: bind.clone(),
+            tls: *tls,
+        });
+    removed.chain(added).collect()
 }
 
 /// Loads the certificate store. With `[acme]`, a default certificate that is absent from
@@ -254,6 +341,20 @@ impl AcmeControl {
         slot.1.0.iter().map(|c| c.dir.clone()).collect()
     }
 
+    /// Asks the scheduler for an attempt on planned certificate `dir` now, within its
+    /// limits and backoff.
+    pub(crate) fn renew(&self, dir: &str) -> Result<(), &'static str> {
+        let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if !slot.1.0.iter().any(|c| c.dir == dir) {
+            return Err("unknown certificate");
+        }
+        match &slot.0 {
+            None => Err("the ACME scheduler has not started yet (its account is not loaded)"),
+            Some(h) if h.renew(dir) => Ok(()),
+            Some(_) => Err("unknown certificate"),
+        }
+    }
+
     pub(crate) fn attach(&self, handle: anvil_acme::SchedulerHandle) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         // A reload may have replaced the solver since the scheduler was built.
@@ -265,7 +366,18 @@ impl AcmeControl {
 
 struct Inner {
     path: PathBuf,
-    listeners: Vec<ListenerKey>,
+    /// The listener addresses being served, as of the last successful start or reload.
+    listeners: Mutex<Vec<ListenerKey>>,
+    /// The config and data files the running snapshot was compiled from; `reload-map`
+    /// compiles them again with one file read anew.
+    loaded: Mutex<Arc<LoadedConfig>>,
+    /// The accept loops, once `serve` runs; weak, so the handle never keeps them open.
+    supervisor: Mutex<Weak<ListenerSupervisor>>,
+    /// The TLS config and HTTP-01 answers `prepare` gave the listeners, for listeners a
+    /// reload adds.
+    wiring: OnceLock<Wiring>,
+    /// The last successful reload's outcome.
+    last: Mutex<Option<ReloadOutcome>>,
     limits: Limits,
     /// `[acme]` as started; changing it takes a restart.
     acme_config: Option<anvil_config::schema::Acme>,
@@ -347,7 +459,11 @@ impl ReloadHandle {
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
-                listeners: listener_keys(&loaded.config.listeners),
+                listeners: Mutex::new(listener_keys(&loaded.config.listeners)),
+                loaded: Mutex::new(Arc::new(loaded.clone())),
+                supervisor: Mutex::new(Weak::new()),
+                wiring: OnceLock::new(),
+                last: Mutex::new(None),
                 limits,
                 acme_config: loaded.config.acme.clone(),
                 admin: admin_settings(&loaded.config),
@@ -457,6 +573,88 @@ impl ReloadHandle {
         acme.map(|a| a.activity()).unwrap_or_default()
     }
 
+    /// `renew-cert`: an attempt on certificate `name` (a store directory of the ACME plan)
+    /// outside its schedule, still within the order limits and backoff.
+    pub(crate) fn renew(&self, name: &str) -> Result<(), &'static str> {
+        match self.inner.acme.get() {
+            None => Err("there is no [acme] section, so no certificate to renew"),
+            Some(acme) => acme.renew(name),
+        }
+    }
+
+    /// `reload-map`: reads the file of one map or list again and swaps only it in, under
+    /// the reload lock. Every other part of the running config, the other files' data as
+    /// last read included, is compiled again unchanged; stick tables, upstream health and
+    /// connection pools and the facilitator client carry over. A file that does not load or
+    /// compile keeps the running data and returns why. Returns the new entry count. Runs in
+    /// its own task, like `reload`.
+    pub(crate) async fn reload_map(&self, kind: DataKind, name: String) -> Result<usize, MapError> {
+        let me = self.clone();
+        tokio::spawn(async move { me.reload_map_now(kind, name).await })
+            .await
+            .unwrap_or_else(|e| Err(MapError::Failed(vec![format!("reload-map failed: {e}")])))
+    }
+
+    async fn reload_map_now(&self, kind: DataKind, name: String) -> Result<usize, MapError> {
+        let _one = self.inner.lock.lock().await;
+        let loaded = self
+            .inner
+            .loaded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (next, policy, entries) = tokio::task::spawn_blocking(move || {
+            let text = |d: Vec<anvil_config::Diagnostic>| {
+                MapError::Failed(d.iter().map(ToString::to_string).collect())
+            };
+            let files = match kind {
+                DataKind::Map => &loaded.data.maps,
+                DataKind::List => &loaded.data.lists,
+            };
+            let path = files.get(&name).ok_or(MapError::Unknown)?.path.clone();
+            let file = match kind {
+                DataKind::Map => anvil_config::read_map_file(&path),
+                DataKind::List => anvil_config::read_list_file(&path),
+            }
+            .map_err(text)?;
+            let mut next = LoadedConfig::clone(&loaded);
+            let files = match kind {
+                DataKind::Map => &mut next.data.maps,
+                DataKind::List => &mut next.data.lists,
+            };
+            files.insert(name.clone(), file);
+            let policy = Policy::compile(&next).map_err(text)?;
+            let compiled = match kind {
+                DataKind::Map => policy.map_files(),
+                DataKind::List => policy.list_files(),
+            };
+            let entries = compiled
+                .iter()
+                .find(|f| f.name == name)
+                .map_or(0, |f| f.entries);
+            Ok((next, policy, entries))
+        })
+        .await
+        .map_err(|e| MapError::Failed(vec![format!("reload-map failed: {e}")]))??;
+        // Nothing fallible from here. The config is the running one, so the stick tables
+        // (kept by identity) and the upstreams stay as they are.
+        let old = self.inner.runtime.load_full();
+        let runtime = Runtime {
+            policy,
+            upstreams: old.upstreams.clone(),
+            body_gap: old.body_gap.clone(),
+            facilitator: old.facilitator.clone(),
+            loaded_at: time::OffsetDateTime::now_utc(),
+        };
+        // Maps and lists feed the certificate names.
+        if let Some(acme) = self.inner.acme.get() {
+            acme.set_plan(acme_plan(&runtime.policy));
+        }
+        self.inner.runtime.store(Arc::new(runtime));
+        *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+        Ok(entries)
+    }
+
     pub(crate) fn limits(&self) -> &Limits {
         &self.inner.limits
     }
@@ -534,33 +732,69 @@ impl ReloadHandle {
     }
 
     /// Loads and compiles the config file, loads the certificate store and, with
-    /// `[acme.dns]`, reads the DNS provider credentials again. Any error (a credentials
-    /// file other users can read included) keeps the running config, certificates and
-    /// providers and returns every error; a change to the listeners, `[global.limits]`,
+    /// `[acme.dns]`, reads the DNS provider credentials again, then binds every listener
+    /// address the config adds. Any error (a credentials file other users can read, an
+    /// address that cannot be bound) keeps the running config, certificates, providers and
+    /// listeners, all of them, and returns every error; a change to `[global.limits]`,
     /// `[global] admin_socket` or `admin_group`, or `[acme]` is refused (they take a
-    /// restart). Certificate
-    /// directories other than the default that fail to load are skipped with a warning on
-    /// stderr, as at startup.
-    pub async fn reload(&self) -> Result<(), Vec<String>> {
+    /// restart), and so is a first TLS listener when anvil started without one. Only once
+    /// nothing failed is it all committed: the new snapshot, the new listeners accepting
+    /// and the removed ones closed (their connections finish on their own). Returns once
+    /// the removed listening sockets are closed. Certificate directories other than the
+    /// default that fail to load are skipped with a warning on stderr, as at startup, and
+    /// listed in the outcome. Runs in its own task: a caller that goes away (an admin
+    /// client that disconnects) does not stop it part way. One reload at a time.
+    pub async fn reload(&self) -> Result<ReloadOutcome, Vec<String>> {
+        let me = self.clone();
+        tokio::spawn(async move { me.reload_now().await })
+            .await
+            .unwrap_or_else(|e| Err(vec![format!("reload task failed: {e}")]))
+    }
+
+    async fn reload_now(&self) -> Result<ReloadOutcome, Vec<String>> {
         let _one = self.inner.lock.lock().await;
         let inner = self.inner.clone();
         // Off the async workers: file reads, compiling, and the upstream and facilitator
         // clients' trust roots. The new runtime (and its health checks) exists only once
         // nothing failed.
-        let (runtime, store, dns) = tokio::task::spawn_blocking(move || {
-            let (policy, store, dns) = inner.prepare()?;
+        let (next, runtime) = tokio::task::spawn_blocking(move || {
+            let (next, policy) = inner.prepare()?;
             let runtime = Runtime::new(
                 policy,
                 inner.facilitator_roots.as_ref(),
                 &inner.facilitator_permits,
             )
             .map_err(|e| vec![e])?;
-            Ok::<_, Vec<String>>((Arc::new(runtime), store, dns))
+            Ok::<_, Vec<String>>((next, Arc::new(runtime)))
         })
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;
-        // Everything fallible is done; commit both halves.
-        let (store, source) = store;
+        let Next {
+            loaded,
+            store,
+            source,
+            dns,
+            listeners,
+            diagnostics,
+        } = next;
+        let changes = listener_changes(&self.listener_keys(), &listeners);
+        // Every new address is bound before anything is committed, and there is no await
+        // from here to the end of the commit, so nothing stops it half way.
+        let supervisor = self
+            .inner
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        let staged = match &supervisor {
+            Some(s) => Some(s.stage(&changes)?),
+            None if changes.is_empty() => None,
+            None => {
+                return Err(vec![
+                    "listeners changed, but no listener is being served to change".to_string(),
+                ]);
+            }
+        };
         if let (Some(resolver), Some(store)) = (&self.inner.resolver, store) {
             resolver.swap(store);
         }
@@ -579,34 +813,106 @@ impl ReloadHandle {
         );
         self.inner.tables.store(Arc::new(tables));
         self.inner.runtime.store(runtime);
-        Ok(())
+        *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
+        *self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = listeners;
+        let closed = match (&supervisor, staged) {
+            (Some(s), Some(staged)) => Some(s.commit(staged)),
+            _ => None,
+        };
+        let outcome = ReloadOutcome {
+            diagnostics,
+            listener_changes: changes,
+        };
+        *self.inner.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
+        // Committed. This only holds the answer (and the lock, so the next reload can bind
+        // these addresses again) until the removed sockets are closed.
+        if let Some(closed) = closed {
+            closed.await;
+        }
+        Ok(outcome)
+    }
+
+    /// The outcome of the last successful reload.
+    #[doc(hidden)]
+    pub fn last_reload_for_tests(&self) -> Option<ReloadOutcome> {
+        self.inner
+            .last
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The listener addresses being served, as `(name, bind as written, tls)`.
+    pub(crate) fn listener_keys(&self) -> Vec<ListenerKey> {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The accept loops `serve` runs, for reloads to add and remove listeners on.
+    pub(crate) fn attach_listeners(&self, supervisor: &Arc<ListenerSupervisor>) {
+        *self
+            .inner
+            .supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(supervisor);
+    }
+
+    /// What `prepare` gave the listeners, kept for the listeners a reload adds.
+    pub(crate) fn set_wiring(&self, wiring: Wiring) {
+        let _ = self.inner.wiring.set(wiring);
+    }
+
+    pub(crate) fn wiring(&self) -> Option<Wiring> {
+        self.inner.wiring.get().cloned()
     }
 }
 
+/// Everything a reload loaded and checked besides the policy, before any of it is
+/// committed.
+struct Next {
+    loaded: LoadedConfig,
+    /// The certificate store, when a TLS listener needs it, and where it loads from.
+    store: Option<CertStore>,
+    source: Option<(PathBuf, Option<String>)>,
+    dns: Dns,
+    listeners: Vec<ListenerKey>,
+    /// Warnings, already written to stderr.
+    diagnostics: Vec<String>,
+}
+
 impl Inner {
-    /// Every fallible step of a reload, collecting all errors. Returns the policy, the
-    /// loaded certificate store and where it was loaded from, and the DNS-01 solver.
-    #[allow(clippy::type_complexity)]
-    fn prepare(
-        &self,
-    ) -> Result<
-        (
-            Policy,
-            (Option<CertStore>, Option<(PathBuf, Option<String>)>),
-            Dns,
-        ),
-        Vec<String>,
-    > {
+    /// Every fallible step of a reload, collecting all errors.
+    fn prepare(&self) -> Result<(Next, Policy), Vec<String>> {
         let text = |d: Vec<anvil_config::Diagnostic>| -> Vec<String> {
             d.iter().map(ToString::to_string).collect()
         };
         let loaded = anvil_config::load(&self.path).map_err(text)?;
         let mut errors = Vec::new();
-        if listener_keys(&loaded.config.listeners) != self.listeners {
-            errors.push(
-                "listeners changed (names, binds or tls); a listener change takes a restart"
-                    .to_string(),
-            );
+        let mut diagnostics = Vec::new();
+        let listeners = listener_keys(&loaded.config.listeners);
+        let has_tls = loaded.config.listeners.iter().any(|l| l.tls.is_some());
+        if self.resolver.is_none() {
+            // Never served in cleartext instead: refused.
+            let running = self.listeners.lock().unwrap_or_else(|p| p.into_inner());
+            let mut refused: Vec<&str> = listeners
+                .iter()
+                .filter(|k| k.2 && !running.contains(k))
+                .map(|k| k.0.as_str())
+                .collect();
+            refused.dedup();
+            for name in refused {
+                errors.push(format!(
+                    "listener {name:?}: anvil started without a TLS listener, so it has no \
+                     certificates to serve; adding a TLS listener takes a restart"
+                ));
+            }
         }
         if loaded.config.global.limits != self.limits {
             errors.push("[global.limits] changed; a limits change takes a restart".to_string());
@@ -639,9 +945,9 @@ impl Inner {
             None => None,
         };
         let policy = Policy::compile(&loaded).map_err(text);
+        // Loaded for the TLS listeners; with none left, the running store stays as it is.
         let store = match &self.resolver {
-            None => None,
-            Some(_) => match loaded.config.cert_store() {
+            Some(_) if has_tls => match loaded.config.cert_store() {
                 None => {
                     errors.push("a tls listener needs a [tls] section".to_string());
                     None
@@ -654,6 +960,7 @@ impl Inner {
                     Ok((store, skipped)) => {
                         for e in skipped {
                             eprintln!("anvil: warning: skipped {e}");
+                            diagnostics.push(format!("warning: skipped {e}"));
                         }
                         Some(store)
                     }
@@ -663,6 +970,7 @@ impl Inner {
                     }
                 },
             },
+            _ => None,
         };
         let policy = match policy {
             Ok(p) => p,
@@ -672,15 +980,23 @@ impl Inner {
             }
         };
         if errors.is_empty() {
-            Ok((policy, (store, source), dns))
+            let next = Next {
+                loaded,
+                store,
+                source,
+                dns,
+                listeners,
+                diagnostics,
+            };
+            Ok((next, policy))
         } else {
             Err(errors)
         }
     }
 }
 
-/// Runs a reload each time `next` yields and writes the outcome to `out`: `anvil: reloaded`,
-/// or `anvil: reload failed, keeping the running config` and one line per error. Returns
+/// Runs a reload each time `next` yields and writes the outcome to `out`: `anvil: reloaded`
+/// and a line per listener address added or closed, or `anvil: reload failed, keeping the running config` and one line per error. Returns
 /// when `next` yields `None`. `anvil run` feeds SIGHUP into it.
 pub async fn reload_on<F, W>(handle: &ReloadHandle, mut next: F, out: &mut W)
 where
@@ -688,8 +1004,10 @@ where
     W: Write,
 {
     while next().await.is_some() {
-        let lines = match handle.reload().await {
-            Ok(()) => vec!["anvil: reloaded".to_string()],
+        let lines: Vec<String> = match handle.reload().await {
+            Ok(outcome) => std::iter::once("anvil: reloaded".to_string())
+                .chain(outcome.change_lines())
+                .collect(),
             Err(errors) => {
                 std::iter::once("anvil: reload failed, keeping the running config".to_string())
                     .chain(errors.into_iter().map(|e| format!("anvil:   {e}")))
@@ -933,6 +1251,54 @@ then = [{ site = "a" }]
             cannot[0]["reason"],
             "x.y.example.com: two or more labels under a wildcard: no wildcard covers it"
         );
+    }
+
+    /// Regression caught: `reload-map` builds a whole new runtime, so upstream health state
+    /// and connection pools (and the stick tables) restart from nothing; or a file that
+    /// fails swaps anything in.
+    #[tokio::test]
+    async fn reload_map_keeps_upstreams_and_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anvil.toml");
+        let map = tmp.path().join("hosts.map");
+        std::fs::write(&map, "a.test s\n").unwrap();
+        std::fs::write(
+            &path,
+            "[maps.hosts]\nfile = \"hosts.map\"\n[upstreams.up]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.s]\nupstream = \"up\"\n[stick_tables.t]\nkey = \"src_ip\"\nsize = 10\n\
+             expire = \"1m\"\nstore = [\"http_req_rate(10s)\"]\n\
+             [[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:0\"]\n\
+             [[listeners.rules]]\nthen = [{ site = { from_map = \"hosts\" } }]\n",
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let handle = ReloadHandle::new(&loaded, Policy::compile(&loaded).unwrap(), None).unwrap();
+        let before = handle.runtime().load_full();
+        let tables = handle.tables().load_full();
+        std::fs::write(&map, "a.test s\nb.test s\n").unwrap();
+        assert_eq!(
+            handle
+                .reload_map(DataKind::Map, "hosts".into())
+                .await
+                .unwrap(),
+            2
+        );
+        let after = handle.runtime().load_full();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.policy.summary().map_entries, 2);
+        assert!(Arc::ptr_eq(&before.upstreams, &after.upstreams));
+        assert!(Arc::ptr_eq(&tables, &handle.tables().load_full()));
+        // A bad file: nothing is swapped.
+        std::fs::write(&map, "a.test\n").unwrap();
+        assert!(matches!(
+            handle.reload_map(DataKind::Map, "hosts".into()).await,
+            Err(MapError::Failed(_))
+        ));
+        assert!(Arc::ptr_eq(&after, &handle.runtime().load_full()));
+        assert!(matches!(
+            handle.reload_map(DataKind::List, "hosts".into()).await,
+            Err(MapError::Unknown)
+        ));
     }
 
     /// Regression caught: a planned default certificate whose directory is empty (or a link

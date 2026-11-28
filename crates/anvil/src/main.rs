@@ -40,6 +40,13 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Ask a running anvil to reload its config, certificates and listeners, as SIGHUP does,
+    /// through its admin socket. Exits 0 when it reloaded, else 1 with the reasons.
+    Reload {
+        /// The admin socket [default: /run/anvil/admin.sock].
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Bring certificates from another tool into anvil's store.
     Import {
         #[command(subcommand)]
@@ -160,6 +167,61 @@ fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {
     }
 }
 
+/// `anvil reload`: `reloaded`, each warning and listener change on stdout; or `reload
+/// failed` and each reason on stderr.
+fn reload(socket: Option<PathBuf>) -> ExitCode {
+    let socket = socket.unwrap_or_else(|| anvil::DEFAULT_ADMIN_SOCKET.into());
+    let request = anvil::AdminRequest {
+        cmd: "reload".to_string(),
+        fields: Default::default(),
+    };
+    let response = match anvil::admin_send(&socket, &request) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let lines = |key: &str| -> Vec<String> {
+        response[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().map(str::to_owned))
+            .collect()
+    };
+    if response["ok"] != true {
+        let error = response["error"].as_str().unwrap_or("reload failed");
+        eprintln!("{error}");
+        for d in lines("diagnostics") {
+            eprintln!("  {d}");
+        }
+        return ExitCode::from(1);
+    }
+    let outcome: anvil::ReloadOutcome = match serde_json::from_value(response) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: unexpected response: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("reloaded");
+    for d in &outcome.diagnostics {
+        println!("{d}");
+    }
+    for c in &outcome.listener_changes {
+        match c {
+            anvil::ListenerChange::Added { listener, bind, .. } => {
+                println!("listener {listener:?} on {bind}");
+            }
+            anvil::ListenerChange::Removed { listener, bind } => {
+                println!("listener {listener:?} on {bind} closed");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// The `certificates:` line, and with `-v` every name and its challenges or reason.
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
@@ -241,6 +303,7 @@ fn main() -> ExitCode {
             fields,
             socket,
         } => admin(cmd, &fields, socket),
+        Command::Reload { socket } => reload(socket),
         Command::Import {
             from:
                 ImportFrom::Certbot {

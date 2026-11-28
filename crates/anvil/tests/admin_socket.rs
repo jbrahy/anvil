@@ -565,6 +565,188 @@ fn show_config_hash_changes_only_on_reload() {
     assert_eq!(after["list_entries"], 1);
 }
 
+fn maps_by_name(r: &Value) -> (Value, Value) {
+    (
+        r["maps"][0]["entries"].clone(),
+        r["lists"][0]["entries"].clone(),
+    )
+}
+
+/// Regression that fails it: `reload-map` reads every data file again (or the config),
+/// so a list changed on disk is swapped in with the map; or what it builds differs from
+/// a full load of the same files (the hash would show it).
+#[test]
+fn reload_map_swaps_only_that_file() {
+    let rig = data_rig();
+    let (anvil, _) = rig.start();
+    let before = ok(&rig.socket, "show-config");
+    std::fs::write(
+        rig.dir.path().join("hosts.map"),
+        "mapped-key.test mapped-site-value\nsecond.test b\nthird.test b\n",
+    )
+    .unwrap();
+    let list = rig.dir.path().join("blocked.lst");
+    let original = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, "only-one\n").unwrap();
+    let r = ask(&rig.socket, json!({ "cmd": "reload-map", "map": "hosts" }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["entries"], 3);
+    let maps = ok(&rig.socket, "show-maps");
+    assert_eq!(
+        maps_by_name(&maps),
+        (json!(3), json!(3)),
+        "the list was read too"
+    );
+    let after = ok(&rig.socket, "show-config");
+    assert_ne!(after["policy_hash"], before["policy_hash"]);
+    assert_eq!(after["map_entries"], 3);
+    assert_eq!(after["list_entries"], 3);
+    // A full reload of the same files builds the same snapshot.
+    std::fs::write(&list, original).unwrap();
+    assert_eq!(ok(&rig.socket, "reload")["ok"], true);
+    assert_eq!(
+        ok(&rig.socket, "show-config")["policy_hash"],
+        after["policy_hash"]
+    );
+    // The list alone.
+    std::fs::write(&list, "only-one\n").unwrap();
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "reload-map", "list": "blocked" }),
+    );
+    assert_eq!(r["entries"], 1, "{r}");
+    assert_eq!(
+        maps_by_name(&ok(&rig.socket, "show-maps")),
+        (json!(3), json!(1))
+    );
+    let lines: Vec<Value> = std::iter::from_fn(|| anvil.out.recv_timeout(WAIT).ok())
+        .take(3)
+        .map(|l| serde_json::from_str(&l).unwrap())
+        .collect();
+    let commands: Vec<&Value> = lines.iter().map(|l| &l["command"]).collect();
+    assert_eq!(commands, ["reload-map", "reload", "reload-map"]);
+    assert!(lines.iter().all(|l| l["outcome"] == "ok"));
+}
+
+/// Regression that fails it: a `reload-map` whose file does not load or compile swaps in
+/// part of it (or an empty map), or says nothing about why.
+#[test]
+fn reload_map_bad_file_keeps_old_data() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let before = ok(&rig.socket, "show-config");
+    let map = rig.dir.path().join("hosts.map");
+    for (bad, why) in [
+        ("good.test b\nonly-one-field\n", "expected 2 fields"),
+        ("good.test b\nother.test no-such-site\n", "is not a site"),
+    ] {
+        std::fs::write(&map, bad).unwrap();
+        let r = ask(&rig.socket, json!({ "cmd": "reload-map", "map": "hosts" }));
+        assert_refused(&r);
+        assert!(r["diagnostics"].to_string().contains(why), "{r}");
+        assert_eq!(ok(&rig.socket, "show-config"), before);
+    }
+    std::fs::remove_file(&map).unwrap();
+    let r = ask(&rig.socket, json!({ "cmd": "reload-map", "map": "hosts" }));
+    assert_refused(&r);
+    assert!(
+        r["diagnostics"].to_string().contains("cannot read file"),
+        "{r}"
+    );
+    assert_eq!(ok(&rig.socket, "show-config"), before);
+}
+
+/// Regression that fails it: `reload-map` accepts a name the config does not declare (or
+/// one of the other kind), takes more than one target, or repeats the name it was sent.
+#[test]
+fn reload_map_unknown_is_refused() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    for (request, error) in [
+        (
+            json!({ "cmd": "reload-map", "map": "nope-6d1e" }),
+            "unknown map",
+        ),
+        (
+            json!({ "cmd": "reload-map", "list": "hosts" }),
+            "unknown list",
+        ),
+        (
+            json!({ "cmd": "reload-map", "map": "blocked" }),
+            "unknown map",
+        ),
+        (json!({ "cmd": "reload-map" }), "takes one field"),
+        (
+            json!({ "cmd": "reload-map", "map": "hosts", "list": "blocked" }),
+            "takes one field",
+        ),
+        (json!({ "cmd": "reload-map", "map": 7 }), "takes one field"),
+    ] {
+        let r = ask(&rig.socket, request);
+        assert_refused(&r);
+        assert!(text(&r["error"]).contains(error), "{r}");
+        assert!(!r.to_string().contains("nope-6d1e"), "the name is repeated");
+    }
+}
+
+/// Regression that fails it: `renew-cert` accepts a name the ACME plan does not hold, or
+/// claims an attempt when there is no `[acme]` or no running scheduler.
+#[test]
+fn renew_cert_unknown_or_unavailable_is_refused() {
+    let rig = data_rig();
+    let (_anvil, _) = rig.start();
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "renew-cert", "name": "example.com" }),
+    );
+    assert_refused(&r);
+    assert!(text(&r["error"]).contains("no [acme] section"), "{r}");
+    let r = ask(&rig.socket, json!({ "cmd": "renew-cert" }));
+    assert!(text(&r["error"]).contains("takes one field"), "{r}");
+
+    // Port 9 never answers: the scheduler never starts.
+    let rig = acme_rig();
+    let mut anvil = Anvil::start(&rig.config);
+    anvil.wait_err("anvil: admin socket on");
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "renew-cert", "name": "nope-5c2a.example" }),
+    );
+    assert_refused(&r);
+    assert_eq!(text(&r["error"]), "unknown certificate");
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "renew-cert", "name": "example.com" }),
+    );
+    assert_refused(&r);
+    assert!(text(&r["error"]).contains("not started"), "{r}");
+}
+
+/// Regression that fails it: the `reload` line leaves out how many diagnostics there were,
+/// or counts the wrong list.
+#[test]
+fn reload_line_counts_diagnostics() {
+    let rig = Rig::new("", LISTENER);
+    let (anvil, _) = rig.start();
+    assert_eq!(ok(&rig.socket, "reload")["diagnostics"], json!([]));
+    let line: Value = serde_json::from_str(&anvil.out.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(line["outcome"], "ok");
+    assert_eq!(line["diagnostics"], 0);
+    let text = std::fs::read_to_string(&rig.config).unwrap();
+    std::fs::write(
+        &rig.config,
+        text + "\n[sites.x]\nupstream = \"nope\"\n[sites.y]\nupstream = \"nope\"\n",
+    )
+    .unwrap();
+    let r = ask(&rig.socket, json!({ "cmd": "reload" }));
+    assert_refused(&r);
+    let n = r["diagnostics"].as_array().unwrap().len();
+    assert_eq!(n, 2, "{r}");
+    let line: Value = serde_json::from_str(&anvil.out.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(line["outcome"], "error");
+    assert_eq!(line["diagnostics"], n);
+}
+
 /// Security. Regression that fails it: `show-maps` reports a map or list entry.
 #[test]
 fn show_maps_lists_paths_and_counts() {
@@ -1046,15 +1228,26 @@ fn show_commands_not_logged() {
             &rig.socket,
             json!({ "cmd": cmd, "name": "argument-value-6c1d" }),
         );
+        // Refused (no command here takes a `name` that means anything to it), without
+        // repeating it.
         assert_refused(&r);
-        assert!(text(&r["error"]).contains("not implemented yet"));
+        assert!(
+            !text(&r["error"]).contains("argument-value"),
+            "the error repeats an argument"
+        );
         // The first line after the show commands belongs to the first state change.
         let line = anvil.out.recv_timeout(WAIT).expect("no log line");
         assert!(!line.contains("argument-value"), "an argument was logged");
         let line: Value = serde_json::from_str(&line).unwrap();
         let mut keys: Vec<&String> = line.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["command", "event", "outcome", "ts"]);
+        // `reload` also counts its diagnostics (design 4.5).
+        if cmd == "reload" {
+            assert_eq!(keys, ["command", "diagnostics", "event", "outcome", "ts"]);
+            assert_eq!(line["diagnostics"], 0);
+        } else {
+            assert_eq!(keys, ["command", "event", "outcome", "ts"]);
+        }
         assert_eq!(line["event"], "admin");
         assert_eq!(line["command"], cmd);
         assert_eq!(line["outcome"], "error");

@@ -4,11 +4,14 @@
 //! fixed: the request line, the time to send it and take the answer, and the connections
 //! served at once.
 //!
-//! Nothing here puts a stick table key, a map or list entry, a credential or key material
-//! in a response or a log line, and no error text repeats what a client sent.
+//! Nothing here puts a stick table key, a credential or key material in a response or a
+//! log line, and no error text repeats what a client sent. A map or list entry reaches a
+//! response only inside the diagnostics of a `reload` or `reload-map` that failed to
+//! compile it (`bad map key ...`), the same text `anvil validate` and a SIGHUP reload
+//! print: the operator's own config, never a client's data.
 
 use crate::access_log::{AccessLog, rfc3339_millis};
-use crate::runtime::ReloadHandle;
+use crate::runtime::{DataKind, MapError, ReloadHandle};
 use crate::server::spawn_conn;
 use anvil_acme::scheduler::Activity;
 use anvil_policy::DataFile;
@@ -96,6 +99,15 @@ impl AdminResponse {
             error: Some(error.into()),
             body: Map::new(),
         }
+    }
+
+    /// A failure with the diagnostics that explain it.
+    fn failure_with(error: &str, diagnostics: &[String]) -> AdminResponse {
+        let mut response = AdminResponse::failure(error);
+        response
+            .body
+            .insert("diagnostics".to_string(), Value::from(diagnostics.to_vec()));
+        response
     }
 }
 
@@ -322,7 +334,7 @@ async fn serve_one(context: &Context, stream: UnixStream) {
         Ok(Ok(_)) => match line.strip_suffix(b"\n") {
             // A parser's message can quote the input, so it is not passed on.
             Some(request) => match serde_json::from_slice(request) {
-                Ok(request) => dispatch(context, &request),
+                Ok(request) => dispatch(context, &request).await,
                 Err(_) => {
                     AdminResponse::failure("the request is not a JSON object with a string \"cmd\"")
                 }
@@ -345,7 +357,7 @@ async fn serve_one(context: &Context, stream: UnixStream) {
     .await;
 }
 
-fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
+async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
     let handle = &context.handle;
     match request.cmd.as_str() {
         "show-config" => show(request, "show-config", || show_config(handle)),
@@ -353,9 +365,9 @@ fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "show-maps" => show(request, "show-maps", || show_maps(handle)),
         "show-stick" => show(request, "show-stick", || show_stick(handle)),
         "show-server" => show(request, "show-server", || show_server(handle)),
-        "reload" => not_yet(context, "reload"),
-        "reload-map" => not_yet(context, "reload-map"),
-        "renew-cert" => not_yet(context, "renew-cert"),
+        "reload" => reload(context, request).await,
+        "reload-map" => reload_map(context, request).await,
+        "renew-cert" => renew_cert(context, request).await,
         "set-server" => not_yet(context, "set-server"),
         "drain" => not_yet(context, "drain"),
         "upgrade-handoff" => not_yet(context, "upgrade-handoff"),
@@ -374,6 +386,90 @@ fn show(
     } else {
         AdminResponse::failure(format!("{name} takes no fields"))
     }
+}
+
+/// The only field of `request` when it is `name` with a string value.
+fn only_field<'a>(request: &'a AdminRequest, name: &str) -> Option<&'a str> {
+    match request.fields.iter().next() {
+        Some((k, Value::String(v))) if request.fields.len() == 1 && k == name => Some(v),
+        _ => None,
+    }
+}
+
+/// `reload`: the reload SIGHUP runs, listeners included. Its line carries the number of
+/// diagnostics.
+async fn reload(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let (response, diagnostics) = if !request.fields.is_empty() {
+        (AdminResponse::failure("reload takes no fields"), 0)
+    } else {
+        match context.handle.reload().await {
+            Ok(outcome) => (AdminResponse::success(&outcome), outcome.diagnostics.len()),
+            Err(errors) => (
+                AdminResponse::failure_with("reload failed, keeping the running config", &errors),
+                errors.len(),
+            ),
+        }
+    };
+    context.log.admin_reload(response.ok, diagnostics);
+    response
+}
+
+/// `reload-map` with `map` or `list` naming one: that file is read again and swapped in.
+async fn reload_map(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let target = only_field(request, "map")
+        .map(|n| (DataKind::Map, n))
+        .or_else(|| only_field(request, "list").map(|n| (DataKind::List, n)));
+    let response = match target {
+        None => AdminResponse::failure("reload-map takes one field, map or list, naming one"),
+        Some((kind, name)) => match context.handle.reload_map(kind, name.to_owned()).await {
+            Ok(entries) => AdminResponse::success(&serde_json::json!({ "entries": entries })),
+            Err(MapError::Unknown) if kind == DataKind::Map => {
+                AdminResponse::failure("unknown map")
+            }
+            Err(MapError::Unknown) => AdminResponse::failure("unknown list"),
+            Err(MapError::Failed(d)) => {
+                AdminResponse::failure_with("reload-map failed, keeping the running data", &d)
+            }
+        },
+    };
+    context.log.admin("reload-map", response.ok);
+    response
+}
+
+/// How long `renew-cert` waits to see its attempt start.
+const RENEW_WAIT: Duration = Duration::from_secs(5);
+
+/// `renew-cert` with `name`, a certificate as `show-certs` names it: an attempt now,
+/// within the order limits and backoff. Answers once the attempt has started, or after
+/// `RENEW_WAIT` with `started: false` when they hold it back (it starts once they allow).
+async fn renew_cert(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let handle = &context.handle;
+    let response = match only_field(request, "name") {
+        None => AdminResponse::failure("renew-cert takes one field, name, a certificate"),
+        Some(name) => {
+            let asked = OffsetDateTime::now_utc();
+            match handle.renew(name) {
+                Err(why) => AdminResponse::failure(why),
+                Ok(()) => {
+                    let started = async {
+                        loop {
+                            let a = handle.acme_activity().get(name).copied();
+                            if a.is_some_and(|a| {
+                                a.in_flight || a.last_attempt.is_some_and(|t| t >= asked)
+                            }) {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
+                    let started = tokio::time::timeout(RENEW_WAIT, started).await.is_ok();
+                    AdminResponse::success(&serde_json::json!({ "started": started }))
+                }
+            }
+        }
+    };
+    context.log.admin("renew-cert", response.ok);
+    response
 }
 
 /// A state-changing command that has no body yet. Logged like any other: the command's

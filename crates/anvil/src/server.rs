@@ -6,18 +6,19 @@ use crate::admin::admin_listen;
 use crate::core::Shared;
 use crate::dispatch::{Transport, handle_conn};
 use crate::runtime::{AcmeControl, ReloadHandle};
+use crate::runtime::{ListenerChange, ListenerKey};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{Semaphore, watch};
 
 /// How long shutdown waits for the access log writer to finish.
 const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
@@ -46,9 +47,19 @@ pub struct Http01 {
     pub port: u16,
 }
 
-/// Serves already-bound listeners until the returned future is dropped. The config
-/// snapshot comes from `reload`, which can replace it while serving; the limits are the
-/// ones it started with.
+/// What the listeners a reload adds are given: the TLS config every TLS listener shares
+/// (`None` when anvil started without a certificate resolver) and, with `[acme]`, the
+/// HTTP-01 answers.
+#[derive(Clone)]
+pub(crate) struct Wiring {
+    pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
+    pub(crate) http01: Option<Http01>,
+}
+
+/// Serves already-bound listeners until the returned future is dropped, which closes them.
+/// The config snapshot comes from `reload`, which can replace it while serving and add or
+/// remove listeners; the limits are the ones it started with, shared by every listener,
+/// those a reload adds included. Never returns on its own, even with no listener left.
 pub async fn serve(
     reload: ReloadHandle,
     listeners: Vec<ListenerSpec>,
@@ -80,24 +91,309 @@ pub async fn serve(
         tables: reload.tables(),
         tarpit: reload.tarpit(),
     });
-    let mut loops = JoinSet::new();
+    // Set by `prepare`; a caller that built its own listeners gives them by example.
+    let wiring = reload.wiring().unwrap_or_else(|| Wiring {
+        tls: listeners.iter().find_map(|s| s.tls.clone()),
+        http01: listeners.iter().find_map(|s| s.http01.clone()),
+    });
+    let supervisor = Arc::new(ListenerSupervisor {
+        shared,
+        gate,
+        wiring,
+        loops: Mutex::new(Some(Vec::new())),
+    });
+    // Each socket serves the next `bind` of its listener's config entry, in order (as
+    // `run` binds them); one the config does not name goes by its address.
+    let mut keys: Vec<Option<ListenerKey>> = reload.listener_keys().into_iter().map(Some).collect();
     for spec in listeners {
+        let bind = keys
+            .iter_mut()
+            .find(|k| k.as_ref().is_some_and(|k| k.0 == spec.name))
+            .and_then(Option::take)
+            .map(|k| k.1)
+            .or_else(|| spec.socket.local_addr().ok().map(|a| a.to_string()))
+            .unwrap_or_default();
+        supervisor.start(
+            Arc::from(spec.name),
+            bind,
+            Arc::new(spec.socket),
+            spec.tls,
+            spec.http01,
+            None,
+        );
+    }
+    reload.attach_listeners(&supervisor);
+    let _serving = Serving(supervisor);
+    std::future::pending().await
+}
+
+/// Closes every listener when `serve` ends.
+struct Serving(Arc<ListenerSupervisor>);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The accept loops `serve` runs, one per bound address: a reload adds and removes them.
+/// Tasks 3 and 4 (drain, upgrade) reach the listeners through here: `close` stops every
+/// one, and each `Running` holds the only long-lived handle on its socket besides its
+/// loop's, so stopping a loop and dropping its entry closes the socket.
+pub(crate) struct ListenerSupervisor {
+    shared: Arc<Shared>,
+    gate: Gate,
+    wiring: Wiring,
+    /// `None` once `serve` has ended: nothing more is started.
+    loops: Mutex<Option<Vec<Running>>>,
+}
+
+/// One accept loop and its socket.
+struct Running {
+    name: Arc<str>,
+    /// The `bind` entry as written in the config.
+    bind: String,
+    socket: Arc<TcpListener>,
+    /// Dropped to stop the loop accepting: level-triggered, so a stop while the loop is
+    /// in its accept backoff is not lost.
+    _stop: watch::Sender<()>,
+    /// Closed once the loop has ended and released the socket.
+    done: watch::Receiver<()>,
+    task: tokio::task::AbortHandle,
+}
+
+/// The addresses a reload binds, ready to start once it commits.
+pub(crate) struct Staged {
+    /// `(name, bind)` of the loops to stop.
+    removals: Vec<(String, String)>,
+    additions: Vec<Addition>,
+}
+
+struct Addition {
+    name: Arc<str>,
+    bind: String,
+    socket: Arc<TcpListener>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    /// The removed loop whose socket this takes over: it starts once that one ends.
+    after: Option<(String, String)>,
+}
+
+/// How long a reload waits for the loops it stopped to close their sockets.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+impl ListenerSupervisor {
+    /// Starts an accept loop on `socket`, once the loop `after` (when given) has ended.
+    fn start(
+        &self,
+        name: Arc<str>,
+        bind: String,
+        socket: Arc<TcpListener>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        http01: Option<Http01>,
+        after: Option<watch::Receiver<()>>,
+    ) {
+        let mut loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(loops) = loops.as_mut() else {
+            return;
+        };
         // Only a cleartext listener bound to `http_port` answers HTTP-01.
-        let http01 = match (&spec.tls, spec.http01, spec.socket.local_addr()) {
+        let http01 = match (&tls, http01, socket.local_addr()) {
             (None, Some(h), Ok(addr)) if addr.port() == h.port => Some(h.challenges),
             _ => None,
         };
-        loops.spawn(accept_loop(
-            shared.clone(),
-            gate.clone(),
-            Arc::from(spec.name),
-            spec.socket,
-            spec.tls,
+        let (stop, stopped) = watch::channel(());
+        let (finished, done) = watch::channel(());
+        let task = tokio::spawn(accept_loop(
+            self.shared.clone(),
+            self.gate.clone(),
+            name.clone(),
+            socket.clone(),
+            tls,
             http01,
+            Signals {
+                stopped,
+                after,
+                _finished: finished,
+            },
         ));
+        loops.push(Running {
+            name,
+            bind,
+            socket,
+            _stop: stop,
+            done,
+            task: task.abort_handle(),
+        });
     }
-    while loops.join_next().await.is_some() {}
-    Ok(())
+
+    /// Binds every address `changes` adds, without starting anything. An address that a
+    /// removed listener holds is taken over from it instead of bound again (a rename, or
+    /// TLS turned on or off). Any failure returns every reason and closes what this bound.
+    pub(crate) fn stage(&self, changes: &[ListenerChange]) -> Result<Staged, Vec<String>> {
+        let loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(running) = loops.as_ref() else {
+            return Err(vec!["the listeners are shutting down".to_string()]);
+        };
+        let mut removals = Vec::new();
+        // Each socket a removal frees can be taken over once.
+        let mut free: Vec<(SocketAddr, &Running)> = Vec::new();
+        for c in changes {
+            if let ListenerChange::Removed { listener, bind } = c {
+                removals.push((listener.clone(), bind.clone()));
+                let found = running
+                    .iter()
+                    .find(|r| &*r.name == listener && &r.bind == bind);
+                if let Some(r) = found
+                    && let Ok(addr) = r.socket.local_addr()
+                {
+                    free.push((addr, r));
+                }
+            }
+        }
+        let mut additions = Vec::new();
+        let mut errors = Vec::new();
+        for c in changes {
+            let ListenerChange::Added {
+                listener,
+                bind,
+                tls,
+            } = c
+            else {
+                continue;
+            };
+            let fail = |why: String| format!("listener {listener:?}: bind {bind}: {why}");
+            let tls = match (tls, &self.wiring.tls) {
+                (false, _) => None,
+                (true, Some(config)) => Some(config.clone()),
+                (true, None) => {
+                    errors.push(fail("no TLS configuration to serve it with".to_string()));
+                    continue;
+                }
+            };
+            let Ok(addr) = bind.parse::<SocketAddr>() else {
+                errors.push(fail("not a socket address".to_string()));
+                continue;
+            };
+            // Port 0 asks for a new port: never taken over.
+            let taken = (addr.port() != 0)
+                .then(|| free.iter().position(|(a, _)| *a == addr))
+                .flatten()
+                .map(|i| free.swap_remove(i).1);
+            let (socket, after) = match taken {
+                Some(r) => (r.socket.clone(), Some((r.name.to_string(), r.bind.clone()))),
+                None => match bind_now(addr) {
+                    Ok(socket) => (Arc::new(socket), None),
+                    Err(e) => {
+                        let held = running.iter().find(|r| {
+                            removals.contains(&(r.name.to_string(), r.bind.clone()))
+                                && r.socket.local_addr().is_ok_and(|a| a.port() == addr.port())
+                        });
+                        let hint = match held {
+                            Some(r) => format!(
+                                " (listener {:?} on {} holds the port and this reload \
+                                 closes it: close it in one reload, then bind in the next)",
+                                r.name, r.bind
+                            ),
+                            None => String::new(),
+                        };
+                        errors.push(fail(format!("{e}{hint}")));
+                        continue;
+                    }
+                },
+            };
+            additions.push(Addition {
+                name: Arc::from(listener.as_str()),
+                bind: bind.clone(),
+                socket,
+                tls,
+                after,
+            });
+        }
+        if errors.is_empty() {
+            Ok(Staged {
+                removals,
+                additions,
+            })
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Applies `staged` at once: the removed loops stop accepting and the new ones start.
+    /// Connections already accepted are untouched. The returned future waits (bounded)
+    /// until the removed loops have closed their sockets; dropping it changes nothing.
+    pub(crate) fn commit(&self, staged: Staged) -> impl Future<Output = ()> + use<> {
+        let mut stopped: Vec<((String, String), watch::Receiver<()>)> = Vec::new();
+        {
+            let mut loops = self.loops.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = loops.as_mut() {
+                for key in staged.removals {
+                    let found = running
+                        .iter()
+                        .position(|r| *r.name == *key.0 && r.bind == key.1);
+                    if let Some(i) = found {
+                        // Dropping the entry stops the loop.
+                        let r = running.swap_remove(i);
+                        stopped.push((key, r.done.clone()));
+                    }
+                }
+            }
+        }
+        for a in staged.additions {
+            let after = a.after.and_then(|key| {
+                stopped
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, done)| done.clone())
+            });
+            let http01 = self.wiring.http01.clone();
+            self.start(a.name, a.bind, a.socket, a.tls, http01, after);
+        }
+        async move {
+            for (key, mut done) in stopped {
+                let ended = async { while done.changed().await.is_ok() {} };
+                if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
+                    eprintln!(
+                        "anvil: listener {:?} on {} did not stop within {}s",
+                        key.0,
+                        key.1,
+                        STOP_WAIT.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Stops every loop (`serve` ended) and starts none after.
+    fn close(&self) {
+        let running = self.loops.lock().unwrap_or_else(|p| p.into_inner()).take();
+        for r in running.into_iter().flatten() {
+            r.task.abort();
+        }
+    }
+}
+
+/// Binds `addr` the way `TcpListener::bind` does (address reuse, a 1024 backlog), with no
+/// await, so a reload's binds and its commit cannot be cut apart.
+fn bind_now(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+/// What an accept loop waits on besides connections.
+struct Signals {
+    /// Closed when the loop is to stop accepting.
+    stopped: watch::Receiver<()>,
+    /// The loop that served this socket before; accepting starts once it has ended.
+    after: Option<watch::Receiver<()>>,
+    /// Dropped when the loop ends (or is aborted), closing `Running::done`.
+    _finished: watch::Sender<()>,
 }
 
 /// Live connection count per peer IP.
@@ -146,20 +442,42 @@ impl Gate {
     }
 }
 
+/// Accepts on `listener` until `signals.stopped` closes, then releases the socket (the
+/// connections it accepted run on in their own tasks).
 async fn accept_loop(
     shared: Arc<Shared>,
     gate: Gate,
     name: Arc<str>,
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     tls: Option<Arc<rustls::ServerConfig>>,
     http01: Option<Arc<AcmeChallenges>>,
+    mut signals: Signals,
 ) {
+    // Closed (an error) once the loop is to stop; nothing is ever sent.
+    let mut stopped = signals.stopped.clone();
+    if let Some(mut before) = signals.after.take() {
+        // Taking over a socket: never accept on it under two listeners at once.
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return,
+            _ = async { while before.changed().await.is_ok() {} } => {}
+        }
+    }
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = stopped.changed() => return,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(e) => {
                 eprintln!("anvil: accept on listener {name:?}: {e}");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => return,
+                    _ = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                }
                 continue;
             }
         };
@@ -340,6 +658,17 @@ pub fn prepare(
         r.set_alpn_source(c.clone());
     }
     let tls = resolver.clone().map(anvil_tls::server_config);
+    let http01 = match (&acme, &challenges) {
+        (Some(s), Some(c)) => Some(Http01 {
+            challenges: c.clone(),
+            port: s.http_port,
+        }),
+        _ => None,
+    };
+    let wiring = Wiring {
+        tls: tls.clone(),
+        http01: http01.clone(),
+    };
     let listeners = sockets
         .into_iter()
         .map(|(name, socket)| {
@@ -350,13 +679,7 @@ pub fn prepare(
                 .any(|l| l.name == name && l.tls.is_some());
             ListenerSpec {
                 tls: is_tls.then(|| tls.clone()).flatten(),
-                http01: match (&acme, &challenges) {
-                    (Some(s), Some(c)) => Some(Http01 {
-                        challenges: c.clone(),
-                        port: s.http_port,
-                    }),
-                    _ => None,
-                },
+                http01: http01.clone(),
                 name,
                 socket,
             }
@@ -372,6 +695,7 @@ pub fn prepare(
     };
     let plan = crate::runtime::acme_plan(&policy);
     let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
+    reload.set_wiring(wiring);
     if let (Some(settings), Some(store), Some(challenges)) = (acme, store, challenges) {
         let control = Arc::new(AcmeControl::default());
         control.set_plan(plan);

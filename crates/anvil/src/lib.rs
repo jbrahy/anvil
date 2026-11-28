@@ -21,5 +21,5 @@ pub use acme_challenges::AcmeChallenges;
 pub use admin::{
     AdminRequest, AdminResponse, DEFAULT_ADMIN_SOCKET, admin_listen, admin_send, parse_admin_args,
 };
-pub use runtime::{ReloadHandle, reload_on};
+pub use runtime::{ListenerChange, ReloadHandle, ReloadOutcome, reload_on};
 pub use server::{Http01, ListenerSpec, Prepared, prepare, run, serve, spawn_conn};

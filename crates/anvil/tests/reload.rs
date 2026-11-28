@@ -135,7 +135,7 @@ impl Srv {
 
     async fn reload(&self, cfg: &str) -> Result<(), Vec<String>> {
         self.write(cfg);
-        self.handle.reload().await
+        self.handle.reload().await.map(drop)
     }
 
     /// GET `path` with Host a.test on a new HTTP/1.1 connection (TLS with SNI a.test when
@@ -249,27 +249,22 @@ async fn broken_reload_keeps_old() {
     assert!(tls_connect(s.addr, b_client, "b.test").await.is_ok());
 }
 
-/// Regression caught: listener changes (a bind, a name, TLS on or off) are applied or
-/// ignored instead of refused, so the new respond body is served (proved by dropping the
-/// listener comparison).
+/// Regression caught: TLS turned on for a listener of a server that started without a
+/// certificate resolver is applied (served in cleartext, or not at all) instead of
+/// refused, so the new respond body is served. A reload may now add, remove and rebind
+/// listeners (`tests/reload_listeners.rs`); this one change still takes a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn listener_change_refused() {
+async fn first_tls_listener_refused() {
     let s = Srv::start(&respond("", "one"), false).await;
     let two = respond("", "two");
-    for changed in [
-        two.replace("127.0.0.1:0", "127.0.0.1:1"),
-        two.replace("name = \"http\"", "name = \"other\""),
-        tlsify(&two, &s.certs),
-    ] {
-        std::fs::write(&s.path, &changed).unwrap();
-        let errs = s.handle.reload().await.unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.contains("listener") && e.contains("restart")),
-            "{errs:?}"
-        );
-        assert_eq!(s.body().await, "one");
-    }
+    std::fs::write(&s.path, tlsify(&two, &s.certs)).unwrap();
+    let errs = s.handle.reload().await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("listener") && e.contains("restart")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "one");
 }
 
 /// Regression caught: a `[global.limits]` change is applied or ignored instead of refused
