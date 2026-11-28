@@ -4,7 +4,7 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
@@ -637,10 +637,11 @@ The design documents describe a broader roadmap. The following are **not impleme
 
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
 - Static files, FastCGI, response caching, compression, and authentication subrequests.
-- Sharing stick-table counts between nodes (phase 5), admin commands to show or clear tables (3b), Prometheus metrics, and an admin API.
+- Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
 - WebSocket or generic HTTP upgrade tunneling.
 - Least-connections, weighted, or hash-based balancing.
-- Sandboxing, privilege dropping, systemd socket activation, and zero-downtime binary handoff. Run Anvil with only the OS privileges it needs.
+- Sandboxing and privilege dropping. Run Anvil with only the OS privileges it needs.
+- Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).
 - HTTP/3, raw TCP proxying, and PROXY protocol support.
 
 The long-term design and phased roadmap live in [`docs/superpowers/specs/2026-11-23-anvil-design.md`](docs/superpowers/specs/2026-11-23-anvil-design.md). Operational details and additional runnable examples are in [`docs/running.md`](docs/running.md).

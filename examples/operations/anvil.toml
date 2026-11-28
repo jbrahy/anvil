@@ -1,0 +1,37 @@
+# Operations demo on loopback: the admin socket, reload, drain and binary upgrade. anvil on
+# 127.0.0.1:18090 in front of a pool of two HTTP servers on 127.0.0.1:9101 and 127.0.0.1:9102.
+# See docs/running.md, "Operations", which runs a copy of this file with its own socket path.
+
+[global]
+# Replace this path before `anvil run`. `anvil validate` only needs the directory to exist
+# (/var/run does on macOS and Linux). `anvil run` also needs the directory to belong to root or
+# to the user anvil starts as, with no group or other write permission, and to be writable by
+# that user. /var/run is group-writable on macOS (refused) and writable only by root on Linux.
+# Use a directory of anvil's own, for example /run/anvil/admin.sock (the default of
+# `anvil admin` and `anvil reload`).
+admin_socket = "/var/run/anvil-admin.sock"
+# A group that may also use the socket (mode 660 instead of 600). Commented out because the
+# group must exist for `validate`, anvil must be root or a member of it to start, and no group
+# name suits every host. Create one for your operators.
+# admin_group = "anvil-admin"
+
+[global.limits]
+drain_cap = "30s"        # longest a drain waits for requests in flight (default 30s, 1s to 10m)
+upgrade_timeout = "30s"  # bounds a binary upgrade handoff (default 30s, 1s to 10m)
+
+# The pool `set-server` acts on. A server is named by its upstream and its address as written
+# here.
+[upstreams.app]
+servers = ["127.0.0.1:9101", "127.0.0.1:9102"]
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:18090"]
+default_site = "app"
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]

@@ -1,7 +1,9 @@
 # Running anvil
 
 `anvil run <config>` compiles the config (exiting 1 on any diagnostic, as `validate` does),
-binds every listener's `bind` addresses and serves until Ctrl-C or SIGTERM. A listener with
+binds every listener's `bind` addresses (or takes the sockets from systemd or from a running
+anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then drains (see
+[Draining](#draining)). A listener with
 `tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
 `fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
@@ -11,8 +13,9 @@ request's Host must be a name the connection's certificate covers (exact, or one
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
 
-The access log goes to stdout, one JSON object per request. Startup and accept errors go
-to stderr. The log never contains a query string, a request header or a body.
+The access log goes to stdout, one JSON object per request (plus one per state-changing
+admin command, see [Admin log lines](#admin-log-lines)). Startup and accept errors go to
+stderr. The log never contains a query string, a request header or a body.
 
 ## Loopback demo
 
@@ -371,8 +374,9 @@ not load stays an error.
 ### Reloading
 
 A reload recomputes the plan and swaps the live certificates. A change to `[acme]` is refused
-(`[acme] changed; an [acme] change takes a restart`), as are listener and `[global.limits]`
-changes. A reload also retries certificates given up after 30 days.
+(`[acme] changed; an [acme] change takes a restart`); [Reloading (SIGHUP)](#reloading-sighup)
+lists everything else a reload refuses. A reload also retries certificates given up after 30
+days.
 
 ### Importing from certbot
 
@@ -649,19 +653,22 @@ Servers are chosen round-robin per request, skipping down servers. Pool keys are
 ## Reloading (SIGHUP)
 
 On Unix, `kill -HUP <pid>` makes anvil reload the config file it was started with and the
-certificate store. Stderr says `anvil: reloaded`, or `anvil: reload failed, keeping the
-running config` followed by every error.
+certificate store. Stderr says `anvil: reloaded` followed by one line per listener added or
+closed, or `anvil: reload failed, keeping the running config` followed by every error.
+`anvil reload` runs the same reload and returns the result to the caller (see
+[Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 
 - **Swapped:** sites, rules, maps and lists, upstreams (with fresh health state: the old
-  health checks stop and new ones start, servers start up), and the certificate store with
-  its default certificate. A certificate directory other than the default that fails to
-  load is skipped with a warning, as at startup.
-- **Refused:** a change to the listeners (names, binds, `tls` on or off) or to
-  `[global.limits]`. Reordering the `[[listeners]]` entries, or the binds within one, is
-  refused as a listener change too. These are sized at startup; change them with a restart.
-- **Any error keeps the old config and the old certificates**, both halves: a config that
-  does not load or compile, a refused change, or a default certificate that fails to load.
-  A failed reload applies nothing.
+  health checks stop and new ones start, servers start up; `set-server` states are kept),
+  listeners, and the certificate store with its default certificate. A certificate directory
+  other than the default that fails to load is skipped with a warning, as at startup.
+- **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
+  `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
+  listener when anvil started without one; and any reload once a
+  [process drain](#process-drain) has begun.
+- **Any error keeps the old config, certificates and listeners**: a config that does not
+  load or compile, a refused change, a default certificate that fails to load, or a new
+  address that cannot be bound. A failed reload applies nothing.
 - **Per request.** A request uses the config that was current when it started, to its end
   (its rules, response ops and upstream timeouts). The next request on a keep-alive
   HTTP/1 connection, or the next stream on an HTTP/2 connection, uses the new config. A
@@ -696,6 +703,375 @@ cat "$scratch/stderr"                                   # anvil: reloaded, then 
 kill "$pid"
 target="$scratch"
 case "$target" in /tmp/anvil-reload-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
+```
+
+## Operations
+
+Running anvil day to day: the admin socket, reload, the two kinds of drain, binary upgrade
+and systemd. Everything here is Unix only.
+
+### The admin socket
+
+```toml
+[global]
+admin_socket = "/run/anvil/admin.sock"  # without it there is no admin API
+admin_group = "anvil-admin"             # optional: this group may use it too
+
+[global.limits]
+drain_cap = "30s"                       # default 30s, 1s to 10m
+upgrade_timeout = "30s"                 # default 30s, 1s to 10m
+```
+
+There is no TCP admin listener. `anvil run` creates the socket before it accepts connections,
+and a socket that cannot be created stops the start. A reload refuses a change to any of these
+four settings: it takes a restart or a binary upgrade.
+
+#### Permissions
+
+- The socket is mode 0600, owned by the user anvil runs as. With `admin_group` it is mode
+  0660 and given to that group. It is made in a private directory and renamed into place, so
+  it is never reachable with a looser mode.
+- Whoever can open the socket can run every command except the upgrade handoff, `drain`
+  included. The handoff (which gives away the listening sockets) is only for root and the
+  user anvil runs as; a group member is refused.
+- The socket's directory must be owned by root or by the user anvil starts as, and must not
+  be writable by group or others. The sticky bit does not excuse it, so `/tmp` itself is
+  refused. Every directory above it must be owned by root or that user, and may be group or
+  other writable only with the sticky bit. Every symbolic link on the configured path must be
+  owned by root or that user. POSIX modes only: ACLs are not read. The check runs at startup.
+- `admin_group` members need search (execute) permission on the directories above the socket.
+  Mode 0755 does that; do not make the directory group writable.
+- anvil does not drop privileges (`[global] user` is accepted and not used). So starting as
+  root with a socket directory owned by a service user is refused: either start anvil as that
+  user, or make the directory root's.
+- `admin_group` must exist on the host and needs `admin_socket`. anvil must be able to give
+  the socket to it (as root or as a member of the group), else the start fails with
+  `cannot give it to the group`.
+- The path must be absolute, name a file, have an existing parent directory and fit a Unix
+  socket address, including about ten bytes anvil needs while creating it.
+- A socket already at the path: if a process is listening on it, startup fails
+  (`another process is listening on it`; a socket that cannot be probed fails too). A stale
+  socket is replaced. Anything that is not a socket, a symbolic link included, is refused.
+  anvil does not remove the socket file when it exits.
+
+`anvil validate` compiles the same settings, so it **needs the socket's parent directory (and
+the group) to exist on the host where it runs**. It does not check the directory's owner or
+mode. Under systemd, `RuntimeDirectory=anvil` removes `/run/anvil` when the unit stops, so
+validating while the unit is stopped, or on a build machine without the directory, fails with
+`has no parent directory: create it first`.
+
+#### Wire format
+
+One connection carries one request and one response: the client writes one JSON object on one
+line, ending in a newline; the server writes one JSON object on one line and closes.
+
+```text
+{"cmd":"set-server","upstream":"app","addr":"127.0.0.1:9102","state":"drain"}
+{"ok":true}
+```
+
+A failure is `{"ok":false,"error":"..."}`, with `diagnostics` (a list of strings) for a failed
+`reload` or `reload-map`. Errors never repeat what the client sent. Diagnostics are the texts
+`anvil validate` prints and can quote an entry of your own map or list files. Limits, all
+fixed: a request line of at most 64 KiB, 5 seconds to send it and 5 seconds to take the
+answer, 64 connections at once (one more is closed unanswered). A line without a newline is
+refused, never acted on.
+
+`anvil admin <cmd> [--field value ...] [--socket <path>]` builds the request (every field is a
+string), prints the response pretty-printed, and exits 0 when `ok` is true, 1 when it is false
+or the exchange fails, and 2 on bad arguments. `--socket` defaults to
+`/run/anvil/admin.sock`. It waits up to 60 seconds.
+
+#### Commands
+
+| Command | Fields | Does |
+|---|---|---|
+| `show-config` | none | `config`, `loaded_at`, the counts `validate` prints, `policy_hash`, `drain` (`serving`, `draining`, `drained`), `client_connections`, `upgrade` (`none`, `under_way`, `committed`), `instance` (a random id of the process). |
+| `show-certs` | none | The certificate plan (`acme`, `names`, `planned`, `issuable`, `unissuable`) and `certificates`: `name`, `status` (`valid`, `renewing`, `error`), `not_after`, `last_attempt`. |
+| `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
+| `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
+| `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
+| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings) and `listener_changes`. |
+| `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries`. |
+| `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
+| `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
+| `drain` | none | Starts the [process drain](#process-drain). The process does not exit. |
+| `upgrade-handoff` | none | The [binary upgrade](#binary-upgrade) protocol, spoken by `anvil run --upgrade-from`. `anvil admin` refuses to send it. |
+
+Notes:
+
+- No command clears a stick table or one of its entries, by design. `show-stick` totals are
+  cumulative since the table was created (`conn_cur` is the current sum), not rates, and
+  `evictions` does not count expiry.
+- `renew-cert` takes the certificate name as `show-certs` prints it (its store directory), not
+  any name inside the certificate. It skips only the "not due yet" check: backoff, giving up
+  and the order limits still apply. It answers `"started":true` once an attempt has begun, or
+  `"started":false` after 5 seconds when those hold it back (it starts when they allow). While
+  an order for that certificate is running or its write is pending it is refused (`already in
+  progress`). It is also refused without `[acme]`, for an unknown name, and before the ACME
+  account has loaded.
+- `show-certs` status is `renewing` while an order runs, `error` when the last round failed or
+  there is no unexpired certificate (a planned one not issued yet included), else `valid`.
+  `last_attempt` is null after a restart until the next attempt.
+- `reload-map` takes exactly one of `--map <name>` or `--list <name>`. Every other file stays
+  as last read, and upstream health, connections and stick tables are untouched. A file that
+  does not load or compile keeps the running data.
+- `policy_hash` covers the loaded config and data files, not certificates or credential
+  files. Do not compare it across anvil versions or config paths.
+
+#### Admin log lines
+
+Each state-changing command (`reload`, `reload-map`, `renew-cert`, `set-server`, `drain`,
+`upgrade-handoff`) writes one line to stdout, beside the access log, whether it succeeded or
+not. `reload` also counts its diagnostics (warnings on success, errors on failure). No argument
+is logged. `show-*` commands, unknown commands and unreadable requests write nothing, and
+neither does a SIGHUP reload (it reports on stderr).
+
+```json
+{"ts":"2026-11-28T09:28:39.363Z","event":"admin","command":"set-server","outcome":"ok"}
+{"ts":"2026-11-28T09:28:39.517Z","event":"admin","command":"reload","outcome":"error","diagnostics":1}
+```
+
+### Reload: SIGHUP and `anvil reload`
+
+`kill -HUP <pid>`, `anvil reload [--socket <path>]` and `anvil admin reload` run the same
+reload; [Reloading (SIGHUP)](#reloading-sighup) says what it swaps and refuses. The difference
+is who hears the result. `anvil reload` prints `reloaded`, each warning and each listener
+change, and exits 0; or it prints `reload failed, keeping the running config` and each reason
+on stderr and exits 1. Reloads run one at a time. One sent during an upgrade handoff waits for
+it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
+
+**Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest
+alone, all or nothing. An address is identified by listener name, `bind` and TLS on or off, so
+a rename, a rebind or a TLS toggle is a removal plus an addition. When the address itself is
+unchanged the socket is kept, so nothing is refused meanwhile. Reordering listeners or binds
+changes nothing. Connections on unchanged listeners are untouched. A removed address refuses
+new connections once the reload has answered (but see socket activation under
+[systemd](#systemd)). Its existing connections finish their requests in flight under the old
+config and then close (HTTP/1 with `Connection: close`, HTTP/2 with GOAWAY); idle ones close at
+once, so after a rename clients reconnect.
+
+Two limits:
+
+- A new bind that overlaps one being removed without being equal to it (`127.0.0.1:8080` and
+  `0.0.0.0:8080`) has to be bound while the old socket is still open. Expect Linux to refuse
+  that, with a hint to remove it in one reload and add the new one in the next (a short gap on
+  that port). macOS may accept it.
+- When anvil started without any TLS listener, adding one takes a restart or an upgrade. It
+  is refused, never served in cleartext.
+
+### Draining
+
+Two different things are called drain.
+
+| | Per-server drain | Process drain |
+|---|---|---|
+| What stops | New requests to one upstream server | anvil accepting connections at all |
+| Started by | `set-server --state drain` | `drain`, SIGTERM, Ctrl-C or a committed upgrade |
+| Reversible | Yes (`--state up`) | No |
+| Cuts requests in flight | Never | Those still running at `drain_cap` |
+
+#### Per-server drain
+
+```sh
+anvil admin set-server --upstream app --addr 10.0.0.5:8443 --state drain
+anvil admin show-server        # watch open_connections
+anvil admin set-server --upstream app --addr 10.0.0.5:8443 --state up
+```
+
+- `--addr` is the server exactly as written in the config. There is no weight.
+- A server gets new requests only while its `admin_state` is `up` **and** its health is up.
+  `set-server --state up` does not override a failing health check.
+- `down` and `drain` route identically: no new requests, nothing in flight cut, health checks
+  keep running. They differ only in what `show-server` reports, so use them to say why.
+- With no server of an upstream eligible, its requests get 503 (`no_server`). With three or
+  more servers, the one after a drained server also takes its share.
+- `open_connections` includes pooled idle connections, which can stay up to 90 seconds after
+  the last request.
+- The state survives reloads (until the server leaves the config). Two entries with the same
+  address in one upstream share it. **A restart or a binary upgrade resets every server to
+  `up`**: set it again afterwards.
+
+#### Process drain
+
+A process drain closes every listening socket (new connections are refused), closes idle
+connections and TLS handshakes in progress at once, answers requests in flight with
+`Connection: close` (HTTP/2 gets GOAWAY and finishes its streams), releases held tarpit
+requests, and cuts what is left after `drain_cap`. An HTTP/1 request cut at the cap writes no
+access log line (stderr says how many connections were cut), and an x402 payment being settled
+at that moment could settle without its response being delivered. (A drain after an upgrade
+handoff treats idle connections differently, see [Binary upgrade](#binary-upgrade).)
+
+- **SIGTERM or Ctrl-C** drains, then exits. A second one cuts what is left at once.
+- **`anvil admin drain`** drains and **does not exit**: the process and the admin socket stay,
+  for example ahead of a manual restart. It answers once the listening sockets are closed.
+  `show-config` shows `drain` going from `draining` to `drained`, and `client_connections`. A
+  second `drain` answers `ok`. Send SIGTERM to exit.
+- It is one-way. A reload (command or SIGHUP) and an upgrade are refused afterwards; to serve
+  again, restart anvil. `reload-map` still works.
+- ACME keeps running on a drained process, but orders that need HTTP-01 or TLS-ALPN-01 cannot
+  be validated with the listeners closed.
+
+### Binary upgrade
+
+A new anvil takes the listening sockets over from the running one, which then drains and
+exits. The sockets stay open throughout, so there is no gap in accepting. The running anvil
+needs an `admin_socket`. Under systemd, read [systemd](#systemd) first.
+
+1. Install the new binary beside the old one and check the config with it:
+   `/path/to/new/anvil validate /etc/anvil/anvil.toml`.
+2. Start it, as root or as the user the running anvil runs as, **from the same working
+   directory** (`cert_dir` and `ca_file` resolve against it):
+
+   ```sh
+   /path/to/new/anvil run /etc/anvil/anvil.toml \
+     --upgrade-from /run/anvil/admin.sock >>access.jsonl 2>>anvil.stderr &
+   ```
+
+   It is an ordinary foreground server: redirect its output and detach it from your shell as
+   your host requires. `--upgrade-from` names the **running** anvil's admin socket. A failed
+   handoff never falls back to binding what the old process holds.
+3. Success: the old process logs an `upgrade-handoff` admin line with outcome `ok`, prints
+   `anvil: upgrade handoff committed; draining, then exiting`, finishes its requests (up to
+   its `drain_cap`) and exits 0. The new one prints its `anvil: admin socket on` and
+   `anvil: listener` lines and `anvil: upgrade complete: serving alone, ACME (if configured)
+   runs here`.
+
+What the new process takes and what it does not:
+
+- It loads config, certificates and credentials fresh. So an upgrade (even to the same binary)
+  can apply changes a reload refuses, such as `[global.limits]`.
+- A handed socket is matched to a configured `bind` by address. A new address is bound fresh,
+  a handed address the config no longer binds is closed, and port 0 always gets a new port. A
+  new bind that overlaps an old one without being equal to it is bound fresh while the old
+  process still holds the port; expect that to fail the upgrade with address in use on Linux.
+- **Stick tables start empty**, upstream health starts fresh and every `set-server` state is
+  `up` again.
+- ACME stops in the old process at the handoff and starts in the new one after that.
+- The new `admin_socket` path may be the same (the new process takes it over once committed)
+  or another one.
+
+While the old process drains after a handoff, it does not close idle HTTP/1 keep-alive
+connections under a client: the next request is answered with `Connection: close`, bounded by
+`idle_timeout` and `drain_cap`. Connections that had not sent a first request are answered too.
+
+**Failure.** A config or certificate error, a bind that fails, or a refusal ends the new
+process with exit 1 and an `error:` line. A config that does not compile fails before the old
+process is contacted. Once contacted, the old process logs `upgrade-handoff` with outcome
+`error`, prints `anvil: upgrade handoff failed, serving on unchanged: ...` and carries on as
+before. The handoff is bounded by `upgrade_timeout` (each side uses its own config's value).
+Only one handoff runs at a time.
+
+**Unknown outcome.** If the new process has said it is ready and gets neither a commit nor a
+refusal (the connection closed, a timeout), it does not exit, because exiting could leave
+nothing serving. It prints `anvil: upgrade outcome unknown (...)` and serves **beside** the old
+process, without the admin socket path, the systemd main pid or ACME, while it asks the old
+admin socket every 250 ms:
+
+| The old process | The new process |
+|---|---|
+| has exited | takes everything over |
+| says it committed | takes the admin socket and main pid now, ACME once the old process has exited |
+| is draining | waits for it to exit, then takes over |
+| serves on and did not commit | drains and exits 1 |
+| lives but does not answer | keeps serving beside it until you act |
+
+In the last case, decide which one to keep and stop the other. The old process counts as gone
+only when its pid no longer exists, so a zombie, or a pid reused by the same user, also keeps
+the new one waiting; stderr names the pid it waits for. If the admin socket cannot be moved
+into place after a commit, the new process serves without an admin API (stderr says so);
+restart it to get it back.
+
+### systemd
+
+The unit and the socket activation described here have **not been tested against a real
+systemd** (`NOTIFY_SOCKET` and `LISTEN_FDS` are tested with stand-ins).
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/bin/anvil run /etc/anvil/anvil.toml
+ExecReload=/usr/bin/anvil reload
+WorkingDirectory=/etc/anvil
+RuntimeDirectory=anvil
+User=anvil
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+TimeoutStopSec=60
+```
+
+- anvil sends `READY=1` once it accepts on every listener. It does not send `RELOADING=1`, so
+  use `Type=notify`, not `notify-reload`.
+- `ExecReload` is a config and listener reload, **never a binary upgrade**. It needs
+  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`.
+- `User=` makes the owner of the `RuntimeDirectory` the user anvil starts as. The capability
+  is for ports below 1024.
+- Set `TimeoutStopSec` above `drain_cap` plus about 20 seconds for the rest of shutdown.
+
+**A binary upgrade under systemd is not supported in this release** as an operator would
+naturally run it. A new process started from a shell is outside the unit's cgroup, so it
+cannot hand `MAINPID` over: expect systemd to see the main process exit and treat the unit as
+stopped, and to apply its kill mode, restart policy and runtime directory cleanup. Making it
+work takes `NotifyAccess=all` **and** the new process being started inside the unit's cgroup,
+and anvil ships nothing that does that. Under systemd, change the binary with
+`systemctl restart`, which is not gapless.
+
+**Socket activation.** With a `.socket` unit anvil serves the sockets systemd passes instead of
+binding. `anvil run` takes its sockets from `--upgrade-from` if given, else from systemd, else
+binds them. When `LISTEN_PID` is not anvil's pid the passed sockets are ignored and anvil binds
+itself. When it is, each of these is required, and failing one is a startup error:
+
+- `LISTEN_FDS` is 1 to 1024, and `LISTEN_FDS_FIRST_FD` is not set;
+- every configured `bind` has a passed socket on exactly that address, and no passed socket is
+  left over;
+- each is a listening TCP socket (not checked on macOS).
+
+With `--upgrade-from`, sockets systemd passed are closed. systemd keeps its own copy of each
+socket, so expect a drained or removed listener to queue new connections instead of refusing
+them, and change the `.socket` unit together with any change to the binds, or the next start
+fails.
+
+### Try it
+
+On loopback, with the operations example and two throwaway servers. The `sed` line moves the
+admin socket into a private scratch directory. Run from the repository root:
+
+```sh
+cargo build -p anvil
+anvil="$PWD/target/debug/anvil"
+scratch=$(mktemp -d /tmp/anvil-ops-demo.XXXXXX)
+mkdir "$scratch/one" "$scratch/two"
+echo one > "$scratch/one/id"; echo two > "$scratch/two/id"
+python3 -m http.server 9101 --bind 127.0.0.1 --directory "$scratch/one" >/dev/null 2>&1 & one=$!
+python3 -m http.server 9102 --bind 127.0.0.1 --directory "$scratch/two" >/dev/null 2>&1 & two=$!
+sed "s|/var/run/anvil-admin.sock|$scratch/admin.sock|" examples/operations/anvil.toml \
+  > "$scratch/anvil.toml"
+sock="$scratch/admin.sock"
+"$anvil" run "$scratch/anvil.toml" >"$scratch/old.out" 2>"$scratch/old.err" & old=$!
+until grep -q listener "$scratch/old.err"; do sleep 0.1; done
+sleep 1
+
+"$anvil" admin show-config --socket "$sock"
+"$anvil" admin set-server --upstream app --addr 127.0.0.1:9102 --state drain --socket "$sock"
+curl -s http://127.0.0.1:18090/id; curl -s http://127.0.0.1:18090/id      # one, one
+sed -i.bak 's|bind = \["127.0.0.1:18090"\]|bind = ["127.0.0.1:18090", "127.0.0.1:18091"]|' \
+  "$scratch/anvil.toml"
+"$anvil" reload --socket "$sock"                # reloaded, listener "http" on 127.0.0.1:18091
+
+"$anvil" run "$scratch/anvil.toml" --upgrade-from "$sock" \
+  >"$scratch/new.out" 2>"$scratch/new.err" & new=$!
+until grep -q 'upgrade complete' "$scratch/new.err"; do sleep 0.1; done
+wait "$old"; echo "old exit $?"                 # old exit 0
+curl -s http://127.0.0.1:18091/id               # served by the new process
+"$anvil" admin show-server --socket "$sock"     # every admin_state is up again
+
+"$anvil" admin drain --socket "$sock"
+curl -s http://127.0.0.1:18090/id || echo refused
+"$anvil" admin show-config --socket "$sock"     # "drain": "drained", the process is still there
+"$anvil" reload --socket "$sock"                # refused, exit 1
+
+kill "$new" "$one" "$two"
+target="$scratch"
+case "$target" in /tmp/anvil-ops-demo.*) rm -rf -- "${target:?}" ;; *) echo "refusing: $target" ;; esac
 ```
 
 ## Rate limits and tarpit
