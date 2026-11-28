@@ -10,11 +10,18 @@
 //! 4. N times, old: `{"listener":..,"bind":..,"tls":..}` with one listening socket attached
 //!    (`SCM_RIGHTS`); new: `{"ack":true}`
 //! 5. new, once it serves on them with its config and certificates loaded: `{"ready":true}`
-//! 6. old, once it has stopped accepting: `{"committed":true}`; then, once its ACME
-//!    scheduler has stopped: `{"acme_stopped":true}`, and it closes.
+//! 6. old, at once: `{"committed":true}`; once it no longer accepts: `{"closed":true}`;
+//!    once its ACME scheduler has stopped: `{"acme_stopped":true}`; then it closes. On
+//!    every path where it did not commit it says `{"ok":false,"error":...}` instead.
 //!
 //! Until the old process reads `ready` it serves unchanged, and the whole exchange up to
-//! there is bounded by its `[global.limits] upgrade_timeout`. Every line is bounded in size
+//! there is bounded by its `[global.limits] upgrade_timeout`. Once the new process said
+//! `ready`, only an explicit refusal makes it give up. Any other answer (none in time, the
+//! connection closing, garbage) leaves the outcome unknown: it serves on beside the old
+//! process, without taking the admin socket path, systemd's main pid or ACME, and asks the
+//! old process's admin socket (`show-config`'s `upgrade` and `drain`) until it learns:
+//! gone (take over), committed or draining (wait for it to be gone), or not committed and
+//! serving (drain and exit). Every line is bounded in size
 //! and every read in time on both sides. A descriptor arriving anywhere but on a listener
 //! record, or more than one on one, is closed and fails the handoff. Only root and the
 //! user anvil runs as may take the sockets, and the new process only takes them from one
@@ -238,6 +245,12 @@ struct Committed {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Closed {
+    closed: True,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AcmeStopped {
     acme_stopped: True,
 }
@@ -310,10 +323,14 @@ pub(crate) async fn serve_handoff(
             let _finished = Finished(handle);
             log.admin("upgrade-handoff", true);
             note("anvil: upgrade handoff committed; draining, then exiting".to_string());
-            // Only now no longer accepting anywhere: the new process may say it serves.
-            handle.listeners_closed().await;
+            // At once: the new process must learn it serves alone now.
             let _ = wire
                 .send(&Committed { committed: True }, Instant::now() + LAST_WORD)
+                .await;
+            // Then once this process no longer accepts anywhere.
+            handle.listeners_closed().await;
+            let _ = wire
+                .send(&Closed { closed: True }, Instant::now() + LAST_WORD)
                 .await;
             // Two schedulers must not order against one store: this one stops now, not
             // at the end of the drain.
@@ -451,13 +468,48 @@ pub(crate) async fn request_handoff(socket: &Path, within: Duration) -> io::Resu
     Ok(Handoff { wire, received })
 }
 
+/// What the old process answered to `ready`.
+pub(crate) enum Outcome {
+    /// It stopped accepting and drains: this process serves alone.
+    Committed,
+    /// It said it did not commit (an explicit `{"ok":false,...}`): it serves on.
+    Refused(String),
+    /// Anything else (no answer in time, the connection closed, a line that is neither):
+    /// it may have committed or not.
+    Unknown(String),
+}
+
 impl Handoff {
-    /// Tells the old process this one serves, and waits (within `within`) for it to say it
-    /// stopped accepting. An error means it did not commit, and still serves.
-    pub(crate) async fn ready(&mut self, within: Duration) -> io::Result<()> {
+    /// Tells the old process this one serves, and waits (within `within`) for its answer.
+    /// Only an explicit refusal means it did not commit.
+    pub(crate) async fn ready(&mut self, within: Duration) -> Outcome {
         let deadline = Instant::now() + within;
-        self.wire.send(&Ready { ready: True }, deadline).await?;
-        self.wire.expect::<Committed>(deadline).await.map(|_| ())
+        if let Err(e) = self.wire.send(&Ready { ready: True }, deadline).await {
+            return Outcome::Unknown(e.to_string());
+        }
+        let line = match self.wire.recv(deadline).await {
+            Ok((line, fds)) if fds.is_empty() => line,
+            Ok(_) => return Outcome::Unknown("a descriptor came with the answer".to_string()),
+            Err(e) => return Outcome::Unknown(e.to_string()),
+        };
+        if serde_json::from_slice::<Committed>(&line).is_ok() {
+            return Outcome::Committed;
+        }
+        match serde_json::from_slice::<Hello>(&line) {
+            Ok(Hello {
+                ok: false,
+                listeners: None,
+                error,
+            }) => Outcome::Refused(error.unwrap_or_default()),
+            _ => Outcome::Unknown("an answer that is neither a commit nor a refusal".to_string()),
+        }
+    }
+
+    /// After `Committed`: waits (within `within`) until the old process says it no longer
+    /// accepts. Returns whether it said so.
+    pub(crate) async fn closed(&mut self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        self.wire.expect::<Closed>(deadline).await.is_ok()
     }
 
     /// Waits (within `within`) until the old process says its ACME scheduler stopped, or
@@ -467,6 +519,78 @@ impl Handoff {
         self.wire.expect::<AcmeStopped>(deadline).await.is_ok()
     }
 }
+
+/// The old process as its admin socket shows it, after a handoff whose outcome is unknown.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OldState {
+    /// Nothing listens on the socket: the old process is gone.
+    Gone,
+    /// It committed the handoff (it drains to exit).
+    Committed,
+    /// Its handoff is still under way.
+    UnderWay,
+    /// No handoff under way or committed, and it serves: it did not commit.
+    NotCommitted,
+    /// No handoff committed, but it drains (a signal or the `drain` command): it goes.
+    Draining,
+    /// No answer that says: try again.
+    Unclear,
+}
+
+/// How long one look at the old process's admin socket may take.
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// Asks the anvil on `socket` (`show-config`) where it stands.
+pub(crate) async fn probe(socket: &Path) -> OldState {
+    let stream = match tokio::time::timeout(PROBE_WAIT, UnixStream::connect(socket)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            return OldState::Gone;
+        }
+        _ => return OldState::Unclear,
+    };
+    let peer = stream.peer_cred().ok().map(|c| c.uid());
+    if !same_user_or_root(peer, euid()) {
+        return OldState::Unclear;
+    }
+    let mut wire = Wire::new(stream);
+    let deadline = Instant::now() + PROBE_WAIT;
+    let request = serde_json::json!({ "cmd": "show-config" });
+    if wire.send(&request, deadline).await.is_err() {
+        return OldState::Unclear;
+    }
+    let Ok((line, fds)) = wire.recv(deadline).await else {
+        return OldState::Unclear;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
+        return OldState::Unclear;
+    };
+    if !fds.is_empty() || v["ok"] != true {
+        return OldState::Unclear;
+    }
+    match (v["upgrade"].as_str(), v["drain"].as_str()) {
+        (Some("committed"), _) => OldState::Committed,
+        (Some("under_way"), _) => OldState::UnderWay,
+        (Some("none"), Some("serving")) => OldState::NotCommitted,
+        (Some("none"), Some(_)) => OldState::Draining,
+        _ => OldState::Unclear,
+    }
+}
+
+/// Waits until nothing listens on `socket` any more.
+pub(crate) async fn wait_gone(socket: &Path) {
+    while probe(socket).await != OldState::Gone {
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// How often the new process looks at an old one whose state it waits on.
+pub(crate) const POLL: Duration = Duration::from_millis(250);
 
 /// `fd` as a listener, once checked to be a TCP socket (IPv4 or IPv6) that listens.
 fn listening_tcp(fd: OwnedFd) -> io::Result<std::net::TcpListener> {

@@ -115,6 +115,7 @@ pub(crate) fn start_serving(
         gate,
         wiring,
         loops: Mutex::new(Some(Vec::new())),
+        drained: Mutex::new(Vec::new()),
     });
     // Each socket serves the next `bind` of its listener's config entry, in order (as
     // `run` binds them); one the config does not name goes by its address.
@@ -159,6 +160,8 @@ pub(crate) struct ListenerSupervisor {
     wiring: Wiring,
     /// `None` once `serve` has ended or a drain began: nothing more is started.
     loops: Mutex<Option<Vec<Running>>>,
+    /// The groups a drain closed, for a handoff that commits after it began.
+    drained: Mutex<Vec<Arc<ConnGroup>>>,
 }
 
 /// One accept loop and its socket.
@@ -391,10 +394,12 @@ impl ListenerSupervisor {
     /// have not sent their first request are answered too (`ConnGroup::close_handed_off`).
     pub(crate) fn drain(&self, keep: &Arc<crate::runtime::Runtime>, handed_off: bool) -> Stopped {
         let running = self.loops.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut drained = self.drained.lock().unwrap_or_else(|p| p.into_inner());
         running
             .into_iter()
             .flatten()
             .map(|r| {
+                drained.push(r.conns.clone());
                 if handed_off {
                     r.conns.close_handed_off(Some(keep.clone()));
                 } else {
@@ -425,6 +430,19 @@ impl ListenerSupervisor {
                 })
             })
             .collect()
+    }
+
+    /// A handoff committed after a drain began: the connections the drain left open get
+    /// the handoff grace from now on.
+    pub(crate) fn hand_off_drained(&self) {
+        for g in self
+            .drained
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            g.mark_handed_off();
+        }
     }
 
     /// Stops every loop (`serve` ended) and starts none after.
@@ -746,78 +764,73 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
     // Installed before the listeners are announced, and kept: a signal is never missed.
     let mut stop = StopSignals::new()?;
     let serving = start_serving(&reload, listeners, log.clone());
-    if let Some((_, h)) = &mut handoff
-        && let Err(e) = h.ready(limits.upgrade_timeout.0).await
-    {
-        // The old process serves on: answer what was accepted here, then fail.
-        reload.begin_handed_off_drain();
-        reload.graceful_drain(limits.drain_cap.0).await;
-        drop(serving);
-        reload.shutdown_tarpits().await;
-        reload.shutdown_acme().await;
-        let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
-        return Err(io::Error::other(format!(
-            "upgrade handoff not committed by the running anvil, which serves on: {e}"
-        )));
-    }
-    let admin = match admin {
-        Some((path, placed)) => match placed.or_else(crate::admin::Staged::place) {
-            Ok(listener) => {
-                eprintln!("anvil: admin socket on {}", path.display());
-                Some(crate::admin::admin_serve(
-                    listener,
-                    reload.clone(),
-                    log.clone(),
-                ))
+    let take_over = TakeOver {
+        admin: admin.map(|(p, a)| (p.to_path_buf(), a)),
+        reload: reload.clone(),
+        log: log.clone(),
+    };
+    // Sent when an upgrade turns out not committed after all: this process then drains
+    // and fails.
+    let (give_up, gave_up) = tokio::sync::oneshot::channel::<io::Error>();
+    match handoff {
+        None => {
+            take_over.run();
+            announce(bound);
+            crate::systemd::notify("READY=1\n");
+            drop(give_up);
+        }
+        Some((from, mut h)) => match h.ready(limits.upgrade_timeout.0).await {
+            crate::upgrade::Outcome::Refused(why) => {
+                // The old process serves on: answer what was accepted here, then fail.
+                reload.begin_handed_off_drain();
+                reload.graceful_drain(limits.drain_cap.0).await;
+                drop(serving);
+                reload.shutdown_tarpits().await;
+                reload.shutdown_acme().await;
+                let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
+                return Err(io::Error::other(format!(
+                    "upgrade handoff refused by the running anvil, which serves on: {why}"
+                )));
             }
-            // Only after a committed handoff: this process serves alone now, so it keeps
-            // serving without its admin socket.
-            Err(e) => {
+            crate::upgrade::Outcome::Committed => {
+                // Announced once the old process no longer accepts (bounded: it says so
+                // within its own wait).
+                let closed = h.closed(OLD_CLOSE_WAIT).await;
+                take_over.run();
+                announce(bound);
+                notify_main_pid();
+                let wait = limits.upgrade_timeout.0;
+                drop(give_up);
+                tokio::spawn(async move {
+                    if !(closed && h.acme_stopped(wait).await) {
+                        eprintln!(
+                            "anvil: the old anvil did not say its ACME stopped; starting ACME \
+                             once it has exited"
+                        );
+                        crate::upgrade::wait_gone(&from).await;
+                    }
+                    if let Some(go) = acme_go {
+                        let _ = go.send(());
+                    }
+                });
+            }
+            crate::upgrade::Outcome::Unknown(why) => {
                 eprintln!(
-                    "anvil: admin socket {}: {e}; serving without it",
-                    path.display()
+                    "anvil: upgrade outcome unknown ({why}); serving beside the old anvil, \
+                     without its admin socket, systemd main pid or ACME, until its admin \
+                     socket shows how it stands"
                 );
-                None
+                announce(bound);
+                drop(h);
+                tokio::spawn(resolve(from, take_over, acme_go, give_up));
             }
         },
-        None => None,
-    };
-    // Announced once the certificates have loaded, so the store's warnings come first.
-    for (name, addr) in bound {
-        eprintln!("anvil: listener {name:?} on {addr}");
-    }
-    match handoff {
-        Some((_, h)) => {
-            crate::systemd::notify(&format!("MAINPID={}\nREADY=1\n", std::process::id()));
-            let wait = limits.upgrade_timeout.0;
-            tokio::spawn(async move {
-                if !h.acme_stopped(wait).await {
-                    note(
-                        "anvil: the old process did not say its ACME stopped; starting ACME"
-                            .to_string(),
-                    );
-                }
-                if let Some(go) = acme_go {
-                    let _ = go.send(());
-                }
-            });
-        }
-        None => crate::systemd::notify("READY=1\n"),
     }
     let reloads = reload_signals(reload.clone(), hangups);
     let handle = reload.clone();
-    let admin = async {
-        match admin {
-            Some(server) => server.await,
-            None => std::future::pending().await,
-        }
-    };
     let serving = async move {
         let _serving = serving;
-        tokio::select! {
-            r = reloads => r,
-            r = admin => r,
-        }
+        reloads.await
     };
     tokio::pin!(serving);
     let mut ended = None;
@@ -826,6 +839,8 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
         () = stop.recv() => {}
         // A newer anvil took the sockets over: drain and exit.
         () = handle.handed_off() => {}
+        // An upgrade the old anvil did not commit after all.
+        Ok(e) = gave_up => ended = Some(Err(e)),
     }
     // The drain. The admin socket and SIGHUP (which is refused) are still answered.
     {
@@ -857,6 +872,110 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
         eprintln!("anvil: access log not fully written at shutdown");
     }
     result
+}
+
+/// How long a new process waits, after `committed`, for the old one to say it no longer
+/// accepts (it waits at most `STOP_WAIT` for its listeners, then writes within a second).
+const OLD_CLOSE_WAIT: Duration = Duration::from_secs(7);
+
+/// Writes the `anvil: listener ...` lines.
+fn announce(bound: Vec<(String, SocketAddr)>) {
+    for (name, addr) in bound {
+        eprintln!("anvil: listener {name:?} on {addr}");
+    }
+}
+
+/// Tells systemd this process is the main one now; says so on stderr when there is no
+/// systemd to tell, so an operator of a systemd unit learns the unit was not told.
+fn notify_main_pid() {
+    if std::env::var_os("NOTIFY_SOCKET").is_none() {
+        eprintln!(
+            "anvil: upgraded without NOTIFY_SOCKET: if systemd runs the old anvil, it was not \
+             told this process (pid {}) is its main process now",
+            std::process::id()
+        );
+        return;
+    }
+    crate::systemd::notify(&format!("MAINPID={}\nREADY=1\n", std::process::id()));
+}
+
+/// What this process takes over from the old one once it alone serves: the admin socket
+/// (staged before the handoff, or placed already without one).
+struct TakeOver {
+    admin: Option<(
+        PathBuf,
+        Result<tokio::net::UnixListener, crate::admin::Staged>,
+    )>,
+    reload: ReloadHandle,
+    log: AccessLog,
+}
+
+impl TakeOver {
+    /// Puts the admin socket in place and serves it.
+    fn run(self) {
+        let Some((path, placed)) = self.admin else {
+            return;
+        };
+        match placed.or_else(crate::admin::Staged::place) {
+            Ok(listener) => {
+                eprintln!("anvil: admin socket on {}", path.display());
+                let server = crate::admin::admin_serve(listener, self.reload, self.log);
+                tokio::spawn(async move {
+                    if let Err(e) = server.await {
+                        eprintln!("anvil: admin socket {}: {e}", path.display());
+                    }
+                });
+            }
+            // Only after a handoff: this process serves alone, so it serves on without it.
+            Err(e) => eprintln!(
+                "anvil: admin socket {}: {e}; serving without it",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// After an upgrade whose outcome is unknown: watches the old process's admin socket at
+/// `from` until it says how it stands. Gone: this process takes over (admin socket, main
+/// pid, ACME). Committed or draining: it waits for it to be gone. Not committed and
+/// serving: this process drains and fails through `give_up`. Under way or unclear: it
+/// looks again.
+async fn resolve(
+    from: PathBuf,
+    take_over: TakeOver,
+    acme_go: Option<tokio::sync::oneshot::Sender<()>>,
+    give_up: tokio::sync::oneshot::Sender<io::Error>,
+) {
+    use crate::upgrade::OldState;
+    let mut said = false;
+    loop {
+        match crate::upgrade::probe(&from).await {
+            OldState::Gone => break,
+            OldState::NotCommitted => {
+                eprintln!(
+                    "anvil: the old anvil did not commit the upgrade and serves on; this one \
+                     drains and exits"
+                );
+                take_over.reload.begin_handed_off_drain();
+                let _ = give_up.send(io::Error::other(
+                    "upgrade handoff not committed by the running anvil, which serves on",
+                ));
+                return;
+            }
+            OldState::Committed | OldState::Draining if !said => {
+                eprintln!("anvil: the old anvil is draining; taking over once it has exited");
+                said = true;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(crate::upgrade::POLL).await;
+    }
+    eprintln!("anvil: the old anvil is gone; taking over");
+    take_over.run();
+    notify_main_pid();
+    if let Some(go) = acme_go {
+        let _ = go.send(());
+    }
 }
 
 /// Every configured address, bound, in config order.

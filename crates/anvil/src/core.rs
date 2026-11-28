@@ -52,8 +52,9 @@ pub(crate) struct ConnGroup {
     /// still serves once the running config no longer has it.
     keep: std::sync::OnceLock<Arc<Runtime>>,
     /// Set before closing when another process took the socket over (a binary upgrade):
-    /// a connection that has not sent its first request yet is a client that just
-    /// connected, not an idle one, so it is answered rather than closed.
+    /// no connection is closed for being idle (one that has not sent its first request,
+    /// or an idle keep-alive one, may be sending one now); each next request is answered
+    /// with `Connection: close`, within the header or idle timeout and the drain's cap.
     handed_off: AtomicBool,
 }
 
@@ -89,8 +90,14 @@ impl ConnGroup {
     /// `close_after_in_flight` after a handoff: connections still in their TLS handshake
     /// or before their first request are served one request too.
     pub(crate) fn close_handed_off(&self, keep: Option<Arc<Runtime>>) {
-        self.handed_off.store(true, Ordering::SeqCst);
+        self.mark_handed_off();
         self.close_after_in_flight(keep);
+    }
+
+    /// Gives the connections still open the handoff grace from now on (a drain that
+    /// began before the handoff committed).
+    pub(crate) fn mark_handed_off(&self) {
+        self.handed_off.store(true, Ordering::SeqCst);
     }
 
     /// The snapshot for one request on listener `listener`: the running one, unless the
@@ -138,7 +145,8 @@ impl ConnHandle {
     }
 
     /// Completes once the connection is to close, unless its socket was handed off: then
-    /// never, so a TLS handshake under way finishes (it is bounded on its own).
+    /// never, so a TLS handshake under way finishes (it is bounded on its own). The flag
+    /// is read once the closing is seen; a later mark does not reopen a closed one.
     pub(crate) async fn wait_closing_to_cut(&mut self) {
         self.wait_closing().await;
         if self.handed_off() {

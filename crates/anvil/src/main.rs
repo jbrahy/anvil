@@ -123,21 +123,30 @@ fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
 }
 
 fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
+    // Invariant: this is the first thing `anvil run` does, while the process has one thread
+    // (taking systemd's sockets edits the environment). Nothing before it may spawn one.
+    let passed = match anvil::systemd_listeners() {
+        Ok(passed) => passed,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let listeners = match (upgrade_from, passed) {
+        // `--upgrade-from` wins; sockets systemd passed this pid are closed, not kept.
+        (Some(path), passed) => {
+            if passed.is_some() {
+                eprintln!("anvil: --upgrade-from given: closing the sockets systemd passed");
+            }
+            drop(passed);
+            anvil::Listeners::Upgrade(path)
+        }
+        (None, Some(passed)) => anvil::Listeners::Systemd(passed),
+        (None, None) => anvil::Listeners::Bind,
+    };
     let (loaded, policy) = match load_and_compile(config) {
         Ok(compiled) => compiled,
         Err(code) => return code,
-    };
-    // Before any other thread exists: taking systemd's sockets edits the environment.
-    let listeners = match upgrade_from {
-        Some(path) => anvil::Listeners::Upgrade(path),
-        None => match anvil::systemd_listeners() {
-            Ok(Some(passed)) => anvil::Listeners::Systemd(passed),
-            Ok(None) => anvil::Listeners::Bind,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        },
     };
     // Warnings go to stderr; stdout is the access log.
     tracing_subscriber::fmt()
@@ -157,6 +166,13 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
 }
 
 fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {
+    if cmd == "upgrade-handoff" {
+        eprintln!(
+            "error: upgrade-handoff is the binary upgrade protocol; run `anvil run <config> \
+             --upgrade-from <admin socket>` instead"
+        );
+        return ExitCode::from(2);
+    }
     let parsed = anvil::parse_admin_args(cmd, fields).and_then(|(request, named)| {
         if socket.is_some() && named.is_some() {
             return Err("--socket is given twice".to_string());

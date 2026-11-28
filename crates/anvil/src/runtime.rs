@@ -593,7 +593,9 @@ impl ReloadHandle {
     /// The first step of a drain, without waiting for anything. True when this call
     /// started it.
     pub(crate) fn begin_drain(&self) -> bool {
-        self.begin_drain_with(false)
+        // A drain during a handoff may be followed by its commit: the new process then
+        // accepts on these sockets, so nothing is closed for being idle.
+        self.begin_drain_with(self.inner.handoff.load(Ordering::SeqCst))
     }
 
     /// `begin_drain`; `handed_off`: another process accepts on the sockets now, so a
@@ -665,13 +667,35 @@ impl ReloadHandle {
     /// The new process serves: this one stops accepting (its copies of the sockets close;
     /// the new process's stay open) and drains, and `run` exits once the drain is over.
     pub(crate) fn commit_handoff(&self) {
-        self.begin_drain_with(true);
+        if !self.begin_drain_with(true) {
+            // A drain began before: what it left open gets the grace now.
+            let supervisor = self
+                .inner
+                .supervisor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade();
+            if let Some(s) = supervisor {
+                s.hand_off_drained();
+            }
+        }
         self.inner.handed_off.send_replace(HandedOff::Committed);
     }
 
     /// The old side of a committed handoff said all it had to: `run` may exit now.
     pub(crate) fn finish_handoff(&self) {
         self.inner.handed_off.send_replace(HandedOff::Finished);
+    }
+
+    /// `none`, `under_way` or `committed`: how a handoff of this process's sockets stands.
+    pub(crate) fn upgrade_phase(&self) -> &'static str {
+        if *self.inner.handed_off.borrow() >= HandedOff::Committed {
+            "committed"
+        } else if self.inner.handoff.load(Ordering::SeqCst) {
+            "under_way"
+        } else {
+            "none"
+        }
     }
 
     /// Completes once a handoff committed.

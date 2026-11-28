@@ -34,12 +34,18 @@ const BIN: &str = env!("CARGO_BIN_EXE_anvil");
 /// socket for its own child; no other child may inherit it meanwhile.
 static SPAWN: Mutex<()> = Mutex::new(());
 
+/// A port free now, below the ephemeral ranges (Linux from 32768, macOS from 49152), so
+/// that the many client connections a test makes cannot take it before anvil binds it.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = u64::from(std::process::id()) * 7919;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = 20000 + ((seed + n) % 12000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn addr(port: u16) -> SocketAddr {
@@ -139,6 +145,14 @@ impl Proc {
         }
     }
 
+    /// Waits until some stderr line, seen already or not, contains `needle`.
+    fn saw(&mut self, needle: &str) {
+        if self.seen.iter().any(|l| l.contains(needle)) {
+            return;
+        }
+        self.wait_err(needle);
+    }
+
     /// Waits for the admin socket and `listeners` listener announcements.
     fn ready(&mut self, listeners: usize) {
         self.wait_err("anvil: admin socket on");
@@ -183,19 +197,6 @@ impl Proc {
                 return v["outcome"].as_str().unwrap().to_string();
             }
         }
-    }
-
-    /// All of stderr, once the process exited.
-    fn stderr_after_exit(&mut self) -> String {
-        let _ = self.exit();
-        let end = Instant::now() + WAIT;
-        while let Ok(l) = self
-            .err
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-        {
-            self.seen.push(l);
-        }
-        self.seen.join("\n")
     }
 
     /// All the stderr seen so far, and what is waiting.
@@ -269,6 +270,40 @@ fn get(port: u16, path: &str) -> std::io::Result<(u16, String)> {
     let mut raw = Vec::new();
     s.read_to_end(&mut raw)?;
     parse_response(&raw)
+}
+
+/// One keep-alive request on `s`: (status, body, whether the server will close).
+fn get_on(s: &mut TcpStream, path: &str) -> std::io::Result<(u16, String, bool)> {
+    s.set_read_timeout(Some(WAIT))?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x.test\r\n\r\n").as_bytes())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut byte)? == 0 {
+            return Err(std::io::Error::other("closed before a response"));
+        }
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head).to_string();
+    let len: usize = text
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body)?;
+    let mut raw = head;
+    raw.extend_from_slice(&body);
+    let (status, body) = parse_response(&raw)?;
+    Ok((
+        status,
+        body,
+        text.to_ascii_lowercase().contains("connection: close"),
+    ))
 }
 
 /// (status, body) of one complete HTTP/1.1 response with a Content-Length body.
@@ -576,10 +611,13 @@ struct Load {
 }
 
 impl Load {
-    fn start(port: u16, clients: u64) -> Load {
+    /// `clients` that open a new connection per request, and `keep_alive` that each reuse
+    /// one connection, pausing 20 ms between requests (idle most of the time), and open a
+    /// new one only once the server said `Connection: close`.
+    fn start(port: u16, clients: u64, keep_alive: u64) -> Load {
         let stop = Arc::new(AtomicBool::new(false));
         let next = Arc::new(AtomicU64::new(0));
-        let threads = (0..clients)
+        let mut threads: Vec<_> = (0..clients)
             .map(|_| {
                 let (stop, next) = (stop.clone(), next.clone());
                 std::thread::spawn(move || {
@@ -593,6 +631,38 @@ impl Load {
                 })
             })
             .collect();
+        threads.extend((0..keep_alive).map(|_| {
+            let (stop, next) = (stop.clone(), next.clone());
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let mut conn: Option<TcpStream> = None;
+                while !stop.load(Ordering::SeqCst) {
+                    let id = next.fetch_add(1, Ordering::SeqCst);
+                    let s = match conn.take() {
+                        Some(s) => s,
+                        None => match TcpStream::connect_timeout(&addr(port), WAIT) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                out.push((id, Err(e.to_string())));
+                                continue;
+                            }
+                        },
+                    };
+                    let mut s = s;
+                    match get_on(&mut s, &format!("/r/{id}")) {
+                        Ok((status, body, close)) => {
+                            out.push((id, Ok((status, body))));
+                            if !close {
+                                conn = Some(s);
+                            }
+                        }
+                        Err(e) => out.push((id, Err(format!("keep-alive: {e}")))),
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                out
+            })
+        }));
         Load { stop, threads }
     }
 
@@ -641,7 +711,7 @@ fn upgrade_handoff_no_dropped_or_duplicated_connection() {
         .unwrap();
     backend.wait_seen("/hold");
 
-    let load = Load::start(port, 12);
+    let load = Load::start(port, 12, 8);
     std::thread::sleep(Duration::from_millis(300));
     // The same address and the same admin socket path, which B takes over.
     let config_b = rig.write(
@@ -654,6 +724,12 @@ fn upgrade_handoff_no_dropped_or_duplicated_connection() {
     b.ready(1);
     // Once B has announced, A has stopped accepting: a new connection is B's.
     assert_eq!(who(port), "B");
+    // No systemd here: B says it could not tell one.
+    assert!(
+        b.stderr().contains("without NOTIFY_SOCKET"),
+        "{}",
+        b.stderr()
+    );
     std::thread::sleep(Duration::from_millis(500));
     let results = load.finish();
 
@@ -707,8 +783,9 @@ fn upgrade_handoff_no_dropped_or_duplicated_connection() {
 }
 
 /// Regression that fails it: after the handoff the old process closes a connection it
-/// accepted whose first request had not arrived yet (or whose TLS handshake was still
-/// under way), as its drain does with idle connections. Such a client sees its new
+/// accepted whose first request had not arrived yet, whose TLS handshake was still under
+/// way, or an idle keep-alive one, as its drain does with idle connections, or it keeps
+/// an idle one past the idle timeout (it would not exit before `drain_cap`). Such a client sees its new
 /// connection dropped, although a process serves the address throughout. The test holds
 /// both connections silent across the handoff, which a client's request in transit does
 /// for microseconds.
@@ -733,11 +810,23 @@ fn handoff_answers_connections_that_had_not_sent_a_request() {
     let config_a = rig.write(
         "a.toml",
         &rig.socket,
-        "header_timeout = \"10s\"",
+        "header_timeout = \"10s\"\nidle_timeout = \"3s\"",
         &both("A"),
     );
     let mut a = Proc::spawn(anvil_run(&config_a));
     a.ready(2);
+    // Keep-alive connections that served a request and are idle: one sends its next
+    // request after the handoff, one never does (closed by the idle timeout).
+    let mut idle = TcpStream::connect(addr(plain)).unwrap();
+    assert_eq!(
+        get_on(&mut idle, "/who").unwrap(),
+        (200, "A".to_string(), false)
+    );
+    let mut quiet = TcpStream::connect(addr(plain)).unwrap();
+    assert_eq!(
+        get_on(&mut quiet, "/who").unwrap(),
+        (200, "A".to_string(), false)
+    );
     // Connected to A, nothing sent yet.
     let mut silent = TcpStream::connect(addr(plain)).unwrap();
     silent.set_read_timeout(Some(WAIT)).unwrap();
@@ -790,6 +879,17 @@ fn handoff_answers_connections_that_had_not_sent_a_request() {
         parse_response(&raw).map_err(|e| e.to_string())
     });
     assert_eq!(body, Ok((200, "A".to_string())));
+    // The idle keep-alive connection's next request is answered, and told to close.
+    let answer = get_on(&mut idle, "/who").map_err(|e| e.to_string());
+    assert_eq!(
+        answer,
+        Ok((200, "A".to_string(), true)),
+        "the idle keep-alive connection was dropped"
+    );
+    // The one that never sends is closed by the idle timeout, and A then exits.
+    let mut rest = Vec::new();
+    let _ = quiet.read_to_end(&mut rest);
+    assert!(rest.is_empty());
     assert!(a.exit().success());
 }
 
@@ -1063,61 +1163,267 @@ fn upgrade_new_process_bad_config_never_acks() {
     assert_eq!(r["drain"], "serving", "{r}");
 }
 
-/// Regression that fails it: a new process whose ready the old one never confirmed
-/// (`committed`) carries on as if it had taken over, beside the old process, instead of
-/// exiting with an error; then it also moves its admin socket over the old one's and
-/// tells systemd it is the main process, which this test asserts did not happen.
-#[test]
-fn new_process_without_a_commit_exits_and_takes_nothing_over() {
+/// What a fake old process does once the new one said `ready`.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterReady {
+    /// `committed`, then the connection closes without `closed` or `acme_stopped`.
+    CommittedThenEof,
+    /// The connection closes with no answer.
+    Eof,
+    /// Nothing, for `SILENCE`, then the connection closes.
+    Silent,
+    /// An explicit refusal.
+    Refuse,
+}
+
+/// How long `AfterReady::Silent` says nothing: well past the new process's 1 s
+/// `upgrade_timeout`.
+const SILENCE: Duration = Duration::from_millis(2500);
+
+/// A fake old process on `socket`: hands over `held` (bound to `port`), reads `ready`,
+/// does `after`, and answers each `show-config` with `state` (its `drain` and `upgrade`)
+/// until `state` is `None`, when it stops listening (gone).
+struct FakeOld {
+    state: Arc<Mutex<Option<(&'static str, &'static str)>>>,
+    handed: Option<std::thread::JoinHandle<TcpListener>>,
+}
+
+impl FakeOld {
+    fn start(
+        socket: &Path,
+        held: TcpListener,
+        port: u16,
+        after: AfterReady,
+        state: (&'static str, &'static str),
+    ) -> FakeOld {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = Arc::new(Mutex::new(Some(state)));
+        let (tx, first) = channel();
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            let mut tx = Some(tx);
+            loop {
+                if shared.lock().unwrap().is_none() {
+                    // Gone: the socket file stays, nothing listens on it.
+                    return;
+                }
+                let Ok((s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(s);
+                    continue;
+                }
+                let mut d = Double { s, buf: Vec::new() };
+                if d.recv().is_some_and(|(r, _)| r["cmd"] == "show-config") {
+                    let now = *shared.lock().unwrap();
+                    if let Some((drain, upgrade)) = now {
+                        d.send(
+                            &json!({ "ok": true, "drain": drain, "upgrade": upgrade }).to_string(),
+                        );
+                    }
+                }
+            }
+        });
+        let handed = std::thread::spawn(move || {
+            let s = first.recv_timeout(WAIT).unwrap();
+            let mut d = Double { s, buf: Vec::new() };
+            let (request, _) = d.recv().unwrap();
+            assert_eq!(request, json!({ "cmd": "upgrade-handoff" }));
+            d.send(r#"{"ok":true,"listeners":1}"#);
+            assert_eq!(d.recv().unwrap().0, json!({ "ack": true }));
+            let record =
+                json!({ "listener": "web", "bind": format!("127.0.0.1:{port}"), "tls": false });
+            d.send_with_fd(&record.to_string(), &held);
+            assert_eq!(d.recv().unwrap().0, json!({ "ack": true }));
+            assert_eq!(d.recv().unwrap().0, json!({ "ready": true }));
+            match after {
+                AfterReady::CommittedThenEof => d.send(r#"{"committed":true}"#),
+                AfterReady::Eof => {}
+                AfterReady::Silent => std::thread::sleep(SILENCE),
+                AfterReady::Refuse => d.send(r#"{"ok":false,"error":"refused by the fake"}"#),
+            }
+            held
+        });
+        FakeOld {
+            state,
+            handed: Some(handed),
+        }
+    }
+
+    /// The handed socket back, once the fake's handoff is over.
+    fn held(&mut self) -> TcpListener {
+        self.handed.take().unwrap().join().unwrap()
+    }
+
+    fn set(&self, state: Option<(&'static str, &'static str)>) {
+        *self.state.lock().unwrap() = state;
+    }
+}
+
+/// A new process upgrading from a `FakeOld` with `upgrade_timeout = "1s"`, with a
+/// notification socket: (the process, the notification socket, the inode at the admin
+/// socket path before, the port).
+fn upgrade_from_fake(
+    rig: &Rig,
+    after: AfterReady,
+    state: (&'static str, &'static str),
+) -> (Proc, UnixDatagram, u64, u16, FakeOld) {
     let backend = Backend::new();
-    let rig = Rig::new();
     let (held, port) = systemd_socket();
-    // A fake old process: it hands over `held`, reads `ready`, and closes.
-    let fake = std::os::unix::net::UnixListener::bind(&rig.socket).unwrap();
+    let fake = FakeOld::start(&rig.socket, held, port, after, state);
     let served = std::fs::metadata(&rig.socket).unwrap().ino();
-    let old = std::thread::spawn(move || {
-        let (s, _) = fake.accept().unwrap();
-        s.set_read_timeout(Some(WAIT)).unwrap();
-        let mut d = Double { s, buf: Vec::new() };
-        let (request, _) = d.recv().unwrap();
-        assert_eq!(request, json!({ "cmd": "upgrade-handoff" }));
-        d.send(r#"{"ok":true,"listeners":1}"#);
-        assert_eq!(d.recv().unwrap().0, json!({ "ack": true }));
-        let record =
-            json!({ "listener": "web", "bind": format!("127.0.0.1:{port}"), "tls": false });
-        d.send_with_fd(&record.to_string(), &held);
-        assert_eq!(d.recv().unwrap().0, json!({ "ack": true }));
-        assert_eq!(d.recv().unwrap().0, json!({ "ready": true }));
-        // Gone without a word: not committed.
-        (held, fake)
-    });
-    let (notify, path) = notify_socket(&rig, "notify.sock");
+    let (notify, path) = notify_socket(rig, "notify.sock");
     notify
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
     let config = rig.write(
         "b.toml",
         &rig.socket,
-        "",
+        "upgrade_timeout = \"1s\"",
         &(site(backend.port) + &listener("web", port, "B", false)),
     );
     let mut c = upgrade(&config, &rig.socket);
     c.env("NOTIFY_SOCKET", &path);
-    let mut b = Proc::spawn(c);
-    let joined = old.join();
-    let (held, _fake) =
-        joined.unwrap_or_else(|_| panic!("the fake old process failed: {}", b.stderr_after_exit()));
-    assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
-    assert!(b.stderr().contains("not committed"), "{}", b.stderr());
+    let b = Proc::spawn(c);
+    std::mem::forget(backend);
+    (b, notify, served, port, fake)
+}
+
+/// Whether a notification arrived (within the socket's read timeout).
+fn notified(s: &UnixDatagram) -> Option<String> {
+    let mut buf = [0u8; 256];
+    s.recv(&mut buf)
+        .ok()
+        .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// Asserts the new process took nothing over: the old socket is at the path, systemd was
+/// not told, no admin socket announced.
+fn took_nothing_over(rig: &Rig, b: &mut Proc, notify: &UnixDatagram, served: u64) {
+    assert_eq!(
+        std::fs::metadata(&rig.socket).unwrap().ino(),
+        served,
+        "the admin path was taken"
+    );
+    assert_eq!(notified(notify), None, "systemd was told");
     assert!(
         !b.stderr().contains("anvil: admin socket on"),
         "{}",
         b.stderr()
     );
+}
+
+/// Asserts the new process took over: its socket at the path, systemd told its pid.
+fn took_over(rig: &Rig, b: &mut Proc, notify: &UnixDatagram, served: u64) {
+    b.saw("anvil: admin socket on");
+    assert_ne!(std::fs::metadata(&rig.socket).unwrap().ino(), served);
+    let said = notify_within(notify, WAIT);
+    assert!(said.contains(&format!("MAINPID={}", b.pid())), "{said}");
+    assert_eq!(
+        admin(&rig.socket, json!({ "cmd": "show-config" }))["upgrade"],
+        "none"
+    );
+}
+
+fn notify_within(s: &UnixDatagram, wait: Duration) -> String {
+    s.set_read_timeout(Some(wait)).unwrap();
     let mut buf = [0u8; 256];
-    assert!(notify.recv(&mut buf).is_err(), "systemd was notified");
-    // The old process's socket is still the one at the path.
-    assert_eq!(std::fs::metadata(&rig.socket).unwrap().ino(), served);
+    let n = s.recv(&mut buf).expect("no notification");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Critical. Regression that fails it: once it said `ready`, the new process exits on
+/// anything but an explicit refusal (here: `committed` and then the connection closing
+/// without its last lines), which leaves no process serving.
+#[test]
+fn committed_then_eof_keeps_the_new_process_serving() {
+    let rig = Rig::new();
+    let (mut b, notify, served, port, mut fake) = upgrade_from_fake(
+        &rig,
+        AfterReady::CommittedThenEof,
+        ("draining", "committed"),
+    );
+    b.saw("anvil: listener");
+    let held = fake.held();
+    took_over(&rig, &mut b, &notify, served);
+    drop(held);
+    fake.set(None);
+    assert_eq!(who(port), "B");
+    assert!(b.running());
+}
+
+/// Critical. Regression that fails it: the connection closing right after `ready` makes
+/// the new process exit (if the old one committed, nothing serves), or take over while
+/// the old process still serves. Here the old one did not commit and serves on: the new
+/// one learns it from the old admin socket, and drains and exits.
+#[test]
+fn eof_after_ready_then_not_committed_exits() {
+    let rig = Rig::new();
+    let (mut b, notify, served, port, mut fake) =
+        upgrade_from_fake(&rig, AfterReady::Eof, ("serving", "none"));
+    let held = fake.held();
+    assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
+    assert!(b.stderr().contains("did not commit"), "{}", b.stderr());
+    took_nothing_over(&rig, &mut b, &notify, served);
+    // What B accepted was answered; the old process's copy is untouched.
+    drop((held, port));
+}
+
+/// Critical. Regression that fails it: after an unanswered `ready` the new process takes
+/// over while the old one may be live, or never takes over once it is gone.
+#[test]
+fn eof_after_ready_then_old_gone_takes_over() {
+    let rig = Rig::new();
+    let (mut b, notify, served, port, mut fake) =
+        upgrade_from_fake(&rig, AfterReady::Eof, ("draining", "committed"));
+    let held = fake.held();
+    b.saw("anvil: listener");
+    b.saw("outcome unknown");
+    // The old one still answers (committed, draining): nothing is taken yet.
+    std::thread::sleep(Duration::from_millis(800));
+    took_nothing_over(&rig, &mut b, &notify, served);
+    assert_eq!(who(port), "B");
+    drop(held);
+    fake.set(None);
+    took_over(&rig, &mut b, &notify, served);
+    assert!(b.running());
+}
+
+/// Critical. Regression that fails it: silence past the timeout after `ready` makes the
+/// new process exit, or take over while the old one says its handoff is under way.
+#[test]
+fn silence_after_ready_serves_until_the_old_one_is_gone() {
+    let rig = Rig::new();
+    let (mut b, notify, served, port, mut fake) =
+        upgrade_from_fake(&rig, AfterReady::Silent, ("serving", "under_way"));
+    b.saw("anvil: listener");
+    b.saw("outcome unknown");
+    took_nothing_over(&rig, &mut b, &notify, served);
+    assert_eq!(who(port), "B");
+    assert!(b.running());
+    let held = fake.held();
+    drop(held);
+    fake.set(None);
+    took_over(&rig, &mut b, &notify, served);
+}
+
+/// Regression that fails it: an explicit refusal after `ready` is not taken as one (the
+/// new process keeps serving beside an old one that serves on), or the new process takes
+/// something over first.
+#[test]
+fn refusal_after_ready_exits_and_takes_nothing_over() {
+    let rig = Rig::new();
+    let (mut b, notify, served, _port, mut fake) =
+        upgrade_from_fake(&rig, AfterReady::Refuse, ("serving", "none"));
+    let held = fake.held();
+    assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
+    assert!(b.stderr().contains("refused"), "{}", b.stderr());
+    took_nothing_over(&rig, &mut b, &notify, served);
     drop(held);
 }
 
@@ -1367,11 +1673,6 @@ fn systemd_listen_fds_used_when_pid_matches() {
     let mut a = activated(&config, &[&held], None, &[]);
     a.ready(1);
     assert_eq!(who(port), "S");
-    // The socket is systemd's: anvil exiting does not close it for systemd.
-    a.signal_term();
-    assert!(a.exit().success());
-    let c = TcpStream::connect_timeout(&addr(port), Duration::from_secs(2));
-    assert!(c.is_ok(), "the passed socket was closed for its owner too");
     drop(held);
 }
 
@@ -1459,7 +1760,8 @@ fn systemd_listen_fds_must_match_every_bind() {
 }
 
 /// Design step 7: only one way per run. Regression that fails it: socket activation wins
-/// over `--upgrade-from`, or its sockets are matched although `--upgrade-from` is given.
+/// over `--upgrade-from`, its sockets are matched although `--upgrade-from` is given, or
+/// they are left open in the new process.
 #[test]
 fn upgrade_from_and_systemd_both_present_upgrade_from_wins() {
     let backend = Backend::new();
@@ -1478,5 +1780,55 @@ fn upgrade_from_and_systemd_both_present_upgrade_from_wins() {
     b.ready(1);
     assert_eq!(who(port), "B");
     assert!(a.exit().success());
-    let _ = other;
+    // B closed the socket systemd passed: with the test's own copy gone, nothing holds it.
+    drop(held);
+    assert_refused(other);
+    assert!(
+        b.stderr().contains("closing the sockets systemd passed"),
+        "{}",
+        b.stderr()
+    );
+}
+
+/// Regression that fails it: a drain that begins while a handoff is under way (SIGTERM)
+/// closes idle keep-alive connections at once, although the handoff may still commit and
+/// the new process accept on the same address; a client sending on one then loses it.
+#[test]
+fn drain_during_a_handoff_keeps_idle_connections() {
+    let backend = Backend::new();
+    let rig = Rig::new();
+    let port = free_port();
+    let (mut a, _) = start_old(&rig, "upgrade_timeout = \"5s\"", port, backend.port);
+    let mut idle = TcpStream::connect(addr(port)).unwrap();
+    assert_eq!(
+        get_on(&mut idle, "/who").unwrap(),
+        (200, "A".to_string(), false)
+    );
+    let mut d = Double::begin(&rig.socket);
+    let taken = d.take_all();
+    a.signal_term();
+    std::thread::sleep(Duration::from_millis(400));
+    let answer = get_on(&mut idle, "/who").map_err(|e| e.to_string());
+    assert_eq!(
+        answer,
+        Ok((200, "A".to_string(), true)),
+        "the idle connection was dropped"
+    );
+    drop((d, taken));
+    assert!(a.exit().success());
+}
+
+/// Regression that fails it: `anvil admin upgrade-handoff` reaches the socket (it would
+/// hold the running anvil's reload lock until `upgrade_timeout`).
+#[test]
+fn admin_cli_refuses_upgrade_handoff() {
+    let rig = Rig::new();
+    let out = Command::new(BIN)
+        .args(["admin", "upgrade-handoff", "--socket"])
+        .arg(&rig.socket)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("anvil run <config> --upgrade-from"), "{err}");
 }

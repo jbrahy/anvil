@@ -614,6 +614,8 @@ struct ConfigReport {
     drain: &'static str,
     /// Client connections open now.
     client_connections: usize,
+    /// `none`, `under_way` or `committed`: a binary upgrade handoff of the listeners.
+    upgrade: &'static str,
 }
 
 fn show_config(handle: &ReloadHandle) -> AdminResponse {
@@ -632,6 +634,7 @@ fn show_config(handle: &ReloadHandle) -> AdminResponse {
         policy_hash: runtime.policy.digest().to_owned(),
         drain: handle.drain().phase(),
         client_connections: handle.drain().connections(),
+        upgrade: handle.upgrade_phase(),
     })
 }
 
