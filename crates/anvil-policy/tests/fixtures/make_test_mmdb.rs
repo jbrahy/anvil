@@ -24,6 +24,10 @@ pub enum Record {
     Asn(u32, &'static str),
     /// `autonomous_system_organization` only: a record with no AS number.
     OrgOnly(&'static str),
+    /// A number under another field name (another vendor's shape): `{ <name>: <n> }`.
+    OtherName(&'static str, u32),
+    /// `autonomous_system_number` written as a string, not an unsigned integer.
+    NumberAsText(&'static str),
 }
 
 /// The networks of the committed fixture.
@@ -156,6 +160,16 @@ fn encode_record(out: &mut Vec<u8>, record: Record) {
             control(out, 7, 1);
             string(out, "autonomous_system_organization");
             string(out, org);
+        }
+        Record::OtherName(name, n) => {
+            control(out, 7, 1);
+            string(out, name);
+            uint(out, 6, u64::from(n));
+        }
+        Record::NumberAsText(text) => {
+            control(out, 7, 1);
+            string(out, "autonomous_system_number");
+            string(out, text);
         }
     }
 }

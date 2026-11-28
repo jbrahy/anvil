@@ -347,6 +347,54 @@ fn a_database_that_is_not_an_asn_database_is_refused() {
     assert_eq!(with_database(&good), "compiled");
 }
 
+/// Regression caught: a database that calls itself ASN but whose records carry no `u32`
+/// `autonomous_system_number` (another vendor's field names, or the number as text) loads
+/// and answers `None` for every client, so an `in` blocklist blocks nobody and a `not_in`
+/// allowlist blocks everybody, while validate says ok.
+#[test]
+fn a_database_whose_records_have_no_as_number_is_refused() {
+    use make_test_mmdb::{DATABASE_TYPE, Record, build};
+    let other = build(
+        DATABASE_TYPE,
+        &[
+            ("192.0.2.0", 24, Record::OtherName("asn", 64500)),
+            ("198.51.100.0", 24, Record::OrgOnly("Anvil Test No Number")),
+            ("2001:db8::", 32, Record::OtherName("asn", 64503)),
+        ],
+    );
+    let e = with_database(&other);
+    assert!(
+        e.contains("has no record with an autonomous_system_number"),
+        "{e}"
+    );
+    assert!(e.contains("db.mmdb"), "{e}");
+    let text = build(
+        DATABASE_TYPE,
+        &[("192.0.2.0", 24, Record::NumberAsText("AS64500"))],
+    );
+    let e = with_database(&text);
+    assert!(
+        e.contains("autonomous_system_number that is not an unsigned 32-bit number"),
+        "{e}"
+    );
+    assert!(e.contains("db.mmdb"), "{e}");
+    // A record without the number ahead of one with it is fine (the committed fixture
+    // has one), and so is a wrong-shape record after a good one.
+    let mixed = build(
+        DATABASE_TYPE,
+        &[
+            ("192.0.2.0", 24, Record::OrgOnly("Anvil Test No Number")),
+            (
+                "198.51.100.0",
+                24,
+                Record::Asn(64501, "Anvil Test Network B"),
+            ),
+            ("203.0.113.0", 24, Record::OtherName("asn", 1)),
+        ],
+    );
+    assert_eq!(with_database(&mixed), "compiled");
+}
+
 /// Regression caught: a database decoded lazily panics or loops on hostile bytes, at load
 /// or on a lookup. Any mutation of the fixture loads and answers, or is refused.
 #[test]

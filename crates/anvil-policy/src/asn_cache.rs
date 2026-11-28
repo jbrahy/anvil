@@ -21,6 +21,9 @@ const MAX_SHARDS: usize = 64;
 const NIL: usize = usize::MAX;
 /// The longest database error text kept in a diagnostic.
 const MAX_ERROR_LEN: usize = 200;
+/// Data records read at load, at most, looking for one with an AS number.
+const MAX_PROBE_RECORDS: usize = 1_000;
+const NUMBER_FIELD: &str = "autonomous_system_number";
 
 /// Where the cache gets an answer it does not hold. An IPv4-mapped IPv6 address is
 /// already folded to IPv4 when it gets here.
@@ -53,8 +56,9 @@ fn short(text: String) -> String {
 
 impl AsnLookup {
     /// Opens `bytes` as an ASN database: it must parse, pass the reader's full
-    /// verification (every tree node and data record), and say in its `database_type`
-    /// that it is an ASN database. The error is one line and names no address.
+    /// verification (every tree node and data record), say in its `database_type` that it
+    /// is an ASN database, and have a `u32` `autonomous_system_number` in one of its first
+    /// records (`probe`). The error is one line and names no address.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<AsnLookup, String> {
         let invalid =
             |e: maxminddb::MaxMindDbError| short(format!("is not a valid MaxMind DB file: {e}"));
@@ -66,6 +70,7 @@ impl AsnLookup {
                 "is not an ASN database (its database_type is {kind:?})"
             )));
         }
+        probe(&reader)?;
         Ok(AsnLookup { reader })
     }
 
@@ -73,6 +78,34 @@ impl AsnLookup {
     pub fn database_type(&self) -> &str {
         &self.reader.metadata().database_type
     }
+}
+
+/// Reads data records in tree order, at most `MAX_PROBE_RECORDS`, until one holds a `u32`
+/// `autonomous_system_number`. A record without the field is skipped (real databases have
+/// some); one whose field is not a `u32` refuses the database, as does reaching the end or
+/// the bound without a number: such a database would answer `None` for every client.
+/// Only `decode_path` is called on each record (`network()` can panic).
+fn probe(reader: &Reader<Arc<[u8]>>) -> Result<(), String> {
+    let networks = reader
+        .networks(Default::default())
+        .map_err(|e| short(format!("is not a valid MaxMind DB file: {e}")))?;
+    for item in networks.take(MAX_PROBE_RECORDS) {
+        let found = item.map_err(|e| short(format!("is not a valid MaxMind DB file: {e}")))?;
+        match found.decode_path::<u32>(&[PathElement::Key(NUMBER_FIELD)]) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(_) => {
+                return Err(format!(
+                    "is not an ASN database the asn matcher can read: a record has an \
+                     {NUMBER_FIELD} that is not an unsigned 32-bit number"
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "is not an ASN database the asn matcher can read: it has no record with an \
+         {NUMBER_FIELD} (unsigned 32-bit) in its first {MAX_PROBE_RECORDS} records"
+    ))
 }
 
 impl AsnSource for AsnLookup {
