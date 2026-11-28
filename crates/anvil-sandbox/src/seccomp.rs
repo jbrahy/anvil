@@ -312,12 +312,13 @@ pub(crate) mod linux {
             // stack overflow) raises SIGABRT with tgkill on itself.
             (libc::SYS_tgkill, vec![rule(&[eq(0, u64::from(pid))])]),
         ];
-        // musl's raise and abort send SIGABRT with tkill(own tid). tkill takes a thread id
-        // only, which a filter cannot tie to this process: SIGABRT alone is allowed, so a
-        // compromised anvil could abort a thread of another process it may signal (same
-        // uid; a root anvil, which D2 warns about, any root process).
+        // musl's raise and abort signal with tkill(own tid). tkill takes a bare thread id,
+        // which a filter cannot tie to this process, so it is never delivered: the first
+        // filter answers it with an error (see `ERRNO_FIRST`), and it is allowed here only so
+        // that this answer wins over the kill. musl's abort then falls through to its
+        // built-in crash, and the process still dies by a fault signal, never by SIGSYS.
         #[cfg(target_env = "musl")]
-        all.push((libc::SYS_tkill, vec![rule(&[eq(1, libc::SIGABRT as u64)])]));
+        all.push((libc::SYS_tkill, Vec::new()));
         all
     }
 
@@ -366,11 +367,18 @@ pub(crate) mod linux {
             .map(|(nr, name)| (*nr, name.trim_start_matches("SYS_")))
     }
 
-    /// The two programs, in installation order: clone3 answers ENOSYS, then the allowlist.
-    /// `pid` is the process's own, for tgkill.
+    /// What the first filter answers with ENOSYS: clone3 (glibc falls back to clone), and on
+    /// musl tkill (no signal delivered; musl's abort then crashes on its own).
+    #[cfg(not(target_env = "musl"))]
+    pub(crate) const ERRNO_FIRST: &[i64] = &[libc::SYS_clone3];
+    #[cfg(target_env = "musl")]
+    pub(crate) const ERRNO_FIRST: &[i64] = &[libc::SYS_clone3, libc::SYS_tkill];
+
+    /// The two programs, in installation order: `ERRNO_FIRST` answers ENOSYS, then the
+    /// allowlist. `pid` is the process's own, for tgkill.
     pub(crate) fn programs(pid: u32) -> Result<[BpfProgram; 2], String> {
         let enosys = SeccompFilter::new(
-            BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+            ERRNO_FIRST.iter().map(|nr| (*nr, Vec::new())).collect(),
             SeccompAction::Allow,
             SeccompAction::Errno(libc::ENOSYS as u32),
             ARCH,
@@ -621,7 +629,7 @@ mod tests {
             #[cfg(not(target_env = "musl"))]
             never.push(libc::SYS_tkill);
             // The libc crate has no musl aarch64 constant for it.
-            #[cfg(not(target_env = "musl"))]
+            #[cfg(not(all(target_env = "musl", target_arch = "aarch64")))]
             never.push(libc::SYS_kexec_file_load);
             #[cfg(target_arch = "x86_64")]
             never.extend([
@@ -950,18 +958,28 @@ mod tests {
                     with(1, libc::TIOCGWINSZ as u64),
                     ALLOW,
                 ),
-                // musl's abort: SIGABRT only; glibc builds never use tkill.
+                // musl: tkill answers ENOSYS (never delivered, whatever the signal);
+                // glibc builds never use it, so it kills.
                 (
                     "tkill abort",
                     libc::SYS_tkill,
                     [77, libc::SIGABRT as u64, 0, 0, 0, 0],
                     if cfg!(target_env = "musl") {
-                        ALLOW
+                        ENOSYS
                     } else {
                         KILL
                     },
                 ),
-                ("tkill term", libc::SYS_tkill, [77, 15, 0, 0, 0, 0], KILL),
+                (
+                    "tkill term",
+                    libc::SYS_tkill,
+                    [77, 15, 0, 0, 0, 0],
+                    if cfg!(target_env = "musl") {
+                        ENOSYS
+                    } else {
+                        KILL
+                    },
+                ),
                 ("kill probe", libc::SYS_kill, [1234, 0, 0, 0, 0, 0], ALLOW),
                 ("kill term", libc::SYS_kill, [1234, 15, 0, 0, 0, 0], KILL),
                 (

@@ -180,6 +180,17 @@ mod linux {
             "overflow" => format!("{}", deep(0)),
             "panic" => panic!("a deliberate panic in the confined child"),
             "abort" => std::process::abort(),
+            "double-panic" => {
+                // A panic while unwinding from another one: Rust aborts the process.
+                struct PanicsOnDrop;
+                impl Drop for PanicsOnDrop {
+                    fn drop(&mut self) {
+                        panic!("a second panic, in a destructor");
+                    }
+                }
+                let _guard = PanicsOnDrop;
+                panic!("a first panic")
+            }
             "work" => work(dir),
             other => panic!("unknown scenario {other}"),
         };
@@ -384,9 +395,26 @@ mod linux {
             }
             // Regression: tgkill to the process itself not allowed: an abort would end by
             // SIGSYS instead of SIGABRT.
+            //
+            // On musl, tkill (its abort's SIGABRT) answers ENOSYS and no signal is sent: the
+            // abort falls through to musl's built-in crash, so the process dies by a fault
+            // signal (SIGILL, SIGSEGV, SIGTRAP or SIGBUS) instead. Both an explicit abort and
+            // a panic during a panic (Rust aborts) are checked.
             "seccomp_abort_dies_by_sigabrt" => {
-                let s = spawn("abort", &[]);
-                assert!(s.killed_by(SIGABRT), "{:?}", s.status);
+                for scenario in ["abort", "double-panic"] {
+                    let s = spawn(scenario, &[]);
+                    if cfg!(target_env = "musl") {
+                        let faults = [4, 5, 7, 11]; // SIGILL, SIGTRAP, SIGBUS, SIGSEGV
+                        assert!(
+                            s.status.signal().is_some_and(|n| faults.contains(&n)),
+                            "{scenario}: {:?}",
+                            s.status
+                        );
+                    } else {
+                        assert!(s.killed_by(SIGABRT), "{scenario}: {:?}", s.status);
+                    }
+                    assert!(!s.killed_by(SIGSYS));
+                }
             }
             // Regression: the stack overflow handler (sigaltstack, its message, the abort
             // that follows) needing a call the list lacks, so an overflow would look like a
