@@ -8,10 +8,19 @@ use std::path::PathBuf;
 /// filesystem access.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxEnvelope {
-    /// Paths (with everything beneath them) that may be read.
+    /// Paths (with everything beneath them) that may be read. An entry may be a single file.
     pub read_only: Vec<PathBuf>,
     /// Paths (with everything beneath them) that may be read and written.
     pub read_write: Vec<PathBuf>,
+    /// Directories a Unix socket is made in (the admin socket). Only what making it there
+    /// takes is allowed, in the directory and beneath it: listing a directory, creating a
+    /// socket, creating and removing a directory (the private staging directory), removing
+    /// a file (the socket replaced or left behind) and moving an entry between directories
+    /// (the staged socket renamed into place). In Landlock terms: `ReadDir`, `MakeSock`,
+    /// `MakeDir`, `RemoveDir`, `RemoveFile`, `Refer`. Never `ReadFile`, `WriteFile`,
+    /// `Truncate`, `Execute` or making any other kind of file: the other files there can be
+    /// neither read nor changed. Never `/`.
+    pub socket_dirs: Vec<PathBuf>,
     /// TCP ports that may be bound.
     pub bind_ports: Vec<u16>,
 }
@@ -28,8 +37,17 @@ impl SandboxEnvelope {
         Self {
             read_only: read_only.difference(&read_write).cloned().collect(),
             read_write: read_write.into_iter().collect(),
+            socket_dirs: Vec::new(),
             bind_ports: BTreeSet::from_iter(bind_ports).into_iter().collect(),
         }
+    }
+
+    /// The same envelope with `dirs` as its socket directories, sorted and deduplicated.
+    /// They are kept apart from `read_only` and `read_write`: a socket directory listed
+    /// there too keeps those rights as well.
+    pub fn with_socket_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.socket_dirs = normalize(dirs).into_iter().collect();
+        self
     }
 }
 

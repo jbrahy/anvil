@@ -54,33 +54,65 @@ mod linux {
         caps::clear(None, CapSet::Permitted)
             .map_err(|e| failed("clearing the permitted and effective sets", e))?;
 
-        // Read back, so a kernel or library that silently kept something is an error.
-        let mut sets = vec![
-            CapSet::Effective,
-            CapSet::Permitted,
-            CapSet::Inheritable,
-            CapSet::Ambient,
-        ];
+        // Read back from the kernel's own account, every bit of every set: the `caps` crate
+        // knows only the capabilities of its release, so one the kernel added later would
+        // pass a check through it unseen (and stay in the bounding set).
+        let mut sets = vec!["CapEff", "CapPrm", "CapInh", "CapAmb"];
         if setpcap {
-            sets.push(CapSet::Bounding);
+            sets.push("CapBnd");
         }
-        for set in sets {
-            let left = caps::read(None, set).map_err(|e| failed("reading back", e))?;
-            if !left.is_empty() {
-                let mut names: Vec<String> = left.iter().map(ToString::to_string).collect();
-                names.sort();
-                return Err(SandboxError::CapabilityDrop {
-                    reason: format!("{set:?} set still holds {}", names.join(", ")),
-                });
-            }
+        let status = std::fs::read_to_string("/proc/thread-self/status")
+            .map_err(|e| failed("reading /proc/thread-self/status back", e))?;
+        super::still_held(&status, &sets)
+    }
+}
+
+/// An error naming every set in `sets` that `status` (a `/proc/<pid>/task/<tid>/status`)
+/// shows non-zero, or missing.
+#[cfg(any(target_os = "linux", test))]
+fn still_held(status: &str, sets: &[&str]) -> Result<(), SandboxError> {
+    let mut held = Vec::new();
+    for set in sets {
+        let value = status.lines().find_map(|l| {
+            let (name, hex) = l.split_once(':')?;
+            (name == *set).then(|| u64::from_str_radix(hex.trim(), 16).ok())?
+        });
+        match value {
+            Some(0) => {}
+            Some(v) => held.push(format!("{set} {v:016x}")),
+            None => held.push(format!("{set} unreadable")),
         }
+    }
+    if held.is_empty() {
         Ok(())
+    } else {
+        Err(SandboxError::CapabilityDrop {
+            reason: format!("still held after the drop: {}", held.join(", ")),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression that fails it: the read-back through a list of known capabilities, which
+    /// misses one the kernel knows and the library does not (bit 50 here), or a set missing
+    /// from the status taken as empty.
+    #[test]
+    fn read_back_sees_every_bit() {
+        let status = "Name:\tanvil\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n\
+                      CapEff:\t0000000000000000\nCapBnd:\t0004000000000000\n\
+                      CapAmb:\t0000000000000000\n";
+        assert_eq!(
+            still_held(status, &["CapEff", "CapPrm", "CapInh", "CapAmb"]),
+            Ok(())
+        );
+        let e = still_held(status, &["CapEff", "CapBnd"]).unwrap_err();
+        assert!(e.to_string().contains("CapBnd 0004000000000000"), "{e}");
+        let e = still_held("CapEff:\t0\n", &["CapEff", "CapAmb"]).unwrap_err();
+        assert!(e.to_string().contains("CapAmb unreadable"), "{e}");
+    }
 
     #[test]
     #[cfg_attr(target_os = "linux", ignore = "non-Linux only")]

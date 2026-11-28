@@ -114,6 +114,18 @@ fn relative_extra_path_rejected() {
     assert!(text.contains("absolute"), "{text}");
 }
 
+/// Regression: `/` accepted, granting everything.
+#[test]
+fn root_extra_path_rejected() {
+    let dir = tempdir().unwrap();
+    for field in ["extra_read", "extra_read_write"] {
+        let conf = dir.path().join("anvil.toml");
+        std::fs::write(&conf, with_sandbox(&format!("{field} = [\"/\"]"))).unwrap();
+        let text = load(&conf).unwrap_err()[0].to_string();
+        assert!(text.contains("never granted"), "{text}");
+    }
+}
+
 /// Regression: an unbounded list accepted.
 #[test]
 fn too_many_extra_paths_rejected() {

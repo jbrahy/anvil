@@ -1094,8 +1094,10 @@ impl ReloadHandle {
         if let Some(guard) = self.inner.guard.get() {
             // The store, and what was written in it (a link may lead outside the sandbox).
             let refused = guard
-                .check_read("certificate store", &path)
-                .or_else(|| written.and_then(|d| guard.check_read("certificate", &path.join(d))));
+                .check_cert_dir("certificate store", &path)
+                .or_else(|| {
+                    written.and_then(|d| guard.check_cert_dir("certificate", &path.join(d)))
+                });
             if let Some(why) = refused {
                 eprintln!("anvil: {what}, keeping the running certificates: {why}");
                 return;

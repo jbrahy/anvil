@@ -141,6 +141,35 @@ pub fn apply(envelope: &SandboxEnvelope, mode: SandboxMode) -> Result<SandboxRep
     apply_on(&Host, envelope, mode)
 }
 
+/// [`apply`] with `support` as found by a [`detect`] the caller ran earlier, so nothing is
+/// probed once capabilities are gone (and a later seccomp filter need not allow the probes).
+/// The thread count is still read from the system. Passing less than the kernel offers only
+/// skips mechanisms (reported as skipped).
+pub fn apply_with(
+    envelope: &SandboxEnvelope,
+    mode: SandboxMode,
+    support: SandboxSupport,
+) -> Result<SandboxReport, SandboxError> {
+    apply_on(&Detected(support), envelope, mode)
+}
+
+/// The host, with support as detected before.
+struct Detected(SandboxSupport);
+
+impl Platform for Detected {
+    fn support(&self) -> SandboxSupport {
+        self.0
+    }
+
+    fn thread_count(&self) -> std::io::Result<usize> {
+        Host.thread_count()
+    }
+
+    fn covers_all_threads(&self, capability: SandboxCapability) -> bool {
+        Host.covers_all_threads(capability)
+    }
+}
+
 fn apply_on(
     platform: &dyn Platform,
     _envelope: &SandboxEnvelope,
@@ -404,6 +433,26 @@ mod tests {
         for (_, why) in &report.skipped {
             assert_eq!(why, "not implemented in this build");
         }
+    }
+
+    /// `apply_with` uses the support it is given and the real thread count (the harness has
+    /// several threads; off Linux they cannot be counted). Regression that fails it:
+    /// `apply_with` probing the kernel again (after the capability drop, under a filter that
+    /// may not allow it), on either platform.
+    #[test]
+    fn apply_with_uses_the_given_support() {
+        let envelope = SandboxEnvelope::default();
+        let none = apply_with(&envelope, SandboxMode::Enforce, NOTHING).unwrap();
+        assert_eq!(skipped(&none), [Landlock, Seccomp]);
+        let all = apply_with(&envelope, SandboxMode::Enforce, EVERYTHING);
+        assert!(
+            matches!(
+                all,
+                Err(SandboxError::MultipleThreads { .. }
+                    | SandboxError::ThreadCountUnavailable { .. })
+            ),
+            "{all:?}"
+        );
     }
 
     #[test]

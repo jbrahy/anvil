@@ -373,6 +373,11 @@ impl Sandbox {
                         "[global.sandbox] {field} {} must be an absolute path",
                         p.display()
                     ));
+                } else if p.parent().is_none() {
+                    out.push(format!(
+                        "[global.sandbox] {field} {}: / is never granted as a directory",
+                        p.display()
+                    ));
                 } else if let Err(e) = std::fs::metadata(p) {
                     let why = if e.kind() == std::io::ErrorKind::NotFound {
                         "does not exist".to_string()

@@ -179,6 +179,9 @@ async fn no_body_without_settled_payment() {
             "insufficient_funds"
         );
 
+        // Every earlier request logged first: a line is written after its response (on
+        // HTTP/2 after the stream ends), so line 8 could otherwise be the one before.
+        t.line(7).await;
         // Settle itself fails (the facilitator drops the connection): the outcome on chain
         // is unknown, and the body is still withheld.
         t.fake.script(vec![valid()], vec![Answer::Drop]);
@@ -306,6 +309,9 @@ async fn log_fields_x402_and_payer() {
         t.paid_get("/a", &sig).await;
         check(6, json!("settle_failed"), json!(PAYER)).await;
         let sig = signature(&t.challenge("/broken").await);
+        // Logged before the next request, which line 8 must be (a line is written after
+        // its response).
+        check(7, json!("challenged"), Value::Null).await;
         t.paid_get("/broken", &sig).await;
         check(8, json!("not_settled"), json!(PAYER)).await;
         let line = t.line(8).await;

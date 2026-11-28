@@ -7,6 +7,7 @@ use anvil_config::LoadedConfig;
 use anvil_config::schema::{Config, SandboxMode as ConfigMode};
 use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// System files anvil (through the C library and its own crates) reads after startup, when
@@ -50,17 +51,31 @@ const SYSTEM_READ_DIRS: &[&str] = &[
 /// System paths written after startup, when present.
 const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 
+/// Directories too broad to grant for a file the config names that sits directly in one of
+/// them (with the home directory, `$HOME`): only the file itself is granted. `/` is never
+/// granted as a directory at all.
+const BROAD: &[&str] = &[
+    "/", "/etc", "/root", "/home", "/usr", "/var", "/tmp", "/run", "/opt", "/srv",
+];
+
+/// Most links followed in a `[tls] cert_dir` (its entries and theirs).
+const MAX_CERT_LINKS: usize = 4096;
+
 /// How anvil uses a path the config names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
     /// A file read again after startup (on a reload, or as a credential is rotated). Its
     /// directory is granted: such files are often replaced (written elsewhere, then renamed
-    /// over), and a rule on the file itself would hold only the replaced one.
+    /// over), and a rule on the file itself would hold only the replaced one. In a broad
+    /// directory only the file is granted.
     File,
-    /// A directory read.
-    Dir,
+    /// A certificate directory read, and wherever the links in it (and in its entries)
+    /// lead, as in certbot's `live/<name>/*.pem` into `archive/<name>/`.
+    CertDir,
     /// A directory read and written.
     DirReadWrite,
+    /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
+    SocketDir,
 }
 
 /// One path the config makes anvil use after startup, named for a diagnostic.
@@ -71,9 +86,10 @@ struct Need {
     how: Use,
 }
 
-/// Every path a config makes anvil use after startup, and every port it binds. Paths
-/// relative to the config file's directory are joined to it, as `load` and `compile` do;
-/// the others are as written (relative to the working directory).
+/// Every path a config makes anvil use after startup, and every port it binds, each path
+/// as anvil opens it: map, list, `[x402]` and `[asn]` files joined to the config file's
+/// directory (as `load` and `compile` do), the others as written (so a relative one is
+/// relative to the working directory, as the code that opens it sees it).
 fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String, u16)>) {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut out = Vec::new();
@@ -131,7 +147,7 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         && config.listeners.iter().any(|l| l.tls.is_some())
         && let Some((dir, _)) = config.cert_store()
     {
-        need("[tls] cert_dir".to_string(), dir, Use::Dir);
+        need("[tls] cert_dir".to_string(), dir, Use::CertDir);
     }
     for (name, u) in &config.upstreams {
         if let Some(p) = u.tls.as_ref().and_then(|t| t.ca_file.as_ref()) {
@@ -146,7 +162,7 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         need(
             "[global] admin_socket directory".to_string(),
             parent.to_path_buf(),
-            Use::DirReadWrite,
+            Use::SocketDir,
         );
     }
     let ports = config
@@ -167,66 +183,194 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(std::path::absolute(path)?)
 }
 
-/// The envelope `anvil run` confines itself to, from the live config: every path it reads
-/// or writes after startup (the config file and the map, list and ASN files, credential and
-/// CA files, the ACME store or `[tls] cert_dir`, the admin socket's directory, and the
-/// system files the C library and the TLS trust roots need), `[global.sandbox]`
-/// `extra_read` and `extra_read_write`, and every port a listener binds (0 included when a
-/// listener binds port 0). Paths are absolute and resolved; a missing system path is left
-/// out, a missing configured one is an error.
-pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
-    let config = &loaded.config;
-    let (needs, ports) = needs(config, &loaded.config_path);
-    let mut read = Vec::new();
-    let mut write = Vec::new();
-    let missing = |what: &str, path: &Path, e: io::Error| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "sandbox: {what} {}: cannot be put in the sandbox: {e}",
-                path.display()
-            ),
-        )
-    };
-    for n in &needs {
-        match n.how {
-            Use::File => {
-                let given =
-                    std::path::absolute(&n.path).map_err(|e| missing(&n.what, &n.path, e))?;
-                let parent = given.parent().unwrap_or(&given);
-                read.push(resolve(parent).map_err(|e| missing(&n.what, &n.path, e))?);
-                // A link: where it leads is read too.
-                let target = resolve(&given).map_err(|e| missing(&n.what, &n.path, e))?;
-                if let Some(dir) = target.parent() {
-                    read.push(dir.to_path_buf());
-                }
+/// `BROAD` and the home directory, resolved (those that exist), `/` always.
+fn broad_dirs() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/")];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for p in BROAD.iter().map(PathBuf::from).chain(home) {
+        if p.is_absolute()
+            && let Ok(r) = std::fs::canonicalize(&p)
+        {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn is_root(p: &Path) -> bool {
+    p.has_root() && p.parent().is_none()
+}
+
+/// The links in `dir` and in its subdirectories (one level), resolved: what reading the
+/// certificates there opens. At most `MAX_CERT_LINKS`; a link that leads nowhere is left
+/// out (loading it fails on its own).
+fn link_targets(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = 0;
+    let mut visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            return;
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > MAX_CERT_LINKS {
+                return;
             }
-            Use::Dir => read.push(resolve(&n.path).map_err(|e| missing(&n.what, &n.path, e))?),
-            Use::DirReadWrite => {
-                write.push(resolve(&n.path).map_err(|e| missing(&n.what, &n.path, e))?);
+            let path = e.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if let Ok(t) = std::fs::canonicalize(&path) {
+                        out.push(t);
+                    }
+                }
+                Ok(m) if m.is_dir() => subdirs.push(path),
+                _ => {}
             }
         }
+    };
+    let mut subdirs = Vec::new();
+    visit(dir, &mut out, &mut subdirs);
+    let mut ignored = Vec::new();
+    for s in subdirs {
+        visit(&s, &mut out, &mut ignored);
+    }
+    out
+}
+
+/// What `confine` applies: the envelope, and a warning per file granted alone.
+struct Plan {
+    envelope: SandboxEnvelope,
+    warnings: Vec<String>,
+}
+
+/// Collects the grants while the envelope is built.
+struct Grants<'a> {
+    broad: &'a [PathBuf],
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+    sockets: Vec<PathBuf>,
+    warnings: Vec<String>,
+}
+
+fn cannot(what: &str, path: &Path, why: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "sandbox: {what} {}: cannot be put in the sandbox: {why}",
+        path.display()
+    ))
+}
+
+impl Grants<'_> {
+    /// A directory resolved, never `/`.
+    fn dir(&self, what: &str, path: &Path) -> io::Result<PathBuf> {
+        let r = resolve(path).map_err(|e| cannot(what, path, e))?;
+        if is_root(&r) {
+            return Err(cannot(what, path, "/ is never granted as a directory"));
+        }
+        Ok(r)
+    }
+
+    /// A file read after startup: its (resolved) directory, or in a broad directory the
+    /// file alone, with a warning.
+    fn file(&mut self, what: &str, path: &Path) -> io::Result<()> {
+        let target = resolve(path).map_err(|e| cannot(what, path, e))?;
+        self.resolved_file(what, path, target);
+        Ok(())
+    }
+
+    fn resolved_file(&mut self, what: &str, shown: &Path, target: PathBuf) {
+        let dir = target.parent().unwrap_or(&target).to_path_buf();
+        if self.broad.contains(&dir) {
+            self.warnings.push(format!(
+                "sandbox: {what} {} is directly in {}, too broad to grant: only the file \
+                 itself is in the sandbox, so replacing it with a new file (a rename over it) \
+                 takes a restart",
+                shown.display(),
+                dir.display()
+            ));
+            self.read.push(target);
+        } else {
+            self.read.push(dir);
+        }
+    }
+
+    fn need(&mut self, n: &Need) -> io::Result<()> {
+        match n.how {
+            Use::File => self.file(&n.what, &n.path)?,
+            Use::CertDir => {
+                let dir = self.dir(&n.what, &n.path)?;
+                for t in link_targets(&dir) {
+                    if t.is_dir() {
+                        if is_root(&t) {
+                            return Err(cannot(&n.what, &n.path, "a link in it leads to /"));
+                        }
+                        self.read.push(t);
+                    } else {
+                        let what = format!("{} link target", n.what);
+                        self.resolved_file(&what, &t.clone(), t);
+                    }
+                }
+                self.read.push(dir);
+            }
+            Use::DirReadWrite => {
+                let dir = self.dir(&n.what, &n.path)?;
+                self.write.push(dir);
+            }
+            Use::SocketDir => {
+                let dir = self.dir(&n.what, &n.path)?;
+                self.sockets.push(dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// An `extra_*` entry, file or directory, granted as it is (never `/`).
+    fn extra(&self, what: &str, path: &Path) -> io::Result<PathBuf> {
+        self.dir(what, path)
+    }
+}
+
+/// The envelope `anvil run` confines itself to, from the live config: every path it reads
+/// or writes after startup (the config file and the map, list and ASN files, credential and
+/// CA files, the ACME store or `[tls] cert_dir` with where its links lead, the admin
+/// socket's directory as a socket directory only, and the system files the C library and
+/// the TLS trust roots need), `[global.sandbox]` `extra_read` and `extra_read_write`, and
+/// every port a listener binds (0 included when a listener binds port 0). Paths are
+/// absolute and resolved; `/` is never a directory in it; a missing system path is left
+/// out, a missing configured one is an error.
+pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
+    plan(loaded, &broad_dirs()).map(|p| p.envelope)
+}
+
+fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
+    let config = &loaded.config;
+    let (needs, ports) = needs(config, &loaded.config_path);
+    let mut g = Grants {
+        broad,
+        read: Vec::new(),
+        write: Vec::new(),
+        sockets: Vec::new(),
+        warnings: Vec::new(),
+    };
+    for n in &needs {
+        g.need(n)?;
     }
     let sandbox = &config.global.sandbox;
     for p in &sandbox.extra_read {
-        read.push(resolve(p).map_err(|e| missing("[global.sandbox] extra_read", p, e))?);
+        let r = g.extra("[global.sandbox] extra_read", p)?;
+        g.read.push(r);
     }
     for p in &sandbox.extra_read_write {
-        write.push(resolve(p).map_err(|e| missing("[global.sandbox] extra_read_write", p, e))?);
+        let r = g.extra("[global.sandbox] extra_read_write", p)?;
+        g.write.push(r);
     }
-    for p in SYSTEM_READ {
+    for p in SYSTEM_READ.iter().chain(SYSTEM_READ_DIRS) {
         if let Ok(r) = resolve(Path::new(p)) {
-            read.push(r);
-        }
-    }
-    for p in SYSTEM_READ_DIRS {
-        if let Ok(r) = resolve(Path::new(p)) {
-            read.push(r);
+            g.read.push(r);
         }
     }
     for p in SYSTEM_READ_WRITE {
         if let Ok(r) = resolve(Path::new(p)) {
-            write.push(r);
+            g.write.push(r);
         }
     }
     // The trust roots the environment points `rustls-native-certs` at.
@@ -235,13 +379,18 @@ pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
             continue;
         };
         for p in std::env::split_paths(&value).filter(|p| p.is_absolute()) {
-            if let Ok(r) = resolve(&p) {
-                read.push(r);
+            if let Ok(r) = resolve(&p)
+                && !is_root(&r)
+            {
+                g.read.push(r);
             }
         }
     }
     let ports = ports.into_iter().map(|(_, _, port)| port).collect();
-    Ok(SandboxEnvelope::new(read, write, ports))
+    Ok(Plan {
+        envelope: SandboxEnvelope::new(g.read, g.write, ports).with_socket_dirs(g.sockets),
+        warnings: g.warnings,
+    })
 }
 
 fn mode(m: ConfigMode) -> SandboxMode {
@@ -253,14 +402,18 @@ fn mode(m: ConfigMode) -> SandboxMode {
 }
 
 /// For `anvil run`, between `open` and building the async runtime, while the process has one
-/// thread: builds the envelope, drops every capability (in every mode, `off` included),
-/// confines the process with what the platform supports (`[global.sandbox] mode`) and logs
-/// what was applied (info) and skipped (warn), then records in `opened` what reloads may
-/// still use. Any error stops the start. Never call it from a test process: it confines the
-/// caller for good.
+/// thread: probes the kernel (once, before anything is given up), builds the envelope, drops
+/// every capability (in every mode, `off` included), confines the process with what the
+/// platform supports (`[global.sandbox] mode`) and logs what was applied (info) and skipped
+/// (warn), then records in `opened` what reloads may still use. Any error stops the start.
+/// Never call it from a test process: it confines the caller for good.
 pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let settings = &loaded.config.global.sandbox;
-    let envelope = build_envelope(loaded)?;
+    let support = anvil_sandbox::detect();
+    let Plan { envelope, warnings } = plan(loaded, &broad_dirs())?;
+    for w in &warnings {
+        tracing::warn!("{w}");
+    }
     if nix::unistd::geteuid().is_root() {
         tracing::warn!(
             "sandbox: anvil runs as root (uid 0): with its capabilities dropped it still owns \
@@ -272,9 +425,10 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
         opened.confined = true;
         tracing::info!("sandbox: capabilities dropped");
     }
-    let report = anvil_sandbox::apply(&envelope, mode(settings.mode)).map_err(io::Error::other)?;
+    let report = anvil_sandbox::apply_with(&envelope, mode(settings.mode), support)
+        .map_err(io::Error::other)?;
     log_report(settings.mode, &report, &envelope);
-    opened.guard = Guard::new(&envelope, settings.mode, anvil_sandbox::detect());
+    opened.guard = Guard::new(&envelope, settings.mode, support);
     if let Some(g) = &opened.guard {
         tracing::info!(
             "sandbox: a reload that needs {} outside the envelope fixed at startup is refused",
@@ -295,9 +449,11 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
     }
     for c in &report.applied {
         tracing::info!(
-            "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} ports)",
+            "sandbox: {c} applied ({} read-only paths, {} read-write paths, {} socket \
+             directories, {} ports)",
             envelope.read_only.len(),
             envelope.read_write.len(),
+            envelope.socket_dirs.len(),
             envelope.bind_ports.len()
         );
     }
@@ -306,17 +462,29 @@ fn log_report(mode: ConfigMode, report: &SandboxReport, envelope: &SandboxEnvelo
     }
 }
 
-/// What a reload, `reload-map` or a certificate write may still read and bind, fixed at
+/// A file's identity: device and inode.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// What a reload, `reload-map` or a certificate load may still read and bind, fixed at
 /// startup. Paths are guarded only when the sandbox can confine them: `[global.sandbox]`
 /// mode other than `off` on a kernel with Landlock ABI 2 or later; ports likewise with ABI
 /// 4 or later (TCP bind rules). Elsewhere (`off`, macOS, an older kernel) there is no guard
 /// and reloads behave as without a sandbox.
 #[derive(Debug, Clone)]
 pub(crate) struct Guard {
-    /// Resolved paths beneath which reading is allowed (the read-write ones included).
-    read: Vec<PathBuf>,
+    /// Resolved directories beneath which reading is allowed (the read-write ones included).
+    read_dirs: Vec<PathBuf>,
+    /// Files granted alone, with their identity at startup: a rule holds that file, so one
+    /// put in its place is not readable.
+    read_files: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved paths beneath which writing is allowed.
     write: Vec<PathBuf>,
+    /// Resolved socket directories.
+    socket_dirs: Vec<PathBuf>,
     /// The ports that may be bound; `None` when ports are not guarded.
     ports: Option<Vec<u16>>,
 }
@@ -331,14 +499,20 @@ impl Guard {
         if mode == ConfigMode::Off || abi < 2 {
             return None;
         }
+        let mut read_dirs = Vec::new();
+        let mut read_files = Vec::new();
+        for p in envelope.read_only.iter().chain(&envelope.read_write) {
+            if p.is_dir() {
+                read_dirs.push(p.clone());
+            } else {
+                read_files.push((p.clone(), file_id(p)));
+            }
+        }
         Some(Guard {
-            read: envelope
-                .read_only
-                .iter()
-                .chain(&envelope.read_write)
-                .cloned()
-                .collect(),
+            read_dirs,
+            read_files,
             write: envelope.read_write.clone(),
+            socket_dirs: envelope.socket_dirs.clone(),
             ports: (abi >= 4).then(|| envelope.bind_ports.clone()),
         })
     }
@@ -385,22 +559,80 @@ impl Guard {
         self.check(what, path, Use::File)
     }
 
+    /// Why reading the certificate directory `path`, or what its links lead to, is outside
+    /// the envelope.
+    pub(crate) fn check_cert_dir(&self, what: &str, path: &Path) -> Option<String> {
+        self.check(what, path, Use::CertDir)
+    }
+
     fn check(&self, what: &str, path: &Path, how: Use) -> Option<String> {
         // Resolved now: a link may lead elsewhere than it did at startup.
         let resolved = resolve(path).ok()?;
-        let (within, verb, extra) = match how {
-            Use::File | Use::Dir => (&self.read, "reading", "extra_read"),
-            Use::DirReadWrite => (&self.write, "writing", "extra_read_write"),
+        let outside = |verb: &str, extra: &str| {
+            format!(
+                "sandbox: {what} {} is outside the sandbox fixed at startup; {verb} it takes a \
+                 restart (with its directory in the config's own paths or in [global.sandbox] \
+                 {extra})",
+                path.display()
+            )
         };
-        if within.iter().any(|w| resolved.starts_with(w)) {
-            return None;
+        match how {
+            Use::File => self.readable(&resolved).err().map(|replaced| {
+                if replaced {
+                    self.replaced(what, path, &resolved)
+                } else {
+                    outside("reading", "extra_read")
+                }
+            }),
+            Use::CertDir => {
+                if !self.read_dirs.iter().any(|d| resolved.starts_with(d)) {
+                    return Some(outside("reading", "extra_read"));
+                }
+                link_targets(&resolved).into_iter().find_map(|t| {
+                    let ok = if t.is_dir() {
+                        self.read_dirs.iter().any(|d| t.starts_with(d))
+                    } else {
+                        self.readable(&t).is_ok()
+                    };
+                    (!ok).then(|| {
+                        format!(
+                            "sandbox: {what} {}: a link in it leads to {}, which is outside the \
+                             sandbox fixed at startup; reading it takes a restart",
+                            path.display(),
+                            t.display()
+                        )
+                    })
+                })
+            }
+            Use::DirReadWrite => (!self.write.iter().any(|w| resolved.starts_with(w)))
+                .then(|| outside("writing", "extra_read_write")),
+            Use::SocketDir => (!self.socket_dirs.iter().any(|w| resolved.starts_with(w)))
+                .then(|| outside("making a socket in", "extra_read_write")),
         }
-        Some(format!(
-            "sandbox: {what} {} is outside the sandbox fixed at startup; {verb} it takes a \
-             restart (with its directory in the config's own paths or in [global.sandbox] \
-             {extra})",
-            path.display()
-        ))
+    }
+
+    /// Ok when `resolved` may be read; `Err(true)` when it is a file granted alone that was
+    /// replaced since startup, `Err(false)` when it is outside.
+    fn readable(&self, resolved: &Path) -> Result<(), bool> {
+        if self.read_dirs.iter().any(|d| resolved.starts_with(d)) {
+            return Ok(());
+        }
+        match self.read_files.iter().find(|(p, _)| p == resolved) {
+            Some((_, id)) if *id == file_id(resolved) => Ok(()),
+            Some(_) => Err(true),
+            None => Err(false),
+        }
+    }
+
+    fn replaced(&self, what: &str, path: &Path, resolved: &Path) -> String {
+        let dir = resolved.parent().unwrap_or(resolved);
+        format!(
+            "sandbox: {what} {} was replaced by a new file since startup, and only the file \
+             itself (not its directory {}) is in the sandbox: reading the new file takes a \
+             restart",
+            path.display(),
+            dir.display()
+        )
     }
 }
 
@@ -423,15 +655,22 @@ mod tests {
                              \"127.0.0.1:8080\"]\n[[listeners]]\nname = \"b\"\nbind = \
                              [\"[::1]:9443\"]\n";
 
-    #[test]
-    fn envelope_holds_config_dirs_data_files_and_ports() {
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        (tmp, dir)
+    }
+
+    #[test]
+    fn envelope_holds_config_dirs_data_files_and_ports() {
+        let (_tmp, dir) = canonical_tempdir();
         let data = dir.join("data");
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("m.map"), "a b\n").unwrap();
         let state = dir.join("state");
         std::fs::create_dir(&state).unwrap();
+        let sock = dir.join("sock");
+        std::fs::create_dir(&sock).unwrap();
         let extra = dir.join("extra.pem");
         std::fs::write(&extra, "x").unwrap();
         let loaded = loaded_from(
@@ -440,7 +679,7 @@ mod tests {
                 "[global]\nadmin_socket = {:?}\n[global.sandbox]\nextra_read = [{:?}]\n\
                  extra_read_write = [{:?}]\n[maps.m]\nfile = \"data/m.map\"\nmatch = \"exact\"\n\
                  {LISTENERS}",
-                state.join("admin.sock").display().to_string(),
+                sock.join("admin.sock").display().to_string(),
                 extra.display().to_string(),
                 state.display().to_string(),
             ),
@@ -456,9 +695,154 @@ mod tests {
             e.read_only
                 .iter()
                 .chain(&e.read_write)
+                .chain(&e.socket_dirs)
                 .all(|p| p.is_absolute()),
             "{e:?}"
         );
+    }
+
+    /// Regression: the admin socket's directory granted read-write, so a socket in
+    /// `/etc/anvil` (beside the config and credentials) or `/run` made all of it writable.
+    #[test]
+    fn admin_socket_directory_is_a_socket_directory_only() {
+        let (_tmp, dir) = canonical_tempdir();
+        let loaded = loaded_from(
+            &dir,
+            &format!(
+                "[global]\nadmin_socket = {:?}\n{LISTENERS}",
+                dir.join("admin.sock").display().to_string()
+            ),
+        );
+        let e = build_envelope(&loaded).unwrap();
+        assert_eq!(e.socket_dirs, std::slice::from_ref(&dir), "{e:?}");
+        assert!(
+            !e.read_write
+                .iter()
+                .any(|p| dir.starts_with(p) || p.starts_with(&dir)),
+            "{e:?}"
+        );
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check("x", &dir, Use::SocketDir).is_none());
+        // Writing there is not allowed: the directory is not in `write`.
+        assert!(guard.check("x", &dir, Use::DirReadWrite).is_some());
+    }
+
+    /// Regression: `/` granted as a directory (an admin socket, store or extra path at `/`).
+    #[test]
+    fn root_is_never_a_directory_in_the_envelope() {
+        let (_tmp, dir) = canonical_tempdir();
+        let mut loaded = loaded_from(&dir, LISTENERS);
+        loaded.config.global.admin_socket = Some("/admin.sock".into());
+        let e = plan(&loaded, &[]).err().unwrap();
+        assert!(e.to_string().contains("/ is never granted"), "{e}");
+        let mut loaded = loaded_from(&dir, LISTENERS);
+        loaded.config.global.sandbox.extra_read = vec!["/".into()];
+        assert!(plan(&loaded, &[]).is_err());
+    }
+
+    /// Regression: a file directly in a broad directory (`/etc`, `/root`, the home
+    /// directory) granting that whole directory. The broad set is the test's own directory.
+    #[test]
+    fn a_file_in_a_broad_directory_is_granted_alone_with_a_warning() {
+        let (_tmp, dir) = canonical_tempdir();
+        let broad = dir.join("etc");
+        std::fs::create_dir(&broad).unwrap();
+        let map = broad.join("m.map");
+        std::fs::write(&map, "a b\n").unwrap();
+        // The config elsewhere, so its own directory does not cover the map's.
+        let (_conf_tmp, conf) = canonical_tempdir();
+        let loaded = loaded_from(
+            &conf,
+            &format!(
+                "[maps.m]\nfile = {:?}\nmatch = \"exact\"\n{LISTENERS}",
+                map.display().to_string()
+            ),
+        );
+        let p = plan(&loaded, std::slice::from_ref(&broad)).unwrap();
+        assert!(p.envelope.read_only.contains(&map), "{:?}", p.envelope);
+        assert!(!p.envelope.read_only.contains(&broad), "{:?}", p.envelope);
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].contains("only the file"), "{:?}", p.warnings);
+        // A reload after the file was replaced (a new inode) is refused, saying why.
+        let guard = Guard::new(&p.envelope, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check_read("map", &map).is_none());
+        let new = broad.join("m.map.new");
+        std::fs::write(&new, "a c\n").unwrap();
+        std::fs::rename(&new, &map).unwrap();
+        let why = guard.check_read("map", &map).unwrap();
+        assert!(why.contains("was replaced"), "{why}");
+        // A sibling stays outside.
+        let sibling = broad.join("other.map");
+        std::fs::write(&sibling, "a b\n").unwrap();
+        assert!(
+            guard
+                .check_read("map", &sibling)
+                .unwrap()
+                .contains("outside")
+        );
+    }
+
+    /// A synthetic certbot layout: `live/<name>/*.pem` link into `archive/<name>/`.
+    fn certbot(dir: &Path) -> (PathBuf, PathBuf) {
+        let live = dir.join("le/live");
+        let archive = dir.join("le/archive/a.test");
+        std::fs::create_dir_all(live.join("a.test")).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        for f in ["fullchain", "privkey"] {
+            std::fs::write(archive.join(format!("{f}1.pem")), "x").unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../archive/a.test/{f}1.pem"),
+                live.join(format!("a.test/{f}.pem")),
+            )
+            .unwrap();
+        }
+        (live, archive)
+    }
+
+    fn tls_config(cert_dir: &Path) -> String {
+        format!(
+            "[tls]\ncert_dir = {:?}\n[[listeners]]\nname = \"t\"\nbind = [\"127.0.0.1:0\"]\n\
+             tls = \"auto\"\n",
+            cert_dir.display().to_string()
+        )
+    }
+
+    /// Regression: only `cert_dir` itself in the envelope, so with Landlock reading a
+    /// certbot `live` link (into `archive`) fails with a bare EACCES on every reload.
+    #[test]
+    fn cert_dir_link_targets_are_in_the_envelope_and_the_guard() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (live, archive) = certbot(&dir);
+        // The config elsewhere, so its own directory does not cover the certificates.
+        let (_conf_tmp, conf) = canonical_tempdir();
+        let loaded = loaded_from(&conf, &tls_config(&live));
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&live), "{e:?}");
+        assert!(e.read_only.contains(&archive), "{e:?}");
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check_cert_dir("store", &live).is_none());
+        // Renewal: a new file in the same archive directory, the link moved to it.
+        std::fs::write(archive.join("fullchain2.pem"), "y").unwrap();
+        let link = live.join("a.test/fullchain.pem");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../../archive/a.test/fullchain2.pem", &link).unwrap();
+        assert!(guard.check_cert_dir("store", &live).is_none());
+        // A new name whose archive directory did not exist at startup: refused, saying so.
+        let new_archive = dir.join("le/archive/b.test");
+        std::fs::create_dir_all(&new_archive).unwrap();
+        std::fs::write(new_archive.join("fullchain1.pem"), "x").unwrap();
+        std::fs::create_dir_all(live.join("b.test")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../archive/b.test/fullchain1.pem",
+            live.join("b.test/fullchain.pem"),
+        )
+        .unwrap();
+        let why = guard.check_cert_dir("store", &live).unwrap();
+        assert!(why.contains("a link in it leads to"), "{why}");
+        assert!(why.contains("b.test"), "{why}");
+        // The reload check of a config naming that store says the same.
+        let cfg = anvil_config::parse_str(&tls_config(&live), &loaded.config_path).unwrap();
+        assert_eq!(guard.check_config(&cfg, &loaded.config_path).len(), 1);
     }
 
     /// A configured path that is gone by the time the envelope is built stops the start.

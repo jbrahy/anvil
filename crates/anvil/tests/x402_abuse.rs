@@ -53,6 +53,9 @@ async fn facilitator_down_or_slow_bounded() {
         for kind in ["refused", "tls_stall", "http_hang"] {
             let t = setup(proto).await;
             let sig = signature(&t.challenge("/a").await);
+            // The challenge logged before the next request: a line is written after its
+            // response, so it could otherwise come second.
+            t.line(1).await;
             let mut keep = None;
             match kind {
                 "refused" => {
@@ -402,6 +405,9 @@ async fn oversized_and_garbage_signatures_402() {
             ("expired authorization", enc(&expired)),
             ("single character", "x".to_owned()),
         ];
+        // The challenge logged before the cases: a line is written after its response, so
+        // it could otherwise come after the first case's.
+        t.line(1).await;
         for (name, header) in &cases {
             let r = t.paid_get("/a", header).await;
             assert_eq!(r.status, 402, "{proto:?} {name}: {r:?}");
