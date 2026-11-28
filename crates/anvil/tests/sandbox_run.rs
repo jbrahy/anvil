@@ -138,11 +138,15 @@ fn admin_socket_beside_the_config() {
     let admin = dir.path().join("admin.sock");
     std::fs::write(&path, config(&admin, "one", "")).unwrap();
     if cfg!(target_os = "linux") {
-        let out = ports::output(Command::new(BIN).arg("run").arg(&path)).unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("a directory of its own"), "{err}");
-        assert!(!err.contains("anvil: listener"), "{err}");
+        // Bounded: an anvil that starts anyway is killed when `p` is dropped.
+        let mut p = Proc::spawn(&path);
+        p.wait_err("a directory of its own");
+        assert_eq!(p.child.wait().unwrap().code(), Some(1));
+        assert!(
+            !p.seen.iter().any(|l| l.contains("anvil: listener")),
+            "{:?}",
+            p.seen
+        );
     }
     let off = "[global.sandbox]\nmode = \"off\"\n";
     std::fs::write(&path, config(&admin, "one", off)).unwrap();
