@@ -86,10 +86,10 @@ pub(crate) mod linux {
     use super::SandboxEnvelope;
     use landlock::{
         ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
-        PathFd, PathFdError, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr,
-        RulesetStatus, make_bitflags,
+        Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, make_bitflags,
     };
     use std::io;
+    use std::os::fd::OwnedFd;
     use std::path::Path;
 
     /// Rights that make sense on a file that is not a directory.
@@ -131,37 +131,51 @@ pub(crate) mod linux {
         if is_dir { rights } else { rights & FILE_RIGHTS }
     }
 
-    /// An open `O_PATH` descriptor for `path` and whether it is a directory; `None` when the
-    /// path does not exist (any more).
-    fn open(path: &Path) -> Result<Option<(PathFd, bool)>, String> {
-        let fd = match PathFd::new(path) {
+    /// An `O_PATH` descriptor for `path`, opened without following a final symbolic link
+    /// (envelope paths are canonical), and whether it is a directory; `None` when the path
+    /// does not exist (any more). `expected` is the identity (device, inode) the path had
+    /// when the envelope was built: anything else in its place now is an error, so a
+    /// granted directory swapped for a link to somewhere wider is never granted.
+    fn open(path: &Path, expected: Option<(u64, u64)>) -> Result<Option<(OwnedFd, bool)>, String> {
+        use rustix::fs::{FileType, Mode, OFlags};
+        let fail = |e: rustix::io::Errno| format!("{}: {}", path.display(), io::Error::from(e));
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match rustix::fs::open(path, flags, Mode::empty()) {
             Ok(fd) => fd,
-            Err(PathFdError::OpenCall { source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(fail(e)),
         };
-        // The type of what was opened, not of what the path names now.
-        use std::os::fd::AsFd;
-        let meta = fd
-            .as_fd()
-            .try_clone_to_owned()
-            .map(std::fs::File::from)
-            .and_then(|f| f.metadata())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Some((fd, meta.is_dir())))
+        // What was opened, not what the path names now.
+        let st = rustix::fs::fstat(&fd).map_err(fail)?;
+        let kind = FileType::from_raw_mode(st.st_mode);
+        if kind == FileType::Symlink {
+            return Err(format!(
+                "{}: is a symbolic link, the sandbox grants only resolved paths",
+                path.display()
+            ));
+        }
+        let found = (st.st_dev, st.st_ino);
+        if let Some(want) = expected
+            && want != found
+        {
+            return Err(format!(
+                "{}: is not the file or directory it was when the sandbox envelope was built \
+                 (replaced meanwhile); start again",
+                path.display()
+            ));
+        }
+        Ok(Some((fd, kind == FileType::Directory)))
     }
 
     fn add(
         ruleset: RulesetCreated,
+        envelope: &SandboxEnvelope,
         path: &Path,
         wanted: BitFlags<AccessFs>,
         handled: BitFlags<AccessFs>,
         files_too: bool,
     ) -> Result<RulesetCreated, String> {
-        let Some((fd, is_dir)) = open(path)? else {
+        let Some((fd, is_dir)) = open(path, envelope.identities.get(path).copied())? else {
             return Ok(ruleset);
         };
         if !is_dir && !files_too {
@@ -191,16 +205,16 @@ pub(crate) mod linux {
         }
         let mut created = ruleset.create().map_err(|e| e.to_string())?;
         for p in &envelope.read_only {
-            created = add(created, p, READ, handled, true)?;
+            created = add(created, envelope, p, READ, handled, true)?;
         }
         for p in &envelope.read_write {
-            created = add(created, p, READ_WRITE, handled, true)?;
+            created = add(created, envelope, p, READ_WRITE, handled, true)?;
         }
         for p in &envelope.socket_dirs {
-            created = add(created, p, SOCKET_DIR, handled, false)?;
+            created = add(created, envelope, p, SOCKET_DIR, handled, false)?;
         }
         for p in &envelope.connect_sockets {
-            created = add(created, p, CONNECT, handled, true)?;
+            created = add(created, envelope, p, CONNECT, handled, true)?;
         }
         if net {
             for &port in &envelope.bind_ports {

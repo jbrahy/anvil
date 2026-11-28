@@ -512,6 +512,7 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
         sockets.push(old);
         envelope = envelope.with_connect_sockets(sockets);
     }
+    let envelope = with_identities(envelope)?;
     if confines(settings.mode, support) {
         dedicated_socket_dirs(&envelope, &shared_socket_dirs())?;
     }
@@ -585,8 +586,73 @@ fn confines(mode: ConfigMode, support: SandboxSupport) -> bool {
 /// A file's identity: device and inode.
 type FileId = (u64, u64);
 
+/// Why the guard refuses a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Denied {
+    /// Beneath no granted directory, and not a granted file.
+    Outside,
+    /// A file granted alone, replaced since startup.
+    ReplacedFile,
+    /// Beneath granted directories only, each replaced since startup (this one among them).
+    ReplacedDir(PathBuf),
+}
+
+/// Ok when `resolved` is beneath one of `dirs` that is still the directory it was at
+/// startup (the one its rule holds).
+fn beneath(dirs: &[(PathBuf, Option<FileId>)], resolved: &Path) -> Result<(), Denied> {
+    let mut replaced = None;
+    for (d, id) in dirs.iter().filter(|(d, _)| resolved.starts_with(d)) {
+        if *id == file_id(d) {
+            return Ok(());
+        }
+        replaced.get_or_insert_with(|| d.clone());
+    }
+    Err(replaced.map_or(Denied::Outside, Denied::ReplacedDir))
+}
+
+fn replaced_dir(what: &str, path: &Path, dir: &Path) -> String {
+    format!(
+        "sandbox: {what} {}: its directory {} was replaced by a new one since startup, and \
+         the sandbox holds the directory it granted then: reading from the new one takes a \
+         restart",
+        path.display(),
+        dir.display()
+    )
+}
+
 fn file_id(path: &Path) -> Option<FileId> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// `envelope` with the identity of each of its paths as it is now, right after they were
+/// resolved: Landlock grants a path only if it still names that object, so swapping a
+/// granted directory (or an ancestor) for a link to somewhere wider between here and the
+/// rules fails the start instead of widening the sandbox. A path that is a link now (it
+/// was resolved, so it was swapped) is refused here already; one that is gone is left out.
+fn with_identities(envelope: SandboxEnvelope) -> io::Result<SandboxEnvelope> {
+    let mut ids = std::collections::BTreeMap::new();
+    for p in envelope
+        .read_only
+        .iter()
+        .chain(&envelope.read_write)
+        .chain(&envelope.socket_dirs)
+        .chain(&envelope.connect_sockets)
+    {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(cannot(
+                    "path",
+                    p,
+                    "it became a symbolic link while it was resolved",
+                ));
+            }
+            Ok(m) => {
+                ids.insert(p.clone(), (m.dev(), m.ino()));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(envelope.with_identities(ids))
 }
 
 /// What a reload, `reload-map` or a certificate load may still read and bind, fixed at
@@ -596,13 +662,15 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// and reloads behave as without a sandbox.
 #[derive(Debug, Clone)]
 pub(crate) struct Guard {
-    /// Resolved directories beneath which reading is allowed (the read-write ones included).
-    read_dirs: Vec<PathBuf>,
+    /// Resolved directories beneath which reading is allowed (the read-write ones included),
+    /// with their identity at startup: a rule holds that directory, so a new one put in its
+    /// place is not readable.
+    read_dirs: Vec<(PathBuf, Option<FileId>)>,
     /// Files granted alone, with their identity at startup: a rule holds that file, so one
     /// put in its place is not readable.
     read_files: Vec<(PathBuf, Option<FileId>)>,
-    /// Resolved paths beneath which writing is allowed.
-    write: Vec<PathBuf>,
+    /// Resolved paths beneath which writing is allowed, with their identity at startup.
+    write: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved socket directories.
     socket_dirs: Vec<PathBuf>,
     /// The ports that may be bound; `None` when ports are not guarded.
@@ -619,19 +687,25 @@ impl Guard {
             return None;
         }
         let abi = support.landlock_abi.unwrap_or(0);
+        // The identity the rules were built for, when recorded.
+        let id = |p: &PathBuf| envelope.identities.get(p).copied().or_else(|| file_id(p));
         let mut read_dirs = Vec::new();
         let mut read_files = Vec::new();
         for p in envelope.read_only.iter().chain(&envelope.read_write) {
             if p.is_dir() {
-                read_dirs.push(p.clone());
+                read_dirs.push((p.clone(), id(p)));
             } else {
-                read_files.push((p.clone(), file_id(p)));
+                read_files.push((p.clone(), id(p)));
             }
         }
         Some(Guard {
             read_dirs,
             read_files,
-            write: envelope.read_write.clone(),
+            write: envelope
+                .read_write
+                .iter()
+                .map(|p| (p.clone(), id(p)))
+                .collect(),
             socket_dirs: envelope.socket_dirs.clone(),
             ports: (abi >= 4).then(|| envelope.bind_ports.clone()),
         })
@@ -707,20 +781,20 @@ impl Guard {
             ));
         }
         match how {
-            Use::File => self.readable(&resolved).err().map(|replaced| {
-                if replaced {
-                    self.replaced(what, path, &resolved)
-                } else {
-                    outside("reading", "extra_read")
-                }
+            Use::File => self.readable(&resolved).err().map(|why| match why {
+                Denied::Outside => outside("reading", "extra_read"),
+                Denied::ReplacedFile => self.replaced(what, path, &resolved),
+                Denied::ReplacedDir(d) => replaced_dir(what, path, &d),
             }),
             Use::CertDir => {
-                if !self.read_dirs.iter().any(|d| resolved.starts_with(d)) {
-                    return Some(outside("reading", "extra_read"));
+                match beneath(&self.read_dirs, &resolved) {
+                    Ok(()) => {}
+                    Err(Denied::ReplacedDir(d)) => return Some(replaced_dir(what, path, &d)),
+                    Err(_) => return Some(outside("reading", "extra_read")),
                 }
                 link_targets(&resolved).into_iter().find_map(|t| {
                     let ok = if t.is_dir() {
-                        self.read_dirs.iter().any(|d| t.starts_with(d))
+                        beneath(&self.read_dirs, &t).is_ok()
                     } else {
                         self.readable(&t).is_ok()
                     };
@@ -734,8 +808,11 @@ impl Guard {
                     })
                 })
             }
-            Use::DirReadWrite => (!self.write.iter().any(|w| resolved.starts_with(w)))
-                .then(|| outside("writing", "extra_read_write")),
+            Use::DirReadWrite => match beneath(&self.write, &resolved) {
+                Ok(()) => None,
+                Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
+                Err(_) => Some(outside("writing", "extra_read_write")),
+            },
             Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
                 format!(
                     "sandbox: {what} {} is not the admin socket directory fixed at startup; \
@@ -746,16 +823,16 @@ impl Guard {
         }
     }
 
-    /// Ok when `resolved` may be read; `Err(true)` when it is a file granted alone that was
-    /// replaced since startup, `Err(false)` when it is outside.
-    fn readable(&self, resolved: &Path) -> Result<(), bool> {
-        if self.read_dirs.iter().any(|d| resolved.starts_with(d)) {
+    /// Ok when `resolved` may be read, else why not.
+    fn readable(&self, resolved: &Path) -> Result<(), Denied> {
+        let in_dirs = beneath(&self.read_dirs, resolved);
+        if in_dirs.is_ok() {
             return Ok(());
         }
         match self.read_files.iter().find(|(p, _)| p == resolved) {
             Some((_, id)) if *id == file_id(resolved) => Ok(()),
-            Some(_) => Err(true),
-            None => Err(false),
+            Some(_) => Err(Denied::ReplacedFile),
+            None => in_dirs,
         }
     }
 
@@ -1175,6 +1252,71 @@ mod tests {
             "{refused:?}"
         );
         assert!(guard.check_read("map", &far_path).is_some());
+    }
+
+    /// Regression: a granted directory replaced by a new one at the same path (renamed
+    /// away, made again) passes the path check, and the reload then fails with a bare
+    /// "Permission denied" from Landlock (its rule holds the old directory) instead of
+    /// this diagnostic. Also with `envelope.identities` recorded (as `confine` does): the
+    /// identity the rule was built for is the one compared.
+    #[test]
+    fn a_replaced_directory_is_refused_with_the_sandbox_diagnostic() {
+        let (_tmp, root) = canonical_tempdir();
+        let cfg = root.join("cfg");
+        let data = root.join("data");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let map = data.join("m.map");
+        std::fs::write(&map, "a b\n").unwrap();
+        let text = format!(
+            "[maps.m]\nfile = {:?}\nmatch = \"exact\"\n{LISTENERS}",
+            map.display().to_string()
+        );
+        let loaded = loaded_from(&cfg, &text);
+        for recorded in [false, true] {
+            let mut e = build_envelope(&loaded).unwrap();
+            if recorded {
+                e = with_identities(e).unwrap();
+                assert!(e.identities.contains_key(&data), "{e:?}");
+            }
+            let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+            let config = anvil_config::parse_str(&text, &loaded.config_path).unwrap();
+            assert!(guard.check_config(&config, &loaded.config_path).is_empty());
+            std::fs::rename(&data, root.join("data.old")).unwrap();
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(&map, "a c\n").unwrap();
+            let refused = guard.check_config(&config, &loaded.config_path);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(
+                refused[0].contains("was replaced by a new one"),
+                "{refused:?}"
+            );
+            assert!(
+                refused[0].contains(&data.display().to_string()),
+                "{refused:?}"
+            );
+            // Put back for the next round.
+            std::fs::remove_file(&map).unwrap();
+            std::fs::remove_dir(&data).unwrap();
+            std::fs::rename(root.join("data.old"), &data).unwrap();
+        }
+    }
+
+    /// Regression: an envelope path that is a link by the time identities are recorded
+    /// (swapped after it was resolved) is granted.
+    #[test]
+    fn a_path_swapped_for_a_link_is_refused() {
+        let (_tmp, root) = canonical_tempdir();
+        let granted = root.join("granted");
+        std::fs::create_dir(&granted).unwrap();
+        let e = SandboxEnvelope::new(vec![granted.clone()], Vec::new(), Vec::new());
+        let ids = with_identities(e.clone()).unwrap().identities;
+        assert!(ids.contains_key(&granted));
+        std::fs::remove_dir(&granted).unwrap();
+        std::os::unix::fs::symlink("/", &granted).unwrap();
+        let err = with_identities(e).unwrap_err().to_string();
+        assert!(err.contains(&granted.display().to_string()), "{err}");
+        assert!(err.contains("symbolic link"), "{err}");
     }
 
     /// Regression: a link inside the envelope that leads outside passes the check.

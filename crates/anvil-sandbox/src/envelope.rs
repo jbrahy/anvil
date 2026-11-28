@@ -1,6 +1,6 @@
 //! The fixed set of paths and ports the process keeps access to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// What a confined process may still touch. Built once at startup by the caller, which is also
@@ -28,6 +28,12 @@ pub struct SandboxEnvelope {
     pub connect_sockets: Vec<PathBuf>,
     /// TCP ports that may be bound (0: an ephemeral port).
     pub bind_ports: Vec<u16>,
+    /// The identity (device, inode) each path had when the caller checked it. A rule is
+    /// added only for the object that still has it: a path swapped since (an ancestor
+    /// replaced by a link to somewhere wider) is an error naming it. Paths without an
+    /// entry are not checked. Paths are expected canonical: a final symbolic link is never
+    /// followed.
+    pub identities: BTreeMap<PathBuf, (u64, u64)>,
 }
 
 impl SandboxEnvelope {
@@ -44,6 +50,7 @@ impl SandboxEnvelope {
             read_write: read_write.into_iter().collect(),
             socket_dirs: Vec::new(),
             connect_sockets: Vec::new(),
+            identities: BTreeMap::new(),
             bind_ports: BTreeSet::from_iter(bind_ports).into_iter().collect(),
         }
     }
@@ -53,6 +60,12 @@ impl SandboxEnvelope {
     /// there too keeps those rights as well.
     pub fn with_socket_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.socket_dirs = normalize(dirs).into_iter().collect();
+        self
+    }
+
+    /// The same envelope with `identities` (device, inode) recorded for its paths.
+    pub fn with_identities(mut self, identities: BTreeMap<PathBuf, (u64, u64)>) -> Self {
+        self.identities = identities;
         self
     }
 

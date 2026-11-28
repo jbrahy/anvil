@@ -28,6 +28,8 @@ const TESTS: &[&str] = &[
     "landlock_unavailable_is_skipped_not_fatal",
     "landlock_rule_failure_fails_enforce_names_the_path",
     "landlock_missing_path_is_not_fatal",
+    "landlock_granted_dir_swapped_for_a_link_fails",
+    "landlock_granted_dir_replaced_fails",
 ];
 
 #[cfg(target_os = "linux")]
@@ -84,6 +86,7 @@ mod linux {
     use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -176,8 +179,34 @@ mod linux {
                 env.read_write.push(dir.join("gone-rw"));
                 (real, SandboxMode::Enforce)
             }
+            // After the envelope was built (identities recorded below), `in` is swapped
+            // for a link to the scratch root, or for a new directory.
+            "swap-link" | "swap-dir" => (real, SandboxMode::Enforce),
             other => panic!("unknown scenario {other}"),
         };
+        // Every path's identity as the caller (anvil's `plan`) records it.
+        let mut ids = std::collections::BTreeMap::new();
+        for p in env
+            .read_only
+            .iter()
+            .chain(&env.read_write)
+            .chain(&env.socket_dirs)
+            .chain(&env.connect_sockets)
+        {
+            if let Ok(m) = std::fs::symlink_metadata(p) {
+                ids.insert(p.clone(), (m.dev(), m.ino()));
+            }
+        }
+        let env = env.with_identities(ids);
+        if scenario.starts_with("swap-") {
+            std::fs::rename(dir.join("in"), dir.join("in.old")).unwrap();
+            if scenario == "swap-link" {
+                std::os::unix::fs::symlink(dir, dir.join("in")).unwrap();
+            } else {
+                std::fs::create_dir(dir.join("in")).unwrap();
+                std::fs::write(dir.join("in/f.txt"), "data").unwrap();
+            }
+        }
         match apply_with(&env, mode, support) {
             Ok(report) => println!("report {report:?}"),
             Err(e) => {
@@ -473,6 +502,33 @@ mod linux {
                 assert!(s.head.contains("applied: [Landlock]"), "{}", s.all);
                 s.expect("read_in", OK);
                 s.expect("read_out", EACCES);
+            }
+            // Regression: a rule added for whatever a granted path names when the rules are
+            // built (following a final link), so a writer of an ancestor who swaps a granted
+            // directory for a link to somewhere wider (`/`) widens the sandbox.
+            "landlock_granted_dir_swapped_for_a_link_fails" => {
+                let s = spawn_child("swap-link");
+                assert!(
+                    s.head.starts_with("error sandbox: cannot apply Landlock"),
+                    "{}",
+                    s.all
+                );
+                assert!(s.head.contains("/in: is a symbolic link"), "{}", s.all);
+            }
+            // Regression: identity not checked, so another object at a granted path (an
+            // ancestor's link retargeted) is granted.
+            "landlock_granted_dir_replaced_fails" => {
+                let s = spawn_child("swap-dir");
+                assert!(
+                    s.head.starts_with("error sandbox: cannot apply Landlock"),
+                    "{}",
+                    s.all
+                );
+                assert!(
+                    s.head.contains("/in: is not the file or directory it was"),
+                    "{}",
+                    s.all
+                );
             }
             other => panic!("no test {other}"),
         }

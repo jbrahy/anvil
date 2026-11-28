@@ -13,6 +13,7 @@ workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = "0.5.6"
 landlock = "0.4.8"
+rustix = { version = "1", features = ["fs"] }
 seccompiler = "0.5.0"
 
 [[test]]

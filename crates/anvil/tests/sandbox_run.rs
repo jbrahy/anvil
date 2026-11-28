@@ -35,10 +35,25 @@ impl Drop for Proc {
 
 impl Proc {
     fn spawn(config: &Path) -> Proc {
+        Proc::spawn_env(config, &[])
+    }
+
+    /// With `vars` set. `SSL_CERT_FILE` and `SSL_CERT_DIR` are removed otherwise, so the
+    /// trust roots come from the system's default places, as on an edge host.
+    fn spawn_env(config: &Path, vars: &[(&str, &std::ffi::OsStr)]) -> Proc {
         let mut c = Command::new(BIN);
         c.arg("run").arg(config);
-        for v in ["LISTEN_PID", "LISTEN_FDS", "NOTIFY_SOCKET"] {
+        for v in [
+            "LISTEN_PID",
+            "LISTEN_FDS",
+            "NOTIFY_SOCKET",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
             c.env_remove(v);
+        }
+        for (k, v) in vars {
+            c.env(k, v);
         }
         let mut child = ports::spawn(c.stdout(Stdio::null()).stderr(Stdio::piped())).unwrap();
         let (tx, err) = channel();
@@ -75,6 +90,17 @@ impl Proc {
                     self.seen.join("\n")
                 ),
             }
+        }
+    }
+
+    /// Takes in what the process wrote meanwhile (half a second's worth).
+    fn drain(&mut self) {
+        let end = Instant::now() + Duration::from_millis(500);
+        while let Ok(l) = self
+            .err
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            self.seen.push(l);
         }
     }
 
@@ -309,48 +335,68 @@ fn assert_no_new_privs(pid: u32) -> usize {
     threads
 }
 
-/// Regression: threads created after confinement (the blocking pool a reload reads files
-/// on) left unconfined, or Landlock not applied by `anvil run`. The list's directory is
-/// replaced by a new one at the same path after startup: the reload guard (path based)
-/// lets the reload through, and the kernel rule, bound to the directory granted at
-/// startup, refuses the read on the blocking thread. With Landlock stubbed out, the
-/// reload succeeds.
+/// A verifying TLS upstream, which makes every runtime build (startup, each reload) load
+/// the system trust roots. Nothing connects to it.
+const VERIFIED: &str = "[upstreams.verified]\nservers = [\"127.0.0.1:9\"]\n\n\
+                        [upstreams.verified.tls]\nverify = true\n\n\
+                        [sites.verified]\nupstream = \"verified\"\n\n";
+
+/// What `rustls-native-certs` logs when a trust root file cannot be read.
+const ROOTS_FAILED: &str = "root certificate failed";
+
+/// Regression: threads created after confinement (the blocking pool a reload runs on) left
+/// unconfined, or Landlock not applied by `anvil run`. The trust roots come from
+/// `SSL_CERT_FILE`, granted as that file alone (the reload guard does not check system
+/// files). After a first reload, the file is replaced by a new one (written beside it,
+/// renamed over): the next reload loads the roots on a blocking-pool thread, the kernel
+/// rule (bound to the file granted at startup) refuses the read, and the warning says
+/// so. With Landlock stubbed out, the new file is read and nothing is logged.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
 fn a_late_thread_cannot_read_outside_the_envelope() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    for d in ["cfg", "data", "sock"] {
-        std::fs::create_dir(root.join(d)).unwrap();
-    }
-    let path = root.join("cfg/anvil.toml");
-    let admin = root.join("sock/admin.sock");
-    let list = root.join("data/l.list");
-    std::fs::write(&list, "a\n").unwrap();
-    let with_list = format!(
-        "[lists.l]\nfile = {:?}\nkind = \"string\"\n",
-        list.display().to_string()
-    );
-    std::fs::write(&path, config(&admin, "one", &with_list)).unwrap();
-    let mut p = Proc::spawn(&path);
+    let (_dir, path, admin) = scratch();
+    // Apart from the config's directory, which is granted as a whole.
+    let roots_dir = tempfile::tempdir().unwrap();
+    let roots = std::fs::canonicalize(roots_dir.path()).unwrap();
+    let bundle = roots.join("ca.pem");
+    let pem = |name: &str| {
+        rcgen::generate_simple_self_signed(vec![name.to_string()])
+            .unwrap()
+            .cert
+            .pem()
+    };
+    std::fs::write(&bundle, pem("one.test")).unwrap();
+    std::fs::write(&path, config(&admin, "one", VERIFIED)).unwrap();
+    let mut p = Proc::spawn_env(&path, &[("SSL_CERT_FILE", bundle.as_os_str())]);
     let addr = p.addr();
     assert_eq!(get(&addr), "one");
-    // A first reload: the blocking pool's threads start now, after confinement.
-    std::fs::write(&path, config(&admin, "two", &with_list)).unwrap();
+    // A first reload: the blocking pool's threads start now, after confinement, and read
+    // the roots.
+    std::fs::write(&path, config(&admin, "two", VERIFIED)).unwrap();
     let (code, out, err) = reload(&admin);
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(get(&addr), "two");
+    p.drain();
+    assert!(
+        !p.seen.iter().any(|l| l.contains(ROOTS_FAILED)),
+        "{:?}",
+        p.seen
+    );
     #[cfg(target_os = "linux")]
     assert!(assert_no_new_privs(p.pid()) > 1);
-    std::fs::rename(root.join("data"), root.join("data.old")).unwrap();
-    std::fs::create_dir(root.join("data")).unwrap();
-    std::fs::write(&list, "b\n").unwrap();
-    std::fs::write(&path, config(&admin, "three", &with_list)).unwrap();
+    let new = roots.join("ca.pem.new");
+    std::fs::write(&new, pem("two.test")).unwrap();
+    std::fs::rename(&new, &bundle).unwrap();
+    std::fs::write(&path, config(&admin, "three", VERIFIED)).unwrap();
     let (code, out, err) = reload(&admin);
-    assert_eq!(code, 1, "{out}{err}");
-    assert!(err.contains("os error 13"), "{err}");
-    assert!(err.contains(&list.display().to_string()), "{err}");
-    assert_eq!(get(&addr), "two");
+    assert_eq!(code, 0, "{out}{err}");
+    p.drain();
+    let denied = p
+        .seen
+        .iter()
+        .find(|l| l.contains(ROOTS_FAILED))
+        .unwrap_or_else(|| panic!("the new roots file was read: {:?}", p.seen));
+    assert!(denied.contains("Permission denied"), "{denied}");
 }
 
 /// Regression: a reload binding a port outside the envelope is let through (D5).
@@ -501,6 +547,16 @@ fn serve_http(l: std::net::TcpListener, body: &'static str, count: Arc<AtomicUsi
     });
 }
 
+/// Whether the default trust store (`/etc/ssl/certs`, where `rustls-native-certs` looks on
+/// Debian-style systems) holds a certificate this process can read.
+fn system_bundle_present() -> bool {
+    std::fs::read_dir("/etc/ssl/certs").is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("BEGIN CERTIFICATE"))
+        })
+    })
+}
+
 /// The whole response to a GET for `path`.
 fn get_path(addr: &str, path: &str) -> String {
     let mut s = TcpStream::connect(addr).unwrap();
@@ -556,17 +612,29 @@ fn resolver_and_click_redirect_work_confined() {
         p.wait_err("sandbox: Landlock applied");
     }
     let addr = p.addr();
-    // The system trust roots (for the verified upstream) were all readable.
-    assert!(
-        !p.seen.iter().any(|l| l.contains("root certificate failed")),
-        "{:?}",
-        p.seen
-    );
+    // The system trust roots (for the verified upstream; `SSL_CERT_*` removed, so from
+    // the default places) were all readable, at startup and on the reload.
+    if cfg!(target_os = "linux") {
+        assert!(
+            system_bundle_present(),
+            "no trust roots under /etc/ssl/certs: the check below would prove nothing"
+        );
+    }
+    let no_failure = |p: &Proc| {
+        assert!(
+            !p.seen.iter().any(|l| l.contains(ROOTS_FAILED)),
+            "{:?}",
+            p.seen
+        );
+    };
+    no_failure(&p);
     for round in [1u8, 2] {
         if round == 2 {
             std::fs::write(&path, body(2)).unwrap();
             let (code, out, err) = reload(&admin);
             assert_eq!(code, 0, "{out}{err}");
+            p.drain();
+            no_failure(&p);
         }
         let r = get_path(&addr, "/");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");

@@ -924,6 +924,9 @@ async fn a_confined_child_issues_and_renews_into_the_store() {
         std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
             .arg("run")
             .arg(&config)
+            // The system trust roots from their default places, as on an edge host.
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
@@ -963,4 +966,7 @@ async fn a_confined_child_issues_and_renews_into_the_store() {
         .unwrap()
         .count();
     assert!(versions >= 2, "{versions} versions");
+    // The ACME client loads the system roots (with `ca_roots_file`): every one readable.
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("root certificate failed"), "{text}");
 }
