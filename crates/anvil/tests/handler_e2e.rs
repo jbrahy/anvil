@@ -1,0 +1,864 @@
+//! The `handler` action through a running server, on HTTP/1 (cleartext) and HTTP/2 (TLS).
+//! The handlers live here, in test code: the production build registers none. Everything is
+//! on loopback.
+
+mod common;
+
+use anvil::{AccessLog, HandlerSetup, ListenerSpec, ReloadHandle, serve};
+use anvil_handlers::{
+    Builder, GuardedClient, Handler, HandlerFuture, HandlerRegistry, HandlerRequest, Response,
+};
+use anvil_policy::Policy;
+use bytes::Bytes;
+use common::x402::{self as pay, PROTOS, Proto};
+use common::*;
+use serde_json::Value;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+/// What the test handlers saw and did, shared by every snapshot's handlers.
+struct Probe {
+    seen: Mutex<Vec<Seen>>,
+    /// Handler futures that began, and that ended or were dropped.
+    started: AtomicUsize,
+    ended: AtomicUsize,
+    /// One permit lets one `/h/wait` request answer.
+    release: Semaphore,
+    /// The names the next build registers, each with the tag its answers carry.
+    registered: Mutex<Vec<(String, String)>>,
+}
+
+impl Default for Probe {
+    fn default() -> Probe {
+        Probe {
+            seen: Mutex::default(),
+            started: AtomicUsize::new(0),
+            ended: AtomicUsize::new(0),
+            release: Semaphore::new(0),
+            registered: Mutex::new(vec![("echo".into(), "one".into())]),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    client_ip: IpAddr,
+    headers: http::HeaderMap,
+}
+
+impl Probe {
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn register(&self, handlers: &[(&str, &str)]) {
+        *self.registered.lock().unwrap() = handlers
+            .iter()
+            .map(|(n, t)| ((*n).to_owned(), (*t).to_owned()))
+            .collect();
+    }
+}
+
+/// Behaves as its request's path says.
+struct Echo {
+    tag: String,
+    probe: Arc<Probe>,
+}
+
+struct Ended(Arc<Probe>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Handler for Echo {
+    fn handle<'a>(&'a self, req: &'a HandlerRequest, _: &'a GuardedClient) -> HandlerFuture<'a> {
+        Box::pin(async move {
+            let _ended = Ended(self.probe.clone());
+            self.probe.seen.lock().unwrap().push(Seen {
+                method: req.method().to_string(),
+                path: req.path().to_owned(),
+                client_ip: req.client_ip(),
+                headers: req.headers().clone(),
+            });
+            self.probe.started.fetch_add(1, Ordering::SeqCst);
+            let mut status = 200;
+            match req.path() {
+                "/h/hang" => std::future::pending().await,
+                "/h/wait" => self.probe.release.acquire().await.unwrap().forget(),
+                "/h/panic" => panic!("handler under test panics"),
+                "/h/404" => status = 404,
+                "/h/101" => status = 101,
+                _ => {}
+            }
+            let mut response: Response = http::Response::builder()
+                .header("x-echo", "yes")
+                .header("x-drop", "from-handler")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("content-length", "999")
+                .header("payment-response", "forged")
+                .body(Bytes::from(format!("echo {}", self.tag)))
+                .unwrap();
+            *response.status_mut() = http::StatusCode::from_u16(status).unwrap();
+            response
+        })
+    }
+}
+
+fn builder(probe: &Arc<Probe>) -> Builder {
+    let probe = probe.clone();
+    Arc::new(move |_| {
+        let mut registry = HandlerRegistry::new();
+        for (name, tag) in probe.registered.lock().unwrap().iter() {
+            let echo = Echo {
+                tag: tag.clone(),
+                probe: probe.clone(),
+            };
+            registry
+                .register(name, Arc::new(echo))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(registry)
+    })
+}
+
+struct Server {
+    addr: SocketAddr,
+    log: LogBuf,
+    reload: ReloadHandle,
+    probe: Arc<Probe>,
+    /// The site's upstream: a handled request must never reach it.
+    up: Upstream,
+    ca: Ca,
+    dir: tempfile::TempDir,
+}
+
+struct Opts {
+    proto: Proto,
+    max_in_flight: usize,
+    time_limit: Duration,
+    /// Prepended to the config.
+    top: String,
+    /// Appended to the config.
+    extra: String,
+}
+
+impl Opts {
+    fn new(proto: Proto) -> Opts {
+        Opts {
+            proto,
+            max_in_flight: 8,
+            time_limit: Duration::from_secs(5),
+            top: String::new(),
+            extra: String::new(),
+        }
+    }
+}
+
+/// Site `app`: `/h` goes to handler `echo`, everything else to the upstream.
+fn config(up: SocketAddr, certs: &str, proto: Proto, top: &str, extra: &str) -> String {
+    let (tls, line) = match proto {
+        Proto::H1 => (String::new(), ""),
+        Proto::H2 => (
+            format!("[tls]\ncert_dir = \"{certs}\"\ndefault_cert = \"a\"\n"),
+            "tls = \"auto\"",
+        ),
+    };
+    format!(
+        r#"{tls}
+{top}
+[upstreams.app]
+servers = ["{up}"]
+timeout = "5s"
+
+[sites.app]
+upstream = "app"
+response = [
+  {{ set_header = {{ name = "x-plain", value = "site" }} }},
+  {{ set_header = {{ name = "x-always", value = "site", always = true }} }},
+  {{ del_header = "x-drop" }},
+]
+
+[[sites.app.rules]]
+match = {{ path = {{ prefix = "/h" }} }}
+then = [{{ handler = "echo" }}]
+
+[[listeners]]
+name = "web"
+bind = ["127.0.0.1:0"]
+{line}
+default_site = "app"
+{extra}
+"#
+    )
+}
+
+async fn start(opts: Opts) -> Server {
+    start_files(opts, None, &[]).await
+}
+
+/// `anvil` serving `config(..)`, with data `files` written beside it; the x402 facilitator
+/// trusts only `roots` when set.
+async fn start_files(
+    opts: Opts,
+    roots: Option<rustls::RootCertStore>,
+    files: &[(&str, &str)],
+) -> Server {
+    let up = upstream(|_| ok("upstream")).await;
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let text = config(
+        up.addr,
+        &certs.display().to_string(),
+        opts.proto,
+        &opts.top,
+        &opts.extra,
+    );
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, text).unwrap();
+    for (name, data) in files {
+        std::fs::write(dir.path().join(name), data).unwrap();
+    }
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    let probe = Arc::new(Probe::default());
+    let build = builder(&probe);
+    let names = build(&loaded.config).unwrap().names();
+    let policy = Policy::compile_with_handlers(&loaded, &names).unwrap_or_else(|d| panic!("{d:?}"));
+    let setup = HandlerSetup {
+        build,
+        max_in_flight: opts.max_in_flight,
+        time_limit: opts.time_limit,
+    };
+    let reload = ReloadHandle::with_handlers(&loaded, policy, None, roots, setup).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let tls = match opts.proto {
+        Proto::H1 => None,
+        Proto::H2 => Some(server_tls(&certs, Some("a"))),
+    };
+    let listeners = vec![ListenerSpec {
+        name: "web".into(),
+        socket,
+        tls,
+        http01: None,
+    }];
+    tokio::spawn(serve(reload.clone(), listeners, access));
+    Server {
+        addr,
+        log,
+        reload,
+        probe,
+        up,
+        ca,
+        dir,
+    }
+}
+
+#[derive(Debug)]
+struct Resp {
+    status: u16,
+    headers: http::HeaderMap,
+    body: String,
+}
+
+impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|v| v.to_str().unwrap())
+    }
+}
+
+type H2Send = h2::client::SendRequest<Bytes>;
+
+impl Server {
+    async fn h2(&self) -> (H2Send, tokio::task::JoinHandle<()>) {
+        let c = tls_connect(self.addr, self.ca.client_config(&[b"h2"]), "a.test")
+            .await
+            .unwrap();
+        let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (send, task)
+    }
+
+    /// One request on a new connection.
+    async fn send(&self, proto: Proto, method: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
+        match proto {
+            Proto::H1 => {
+                let mut req =
+                    format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n");
+                for (n, v) in headers {
+                    req.push_str(&format!("{n}: {v}\r\n"));
+                }
+                req.push_str("\r\n");
+                let mut c = Reader::new(TcpStream::connect(self.addr).await.unwrap());
+                c.stream.write_all(req.as_bytes()).await.unwrap();
+                let r = read_response(&mut c, method == "HEAD")
+                    .await
+                    .expect("a response");
+                let mut map = http::HeaderMap::new();
+                for line in r.head.split("\r\n").skip(1) {
+                    if let Some((n, v)) = line.split_once(':') {
+                        map.append(
+                            http::HeaderName::from_bytes(n.trim().as_bytes()).unwrap(),
+                            v.trim().parse().unwrap(),
+                        );
+                    }
+                }
+                assert!(c.closed().await, "nothing follows the response");
+                Resp {
+                    status: r.status,
+                    headers: map,
+                    body: String::from_utf8(r.body).unwrap(),
+                }
+            }
+            Proto::H2 => {
+                let (sr, _conn) = self.h2().await;
+                h2_send(sr, method, path, headers).await
+            }
+        }
+    }
+
+    async fn get(&self, proto: Proto, path: &str) -> Resp {
+        self.send(proto, "GET", path, &[]).await
+    }
+
+    /// The `n`th log line (1-based).
+    async fn line(&self, n: usize) -> Value {
+        let lines = self.log.lines(n).await;
+        assert!(lines.len() >= n, "{} lines", lines.len());
+        lines[n - 1].clone()
+    }
+
+    async fn rewrite(&self, edit: impl FnOnce(String) -> String) {
+        let path = self.dir.path().join("anvil.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, edit(text)).unwrap();
+    }
+}
+
+async fn h2_send(sr: H2Send, method: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
+    let mut b = http::Request::builder()
+        .method(method)
+        .uri(format!("https://a.test{path}"));
+    for (n, v) in headers {
+        b = b.header(*n, *v);
+    }
+    let mut sr = sr.ready().await.unwrap();
+    let (resp, _) = sr.send_request(b.body(()).unwrap(), true).unwrap();
+    let resp = tokio::time::timeout(WAIT, resp)
+        .await
+        .expect("a response")
+        .unwrap();
+    let (parts, mut body) = resp.into_parts();
+    let mut data = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    Resp {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body: String::from_utf8(data).unwrap(),
+    }
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
+}
+
+fn get(path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: a.test\r\n\r\n")
+}
+
+/// Regression: a handled request also (or instead) goes to the site's upstream; the
+/// handler's framing or hop-by-hop headers reach the client; the response ops are not
+/// applied to its answer; or the log line does not say which handler answered, or carries
+/// the query or a header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_action_terminates_request_without_upstream_forward() {
+    for proto in PROTOS {
+        let t = start(Opts::new(proto)).await;
+        let r = t
+            .send(
+                proto,
+                "GET",
+                "/h/ok?lead=secret-query",
+                &[("x-lead", "secret-header")],
+            )
+            .await;
+        assert_eq!((r.status, r.body.as_str()), (200, "echo one"), "{proto:?}");
+        assert_eq!(r.header("x-echo"), Some("yes"));
+        assert_eq!(r.header("content-length"), Some("8"), "{proto:?}: {r:?}");
+        assert!(r.header("upgrade").is_none(), "{r:?}");
+        assert_eq!(r.header("x-plain"), Some("site"), "{proto:?}: {r:?}");
+        assert_eq!(r.header("x-always"), Some("site"), "{proto:?}: {r:?}");
+        assert!(r.header("x-drop").is_none(), "{proto:?}: {r:?}");
+        assert!(r.header("date").is_some(), "{proto:?}: {r:?}");
+        let line = t.line(1).await;
+        assert_eq!(line["outcome"], "handler", "{line}");
+        assert_eq!(line["handler"], "echo", "{line}");
+        assert_eq!(line["status"], 200);
+        assert_eq!(line["bytes"], 8);
+        assert_eq!(line["term"], "ok");
+        assert_eq!(line["path"], "/h/ok");
+        assert!(line["upstream"].is_null(), "{line}");
+        assert!(line["upstream_ms"].is_null(), "{line}");
+        let text = t.log.text();
+        assert!(!text.contains("secret"), "the log carries request data");
+        t.up.settle().await;
+        assert!(t.up.seen().is_empty(), "{proto:?}: the upstream was dialed");
+        // The other requests of the site still go upstream, and their lines are unchanged.
+        assert_eq!(t.get(proto, "/other").await.body, "upstream");
+        let line = t.line(2).await;
+        assert!(line.get("handler").is_none(), "{line}");
+    }
+}
+
+/// Regression: the handler is given the connection's peer instead of the client IP that
+/// rate limits use, the raw path, or a view without the client's headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_sees_the_resolved_client() {
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = "[trusted_proxies.local]\nheader = \"x-real\"\nlist = \"local\"\n\
+                    [lists.local]\nfile = \"local.list\"\nkind = \"cidr\""
+            .into();
+        opts.extra = "[[listeners.rules]]\nthen = [{ set_real_ip = \"local\" }]".into();
+        let t = start_files(opts, None, &[("local.list", "127.0.0.0/8\n")]).await;
+        let r = t
+            .send(
+                proto,
+                "GET",
+                "/h/a%20b?q=1",
+                &[("x-real", "198.51.100.7"), ("user-agent", "ua/1")],
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        let seen = &t.probe.seen()[0];
+        assert_eq!(seen.method, "GET");
+        assert_eq!(seen.path, "/h/a b");
+        assert_eq!(seen.client_ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(seen.headers.get("user-agent").unwrap(), "ua/1");
+    }
+}
+
+/// Regression: a handled request breaks keep-alive or eats a pipelined next request (the
+/// watch for a departed client discards bytes), a request with a body is not closed as for
+/// `respond`, or HEAD sends a body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http1_framing_is_that_of_a_local_answer() {
+    let t = start(Opts::new(Proto::H1)).await;
+    // Two pipelined requests while the first handler is still running.
+    let mut c = Reader::new(TcpStream::connect(t.addr).await.unwrap());
+    c.stream.write_all(get("/h/wait").as_bytes()).await.unwrap();
+    until("the first handler", || t.probe.started() == 1).await;
+    c.stream.write_all(get("/h/ok").as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    t.probe.release.add_permits(1);
+    for _ in 0..2 {
+        let r = read_response(&mut c, false).await.expect("a response");
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"echo one"[..]));
+    }
+    // HEAD: the length, no body; the connection goes on.
+    c.stream
+        .write_all(b"HEAD /h/ok HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, true).await.unwrap();
+    assert_eq!(r.header("content-length").as_deref(), Some("8"));
+    // A body nobody reads: answered, then closed.
+    c.stream
+        .write_all(b"POST /h/ok HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nhello")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("connection").as_deref(), Some("close"));
+    assert!(c.closed().await);
+    t.up.settle().await;
+    assert!(t.up.seen().is_empty());
+}
+
+/// Regression: an upgrade request to a handler becomes a tunnel, or a handler's 101
+/// reaches the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_never_upgrades() {
+    let t = start(Opts::new(Proto::H1)).await;
+    let upgrade = [("upgrade", "websocket")];
+    // `send` adds `Connection: close`; `upgrade` is named in a second field.
+    let headers = [("connection", "upgrade"), upgrade[0]];
+    let r = t.send(Proto::H1, "GET", "/h/ok", &headers).await;
+    assert_eq!(r.status, 200);
+    assert!(r.header("upgrade").is_none(), "{r:?}");
+    let r = t.send(Proto::H1, "GET", "/h/101", &headers).await;
+    assert_eq!(r.status, 500, "{r:?}");
+    assert!(r.header("upgrade").is_none(), "{r:?}");
+    let line = t.line(2).await;
+    assert_eq!(line["outcome"], "error", "{line}");
+    assert_eq!(line["term"], "internal", "{line}");
+    assert_eq!(line["handler"], "echo", "{line}");
+}
+
+/// Regression: no cap on handler requests in flight; a panic or a timeout keeps its slot,
+/// ends other requests, or gets no answer and no log line; an anvil error carries the
+/// ops meant for the handler's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cap_panic_and_time_limit() {
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.max_in_flight = 1;
+        opts.time_limit = Duration::from_millis(500);
+        let t = start(opts).await;
+        // A panic: 500, and the slot is free again.
+        for n in 1..=2 {
+            let r = t.get(proto, "/h/panic").await;
+            assert_eq!(r.status, 500, "{proto:?} {n}: {r:?}");
+            assert_eq!(r.header("x-always"), Some("site"), "{r:?}");
+            assert!(r.header("x-plain").is_none(), "{r:?}");
+            assert!(r.body.is_empty());
+            let line = t.line(n).await;
+            assert_eq!(line["term"], "internal", "{line}");
+            assert_eq!(line["outcome"], "error", "{line}");
+        }
+        assert_eq!(t.get(proto, "/h/ok").await.status, 200);
+        // The time limit: 504, the handler dropped.
+        let r = t.get(proto, "/h/hang").await;
+        assert_eq!(r.status, 504, "{proto:?}: {r:?}");
+        let line = t.line(4).await;
+        assert_eq!(line["term"], "handler_timeout", "{line}");
+        assert_eq!(line["status"], 504);
+        until("the handler dropped", || t.probe.ended() == 4).await;
+        assert_eq!(t.get(proto, "/h/ok").await.status, 200);
+        // The cap: while one request holds the slot, the next is refused.
+        let started = t.probe.started();
+        let (first, second) = tokio::join!(t.get(proto, "/h/wait"), async {
+            until("the slot taken", || t.probe.started() == started + 1).await;
+            let r = t.get(proto, "/h/ok").await;
+            t.probe.release.add_permits(1);
+            r
+        });
+        assert_eq!(first.status, 200, "{proto:?}: {first:?}");
+        assert_eq!(second.status, 503, "{proto:?}: {second:?}");
+        let line = t.line(6).await;
+        assert_eq!(line["term"], "handler_limit", "{line}");
+        assert_eq!(line["status"], 503);
+        assert_eq!(t.probe.started(), started + 1, "a refused request ran");
+        // Unaffected: the upstream path takes no slot.
+        assert_eq!(t.get(proto, "/other").await.status, 200);
+    }
+}
+
+/// Regression: a handler keeps running (and keeps its slot) after an HTTP/1 client left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departed_http1_client_cancels_its_handler() {
+    let mut opts = Opts::new(Proto::H1);
+    opts.max_in_flight = 1;
+    opts.time_limit = Duration::from_secs(60);
+    let t = start(opts).await;
+    let mut c = TcpStream::connect(t.addr).await.unwrap();
+    c.write_all(get("/h/hang").as_bytes()).await.unwrap();
+    until("the handler", || t.probe.started() == 1).await;
+    drop(c);
+    until("the handler cancelled", || t.probe.ended() == 1).await;
+    let line = t.line(1).await;
+    assert_eq!(line["outcome"], "handler", "{line}");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    assert!(line["status"].is_null(), "{line}");
+    assert_eq!(t.get(Proto::H1, "/h/ok").await.status, 200);
+}
+
+/// Regression: a handler keeps running after its HTTP/2 stream was reset or its
+/// connection closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_http2_stream_cancels_its_handler() {
+    let mut opts = Opts::new(Proto::H2);
+    opts.max_in_flight = 1;
+    opts.time_limit = Duration::from_secs(60);
+    let t = start(opts).await;
+    let (sr, _conn) = t.h2().await;
+    let request = || {
+        http::Request::get("https://a.test/h/hang")
+            .body(())
+            .unwrap()
+    };
+    let mut ready = sr.clone().ready().await.unwrap();
+    let (response, mut stream) = ready.send_request(request(), true).unwrap();
+    until("the handler", || t.probe.started() == 1).await;
+    stream.send_reset(h2::Reason::CANCEL);
+    drop(response);
+    until("the handler cancelled", || t.probe.ended() == 1).await;
+    let line = t.line(1).await;
+    assert_eq!(line["outcome"], "handler", "{line}");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    assert_eq!(line["handler"], "echo", "{line}");
+    // The connection goes on, and the slot is free.
+    assert_eq!(h2_send(sr.clone(), "GET", "/h/ok", &[]).await.status, 200);
+    // The whole connection goes.
+    let (sr, conn) = t.h2().await;
+    let mut ready = sr.ready().await.unwrap();
+    let (response, _stream) = ready.send_request(request(), true).unwrap();
+    until("the handler", || t.probe.started() == 3).await;
+    conn.abort();
+    drop(response);
+    until("the handler cancelled", || t.probe.ended() == 3).await;
+}
+
+/// Regression: a drain cuts a handler request that would finish in time, or a drain whose
+/// cap passes leaves the handler running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handlers_take_part_in_drain() {
+    for proto in PROTOS {
+        for finishes in [true, false] {
+            let mut opts = Opts::new(proto);
+            opts.time_limit = Duration::from_secs(60);
+            let t = start(opts).await;
+            let cap = if finishes {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(200)
+            };
+            let client = async {
+                match proto {
+                    Proto::H1 => {
+                        let mut c = Reader::new(TcpStream::connect(t.addr).await.unwrap());
+                        c.stream.write_all(get("/h/wait").as_bytes()).await.unwrap();
+                        let r = read_response(&mut c, false).await;
+                        r.map(|r| (r.status, r.header("connection")))
+                    }
+                    Proto::H2 => {
+                        let (sr, _conn) = t.h2().await;
+                        let mut ready = sr.ready().await.unwrap();
+                        let request = http::Request::get("https://a.test/h/wait")
+                            .body(())
+                            .unwrap();
+                        let (response, _stream) = ready.send_request(request, true).unwrap();
+                        let r = tokio::time::timeout(WAIT, response).await.unwrap();
+                        r.ok()
+                            .map(|r| (r.status().as_u16(), Some("close".to_owned())))
+                    }
+                }
+            };
+            let drain = async {
+                until("the handler", || t.probe.started() == 1).await;
+                let reload = t.reload.clone();
+                let drain = tokio::spawn(async move { reload.graceful_drain(cap).await });
+                if finishes {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    assert!(!drain.is_finished(), "{proto:?}: the drain did not wait");
+                    t.probe.release.add_permits(1);
+                }
+                tokio::time::timeout(WAIT, drain).await.unwrap().unwrap();
+            };
+            let (answer, ()) = tokio::join!(client, drain);
+            if finishes {
+                assert_eq!(answer, Some((200, Some("close".to_owned()))), "{proto:?}");
+            } else {
+                assert_eq!(answer, None, "{proto:?}");
+            }
+            until("the handler gone", || t.probe.ended() == 1).await;
+        }
+    }
+}
+
+/// Regression: handler answers and anvil's handler errors escape the stick tables' error
+/// accounting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_answers_count_in_stick_tables() {
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = "[stick_tables.t]\nkey = \"src_ip\"\nsize = 10\nexpire = \"1m\"\n\
+                    store = [\"http_req_rate(60s)\", \"http_err_rate(60s)\"]"
+            .into();
+        opts.extra = "[[listeners.rules]]\nthen = [{ track = \"t\" }]".into();
+        let t = start(opts).await;
+        for path in ["/h/ok", "/h/404", "/h/panic"] {
+            t.get(proto, path).await;
+        }
+        t.line(3).await;
+        let key = anvil_stick::Key::from(vec![127, 0, 0, 1]);
+        let read = |counter| t.reload.stick_read_for_tests("t", &key, counter);
+        assert_eq!(read(anvil_stick::Counter::ReqRate), 3, "{proto:?}");
+        // The 404 and the 500.
+        assert_eq!(read(anvil_stick::Counter::ErrRate), 2, "{proto:?}");
+    }
+}
+
+/// Regression: reload cannot add, change or remove a handler; a request in flight is moved
+/// to the new snapshot's handler; or a config naming a handler the new registry lacks is
+/// accepted (a runtime 500). `reload-map` is covered beside it in `runtime.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_rebuilds_the_registry_per_snapshot() {
+    let t = start(Opts::new(Proto::H1)).await;
+    let proto = Proto::H1;
+    assert_eq!(t.get(proto, "/h/ok").await.body, "echo one");
+    let mut held = Reader::new(TcpStream::connect(t.addr).await.unwrap());
+    held.stream
+        .write_all(get("/h/wait").as_bytes())
+        .await
+        .unwrap();
+    until("the held handler", || t.probe.started() == 2).await;
+
+    // Changed, and a second one added.
+    t.probe.register(&[("echo", "two"), ("other", "three")]);
+    t.rewrite(|c| {
+        c.replace(
+            "[[sites.app.rules]]",
+            "[[sites.app.rules]]\nmatch = { path = \"/new\" }\n\
+             then = [{ handler = \"other\" }]\n[[sites.app.rules]]",
+        )
+    })
+    .await;
+    t.reload.reload().await.unwrap();
+    assert_eq!(t.get(proto, "/h/ok").await.body, "echo two");
+    assert_eq!(t.get(proto, "/new").await.body, "echo three");
+    t.probe.release.add_permits(1);
+    let r = read_response(&mut held, false).await.unwrap();
+    assert_eq!(
+        r.body, b"echo one",
+        "the old snapshot keeps its own handler"
+    );
+
+    // Removed while the config still names it: refused, the running config stays.
+    t.probe.register(&[("echo", "four")]);
+    let errors = t.reload.reload().await.unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("unknown handler \"other\"")),
+        "{errors:?}"
+    );
+    assert_eq!(t.get(proto, "/new").await.body, "echo three");
+
+    // Removed along with the rule that named it.
+    t.rewrite(|c| c.replace("{ handler = \"other\" }", "{ deny = 410 }"))
+        .await;
+    t.reload.reload().await.unwrap();
+    assert_eq!(t.get(proto, "/new").await.status, 410);
+    assert_eq!(t.get(proto, "/h/ok").await.body, "echo four");
+}
+
+/// Regression: a reload of the production server accepts a handler it does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_the_built_in_handlers_refuses_an_unknown_one() {
+    let up = upstream(|_| ok("upstream")).await;
+    let anvil = common::start(&common::config(up.addr, "5s", "", "")).await;
+    let text = std::fs::read_to_string(&anvil.config_path).unwrap();
+    let rule = "[[listeners.rules]]\nthen = [{ handler = \"echo\" }]\n";
+    std::fs::write(&anvil.config_path, format!("{text}{rule}")).unwrap();
+    let errors = anvil.reload.reload().await.unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("unknown handler \"echo\"")),
+        "{errors:?}"
+    );
+    let r = anvil.roundtrip(&get("/")).await;
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"upstream"[..]));
+}
+
+/// Regression: a policy compiled against other handler names than the registry holds
+/// starts, and its requests fail at run time.
+#[tokio::test]
+async fn startup_refuses_a_policy_naming_an_unregistered_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    let up: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    std::fs::write(&path, config(up, "", Proto::H1, "", "")).unwrap();
+    let loaded = anvil_config::load(&path).unwrap();
+    let names = ["echo".to_owned()].into();
+    let policy = Policy::compile_with_handlers(&loaded, &names).unwrap();
+    let Err(error) = ReloadHandle::new(&loaded, policy, None) else {
+        panic!("started without the handler");
+    };
+    assert!(error.contains("\"echo\""), "{error}");
+}
+
+/// Regression: a payment-gated handler route runs the handler without a payment, answers
+/// without settling, sends the answer after a failed settle, settles a failure, lets the
+/// handler forge the receipt or see the payment authorization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
+    for proto in PROTOS {
+        let ca = Ca::new();
+        let fake = pay::fake(&ca).await;
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[x402]\npay_to = \"{}\"\nfacilitator = \"{}\"",
+            pay::PAY_TO,
+            fake.url
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { bot = true }\nthen = [{ x402 = {} }]".into();
+        let t = start_files(opts, Some(ca.roots()), &[]).await;
+        let bot = ("user-agent", pay::BOT);
+        let r = t.send(proto, "GET", "/h/ok", &[bot]).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(t.probe.started(), 0, "{proto:?}: ran unpaid");
+        assert!(!r.body.contains("echo"));
+        let required: Value = {
+            use base64::Engine as _;
+            let raw = r.header("payment-required").unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw)
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let signature = pay::signature(&required);
+        let paid = [bot, ("payment-signature", signature.as_str())];
+        let r = t.send(proto, "GET", "/h/ok", &paid).await;
+        assert_eq!((r.status, r.body.as_str()), (200, "echo one"), "{proto:?}");
+        assert_ne!(r.header("payment-response"), Some("forged"), "{r:?}");
+        assert!(r.header("payment-response").is_some(), "{r:?}");
+        assert_eq!(fake.settles(), 1);
+        assert!(
+            t.probe.seen()[0].headers.get("payment-signature").is_none(),
+            "the handler saw the payment authorization"
+        );
+        let line = t.line(2).await;
+        assert_eq!(line["x402"], "paid", "{line}");
+        assert_eq!(line["outcome"], "handler", "{line}");
+        // A failure is not charged, and keeps no forged receipt.
+        for (path, status) in [("/h/404", 404), ("/h/panic", 500)] {
+            let r = t.send(proto, "GET", path, &paid).await;
+            assert_eq!(r.status, status, "{proto:?} {path}: {r:?}");
+            assert!(r.header("payment-response").is_none(), "{r:?}");
+        }
+        assert_eq!(fake.settles(), 1);
+        // A refused settle withholds the answer.
+        fake.script(vec![pay::valid()], vec![pay::settle_refused("nope")]);
+        let r = t.send(proto, "GET", "/h/ok", &paid).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.body.contains("echo"), "{r:?}");
+        let line = t.line(5).await;
+        assert_eq!(line["x402"], "settle_failed", "{line}");
+    }
+}

@@ -981,6 +981,8 @@ pub enum Action {
     Tarpit(TarpitAction),
     /// Marks the request as payment-gated; routing still picks the outcome.
     X402(X402Action),
+    /// Answer with the named built-in handler (terminal).
+    Handler(String),
 }
 
 /// Defaults: status 429, delay 10s.

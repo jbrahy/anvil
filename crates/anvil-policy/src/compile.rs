@@ -16,7 +16,7 @@ use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::{HeaderName, HeaderValue, StatusCode};
 use ipnet::{IpNet, Ipv4Net};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -429,6 +429,9 @@ struct Compiler<'a> {
     x402_declared: bool,
     /// The `[x402]` section, when present and valid.
     x402: Option<CompiledX402>,
+    /// The handler names a `handler` action may use, and those it did.
+    known_handlers: &'a BTreeSet<String>,
+    used_handlers: BTreeSet<String>,
 }
 
 impl Compiler<'_> {
@@ -985,6 +988,17 @@ impl Compiler<'_> {
                 |c| (200..=599).contains(&c),
                 "200 to 599",
             )?),
+            Action::Handler(name) => {
+                if !self.known_handlers.contains(name) {
+                    self.err(
+                        ctx,
+                        format!("unknown handler {name:?}: it is not built in or not configured"),
+                    );
+                    return None;
+                }
+                self.used_handlers.insert(name.clone());
+                CompiledAction::Handler(name.clone())
+            }
         })
     }
 
@@ -1218,6 +1232,7 @@ fn is_terminal(a: &Action) -> bool {
             | Action::Respond { .. }
             | Action::Deny(_)
             | Action::Tarpit(_)
+            | Action::Handler(_)
     )
 }
 
@@ -1247,8 +1262,18 @@ fn valid_server(s: &str) -> bool {
 }
 
 impl Policy {
-    /// Compile a loaded config. Reports every problem it finds, not just the first.
+    /// Compile a loaded config with no handler registered: a `handler` action is an
+    /// error. Reports every problem it finds, not just the first.
     pub fn compile(loaded: &LoadedConfig) -> Result<Policy, Vec<Diagnostic>> {
+        Policy::compile_with_handlers(loaded, &BTreeSet::new())
+    }
+
+    /// `compile`, where a `handler` action may name one of `handlers`: the names the
+    /// runtime will register for this config.
+    pub fn compile_with_handlers(
+        loaded: &LoadedConfig,
+        handlers: &BTreeSet<String>,
+    ) -> Result<Policy, Vec<Diagnostic>> {
         let cfg = &loaded.config;
         let (data, mut data_errors) = compile_data_all(cfg, &loaded.data);
         for d in &mut data_errors {
@@ -1263,6 +1288,8 @@ impl Policy {
             errors: data_errors,
             x402_declared: cfg.x402.is_some(),
             x402: None,
+            known_handlers: handlers,
+            used_handlers: BTreeSet::new(),
         };
         if let Some(x) = &cfg.x402 {
             c.x402 = c.x402_section(x);
@@ -1346,6 +1373,7 @@ impl Policy {
             return Err(c.errors);
         }
         let x402 = c.x402;
+        let used_handlers = c.used_handlers;
         let summary = Summary {
             listeners: cfg.listeners.len(),
             sites: cfg.sites.len(),
@@ -1393,6 +1421,7 @@ impl Policy {
             upstreams: cfg.upstreams.clone(),
             x402,
             acme: cfg.acme.clone(),
+            handlers: used_handlers,
         })
     }
 }

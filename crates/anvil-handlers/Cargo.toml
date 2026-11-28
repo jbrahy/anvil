@@ -1,0 +1,19 @@
+[package]
+name = "anvil-handlers"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anvil-config = { version = "0.1.0", path = "../anvil-config" }
+anvil-message = { version = "0.1.0", path = "../anvil-message" }
+bytes = "1.12.2"
+http = "1.5.0"
+tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }

@@ -11,6 +11,7 @@ mod core;
 mod dispatch;
 mod drain;
 mod h2;
+mod handlers;
 mod payment;
 mod runtime;
 mod server;
@@ -24,6 +25,7 @@ pub use acme_challenges::AcmeChallenges;
 pub use admin::{
     AdminRequest, AdminResponse, DEFAULT_ADMIN_SOCKET, admin_listen, admin_send, parse_admin_args,
 };
+pub use handlers::{HandlerSetup, compile_policy};
 pub use runtime::{ListenerChange, ReloadHandle, ReloadOutcome, reload_on};
 pub use server::{
     Http01, ListenerSpec, Listeners, Prepared, prepare, run, run_with, serve, spawn_conn,

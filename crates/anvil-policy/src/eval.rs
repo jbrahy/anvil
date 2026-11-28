@@ -55,6 +55,10 @@ pub enum Outcome {
         status: StatusCode,
         delay: std::time::Duration,
     },
+    /// The runtime's handler of this name answers; nothing goes upstream.
+    Handler {
+        name: String,
+    },
 }
 
 impl fmt::Display for Outcome {
@@ -69,6 +73,7 @@ impl fmt::Display for Outcome {
             Outcome::Tarpit { status, delay } => {
                 write!(f, "tarpit {} {}s", status.as_u16(), delay.as_secs())
             }
+            Outcome::Handler { name } => write!(f, "handler {name}"),
         }
     }
 }
@@ -133,6 +138,7 @@ pub(crate) enum CompiledAction {
         delay: std::time::Duration,
     },
     X402(Payment),
+    Handler(String),
 }
 
 #[derive(Debug)]
@@ -171,6 +177,8 @@ pub struct Policy {
     pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
     pub(crate) x402: Option<crate::compile::CompiledX402>,
     pub(crate) acme: Option<anvil_config::schema::Acme>,
+    /// The handler names its rules use.
+    pub(crate) handlers: std::collections::BTreeSet<String>,
     pub(crate) maps: Vec<crate::admin::DataFile>,
     pub(crate) lists: Vec<crate::admin::DataFile>,
     pub(crate) digest: String,
@@ -249,6 +257,11 @@ impl Policy {
         self.listeners
             .get(name)
             .map_or_else(Default::default, |l| l.upgrade_idle)
+    }
+
+    /// The handler names the rules use: the runtime must have a handler for each.
+    pub fn handler_names(&self) -> &std::collections::BTreeSet<String> {
+        &self.handlers
     }
 
     /// The compiled `[stick_tables]`.
@@ -351,7 +364,9 @@ impl Policy {
                 }
             },
         };
-        if !matches!(outcome, Outcome::Proxy { .. }) {
+        // A handler stands where the upstream would: its answer gets every response op.
+        // anvil's other answers get only the `always` ones.
+        if !matches!(outcome, Outcome::Proxy { .. } | Outcome::Handler { .. }) {
             response_ops.retain(|op| matches!(op, ResponseOp::Set { always: true, .. }));
         }
         if let Some(t) = w.trace.as_deref_mut() {
@@ -548,6 +563,11 @@ impl Policy {
                 }
                 CompiledAction::Deny(status) => {
                     return RuleResult::Done(Terminal::Outcome(Outcome::Deny { status: *status }));
+                }
+                CompiledAction::Handler(name) => {
+                    return RuleResult::Done(Terminal::Outcome(Outcome::Handler {
+                        name: name.clone(),
+                    }));
                 }
                 // `site` in a site rule and `proxy` in a listener rule are not
                 // allowed; the full validation pass rejects them.

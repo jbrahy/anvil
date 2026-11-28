@@ -51,6 +51,7 @@ fn decided(outcome: &Outcome) -> OutcomeKind {
         Outcome::Redirect { .. } => OutcomeKind::Redirect,
         Outcome::Respond { .. } => OutcomeKind::Respond,
         Outcome::Deny { .. } | Outcome::Tarpit { .. } => OutcomeKind::Deny,
+        Outcome::Handler { .. } => OutcomeKind::Handler,
     }
 }
 

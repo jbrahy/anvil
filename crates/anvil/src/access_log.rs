@@ -327,6 +327,8 @@ pub(crate) enum OutcomeKind {
     Tarpit,
     /// A 101 from the upstream, then the tunnel: logged when the tunnel ends.
     Upgrade,
+    /// A `handler` action's answer (`handler` names it).
+    Handler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -342,6 +344,10 @@ pub(crate) enum Term {
     UpstreamTimeout,
     UpstreamAbort,
     NoServer,
+    /// Too many handler requests were in flight: 503.
+    HandlerLimit,
+    /// The handler passed its time limit: 504.
+    HandlerTimeout,
 }
 
 /// What the x402 payment gate did with a request (null in the log when it was not gated).
@@ -401,6 +407,9 @@ pub(crate) struct Entry<'a> {
     /// `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null
     /// otherwise. Names only: never a key.
     pub limited: Option<String>,
+    /// The name of the handler the request was given to; absent on every other line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler: Option<&'a str>,
     /// The three keys of an `upgrade` line (absent on every other): the bytes delivered
     /// each way through the tunnel, and how long it ran. Counts only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,6 +441,7 @@ impl<'a> Entry<'a> {
             x402: None,
             payer: None,
             limited: None,
+            handler: None,
             bytes_client_to_upstream: None,
             bytes_upstream_to_client: None,
             tunnel_ms: None,

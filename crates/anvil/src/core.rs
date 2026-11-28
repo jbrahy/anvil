@@ -2,9 +2,11 @@
 //! names an HTTP/1 connection type; the drivers (`dispatch` today) own the wire.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
+use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
 use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
 use anvil_h1::{BoxError, ConnLimits};
+use anvil_handlers::{Failure, HandlerRequest, Runner};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
@@ -36,6 +38,8 @@ pub(crate) struct Shared {
     pub tables: LiveTables,
     /// The tarpit's cap and shutdown release.
     pub tarpit: Arc<crate::tarpit::Tarpit>,
+    /// The handlers' in-flight cap and time limit, kept across reloads.
+    pub handlers: Arc<Runner>,
     /// Counts the connections, and cuts them when a drain's cap passes.
     pub drain: Arc<crate::drain::Drain>,
 }
@@ -261,6 +265,7 @@ pub(crate) fn local_parts(
         Outcome::Deny { status } => (*status, Bytes::new(), OutcomeKind::Deny),
         Outcome::Tarpit { status, .. } => (*status, Bytes::new(), OutcomeKind::Tarpit),
         Outcome::Proxy { .. } => unreachable!("proxy outcomes are sent upstream"),
+        Outcome::Handler { .. } => unreachable!("handler outcomes go to `handler_parts`"),
     };
     // A limit's 429 says when to come back: only a 429 reached through a `rate` match.
     if status == StatusCode::TOO_MANY_REQUESTS
@@ -284,6 +289,74 @@ pub(crate) fn local_parts(
         headers,
         body,
         outcome,
+    })
+}
+
+/// Calls the handler `name` of the request's snapshot and prepares its answer, with the
+/// decision's response ops. `Err` is the status and log term of anvil's own error: 503
+/// over the in-flight cap, 504 past the time limit, 500 for a panic or an answer anvil
+/// cannot write. Dropping the future cancels the handler.
+pub(crate) async fn handler_parts(
+    runner: &Runner,
+    rt: &Runtime,
+    name: &str,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> Result<LocalParts, (StatusCode, Term)> {
+    // Startup and reload refuse a policy naming a handler its registry lacks.
+    let Some(handler) = rt.handlers.get(name) else {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, Term::Internal));
+    };
+    let mut headers = facts.headers.clone();
+    // As for an upstream: on a gated request only anvil sees the payment authorization,
+    // and only anvil writes the payment answers.
+    if decision.payment.is_some() {
+        headers.remove(PAYMENT_SIGNATURE);
+    }
+    let request = HandlerRequest::new(
+        facts.method.clone(),
+        facts.path.decoded().to_owned(),
+        headers,
+        decision.client_ip,
+    );
+    let response = runner
+        .run(handler, request, rt.handlers.client().clone())
+        .await
+        .map_err(|failure| match failure {
+            Failure::Busy => (StatusCode::SERVICE_UNAVAILABLE, Term::HandlerLimit),
+            Failure::Timeout => {
+                tracing::warn!(handler = name, "handler passed its time limit");
+                (StatusCode::GATEWAY_TIMEOUT, Term::HandlerTimeout)
+            }
+            Failure::Panic | Failure::BadResponse => {
+                tracing::warn!(handler = name, ?failure, "handler failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, Term::Internal)
+            }
+        })?;
+    let (parts, body) = response.into_parts();
+    let status = parts.status;
+    let mut headers = parts.headers;
+    if decision.payment.is_some() {
+        strip_upstream(&mut headers);
+    }
+    headers.entry(DATE).or_insert_with(date);
+    apply_response_ops(
+        &mut headers,
+        &decision.response_ops,
+        facts,
+        decision.client_ip,
+    );
+    // RFC 9110: no content on a 204.
+    let body = if status == StatusCode::NO_CONTENT {
+        Bytes::new()
+    } else {
+        body
+    };
+    Ok(LocalParts {
+        status,
+        headers,
+        body,
+        outcome: OutcomeKind::Handler,
     })
 }
 
@@ -342,9 +415,16 @@ pub(crate) fn log_entry<'a>(
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
     entry.limited = crate::stick::limited_label(decision);
-    if let Outcome::Proxy { upstream, .. } = &decision.outcome {
-        entry.outcome = OutcomeKind::Proxy;
-        entry.upstream = Some(upstream);
+    match &decision.outcome {
+        Outcome::Proxy { upstream, .. } => {
+            entry.outcome = OutcomeKind::Proxy;
+            entry.upstream = Some(upstream);
+        }
+        Outcome::Handler { name } => {
+            entry.outcome = OutcomeKind::Handler;
+            entry.handler = Some(name);
+        }
+        _ => {}
     }
     entry
 }
@@ -424,7 +504,7 @@ impl<'a> UpstreamReq<'a> {
         // A payment authorization is a bearer instrument: on a gated request only anvil may
         // submit it, so the upstream (and its logs) never sees it.
         if decision.payment.is_some() {
-            headers.remove(crate::payment::PAYMENT_SIGNATURE);
+            headers.remove(PAYMENT_SIGNATURE);
         }
         let target = match &valid.query {
             Some(q) => format!("{}?{q}", valid.path.raw()),

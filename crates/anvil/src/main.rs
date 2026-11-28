@@ -113,7 +113,7 @@ fn compile(config: &Path) -> Result<Policy, ExitCode> {
 
 fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
     anvil_config::load(config)
-        .and_then(|loaded| Policy::compile(&loaded).map(|policy| (loaded, policy)))
+        .and_then(|loaded| anvil::compile_policy(&loaded).map(|policy| (loaded, policy)))
         .map_err(|diagnostics| {
             for d in diagnostics {
                 eprintln!("{d}");

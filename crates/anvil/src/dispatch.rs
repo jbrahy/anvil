@@ -4,7 +4,7 @@ use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
     ConnGroup, ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
-    host_covered, local_parts, log_entry, proxy_term, send_upstream, tarpit_delay,
+    handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -265,6 +265,9 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             )
             .await
         }
+        Outcome::Handler { name } => {
+            After::Answered(handled(shared, &rt, req, name, &mut entry).await)
+        }
         _ => After::Answered(local(&rt, req, &mut entry).await),
     };
     let close = match after {
@@ -462,6 +465,53 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             fail(entry, Term::Internal);
             return error_response(conn, status, decision, facts, entry).await;
         }
+    };
+    if let Some(v) = paid {
+        let (settled, x402, payer) = payment::settle_local(rt, v, parts, decision, facts).await;
+        note_settled(entry, x402, payer);
+        parts = settled;
+    }
+    // A body the client may still send is never read: close after answering.
+    let close = force_close || !head.keep_alive || unread_body(head);
+    send_parts(conn, head, parts, close, entry).await
+}
+
+/// A `handler` outcome: the handler answers, watched for the client going away, and the
+/// answer is then framed (and a payment settled) like any local one. Returns true when
+/// the connection must close.
+async fn handled<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    shared: &Shared,
+    rt: &Runtime,
+    req: Req<'_, '_, IO>,
+    name: &str,
+    entry: &mut Entry<'_>,
+) -> bool {
+    let Req {
+        conn,
+        head,
+        facts,
+        decision,
+        paid,
+        force_close,
+    } = req;
+    let answer = tokio::select! {
+        biased;
+        answer = handler_parts(&shared.handlers, rt, name, decision, facts) => Some(answer),
+        // Dropping the call cancels the handler. What a client still here sends meanwhile
+        // is kept for its next request.
+        () = conn.peer_closed() => None,
+    };
+    let mut parts = match answer {
+        None => {
+            // Nothing is written: no status, the client left.
+            entry.term = Term::ClientAbort;
+            return true;
+        }
+        Some(Err((status, term))) => {
+            fail(entry, term);
+            return error_response(conn, status, decision, facts, entry).await;
+        }
+        Some(Ok(parts)) => parts,
     };
     if let Some(v) = paid {
         let (settled, x402, payer) = payment::settle_local(rt, v, parts, decision, facts).await;

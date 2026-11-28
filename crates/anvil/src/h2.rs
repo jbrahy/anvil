@@ -6,8 +6,8 @@
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
-    LocalParts, Shared, UpstreamReq, decide, error_parts, host_covered, local_parts, send_upstream,
-    tarpit_delay,
+    LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
+    send_upstream, tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -253,6 +253,8 @@ struct StreamLog {
     payer: Option<String>,
     /// `"<table>.<counter>"` of the limit that answered; never a key.
     limited: Option<String>,
+    /// The handler the stream was given to.
+    handler: Option<String>,
     /// Error accounting owed once the status is known.
     applied: Applied,
     /// A response was handed to hyper.
@@ -284,6 +286,7 @@ impl StreamLog {
             x402: None,
             payer: None,
             limited: None,
+            handler: None,
             applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
@@ -309,8 +312,9 @@ impl StreamLog {
 impl Drop for StreamLog {
     fn drop(&mut self) {
         if !self.responded && self.term == Term::Ok {
-            // A tarpit the client left keeps its outcome; only the term says it was cut.
-            if self.outcome == OutcomeKind::Tarpit {
+            // A tarpit or a handler the client left keeps its outcome; only the term says it
+            // was cut.
+            if matches!(self.outcome, OutcomeKind::Tarpit | OutcomeKind::Handler) {
                 self.term = Term::ClientAbort;
             } else {
                 self.fail(Term::ClientAbort);
@@ -331,6 +335,7 @@ impl Drop for StreamLog {
         entry.x402 = self.x402;
         entry.payer = self.payer.take();
         entry.limited = self.limited.take();
+        entry.handler = self.handler.as_deref();
         self.log.record(entry, self.start);
     }
 }
@@ -408,9 +413,16 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     log.applied = applied;
     log.limited = crate::stick::limited_label(&decision);
     log.client_ip = decision.client_ip;
-    if let Outcome::Proxy { upstream, .. } = &decision.outcome {
-        log.outcome = OutcomeKind::Proxy;
-        log.upstream = Some(upstream.clone());
+    match &decision.outcome {
+        Outcome::Proxy { upstream, .. } => {
+            log.outcome = OutcomeKind::Proxy;
+            log.upstream = Some(upstream.clone());
+        }
+        Outcome::Handler { name } => {
+            log.outcome = OutcomeKind::Handler;
+            log.handler = Some(name.clone());
+        }
+        _ => {}
     }
     // The payment gate, before anything is sent upstream.
     let paid = match payment::gate(&rt, &decision, &facts, "https", &valid.host_header).await {
@@ -451,6 +463,27 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 paid: paid.as_ref(),
             };
             proxy(&ctx.shared, &rt, req, body, log).await
+        }
+        // A reset stream or a closed connection makes hyper drop this future, which
+        // cancels the handler.
+        Outcome::Handler { name } => {
+            match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts).await {
+                Ok(mut p) => {
+                    if let Some(v) = &paid {
+                        let (settled, x402, payer) =
+                            payment::settle_local(&rt, v, p, &decision, &facts).await;
+                        log.settled(x402, payer);
+                        p = settled;
+                    }
+                    log.outcome = p.outcome;
+                    Ok(local(p, &method, log, limit))
+                }
+                Err((status, term)) => {
+                    log.fail(term);
+                    let parts = error_parts(status, Some(&decision), Some(&facts));
+                    Ok(local(parts, &method, log, limit))
+                }
+            }
         }
         _ => match local_parts(&decision, &facts) {
             Ok(mut p) => {

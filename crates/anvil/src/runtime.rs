@@ -4,9 +4,11 @@
 //! file. Every request loads the snapshot once and uses only it to the end.
 
 use crate::drain::{Drain, note};
+use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
+use anvil_handlers::{Builder, HandlerRegistry, Runner};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
 use anvil_proxy::{Resolve, Upstreams};
 use anvil_tls::{CertStore, SniResolver};
@@ -32,6 +34,8 @@ pub(crate) const DNS_STARTUP_WAIT: Duration = Duration::from_secs(5);
 /// One config snapshot. Dropping the last reference stops its upstreams' health checks.
 pub struct Runtime {
     pub(crate) policy: Policy,
+    /// This snapshot's handlers: every name the policy uses is registered.
+    pub(crate) handlers: Arc<HandlerRegistry>,
     /// Shared with a snapshot that `reload-map` builds from this one, so its health state
     /// and connection pools carry over.
     pub(crate) upstreams: Arc<Upstreams>,
@@ -53,6 +57,7 @@ impl Runtime {
     /// hosts with `dns_ttl`; later snapshots keep it.
     fn new(
         policy: Policy,
+        handlers: HandlerRegistry,
         previous: Option<&Upstreams>,
         resolver: Option<Arc<dyn Resolve>>,
         roots: Option<&RootCertStore>,
@@ -78,6 +83,7 @@ impl Runtime {
             .collect();
         Ok(Runtime {
             policy,
+            handlers: Arc::new(handlers),
             upstreams,
             body_gap,
             facilitator,
@@ -422,6 +428,10 @@ struct Inner {
     tables: crate::stick::LiveTables,
     /// The tarpit's cap and shutdown release, built once at startup.
     tarpit: Arc<crate::tarpit::Tarpit>,
+    /// Builds each snapshot's handler registry from its config.
+    handler_build: Builder,
+    /// The handlers' in-flight cap and time limit, shared by every snapshot.
+    handler_runner: Arc<Runner>,
     /// The process drain: whether it began, and the connections it waits for.
     drain: Arc<Drain>,
     /// The clock every table counts with.
@@ -522,7 +532,14 @@ impl ReloadHandle {
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, None, None)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            None,
+            None,
+            HandlerSetup::default(),
+        )
     }
 
     /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
@@ -534,7 +551,8 @@ impl ReloadHandle {
         resolver: Option<Arc<SniResolver>>,
         roots: RootCertStore,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, Some(roots), None)
+        let handlers = HandlerSetup::default();
+        ReloadHandle::build(loaded, policy, resolver, Some(roots), None, handlers)
     }
 
     /// Like `new`, but hosts with `dns_ttl` are looked up through `dns`, at startup and
@@ -546,7 +564,21 @@ impl ReloadHandle {
         resolver: Option<Arc<SniResolver>>,
         dns: Arc<dyn Resolve>,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, None, Some(dns))
+        let handlers = HandlerSetup::default();
+        ReloadHandle::build(loaded, policy, resolver, None, Some(dns), handlers)
+    }
+
+    /// Like `new`, but with `handlers` in place of the built-in ones, their cap and time
+    /// limit (tests register their own), and `facilitator_roots` when set.
+    #[doc(hidden)]
+    pub fn with_handlers(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        facilitator_roots: Option<RootCertStore>,
+        handlers: HandlerSetup,
+    ) -> Result<ReloadHandle, String> {
+        ReloadHandle::build(loaded, policy, resolver, facilitator_roots, None, handlers)
     }
 
     fn build(
@@ -555,7 +587,19 @@ impl ReloadHandle {
         resolver: Option<Arc<SniResolver>>,
         facilitator_roots: Option<RootCertStore>,
         dns: Option<Arc<dyn Resolve>>,
+        handlers: HandlerSetup,
     ) -> Result<ReloadHandle, String> {
+        let registry = (handlers.build)(&loaded.config).map_err(|e| format!("handlers: {e}"))?;
+        // A policy compiled against other names must not start: its requests would fail.
+        if let Some(name) = policy
+            .handler_names()
+            .iter()
+            .find(|n| registry.get(n).is_none())
+        {
+            return Err(format!(
+                "the policy uses handler {name:?}, which is not registered"
+            ));
+        }
         let limits = policy.limits().clone();
         let max_tarpit = limits.max_tarpit;
         let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
@@ -563,6 +607,7 @@ impl ReloadHandle {
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
         let runtime = Runtime::new(
             policy,
+            registry,
             None,
             dns,
             facilitator_roots.as_ref(),
@@ -588,6 +633,8 @@ impl ReloadHandle {
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
                 tables: Arc::new(ArcSwap::from_pointee(tables)),
                 tarpit: Arc::new(crate::tarpit::Tarpit::new(max_tarpit)),
+                handler_build: handlers.build,
+                handler_runner: Arc::new(Runner::new(handlers.max_in_flight, handlers.time_limit)),
                 drain: Drain::new(),
                 clock,
                 resolver,
@@ -617,6 +664,10 @@ impl ReloadHandle {
 
     pub(crate) fn tarpit(&self) -> Arc<crate::tarpit::Tarpit> {
         self.inner.tarpit.clone()
+    }
+
+    pub(crate) fn handler_runner(&self) -> Arc<Runner> {
+        self.inner.handler_runner.clone()
     }
 
     pub(crate) fn drain(&self) -> Arc<Drain> {
@@ -900,6 +951,8 @@ impl ReloadHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // The running handlers stay, so the policy is compiled against their names.
+        let handlers = self.inner.runtime.load().handlers.names();
         let (next, policy, entries) = tokio::task::spawn_blocking(move || {
             let text = |d: Vec<anvil_config::Diagnostic>| {
                 MapError::Failed(d.iter().map(ToString::to_string).collect())
@@ -920,7 +973,7 @@ impl ReloadHandle {
                 DataKind::List => &mut next.data.lists,
             };
             files.insert(name.clone(), file);
-            let policy = Policy::compile(&next).map_err(text)?;
+            let policy = Policy::compile_with_handlers(&next, &handlers).map_err(text)?;
             let compiled = match kind {
                 DataKind::Map => policy.map_files(),
                 DataKind::List => policy.list_files(),
@@ -938,6 +991,7 @@ impl ReloadHandle {
         let old = self.inner.runtime.load_full();
         let runtime = Runtime {
             policy,
+            handlers: old.handlers.clone(),
             upstreams: old.upstreams.clone(),
             body_gap: old.body_gap.clone(),
             facilitator: old.facilitator.clone(),
@@ -1076,11 +1130,12 @@ impl ReloadHandle {
         // clients' trust roots. The new runtime (and its health checks) exists only once
         // nothing failed.
         let (next, runtime) = tokio::task::spawn_blocking(move || {
-            let (next, policy) = inner.prepare()?;
+            let (next, policy, handlers) = inner.prepare()?;
             // The running one cannot change meanwhile: this holds the reload lock.
             let running = inner.runtime.load_full();
             let runtime = Runtime::new(
                 policy,
+                handlers,
                 Some(&running.upstreams),
                 None,
                 inner.facilitator_roots.as_ref(),
@@ -1234,7 +1289,7 @@ struct Next {
 
 impl Inner {
     /// Every fallible step of a reload, collecting all errors.
-    fn prepare(&self) -> Result<(Next, Policy), Vec<String>> {
+    fn prepare(&self) -> Result<(Next, Policy, HandlerRegistry), Vec<String>> {
         let text = |d: Vec<anvil_config::Diagnostic>| -> Vec<String> {
             d.iter().map(ToString::to_string).collect()
         };
@@ -1289,7 +1344,7 @@ impl Inner {
             }
             None => None,
         };
-        let policy = Policy::compile(&loaded).map_err(text);
+        let compiled = compile_with(&loaded, &self.handler_build).map_err(text);
         // Loaded for the TLS listeners; with none left, the running store stays as it is.
         let store = match &self.resolver {
             Some(_) if has_tls => match loaded.config.cert_store() {
@@ -1300,7 +1355,10 @@ impl Inner {
                 Some((dir, default_cert)) => match load_certs(
                     &dir,
                     default_cert,
-                    &policy.as_ref().map(planned_dirs).unwrap_or_default(),
+                    &compiled
+                        .as_ref()
+                        .map(|(p, _)| planned_dirs(p))
+                        .unwrap_or_default(),
                 ) {
                     Ok((store, skipped)) => {
                         for e in skipped {
@@ -1317,8 +1375,8 @@ impl Inner {
             },
             _ => None,
         };
-        let policy = match policy {
-            Ok(p) => p,
+        let (policy, handlers) = match compiled {
+            Ok(c) => c,
             Err(mut e) => {
                 errors.append(&mut e);
                 return Err(errors);
@@ -1333,7 +1391,7 @@ impl Inner {
                 listeners,
                 diagnostics,
             };
-            Ok((next, policy))
+            Ok((next, policy, handlers))
         } else {
             Err(errors)
         }
@@ -1664,6 +1722,52 @@ then = [{ site = "a" }]
             handle.reload_map(DataKind::List, "hosts".into()).await,
             Err(MapError::Unknown)
         ));
+    }
+
+    /// Regression caught: `reload-map` compiles without the running handler names (and
+    /// refuses a config the server runs) or builds a new registry.
+    #[tokio::test]
+    async fn reload_map_keeps_the_handlers() {
+        struct Never;
+        impl anvil_handlers::Handler for Never {
+            fn handle<'a>(
+                &'a self,
+                _: &'a anvil_handlers::HandlerRequest,
+                _: &'a anvil_handlers::GuardedClient,
+            ) -> anvil_handlers::HandlerFuture<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anvil.toml");
+        let map = tmp.path().join("hosts.map");
+        std::fs::write(&map, "a.test s\n").unwrap();
+        std::fs::write(
+            &path,
+            "[maps.hosts]\nfile = \"hosts.map\"\n[sites.s]\n[[listeners]]\nname = \"l\"\n\
+             bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nmatch = { path = \"/h\" }\n\
+             then = [{ handler = \"never\" }]\n[[listeners.rules]]\n\
+             then = [{ site = { from_map = \"hosts\" } }]\n",
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let build: Builder = Arc::new(|_| {
+            let mut registry = HandlerRegistry::new();
+            registry.register("never", Arc::new(Never))?;
+            Ok(registry)
+        });
+        let (policy, _) = compile_with(&loaded, &build).unwrap();
+        let setup = HandlerSetup {
+            build,
+            ..HandlerSetup::default()
+        };
+        let handle = ReloadHandle::with_handlers(&loaded, policy, None, None, setup).unwrap();
+        let before = handle.runtime().load_full();
+        std::fs::write(&map, "a.test s\nb.test s\n").unwrap();
+        let reloaded = handle.reload_map(DataKind::Map, "hosts".into()).await;
+        assert!(matches!(reloaded, Ok(2)));
+        let after = handle.runtime().load_full();
+        assert!(Arc::ptr_eq(&before.handlers, &after.handlers));
     }
 
     /// Regression caught: a planned default certificate whose directory is empty (or a link

@@ -45,6 +45,36 @@ fn validate_prints_exact_summary_line() {
         .stdout("ok: 1 listeners, 5 sites, 5 upstreams, 2 maps (4 entries), 3 lists (6 entries)\n");
 }
 
+/// Regression: `validate`, `explain` or `run` accepts a `handler` action naming a
+/// handler this build does not register, which would only fail when a request came.
+#[test]
+fn an_unregistered_handler_is_refused_by_validate_explain_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners.rules]]\nthen = [{ handler = \"echo\" }]\n",
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let explain = ["--listener", "web", "--host", "a.test", "--path", "/"];
+    for (command, rest) in [
+        ("validate", &[][..]),
+        ("explain", &explain[..]),
+        ("run", &[][..]),
+    ] {
+        anvil()
+            .args([command, path])
+            .args(rest)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicates::str::contains("unknown handler \"echo\""));
+    }
+}
+
 #[test]
 fn ai_crawler_goes_to_x402() {
     let out = explain(&[

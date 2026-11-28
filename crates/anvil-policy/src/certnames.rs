@@ -74,7 +74,8 @@ fn serves(actions: &[CompiledAction]) -> bool {
             | CompiledAction::SiteFromMap(_)
             | CompiledAction::Proxy(_)
             | CompiledAction::Redirect(..)
-            | CompiledAction::Respond(..) => Some(true),
+            | CompiledAction::Respond(..)
+            | CompiledAction::Handler(_) => Some(true),
             CompiledAction::Deny(_) | CompiledAction::Tarpit { .. } => Some(false),
             CompiledAction::SetHeader(..)
             | CompiledAction::DelHeader(_)

@@ -104,6 +104,7 @@ pub(crate) fn start_serving(
         limits: conn_limits,
         tables: reload.tables(),
         tarpit: reload.tarpit(),
+        handlers: reload.handler_runner(),
         drain: reload.drain(),
     });
     // Set by `prepare`; a caller that built its own listeners gives them by example.

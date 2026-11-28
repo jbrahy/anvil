@@ -310,6 +310,27 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         }
     }
 
+    /// Completes when the client has gone, like `peer_gone`, but keeps what it sends
+    /// meanwhile for the next request. Once `max_header_bytes` are kept it reads no more
+    /// and never completes. Cancel-safe.
+    pub async fn peer_closed(&mut self) {
+        if self.peer_eof {
+            return;
+        }
+        let mut chunk = [0u8; 1024];
+        while self.buf.len() < self.limits.head.max_header_bytes {
+            match self.io.read(&mut chunk).await {
+                Ok(0) => {
+                    self.peer_eof = true;
+                    return;
+                }
+                Err(_) => return,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Ends the connection so a response already written is not lost. Unread client bytes
     /// make the kernel answer our close with a reset, which can destroy the response in
     /// flight. So the write side is half-closed first (`shutdown`: a TCP FIN, or a TLS

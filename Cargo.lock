@@ -68,6 +68,7 @@ dependencies = [
  "anvil-acme",
  "anvil-config",
  "anvil-h1",
+ "anvil-handlers",
  "anvil-message",
  "anvil-policy",
  "anvil-proxy",
@@ -162,6 +163,17 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
+ "tokio",
+]
+
+[[package]]
+name = "anvil-handlers"
+version = "0.1.0"
+dependencies = [
+ "anvil-config",
+ "anvil-message",
+ "bytes",
+ "http",
  "tokio",
 ]
 
