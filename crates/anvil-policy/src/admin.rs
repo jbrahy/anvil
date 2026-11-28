@@ -93,6 +93,14 @@ pub(crate) fn digest(loaded: &LoadedConfig) -> String {
     if let Some(db) = &loaded.data.asn {
         sha.0.update(&db.bytes);
     }
+    // The config's Debug leaves the click server URL out (it may carry a key): hashed here,
+    // tagged and length-prefixed so that it cannot run into the bytes around it.
+    if let Some(click) = &loaded.config.handlers.click_redirect {
+        let url = click.click_server_url.as_bytes();
+        sha.0.update(b"\nclick_server_url ");
+        sha.0.update(&(url.len() as u64).to_be_bytes());
+        sha.0.update(url);
+    }
     let hash = sha.0.finish();
     hash.as_ref().iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -117,5 +125,26 @@ mod tests {
         let whole = aws_lc_rs::digest::digest(&SHA256, text.as_bytes());
         let whole: String = whole.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(digest(&loaded), whole);
+    }
+
+    /// Regression caught: `click_server_url` is left out of the hash (the config's Debug
+    /// omits it, as it may carry a key), so two configs calling different click servers
+    /// report the same `policy_hash`.
+    #[test]
+    fn digest_covers_the_click_server_url() {
+        let loaded = |url: &str| LoadedConfig {
+            config: anvil_config::parse_str(
+                &format!(
+                    "listeners = []\n[handlers.click_redirect]\nclick_server_url = \"{url}\"\n"
+                ),
+                Path::new("t.toml"),
+            )
+            .unwrap(),
+            config_path: PathBuf::from("t.toml"),
+            data: Default::default(),
+        };
+        let a = loaded("http://10.0.0.1/click");
+        assert_ne!(digest(&a), digest(&loaded("http://10.0.0.2/click")));
+        assert_eq!(digest(&a), digest(&loaded("http://10.0.0.1/click")));
     }
 }
