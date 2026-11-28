@@ -36,6 +36,12 @@ pub const MAX_HEADERS: usize = 64;
 pub const MAX_URL_LEN: usize = 4096;
 /// The only ports a guarded request may go to.
 pub const PORTS: [u16; 4] = [80, 443, 8080, 8443];
+/// The `Via` every guarded request carries: the received-by name a handler looks for to
+/// refuse a request that one of its own outbound requests made (a destination that points
+/// back at the edge). Fixed, so it names no deployment.
+pub const LOOP_MARK: &str = "1.1 anvil-click";
+/// The received-by part of [`LOOP_MARK`].
+pub(crate) const LOOP_BY: &str = "anvil-click";
 /// Destination lookups outstanding at most, in the whole process (every client, every
 /// reload). A system lookup that timed out keeps its thread, and its slot, until the
 /// resolver answers, so this bounds those threads.
@@ -251,8 +257,8 @@ pub(crate) fn host_key(host: &str) -> &str {
 }
 
 impl GuardedClient {
-    /// The head of `GET url`, after every check. Sends `Host`, `Connection: close`, and
-    /// `user_agent` if given: nothing else. TLS is verified unless the host is exactly one
+    /// The head of `GET url`, after every check. Sends `Host`, `Connection: close`,
+    /// `Via: 1.1 anvil-click` ([`LOOP_MARK`]) and `user_agent` if given: nothing else. TLS is verified unless the host is exactly one
     /// of `insecure`.
     pub(crate) async fn head(
         &self,
@@ -284,6 +290,7 @@ impl GuardedClient {
         if let Some(ua) = user_agent {
             headers.insert(http::header::USER_AGENT, ua.clone());
         }
+        headers.insert(http::header::VIA, HeaderValue::from_static(LOOP_MARK));
         let exchange = self
             .exchange(SocketAddr::new(ip, port), url, headers, insecure, deadline)
             .await?;

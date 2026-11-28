@@ -5,7 +5,7 @@
 mod common;
 
 use anvil::{AccessLog, HandlerSetup, ListenerSpec, ReloadHandle, serve};
-use anvil_handlers::{Builder, Handler, HandlerFuture, HandlerRegistry, HandlerRequest, Response};
+use anvil_handlers::{Builder, Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_policy::Policy;
 use bytes::Bytes;
 use common::x402::{self as pay, PROTOS, Proto};
@@ -123,8 +123,9 @@ impl Handler for Echo {
 
 fn builder(probe: &Arc<Probe>) -> Builder {
     let probe = probe.clone();
-    Arc::new(move |_| {
-        let mut registry = HandlerRegistry::new();
+    Arc::new(move |config| {
+        // The built-in handlers too, as `anvil run` registers them.
+        let mut registry = anvil_handlers::builtin(config)?;
         for (name, tag) in probe.registered.lock().unwrap().iter() {
             let echo = Echo {
                 tag: tag.clone(),
@@ -858,5 +859,51 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         assert!(!r.body.contains("echo"), "{r:?}");
         let line = t.line(5).await;
         assert_eq!(line["x402"], "settle_failed", "{line}");
+    }
+}
+
+/// Regression caught (security): the `Via` loop marker of click_redirect does not reach
+/// the handler on one protocol, or is found only when it is the whole value, so a
+/// destination that points back at the click route is followed again: the click server
+/// is called once per level of the loop. An ordinary proxy's `Via` is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn click_redirect_refuses_the_loop_marker_on_both_protocols() {
+    // A refused destination (loopback): the click ends in a 502 with no Location, and
+    // nothing but the click server is contacted.
+    let click = upstream(|_| ok(r#"{"destination_url": "http://127.0.0.1/x"}"#)).await;
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[handlers.click_redirect]\nclick_server_url = \"http://{}/click\"\n",
+            click.addr
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/A\" } }\n\
+                      then = [{ handler = \"click_redirect\" }]\n"
+            .into();
+        let s = start(opts).await;
+        let before = click.seen().len();
+        let marked: [&[(&str, &str)]; 3] = [
+            &[("via", "1.1 anvil-click")],
+            &[("via", "1.0 fred, 1.1 Anvil-Click")],
+            &[("via", "1.1 cache.example"), ("via", "1.1 ANVIL-CLICK")],
+        ];
+        for via in marked {
+            let r = s.send(proto, "GET", "/Atok1", via).await;
+            assert_eq!(r.status, 508, "{proto:?} {via:?}");
+            assert!(r.header("location").is_none());
+        }
+        assert_eq!(
+            click.seen().len(),
+            before,
+            "{proto:?}: a marked request called the click server"
+        );
+        let r = s
+            .send(proto, "GET", "/Atok1", &[("via", "1.1 varnish")])
+            .await;
+        assert_eq!(r.status, 502, "{proto:?}");
+        assert_eq!(click.seen().len(), before + 1, "{proto:?}");
+        let line = s.line(4).await;
+        assert_eq!(line["outcome"], "handler");
+        assert_eq!(line["handler"], "click_redirect");
     }
 }

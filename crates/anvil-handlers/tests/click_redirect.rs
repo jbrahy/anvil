@@ -8,10 +8,14 @@
 mod common;
 
 use anvil_handlers::Handler;
+use anvil_handlers::click_redirect::ClickRedirectHandler;
 use common::*;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 // ---------------------------------------------------------------- tests
@@ -137,9 +141,11 @@ async fn destination_url_parsed_from_json_and_302_returned() {
     assert_eq!(seen[0].target, "/landing?x=1");
     assert_eq!(seen[0].header("host"), Some("a.test"));
     assert_eq!(seen[0].header("user-agent"), Some("TestBrowser/1.0"));
+    // The loop marker, and nothing that names the deployment.
+    assert_eq!(seen[0].header("via"), Some("1.1 anvil-click"));
     let mut names = seen[0].names();
     names.sort();
-    assert_eq!(names, ["connection", "host", "user-agent"]);
+    assert_eq!(names, ["connection", "host", "user-agent", "via"]);
     // HEAD runs the handler too.
     let r = w
         .handler()
@@ -982,4 +988,161 @@ fn debug_hides_the_click_server_url() {
     let src = "listeners = []\n[handlers.click_redirect]\nclick_server_url = \"http://c.test/x?key=k3y\"\n";
     let parsed = anvil_config::parse_str(src, std::path::Path::new("t.toml")).unwrap();
     assert!(!format!("{parsed:?}").contains("k3y"));
+}
+
+/// Regression caught: a request that already went through a click_redirect (it carries
+/// the loop marker) calls the click server again, in any spelling of the marker: one of
+/// several `Via` fields, one element of a comma-joined value, another case, the protocol
+/// name written out, a comment after it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_carrying_the_loop_marker_is_refused_before_the_click_server() {
+    let w = World::new().await;
+    w.destination("http://a.test/");
+    let marked: &[&[&str]] = &[
+        &["1.1 anvil-click"],
+        &["1.0 fred, 1.1 ANVIL-Click"],
+        &["1.1 cache.example", "1.1 anvil-click"],
+        &["HTTP/1.1 anvil-click (edge)"],
+        &["1.1 proxy.example,1.1   anvil-click  "],
+    ];
+    for values in marked {
+        let mut headers = HeaderMap::new();
+        for v in *values {
+            headers.append("via", HeaderValue::from_str(v).unwrap());
+        }
+        let (logs, _guard) = Logs::capture();
+        let r = w
+            .handler()
+            .handle(&request(Method::GET, "/Atok42", headers))
+            .await;
+        assert_eq!(r.status(), StatusCode::LOOP_DETECTED, "{values:?}");
+        assert!(location(&r).is_none(), "{values:?}");
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|l| l.contains("click_redirect") && l.contains("outcome"))
+            .expect("no outcome line");
+        assert!(line.contains("reason=loop"), "{line}");
+        assert!(line.contains("outcome=failed"), "{line}");
+    }
+    assert!(
+        w.click.seen().is_empty(),
+        "a marked request called the click server"
+    );
+}
+
+/// Regression caught: the marker check refuses a request that an ordinary proxy (or a
+/// name that merely contains the marker's) put a `Via` on.
+#[tokio::test]
+async fn an_ordinary_via_is_not_a_loop() {
+    let w = World::new().await;
+    let a = Fake::start().await;
+    a.ok("/");
+    w.site("a.test", PUB1, 80, &a);
+    w.destination("http://a.test/");
+    let ordinary = [
+        "1.1 varnish",
+        "1.1 not-anvil-click",
+        "1.1 anvil-click-x",
+        "1.1 anvil-clicks, 1.0 fred",
+        "anvil-click",
+        "1.1 proxy.example (anvil-click)",
+    ];
+    for v in ordinary {
+        let mut headers = HeaderMap::new();
+        headers.insert("via", HeaderValue::from_static(v));
+        let r = w
+            .handler()
+            .handle(&request(Method::GET, "/Atok42", headers))
+            .await;
+        assert_eq!(r.status(), StatusCode::FOUND, "{v}");
+        assert_eq!(location(&r), Some("http://a.test/"), "{v}");
+    }
+    assert_eq!(w.click.seen().len(), ordinary.len());
+}
+
+/// A stand-in for the edge on loopback: every request it reads is given, with the
+/// headers it arrived with, to `handler`, and the answer is written back. After `cap`
+/// requests it answers 200 itself, so a loop the handler does not stop ends.
+async fn edge(handler: Arc<ClickRedirectHandler>, cap: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let handler = handler.clone();
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let mut lines = text.split("\r\n");
+                let line = lines.next().unwrap().to_owned();
+                let mut parts = line.split(' ');
+                let method: Method = parts.next().unwrap().parse().unwrap();
+                let path = parts.next().unwrap().split('?').next().unwrap().to_owned();
+                let mut headers = HeaderMap::new();
+                for l in lines.take_while(|l| !l.is_empty()) {
+                    if let Some((name, value)) = l.split_once(':') {
+                        headers.append(
+                            http::HeaderName::from_bytes(name.trim().as_bytes()).unwrap(),
+                            HeaderValue::from_str(value.trim()).unwrap(),
+                        );
+                    }
+                }
+                let (status, location) = if n >= cap {
+                    (200, None)
+                } else {
+                    let r = handler.handle(&request(method, &path, headers)).await;
+                    let loc = location(&r).map(str::to_owned);
+                    (r.status().as_u16(), loc)
+                };
+                let mut out = format!("HTTP/1.1 {status} X\r\n");
+                if let Some(loc) = location {
+                    out.push_str(&format!("location: {loc}\r\n"));
+                }
+                out.push_str("content-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = s.write_all(out.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, served)
+}
+
+/// Regression caught (security): a destination that points back at the click route makes
+/// the edge call itself, each level calling the click server again and holding a handler
+/// slot, until the budget ends (proved by sending no marker, and separately by skipping
+/// the check: both call the click server many times for one click).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_that_loops_back_calls_the_click_server_once() {
+    let w = World::new().await;
+    let h = Arc::new(w.handler());
+    let (addr, served) = edge(h.clone(), 20).await;
+    w.dns.answer("loop.test", &[PUB1]);
+    w.map_addr(SocketAddr::new(PUB1.parse().unwrap(), 80), addr);
+    w.destination("http://loop.test/Aloop");
+    let r = h.handle(&get("/Aloop")).await;
+    assert_eq!(
+        w.click.seen().len(),
+        1,
+        "one click, more than one click call"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "the edge was called again"
+    );
+    // The looped request was refused, so the click falls back to its destination as for
+    // any 5xx: the visitor's own next request is a new click.
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(location(&r), Some("http://loop.test/Aloop"));
+    w.secret_untouched();
 }

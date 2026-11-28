@@ -5,18 +5,22 @@
 //! - to the click server: `GET <click_server_url>` plus the query parameter `token`, with
 //!   `Host`, `Accept: application/json`, `X-Forwarded-For: <client IP>`, the client's
 //!   `User-Agent` (cleaned, at most 512 bytes) and `Connection: close`;
-//! - to every destination hop: `GET` with `Host`, the same `User-Agent` and
-//!   `Connection: close`. No cookie, authorization, forwarding header or any other client
-//!   header goes anywhere.
+//! - to every destination hop: `GET` with `Host`, the same `User-Agent`,
+//!   `Via: 1.1 anvil-click` and `Connection: close`. No cookie, authorization, forwarding
+//!   header or any other client header goes anywhere.
+//!
+//! A request whose `Via` names `anvil-click` came from a destination hop of some
+//! click_redirect, most likely this one (a destination that points back at the click
+//! route): it is refused with 508 before the click server is called.
 //!
 //! The log line carries the token, hop count, timings, the final host and the outcome:
 //! never a path, query, header value, the click server's answer or a lead's details.
 
-use crate::client::{Endpoint, GuardedClient, HopError, MAX_URL_LEN, Why, host_key};
+use crate::client::{Endpoint, GuardedClient, HopError, LOOP_BY, MAX_URL_LEN, Why, host_key};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::ClickRedirect;
 use bytes::Bytes;
-use http::header::{ACCEPT, ALLOW, LOCATION, USER_AGENT};
+use http::header::{ACCEPT, ALLOW, LOCATION, USER_AGENT, VIA};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -209,6 +213,8 @@ enum End {
     ClickStatus,
     ClickAnswer,
     Click(HopError),
+    /// The request carries the loop marker: nothing was called.
+    Loop,
 }
 
 impl End {
@@ -228,6 +234,7 @@ impl End {
                 "click_timeout"
             }
             End::Click(_) => "click_error",
+            End::Loop => "loop",
         }
     }
 }
@@ -255,9 +262,12 @@ impl ClickRedirectHandler {
         let started = Instant::now();
         let deadline = started + BUDGET;
         let user_agent = user_agent(request.headers());
-        let destination = self
-            .ask(token, request, user_agent.as_ref(), deadline)
-            .await;
+        let destination = if looped(request.headers()) {
+            Err(End::Loop)
+        } else {
+            self.ask(token, request, user_agent.as_ref(), deadline)
+                .await
+        };
         let click_ms = started.elapsed().as_millis();
         let walk = match destination {
             Ok(url) => self.walk(url, user_agent.as_ref(), deadline).await,
@@ -296,6 +306,7 @@ impl ClickRedirectHandler {
                 r.headers_mut().insert(LOCATION, value);
                 r
             }
+            None if matches!(walk.end, End::Loop) => status(StatusCode::LOOP_DETECTED),
             None => status(StatusCode::BAD_GATEWAY),
         }
     }
@@ -425,6 +436,24 @@ impl ClickRedirectHandler {
             end,
         }
     }
+}
+
+/// Whether any `Via` element's received-by is [`LOOP_BY`] (any case): every field, every
+/// comma-separated element; the protocol before it and a comment after it are ignored.
+fn looped(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(VIA)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+        .any(|element| {
+            let mut words = element
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|w| !w.is_empty());
+            let _protocol = words.next();
+            words
+                .next()
+                .is_some_and(|by| by.eq_ignore_ascii_case(LOOP_BY.as_bytes()))
+        })
 }
 
 /// A Cloudflare challenge page: Cloudflare marks every challenge response (managed, JS,
