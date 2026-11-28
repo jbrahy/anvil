@@ -130,7 +130,14 @@ impl Fake {
     }
 
     pub async fn start_with(tls: Option<Arc<rustls::ServerConfig>>, silent: bool) -> Fake {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A deep accept queue: `TcpListener::bind` listens with a backlog of 128, and on
+        // Linux a burst of a few hundred connects (the lookup bounds test) overflows it.
+        // Linux drops the SYNs it has no room for, the retry comes a second later, and
+        // the client's 1 s connect bound has passed by then (seen as ListenOverflows in
+        // /proc/net/netstat, and chains ending at 1 s in the click server's connect).
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l: TcpListener = socket.listen(4096).unwrap();
         let fake = Fake {
             addr: l.local_addr().unwrap(),
             routes: Arc::default(),
