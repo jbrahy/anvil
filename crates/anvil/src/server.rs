@@ -812,7 +812,7 @@ pub async fn run_with(loaded: &LoadedConfig, policy: Policy, from: Listeners) ->
                 notify_main_pid();
                 let wait = limits.upgrade_timeout.0;
                 drop((give_up, from));
-                let old = h.old.clone();
+                let mut old = h.old.clone();
                 tokio::spawn(async move {
                     if !(closed && h.acme_stopped(wait).await) {
                         eprintln!(
@@ -955,7 +955,7 @@ impl TakeOver {
 /// through `give_up`. Under way or unclear (its own answer, a third process's, none): it
 /// looks again.
 async fn resolve(
-    old: crate::upgrade::Old,
+    mut old: crate::upgrade::Old,
     take_over: TakeOver,
     acme_go: Option<tokio::sync::oneshot::Sender<()>>,
     give_up: tokio::sync::oneshot::Sender<io::Error>,

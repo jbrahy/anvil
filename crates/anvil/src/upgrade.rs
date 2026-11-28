@@ -459,10 +459,12 @@ pub(crate) async fn request_handoff(socket: &Path, within: Duration) -> io::Resu
         .filter(|i| !i.is_empty() && i.len() <= 64)
         .ok_or_else(|| fail("no instance id"))?;
     let old = Old {
-        pid: cred.and_then(|c| c.pid()),
+        pid: peer_pid(cred.and_then(|c| c.pid())),
         uid: peer.unwrap_or(0),
         instance,
         socket: socket.to_path_buf(),
+        going: None,
+        blind_wait: BLIND_WAIT,
     };
     if count > MAX_LISTENERS {
         return Err(fail(format!("more than {MAX_LISTENERS} listening sockets")));
@@ -565,14 +567,33 @@ pub(crate) enum OldState {
 /// gave for the handoff connection's peer, and the random instance id it sent.
 #[derive(Clone, Debug)]
 pub(crate) struct Old {
+    /// `None` when the kernel gave none (or one of 0 or below: another pid namespace).
     pid: Option<i32>,
     uid: u32,
     instance: String,
     socket: std::path::PathBuf,
+    /// Without a pid: since when it is known to be exiting (it committed, or drains).
+    going: Option<Instant>,
+    /// Without a pid: how long after `going` it is taken as gone (`BLIND_WAIT`).
+    blind_wait: Duration,
+}
+
+/// The peer pid as the kernel gave it, when it names one process: 0 (a peer in another
+/// pid namespace) and below are no pid (signal 0 to them reaches a process group, which
+/// would read as alive forever).
+fn peer_pid(pid: Option<i32>) -> Option<i32> {
+    pid.filter(|p| *p > 0)
 }
 
 /// How long one look at the old process's admin socket may take.
 const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// Without its pid, how long after an old process began to exit (it committed, or
+/// drains) it is taken as gone even if nothing shows it: once this process holds the
+/// admin socket path, nothing can. It exits within its `drain_cap` (at most 10 minutes)
+/// and its last bounded steps (`FINISH_WAIT`, the tarpit release, the ACME shutdown); its
+/// ACME is stopped by then. Waiting longer only delays ACME here.
+const BLIND_WAIT: Duration = Duration::from_secs(11 * 60);
 
 impl Old {
     /// Whether the old process may still exist. Signal 0 to its pid: no such process is
@@ -594,8 +615,34 @@ impl Old {
     }
 
     /// Where the old process stands. Only an answer carrying its instance id counts as
-    /// its own; nothing about the socket alone makes it gone while its pid lives.
-    pub(crate) async fn look(&self) -> OldState {
+    /// its own; nothing about the socket alone makes it gone while its pid lives. Without
+    /// a pid, it is also gone `BLIND_WAIT` after it was first seen exiting (committed or
+    /// draining), unless it shows it serves on without a commit.
+    pub(crate) async fn look(&mut self) -> OldState {
+        let state = self.probe().await;
+        if self.pid.is_some() {
+            return state;
+        }
+        if matches!(state, OldState::Committed | OldState::Draining) {
+            self.going.get_or_insert_with(Instant::now);
+        }
+        match self.going {
+            Some(since)
+                if state != OldState::NotCommitted && since.elapsed() >= self.blind_wait =>
+            {
+                note(format!(
+                    "anvil: the old anvil's pid is unknown; taking it as gone {}s after it \
+                     began to exit",
+                    self.blind_wait.as_secs()
+                ));
+                OldState::Gone
+            }
+            _ => state,
+        }
+    }
+
+    /// `look`, once.
+    async fn probe(&self) -> OldState {
         let alive = self.alive();
         if alive == Some(false) {
             return OldState::Gone;
@@ -638,8 +685,11 @@ impl Old {
         }
     }
 
-    /// Waits until the old process is gone.
-    pub(crate) async fn wait_gone(&self) {
+    /// Waits until the old process, which committed the handoff, is gone.
+    pub(crate) async fn wait_gone(&mut self) {
+        if self.pid.is_none() {
+            self.going.get_or_insert_with(Instant::now);
+        }
         while self.look().await != OldState::Gone {
             tokio::time::sleep(POLL).await;
         }
@@ -684,7 +734,68 @@ mod tests {
             uid,
             instance: "x".to_string(),
             socket: std::path::PathBuf::from("/nonexistent/anvil-test.sock"),
+            going: None,
+            blind_wait: BLIND_WAIT,
         }
+    }
+
+    /// An admin socket in a private directory that answers every `show-config` with
+    /// `drain` and the instance id `instance`, with no upgrade under way.
+    async fn answering(instance: &'static str, drain: &'static str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut w = Wire::new(stream);
+                let _ = w.recv(soon()).await;
+                let upgrade = if drain == "serving" {
+                    "none"
+                } else {
+                    "committed"
+                };
+                let answer = serde_json::json!({
+                    "ok": true, "upgrade": upgrade, "drain": drain, "instance": instance
+                });
+                let _ = w.send(&answer, soon()).await;
+            }
+        });
+        dir
+    }
+
+    /// M1. Regression that fails it: a peer pid of 0 or below is taken for a pid (signal 0
+    /// to it reaches a process group, so the old process reads as alive forever); or,
+    /// without a pid, the new process waits forever once the admin socket path leads to
+    /// itself after a commit (ACME never starts), or takes the old one as gone at once.
+    #[tokio::test]
+    async fn an_unknown_pid_converges() {
+        assert_eq!(peer_pid(Some(0)), None);
+        assert_eq!(peer_pid(Some(-1)), None);
+        assert_eq!(peer_pid(None), None);
+        assert_eq!(peer_pid(Some(4242)), Some(4242));
+
+        // Committed (the wire said so), then its own socket at the path: never the old one.
+        let dir = answering("me", "serving").await;
+        let mut o = old(None, euid());
+        o.socket = dir.path().join("s");
+        o.blind_wait = Duration::from_millis(600);
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), o.wait_gone())
+            .await
+            .expect("waited forever for an old process without a pid");
+        assert!(start.elapsed() >= Duration::from_millis(600));
+
+        // Seen committed on its own socket: gone only once the bound passed.
+        let dir = answering("x", "draining").await;
+        let mut o = old(None, euid());
+        o.socket = dir.path().join("s");
+        o.blind_wait = Duration::from_millis(600);
+        assert_eq!(o.look().await, OldState::Committed);
+        let start = Instant::now();
+        while o.look().await != OldState::Gone {
+            assert!(start.elapsed() < Duration::from_secs(5), "never gone");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(start.elapsed() >= Duration::from_millis(500));
     }
 
     /// N1, N5. Regression that fails it: liveness of the old process is judged by
