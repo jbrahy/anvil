@@ -665,7 +665,7 @@ The design documents describe a broader roadmap. The following are **not impleme
 - Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.
 - Handlers other than `click_redirect`.
 - Least-connections, weighted, or hash-based balancing.
-- Switching user (`[global] user`), an SELinux policy, and any sandbox outside Linux. The Linux [sandbox](docs/running.md#sandbox) is unverified on x86_64. Run Anvil as an unprivileged user.
+- Switching user (`[global] user`), an SELinux policy, and any sandbox outside Linux. Run Anvil as an unprivileged user.
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).
 - HTTP/3, raw TCP proxying, and PROXY protocol support.
 

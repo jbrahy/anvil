@@ -1243,16 +1243,19 @@ How paths are granted:
   read only. Check the preview. Where Landlock applies, a `cert_dir` link that leads to one of
   the broad directories below (`/etc`, say) stops the start: link to the certificate files, or
   to a directory of their own.
-- **System files are granted as files. Blocker before any trial.** If one is replaced by a
-  rename while anvil runs (a DHCP client rewriting `/etc/resolv.conf`, `useradd` rewriting
-  `/etc/passwd` and `/etc/group`), anvil cannot read the new file until it restarts. This is
-  confirmed, not a guess: in a Linux probe, a `resolv.conf` replaced by a rename made lookups of
-  remote names fail with `Permission denied`. A replaced `hosts` is expected to affect lookups the
-  same way, and a replaced `passwd` or `group` the `admin_group` lookup of a reload, which would
-  then be refused (those cases not run). A
-  start that applies Landlock says so in a warning (below). A `resolv.conf` that links into
-  `/run/systemd/resolve` is not affected. Until this is resolved, do not trial the sandbox on a
-  host where these files are replaced while anvil runs, or restart anvil after each change.
+- **System files are granted as files, by decision, not oversight.** The alternative (granting
+  their parent directory, `/etc`) was rejected: for a root anvil that would also make
+  `/etc/shadow` readable. So if one of these files is replaced by a rename while anvil runs (a
+  DHCP client rewriting `/etc/resolv.conf`, `useradd` rewriting `/etc/passwd` and `/etc/group`),
+  anvil cannot read the new file until it restarts. This is confirmed, not a guess: in a Linux
+  probe, a `resolv.conf` replaced by a rename made lookups of remote names fail with `Permission
+  denied`. A replaced `hosts` is expected to affect lookups the same way, and a replaced `passwd`
+  or `group` the `admin_group` lookup of a reload, which would then be refused (those cases not
+  run). A start that applies Landlock says so in a warning (below). A `resolv.conf` that links
+  into `/run/systemd/resolve` is not affected. Restart anvil after any of these files is replaced
+  by a rename, or on a host where that happens often, run `anvil reload` on a timer that follows
+  it. If a config needs a system path beyond what is listed here, grant that path itself through
+  `extra_read` rather than a directory above it.
 - Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files against the
   config's directory, the others against the working directory.
 - Nothing grants executing a program. The config has no document roots or log files today: the
@@ -1319,7 +1322,7 @@ WARN anvil::sandbox: sandbox: seccomp skipped: not Linux
 | `Landlock applied (...)` | The counts of the envelope now enforced. |
 | `Landlock applied in part: ...` | An older kernel: the named things are not restricted. Ports need ABI 4 (Linux 6.7), Unix socket connects ABI 9. |
 | `seccomp applied (N system calls allowed for ARCH with LIBC; ...)` | The system call filter is on. |
-| `seccomp applied but unverified: ...` | x86_64: this list has never run on a real x86_64 kernel, yet it is applied and kills anvil on any call outside it. Do not run on x86_64 before a real-kernel run, or set `mode = "off"` there. |
+| `seccomp applied but unverified: ...` | Only printed on an architecture without a real-kernel run behind it (none, as of 2026-11-29: aarch64 and x86_64, glibc and musl, have all run the Linux suite). It is applied and kills anvil on any call outside it; do not run on an unverified architecture, or set `mode = "off"` there. |
 | `system files such as /etc/resolv.conf ... are granted as single files ...` | Landlock applied: see [the envelope](#the-envelope). A replaced system file needs a restart. |
 | `... skipped: <why>` | That protection is **not** active. |
 | `a reload that needs a path or a port outside the envelope ... is refused` | The [reload limits](#what-a-reload-can-no-longer-do) apply (`a path` alone below ABI 4). |
@@ -1399,14 +1402,13 @@ the failing path or port with the envelope `validate -v` prints; add the path to
 
 ### Limits
 
-- **x86_64 is unverified. Blocker before any trial.** No x86_64 kernel has run the seccomp
-  filter, with glibc or musl, and Landlock confinement has not been exercised on x86_64 either.
-  The unverified filter is still applied by default (`enforce` and `best-effort`), and a call
-  missing from it kills anvil. Do not run anvil on x86_64 before anvil's Linux tests have passed
-  on a real x86_64 kernel, or set `mode = "off"` there. Tested: aarch64, Linux 7.2, glibc 2.41
-  and musl.
+- **x86_64 is verified. Not a blocker.** The seccomp filter and Landlock confinement have both
+  run anvil's Linux test suite on a real x86_64 kernel (AlmaLinux 9.8, 5.14.0-687.17.1.el9_8,
+  `testhost`, 2026-11-29), with glibc and with a musl cross-build matching the edge's static
+  artifact. Tested: aarch64, Linux 7.2, glibc 2.41 and musl; x86_64, Linux 5.14, glibc and musl.
 - **System files replaced by a rename** stop being readable until a restart (see
-  [the envelope](#the-envelope)). Blocker before any trial.
+  [the envelope](#the-envelope)). This is the accepted trade-off against granting `/etc` itself,
+  which would make `/etc/shadow` readable to a root anvil; not a blocker before a trial.
 - **Root** keeps root's file ownership (see above).
 - **Name service modules** other than `files` and `dns` (systemd, myhostname, sss, ldap) have not
   run confined. They may need a path, a socket or a system call the sandbox denies. The warm-up

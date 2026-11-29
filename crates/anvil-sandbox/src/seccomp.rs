@@ -213,19 +213,11 @@ pub(crate) mod linux {
     /// kernel (the musl build in an Alpine container, see the Task 4 fix report).
     #[cfg(target_arch = "aarch64")]
     const UNVERIFIED: Option<&str> = None;
-    /// x86_64 (glibc or musl): derived from the aarch64 evidence and the C library's x86_64
-    /// sources, and checked by evaluating the compiled program, but no x86_64 kernel has run
-    /// it: the emulator available (Rosetta) refuses seccomp.
-    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
-    const UNVERIFIED: Option<&str> = Some(
-        "the x86_64 musl allowlist has not been run under a real x86_64 kernel: a call it \
-         lacks kills the process (SIGSYS, audit type 1326 names the call)",
-    );
-    #[cfg(all(target_arch = "x86_64", not(target_env = "musl")))]
-    const UNVERIFIED: Option<&str> = Some(
-        "the x86_64 allowlist has not been run under a real x86_64 kernel: a call it lacks \
-         kills the process (SIGSYS, audit type 1326 names the call)",
-    );
+    /// x86_64, glibc and musl: run by the full suite on a real kernel (AlmaLinux 9.8,
+    /// 5.14.0-687.17.1.el9_8, `testhost`, 2026-11-29; musl cross-built with musl.cc's
+    /// x86_64-linux-musl-cross, matching the edge's static artifact).
+    #[cfg(target_arch = "x86_64")]
+    const UNVERIFIED: Option<&str> = None;
 
     /// Calls allowed only with the arguments shown, on both architectures. `Dword` compares
     /// the low 32 bits, which is what the kernel reads for each of these arguments (int,
