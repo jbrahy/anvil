@@ -291,7 +291,10 @@ pub(crate) async fn settle(
             s
         }
         Err(e) => {
-            // `Busy` made no call. Any other error may have settled on chain: kept.
+            // `Busy` made no call. Any other error may have settled on chain: kept. That
+            // includes a `Bad` from a local failure before any I/O (building the request or
+            // its auth header): nothing was sent then, but keeping the entry errs safe, since
+            // the cost is only that the payer signs a new authorization.
             if e == FacError::Busy {
                 paid.claim.release();
             }
