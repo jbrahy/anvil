@@ -1,22 +1,22 @@
 [package]
 name = "anvil"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 
 [dependencies]
-anvil-acme = { version = "0.1.0", path = "../anvil-acme" }
-anvil-config = { version = "0.1.0", path = "../anvil-config" }
-anvil-h1 = { version = "0.1.0", path = "../anvil-h1" }
-anvil-handlers = { version = "0.1.0", path = "../anvil-handlers" }
-anvil-message = { version = "0.1.0", path = "../anvil-message" }
-anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
-anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
-anvil-sandbox = { version = "0.1.0", path = "../anvil-sandbox" }
-anvil-stick = { version = "0.1.0", path = "../anvil-stick" }
-anvil-tls = { version = "0.1.0", path = "../anvil-tls" }
-anvil-x402 = { version = "0.1.0", path = "../anvil-x402" }
+anvil-acme = { path = "../anvil-acme" }
+anvil-config = { path = "../anvil-config" }
+anvil-h1 = { path = "../anvil-h1" }
+anvil-handlers = { path = "../anvil-handlers" }
+anvil-message = { path = "../anvil-message" }
+anvil-policy = { path = "../anvil-policy" }
+anvil-proxy = { path = "../anvil-proxy" }
+anvil-sandbox = { path = "../anvil-sandbox" }
+anvil-stick = { path = "../anvil-stick" }
+anvil-tls = { path = "../anvil-tls" }
+anvil-x402 = { path = "../anvil-x402" }
 arc-swap = "1.9.5"
 bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive"] }

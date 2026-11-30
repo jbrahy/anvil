@@ -1,6 +1,6 @@
 [package]
 name = "anvil-handlers"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -15,9 +15,9 @@ workspace = true
 test-seam = ["anvil-proxy/test-seam"]
 
 [dependencies]
-anvil-config = { version = "0.1.0", path = "../anvil-config" }
-anvil-message = { version = "0.1.0", path = "../anvil-message" }
-anvil-proxy = { version = "0.1.0", path = "../anvil-proxy" }
+anvil-config = { path = "../anvil-config" }
+anvil-message = { path = "../anvil-message" }
+anvil-proxy = { path = "../anvil-proxy" }
 bytes = "1.12.2"
 http = "1.5.0"
 http-body-util = "0.1.5"

@@ -1,12 +1,12 @@
 [package]
 name = "anvil-h1"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 
 [dependencies]
-anvil-message = { version = "0.1.0", path = "../anvil-message" }
+anvil-message = { path = "../anvil-message" }
 bytes = "1.12.2"
 http = "1.5.0"
 http-body = "1.1.0"

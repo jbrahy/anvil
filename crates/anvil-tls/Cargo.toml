@@ -1,12 +1,12 @@
 [package]
 name = "anvil-tls"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 
 [dependencies]
-anvil-policy = { version = "0.1.0", path = "../anvil-policy" }
+anvil-policy = { path = "../anvil-policy" }
 arc-swap = "1.9.5"
 rustls = "0.23.46"
 thiserror = "2.0.21"
