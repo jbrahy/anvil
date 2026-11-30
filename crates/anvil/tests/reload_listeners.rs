@@ -719,6 +719,44 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     );
 }
 
+/// Regression caught: `anvil reload` prints a certificate directory that failed to load
+/// on stdout among the routine lines, so an operator (or a script reading stderr) misses
+/// it. The reload applied, so it exits 0, with each `error:` line on stderr; the
+/// warning for a stray file stays on stdout.
+#[test]
+fn anvil_reload_cli_puts_certificate_errors_on_stderr() {
+    let port = free_port();
+    let certs_dir = tempfile::tempdir().unwrap();
+    let certs = certs_dir.path().join("certs");
+    common::Ca::new().write_leaf(&certs, "a", &["a.test"]);
+    let tls = format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n",
+        certs.display()
+    );
+    let listener = respond("a", port, "a").replace(
+        &format!("bind = [\"127.0.0.1:{port}\"]"),
+        &format!("bind = [\"127.0.0.1:{port}\"]\ntls = \"auto\""),
+    );
+    let anvil = Anvil::start_unguarded(&tls, &listener, 1);
+    let socket = anvil.socket.to_str().unwrap().to_string();
+    std::fs::create_dir(certs.join("broken")).unwrap();
+    std::fs::write(certs.join("README"), "x").unwrap();
+    let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("reloaded"), "{stdout}");
+    assert!(
+        stderr.contains("error: certificate directory") && stderr.contains("/broken"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("error:"), "{stdout}");
+    assert!(
+        stdout.contains("warning: certificate directory") && stdout.contains("/README"),
+        "{stdout}"
+    );
+}
+
 /// Regression that fails it: an admin client that disconnects right after sending
 /// `reload` cancels the reload part way (the reload runs in the connection's future, and
 /// that future is dropped once the client is seen to have gone).

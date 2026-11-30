@@ -1137,8 +1137,9 @@ neither does a SIGHUP reload (it reports on stderr).
 `kill -HUP <pid>`, `anvil reload [--socket <path>]` and `anvil admin reload` run the same
 reload; [Reloading (SIGHUP)](#reloading-sighup) says what it swaps and refuses. The difference
 is who hears the result. `anvil reload` prints `reloaded`, each warning and each listener
-change, and exits 0; or it prints `reload failed, keeping the running config` and each reason
-on stderr and exits 1. Reloads run one at a time. One sent
+change on stdout, and each `error:` line (a certificate directory that failed to load; the
+reload still applied) on stderr, and exits 0; or it prints `reload failed, keeping the
+running config` and each reason on stderr and exits 1. Reloads run one at a time. One sent
 during an upgrade handoff waits for it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
 
 **Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest

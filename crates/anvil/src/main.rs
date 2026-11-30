@@ -256,8 +256,9 @@ fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// `anvil reload`: `reloaded`, each warning and listener change on stdout; or `reload
-/// failed` and each reason on stderr.
+/// `anvil reload`: `reloaded`, each warning and listener change on stdout, and each error
+/// of a reload that applied (a certificate directory that failed to load) on stderr, exit
+/// 0; or `reload failed` and each reason on stderr, exit 1.
 fn reload(socket: Option<PathBuf>) -> ExitCode {
     let socket = socket.unwrap_or_else(|| anvil::DEFAULT_ADMIN_SOCKET.into());
     let request = anvil::AdminRequest {
@@ -296,7 +297,11 @@ fn reload(socket: Option<PathBuf>) -> ExitCode {
     };
     println!("reloaded");
     for d in &outcome.diagnostics {
-        println!("{d}");
+        if d.starts_with("error: ") {
+            eprintln!("{d}");
+        } else {
+            println!("{d}");
+        }
     }
     for c in &outcome.listener_changes {
         match c {
