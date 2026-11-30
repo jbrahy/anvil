@@ -68,6 +68,8 @@ fn path_attack_cases() {
         ("/a/../b", DotSegment),
         ("/./a", DotSegment),
         ("/a%2fb", EncodedSlash),
+        ("/a%3Bb", EncodedSemicolon),
+        ("/a%3bb", EncodedSemicolon),
         ("/a%5Cb", EncodedBackslash),
         ("/a\\b", Backslash),
         ("/%00", Nul),
@@ -122,11 +124,16 @@ fn semicolon_dot_segments_rejected() {
         "/a/..;/b",
         "/a/.;/b",
         "/a/..;x=1/b",
-        "/a/.%3b/b",
-        "/a/..%3B/b",
         "/..;",
     ] {
         assert_eq!(NormalizedPath::parse(p), Err(PathError::DotSegment), "{p}");
+    }
+    for p in ["/a/.%3b/b", "/a/..%3B/b"] {
+        assert_eq!(
+            NormalizedPath::parse(p),
+            Err(PathError::EncodedSemicolon),
+            "{p}"
+        );
     }
     for p in ["/a/b;c/d", "/a;b/", "/a/...;/b", "/a/.x;/b"] {
         assert!(NormalizedPath::parse(p).is_ok(), "{p}");
@@ -196,6 +203,34 @@ proptest! {
         }
     }
 
+    /// The stripped view is what Tomcat, Spring and Jetty route: they cut each segment
+    /// of the raw path at its first `;`, then percent-decode. That only equals cutting
+    /// after decoding because an encoded `;` is refused.
+    #[test]
+    fn unparamed_is_what_a_java_router_sees(
+        s in prop::collection::vec(
+            prop_oneof![
+                Just("a"), Just("b"), Just(";"), Just("x=1"), Just("/"), Just("."),
+                Just("%3B"), Just("%3b"), Just("%41"), Just("%25"),
+            ],
+            0..12,
+        )
+        .prop_map(|t| format!("/{}", t.concat()))
+    ) {
+        if let Ok(p) = NormalizedPath::parse(&s) {
+            let cut = s
+                .split('/')
+                .map(|seg| seg.split(';').next().unwrap_or(seg))
+                .collect::<Vec<_>>()
+                .join("/");
+            let mut want = percent_decode(&cut);
+            while want.contains("//") {
+                want = want.replace("//", "/");
+            }
+            prop_assert_eq!(p.unparamed().unwrap_or(p.decoded()), want.as_str());
+        }
+    }
+
     #[test]
     fn host_parse_is_idempotent(
         s in prop_oneof![any::<String>(), "[a-zA-Z0-9._:\\[\\]-]{0,40}"]
@@ -250,9 +285,6 @@ fn unparamed_drops_each_segments_params_after_normalization() {
         ("//a;x//;y//b", "/a;x/;y/b", Some("/a/b")),
         ("/;x", "/;x", Some("/")),
         ("/a;x/", "/a;x/", Some("/a/")),
-        // `%3B` decodes to `;` and counts as one.
-        ("/a%3bx/b", "/a;x/b", Some("/a/b")),
-        ("/a%3B/b", "/a;/b", Some("/a/b")),
         ("/a/b", "/a/b", None),
         ("/a%20b", "/a b", None),
     ] {
@@ -264,4 +296,46 @@ fn unparamed_drops_each_segments_params_after_normalization() {
         assert_eq!(views[0], decoded, "{raw}");
         assert_eq!(views.get(1).copied(), unparamed, "{raw}");
     }
+}
+
+/// Percent-decodes once; the input already parsed, so every escape is valid.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// Regression: mixing a raw `;` with `%3B` read as a public path to anvil and as a
+/// private one to Tomcat. Tomcat cuts `/admin;a/public%3Bx/secret` at the raw `;` only,
+/// so it routes `/admin/public;x/secret`, while cutting after decoding gave
+/// `/admin/public/secret`. An encoded `;` is refused, in either case.
+#[test]
+fn encoded_semicolon_is_refused() {
+    for p in [
+        "/admin;a/public%3Bx/secret",
+        "/admin/public%3bx/secret",
+        "/a%3B",
+        "/%3b",
+        "/a%3Bb%2F",
+    ] {
+        assert_eq!(
+            NormalizedPath::parse(p),
+            Err(PathError::EncodedSemicolon),
+            "{p}"
+        );
+    }
+    // `%253B` is a literal `%3B` once decoded, not a `;`.
+    let p = NormalizedPath::parse("/a%253Bb").unwrap();
+    assert_eq!(p.decoded(), "/a%3Bb");
+    assert_eq!(p.unparamed(), None);
 }

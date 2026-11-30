@@ -656,7 +656,6 @@ fn path_matchers_read_one_view_per_evaluation() {
         "/manager;x/html",
         "/manager;/html",
         "/manager;x;y/html",
-        "/manager%3bx/html",
     ] {
         let r = Req::new("GET", p);
         let u = r.path.unparamed().unwrap();

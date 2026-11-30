@@ -19,6 +19,10 @@ pub enum PathError {
     EncodedSlash,
     #[error("path contains an encoded backslash")]
     EncodedBackslash,
+    /// `%3B`: Tomcat, Spring and Jetty keep it in the segment name, while a `;` cut
+    /// after decoding would drop it, so the two could route the path differently.
+    #[error("path contains an encoded semicolon")]
+    EncodedSemicolon,
     #[error("path contains a backslash")]
     Backslash,
     #[error("path contains an encoded NUL")]
@@ -53,6 +57,7 @@ impl NormalizedPath {
                     let b = hi << 4 | lo;
                     match b {
                         b'/' => return Err(PathError::EncodedSlash),
+                        b';' => return Err(PathError::EncodedSemicolon),
                         b'\\' => return Err(PathError::EncodedBackslash),
                         0 => return Err(PathError::Nul),
                         b if is_control(b) => return Err(PathError::ControlChar),
@@ -102,10 +107,9 @@ impl NormalizedPath {
     }
 
     /// `decoded` with the `;` parameters of every segment removed and runs of `/`
-    /// collapsed again, as Tomcat and Spring route it: `/a;x/b;y` is `/a/b`. `None`
-    /// when `decoded` has no `;`. A `%3B` in the request counts as `;`, since it is
-    /// one in `decoded`; Tomcat would keep it in the segment name, so such a request
-    /// can be refused as ambiguous where the backend would see no parameter.
+    /// collapsed again, as Tomcat, Spring and Jetty route it: `/a;x/b;y` is `/a/b`.
+    /// `None` when `decoded` has no `;`. Those servers cut the raw segments before
+    /// decoding; since a `%3B` is refused, cutting after decoding gives the same path.
     pub fn unparamed(&self) -> Option<&str> {
         self.unparamed.as_deref()
     }
