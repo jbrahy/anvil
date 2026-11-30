@@ -74,10 +74,11 @@ impl CertStore {
     /// from `previous` (the store loaded before, same name, same certificate), reported with
     /// `kept` set, so its names do not fall to the default certificate while it is broken
     /// (a certbot rotation half done, a key left group-readable). A directory with no
-    /// previous entry is skipped as in `load`. A directory that is gone, or that holds
-    /// neither `privkey.pem` nor `fullchain.pem` (a link counts as there, even one that
-    /// leads nowhere), is dropped: removing a directory or both files is how a certificate
-    /// stops being served. The `default` failing stays fatal, as in `load`: the caller
+    /// previous entry is skipped as in `load`. A directory that is gone, or where following
+    /// links finds neither `privkey.pem` nor `fullchain.pem` (both not found), is dropped:
+    /// removing a directory or both files (or the files their links lead to) is how a
+    /// certificate stops being served. Any other error on either file (a directory anvil may
+    /// not search, an I/O error) keeps the previous entry. The `default` failing stays fatal, as in `load`: the caller
     /// keeps everything it serves (a failed reload), which drops nothing.
     pub fn load_keeping(
         dir: &Path,
@@ -171,12 +172,20 @@ fn load_listed(
     Ok((CertStore { entries, default }, errors))
 }
 
-/// Whether the directory at `path` still has a `privkey.pem` or a `fullchain.pem` entry
-/// (not followed: a link that leads nowhere counts).
+/// Whether the directory at `path` may still hold its `privkey.pem` or `fullchain.pem`:
+/// false only when following links finds neither (not found, or `path` not a directory).
+/// Any other error (permission denied, an I/O error, a stale handle) counts as there, so a
+/// directory anvil cannot read for a while keeps its certificate rather than being dropped.
 fn holds_a_pair_file(path: &Path) -> bool {
-    [PRIVKEY, FULLCHAIN]
+    let gone = |e: io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    ![PRIVKEY, FULLCHAIN]
         .iter()
-        .any(|f| std::fs::symlink_metadata(path.join(f)).is_ok())
+        .all(|f| std::fs::metadata(path.join(f)).is_err_and(gone))
 }
 
 /// How many times `load_dir` resolves a directory whose files vanished while it opened them.

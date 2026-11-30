@@ -10,9 +10,9 @@ certificates in the config's `[tls] cert_dir`, one directory per certificate hol
 of at most 1 MiB; a FIFO or a device is refused, not read. At startup a directory that fails to
 load, such as a stray `.DS_Store`, is a warning on stderr and is skipped (its names get the
 default certificate); the `default_cert` failing to load stops startup. On a reload a
-directory that fails keeps the certificate loaded from it before, unless it holds neither
-`fullchain.pem` nor `privkey.pem` (see [Reloading (SIGHUP)](#reloading-sighup)). To stop
-serving a certificate, remove its directory (or both files) and reload. On TLS the TLS
+directory that fails keeps the certificate loaded from it before, unless neither
+`fullchain.pem` nor `privkey.pem` is found in it (see [Reloading (SIGHUP)](#reloading-sighup)).
+To stop serving a certificate, remove its directory (or both files) and reload. On TLS the TLS
 handshake must finish within `header_timeout`, and every request's Host must be a name the
 connection's certificate covers (exact, or one label
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
@@ -940,11 +940,15 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   its names get the default certificate, and it is reported the same way without the
   `keeping` part.
 - **Removing a certificate stops serving it.** A directory that is removed is dropped, and
-  so is one that holds neither `fullchain.pem` nor `privkey.pem` any more (a link counts as
-  there, even one that leads nowhere); the second is reported as an error without the
-  `keeping` part. So to stop serving a certificate (a leaked key, say), remove its
-  directory, or both files, and reload: its names get the default certificate. Removing or
-  breaking only one of the two files keeps the old certificate served, as above.
+  so is one where, following links, neither `fullchain.pem` nor `privkey.pem` is found any
+  more (both missing, or both links leading nowhere, as after shredding the archive files a
+  certbot directory links to); the second is reported as an error without the `keeping`
+  part. So to stop serving a certificate (a leaked key, say), remove its directory, or both
+  files, and reload: its names get the default certificate. Removing or breaking only one
+  of the two files keeps the old certificate served, as above. Only "not found" drops a
+  directory: one anvil cannot read (a directory reset to mode 700 under another owner,
+  permission denied, an I/O error) keeps its certificate, so a package upgrade that tightens
+  `/etc/letsencrypt/live` does not drop every certificate at the next reload.
 - **Stray entries are warnings.** A file in `cert_dir` (a README) or an entry whose name
   starts with a dot (`.DS_Store`) is not a certificate: it is logged at warn level and
   listed as `warning: ...`, as at startup.

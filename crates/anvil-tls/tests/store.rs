@@ -529,15 +529,16 @@ fn outcome(store: &CertStore, errs: &[anvil_tls::LoadError]) -> (Vec<String>, Ve
 }
 
 /// R9. Regression caught: deleting a directory's key and chain (to stop serving a leaked
-/// key) keeps the old key served on every reload, forever, while a restart drops it. A
-/// directory where neither file is there any more is dropped like a removed directory
-/// (and reported); one where only one of them is missing, or a link to one leads nowhere
-/// (a certbot rotation half done), keeps its certificate.
+/// key) keeps the old key served on every reload, forever, while a restart drops it; so
+/// does shredding the archive files the links of a certbot directory lead to. A directory
+/// where neither file is there any more (following links) is dropped like a removed
+/// directory (and reported); one where only one of them is missing or leads nowhere (a
+/// certbot rotation half done) keeps its certificate.
 #[cfg(unix)]
 #[test]
 fn a_directory_with_neither_file_is_dropped_on_reload() {
     let t = tempfile::tempdir().unwrap();
-    for d in ["both", "nokey", "nochain", "dangling"] {
+    for d in ["both", "nokey", "nochain", "dangling", "rotating"] {
         write_cert(t.path(), d, &[&format!("{d}.example")]);
     }
     let (first, errs) = CertStore::load(t.path(), None).unwrap();
@@ -553,17 +554,86 @@ fn a_directory_with_neither_file_is_dropped_on_reload() {
     std::fs::remove_file(dangling.join("fullchain.pem")).unwrap();
     std::fs::remove_file(dangling.join("privkey.pem")).unwrap();
     std::os::unix::fs::symlink("../../archive/privkey9.pem", dangling.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../archive/fullchain9.pem",
+        dangling.join("fullchain.pem"),
+    )
+    .unwrap();
+    let rotating = t.path().join("rotating");
+    std::fs::remove_file(rotating.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink("../../archive/privkey9.pem", rotating.join("privkey.pem")).unwrap();
 
     let (store, errs) = CertStore::load_keeping(t.path(), None, &previous).unwrap();
     let (dirs, errs) = outcome(&store, &errs);
-    assert_eq!(dirs, ["dangling", "nochain", "nokey"]);
+    assert_eq!(dirs, ["nochain", "nokey", "rotating"]);
     assert_eq!(
         errs,
         [
             ("both".to_string(), false),
-            ("dangling".to_string(), true),
+            ("dangling".to_string(), false),
             ("nochain".to_string(), true),
             ("nokey".to_string(), true),
+            ("rotating".to_string(), true),
+        ]
+    );
+}
+
+/// R9. Regression caught: a loaded directory that cannot be searched (certbot or a package
+/// upgrade resetting `/etc/letsencrypt/live` to 0700 with anvil not its owner) counts as
+/// holding neither file, so a reload drops every certificate in it and its names fall to
+/// the default certificate: the B12 outage again. Only "not found" for both files drops a
+/// directory; any other error (permission denied, I/O) keeps its certificate.
+#[cfg(unix)]
+#[test]
+fn a_certificate_directory_that_cannot_be_read_keeps_its_certificate() {
+    let t = tempfile::tempdir().unwrap();
+    let probe = t.path().join("probe");
+    std::fs::write(&probe, "x").unwrap();
+    set_mode(&probe, 0o000);
+    let unreadable = std::fs::read(&probe).is_err();
+    std::fs::remove_file(&probe).unwrap();
+    if !unreadable {
+        eprintln!("skipped: this user (root) reads a file whatever its mode");
+        return;
+    }
+    let vault = tempfile::tempdir().unwrap();
+    for d in ["locked", "keyless", "chainless", "linked"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    // linked: its key is a link into a directory anvil cannot search, its chain is gone.
+    let linked = t.path().join("linked");
+    std::fs::rename(linked.join("privkey.pem"), vault.path().join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink(vault.path().join("privkey.pem"), linked.join("privkey.pem"))
+        .unwrap();
+    std::fs::remove_file(linked.join("fullchain.pem")).unwrap();
+    let locked = [
+        t.path().join("locked"),
+        t.path().join("keyless/privkey.pem"),
+        t.path().join("chainless/fullchain.pem"),
+        vault.path().to_path_buf(),
+    ];
+    for p in &locked {
+        set_mode(p, 0o000);
+    }
+    let result = CertStore::load_keeping(t.path(), None, &previous);
+    for (p, mode) in locked.iter().zip([0o700, 0o600, 0o644, 0o700]) {
+        set_mode(p, mode);
+    }
+
+    let (store, errs) = result.unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["chainless", "keyless", "linked", "locked"]);
+    assert_eq!(
+        errs,
+        [
+            ("chainless".to_string(), true),
+            ("keyless".to_string(), true),
+            ("linked".to_string(), true),
+            ("locked".to_string(), true),
         ]
     );
 }
