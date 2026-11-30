@@ -214,6 +214,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-migrate"
+version = "0.2.0"
+dependencies = [
+ "anvil-policy",
+ "clap",
+ "fastrand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "anvil-policy"
 version = "0.2.0"
 dependencies = [
