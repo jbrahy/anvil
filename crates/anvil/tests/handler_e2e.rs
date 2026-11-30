@@ -912,3 +912,70 @@ async fn click_redirect_refuses_the_loop_marker_on_both_protocols() {
         assert_eq!(line["handler"], "click_redirect");
     }
 }
+
+/// Regression (B3): `static_files` served dotfiles, a VCS directory and backup copies, and
+/// the percent-encoded spellings (`/%2eenv`, `/.%65nv`, `/%2Egit/config`) reach the handler
+/// decoded, so they must be refused the same way, on both protocols, with no SPA fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_files_never_serve_hidden_or_backup_files() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::write(p.join(".env"), "SECRET=1").unwrap();
+    std::fs::create_dir(p.join(".git")).unwrap();
+    std::fs::write(p.join(".git/config"), "[remote]").unwrap();
+    std::fs::write(p.join("app.php~"), "old").unwrap();
+    std::fs::write(p.join("app.php.bak"), "old").unwrap();
+    std::fs::write(p.join("index.html"), "shell").unwrap();
+    std::fs::write(p.join("ok.txt"), "fine").unwrap();
+    std::fs::create_dir(p.join(".well-known")).unwrap();
+    std::fs::write(p.join(".well-known/security.txt"), "Contact: x").unwrap();
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[handlers.static_files.files]\nroot = {:?}\nfallback = \"index.html\"\n",
+            p.display().to_string()
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                      then = [{ handler = \"files\" }]\n"
+            .into();
+        let s = start(opts).await;
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/%2Eenv",
+            "/.%65nv",
+            "/.git/config",
+            "/%2Egit/config",
+            "/%2egit%2fconfig",
+            "/app.php~",
+            "/app.php%7E",
+            "/app.php.bak",
+            "/app.php.%62ak",
+        ] {
+            let r = s.get(proto, path).await;
+            assert!(
+                r.status == 404 || r.status == 400,
+                "{proto:?} {path}: {}",
+                r.status
+            );
+            assert!(
+                !["SECRET=1", "[remote]", "old", "shell"].contains(&r.body.as_str()),
+                "{proto:?} {path}: served {:?}",
+                r.body
+            );
+        }
+        for path in ["/%2eenv", "/.%65nv", "/%2Egit/config", "/app.php%7E"] {
+            assert_eq!(s.get(proto, path).await.status, 404, "{proto:?} {path}");
+        }
+        let r = s.get(proto, "/ok.txt").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "fine"), "{proto:?}");
+        let r = s.get(proto, "/.well-known/security.txt").await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (200, "Contact: x"),
+            "{proto:?}"
+        );
+        let r = s.get(proto, "/some/spa/route").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "shell"), "{proto:?}");
+    }
+}

@@ -30,6 +30,10 @@ tokio = { version = "1.54.1", features = ["fs", "io-util", "net", "rt", "sync", 
 tracing = "0.1.44"
 url = "2.5.9"
 
+# Unix only, like the rest of anvil (anvil-policy, a dependency, uses std::os::unix).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 # Hand-written: cargo add refuses a package as its own dependency. Turns the test seam on
 # for this crate tests only; adds no crate.

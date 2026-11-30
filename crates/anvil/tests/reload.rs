@@ -604,3 +604,69 @@ async fn sighup_triggers_reload() {
         _ = test => {}
     }
 }
+
+/// Regression (B1): a reload that could not read `conf.d` (as under the Landlock sandbox)
+/// took it for no `conf.d` and applied the main file alone, dropping every rule in it (a
+/// catch-all deny included). It must fail and keep the running config.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_cannot_read_conf_d_keeps_the_old_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let main = r#"
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+"#;
+    let s = Srv::start(main, false).await;
+    let confd = s.path.with_file_name("conf.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deny = confd.join("zz-default.toml");
+    std::fs::write(
+        &deny,
+        "[[listeners]]\nname = \"http\"\n[[listeners.rules]]\nthen = [{ deny = 403 }]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o644)).unwrap();
+    s.handle.reload().await.unwrap();
+    assert_eq!(s.get("/secret").await.status, 403);
+
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&confd).is_ok();
+    let result = s.handle.reload().await;
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: the mode does not stop the read
+    }
+    let errs = result.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&confd.display().to_string())),
+        "{errs:?}"
+    );
+    assert_eq!(
+        s.get("/secret").await.status,
+        403,
+        "the catch-all still applies"
+    );
+}
+
+/// Regression (B4): a reload could point a static root at the config directory and serve
+/// the config. The reload is refused and the running config kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_serves_the_config_directory_is_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let bad = respond("[handlers.static_files.w]\nroot = \".\"", "two");
+    let errs = s.reload(&bad).await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[handlers.static_files.w] root ")
+                && e.contains("the config file's directory")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "one");
+}

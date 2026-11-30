@@ -13,7 +13,7 @@ const RUN_DIR: &str = "/tmp/anvil-kitchen-sink";
 #[test]
 fn validate_kitchen_sink_example_ok() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     let root = scratch.path();
     let copy = |rel: &Path| {
         let to = root.join(rel);

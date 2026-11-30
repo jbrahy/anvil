@@ -40,22 +40,61 @@ stderr. The log never contains a query string, a request header or a body.
 A single `anvil.toml` works fine for a handful of sites, but gets hard to review and to
 give to different owners once there are many. If a `conf.d` directory sits next to the
 config file passed to `anvil run`/`anvil validate`, every `*.toml` file in it is read too
-and merged in, sorted by filename. Nothing changes when there is no `conf.d` directory.
+and merged in, sorted by filename. A file whose name starts with `.` (`.x.toml`, an
+editor's `.#x.toml`) is skipped. Nothing changes when there is no `conf.d` directory.
+
+`conf.d` is only looked for when the config file's directory is not one of the broad
+directories (`/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv`
+and `$HOME`, compared with links resolved). A `conf.d` there belongs to something else (on
+Alpine and Gentoo, `/etc/conf.d` holds OpenRC's service settings), so `/etc/anvil.toml`
+never merges it, and it is neither read nor granted to the sandbox. Keep a config that uses
+`conf.d` in a directory of its own, such as `/etc/anvil/anvil.toml`.
+
+**conf.d is for sites, not for the server.** A `conf.d` file may hold only:
+
+- `[sites.*]`, `[upstreams.*]`, `[maps.*]`, `[lists.*]` and `[handlers.static_files.*]`;
+- `[[listeners]]` entries holding only `name` and `rules`, where `name` is a listener the
+  main file defines. Their rules are appended to that listener's.
+
+Anything else in a `conf.d` file is refused, naming the file and the key: `[global]` (the
+sandbox, the admin socket and group, limits), `[trusted_proxies]`, `[stick_tables]`,
+`[tls]`, `[acme]`, `[x402]`, `[asn]`, `[handlers.click_redirect]`, a new listener, and a
+listener's `bind`, `tls`, `default_site`, `upgrade_idle_timeout` or `response`. Those live
+in the main file only, so whoever may drop a site file into `conf.d` cannot turn the
+sandbox off, trust a new proxy header or open a port.
+
+A missing `conf.d` (nothing at all at that path) is the only "no conf.d". Any other error
+is fatal at `validate`, startup and reload (a reload keeps the running config): a `conf.d`
+symbolic link that does not resolve (dangling, a loop), a `conf.d` that cannot be listed
+(for example `Permission denied`), an entry or member file that cannot be read, more than
+1024 entries in `conf.d` (every entry counts, skipped ones too), a member file over 1 MiB,
+a member that is not a regular file (a FIFO, a device, a directory named `x.toml`; it is
+opened without blocking, so a FIFO is refused rather than waited on), and on unix a
+`conf.d` directory or member file that its group or everyone may write (`mode & 022`; fix
+it with `chmod go-w`) or that is owned by neither root nor the user anvil runs as (fix it
+with `chown`). The error names the path. A member that is a symbolic link is judged by the
+file it leads to, and `conf.d` itself, when a link, by the directory it leads to.
+
+The mode and owner checks apply to `conf.d` and its files only. The main config file gets
+no mode or owner check: it is read as it is, so protect it and its directory yourself (owned
+by root, not writable by the service user or anyone else). The owner check compares with the
+effective user id of the process reading the config, so `sudo anvil validate` (root)
+refuses a `conf.d` owned by the service user, which is then neither root nor the user
+running `validate`. Validate as the service user (`sudo -u anvil anvil validate ...`), or
+have root own `conf.d` and its files.
 
 Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
-Setting the same `[sites.x]`, `[upstreams.y]`, `[tls]`, and so on in two files is a
-validate-time error naming both files, the same as it would be inside one file. This is
-what makes `conf.d` safe to split by ownership: nothing in one file can silently shadow or
-reorder something in another.
+Each `[sites.x]`, `[upstreams.y]`, `[maps.z]`, `[lists.w]` and
+`[handlers.static_files.v]` entry belongs to the one file that defines it: naming it again
+in another file is a validate-time error naming both files, even when the second file only
+adds a field or rules the first left unset. So two files cannot collide by accident: nothing
+in one file can silently shadow or reorder an entry in another.
 
 The one exception is `[[listeners]]`, because every site's rules have to attach to the
-*same* listener. Listener entries merge by `name`: declare `bind`/`tls` once (normally in
-the main file), then let every other file holding that `name` contribute only `rules`
-and/or `response`, which are concatenated **in file order**. Setting `bind`, `tls`,
-`default_site` or `upgrade_idle_timeout` a second time for a listener that already has one
-is an error, even if the value is identical, except when the two values are exactly equal
-(so restating a listener's `tls = "auto"` in a file that only needed to add a rule is
-harmless).
+*same* listener. Declare the listener (`bind`, `tls`, `response` and the rest) in the main
+file, then let each `conf.d` file holding that `name` contribute only `rules`, which are
+appended **in file order** after the main file's own. Within the main file, two
+`[[listeners]]` of one name are refused, with or without `conf.d`.
 
 Because rules run in the order they end up in, and that order is file order, **a rule that
 must be evaluated last has to live in a file that sorts last.** A catch-all `deny` belongs
@@ -63,6 +102,15 @@ in something like `conf.d/zz-default.toml`, not in the main file, or every rule 
 `conf.d` file adds would never be reached. A numeric prefix (`10-example.toml`,
 `20-shop.toml`, `zz-default.toml`) makes that order visible at a glance, the same
 convention nginx and Apache's own `conf.d` directories use.
+
+**None of this isolates one file from another.** Every `conf.d` file is fully trusted for
+routing across the whole listener its rules join. Rules match by host, path and the rest,
+not by which file they came from, and anvil does not check that a file only routes hostnames
+"it owns". A file that sorts earlier can route another file's hostname to its own site: a
+`conf.d/05-evil.toml` with a rule matching `host = "beta.example"` that sends it to its own
+site takes beta's traffic from `conf.d/20-beta.toml`, and `validate` accepts it. Give write
+access to `conf.d` only to people you would trust with every site on those listeners, and
+review a `conf.d` change as you would a change to the main file.
 
 A minimal split, main file plus two site files:
 
@@ -111,8 +159,10 @@ then = [{ deny = 404 }]
 
 `anvil validate -v` reports on the merged config exactly as it would on one file; a merge
 conflict is printed the same way a duplicate key inside one file would be, just naming the
-two files involved instead of two lines in one. A `conf.d` file with a genuine TOML syntax
-error still gets its own exact line number, the same as the main file.
+two files involved instead of two lines in one. A `conf.d` file with a TOML syntax error or
+a schema error (an unknown field, a wrong type) gets its own file and line number, the same
+as the main file. An error that only the merged config has is reported against the main
+file and says it came from the config merged from it and its `conf.d` files.
 
 `examples/conf-d/` is a runnable version of the layout above (`anvil validate
 examples/conf-d/anvil.toml`), without TLS so it needs no certificate store; see
@@ -1586,7 +1636,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 
 | Rights | What is in it |
 |---|---|
-| Read only | The directory of the config file, of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in a broad directory), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
@@ -1732,6 +1782,9 @@ envelope is refused as a whole, naming it, and the running config stays:
 | A moved admin socket | `moving the admin socket takes a restart` |
 | A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
 | Any change to `[global.sandbox]` (refused in every mode, with or without Landlock) | `[global.sandbox] changed` |
+
+The guard judges the config as loading it would: the main file merged with its
+[`conf.d`](#splitting-config-across-files-confd) files, so a map, list or static root a `conf.d` file adds is checked too.
 
 `reload-map` and the loading of a newly issued certificate follow the same limits. A link
 re-pointed to a target inside the envelope (a Kubernetes `..data` swap, `current -> releases/N`
@@ -2085,8 +2138,8 @@ listener and site rules. There is no plugin loading: anvil registers each built-
 by name when its `[handlers.<name>]` block is present. `validate`, `explain`, `run` and
 reload refuse a name that is not registered (`unknown handler`), and a bad block. Each
 reload builds the handlers again from the new config; `reload-map` keeps the running ones.
-`explain` prints `decision: handler <name>` and runs nothing. `click_redirect` is the only
-built-in handler.
+`explain` prints `decision: handler <name>` and runs nothing. The built-in handlers are
+`click_redirect` and [`static_files`](#static_files).
 
 A handler is given a read-only view of the request: the method, the path (percent-decoded
 once, repeated slashes collapsed, no query), the headers the client sent (without
@@ -2105,7 +2158,10 @@ Fixed limits, for all handlers together:
 | 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
 
 There is no per-client share of the 1024. A client that goes away cancels its call (on
-HTTP/1 a half-close after the request counts as gone), and nothing is written.
+HTTP/1 a half-close after the request counts as gone), and nothing is written. Blocking
+file work (a [`static_files`](#static_files) open and read) cannot be cancelled: a call
+given up on keeps its place in the 1024 until that work ends, so a hung filesystem fills
+the cap (503s) rather than piling up blocked threads past it.
 
 ### click_redirect
 
@@ -2247,6 +2303,86 @@ on this edge or another anvil, gets 508, so two click routes cannot be chained.
 
 So also put a [rate](#rate-limits-and-tarpit) or `conn_cur` rule in front of handler
 routes, keyed on the client IP, to bound what any one source can start.
+
+### static_files
+
+Each `[handlers.static_files.<name>]` block registers a handler named `<name>` that answers
+GET and HEAD with a file under `root` (any other method is 405 with `Allow: GET, HEAD`):
+
+```toml
+[handlers.static_files.docs]
+root = "/srv/www/docs"
+fallback = "index.html"   # optional: answers a GET/HEAD that found nothing (an SPA shell)
+
+[[sites.docs.rules]]
+then = [{ handler = "docs" }]
+```
+
+- `root` must be a directory. A relative `root` is relative to the config file's directory
+  (as map, list and `[asn]` paths are), not to the directory anvil was started in. Since
+  `root` may not be inside the config file's directory (below), a relative `root` has to
+  lead out of it, as `../www` does.
+- `root` may not expose anvil's own files. `validate`, startup and every reload refuse a
+  `root` that is, sits inside, or holds any of: the config file's directory (so the config,
+  its `conf.d` and anything kept beside them); where the config file leads, when it is a
+  symbolic link; the `conf.d` directory and where each `conf.d` file that is a link leads;
+  the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
+  directory of a linked directory, the directory holding the target of a linked file, as
+  certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
+  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`.
+- `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
+  state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
+  `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
+  other broad directories the [sandbox](#sandbox) never grants whole (`/home`, `/usr`,
+  `/var`, `/tmp`, `/opt`, `/srv` and `$HOME`); a directory beneath one of those
+  (`/srv/www/docs`) is fine.
+- `root` may not be or sit beneath a hidden directory: a `root` whose resolved path has
+  any segment starting with `.` (`~/.ssh`, `/srv/site/.git`, `~/.local/share/www`) is refused.
+- Paths are compared with symbolic links resolved, and the error names the file that set
+  the root (a `conf.d` file, when one did), `[handlers.static_files.<name>] root`, the path
+  and what it collides with. A `root` that
+  does not exist or cannot be resolved is refused too. The root is resolved once, at load,
+  and the check, the sandbox and the handler all use that one resolved path.
+- Symbolic links inside `root` are never followed. The request path (percent-decoded
+  once) is opened beneath `root` one segment at a time, each segment relative to the
+  directory opened before it, and a segment that is a link is a 404, never the
+  `fallback`, even when the link leads to a file inside `root`. This is unlike nginx's
+  default, and matches nginx `disable_symlinks on`. Because what is checked is the handle
+  that is read, a file swapped for a link while a request is answered cannot be read
+  through either. Deploy by copying files into the tree, not by linking them.
+- `root` itself may be a link (a release `current -> releases/7` link, say): it is
+  resolved when the config is loaded, and the handler holds that directory open. After
+  pointing the link at another release, run `anvil reload`; until then the old release is
+  served. Where the [sandbox](#sandbox) applies Landlock, the new release must be inside
+  what was granted at startup (name the releases directory in `extra_read`), or the reload
+  is refused and it takes a restart.
+- Only a regular file or a directory is answered. A FIFO, socket or device in `root` is a
+  404 that never falls back, and opening one never waits (a FIFO cannot hold a worker). A
+  path that goes on beneath a regular file (`/a.txt/b`) is a 404 that never falls back.
+  A file or directory anvil cannot open (permission denied, `EACCES`) is a 404 that never
+  falls back, too.
+- A directory without a trailing `/` redirects (301) to add one; with one, its own
+  `index.html` is served (opened the same way, so an `index.html` that is a link is a 404).
+  A path that names nothing is answered by `fallback` when one is set, and the `fallback`
+  file is opened the same way; a `fallback` that is missing, a directory or a link is a 404.
+- Hidden and backup files are never served: a request path with a segment that starts
+  with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
+  `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
+  case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
+  way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
+  long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
+  refused at load.
+- A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
+  a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
+  character and the like) is a 404 that never falls back, because a case-insensitive
+  filesystem (ext4 or f2fs casefolding on Linux) may ignore it when it compares names, so
+  `/a.ba%E2%80%8Ck` could otherwise open `a.bak`. A `fallback` holding one is refused at
+  load.
+- A file larger than 1 MiB is a 500, never read whole. The limit holds on the bytes read
+  too, so a file that grows while it is read is a 500 as well.
+- `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
+  entry is needed.
 
 ## ASN blocking
 

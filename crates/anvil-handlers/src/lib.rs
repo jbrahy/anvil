@@ -25,7 +25,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 /// Handler requests in flight at most, in the whole process.
@@ -46,7 +46,9 @@ pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>
 
 /// Answers a request itself. The future is dropped when the client goes away or the time
 /// limit passes, so a handler must be safe to cancel at any await, and must not block its
-/// thread (neither can then stop it).
+/// thread (neither can then stop it). Blocking work goes to the blocking pool with
+/// [`HandlerRequest::slot`] moved into it, so the call's in-flight slot stays taken until
+/// that work ends, even when the call has been given up on.
 pub trait Handler: Send + Sync {
     fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a>;
 }
@@ -80,7 +82,20 @@ pub struct HandlerRequest {
     path: String,
     headers: HeaderMap,
     client_ip: IpAddr,
+    slot: Slot,
 }
+
+/// The [`Runner`]'s in-flight slot for one handler call, freed when the last clone is
+/// dropped. A handler that hands blocking work to the blocking pool moves a clone into
+/// it: a timeout or a client going away cancels the handler's future, but not the
+/// blocking work, so without the clone an abandoned read on a hung filesystem would free
+/// its slot while still holding a blocking thread, and those could pile up past the cap.
+/// Empty for a request no runner called.
+#[derive(Clone, Default)]
+pub struct Slot(
+    #[expect(dead_code, reason = "held for its drop, which frees the slot")]
+    Option<Arc<OwnedSemaphorePermit>>,
+);
 
 impl HandlerRequest {
     pub fn new(method: Method, path: String, headers: HeaderMap, client_ip: IpAddr) -> Self {
@@ -89,6 +104,7 @@ impl HandlerRequest {
             path,
             headers,
             client_ip,
+            slot: Slot::default(),
         }
     }
 
@@ -109,6 +125,11 @@ impl HandlerRequest {
     /// The client IP rate limits use: the peer, or what `set_real_ip` resolved.
     pub fn client_ip(&self) -> IpAddr {
         self.client_ip
+    }
+
+    /// This call's in-flight slot (see [`Slot`]): move it into any blocking work.
+    pub fn slot(&self) -> Slot {
+        self.slot.clone()
     }
 }
 
@@ -204,13 +225,14 @@ impl Runner {
     }
 
     /// Calls `handler` in its own task, so a panic ends only this call. Dropping this
-    /// future (the client went away) or passing the time limit cancels the task; the slot
-    /// is the task's, freed exactly when the handler's future is gone. Needs a tokio
-    /// runtime.
+    /// future (the client went away) or passing the time limit cancels the task. The slot
+    /// is held by the request the task owns and by any blocking work the handler moved a
+    /// [`Slot`] into, so it is freed when both the handler's future and that work are
+    /// gone. Needs a tokio runtime.
     pub async fn run(
         &self,
         handler: Arc<dyn Handler>,
-        request: HandlerRequest,
+        mut request: HandlerRequest,
     ) -> Result<Response, Failure> {
         // Never waits for a slot.
         let permit = self
@@ -218,10 +240,8 @@ impl Runner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Failure::Busy)?;
-        let mut task = Task(tokio::spawn(async move {
-            let _slot = permit;
-            handler.handle(&request).await
-        }));
+        request.slot = Slot(Some(Arc::new(permit)));
+        let mut task = Task(tokio::spawn(async move { handler.handle(&request).await }));
         match tokio::time::timeout(self.limit, &mut task.0).await {
             Err(_) => Err(Failure::Timeout),
             // Only a panic: nothing else aborts the task while it is awaited.

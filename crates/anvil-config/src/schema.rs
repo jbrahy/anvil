@@ -97,7 +97,8 @@ pub struct Handlers {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticFiles {
-    /// Directory files are served from. Every request path resolves to a file that
+    /// Directory files are served from; a relative one is relative to the config file's
+    /// directory (`load` joins it there). Every request path resolves to a file that
     /// canonicalizes to somewhere beneath this directory; anything else is refused.
     pub root: PathBuf,
     /// Served for a path that resolves to a directory, or (for a GET/HEAD that found

@@ -947,3 +947,185 @@ fn conf_d_sites_route_and_the_catch_all_still_runs_last() {
     // in after both of them, is what answers.
     assert!(explain("nobody.example.com").contains("decision: deny 404"));
 }
+
+/// A main config with listener `https` and a `conf.d` beside it, both mode 755/644.
+#[cfg(unix)]
+fn confd_layout(member: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("anvil.toml");
+    std::fs::write(
+        &main,
+        "[[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n",
+    )
+    .unwrap();
+    let confd = dir.path().join("conf.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = confd.join("10-a.toml");
+    std::fs::write(&file, member).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    (dir, main)
+}
+
+/// Regression (B1): `validate` took a `conf.d` it could not read for no `conf.d`, and
+/// passed with every rule in it dropped.
+#[test]
+#[cfg(unix)]
+fn validate_fails_when_conf_d_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, main) = confd_layout(
+        "[[listeners]]\nname = \"https\"\n[[listeners.rules]]\nthen = [{ deny = 404 }]\n",
+    );
+    let confd = dir.path().join("conf.d");
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&confd).is_ok();
+    let out = anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: the mode does not stop the read
+    }
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(&confd.display().to_string()), "{stderr}");
+    assert!(stderr.contains("cannot read conf.d directory"), "{stderr}");
+}
+
+/// Regression (B2): a `conf.d` file turned the sandbox off (or set any other server key
+/// the main file left unset), and `validate` passed.
+#[test]
+#[cfg(unix)]
+fn validate_refuses_a_conf_d_file_that_configures_the_server() {
+    let (dir, main) = confd_layout("[global.sandbox]\nmode = \"off\"\n");
+    anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            dir.path().join("conf.d/10-a.toml").display().to_string(),
+        ))
+        .stderr(predicates::str::contains(
+            "`global` cannot be set in a conf.d file",
+        ));
+}
+
+/// Regression: a relative static root resolved against the working directory `validate`
+/// ran in, not the config file's directory, so the same config passed or failed
+/// depending on where it was run from.
+#[test]
+fn a_relative_static_root_validates_from_any_directory() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::create_dir(dir.path().join("www")).unwrap();
+    let path = conf.join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \"../www\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    anvil()
+        .current_dir(elsewhere.path())
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success();
+}
+
+/// Regression (B4): a static root that is the config directory (or the ACME store, the
+/// certificate directory, the admin socket's directory, a credentials file's directory, `/`)
+/// passed `validate` and `run`, so `GET /anvil.toml` served the config.
+#[test]
+fn a_static_root_over_the_config_directory_is_refused_by_validate_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \".\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    for command in ["validate", "run"] {
+        anvil()
+            .args([command, path.to_str().unwrap()])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicates::str::contains("[handlers.static_files.w] root "))
+            .stderr(predicates::str::contains("the config file's directory"));
+    }
+}
+
+/// Regression (fix round 1): with a relative config path, a relative static root was joined
+/// to the config directory twice by the B4 check (which then found nothing there and
+/// skipped it) but once by the handler, so `validate conf/anvil.toml` with `root = "."`
+/// passed and `run` served the config directory.
+#[test]
+fn a_static_root_over_a_relative_config_directory_is_refused() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(
+        conf.join("anvil.toml"),
+        "[handlers.static_files.w]\nroot = \".\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    for command in ["validate", "run"] {
+        anvil()
+            .current_dir(dir.path())
+            .args([command, "conf/anvil.toml"])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("[handlers.static_files.w] root"))
+            .stderr(predicates::str::contains("the config file's directory"));
+    }
+}
+
+/// Regression (fix round 1): a static root that did not resolve was skipped by the B4
+/// check. It is refused, naming the root.
+#[test]
+fn a_static_root_that_does_not_exist_is_refused() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \"../nope-anvil-missing\"\n\n[[listeners]]\n\
+         name = \"a\"\nbind = [\"127.0.0.1:0\"]\n",
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("[handlers.static_files.w] root"))
+        .stderr(predicates::str::contains("nope-anvil-missing"));
+}
+
+/// Regression (fix round 1): with a `conf.d` member present, two `[[listeners]]` entries of
+/// one name in the main file were merged into one and `validate` passed, where the main
+/// file alone is refused for it.
+#[test]
+#[cfg(unix)]
+fn validate_refuses_duplicate_main_listeners_with_a_conf_d_member() {
+    let (_dir, main) = confd_layout("[sites.a]\n");
+    std::fs::write(
+        &main,
+        "[[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners.rules]]\nthen = [{ deny = 403 }]\n",
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("used more than once"));
+}
