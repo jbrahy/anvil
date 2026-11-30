@@ -1,4 +1,4 @@
-use anvil_h1::{BodyFraming, HeadError, HeadLimits, HeadScan, RequestHead, parse_head};
+use anvil_h1::{BodyFraming, HeadError, HeadLimits, RequestHead, parse_head, parse_head_in_pieces};
 
 fn limits() -> HeadLimits {
     HeadLimits {
@@ -346,31 +346,31 @@ fn rejection_ignores_bytes_after_head() {
     assert!(parse_head(raw.as_bytes(), &limits()).is_ok());
 }
 
-// `HeadScan` must answer exactly as `parse_head` does on the same bytes, however the
-// head is cut into reads (B13: the scan resumes where the last one stopped).
+// The incremental scan must answer exactly as `parse_head` does on the same bytes, however
+// the head is cut into reads (B13: the scan resumes where the last one stopped).
 
 fn outcome(r: Result<(RequestHead, usize), HeadError>) -> String {
     format!("{r:?}")
 }
 
-/// Feeds `input` to one `HeadScan` as the prefixes ending at `cuts` (ascending) and then
-/// at its full length, checking every answer against `parse_head` on the same prefix,
+/// Feeds `input` to one incremental scan as the prefixes ending at `cuts` (ascending) and
+/// then at its full length, checking every answer against `parse_head` on the same prefix,
 /// up to the first answer that is not `Incomplete`.
 fn check_pieces(input: &[u8], cuts: &[usize], l: &HeadLimits) {
-    let mut scan = HeadScan::new();
-    for &end in cuts.iter().chain(std::iter::once(&input.len())) {
+    let answers = parse_head_in_pieces(input, cuts, l);
+    let last = answers.len() - 1;
+    for (i, (end, got)) in answers.into_iter().enumerate() {
         let want = parse_head(&input[..end], l);
-        let done = !matches!(want, Err(HeadError::Incomplete));
+        if i < last {
+            assert!(matches!(want, Err(HeadError::Incomplete)), "stopped late");
+        }
         assert_eq!(
-            outcome(scan.parse(&input[..end], l)),
+            outcome(got),
             outcome(want),
             "input {:?}, cuts {cuts:?}, at {end}, max_header_bytes {}",
             String::from_utf8_lossy(input),
             l.max_header_bytes
         );
-        if done {
-            return;
-        }
     }
 }
 
@@ -513,17 +513,13 @@ fn head_scan_limit_is_exact_when_trickled() {
             max_header_bytes: max,
             ..limits()
         };
-        let mut scan = HeadScan::new();
-        for end in 1..=input.len() {
-            match scan.parse(&input[..end], &l) {
-                Err(HeadError::Incomplete) => {}
-                other => return (end, other),
-            }
-        }
-        panic!(
-            "incomplete after all of {:?}",
-            String::from_utf8_lossy(input)
+        let every: Vec<usize> = (1..input.len()).collect();
+        let (at, r) = parse_head_in_pieces(input, &every, &l).pop().unwrap();
+        assert!(
+            !matches!(r, Err(HeadError::Incomplete)),
+            "incomplete at {at}"
         );
+        (at, r)
     };
     let (at, r) = feed(head, head.len());
     assert_eq!(at, head.len());
@@ -535,4 +531,16 @@ fn head_scan_limit_is_exact_when_trickled() {
         Err(HeadError::Reject(r)) => assert_eq!(r.status.as_u16(), 431),
         other => panic!("expected 431, got {other:?}"),
     }
+}
+
+/// Cuts that are out of range or not ascending are skipped, so every call sees the bytes
+/// of the call before with more appended.
+#[test]
+fn parse_head_in_pieces_keeps_reads_ascending() {
+    let head = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+    let ends: Vec<usize> = parse_head_in_pieces(head, &[0, 9, 9, 4, 20, 500], &limits())
+        .into_iter()
+        .map(|(end, _)| end)
+        .collect();
+    assert_eq!(ends, [9, 20, head.len()]);
 }

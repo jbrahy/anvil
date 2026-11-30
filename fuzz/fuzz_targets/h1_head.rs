@@ -1,5 +1,5 @@
 #![no_main]
-use anvil_h1::{HeadError, HeadLimits, HeadScan, parse_head};
+use anvil_h1::{HeadLimits, parse_head, parse_head_in_pieces};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -13,18 +13,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let len = data.len();
-    let mut cuts = [usize::from(a) % len, usize::from(b) % len, len];
+    let mut cuts = [usize::from(a) % len, usize::from(b) % len];
     cuts.sort_unstable();
-    let mut scan = HeadScan::new();
-    for end in cuts {
+    for (end, got) in parse_head_in_pieces(data, &cuts, &limits) {
         let want = parse_head(&data[..end], &limits);
-        let done = !matches!(want, Err(HeadError::Incomplete));
-        assert_eq!(
-            format!("{:?}", scan.parse(&data[..end], &limits)),
-            format!("{want:?}")
-        );
-        if done {
-            break;
-        }
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
     }
 });

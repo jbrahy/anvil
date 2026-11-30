@@ -103,18 +103,58 @@ pub fn parse_head(buf: &[u8], limits: &HeadLimits) -> Result<(RequestHead, usize
     HeadScan::new().parse(buf, limits)
 }
 
+/// A parse answer: the head and the bytes it used.
+type Parsed = Result<(RequestHead, usize), HeadError>;
+
+/// Feeds `data` to one incremental scan as the reads a connection would see: the buffer
+/// ends at each offset in `cuts` (those outside `1..data.len()`, or not above the one
+/// before, are skipped), then at `data.len()`. Stops at the first answer that is not
+/// `Incomplete`. Returns each buffer length with its answer. Every answer equals what
+/// `parse_head` gives for the same bytes. For tests and the fuzz target: the scan itself is
+/// not public, as reusing one on unrelated bytes would skip checks.
+///
+/// ```compile_fail
+/// // The incremental scan cannot be reached from outside the crate.
+/// let _ = anvil_h1::HeadScan::new();
+/// ```
+#[doc(hidden)]
+pub fn parse_head_in_pieces(
+    data: &[u8],
+    cuts: &[usize],
+    limits: &HeadLimits,
+) -> Vec<(usize, Parsed)> {
+    let mut scan = HeadScan::new();
+    let mut out = Vec::new();
+    let mut last = 0;
+    let cuts = cuts.iter().copied().filter(|&c| c > 0 && c < data.len());
+    for end in cuts.chain(std::iter::once(data.len())) {
+        if end < data.len() && end <= last {
+            continue;
+        }
+        last = end;
+        let r = scan.parse(&data[..end], limits);
+        let done = !matches!(r, Err(HeadError::Incomplete));
+        out.push((end, r));
+        if done {
+            break;
+        }
+    }
+    out
+}
+
 /// `parse_head` for a buffer that grows between calls, as a head arriving over several
 /// reads does. Each call looks for the end of the head (and for bare CR or LF) only in the
 /// bytes that are new since the last call, plus the three bytes before them, so feeding a
 /// head in any number of pieces costs work linear in its size. The full parse runs once,
 /// when the end of the head is found.
 ///
-/// Every call must see the buffer of the previous call with bytes appended (nothing
-/// consumed or changed), and only `Incomplete` may have been returned so far. Under that
-/// rule each call returns exactly what `parse_head` returns for the same buffer. For a new
-/// head, use a new `HeadScan`.
+/// Between answers, every call must see the buffer of the previous call with bytes
+/// appended (nothing consumed or changed). Under that rule each call returns exactly what
+/// `parse_head` returns for the same buffer. Any answer other than `Incomplete` starts the
+/// scan over. Crate-private: a scan reused on unrelated bytes skips checks, so it stays
+/// next to the buffer it reads.
 #[derive(Debug, Default)]
-pub struct HeadScan {
+pub(crate) struct HeadScan {
     /// `buf[..scanned]` holds no CRLFCRLF and no bare CR or LF, except that its last byte
     /// may be a CR whose next byte was not there yet.
     scanned: usize,
@@ -123,22 +163,29 @@ pub struct HeadScan {
 }
 
 impl HeadScan {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// How many buffer bytes the scans so far have examined. A test hook.
-    #[doc(hidden)]
-    pub fn examined(&self) -> u64 {
+    /// How many buffer bytes the scans so far have examined.
+    pub(crate) fn examined(&self) -> u64 {
         self.examined
     }
 
     /// See the type: the result of `parse_head(buf, limits)`.
-    pub fn parse(
+    pub(crate) fn parse(
         &mut self,
         buf: &[u8],
         limits: &HeadLimits,
     ) -> Result<(RequestHead, usize), HeadError> {
+        let r = self.scan(buf, limits);
+        if !matches!(r, Err(HeadError::Incomplete)) {
+            self.scanned = 0;
+        }
+        r
+    }
+
+    fn scan(&mut self, buf: &[u8], limits: &HeadLimits) -> Result<(RequestHead, usize), HeadError> {
         if buf.starts_with(b"\r\n") {
             return Err(bad("blank line before request line"));
         }
@@ -303,4 +350,45 @@ fn expect(version: Version, headers: &HeaderMap) -> Result<bool, HeadError> {
         return Ok(false);
     }
     anvil_message::expect_continue(headers).map_err(HeadError::Reject)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_lf(r: Result<(RequestHead, usize), HeadError>) -> bool {
+        matches!(r, Err(HeadError::Reject(r)) if r.reason == "bare CR or LF")
+    }
+
+    /// Regression (review of B13): a scan that has answered kept its cursor, so reused on
+    /// another buffer it skipped the bare LF check for the bytes before the cursor, and
+    /// served a head that `parse_head` refuses.
+    #[test]
+    fn scan_starts_over_after_serving_a_head() {
+        let l = HeadLimits::default();
+        let first = b"GET /a HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        let mut scan = HeadScan::new();
+        assert!(matches!(
+            scan.parse(&first[..30], &l),
+            Err(HeadError::Incomplete)
+        ));
+        assert!(scan.parse(first, &l).is_ok());
+        let second = b"GET /b HTTP/1.1\nHost: a.example\r\n\r\n";
+        assert!(bare_lf(parse_head(second, &l)));
+        assert!(bare_lf(scan.parse(second, &l)));
+    }
+
+    #[test]
+    fn scan_starts_over_after_a_rejection() {
+        let l = HeadLimits::default();
+        let first = b"GET /a HTTP/1.1\r\nHost: a.example\r\nX\0: 1\r\n\r\n";
+        let mut scan = HeadScan::new();
+        assert!(matches!(
+            scan.parse(&first[..30], &l),
+            Err(HeadError::Incomplete)
+        ));
+        assert!(matches!(scan.parse(first, &l), Err(HeadError::Reject(_))));
+        let second = b"GET /b HTTP/1.1\nHost: a.example\r\n\r\n";
+        assert!(bare_lf(scan.parse(second, &l)));
+    }
 }
