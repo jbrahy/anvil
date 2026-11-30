@@ -161,6 +161,40 @@ async fn redirect_respond_deny_outcomes() {
     assert_eq!(outcomes, ["redirect", "respond", "deny"]);
 }
 
+/// Regression caught: a redirect to `{path}/` sent `//3232235777/x` back as
+/// `Location: //3232235777/x/`, a protocol-relative redirect to another host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_template_never_leads_with_client_slashes() {
+    let up = upstream(|_| ok("hello")).await;
+    let rules = r#"
+[[listeners.rules]]
+match = { path = { prefix = "/q" } }
+then = [{ redirect = { status = 302, location = "/{query}" } }]
+
+[[listeners.rules]]
+then = [{ redirect = { status = 301, location = "{path}/" } }]
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rules)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |target: &str| {
+        let req = format!("GET {target} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    for (target, want) in [
+        ("//3232235777/x", "/3232235777/x/"),
+        ("///evil.example", "/evil.example/"),
+        ("/a//b", "/a//b/"),
+        ("/q?\\evil.example", "/evil.example"),
+        ("/q?/\\evil.example", "/evil.example"),
+    ] {
+        let r = next(target).await;
+        assert!(r.status == 301 || r.status == 302, "{target}: {}", r.status);
+        assert_eq!(r.header("location").unwrap(), want, "{target}");
+    }
+    assert!(up.seen().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_on_respond_rule_has_no_body() {
     let up = upstream(|_| ok("hello")).await;

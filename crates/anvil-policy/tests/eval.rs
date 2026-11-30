@@ -47,6 +47,7 @@ fn policy(src: &str, files: &[(&str, &[&str])]) -> Policy {
 struct Req {
     host: Host,
     path: NormalizedPath,
+    query: Option<String>,
     headers: HeaderMap,
     peer: IpAddr,
 }
@@ -55,6 +56,7 @@ fn req(host: &str, path: &str) -> Req {
     Req {
         host: Host::parse(host).unwrap(),
         path: NormalizedPath::parse(path).unwrap(),
+        query: None,
         headers: HeaderMap::new(),
         peer: "9.9.9.9".parse().unwrap(),
     }
@@ -63,6 +65,10 @@ fn req(host: &str, path: &str) -> Req {
 impl Req {
     fn header(mut self, k: &'static str, v: &str) -> Self {
         self.headers.append(k, HeaderValue::from_str(v).unwrap());
+        self
+    }
+    fn query(mut self, q: &str) -> Self {
+        self.query = Some(q.to_owned());
         self
     }
     fn peer(mut self, ip: &str) -> Self {
@@ -74,7 +80,7 @@ impl Req {
             method,
             host: &self.host,
             path: &self.path,
-            query: None,
+            query: self.query.as_deref(),
             headers: &self.headers,
             peer_ip: self.peer,
         }
@@ -309,6 +315,104 @@ bind = ["0.0.0.0:443"]
             body: String::new()
         }
     );
+}
+
+/// A policy whose only rule redirects every request to `location`.
+fn redirect_to(location: &str) -> Policy {
+    let src = format!(
+        r#"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+then = [{{ redirect = {{ status = 302, location = "{location}" }} }}]
+"#
+    );
+    policy(&src, &[])
+}
+
+fn location_of(d: &Decision) -> &str {
+    match &d.outcome {
+        Outcome::Redirect { location, .. } => location,
+        other => panic!("unexpected {other}"),
+    }
+}
+
+/// Regression caught: `{path}/` with the raw path `//3232235777/x` rendered
+/// `//3232235777/x/`, a protocol-relative redirect to another host. A leading run of
+/// slashes that came from a placeholder collapses to one `/`.
+#[test]
+fn redirect_leading_slashes_from_path_collapse() {
+    for (tpl, path, want) in [
+        ("{path}/", "//3232235777/x", "/3232235777/x/"),
+        ("{path}", "//evil.example", "/evil.example"),
+        ("{path}", "///evil.example", "/evil.example"),
+        ("{path}/", "//evil.example", "/evil.example/"),
+        ("{path}?{query}", "//evil.example/a", "/evil.example/a?"),
+        // A literal slash followed by a path that starts with one.
+        ("/{path}", "/evil.example", "/evil.example"),
+        ("/{path}", "//evil.example", "/evil.example"),
+        // Nothing to collapse.
+        ("{path}", "/a//b", "/a//b"),
+        ("{path}/", "/a", "/a/"),
+    ] {
+        let p = redirect_to(tpl);
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(location_of(&d), want, "{tpl} with {path}");
+    }
+}
+
+/// A backslash next to a slash reads as `//` to browsers; the path never carries one
+/// (rejected raw or encoded), but `{query}` passes through raw.
+#[test]
+fn redirect_leading_slash_backslash_mix_from_query_collapses() {
+    for (tpl, query, want) in [
+        ("/{query}", "\\evil.example", "/evil.example"),
+        ("/{query}", "/evil.example", "/evil.example"),
+        ("{query}", "//evil.example", "/evil.example"),
+        ("{query}", "/\\evil.example", "/evil.example"),
+        ("{query}", "\\/evil.example", "/evil.example"),
+        ("/{query}", "\t/evil.example", "/evil.example"),
+        // An encoded slash stays encoded: a path segment, not an authority.
+        ("/{query}", "%2fevil.example", "/%2fevil.example"),
+        ("/x?{query}", "//evil.example", "/x?//evil.example"),
+    ] {
+        let p = redirect_to(tpl);
+        let d = req("a.example", "/").query(query).eval(&p, "https");
+        assert_eq!(location_of(&d), want, "{tpl} with {query:?}");
+    }
+}
+
+/// What the operator wrote literally is kept: a protocol-relative or absolute target,
+/// and `{host}` after a literal `//` (the host is validated).
+#[test]
+fn redirect_literal_leading_slashes_kept() {
+    for (tpl, path, want) in [
+        ("//other.example/x", "/", "//other.example/x"),
+        ("//other.example{path}", "//evil", "//other.example//evil"),
+        (
+            "https://other.example{path}",
+            "//evil",
+            "https://other.example//evil",
+        ),
+        ("//{host}{path}", "/a", "//a.example/a"),
+        ("https://{host}{path}", "//evil", "https://a.example//evil"),
+    ] {
+        let p = redirect_to(tpl);
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(location_of(&d), want, "{tpl} with {path}");
+    }
+}
+
+/// The path never carries what would make a slash run: an encoded slash or backslash,
+/// a raw backslash, or a control character is refused before any rule runs.
+#[test]
+fn path_placeholder_inputs_refused_upstream_of_templates() {
+    for raw in [
+        "/%2fevil", "/%2Fevil", "/\\evil", "/%5cevil", "/\tevil", "/a\r\nb",
+    ] {
+        assert!(NormalizedPath::parse(raw).is_err(), "{raw:?}");
+    }
 }
 
 #[test]

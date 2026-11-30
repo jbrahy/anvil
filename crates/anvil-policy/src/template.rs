@@ -95,17 +95,52 @@ impl Template {
     }
 
     pub fn render(&self, req: &RequestFacts, state: &EvalState) -> String {
+        self.render_marked(req, state).0
+    }
+
+    /// Renders a redirect `Location`. A leading run of `/` and `\` (with any tabs or
+    /// spaces among them) that a placeholder value helped make collapses to one `/`, so
+    /// a client path like `//evil.example` never becomes a protocol-relative redirect
+    /// to another host. A run written wholly in the template's literal text, such as
+    /// `//other.example/x`, is kept as written.
+    pub fn render_location(&self, req: &RequestFacts, state: &EvalState) -> String {
+        let (out, first_sub) = self.render_marked(req, state);
+        let run = out
+            .bytes()
+            .take_while(|b| matches!(b, b'/' | b'\\' | b'\t' | b' '))
+            .count();
+        let slashes = out[..run]
+            .bytes()
+            .filter(|b| matches!(b, b'/' | b'\\'))
+            .count();
+        match first_sub {
+            Some(at) if slashes >= 2 && at < run => format!("/{}", &out[run..]),
+            _ => out,
+        }
+    }
+
+    /// The rendered text and the byte offset where the first non-empty placeholder
+    /// value starts, if any.
+    fn render_marked(&self, req: &RequestFacts, state: &EvalState) -> (String, Option<usize>) {
         let mut out = String::new();
+        let mut first_sub = None;
         for p in &self.parts {
+            let start = out.len();
             match p {
-                Part::Lit(s) => out.push_str(s),
+                Part::Lit(s) => {
+                    out.push_str(s);
+                    continue;
+                }
                 Part::Host => out.push_str(req.host.as_str()),
                 Part::Path => out.push_str(req.path.raw()),
                 Part::Query => out.push_str(req.query.unwrap_or("")),
                 Part::SrcIp => out.push_str(&state.client_ip.to_string()),
                 Part::Method => out.push_str(req.method.as_str()),
             }
+            if first_sub.is_none() && out.len() > start {
+                first_sub = Some(start);
+            }
         }
-        out
+        (out, first_sub)
     }
 }

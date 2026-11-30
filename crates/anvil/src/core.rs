@@ -823,6 +823,39 @@ mod tests {
         check(&decision, true, false);
     }
 
+    /// A rendered location that cannot be a header value (a CR or LF, which the request
+    /// target never carries) is a 500, never a split header.
+    #[test]
+    fn redirect_location_with_crlf_is_500() {
+        let decision = Decision {
+            outcome: Outcome::Redirect {
+                status: StatusCode::FOUND,
+                location: "/a\r\nSet-Cookie: x=1".into(),
+            },
+            payment: None,
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops: vec![],
+            response_ops: vec![],
+            tracks: vec![],
+            limited: None,
+        };
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let headers = HeaderMap::new();
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        assert_eq!(
+            local_parts(&decision, &facts).err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+    }
+
     #[test]
     fn error_parts_applies_only_always_ops() {
         let set = |name: &'static str, value: &str, always| ResponseOp::Set {
