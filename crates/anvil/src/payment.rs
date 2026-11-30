@@ -6,14 +6,21 @@
 //! the driver calls `settle` once the response status is known and before the response head
 //! is written. Only a 2xx or 3xx is settled, and a failed settle replaces the response with
 //! a 402, so the resource is never sent unpaid. Payloads and signatures are never logged.
+//!
+//! Each authorization (payer and nonce) is recorded in the runtime's replay set before verify,
+//! so of two requests carrying it only one reaches the facilitator. The entry is released
+//! whenever nothing was charged (verify failed, the response was not settled, or the
+//! facilitator answered that settle failed or was never called) and kept until the
+//! authorization's `validBefore` once it was, or may have been: settle succeeded, or its call
+//! failed or was cut short with the outcome unknown.
 
 use crate::access_log::{OutcomeKind, X402Log};
 use crate::core::{LocalParts, error_parts};
 use crate::runtime::Runtime;
 use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
 use anvil_x402::{
-    OfferSettings, PaymentRequirements, SettleResponse, decode_signature, encode_header,
-    local_check, offer,
+    Claim, FacError, OfferSettings, PaymentRequirements, ReplayRefusal, SettleResponse,
+    decode_signature, encode_header, local_check, offer, replay_key,
 };
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE};
@@ -33,6 +40,8 @@ pub(crate) struct Verified {
     offered: PaymentRequirements,
     /// The payer address verify reported.
     pub payer: Option<String>,
+    /// The authorization's entry in the replay set; dropped unsettled, it is released.
+    claim: Claim,
 }
 
 /// What the gate decided for one request.
@@ -134,9 +143,13 @@ pub(crate) async fn gate(
         parts.outcome = decided(&decision.outcome);
         return Gate::Challenge(parts, X402Log::MethodNotAllowed);
     }
-    let (Some(x), Some(facilitator)) = (rt.policy.x402(), rt.facilitator.as_ref()) else {
+    let (Some(x), Some(facilitator), Some(replay)) = (
+        rt.policy.x402(),
+        rt.facilitator.as_ref(),
+        rt.replay.as_ref(),
+    ) else {
         // A payment is only ever set with an `[x402]` section, which always builds a
-        // facilitator. Fail closed rather than serve the resource.
+        // facilitator and the replay set. Fail closed rather than serve the resource.
         let mut parts = error_parts(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some(decision),
@@ -166,9 +179,26 @@ pub(crate) async fn gate(
         Ok(p) => p,
         Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
     };
-    if let Err(r) = local_check(&payload, &offered, SystemTime::now()) {
+    let now = SystemTime::now();
+    if let Err(r) = local_check(&payload, &offered, now) {
         return challenge(Some(r.to_string()), X402Log::Invalid);
     }
+    let (key, valid_before) = match replay_key(&payload) {
+        Ok(k) => k,
+        Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
+    };
+    // Before verify, so a duplicate in flight is refused here and never reaches the
+    // facilitator. Every return below that is not `Verified` drops the claim: released.
+    let claim = match replay.claim(key, valid_before, now) {
+        Ok(c) => c,
+        Err(r) => {
+            let log = match r {
+                ReplayRefusal::InUse => X402Log::Replayed,
+                ReplayRefusal::Full => X402Log::ReplayFull,
+            };
+            return challenge(Some(r.to_string()), log);
+        }
+    };
     match facilitator.verify(&raw, &offered).await {
         Err(e) => challenge(Some(e.to_string()), X402Log::FacilitatorError),
         Ok(v) if !v.is_valid => {
@@ -181,6 +211,7 @@ pub(crate) async fn gate(
             payload: raw,
             offered,
             payer: v.payer,
+            claim,
         }),
     }
 }
@@ -228,11 +259,18 @@ pub(crate) async fn settle(
     facts: &RequestFacts<'_>,
 ) -> Settled {
     if !(status.is_success() || status.is_redirection()) {
+        // Nothing charged: the same authorization may be tried again.
+        paid.claim.release();
         return Settled::Skipped;
     }
     let result = match rt.facilitator.as_ref() {
-        Some(f) => f.settle(&paid.payload, &paid.offered).await,
-        None => Err(anvil_x402::FacError::Transport),
+        Some(f) => {
+            // From here the authorization may be charged, even if this future is dropped
+            // during the call: its entry stays until it expires.
+            paid.claim.keep();
+            f.settle(&paid.payload, &paid.offered).await
+        }
+        None => Err(FacError::Transport),
     };
     let mut answer = match result {
         Ok(s) if s.success => {
@@ -242,8 +280,18 @@ pub(crate) async fn settle(
                 payer,
             };
         }
-        Ok(s) => s,
-        Err(e) => unanswered(e, &paid.offered.network),
+        Ok(s) => {
+            // The facilitator answered that it did not settle.
+            paid.claim.release();
+            s
+        }
+        Err(e) => {
+            // `Busy` made no call. Any other error may have settled on chain: kept.
+            if e == FacError::Busy {
+                paid.claim.release();
+            }
+            unanswered(e, &paid.offered.network)
+        }
     };
     let reason = answer
         .error_reason
@@ -263,9 +311,9 @@ pub(crate) async fn settle(
 /// The failed settlement to report when the facilitator gave no answer. Only `Busy` is known
 /// not to have settled, because no call was made; for any other error the facilitator may
 /// have settled on chain before failing to answer.
-fn unanswered(error: anvil_x402::FacError, network: &str) -> SettleResponse {
+fn unanswered(error: FacError, network: &str) -> SettleResponse {
     let reason = match error {
-        anvil_x402::FacError::Busy => "facilitator_busy",
+        FacError::Busy => "facilitator_busy",
         _ => "settle_outcome_unknown",
     };
     SettleResponse {
@@ -301,7 +349,6 @@ pub(crate) async fn settle_local(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anvil_x402::FacError;
 
     /// Regression caught: a settle refused for the in-flight cap is reported as
     /// `settle_outcome_unknown`, telling the payer a payment may have gone through when no

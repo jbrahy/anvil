@@ -360,6 +360,11 @@ pub(crate) enum X402Log {
     MethodNotAllowed,
     /// The payment failed the local checks or verify said it is invalid: 402.
     Invalid,
+    /// The payment's authorization is already being verified or settled, or may have been
+    /// charged: 402, no facilitator call.
+    Replayed,
+    /// The record of authorizations in use is full: 402, no facilitator call.
+    ReplayFull,
     /// The facilitator failed, timed out or was at its in-flight cap: 402.
     FacilitatorError,
     /// Verified, the response was 2xx or 3xx, and settle succeeded.

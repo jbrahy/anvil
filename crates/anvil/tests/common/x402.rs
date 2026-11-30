@@ -37,6 +37,8 @@ pub enum Answer {
     Drop,
     /// Never answer (the call stays in flight until anvil's timeout).
     Hang,
+    /// Wait this long, then answer 200 with this JSON body.
+    Slow(std::time::Duration, Value),
 }
 
 pub fn valid() -> Answer {
@@ -169,6 +171,10 @@ pub async fn fake(ca: &Ca) -> Fake {
                         Answer::Hang => {
                             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                             return;
+                        }
+                        Answer::Slow(wait, body) => {
+                            tokio::time::sleep(wait).await;
+                            body
                         }
                     };
                     let body = body.to_string();
@@ -458,8 +464,12 @@ impl T {
 
 /// A `PAYMENT-SIGNATURE` that passes anvil's local checks for the first offer in `required`:
 /// `accepted` is the offer, `value` its amount, `to` its payTo, and the validity window spans
-/// now. The signature bytes are a placeholder; the fake facilitator decides validity.
+/// now. Each call has a new nonce, so it is a new authorization; reuse the string to replay
+/// one. The signature bytes are a placeholder; the fake facilitator decides validity.
 pub fn signature(required: &Value) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let offer = &required["accepts"][0];
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -477,7 +487,7 @@ pub fn signature(required: &Value) -> String {
                 "value": offer["amount"],
                 "validAfter": (now - 60).to_string(),
                 "validBefore": (now + 300).to_string(),
-                "nonce": format!("0x{}", "00".repeat(32)),
+                "nonce": format!("0x{nonce:064x}"),
             }
         }
     });

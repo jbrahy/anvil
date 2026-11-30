@@ -3,6 +3,7 @@
 mod cdp;
 mod facilitator;
 mod local;
+mod replay;
 mod types;
 
 pub use cdp::Jwt;
@@ -14,6 +15,7 @@ pub use facilitator::{
 pub use local::{
     LocalReject, MAX_SIGNATURE_HEADER_BYTES, decode_signature, encode_header, local_check,
 };
+pub use replay::{Claim, MAX_REPLAY_ENTRIES, ReplayKey, ReplayRefusal, ReplaySet, replay_key};
 pub use types::{
     OfferSettings, PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo,
     SettleResponse, VerifyResponse, offer,
