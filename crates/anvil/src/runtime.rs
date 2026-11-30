@@ -230,11 +230,14 @@ pub(crate) fn listener_changes(old: &[ListenerKey], new: &[ListenerKey]) -> Vec<
 /// the store and in the plan (`planned` dirs) is not an error: the store loads without a
 /// default (a warning) until the scheduler issues it. Absent includes a directory that holds
 /// no certificate (empty, or a link that leads nowhere), which the scheduler fills. A
-/// default that is present but does not load stays an error.
+/// default that is present but does not load stays an error. `previous` is what a reload of
+/// the same store serves now (empty at startup): a directory other than the default that
+/// fails keeps its previous entry (`CertStore::load_keeping`).
 pub(crate) fn load_certs(
     dir: &Path,
     default: Option<&str>,
     planned: &[String],
+    previous: &[Arc<anvil_tls::CertEntry>],
 ) -> Result<(CertStore, Vec<anvil_tls::LoadError>), String> {
     let pending_default = default.filter(|d| {
         planned.iter().any(|p| p == d)
@@ -246,9 +249,34 @@ pub(crate) fn load_certs(
             "anvil: warning: default certificate {d:?} is not in the store yet; it is planned, \
              and until it is issued there is no default certificate"
         );
-        return CertStore::load(dir, None).map_err(|e| e.to_string());
+        return CertStore::load_keeping(dir, None, previous).map_err(|e| e.to_string());
     }
-    CertStore::load(dir, default).map_err(|e| e.to_string())
+    CertStore::load_keeping(dir, default, previous).map_err(|e| e.to_string())
+}
+
+/// Logs each certificate directory a reload could not load, at error level, and returns
+/// the same as diagnostic lines. The reason is a file name and an I/O or parse error, never
+/// key material.
+pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) -> Vec<String> {
+    errors
+        .iter()
+        .map(|e| {
+            if e.kept {
+                tracing::error!(
+                    dir = %e.dir.display(),
+                    reason = %e.reason,
+                    "certificate directory failed to load; keeping the certificate loaded from it before"
+                );
+            } else {
+                tracing::error!(
+                    dir = %e.dir.display(),
+                    reason = %e.reason,
+                    "certificate directory failed to load; not served, its names get the default certificate"
+                );
+            }
+            format!("error: {e}")
+        })
+        .collect()
 }
 
 /// The store directories the ACME plan of `policy` holds; empty without `[acme]`.
@@ -1051,7 +1079,8 @@ impl ReloadHandle {
 
     /// The ACME scheduler wrote certificate directory `dir`: reload the live certificates.
     /// When the store does not load, or `dir` itself does not, the running certificates
-    /// stay and the reason goes to stderr. Blocks (call it off the async workers); runs
+    /// stay and the reason goes to stderr. Another directory that fails keeps the
+    /// certificate loaded from it before (logged at error level). Blocks (call it off the async workers); runs
     /// under the reload lock.
     #[doc(hidden)]
     pub fn certs_written(&self, dir: &str) {
@@ -1103,7 +1132,7 @@ impl ReloadHandle {
                 return;
             }
         }
-        match load_certs(&path, default.as_deref(), &planned) {
+        match load_certs(&path, default.as_deref(), &planned, &resolver.entries()) {
             Err(e) => eprintln!("anvil: {what}, keeping the running certificates: {e}"),
             Ok((store, skipped)) => {
                 if let Some(dir) = written
@@ -1117,9 +1146,7 @@ impl ReloadHandle {
                     );
                     return;
                 }
-                for e in skipped {
-                    eprintln!("anvil: warning: skipped {e}");
-                }
+                report_cert_errors(&skipped);
                 resolver.swap(store);
             }
         }
@@ -1134,9 +1161,9 @@ impl ReloadHandle {
     /// restart), and so is a first TLS listener when anvil started without one. Only once
     /// nothing failed is it all committed: the new snapshot, the new listeners accepting
     /// and the removed ones closed (their connections finish on their own). Returns once
-    /// the removed listening sockets are closed. Certificate directories other than the
-    /// default that fail to load are skipped with a warning on stderr, as at startup, and
-    /// listed in the outcome. Refused once a drain began. Runs in its own task: a caller
+    /// the removed listening sockets are closed. A certificate directory other than the
+    /// default that fails to load keeps the certificate loaded from it before (a new one is
+    /// left out); each is logged at error level and listed in the outcome. Refused once a drain began. Runs in its own task: a caller
     /// that goes away (an admin client that disconnects) does not stop it part way. One
     /// reload at a time.
     pub async fn reload(&self) -> Result<ReloadOutcome, Vec<String>> {
@@ -1321,6 +1348,20 @@ struct Next {
 }
 
 impl Inner {
+    /// The certificates `resolver` serves, when they were loaded from `dir` (the store the
+    /// running config names); empty for another directory, whose names are not these.
+    fn served_from(
+        &self,
+        dir: &Path,
+        resolver: &anvil_tls::SniResolver,
+    ) -> Vec<Arc<anvil_tls::CertEntry>> {
+        let running = self.certs.lock().unwrap_or_else(|p| p.into_inner());
+        match &*running {
+            Some((path, _)) if path == dir => resolver.entries(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Every fallible step of a reload, collecting all errors.
     fn prepare(&self) -> Result<(Next, Policy, HandlerRegistry), Vec<String>> {
         let text = |d: Vec<anvil_config::Diagnostic>| -> Vec<String> {
@@ -1395,7 +1436,7 @@ impl Inner {
         let compiled = compile_with(&loaded, &self.handler_build).map_err(text);
         // Loaded for the TLS listeners; with none left, the running store stays as it is.
         let store = match &self.resolver {
-            Some(_) if has_tls => match loaded.config.cert_store() {
+            Some(resolver) if has_tls => match loaded.config.cert_store() {
                 None => {
                     errors.push("a tls listener needs a [tls] section".to_string());
                     None
@@ -1407,12 +1448,11 @@ impl Inner {
                         .as_ref()
                         .map(|(p, _)| planned_dirs(p))
                         .unwrap_or_default(),
+                    // What is served now, when it came from this same directory.
+                    &self.served_from(&dir, resolver),
                 ) {
                     Ok((store, skipped)) => {
-                        for e in skipped {
-                            eprintln!("anvil: warning: skipped {e}");
-                            diagnostics.push(format!("warning: skipped {e}"));
-                        }
+                        diagnostics.extend(report_cert_errors(&skipped));
                         Some(store)
                     }
                     Err(e) => {
@@ -1909,10 +1949,10 @@ then = [{ site = "a" }]
         std::fs::create_dir(tmp.path().join("example.com")).unwrap();
         std::os::unix::fs::symlink("nowhere", tmp.path().join("b.example.com")).unwrap();
         let planned = vec!["example.com".to_string(), "b.example.com".to_string()];
-        let (store, _) = load_certs(tmp.path(), Some("example.com"), &planned).unwrap();
+        let (store, _) = load_certs(tmp.path(), Some("example.com"), &planned, &[]).unwrap();
         assert!(store.default_entry().is_none());
-        assert!(load_certs(tmp.path(), Some("b.example.com"), &planned).is_ok());
+        assert!(load_certs(tmp.path(), Some("b.example.com"), &planned, &[]).is_ok());
         // Not planned: still an error.
-        assert!(load_certs(tmp.path(), Some("example.com"), &[]).is_err());
+        assert!(load_certs(tmp.path(), Some("example.com"), &[], &[]).is_err());
     }
 }

@@ -9,12 +9,18 @@ use std::time::{Duration, SystemTime};
 const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
 
-/// One certificate directory that could not be loaded.
+/// One certificate directory that could not be loaded. `kept`: the certificate loaded from
+/// it before (by `CertStore::load_keeping`) stays in the store in its place.
 #[derive(Debug, thiserror::Error)]
-#[error("certificate directory {}: {reason}", dir.display())]
+#[error(
+    "certificate directory {}: {reason}{}",
+    dir.display(),
+    if *kept { "; keeping the certificate loaded from it before" } else { "" }
+)]
 pub struct LoadError {
     pub dir: PathBuf,
     pub reason: String,
+    pub kept: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +59,21 @@ impl CertStore {
         dir: &Path,
         default: Option<&str>,
     ) -> Result<(CertStore, Vec<LoadError>), StoreError> {
+        CertStore::load_keeping(dir, default, &[])
+    }
+
+    /// `load` again, for a reload of the same `dir`: a directory that fails keeps its entry
+    /// from `previous` (the store loaded before, same name, same certificate), reported with
+    /// `kept` set, so its names do not fall to the default certificate while it is broken
+    /// (a certbot rotation half done, a key left group-readable). A directory with no
+    /// previous entry is skipped as in `load`. A directory that is gone is dropped: only one
+    /// still there and failing is kept. The `default` failing stays fatal, as in `load`:
+    /// the caller keeps everything it serves (a failed reload), which drops nothing.
+    pub fn load_keeping(
+        dir: &Path,
+        default: Option<&str>,
+        previous: &[Arc<CertEntry>],
+    ) -> Result<(CertStore, Vec<LoadError>), StoreError> {
         let read = |source| StoreError::ReadDir {
             dir: dir.to_path_buf(),
             source,
@@ -60,6 +81,14 @@ impl CertStore {
         let mut dirs = Vec::new();
         for item in std::fs::read_dir(dir).map_err(read)? {
             dirs.push(item.map_err(read)?.path());
+        }
+        // A listing taken while a directory's link is renamed over may miss that name on
+        // some filesystems; a previous name still there is loaded all the same.
+        for e in previous {
+            let path = dir.join(&e.name);
+            if !dirs.contains(&path) && std::fs::symlink_metadata(&path).is_ok() {
+                dirs.push(path);
+            }
         }
         dirs.sort();
 
@@ -85,17 +114,26 @@ impl CertStore {
                 Ok(e) => entries.push(Arc::new(e)),
                 Err(reason) => {
                     if default == Some(name.as_str()) {
-                        default_failure = Some(reason.clone());
+                        default_failure = Some(reason);
+                        continue;
                     }
-                    errors.push(LoadError { dir: path, reason });
+                    let kept = previous.iter().find(|e| e.name == name);
+                    if let Some(e) = kept {
+                        entries.push(e.clone());
+                    }
+                    errors.push(LoadError {
+                        dir: path,
+                        reason,
+                        kept: kept.is_some(),
+                    });
                 }
             }
         }
         let default = match default {
             None => None,
             Some(name) => match entries.iter().find(|e| e.name == name) {
-                Some(e) => Some(e.clone()),
-                None => {
+                Some(e) if default_failure.is_none() => Some(e.clone()),
+                _ => {
                     return Err(StoreError::Default {
                         name: name.to_string(),
                         reason: default_failure

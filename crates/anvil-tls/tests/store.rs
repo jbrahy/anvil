@@ -446,3 +446,69 @@ fn trailing_dot_san_is_stripped() {
     assert_eq!(entry(&store, "dot").dns_names, ["dot.example"]);
     assert!(r.select(Some("dot.example")).is_some());
 }
+
+/// B12. Regression caught: a reload drops a directory that fails to load (a certbot rotation
+/// half done, a key left group-readable), so its names fall to the default certificate.
+/// `load_keeping` keeps the previous entry for it, reported with `kept`; a new directory
+/// that fails has nothing to keep; a directory that is gone is dropped; the default failing
+/// stays fatal; and a fixed directory loads its new certificate.
+#[cfg(unix)]
+#[test]
+fn load_keeping_keeps_the_previous_entry_of_a_failing_dir() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    write_cert(t.path(), "gone", &["gone.example"]);
+    let (first, errs) = CertStore::load(t.path(), Some("a")).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let r = SniResolver::new(&first);
+    let old_b = entry(&first, "b").key.clone();
+
+    // b's chain is half written, c is new and empty, gone is removed.
+    std::fs::write(
+        t.path().join("b/fullchain.pem"),
+        "-----BEGIN CERTIFICATE-----\n",
+    )
+    .unwrap();
+    std::fs::create_dir(t.path().join("c")).unwrap();
+    std::fs::remove_dir_all(t.path().join("gone")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), Some("a"), &r.entries()).unwrap();
+    let dirs: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(dirs, ["a", "b"]);
+    assert!(Arc::ptr_eq(&entry(&store, "b").key, &old_b));
+    assert_eq!(store.default_entry().unwrap().name, "a");
+    let kept: Vec<(&str, bool)> = errs
+        .iter()
+        .map(|e| (e.dir.file_name().unwrap().to_str().unwrap(), e.kept))
+        .collect();
+    assert_eq!(kept, [("b", true), ("c", false)]);
+    assert!(
+        errs[0]
+            .to_string()
+            .contains("keeping the certificate loaded"),
+        "{}",
+        errs[0]
+    );
+    assert!(!errs[1].to_string().contains("keeping"), "{}", errs[1]);
+    r.swap(store);
+    assert_eq!(
+        r.names_for(Some("b.example")).as_deref(),
+        Some(&names(&["b.example"])[..])
+    );
+
+    // The default failing stays fatal (the caller keeps everything), previous or not.
+    set_mode(&t.path().join("a/privkey.pem"), 0o640);
+    for previous in [r.entries(), Vec::new()] {
+        assert!(matches!(
+            CertStore::load_keeping(t.path(), Some("a"), &previous),
+            Err(StoreError::Default { .. })
+        ));
+    }
+    set_mode(&t.path().join("a/privkey.pem"), 0o600);
+
+    // Fixed: the next load serves the new certificate.
+    let new_b = write_cert(t.path(), "b", &["b.example"]);
+    let (store, errs) = CertStore::load_keeping(t.path(), Some("a"), &r.entries()).unwrap();
+    assert_eq!(errs.len(), 1, "only c: {errs:?}");
+    assert_eq!(entry(&store, "b").key.cert[0], new_b);
+}

@@ -27,6 +27,7 @@ struct Srv {
     certs: PathBuf,
     ca: Ca,
     tls: bool,
+    resolver: Option<Arc<anvil_tls::SniResolver>>,
     _dir: tempfile::TempDir,
 }
 
@@ -102,6 +103,7 @@ impl Srv {
             Arc::new(anvil_tls::SniResolver::new(&store))
         });
         let handle = ReloadHandle::new(&loaded, policy, resolver.clone()).unwrap();
+        let kept = resolver.clone();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let listeners = vec![ListenerSpec {
@@ -119,6 +121,7 @@ impl Srv {
             certs,
             ca,
             tls,
+            resolver: kept,
             _dir: dir,
         }
     }
@@ -383,6 +386,72 @@ async fn reload_swaps_certificates() {
     let r = read_response(&mut c, false).await.unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(r.body, b"one");
+}
+
+/// The leaf certificate the server would present for `sni`.
+fn served(s: &Srv, sni: &str) -> Option<Vec<u8>> {
+    let resolver = s.resolver.as_ref().expect("a TLS server");
+    resolver.select(Some(sni)).map(|k| k.cert[0].to_vec())
+}
+
+/// B12. Regression caught: a certificate directory that fails to load on reload (a
+/// certbot rotation half done, a key left group-readable) is dropped from the new store, so
+/// its names silently fall to the default certificate until the next good reload. Now the
+/// certificate loaded before stays, the reload says so as an error, and once the directory
+/// is fixed the next reload picks it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_keeps_a_broken_certificate_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Srv::start(&respond("", "one"), true).await;
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    s.reload(&respond("", "one")).await.unwrap();
+    let old_b = served(&s, "b.test").expect("b.test served");
+    let default_a = served(&s, "a.test").unwrap();
+    assert_ne!(old_b, default_a);
+
+    // The key goes group-readable: the directory no longer loads.
+    let key = s.certs.join("b/privkey.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    assert!(
+        served(&s, "b.test") == Some(old_b.clone()),
+        "b.test fell to the default"
+    );
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("error") && report.contains("/b") && report.contains("keeping"),
+        "{report}"
+    );
+    assert!(!report.contains("PRIVATE KEY"), "{report}");
+
+    // The certificate store reloaded by itself (an ACME write elsewhere, or after an
+    // upgrade) keeps it too.
+    let handle = s.handle.clone();
+    tokio::task::spawn_blocking(move || handle.certs_written("a"))
+        .await
+        .unwrap();
+    assert!(served(&s, "b.test") == Some(old_b.clone()));
+
+    // A new directory that does not load has nothing to keep: it stays out, reported.
+    std::fs::create_dir(s.certs.join("c")).unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("error") && report.contains("/c"),
+        "{report}"
+    );
+    assert!(served(&s, "c.test") == Some(default_a.clone()));
+    std::fs::remove_dir(s.certs.join("c")).unwrap();
+
+    // Fixed (a renewed certificate): the next reload serves the new one.
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    let outcome = s.handle.reload().await.unwrap();
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    let new_b = served(&s, "b.test").unwrap();
+    assert!(
+        new_b != old_b && new_b != default_a,
+        "the fixed b not served"
+    );
 }
 
 /// Probes `path` every 100ms against `up`.

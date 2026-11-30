@@ -1630,7 +1630,7 @@ fn cert_resolver(
         .cert_store()
         .ok_or_else(|| io::Error::other("a tls listener needs a [tls] section"))?;
     let (store, skipped) =
-        crate::runtime::load_certs(&dir, default_cert, planned).map_err(io::Error::other)?;
+        crate::runtime::load_certs(&dir, default_cert, planned, &[]).map_err(io::Error::other)?;
     for e in skipped {
         eprintln!("anvil: warning: skipped {e}");
     }

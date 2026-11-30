@@ -6,9 +6,11 @@ anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then d
 [Draining](#draining)). A listener with
 `tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
-`fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
-a stray `.DS_Store`, is a warning on stderr and is skipped; the `default_cert` failing to
-load stops startup. On TLS the TLS handshake must finish within `header_timeout`, and every
+`fullchain.pem` and `privkey.pem` (key mode 0600). At startup a directory that fails to
+load, such as a stray `.DS_Store`, is a warning on stderr and is skipped (its names get the
+default certificate); the `default_cert` failing to load stops startup. On a reload a
+directory that fails keeps the certificate loaded from it before (see
+[Reloading (SIGHUP)](#reloading-sighup)). On TLS the TLS handshake must finish within `header_timeout`, and every
 request's Host must be a name the connection's certificate covers (exact, or one label
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
@@ -366,9 +368,10 @@ the same account issued it.
 numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
 the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
-the mode (`chmod 700`). A key group or other can read is not loaded: that directory is skipped
-with a warning on stderr and the rest load, except that the `default_cert` failing this way
-stops startup (and fails a reload).
+the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
+skipped with a warning on stderr and the rest load, except that the `default_cert` failing this
+way stops startup; on a reload it keeps the certificate loaded from it before (see
+[Reloading (SIGHUP)](#reloading-sighup)).
 
 When several certificates cover a name, the one served is an unexpired one with the latest
 expiry (an exact name before a wildcard), so a freshly issued certificate wins over an older
@@ -913,16 +916,29 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   [ASN database](#asn-blocking) (read again, with an empty cache), upstreams (with fresh
   health state: the old health checks stop and new ones start, servers start up;
   `set-server` states and [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
-  listeners, and the certificate store with its default certificate. A certificate directory
-  other than the default that fails to load is skipped with a warning, as at startup.
+  listeners, and the certificate store with its default certificate.
+- **A broken certificate directory keeps its certificate.** A directory that loaded before
+  and now fails (a certbot renewal caught half way through its per-file links, a key left
+  group-readable, a chain half written) keeps serving the certificate loaded from it before,
+  for the same names, until a reload finds it fixed and loads the new one. Each such
+  directory is logged at error level with the directory and the reason (never key material)
+  and listed in the reload's `diagnostics` as `error: certificate directory <dir>: <reason>;
+  keeping the certificate loaded from it before`. A directory that never loaded (a new one)
+  has nothing to keep: it is left out, its names get the default certificate, and it is
+  reported the same way without the `keeping` part. A directory that is removed is dropped.
+  The `default_cert` is the exception: it failing still fails the whole reload, which keeps
+  the running config and every certificate. Only a reload of the same `cert_dir` (or `[acme]
+  store`) keeps anything; startup has nothing loaded before, so it skips a failing directory
+  as described in [Running anvil](#running-anvil). The same applies when anvil loads the
+  store again by itself (after an ACME write, or a [binary upgrade](#binary-upgrade)).
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
   `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
   listener when anvil started without one; and any reload once a
   [process drain](#process-drain) has begun. A change to `[global.sandbox]`, and on Linux a
   new port or path outside the [sandbox](#what-a-reload-can-no-longer-do), is refused too.
 - **Any error keeps the old config, certificates and listeners**: a config that does not
-  load or compile, a refused change, a default certificate that fails to load, or a new
-  address that cannot be bound. A failed reload applies nothing.
+  load or compile, a refused change, a default certificate that fails to load with nothing
+  loaded from it before, or a new address that cannot be bound. A failed reload applies nothing.
 - **Per request.** A request uses the config that was current when it started, to its end
   (its rules, response ops and upstream timeouts). The next request on a keep-alive
   HTTP/1 connection, or the next stream on an HTTP/2 connection, uses the new config. A
@@ -1049,7 +1065,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
-| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings) and `listener_changes`. |
+| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries`. |
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
