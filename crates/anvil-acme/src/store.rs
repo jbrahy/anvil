@@ -139,6 +139,9 @@ mod ari_window {
 pub enum CrashPoint {
     /// The new version is written and fsynced; `current` has not been swapped.
     BeforeSwap,
+    /// `current` is swapped; `certs/<dir>` may not lead to it yet (a first write, or a
+    /// store from before `current` being migrated).
+    BeforeCertsLink,
     /// `current` is swapped and `certs/<dir>` leads to it; nothing was pruned.
     AfterSwap,
 }
@@ -391,6 +394,12 @@ impl ManagedStore {
         }
 
         self.point_current(dir_name, n)?;
+
+        #[cfg(feature = "test-hooks")]
+        if self.crashes_at(CrashPoint::BeforeCertsLink) {
+            return Err(StoreError::Injected);
+        }
+
         self.link_certs(dir_name)?;
 
         #[cfg(feature = "test-hooks")]

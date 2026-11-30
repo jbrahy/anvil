@@ -300,6 +300,80 @@ fn a_store_from_before_current_loads_and_migrates() {
     assert!(errors.is_empty() && loaded.entries().is_empty());
 }
 
+/// Regression caught: a crash after `versions/<dir>/current` is swapped but before
+/// `certs/<dir>` leads to it (a first write, or a store from before `current` being
+/// migrated) leaves a half made certificate served, the wrong version reported, or a store
+/// the next write cannot fix.
+#[test]
+fn a_crash_between_current_and_the_certs_link_recovers() {
+    // A first write: nothing is served, and the next write serves its own version.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain, key) = pair("a.example");
+    store.crash_times_for_test(CrashPoint::BeforeCertsLink, 1);
+    let err = store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Injected), "{err}");
+    drop(store);
+    let store = ManagedStore::open(&root).unwrap();
+    let (loaded, errors) = CertStore::load(&root.join("certs"), None).unwrap();
+    assert!(
+        errors.is_empty() && loaded.entries().is_empty(),
+        "{errors:?}"
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), None);
+    assert!(store.read_meta("a.example").unwrap().is_none());
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(2));
+    assert_eq!(versions(&root, "a.example"), [2]);
+    load_ok(&root, "a.example");
+
+    // A migration: the old link still serves the old version, and the next write
+    // finishes the migration, keeping the version served until then.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain1, key1) = pair("a.example");
+    store
+        .write_cert("a.example", &chain1, &key1, &meta(&["a.example"]))
+        .unwrap();
+    let link = root.join("certs/a.example");
+    std::fs::remove_file(root.join("versions/a.example/current")).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../versions/a.example/1", &link).unwrap();
+    let (chain2, key2) = pair("a.example");
+    store.crash_times_for_test(CrashPoint::BeforeCertsLink, 1);
+    store
+        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .unwrap_err();
+    drop(store);
+    let store = ManagedStore::open(&root).unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain1
+    );
+    load_ok(&root, "a.example");
+    let (chain3, key3) = pair("a.example");
+    store
+        .write_cert("a.example", &chain3, &key3, &meta(&["a.example"]))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../versions/a.example/current")
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), Some(3));
+    assert_eq!(versions(&root, "a.example"), [1, 3]);
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain3
+    );
+}
+
 /// Restoring a legacy link to an older version migrates it too.
 #[test]
 fn restoring_a_store_from_before_current_migrates_it() {
