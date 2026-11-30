@@ -360,16 +360,22 @@ the same account issued it.
 <store>/                       mode 700
   accounts/<sha256 of CA directory URL>.json    mode 600, one account per CA directory
   versions/<dir>/<n>/          mode 700: fullchain.pem, privkey.pem (600), meta.toml
-  certs/<dir>  ->  ../versions/<dir>/<n>        a relative symlink
+  versions/<dir>/current  ->  <n>               a relative symlink: the version served
+  certs/<dir>  ->  ../versions/<dir>/current    a relative symlink, made once
   scheduler-state.json         mode 600
 ```
 
 `certs/` is what the live resolver loads. A write puts key, chain and `meta.toml` into a new
-numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
-the old pair or the new pair. The previous version is kept; older ones are pruned. The loader
-opens key and chain from the one version the link led to; if a burst of writes pruned that
-version before both were open, it follows the link again, so a load never fails (or drops the
-name) because a renewal landed during it. Anvil refuses
+numbered version, fsyncs them, then swaps the `versions/<dir>/current` link with one rename, so a
+reader sees the old pair or the new pair. `certs/<dir>` itself is never replaced by a write, so a
+reload listing `certs/` while a renewal lands always finds the name (some filesystems, btrfs and
+overlayfs among them, can leave an entry renamed over during a listing out of it). The previous
+version is kept; older ones are pruned. The loader opens key and chain from the one version the
+link led to; if a burst of writes pruned that version before both were open, it follows the link
+again, so a load never fails (or drops the name) because a renewal landed during it. A store
+written by an older anvil has `certs/<dir> -> ../versions/<dir>/<n>`: it loads as it is, and the
+next renewal of that directory makes `current` and points `certs/<dir>` at it (the one time that
+entry is replaced). Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
 the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
 skipped with a warning on stderr and the rest load, except that the `default_cert` failing this
