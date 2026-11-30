@@ -218,12 +218,22 @@ name = "anvil-migrate"
 version = "0.2.0"
 dependencies = [
  "anvil-policy",
+ "bytes",
  "clap",
  "fastrand",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
