@@ -1,0 +1,2 @@
+# suffix -> site; a leading dot means subdomains only
+.sub.localhost  named

@@ -1,0 +1,419 @@
+# Kitchen sink: every config option that can live in one anvil config, for local development.
+# Loopback only. Every name, address, key and wallet here is a placeholder.
+#
+# Run from the REPOSITORY ROOT (ca_roots_file and upstream tls.ca_file are relative to the
+# working directory; maps, lists, [asn] and bot lists are relative to this file's directory).
+# `validate` and `run` need these directories first. See README.md.
+#
+#   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/extra
+#   anvil validate examples/kitchen-sink/anvil.toml
+#   anvil run examples/kitchen-sink/anvil.toml
+#
+# crates/anvil-config/tests/kitchen_sink.rs fails when a schema field or variant has no
+# example here.
+
+# --- Global ----------------------------------------------------------------------------------
+
+[global]
+user = "anvil"                      # accepted and not used: anvil does not change user
+# The directory must exist and be writable by its owner only. On Linux with Landlock it must
+# also hold nothing else anvil uses, which here it does: see README.md, "Linux".
+admin_socket = "/tmp/anvil-kitchen-sink/admin.sock"
+# admin_group = "anvil-admin"       # commented out: the group must exist on this host and the
+#                                     user running anvil must be in it; no name suits every host
+
+[global.limits]                     # every value differs from its default
+header_timeout = "10s"
+idle_timeout = "20s"
+body_timeout = "45s"
+body_min_rate = 512                 # bytes per second
+body_rate_grace = "5s"
+max_body = 1_048_576
+max_header_bytes = 32_768
+max_headers = 80
+max_connections = 512
+max_connections_per_ip = 128
+max_tarpit = 32
+drain_cap = "10s"
+upgrade_timeout = "20s"
+
+[global.sandbox]
+mode = "best-effort"                # or "enforce" (the default) or "off"; one per config
+extra_read = ["/etc/hosts"]         # absolute paths that exist
+extra_read_write = ["/tmp/anvil-kitchen-sink/extra"]
+
+# --- Certificates ----------------------------------------------------------------------------
+
+[tls]
+# The certificate served when no name matches. A planned name may be missing at startup.
+default_cert = "app.localhost"
+# cert_dir = "certs"                # cannot coexist with [acme]: its store replaces cert_dir
+
+# A local CA only (Pebble on loopback). As written no certificate is ever ordered: nothing
+# answers on dns_resolvers, so the DNS-01 zone walk and the address check come up empty.
+[acme]
+email = "ops@example.test"
+ca = "https://localhost:14000/dir"          # or "letsencrypt" / "letsencrypt-staging"
+staging_ca = "https://localhost:14000/dir"
+store = "/tmp/anvil-kitchen-sink/store"
+ca_roots_file = "examples/acme-demo/pebble.minica.pem"   # Pebble's public test CA, no key
+http_port = 18200                   # the cleartext listener below answers HTTP-01
+tls_port = 18243                    # the tls = "auto" listener below answers TLS-ALPN-01
+orders_per_hour = 10
+concurrent_orders = 2
+per_domain_per_week = 5
+alert_days = 7
+expect_addresses = ["127.0.0.1", "::1"]
+dns_resolvers = ["127.0.0.1:18253"]  # keep on loopback: empty means the system's resolvers
+nameserver_port = 18254
+
+# A DNS-01 provider that needs no credentials file, with every endpoint on loopback.
+[acme.dns.local_oci]
+provider = "oci"
+endpoint = "http://127.0.0.1:18206"
+metadata_endpoint = "http://127.0.0.1:18207/opc/v2"
+auth_endpoint = "http://127.0.0.1:18208"
+# compartment = "<compartment id>"  # OCI only, optional; no real or look-alike id is committed
+# credentials_file = "..."          # forbidden for oci (it uses the instance principal)
+#
+# The other providers need an owner-only credentials file, which a repository cannot hold
+# (git does not keep mode 600, and credentials are never committed):
+# [acme.dns.cf]
+# provider = "cloudflare"
+# credentials_file = "/path/outside/the/repo/cloudflare.cred"
+# [acme.dns.r53]
+# provider = "route53"
+# credentials_file = "/path/outside/the/repo/route53.cred"
+
+# --- Payments, handlers, ASN -----------------------------------------------------------------
+
+# Test network and placeholders only. Nothing listens at the facilitator: an unpaid bot gets
+# 402 without any call. Never send a payment through this example.
+[x402]
+price = "0.05"
+network = "eip155:84532"                                  # Base Sepolia (test network)
+asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"      # its test USDC contract
+asset_decimals = 6
+asset_name = "USDC"
+asset_version = "2"
+pay_to = "0x0000000000000000000000000000000000000001"     # placeholder
+facilitator = "https://127.0.0.1:18209/facilitator"
+auth = "none"
+# auth = "cdp" needs credentials_file, an owner-only file that is never committed:
+# credentials_file = "/path/outside/the/repo/cdp.key"
+max_timeout_seconds = 90
+bot_list = "bots.list"              # replaces the built-in bot list
+bot_list_extra = "bots-extra.list"  # adds to it
+
+[handlers.click_redirect]
+click_server_url = "http://127.0.0.1:18205/click"
+token_prefix = "/go/"
+blocked_domains = ["blocked.example.test", "tracker"]
+insecure_hosts = ["localhost"]      # the certificates of these hosts are NOT verified
+
+# The SYNTHETIC test database of this repository (documentation networks, private-use AS
+# numbers; AS64500 is 192.0.2.0/24).
+[asn]
+database = "../../crates/anvil-policy/tests/fixtures/test-asn.mmdb"
+asn_cache_size = 5_000
+asn_cache_ttl = "5m"
+
+# --- Data and tables -------------------------------------------------------------------------
+
+[maps.hosts]
+file = "hosts.map"
+match = "exact"
+
+[maps.suffixes]
+file = "suffix.map"
+match = "suffix"
+
+[lists.trusted_peers]
+file = "trusted-peers.list"
+kind = "cidr"
+
+[lists.listed_hosts]
+file = "listed-hosts.list"
+kind = "host"
+
+[lists.reserved_names]
+file = "reserved-names.list"
+kind = "string"
+
+[trusted_proxies.local_proxy]
+list = "trusted_peers"
+header = "X-Demo-Client-IP"
+
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)", "http_err_rate(1m)", "conn_cur", "gpc(2)"]
+size = 10_000
+expire = "2m"
+ipv6_prefix = 56
+
+[stick_tables.per_api_key]
+key = { header = "X-Api-Key" }
+store = ["http_req_rate(10s)"]
+size = 1_000
+expire = "1m"
+
+[stick_tables.per_tier]
+key = { var = "tier" }
+store = ["http_req_rate(1m)"]
+size = 100
+expire = "2m"
+
+# --- Upstreams and sites ---------------------------------------------------------------------
+
+# A literal-IP server with a health check and every connection setting.
+[upstreams.app]
+servers = ["127.0.0.1:18201"]
+connect_timeout = "1s"
+timeout = "10s"
+max_connections = 64
+
+[upstreams.app.health]
+path = "/"
+interval = "2s"
+timeout = "1s"
+method = "HEAD"
+host = "app.localhost"
+expect_status = "2xx,3xx"
+rise = 1
+fall = 4
+
+# A hostname server, looked up again every 30 seconds. Only the first address the system
+# resolver gives for localhost is dialed, so listen on both 127.0.0.1 and ::1.
+[upstreams.named]
+servers = [{ addr = "localhost:18202", dns_ttl = "30s" }]
+
+# TLS with verification, a fixed SNI name and an extra CA.
+[upstreams.secure]
+servers = ["127.0.0.1:18203"]
+
+[upstreams.secure.tls]
+verify = true
+sni = "origin.localhost"
+ca_file = "examples/acme-demo/pebble.minica.pem"
+
+# TLS without verification (development only), SNI taken from the request Host.
+[upstreams.unverified]
+servers = ["[::1]:18204"]
+
+[upstreams.unverified.tls]
+verify = false
+sni = "host"
+
+[sites.app]
+upstream = "app"
+response = [
+  { set_header = { name = "X-Served-By", value = "kitchen-sink" } },
+  { del_header = "Server" },
+  { replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https://${1}" } },
+]
+
+# Site rules run after the listener rules pick the site. `proxy` is allowed only here.
+[[sites.app.rules]]
+match = { method = "POST" }
+then = [{ track = "per_ip" }, { set_header = { name = "X-Demo-Write", value = "{method}" } }]
+
+[[sites.app.rules]]
+match = { path = { prefix = "/named" } }
+then = [{ proxy = "named" }]
+
+[sites.named]
+upstream = "named"
+
+[sites.secure]
+upstream = "secure"
+
+[sites.unverified]
+upstream = "unverified"
+
+# --- Cleartext listener ----------------------------------------------------------------------
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:18200", "[::1]:18200"]
+default_site = "app"
+upgrade_idle_timeout = "5m"         # WebSocket and other upgrades
+
+# 1. Take the client address from the trusted peer's header. Keep this first: every later
+#    src_ip, asn and per-source rule sees the new address.
+[[listeners.rules]]
+match = { src_ip = "@trusted_peers" }
+then = [{ set_real_ip = "local_proxy" }]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, content_type = "text/plain", body = "ok\n" } }]
+
+# 2. ASN rules. `in` never matches an address without an AS number; `not_in` always does,
+#    hence the exemption of local and private clients.
+[[listeners.rules]]
+match = { asn = { in = [64500] } }
+then = [{ deny = 403 }]
+
+[[listeners.rules]]
+match = { all = [
+  { path = { prefix = "/members" } },
+  { asn = { not_in = [64501] } },
+  { not = { src_ip = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"] } },
+] }
+then = [{ deny = 403 }]
+
+# 3. Request header rewrites (non-terminal: the walk goes on).
+[[listeners.rules]]
+then = [
+  { set_header = { name = "X-Demo-Client", value = "{src_ip}" } },
+  { del_header = "X-Internal-Debug" },
+]
+
+# 4. Stick tables: count first, then compare.
+[[listeners.rules]]
+match = { path = { prefix = "/api" } }
+then = [{ set_var = { name = "tier", value = "api" } }, { track = "per_ip" }, { track = "per_tier" }]
+
+[[listeners.rules]]
+match = { header = { name = "X-Api-Key", present = true } }
+then = [{ track = "per_api_key" }]
+
+[[listeners.rules]]
+match = { var = { name = "tier", equals = "api" } }
+then = [{ set_header = { name = "X-Demo-Tier", value = "api" } }]
+
+[[listeners.rules]]
+match = { path = { prefix = "/api" }, rate = { table = "per_ip", counter = "http_req_rate", above = 5 } }
+then = [{ deny = 429 }]
+
+[[listeners.rules]]
+match = { any = [
+  { rate = { table = "per_api_key", counter = "http_req_rate", above = 20 } },
+  { rate = { table = "per_tier", counter = "http_req_rate", above = 1000 } },
+  { rate = { table = "per_ip", counter = "conn_cur", above = 50 } },
+] }
+then = [{ deny = 429 }]
+
+# Each request for /flag raises the caller's general-purpose counter 0; above 3, it is held.
+[[listeners.rules]]
+match = { path = "/flag" }
+then = [{ track = "per_ip" }, { inc_gpc = { table = "per_ip", index = 0 } }]
+
+[[listeners.rules]]
+match = { path = "/flag", rate = { table = "per_ip", counter = "gpc[0]", above = 3 } }
+then = [{ tarpit = {} }]            # defaults: status 429, delay 10s
+
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_err_rate", above = 100 } }
+then = [{ tarpit = { status = 503, delay = "5s" } }]
+
+[[listeners.rules]]
+match = { path = "/slow" }
+then = [{ tarpit = { status = 429, delay = "2s" } }]
+
+# 5. Header, query and method tests. Each header matcher takes exactly one test.
+[[listeners.rules]]
+match = { any = [
+  { header = { name = "User-Agent", exact = "BadClient/1.0" } },
+  { header = { name = "User-Agent", contains = "scraper" } },
+  { header = { name = "User-Agent", contains_any = ["harvester", "grabber"] } },
+  { header = { name = "Referer", regex = "^https?://spam\\.example\\.test/" } },
+] }
+then = [{ deny = 403 }]
+
+[[listeners.rules]]
+match = { path = "/needs-token", header = { name = "X-Demo-Token", present = false } }
+then = [{ respond = { status = 401, body = "token required\n" } }]
+
+[[listeners.rules]]
+match = { query = { param = "trace", present = true } }
+then = [{ set_header = { name = "X-Demo-Trace", value = "{path}?{query}" } }]
+
+[[listeners.rules]]
+match = { query = { param = "debug", exact = "1" } }
+then = [{ respond = { status = 200, content_type = "text/plain", body = "debug\n" } }]
+
+[[listeners.rules]]
+match = { method = ["PUT", "DELETE"], path = { prefix = "/readonly" } }
+then = [{ respond = { status = 405, body = "read only\n" } }]
+
+# 6. Redirect, handler and payment.
+[[listeners.rules]]
+match = { path = "/old" }
+then = [{ redirect = { status = 301, location = "/new?from={host}" } }]
+
+[[listeners.rules]]
+match = { path = { regex = "^/go/[A-Za-z0-9]{1,64}$" } }
+then = [{ handler = "click_redirect" }]
+
+# x402 marks the request as payment-gated and does not end the walk: here the next action
+# answers it once paid.
+[[listeners.rules]]
+match = { path = "/paid", bot = true, method = ["GET", "HEAD"] }
+then = [{ x402 = {} }, { respond = { status = 200, body = "paid content\n" } }]
+
+[[listeners.rules]]
+match = { path = "/paid", bot = false }
+then = [{ respond = { status = 200, body = "free for people\n" } }]
+
+[[listeners.rules]]
+match = { path = "/premium" }
+then = [{ x402 = { price = "0.10" } }, { respond = { status = 200, body = "premium content\n" } }]
+
+# 7. Routing by host (exact, list, suffix, map) and by path.
+[[listeners.rules]]
+match = { host = "static.localhost" }
+then = [{ respond = { status = 200, content_type = "text/plain", body = "static\n" } }]
+
+[[listeners.rules]]
+match = { host = "@listed_hosts" }
+then = [{ respond = { status = 200, body = "listed host\n" } }]
+
+[[listeners.rules]]
+match = { host = { suffix = ".wild.localhost" } }
+then = [{ site = "named" }]
+
+[[listeners.rules]]
+match = { host = { map = "hosts" } }
+then = [{ site = { from_map = "hosts" } }]
+
+# A lookup that finds nothing skips the rule.
+[[listeners.rules]]
+then = [{ site = { from_map = "suffixes" } }]
+
+[[listeners.rules]]
+match = { path = { prefix = "/secure" } }
+then = [{ site = "secure" }]
+
+[[listeners.rules]]
+match = { path = { prefix = "/unverified" } }
+then = [{ site = "unverified" }]
+
+# Listener response actions. `always` also applies them to answers anvil makes itself.
+[[listeners.response]]
+set_header = { name = "X-Content-Type-Options", value = "nosniff", always = true }
+
+# --- HTTPS listener --------------------------------------------------------------------------
+
+# Hosts matched here are the names [acme] plans certificates for (`anvil validate -v`).
+[[listeners]]
+name = "https"
+bind = ["127.0.0.1:18243"]
+tls = "auto"
+default_site = "app"
+
+[[listeners.rules]]
+match = { host = "app.localhost" }
+then = [{ site = "app" }]
+
+[[listeners.rules]]
+match = { host = "static.localhost" }
+then = [{ respond = { status = 200, content_type = "text/plain", body = "static over TLS\n" } }]
+
+# A wildcard name: only DNS-01 can prove it.
+[[listeners.rules]]
+match = { host = { suffix = ".wild.localhost" } }
+then = [{ site = "named" }]
+
+[[listeners.response]]
+set_header = { name = "Strict-Transport-Security", value = "max-age=300" }

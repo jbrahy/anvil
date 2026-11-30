@@ -1,0 +1,3 @@
+# exact host -> site
+mapped.localhost  app
+named.localhost   named

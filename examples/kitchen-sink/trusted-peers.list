@@ -1,0 +1,4 @@
+# Peers whose X-Demo-Client-IP header is believed. Loopback only, so that curl can pretend to
+# be another client. In production list your proxy's or CDN's own ranges.
+127.0.0.1/32
+::1/128
