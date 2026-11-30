@@ -27,7 +27,9 @@ It is a test, not a deployment.
    ```
 3. Fund it with test USDC: open https://faucet.circle.com, pick Base Sepolia, paste the address.
    The payer needs no test ETH; the facilitator pays the gas.
-4. Edit `examples/x402-testnet/anvil.toml`: set `pay_to` to your receiving address. Then check it:
+4. Edit `examples/x402-testnet/anvil.toml`: set `pay_to` to your receiving address. It keeps
+   `max_authorization_seconds = 3600` because the Go x402 client signs every authorization for
+   an hour, whatever the offered `maxTimeoutSeconds`. Then check it:
    ```bash
    target/debug/anvil validate examples/x402-testnet/anvil.toml
    ```

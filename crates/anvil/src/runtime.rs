@@ -12,7 +12,7 @@ use anvil_handlers::{Builder, HandlerRegistry, Runner};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
 use anvil_proxy::{Resolve, Upstreams};
 use anvil_tls::{CertStore, SniResolver};
-use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig};
+use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig, ReplaySet};
 use arc_swap::ArcSwap;
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,9 @@ pub struct Runtime {
     pub(crate) body_gap: BTreeMap<String, Duration>,
     /// The facilitator client; set exactly when the config has an `[x402]` section.
     pub(crate) facilitator: Option<Arc<Facilitator>>,
+    /// The payment authorizations in use, shared by every snapshot so a reload forgets
+    /// none; set exactly when `facilitator` is.
+    pub(crate) replay: Option<Arc<ReplaySet>>,
     /// When this snapshot was built.
     pub(crate) loaded_at: time::OffsetDateTime,
 }
@@ -51,7 +54,8 @@ impl Runtime {
     /// Builds the facilitator client (reading the credentials file when `auth = "cdp"`),
     /// then the upstream clients, and starts their health checks (needs a tokio runtime).
     /// `roots` overrides the system trust roots for the facilitator; `permits` is the
-    /// process's facilitator in-flight cap, shared by every snapshot. Nothing starts when
+    /// process's facilitator in-flight cap and `replay` its record of payment authorizations
+    /// in use, both shared by every snapshot. Nothing starts when
     /// the facilitator cannot be built. Servers that `previous` also has keep their
     /// admin state. `resolver`, only without `previous`, replaces the system resolver for
     /// hosts with `dns_ttl`; later snapshots keep it.
@@ -62,6 +66,7 @@ impl Runtime {
         resolver: Option<Arc<dyn Resolve>>,
         roots: Option<&RootCertStore>,
         permits: &Arc<Semaphore>,
+        replay: &Arc<ReplaySet>,
     ) -> Result<Runtime, String> {
         let facilitator = match policy.x402() {
             None => None,
@@ -69,6 +74,7 @@ impl Runtime {
                 facilitator(x, roots)?.with_permits(permits.clone()),
             )),
         };
+        let replay = facilitator.as_ref().map(|_| replay.clone());
         let upstreams = Arc::new(match resolver {
             Some(r) => Upstreams::with_resolver(policy.upstreams(), r),
             None => Upstreams::replacing(policy.upstreams(), previous),
@@ -87,6 +93,7 @@ impl Runtime {
             upstreams,
             body_gap,
             facilitator,
+            replay,
             loaded_at: time::OffsetDateTime::now_utc(),
         })
     }
@@ -480,6 +487,8 @@ struct Inner {
     facilitator_roots: Option<RootCertStore>,
     /// Facilitator calls in flight, across every snapshot: a reload never adds a second cap.
     facilitator_permits: Arc<Semaphore>,
+    /// The x402 payment authorizations in use, across every snapshot: a reload forgets none.
+    replay: Arc<ReplaySet>,
     /// One reload at a time; also held by `certs_written`, so a certificate store loaded
     /// before a write is never swapped in after the store loaded after it. A binary
     /// upgrade handoff holds it throughout, so the listeners do not change under it.
@@ -647,6 +656,7 @@ impl ReloadHandle {
         let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
         let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
+        let replay = Arc::new(ReplaySet::default());
         let runtime = Runtime::new(
             policy,
             registry,
@@ -654,6 +664,7 @@ impl ReloadHandle {
             dns,
             facilitator_roots.as_ref(),
             &facilitator_permits,
+            &replay,
         )?;
         let certs = loaded
             .config
@@ -682,6 +693,7 @@ impl ReloadHandle {
                 resolver,
                 facilitator_roots,
                 facilitator_permits,
+                replay,
                 lock: tokio::sync::Mutex::new(()),
                 handoff: Arc::new(AtomicBool::new(false)),
                 handed_off: watch::channel(HandedOff::No).0,
@@ -1048,6 +1060,7 @@ impl ReloadHandle {
             upstreams: old.upstreams.clone(),
             body_gap: old.body_gap.clone(),
             facilitator: old.facilitator.clone(),
+            replay: old.replay.clone(),
             loaded_at: time::OffsetDateTime::now_utc(),
         };
         // Maps and lists feed the certificate names.
@@ -1205,6 +1218,7 @@ impl ReloadHandle {
                 None,
                 inner.facilitator_roots.as_ref(),
                 &inner.facilitator_permits,
+                &inner.replay,
             )
             .map_err(|e| vec![e])?;
             Ok::<_, Vec<String>>((next, Arc::new(runtime)))
@@ -1610,6 +1624,7 @@ then = [{ site = "a" }]
             None,
             None,
             &permits,
+            &Arc::default(),
         );
         let rt = Arc::new(rt.unwrap());
         let weak = Arc::downgrade(&rt);

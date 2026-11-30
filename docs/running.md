@@ -2104,7 +2104,8 @@ slots until the resolver gives up.
 before the handler and settles on any 2xx or 3xx, so **a paid request is charged for the
 302, a fallback 302 included**. A 502 is not charged. The click server has been called
 before settlement, and a failed settlement replaces the answer with 402. As on every paid
-route, methods other than `GET` and `HEAD` are not charged (here they get 405).
+route, a method other than `GET` and `HEAD` gets 405 from the payment gate, before the
+handler.
 
 **Logs.** The access log line of a request the policy gave to `click_redirect` has a
 `handler` key with the name and `upstream` null. Every answer the handler itself writes
@@ -2113,7 +2114,8 @@ on `term` do not see click failures; the stderr line below gives the reason. Whe
 answers in place of the handler (503 `handler_limit`, 504 `handler_timeout`, 500
 `internal`) the line has `outcome` `error`, and still the `handler` key. On a paid route
 the key and `outcome` `handler` are there even when the handler was never called: a 402
-from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`) never reached
+from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`), or its 405
+(`method_not_allowed`), never reached
 it, so check the `x402` field. Each call with a valid method and token that runs to its end
 also writes one `INFO` line to stderr:
 
@@ -2248,7 +2250,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
-| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
+| `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 
@@ -2291,7 +2293,19 @@ Nothing is charged unless a rule says so, and no test or demo here contacts a re
 - The `bot` matcher decides who is a bot: a case-insensitive User-Agent substring match against the
   built-in list (or `bot_list`, plus `bot_list_extra`). A request with no User-Agent is not a bot,
   and HTTP libraries such as curl are not on the built-in list.
-- Only `GET` and `HEAD` are ever charged, whatever the rule says. A bot's `POST` is served as usual.
+- Only `GET` and `HEAD` can be charged. Any other method (`POST`, `PUT`, `OPTIONS` and so on) on a
+  request a rule marked for payment gets `405 Method Not Allowed` with `Allow: GET, HEAD`, never the
+  resource, and no facilitator call (log `x402 = "method_not_allowed"`). To serve a bot's `POST`,
+  limit the marking rule to `method = ["GET", "HEAD"]`, as the usual rule below does; a request no
+  rule marks is served as usual.
+- The same goes for CORS. A marking rule with no method test also marks `OPTIONS`, so a CORS
+  preflight gets `405` and the browser never sends the real request. A browser x402 client always
+  triggers a preflight on a cross-origin paid request, because `PAYMENT-SIGNATURE` is not a
+  CORS-safelisted header. If browsers are to pay, use `method = ["GET", "HEAD"]` so that the
+  preflight is not marked and goes to the upstream (or a rule) that answers it.
+- Methods are case-sensitive, and anvil accepts only `GET`, `HEAD`, `POST`, `PUT`, `DELETE`,
+  `OPTIONS` and `PATCH`. Anything else (`get`, `Get`, `PURGE`, `PROPFIND`) gets `501` before any
+  rule runs, so a lowercase `get` cannot slip past a `method = ["GET", "HEAD"]` rule.
 - `deny` is never charged: a denied request is denied, and a later deny cancels the marker.
 - The usual rule, at the top of a listener's rules:
 
@@ -2318,7 +2332,9 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
-| `max_timeout_seconds` | `60` | Nonzero. Offered to the client. |
+| `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`: how long to sign the authorization for. |
+| `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, at least `max_timeout_seconds`. Never offered: the longest authorization accepted. One whose `validBefore` is more than this plus 60 seconds (clock skew) away is refused. Some clients ignore the offer and always sign for an hour (the Go x402 SDK's exact EVM client does); set `3600` to accept them, at the cost of replay record entries that live that long. |
+| `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](#replay-record) holds. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
 
@@ -2343,12 +2359,24 @@ directory.
    JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is
    not contacted. Log `x402 = "challenged"`.
 2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
-   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, and the authorization
-   window is current. A failure is a fresh `402` with `error` set. Log `invalid`.
-3. Verify: `POST /verify` at the facilitator (2s timeout). Invalid is a `402` with `error` (log
+   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, its `payload` is
+   exactly an EIP-3009 `signature` and `authorization` (the latter with exactly `from`, `to`, `value`,
+   `validAfter`, `validBefore` and `nonce`, all strings; any other member, such as
+   `permit2Authorization`, is refused, since Permit2 is not supported), and the authorization
+   window is current. Its `validBefore` must be more than 6 seconds away (the reference facilitator's
+   floor; it does not guarantee time to settle, since verify and settle may take up to 2 and 5 seconds)
+   and at most `max_authorization_seconds` plus 60 seconds of clock skew away, so a client cannot sign
+   one authorization that stays usable for years. A failure is a fresh `402` with `error` set. Log
+   `invalid`.
+3. Replay check, still without any call: the authorization (its payer address and EIP-3009 nonce,
+   compared as bytes, so hex case does not matter) is recorded before verify. One that is already
+   recorded, because another request carrying it is being verified or settled or because it was or
+   may have been charged, gets a fresh `402` with `error` `payment authorization already used`
+   (log `replayed`). Sign a new authorization to pay again. See [Replay record](#replay-record).
+4. Verify: `POST /verify` at the facilitator (2s timeout). Invalid is a `402` with `error` (log
    `invalid`). A facilitator error, a timeout, a refused or stalled connection, or the in-flight cap
    below is a `402` with `error` (log `facilitator_error`). The upstream is not contacted in any of these.
-4. Verified: the request is routed and served as usual, then, before the response head is sent and only
+5. Verified: the request is routed and served as usual, then, before the response head is sent and only
    for a 2xx or 3xx, `POST /settle` (5s timeout).
    - Settle succeeds: the response goes out with `PAYMENT-RESPONSE` (log `paid`).
    - Settle fails: the response is discarded and the bot gets `402` with `PAYMENT-RESPONSE` holding
@@ -2359,14 +2387,17 @@ directory.
      with `invalid` if they hold anything that cannot sit in a header (control or non-ASCII characters),
      before they reach a header, a body or the log.
    - A 4xx or 5xx response is sent as is, with no settle and no charge (log `not_settled`).
-5. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
+6. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
    so the upstream never sees a bearer payment authorization.
 
 | Condition | Status | `x402` log |
 |---|---|---|
+| Marked for payment, method not `GET` or `HEAD` | 405, `Allow: GET, HEAD` | `method_not_allowed` |
 | Bot, no payment header | 402 | `challenged` |
 | Local check fails, or verify says invalid | 402 | `invalid` |
+| Authorization already in use or charged | 402 | `replayed` |
+| Replay record full | 402 | `replay_full` |
 | Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |
 | Verified, 2xx or 3xx, settle succeeded | the response | `paid` |
 | Verified, settle failed | 402 | `settle_failed` |
@@ -2383,7 +2414,75 @@ The access log never holds a payment header, a payload, a signature, a token or 
   payloads cannot fill every permit with verify calls and leave a paid request unable to settle. A
   settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
+- The replay record holds at most `replay_capacity` charged authorizations plus 8,192 in flight
+  (about 19 MiB at the default); see below.
 - Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
+
+### Replay record
+
+Anvil keeps, in memory, the authorizations it is working on or has charged, so within one process
+a signed payment is verified and settled at most once at a time and is never served twice. That
+guarantee is the process's own, because the record belongs to the process:
+
+- Every reload keeps it, including a reload that removes `[x402]` and a later one that adds it
+  back. A new `replay_capacity` applies from the next payment; set below the entries already held,
+  it refuses new payments until enough of them expire.
+- A restart empties it, and so does a [binary upgrade](#binary-upgrade): the old and the new
+  process each have their own record, and the new one starts empty.
+- Each anvil instance has its own.
+
+Across a restart, a binary upgrade or several instances, anvil itself does not refuse a replay. An
+authorization charged by another process (or by this one before it restarted) passes the local
+checks, reaches the facilitator and the upstream again, and is refused only because the
+facilitator's settle fails for a nonce already used on chain: the chain never accepts one EIP-3009
+nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
+entirely on the facilitator reporting that failure. If your facilitator's settle might be
+idempotent (answering success again for a nonce it already settled), run a single instance, or
+put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header to route by payer (the
+authorization's `from` address), so the same payer always reaches the same instance; an ordinary
+load balancer cannot see that address. Even then a restart or upgrade empties the record, so a replay right after one could be
+served again.
+
+- An entry is made before verify and lives until 60 seconds after the authorization's
+  `validBefore`, which the local check holds to at most `max_authorization_seconds` plus 60 seconds
+  away. The extra 60 seconds cover a system clock stepped forward by up to a minute: an entry
+  dropped early could be replayed once the clock is set back.
+- It is removed at once when nothing was charged, so the same signature can be retried: verify said
+  invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator answered that
+  settle failed and named no transaction, settle was refused by the in-flight cap (no call), or the
+  request ended before settle.
+- It is kept until it expires when the payment was charged, or may have been: settle succeeded,
+  the facilitator answered that settle failed but named a transaction (it may still land on chain),
+  or the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
+  `settle_outcome_unknown` should check the chain before signing a new authorization, because the
+  first one may have been paid.
+- Two limits, and when either is reached, after dropping expired entries, new payments get a `402`
+  with `error` `too many payments in progress` (log `replay_full`): anvil refuses rather than skip
+  the check.
+  - Kept entries: at most `replay_capacity` (default 65,536). Each is a verified payment that was,
+    or may have been, charged, so filling it takes that many payments that reached settle within
+    one entry lifetime, at most `max_authorization_seconds + 120` seconds (the window, 60 seconds
+    of clock skew in `validBefore`, and the 60 seconds an entry outlives it). Sustained, that is
+    `replay_capacity / (max_authorization_seconds + 120)` paid requests a second: about 364 a
+    second at the defaults (65,536 over 180 seconds), but only about 18 a second with
+    `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
+    window to keep the same rate. A request that may be charged is always given room, so the kept
+    entries can pass the capacity by the in-flight cap.
+  - In-flight entries (being verified, or verified and waiting for the response to settle): at
+    most 8,192, counted apart, so they never take room from kept ones. These cost nothing: the
+    entry is made before verify, and one released without a charge leaves nothing behind. Entries
+    waiting on verify are few, because at most 56 verify calls run at once (each at most 2
+    seconds) and a payment refused by that cap is released at once. Entries verified and waiting
+    for the response need a payment the facilitator accepts, but nothing is charged until settle,
+    and a request held open (a slow upstream, a slow HTTP/2 stream) holds its entry. Holding 8,192
+    at once refuses new payments until they end, as the facilitator in-flight cap does. Over
+    HTTP/1 the default `max_connections` (8000) binds first; over HTTP/2 each connection can carry
+    up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
+    payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
+    seconds) and costs about 2 MiB.
+- Memory: about 250 to 290 bytes per entry (hash table and expiry index, measured), so about 19 MiB
+  with the default capacity and the in-flight cap full (about 18 MiB for the 65,536 kept entries
+  alone), and about 1.1 GiB at the largest `replay_capacity`.
 
 ### Consequences of charging every bot
 

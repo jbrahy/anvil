@@ -155,6 +155,8 @@ impl Recorded {
 pub enum Step {
     Write(Vec<u8>),
     Sleep(Duration),
+    /// Wait until the watched value is true.
+    Until(tokio::sync::watch::Receiver<bool>),
     Close,
 }
 
@@ -243,6 +245,9 @@ where
                                 }
                             }
                             Step::Sleep(d) => tokio::time::sleep(d).await,
+                            Step::Until(mut open) => {
+                                let _ = open.wait_for(|v| *v).await;
+                            }
                             Step::Close => break 'conn,
                         }
                     }

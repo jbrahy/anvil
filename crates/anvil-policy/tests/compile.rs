@@ -1162,6 +1162,81 @@ fn x402_section_fields_validated_and_collected() {
     assert!(compile(&x402_src(X402_OK, ""), FILES).is_ok());
 }
 
+/// The `[x402]` section with `line` added, compiled: its errors' messages, or the policy.
+fn x402_with(line: &str) -> Result<Policy, Vec<String>> {
+    compile(&x402_src(&format!("{X402_OK}{line}\n"), X402_RULE), FILES)
+        .map_err(|e| e.into_iter().map(|d| d.message).collect())
+}
+
+#[test]
+fn max_timeout_seconds_bounded() {
+    // Regression: a 0, 1 or years-long timeout compiling. Offered to clients, it sets how
+    // long they sign authorizations for, so it must leave time to verify and settle and
+    // must not keep authorizations (and their replay entries) alive for months.
+    for ok in [10, 60, 86_400] {
+        let p = x402_with(&format!("max_timeout_seconds = {ok}"))
+            .unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert_eq!(p.x402().unwrap().max_timeout_seconds, ok);
+    }
+    for bad in [0, 1, 9, 86_401, 4_000_000_000u32] {
+        let e = x402_with(&format!("max_timeout_seconds = {bad}")).unwrap_err();
+        assert_eq!(e.len(), 1, "{bad}: {e:?}");
+        assert!(
+            e[0].contains("max_timeout_seconds must be from 10 to 86400"),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn acceptance_window_and_replay_capacity() {
+    // Regression (R8): no way to accept clients that sign for longer than the offered
+    // timeout (the Go SDK signs for an hour) without offering that to everyone, no way to
+    // size the replay record, or either knob compiling out of range.
+    let x = |line: &str| {
+        let p = x402_with(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        let x = p.x402().unwrap().clone();
+        (
+            x.max_timeout_seconds,
+            x.max_authorization_seconds,
+            x.replay_capacity,
+        )
+    };
+    // Defaults: the window accepted is the one offered.
+    assert_eq!(x(""), (60, 60, 65_536));
+    assert_eq!(x("max_timeout_seconds = 90"), (90, 90, 65_536));
+    assert_eq!(x("max_authorization_seconds = 3600"), (60, 3600, 65_536));
+    assert_eq!(x("max_authorization_seconds = 86400"), (60, 86_400, 65_536));
+    assert_eq!(x("replay_capacity = 1024"), (60, 60, 1024));
+    assert_eq!(x("replay_capacity = 4194304"), (60, 60, 4_194_304));
+    for (line, want) in [
+        (
+            "max_authorization_seconds = 9",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 86401",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 30",
+            "max_authorization_seconds (30) must be at least max_timeout_seconds (60)",
+        ),
+        (
+            "replay_capacity = 1023",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+        (
+            "replay_capacity = 4194305",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+    ] {
+        let e = x402_with(line).unwrap_err();
+        assert_eq!(e.len(), 1, "{line}: {e:?}");
+        assert!(e[0].contains(want), "{line}: {e:?}");
+    }
+}
+
 #[test]
 fn cdp_needs_credentials_mode_600() {
     // Regression: accepting a group- or world-readable credentials file, a

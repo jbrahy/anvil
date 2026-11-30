@@ -36,8 +36,8 @@ const EXPECTED: &str = "
     acme.alert_days acme.expect_addresses acme.dns_resolvers acme.nameserver_port
     acme.dns dns.provider=oci dns.endpoint dns.metadata_endpoint dns.auth_endpoint
     x402.price x402.network x402.asset x402.asset_decimals x402.asset_name x402.asset_version
-    x402.pay_to x402.facilitator x402.auth=none x402.max_timeout_seconds x402.bot_list
-    x402.bot_list_extra
+    x402.pay_to x402.facilitator x402.auth=none x402.max_timeout_seconds
+    x402.max_authorization_seconds x402.replay_capacity x402.bot_list x402.bot_list_extra
     click.click_server_url click.token_prefix click.blocked_domains click.insecure_hosts
     static.root static.fallback
     asn.database asn.asn_cache_size asn.asn_cache_ttl
@@ -377,6 +377,8 @@ impl Walk {
             auth,
             credentials_file,
             max_timeout_seconds: _,
+            max_authorization_seconds,
+            replay_capacity: _,
             bot_list,
             bot_list_extra,
         } = x;
@@ -389,6 +391,7 @@ impl Walk {
             "asset_name",
             "asset_version",
             "max_timeout_seconds",
+            "replay_capacity",
         ] {
             self.written(&format!("x402.{key}"), &["x402", key]);
         }
@@ -399,6 +402,10 @@ impl Walk {
             X402Auth::Cdp => panic!("cdp needs a credentials file"),
         }
         assert!(credentials_file.is_none(), "never committed");
+        self.see(
+            "x402.max_authorization_seconds",
+            max_authorization_seconds.is_some(),
+        );
         self.see("x402.bot_list", bot_list.is_some());
         self.see("x402.bot_list_extra", bot_list_extra.is_some());
     }

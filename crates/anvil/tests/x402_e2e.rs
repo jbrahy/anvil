@@ -200,28 +200,541 @@ async fn no_body_without_settled_payment() {
     }
 }
 
-/// Regression: trusting verify alone, so a payment replayed after it settled (the facilitator
-/// refuses the second settle) still gets the page.
+/// The error a local refusal puts in the 402's `PAYMENT-REQUIRED`.
+const REPLAYED: &str = "payment authorization already used";
+
+/// `sig` with its authorization's `from` and `nonce` replaced.
+fn with_ids(sig: &str, from: &str, nonce: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    p["payload"]["authorization"]["from"] = json!(from);
+    p["payload"]["authorization"]["nonce"] = json!(nonce);
+    STANDARD.encode(p.to_string())
+}
+
+/// Regression (B10): one signed authorization accepted again after it settled (anvil relied
+/// on the facilitator alone, so each replay cost an upstream fetch plus verify and settle).
+/// The replay gets a 402 offer with an error and never reaches the facilitator or the
+/// upstream, also when it differs only in the hex case of the payer or the nonce. Logged
+/// `replayed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replay_settle_failure_gets_no_body() {
+async fn replayed_payment_refused_after_settle() {
     for proto in PROTOS {
         let t = setup(proto).await;
-        t.fake.script(
-            vec![valid()],
-            vec![settled(), settle_refused("invalid_transaction_state")],
-        );
         let sig = signature(&t.challenge("/a").await);
+        let sig = with_ids(
+            &sig,
+            "0x00000000000000000000000000000000000000aa",
+            &format!("0x{}", "ab".repeat(32)),
+        );
         let first = t.paid_get("/a", &sig).await;
         assert_eq!(first.status, 200, "{proto:?}: {first:?}");
         assert_eq!(first.text(), UPSTREAM_BODY);
-        let replay = t.paid_get("/a", &sig).await;
-        assert_eq!(replay.status, 402, "{proto:?}: {replay:?}");
-        assert!(!replay.text().contains(UPSTREAM_BODY), "{proto:?}");
-        assert_eq!(
-            replay.decoded("payment-response")["errorReason"],
-            "invalid_transaction_state"
+        let recased = with_ids(
+            &sig,
+            "0x00000000000000000000000000000000000000AA",
+            &format!("0x{}", "AB".repeat(32)),
         );
-        assert_eq!(t.fake.settles(), 2);
+        for (n, replay) in [&sig, &recased].into_iter().enumerate() {
+            let r = t.paid_get("/a", replay).await;
+            assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+            assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+            assert_eq!(
+                r.decoded("payment-required")["error"],
+                REPLAYED,
+                "{proto:?}"
+            );
+            assert!(r.header("payment-response").is_none(), "{proto:?}");
+            let line = t.line(3 + n).await;
+            assert_eq!(line["x402"], "replayed", "{proto:?}: {line}");
+            assert_eq!(line["status"], 402, "{proto:?}: {line}");
+        }
+        assert_eq!(t.fake.verifies(), 1, "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+        // A new authorization from the same payer is not a replay.
+        assert_eq!(t.pay("/a").await.status, 200, "{proto:?}");
+    }
+}
+
+/// `sig` with `edit` applied to its decoded payment JSON.
+fn edited(sig: &str, edit: &dyn Fn(&mut Value)) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    edit(&mut p);
+    STANDARD.encode(p.to_string())
+}
+
+/// Regression (round 2): a payment payload with members beyond the EIP-3009 `signature` and
+/// `authorization` (a Permit2 `permit2Authorization` beside them, say) or missing one passing
+/// the local checks and reaching the facilitator, though the replay key and the validity
+/// window come from `authorization` alone. Each is refused with a 402 before any facilitator
+/// call (log `invalid`) and leaves no replay entry: the unedited signature then goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_must_be_exactly_eip3009() {
+    const SHAPE: &str = "payment payload is not an EIP-3009 authorization";
+    const MALFORMED: &str = "malformed payment authorization";
+    type Edit = (&'static str, &'static str, fn(&mut Value));
+    let cases: [Edit; 6] = [
+        ("extra outer member", SHAPE, |p| {
+            p["payload"]["permit2Authorization"] = json!({"from": PAYER});
+        }),
+        ("extra inner member", SHAPE, |p| {
+            p["payload"]["authorization"]["spender"] = json!(PAY_TO);
+        }),
+        ("missing outer member", SHAPE, |p| {
+            p["payload"].as_object_mut().unwrap().remove("signature");
+        }),
+        ("missing inner member", SHAPE, |p| {
+            let auth = p["payload"]["authorization"].as_object_mut().unwrap();
+            auth.remove("validAfter");
+        }),
+        ("signature not a string", MALFORMED, |p| {
+            p["payload"]["signature"] = json!(65);
+        }),
+        ("inner member not a string", MALFORMED, |p| {
+            p["payload"]["authorization"]["value"] = json!(250000);
+        }),
+    ];
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+        for (n, (what, error, edit)) in cases.iter().enumerate() {
+            let r = t.paid_get("/a", &edited(&sig, edit)).await;
+            assert_eq!(r.status, 402, "{proto:?} {what}: {r:?}");
+            assert_eq!(
+                r.decoded("payment-required")["error"],
+                *error,
+                "{proto:?} {what}"
+            );
+            let line = t.line(2 + n).await;
+            assert_eq!(line["x402"], "invalid", "{proto:?} {what}: {line}");
+        }
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+        assert!(t.up.seen().is_empty(), "{proto:?}");
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+    }
+}
+
+/// `sig` with its authorization's `validBefore` set to now plus `secs`.
+fn valid_for(sig: &str, secs: u64) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    p["payload"]["authorization"]["validBefore"] = json!((now + secs).to_string());
+    STANDARD.encode(p.to_string())
+}
+
+/// Regression (R8): the only way to accept a client that signs for an hour whatever the offer
+/// says (the Go SDK's exact EVM client) was to offer an hour to every client. By default
+/// such an authorization is refused before any call; with `max_authorization_seconds = 3600`
+/// it is accepted while the offer still says 60 seconds, and one longer is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_authorization_seconds_accepts_longer_signatures() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = valid_for(&signature(&t.challenge("/a").await), 3600);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            "payment authorization outlives the offered timeout"
+        );
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+
+        let t = setup_with(proto, |cfg, _| {
+            cfg.replace("[x402]\n", "[x402]\nmax_authorization_seconds = 3600\n")
+        })
+        .await;
+        let required = t.challenge("/a").await;
+        assert_eq!(required["accepts"][0]["maxTimeoutSeconds"], 60, "{proto:?}");
+        let r = t
+            .paid_get("/a", &valid_for(&signature(&required), 3600))
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        let r = t
+            .paid_get("/a", &valid_for(&signature(&required), 3600 + 61 + 5))
+            .await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(t.fake.verifies(), 1, "{proto:?}");
+    }
+}
+
+/// Regression (B10): two requests carrying the same payment at the same time both verified
+/// (and both fetched upstream). With verify slow, exactly one verify call reaches the
+/// facilitator: one request is served and the other refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_duplicate_payment_verified_once() {
+    for proto in PROTOS {
+        let t = Arc::new(setup(proto).await);
+        let sig = signature(&t.challenge("/a").await);
+        t.fake.script(
+            vec![Answer::Slow(
+                std::time::Duration::from_millis(500),
+                json!({"isValid": true, "payer": PAYER}),
+            )],
+            vec![settled()],
+        );
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let (t, sig) = (t.clone(), sig.clone());
+                tokio::spawn(async move { t.paid_get("/a", &sig).await })
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for task in tasks {
+            let r = task.await.unwrap();
+            if r.status == 402 {
+                assert_eq!(
+                    r.decoded("payment-required")["error"],
+                    REPLAYED,
+                    "{proto:?}"
+                );
+            }
+            statuses.push(r.status);
+        }
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 402], "{proto:?}");
+        assert_eq!(t.fake.verifies(), 1, "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+    }
+}
+
+/// Regression (B10): the replay record kept for a payment that charged nothing, so an honest
+/// retry of the same signature is refused; or dropped for one whose settle may have gone
+/// through on chain, so it is verified and settled again. Verify invalid, a verify the
+/// facilitator never answered, an upstream 500 (not settled) and a settle the facilitator
+/// refused each let the same signature through to verify again; a settle whose outcome is
+/// unknown (the facilitator dropped the connection) keeps it refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_entry_released_only_when_nothing_charged() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+
+        t.fake.script(vec![invalid()], vec![settled()]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 402, "{proto:?}");
+        t.fake.script(vec![Answer::Drop], vec![settled()]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 402, "{proto:?}");
+        t.fake
+            .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-response")["errorReason"],
+            "insufficient_funds"
+        );
+        assert_eq!(t.fake.verifies(), 3, "{proto:?}: a retry was refused");
+        t.fake.script(vec![valid()], vec![settled()]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(t.fake.verifies(), 4, "{proto:?}");
+
+        // Not settled: an upstream error is sent as is and the signature stays usable.
+        let sig = signature(&t.challenge("/broken").await);
+        for n in 1..=2 {
+            let r = t.paid_get("/broken", &sig).await;
+            assert_eq!(r.status, 500, "{proto:?} try {n}: {r:?}");
+        }
+        assert_eq!(t.fake.verifies(), 6, "{proto:?}");
+        assert_eq!(t.fake.settles(), 2, "{proto:?}");
+
+        // Settle outcome unknown: the authorization may be spent, so it stays refused.
+        let sig = signature(&t.challenge("/a").await);
+        t.fake.script(vec![valid()], vec![Answer::Drop]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-response")["errorReason"],
+            "settle_outcome_unknown"
+        );
+        t.fake.script(vec![valid()], vec![settled()]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!(t.fake.verifies(), 7, "{proto:?}");
+        assert_eq!(t.fake.settles(), 3, "{proto:?}");
+    }
+}
+
+/// Regression (B10, round 1): the replay record growing past `replay_capacity`, skipping the
+/// check once full (fail open), or counting requests still in flight against it. With
+/// `replay_capacity = 1024`, 1024 paid requests fill it; the next payment gets a 402 with
+/// `too many payments in progress` (logged `replay_full`) and never reaches the facilitator,
+/// while a replay of a recorded one is still refused as used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_full_refuses_new_payments() {
+    const CAPACITY: usize = 1024;
+    for proto in PROTOS {
+        let t = Arc::new(
+            setup_with(proto, |cfg, _| {
+                cfg.replace(
+                    "[x402]\n",
+                    &format!("[x402]\nreplay_capacity = {CAPACITY}\n"),
+                )
+            })
+            .await,
+        );
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        assert_eq!(t.paid_get("/a", &first).await.status, 200, "{proto:?}");
+        for batch in 0..(CAPACITY - 1).div_ceil(32) {
+            let n = 32.min(CAPACITY - 1 - batch * 32);
+            let tasks: Vec<_> = (0..n)
+                .map(|_| {
+                    let (t, sig) = (t.clone(), signature(&required));
+                    tokio::spawn(async move { t.paid_get("/a", &sig).await.status })
+                })
+                .collect();
+            for task in tasks {
+                assert_eq!(task.await.unwrap(), 200, "{proto:?}");
+            }
+        }
+        assert_eq!(t.fake.settles(), CAPACITY, "{proto:?}");
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            "too many payments in progress",
+            "{proto:?}"
+        );
+        let r = t.paid_get("/a", &first).await;
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!(t.fake.verifies(), CAPACITY, "{proto:?}");
+        let lines = t.anvil.log.lines(CAPACITY + 4).await;
+        let full = lines.iter().filter(|l| l["x402"] == "replay_full").count();
+        assert_eq!(full, 1, "{proto:?}");
+    }
+}
+
+/// Regression (B10, round 1): a settle answered `success: false` but naming a transaction
+/// released the entry, though a transaction may have gone on chain, so the same signature was
+/// verified and settled again. Kept: the retry is refused as used. With no transaction named,
+/// it is released and the retry goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_failure_naming_a_transaction_keeps_entry() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let failed_with_tx = Answer::Json(json!({
+            "success": false,
+            "errorReason": "transaction_failed",
+            "payer": PAYER,
+            "transaction": format!("0x{}", "cd".repeat(32)),
+            "network": "eip155:8453",
+        }));
+        let sig = signature(&required);
+        t.fake.script(vec![valid()], vec![failed_with_tx]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        t.fake.script(vec![valid()], vec![settled()]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 1), "{proto:?}");
+
+        let sig = signature(&required);
+        t.fake
+            .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 402, "{proto:?}");
+        t.fake.script(vec![valid()], vec![settled()]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 200, "{proto:?}");
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (3, 3), "{proto:?}");
+    }
+}
+
+/// Polls `done` until it holds, failing after `WAIT`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Regression (B10, round 1): a settle refused for the facilitator's in-flight cap (`Busy`,
+/// no call made) keeping the entry, so the payer's honest retry of the same signature is
+/// refused although nothing was charged. 64 paid requests settle at once and the
+/// facilitator takes 2.5 s to answer them, so they hold every facilitator permit; the next
+/// paid request gets 402 `facilitator_busy` and its settle never reaches the facilitator.
+/// Once the holders are done, the same signature goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_busy_releases_entry() {
+    let holders = anvil_x402::MAX_IN_FLIGHT;
+    for proto in PROTOS {
+        let t = Arc::new(setup(proto).await);
+        let last = signature(&t.challenge("/held-1").await);
+        let target = {
+            let (t, sig) = (t.clone(), last.clone());
+            tokio::spawn(async move { t.paid_get("/held-1", &sig).await })
+        };
+        until("the target upstream", || t.up.seen().len() == 1).await;
+        // Verified in batches under the verify cap, then held at the upstream.
+        let required = t.challenge("/held-0").await;
+        let mut held = Vec::new();
+        for batch in 0..holders / 32 {
+            for _ in 0..32 {
+                let (t, sig) = (t.clone(), signature(&required));
+                held.push(tokio::spawn(async move {
+                    t.paid_get("/held-0", &sig).await.status
+                }));
+            }
+            let want = 1 + 32 * (batch + 1);
+            until("the holders upstream", || t.up.seen().len() == want).await;
+        }
+        let slow = std::time::Duration::from_millis(2500);
+        let paid = json!({
+            "success": true,
+            "payer": PAYER,
+            "transaction": format!("0x{}", "ab".repeat(32)),
+            "network": "eip155:8453",
+        });
+        t.fake.script(vec![valid()], vec![Answer::Slow(slow, paid)]);
+        t.held[0].send_replace(true);
+        until("the holders settling", || t.fake.settles() == holders).await;
+        t.held[1].send_replace(true);
+        let r = target.await.unwrap();
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(
+            r.decoded("payment-response")["errorReason"],
+            "facilitator_busy",
+            "{proto:?}"
+        );
+        assert_eq!(t.fake.settles(), holders, "{proto:?}: Busy made a call");
+        for h in held {
+            assert_eq!(h.await.unwrap(), 200, "{proto:?}");
+        }
+        t.fake.script(vec![valid()], vec![settled()]);
+        let r = t.paid_get("/held-1", &last).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(r.text(), UPSTREAM_BODY, "{proto:?}");
+        assert_eq!(t.fake.verifies(), 1 + holders + 1, "{proto:?}");
+        assert_eq!(t.fake.settles(), holders + 1, "{proto:?}");
+    }
+}
+
+/// A bot's paid GET for `path` on a new HTTP/2 connection, left unanswered: the open
+/// connection, the response and the stream, so the caller can reset it.
+async fn h2_paid_pending(
+    t: &T,
+    path: &str,
+    sig: &str,
+) -> (
+    h2::client::SendRequest<bytes::Bytes>,
+    h2::client::ResponseFuture,
+    h2::SendStream<bytes::Bytes>,
+) {
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (sr, conn) = h2::client::handshake(c.stream).await.unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::get(format!("https://a.test{path}"))
+        .header("user-agent", BOT)
+        .header("payment-signature", sig)
+        .body(())
+        .unwrap();
+    let (resp, stream) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    (sr, resp, stream)
+}
+
+/// Regression (B10, round 1): a request the client abandons while its payment is being
+/// verified keeping the entry (an honest retry refused as used until `validBefore` plus the
+/// 60 s skew). The HTTP/2 stream is reset with verify still unanswered: the stream is logged
+/// with no status (cancelled, not answered at verify's timeout) and the same signature then
+/// goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_during_verify_releases_entry() {
+    let t = setup(Proto::H2).await;
+    let sig = signature(&t.challenge("/a").await);
+    t.fake.script(vec![Answer::Hang], vec![settled()]);
+    let (_sr, resp, mut stream) = h2_paid_pending(&t, "/a", &sig).await;
+    until("verify called", || t.fake.verifies() == 1).await;
+    stream.send_reset(h2::Reason::CANCEL);
+    drop(resp);
+    let line = t.line(2).await;
+    assert!(line["status"].is_null(), "{line}");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    t.fake.script(vec![valid()], vec![settled()]);
+    let r = t.paid_get("/a", &sig).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!((t.fake.verifies(), t.fake.settles()), (2, 1));
+    assert_eq!(t.up.seen().len(), 1);
+}
+
+/// Regression (B10, round 1): a request the client abandons while its payment is being
+/// settled releasing the entry, though the settle may still go through on chain, so the
+/// same signature would be verified and settled again. The HTTP/2 stream is reset with
+/// settle still unanswered: the stream is logged with no status and the same signature is
+/// then refused as used, never reaching the facilitator again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_during_settle_keeps_entry() {
+    let t = setup(Proto::H2).await;
+    let sig = signature(&t.challenge("/a").await);
+    t.fake.script(vec![valid()], vec![Answer::Hang]);
+    let (_sr, resp, mut stream) = h2_paid_pending(&t, "/a", &sig).await;
+    until("settle called", || t.fake.settles() == 1).await;
+    stream.send_reset(h2::Reason::CANCEL);
+    drop(resp);
+    let line = t.line(2).await;
+    assert!(line["status"].is_null(), "{line}");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    t.fake.script(vec![valid()], vec![settled()]);
+    let r = t.paid_get("/a", &sig).await;
+    assert_eq!(r.status, 402, "{r:?}");
+    assert!(!r.text().contains(UPSTREAM_BODY));
+    assert_eq!(r.decoded("payment-required")["error"], REPLAYED);
+    assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 1));
+}
+
+/// Regression (B10): the replay record kept per config snapshot, so a reload forgets every
+/// settled payment and they can all be replayed. After a reload to another facilitator, a
+/// payment settled before it is still refused and the new facilitator never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_record_survives_reload() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 200, "{proto:?}");
+        let second = fake(&t.ca).await;
+        let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
+        std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert!(second.calls.lock().unwrap().is_empty(), "{proto:?}");
+        assert_eq!(t.pay("/a").await.status, 200, "{proto:?}");
     }
 }
 
@@ -301,20 +814,24 @@ async fn log_fields_x402_and_payer() {
         t.paid_get("/a", &sig).await;
         check(4, json!("paid"), json!(PAYER)).await;
         assert_eq!(t.line(4).await["upstream"], "app");
+        let required = t.challenge("/a").await;
+        check(5, json!("challenged"), Value::Null).await;
         t.fake.script(vec![Answer::Drop], vec![settled()]);
-        t.paid_get("/a", &sig).await;
-        check(5, json!("facilitator_error"), Value::Null).await;
+        t.paid_get("/a", &signature(&required)).await;
+        check(6, json!("facilitator_error"), Value::Null).await;
         t.fake
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
+        t.paid_get("/a", &signature(&required)).await;
+        check(7, json!("settle_failed"), json!(PAYER)).await;
         t.paid_get("/a", &sig).await;
-        check(6, json!("settle_failed"), json!(PAYER)).await;
+        check(8, json!("replayed"), Value::Null).await;
         let sig = signature(&t.challenge("/broken").await);
-        // Logged before the next request, which line 8 must be (a line is written after
+        // Logged before the next request, which line 10 must be (a line is written after
         // its response).
-        check(7, json!("challenged"), Value::Null).await;
+        check(9, json!("challenged"), Value::Null).await;
         t.paid_get("/broken", &sig).await;
-        check(8, json!("not_settled"), json!(PAYER)).await;
-        let line = t.line(8).await;
+        check(10, json!("not_settled"), json!(PAYER)).await;
+        let line = t.line(10).await;
         assert_eq!(line["status"], 500);
     }
 }
@@ -411,27 +928,50 @@ async fn startup_fails_on_unusable_credentials() {
     assert!(!err.contains(secret), "{err}");
 }
 
-/// Regression: a rule that marks every method charging a bot's POST (spec 4.2: only GET and
-/// HEAD are ever charged). The `/any` rule matches bots with no method test.
+/// Regression (B9): a rule that marks every method letting a bot's POST, PUT, OPTIONS or
+/// DELETE through for free (only GET and HEAD can be charged, so any other method of a
+/// payment-marked request must never get the resource). The `/any` rule matches bots with no
+/// method test: each other method gets 405 with `Allow: GET, HEAD`, never the body, never
+/// reaches the upstream or the facilitator (even with a payment header), and is logged
+/// `method_not_allowed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_get_and_head_are_charged() {
+async fn paid_route_refuses_other_methods() {
     for proto in PROTOS {
         let t = setup(proto).await;
-        let r = t.send("POST", "/any/x", &[("user-agent", BOT)]).await;
-        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
-        assert_eq!(r.text(), UPSTREAM_BODY);
-        assert!(r.header("payment-required").is_none());
+        let required = t.challenge("/any/x").await;
+        assert_eq!(required["accepts"][0]["amount"], "250000");
+        let sig = signature(&required);
+        let mut lines = 1;
+        for method in ["POST", "PUT", "OPTIONS", "DELETE", "PATCH"] {
+            for paid in [false, true] {
+                let mut headers = vec![("user-agent", BOT)];
+                if paid {
+                    headers.push(("payment-signature", sig.as_str()));
+                }
+                let r = t.send(method, "/any/x", &headers).await;
+                assert_eq!(r.status, 405, "{proto:?} {method} paid={paid}: {r:?}");
+                assert_eq!(r.header("allow"), Some("GET, HEAD"), "{proto:?} {method}");
+                assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?} {method}");
+                assert!(r.header("payment-required").is_none(), "{proto:?} {method}");
+                lines += 1;
+                let line = t.line(lines).await;
+                assert_eq!(line["x402"], "method_not_allowed", "{proto:?}: {line}");
+                assert_eq!(line["status"], 405, "{proto:?}: {line}");
+                assert!(line["upstream"].is_null(), "{proto:?}: {line}");
+            }
+        }
+        assert!(t.up.seen().is_empty(), "{proto:?}: reached the upstream");
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
-        // The same rule does gate a GET.
-        assert_eq!(
-            t.challenge("/any/x").await["accepts"][0]["amount"],
-            "250000"
-        );
+        // A request the rule does not mark (a person's POST) is served as usual.
+        let r = t.send("POST", "/any/x", &[("user-agent", BROWSER)]).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
     }
 }
 
-/// Regression: HEAD left ungated (a free peek at the paid headers) or settled with a body.
-/// An unpaid HEAD gets 402; a paid one gets 200 with a receipt, no body, and is settled.
+/// Regression: HEAD left ungated (a free peek at the paid headers) or settled with a body,
+/// or (B10, round 1) its charged authorization then accepted for the GET. An unpaid HEAD
+/// gets 402; a paid one gets 200 with a receipt, no body, and is settled; a GET with the
+/// same signature is refused as used and never reaches the facilitator or the upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_is_gated_and_settled() {
     for proto in PROTOS {
@@ -440,20 +980,60 @@ async fn head_is_gated_and_settled() {
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(r.body.is_empty());
         let required = r.decoded("payment-required");
+        let sig = signature(&required);
         let r = t
             .send(
                 "HEAD",
                 "/a",
-                &[
-                    ("user-agent", BOT),
-                    ("payment-signature", &signature(&required)),
-                ],
+                &[("user-agent", BOT), ("payment-signature", &sig)],
             )
             .await;
         assert_eq!(r.status, 200, "{proto:?}: {r:?}");
         assert!(r.body.is_empty(), "{proto:?}: {r:?}");
         assert_eq!(r.decoded("payment-response")["success"], true);
         assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 1), "{proto:?}");
+        assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+    }
+}
+
+/// Regression (B9, round 1): a method spelled other than GET or HEAD (lowercase, mixed
+/// case or an extension method) taken for GET, or let past the gate, and served unpaid.
+/// Methods are case-sensitive and anvil only accepts GET, HEAD, POST, PUT, DELETE, OPTIONS
+/// and PATCH: each such request gets 501 before any rule runs, with or without a payment,
+/// on `/any` (a bot rule with no method test) and on `/a` (the `GET`/`HEAD` rule, which a
+/// lowercase `get` would otherwise not match), and never reaches the upstream or the
+/// facilitator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn odd_methods_on_paid_route_not_served() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/any/x").await);
+        for path in ["/any/x", "/a"] {
+            for method in ["get", "Get", "head", "FOO", "PURGE", "PROPFIND"] {
+                for paid in [false, true] {
+                    let mut headers = vec![("user-agent", BOT)];
+                    if paid {
+                        headers.push(("payment-signature", sig.as_str()));
+                    }
+                    let r = t.send(method, path, &headers).await;
+                    let what = format!("{proto:?} {method} {path} paid={paid}");
+                    assert_eq!(r.status, 501, "{what}: {r:?}");
+                    assert!(!r.text().contains(UPSTREAM_BODY), "{what}");
+                    assert!(r.header("payment-response").is_none(), "{what}");
+                }
+            }
+        }
+        assert!(t.up.seen().is_empty(), "{proto:?}: reached the upstream");
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
     }
 }
 
@@ -510,11 +1090,11 @@ async fn upstream_payment_headers_stripped() {
 async fn in_flight_cap_spans_reloads() {
     for proto in PROTOS {
         let t = Arc::new(setup(proto).await);
-        let sig = signature(&t.challenge("/a").await);
+        let required = t.challenge("/a").await;
         t.fake.script(vec![Answer::Hang], vec![settled()]);
         let mut held = Vec::new();
         for _ in 0..VERIFY_CAP {
-            let (t, sig) = (t.clone(), sig.clone());
+            let (t, sig) = (t.clone(), signature(&required));
             held.push(tokio::spawn(
                 async move { t.paid_get("/a", &sig).await.status },
             ));
@@ -531,7 +1111,7 @@ async fn in_flight_cap_spans_reloads() {
         let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
         std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
         t.anvil.reload.reload().await.unwrap();
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/a", &signature(&required)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],

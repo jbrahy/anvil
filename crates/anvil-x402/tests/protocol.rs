@@ -1,6 +1,7 @@
 use anvil_x402::{
-    LocalReject, OfferSettings, PaymentPayload, PaymentRequirements, SettleResponse,
-    VerifyResponse, decode_signature, encode_header, local_check, offer,
+    CLOCK_SKEW_SECONDS, LocalReject, MIN_REMAINING_SECONDS, OfferSettings, PaymentPayload,
+    PaymentRequirements, SettleResponse, VerifyResponse, decode_signature, encode_header,
+    local_check, offer,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::HeaderValue;
@@ -8,6 +9,8 @@ use serde_json::json;
 use std::time::{Duration, SystemTime};
 
 const NOW_SECONDS: u64 = 1_700_000_100;
+/// The longest authorization window accepted: the offered `maxTimeoutSeconds`, as by default.
+const WINDOW: u64 = 60;
 const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const PAY_TO: &str = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 
@@ -46,7 +49,7 @@ fn payment() -> PaymentPayload {
                 "value": "250000",
                 "validAfter": (NOW_SECONDS - 10).to_string(),
                 "validBefore": (NOW_SECONDS + 10).to_string(),
-                "nonce": "0x01"
+                "nonce": format!("0x{}", "01".repeat(32))
             },
             "signature": "0x02"
         }),
@@ -130,7 +133,7 @@ fn wrong_version_rejected() {
         Err(LocalReject::WrongVersion)
     );
     assert_eq!(
-        local_check(&payment, &requirements(), now()),
+        local_check(&payment, &requirements(), now(), WINDOW),
         Err(LocalReject::WrongVersion)
     );
 }
@@ -159,7 +162,7 @@ fn accepted_must_equal_offer() {
             _ => unreachable!(),
         }
         assert_eq!(
-            local_check(&payment, &requirements(), now()),
+            local_check(&payment, &requirements(), now(), WINDOW),
             Err(expected),
             "changed field: {field}"
         );
@@ -178,7 +181,8 @@ fn time_window_enforced() {
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after - 1)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after - 1),
+            WINDOW
         ),
         Err(LocalReject::NotYetValid)
     );
@@ -186,25 +190,73 @@ fn time_window_enforced() {
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after),
+            WINDOW
         )
         .is_ok()
     );
-    assert!(local_check(&payment, &offered, now()).is_ok());
+    assert!(local_check(&payment, &offered, now(), WINDOW).is_ok());
     assert_eq!(
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_before)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_before),
+            WINDOW
         ),
         Err(LocalReject::Expired)
     );
 
     payment.payload["authorization"]["validAfter"] = json!("not-a-number");
     assert_eq!(
-        local_check(&payment, &offered, now()),
+        local_check(&payment, &offered, now(), WINDOW),
         Err(LocalReject::MalformedAuthorization)
     );
+}
+
+/// Regression caught (B11): an authorization valid for ten years (or any window longer than
+/// the offered `maxTimeoutSeconds` plus clock skew) accepted, or one that expires before
+/// verify and settle can finish sent to the facilitator.
+#[test]
+fn validity_window_bounded() {
+    assert_eq!((CLOCK_SKEW_SECONDS, MIN_REMAINING_SECONDS), (60, 6));
+    let offered = requirements();
+    let check = |valid_before: u64| {
+        let mut p = payment();
+        p.payload["authorization"]["validBefore"] = json!(valid_before.to_string());
+        local_check(&p, &offered, now(), WINDOW)
+    };
+    // What a client following the spec signs: now plus maxTimeoutSeconds.
+    assert_eq!(check(NOW_SECONDS + 60), Ok(()));
+    // Up to the offered timeout plus the skew allowance.
+    assert_eq!(check(NOW_SECONDS + 60 + 60), Ok(()));
+    assert_eq!(
+        check(NOW_SECONDS + 60 + 61),
+        Err(LocalReject::WindowTooLong)
+    );
+    assert_eq!(check(NOW_SECONDS + 3600), Err(LocalReject::WindowTooLong));
+    assert_eq!(
+        check(NOW_SECONDS + 10 * 365 * 24 * 3600),
+        Err(LocalReject::WindowTooLong)
+    );
+    assert_eq!(check(u64::MAX), Err(LocalReject::WindowTooLong));
+    // A longer accepted window (`max_authorization_seconds`) allows a longer authorization
+    // than offered, as the Go SDK signs (now plus an hour), and no longer.
+    let hour = |valid_before: u64| {
+        let mut p = payment();
+        p.payload["authorization"]["validBefore"] = json!(valid_before.to_string());
+        local_check(&p, &offered, now(), 3600)
+    };
+    assert_eq!(hour(NOW_SECONDS + 3600), Ok(()));
+    assert_eq!(hour(NOW_SECONDS + 3600 + 60), Ok(()));
+    assert_eq!(
+        hour(NOW_SECONDS + 3600 + 61),
+        Err(LocalReject::WindowTooLong)
+    );
+    // At least the minimum remaining time.
+    assert_eq!(check(NOW_SECONDS + 7), Ok(()));
+    assert_eq!(check(NOW_SECONDS + 6), Err(LocalReject::ExpiresTooSoon));
+    assert_eq!(check(NOW_SECONDS + 1), Err(LocalReject::ExpiresTooSoon));
+    assert_eq!(check(NOW_SECONDS), Err(LocalReject::Expired));
 }
 
 /// Regression caught: matching metadata hides an authorization that underpays or pays another wallet.
@@ -214,7 +266,7 @@ fn value_and_to_checked() {
     let mut underpaid = payment();
     underpaid.payload["authorization"]["value"] = json!("249999");
     assert_eq!(
-        local_check(&underpaid, &offered, now()),
+        local_check(&underpaid, &offered, now(), WINDOW),
         Err(LocalReject::ValueMismatch)
     );
 
@@ -222,35 +274,83 @@ fn value_and_to_checked() {
     wrong_recipient.payload["authorization"]["to"] =
         json!("0x0000000000000000000000000000000000000000");
     assert_eq!(
-        local_check(&wrong_recipient, &offered, now()),
+        local_check(&wrong_recipient, &offered, now(), WINDOW),
         Err(LocalReject::ToMismatch)
     );
 
     let mut case_insensitive = payment();
     case_insensitive.payload["authorization"]["to"] = json!(PAY_TO.to_uppercase());
-    assert!(local_check(&case_insensitive, &offered, now()).is_ok());
+    assert!(local_check(&case_insensitive, &offered, now(), WINDOW).is_ok());
 }
 
 /// Regression caught: missing or wrongly typed authorization fields cause a panic or accidental acceptance.
 #[test]
 fn malformed_authorization_rejected() {
-    for value in [
-        json!({}),
-        json!({"authorization": {}}),
-        json!({"authorization": {
-            "validAfter": NOW_SECONDS.to_string(),
-            "validBefore": (NOW_SECONDS + 1).to_string(),
-            "value": 250000,
-            "to": PAY_TO
-        }}),
-    ] {
+    let edits: [fn(&mut serde_json::Value); 4] = [
+        |p| p["authorization"] = json!("not an object"),
+        |p| p["authorization"]["value"] = json!(250000),
+        |p| p["authorization"]["validAfter"] = json!(null),
+        |p| p["signature"] = json!(["0x02"]),
+    ];
+    for edit in edits {
         let mut payment = payment();
-        payment.payload = value;
+        edit(&mut payment.payload);
         assert_eq!(
-            local_check(&payment, &requirements(), now()),
-            Err(LocalReject::MalformedAuthorization)
+            local_check(&payment, &requirements(), now(), WINDOW),
+            Err(LocalReject::MalformedAuthorization),
+            "{}",
+            payment.payload
         );
     }
+}
+
+/// Regression caught (round 2): a payload that is not exactly an EIP-3009 `signature` and
+/// `authorization` (a Permit2 `permit2Authorization` beside them, an extra authorization
+/// field, or a missing member) passes the local check and reaches the facilitator, though
+/// the replay key and the window are read from `authorization` alone. Members are matched
+/// by exact name: a different casing is a different member.
+#[test]
+fn payload_must_be_exactly_eip3009() {
+    let edits: [fn(&mut serde_json::Value); 9] = [
+        |p| p["permit2Authorization"] = json!({"from": "0x11"}),
+        |p| p["extra"] = json!("x"),
+        |p| p["authorization"]["spender"] = json!(PAY_TO),
+        |p| {
+            p.as_object_mut().unwrap().remove("signature");
+        },
+        |p| {
+            p.as_object_mut().unwrap().remove("authorization");
+        },
+        |p| {
+            p["authorization"].as_object_mut().unwrap().remove("nonce");
+        },
+        |p| {
+            let a = p["authorization"].as_object_mut().unwrap();
+            let v = a.remove("validBefore").unwrap();
+            a.insert("validbefore".to_owned(), v);
+        },
+        |p| *p = json!({}),
+        |p| *p = json!("0x02"),
+    ];
+    for edit in edits {
+        let mut payment = payment();
+        edit(&mut payment.payload);
+        assert_eq!(
+            local_check(&payment, &requirements(), now(), WINDOW),
+            Err(LocalReject::PayloadShape),
+            "{}",
+            payment.payload
+        );
+    }
+    assert_eq!(
+        LocalReject::PayloadShape.to_string(),
+        "payment payload is not an EIP-3009 authorization"
+    );
+    // The exact shape passes; members outside `payload` (x402 `extensions`) are not checked.
+    assert_eq!(
+        local_check(&payment(), &requirements(), now(), WINDOW),
+        Ok(())
+    );
 }
 
 /// Regression caught: a facilitator's forward-compatible response extension breaks deserialization.
@@ -285,18 +385,18 @@ fn unknown_response_fields_ignored() {
 fn asset_and_pay_to_compare_case_insensitively() {
     let mut p = payment();
     p.accepted.asset = ASSET.to_ascii_lowercase();
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
     p.accepted.asset = ASSET.to_ascii_uppercase().replace("0X", "0x");
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
 
     let mut p = payment();
     p.accepted.pay_to = PAY_TO.to_ascii_uppercase().replace("0X", "0x");
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
 
     let mut p = payment();
     p.accepted.asset = "0x0000000000000000000000000000000000000001".to_owned();
     assert_eq!(
-        local_check(&p, &requirements(), now()),
+        local_check(&p, &requirements(), now(), WINDOW),
         Err(LocalReject::AssetMismatch)
     );
 }

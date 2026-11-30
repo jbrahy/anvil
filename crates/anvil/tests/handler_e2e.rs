@@ -845,8 +845,11 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         let line = t.line(2).await;
         assert_eq!(line["x402"], "paid", "{line}");
         assert_eq!(line["outcome"], "handler", "{line}");
-        // A failure is not charged, and keeps no forged receipt.
+        // A failure is not charged, and keeps no forged receipt. Each payment is a new
+        // authorization: one already charged is refused as a replay.
         for (path, status) in [("/h/404", 404), ("/h/panic", 500)] {
+            let signature = pay::signature(&required);
+            let paid = [bot, ("payment-signature", signature.as_str())];
             let r = t.send(proto, "GET", path, &paid).await;
             assert_eq!(r.status, status, "{proto:?} {path}: {r:?}");
             assert!(r.header("payment-response").is_none(), "{r:?}");
@@ -854,6 +857,8 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         assert_eq!(fake.settles(), 1);
         // A refused settle withholds the answer.
         fake.script(vec![pay::valid()], vec![pay::settle_refused("nope")]);
+        let signature = pay::signature(&required);
+        let paid = [bot, ("payment-signature", signature.as_str())];
         let r = t.send(proto, "GET", "/h/ok", &paid).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.body.contains("echo"), "{r:?}");

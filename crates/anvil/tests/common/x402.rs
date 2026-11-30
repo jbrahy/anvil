@@ -37,6 +37,8 @@ pub enum Answer {
     Drop,
     /// Never answer (the call stays in flight until anvil's timeout).
     Hang,
+    /// Wait this long, then answer 200 with this JSON body.
+    Slow(std::time::Duration, Value),
 }
 
 pub fn valid() -> Answer {
@@ -170,6 +172,10 @@ pub async fn fake(ca: &Ca) -> Fake {
                             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                             return;
                         }
+                        Answer::Slow(wait, body) => {
+                            tokio::time::sleep(wait).await;
+                            body
+                        }
                     };
                     let body = body.to_string();
                     let resp = format!(
@@ -209,11 +215,14 @@ pub struct T {
     pub ca: Ca,
     pub proto: Proto,
     pub dir: tempfile::TempDir,
+    /// The upstream holds a request for `/held-<n>` until `held[n]` is set to true.
+    pub held: [tokio::sync::watch::Sender<bool>; 2],
 }
 
 /// Bots' GETs are payment-gated at the default price (0.25 USD, 250000 atomic); `/cheap`
 /// costs 0.05 on the site; `/denied` is denied; `/local` is answered locally; the upstream
-/// answers `/broken` with a 500 and everything else with `UPSTREAM_BODY`.
+/// answers `/broken` with a 500, holds `/held-<n>` until `T::held[n]` opens, and answers
+/// everything else with `UPSTREAM_BODY`.
 pub fn config_text(
     proto: Proto,
     up: std::net::SocketAddr,
@@ -278,8 +287,18 @@ pub async fn setup(proto: Proto) -> T {
 pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> String) -> T {
     let ca = Ca::new();
     let fake = fake(&ca).await;
-    let up = upstream(|r| {
+    let held = [
+        tokio::sync::watch::channel(false),
+        tokio::sync::watch::channel(false),
+    ];
+    let opens = [held[0].1.clone(), held[1].1.clone()];
+    let up = upstream(move |r| {
         let line = r.request_line();
+        if let Some(n) = (0..opens.len()).find(|n| line.contains(&format!("/held-{n} "))) {
+            let mut steps = vec![Step::Until(opens[n].clone())];
+            steps.extend(ok(UPSTREAM_BODY));
+            return steps;
+        }
         // Payment headers no upstream may set on a gated response.
         let forged = "Payment-Response: forged\r\nPayment-Required: forged\r\n";
         let write = |s: String| vec![Step::Write(s.into_bytes())];
@@ -316,6 +335,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
     let anvil = start_with_roots(&cfg, access, log, tls, Some(ca.roots())).await;
+    let [(open0, _), (open1, _)] = held;
     T {
         anvil,
         up,
@@ -323,6 +343,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
         ca,
         proto,
         dir,
+        held: [open0, open1],
     }
 }
 
@@ -458,8 +479,13 @@ impl T {
 
 /// A `PAYMENT-SIGNATURE` that passes anvil's local checks for the first offer in `required`:
 /// `accepted` is the offer, `value` its amount, `to` its payTo, and the validity window spans
-/// now. The signature bytes are a placeholder; the fake facilitator decides validity.
+/// now and ends `maxTimeoutSeconds` later, as a client following the spec signs it. Each call
+/// has a new nonce, so it is a new authorization; reuse the string to replay one. The signature
+/// bytes are a placeholder; the fake facilitator decides validity.
 pub fn signature(required: &Value) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let offer = &required["accepts"][0];
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -476,8 +502,8 @@ pub fn signature(required: &Value) -> String {
                 "to": offer["payTo"],
                 "value": offer["amount"],
                 "validAfter": (now - 60).to_string(),
-                "validBefore": (now + 300).to_string(),
-                "nonce": format!("0x{}", "00".repeat(32)),
+                "validBefore": (now + offer["maxTimeoutSeconds"].as_u64().unwrap()).to_string(),
+                "nonce": format!("0x{nonce:064x}"),
             }
         }
     });
