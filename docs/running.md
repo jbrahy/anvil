@@ -1688,10 +1688,10 @@ How paths are granted:
   by a rename, or on a host where that happens often, run `anvil reload` on a timer that follows
   it. If a config needs a system path beyond what is listed here, grant that path itself through
   `extra_read` rather than a directory above it.
-- Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files against the
-  config's directory, the others against the working directory.
-- Nothing grants executing a program. The config has no document roots or log files today: the
-  access log is stdout, opened before anvil starts.
+- Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files and
+  `static_files` roots against the config's directory, the others against the working directory.
+- Nothing grants executing a program. The only document roots are `static_files` roots, granted
+  read-only. The config has no log files: the access log is stdout, opened before anvil starts.
 
 Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
 arbitrary addresses.
