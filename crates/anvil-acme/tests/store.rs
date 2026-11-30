@@ -68,9 +68,14 @@ fn write_then_live_load_reads_it() {
     let link = root.join("certs/a.example");
     assert_eq!(
         std::fs::read_link(&link).unwrap(),
-        Path::new("../versions/a.example/1"),
+        Path::new("../versions/a.example/current"),
         "a relative link"
     );
+    assert_eq!(
+        std::fs::read_link(root.join("versions/a.example/current")).unwrap(),
+        Path::new("1")
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
     let version = root.join("versions/a.example/1");
     assert_eq!(mode(&version.join("privkey.pem")), 0o600);
     assert_eq!(
@@ -184,11 +189,221 @@ fn old_versions_are_pruned_keeping_the_previous() {
         let want: Vec<u64> = if i == 1 { vec![1] } else { vec![i - 1, i] };
         assert_eq!(versions(&root, "a.example"), want);
         assert_eq!(
-            std::fs::read_link(root.join("certs/a.example")).unwrap(),
-            Path::new(&format!("../versions/a.example/{i}"))
+            std::fs::read_link(root.join("versions/a.example/current")).unwrap(),
+            Path::new(&i.to_string())
         );
+        assert_eq!(store.current_version("a.example").unwrap(), Some(i));
         load_ok(&root, "a.example");
     }
+}
+
+fn inode(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).unwrap().ino()
+}
+
+/// Regression caught: every write renames a new link over `certs/<dir>`, and a reader
+/// listing `certs/` during that rename can miss the name (btrfs and overlayfs do: the
+/// replacing entry lands past the listing's position), so the certificate vanishes from
+/// that load. The entry a reader lists must stay the same one across writes and restores.
+#[test]
+fn a_write_never_replaces_the_certs_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain, key) = pair("a.example");
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+    let link = root.join("certs/a.example");
+    let first = inode(&link);
+    for _ in 0..3 {
+        let (chain, key) = pair("a.example");
+        store
+            .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+            .unwrap();
+        assert_eq!(inode(&link), first, "certs/a.example was replaced");
+    }
+    store.restore_version("a.example", Some(3)).unwrap();
+    assert_eq!(inode(&link), first, "certs/a.example was replaced");
+    assert_eq!(store.current_version("a.example").unwrap(), Some(3));
+    load_ok(&root, "a.example");
+}
+
+/// Regression caught: a store written before `versions/<dir>/current` existed (its
+/// `certs/<dir>` links straight to a numbered version) stops loading, reports no current
+/// version, or is half migrated by a write: the new certificate not served, the old
+/// version pruned while still linked, or the link left pointing past `current`.
+#[test]
+fn a_store_from_before_current_loads_and_migrates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain1, key1) = pair("a.example");
+    store
+        .write_cert("a.example", &chain1, &key1, &meta(&["a.example"]))
+        .unwrap();
+    // Turn it into the old layout: certs/a.example -> ../versions/a.example/1, no current.
+    let link = root.join("certs/a.example");
+    std::fs::remove_file(root.join("versions/a.example/current")).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../versions/a.example/1", &link).unwrap();
+    drop(store);
+
+    let store = ManagedStore::open(&root).unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
+    assert_eq!(load_ok(&root, "a.example").dns_names, ["a.example"]);
+    assert_eq!(
+        store.read_meta("a.example").unwrap().unwrap().names,
+        ["a.example"]
+    );
+
+    // A write that crashes before its swap leaves the old layout serving the old pair.
+    let (chain2, key2) = pair("a.example");
+    store.crash_times_for_test(CrashPoint::BeforeSwap, 1);
+    store
+        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .unwrap_err();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain1
+    );
+
+    // The next write migrates: certs/a.example leads through current to the new version,
+    // and the version it replaced is kept.
+    store
+        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../versions/a.example/current")
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), Some(3));
+    assert_eq!(versions(&root, "a.example"), [1, 3]);
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain2
+    );
+    load_ok(&root, "a.example");
+
+    // Restoring the version it replaced, and then no version at all.
+    store.restore_version("a.example", Some(1)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain1
+    );
+    store.restore_version("a.example", None).unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), None);
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    let (loaded, errors) = CertStore::load(&root.join("certs"), None).unwrap();
+    assert!(errors.is_empty() && loaded.entries().is_empty());
+}
+
+/// Regression caught: a crash after `versions/<dir>/current` is swapped but before
+/// `certs/<dir>` leads to it (a first write, or a store from before `current` being
+/// migrated) leaves a half made certificate served, the wrong version reported, or a store
+/// the next write cannot fix.
+#[test]
+fn a_crash_between_current_and_the_certs_link_recovers() {
+    // A first write: nothing is served, and the next write serves its own version.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain, key) = pair("a.example");
+    store.crash_times_for_test(CrashPoint::BeforeCertsLink, 1);
+    let err = store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Injected), "{err}");
+    drop(store);
+    let store = ManagedStore::open(&root).unwrap();
+    let (loaded, errors) = CertStore::load(&root.join("certs"), None).unwrap();
+    assert!(
+        errors.is_empty() && loaded.entries().is_empty(),
+        "{errors:?}"
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), None);
+    assert!(store.read_meta("a.example").unwrap().is_none());
+    store
+        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(2));
+    assert_eq!(versions(&root, "a.example"), [2]);
+    load_ok(&root, "a.example");
+
+    // A migration: the old link still serves the old version, and the next write
+    // finishes the migration, keeping the version served until then.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain1, key1) = pair("a.example");
+    store
+        .write_cert("a.example", &chain1, &key1, &meta(&["a.example"]))
+        .unwrap();
+    let link = root.join("certs/a.example");
+    std::fs::remove_file(root.join("versions/a.example/current")).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../versions/a.example/1", &link).unwrap();
+    let (chain2, key2) = pair("a.example");
+    store.crash_times_for_test(CrashPoint::BeforeCertsLink, 1);
+    store
+        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .unwrap_err();
+    drop(store);
+    let store = ManagedStore::open(&root).unwrap();
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain1
+    );
+    load_ok(&root, "a.example");
+    let (chain3, key3) = pair("a.example");
+    store
+        .write_cert("a.example", &chain3, &key3, &meta(&["a.example"]))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../versions/a.example/current")
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), Some(3));
+    assert_eq!(versions(&root, "a.example"), [1, 3]);
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain3
+    );
+}
+
+/// Restoring a legacy link to an older version migrates it too.
+#[test]
+fn restoring_a_store_from_before_current_migrates_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let store = ManagedStore::open(&root).unwrap();
+    let (chain1, key1) = pair("a.example");
+    store
+        .write_cert("a.example", &chain1, &key1, &meta(&["a.example"]))
+        .unwrap();
+    let (chain2, key2) = pair("a.example");
+    store
+        .write_cert("a.example", &chain2, &key2, &meta(&["a.example"]))
+        .unwrap();
+    let link = root.join("certs/a.example");
+    std::fs::remove_file(root.join("versions/a.example/current")).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../versions/a.example/2", &link).unwrap();
+
+    assert_eq!(store.current_version("a.example").unwrap(), Some(2));
+    store.restore_version("a.example", Some(1)).unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../versions/a.example/current")
+    );
+    assert_eq!(store.current_version("a.example").unwrap(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(link.join("fullchain.pem")).unwrap(),
+        chain1
+    );
 }
 
 /// A leftover temp link from a killed run does not block the next write.
@@ -239,45 +454,58 @@ fn an_unmanaged_directory_is_not_replaced() {
 }
 
 /// Regression caught: the swap is not one atomic step (files replaced one by one), so a
-/// reader loading while a renewal lands sees a new chain beside the old key. A reader
-/// loops over `CertStore::load` while the writer swaps many times.
+/// reader loading while a renewal lands sees a new chain beside the old key; or a reader
+/// that resolved the link to a version reads it after a later write pruned it, so the
+/// name vanishes for that load (`privkey.pem: No such file or directory`). Several readers
+/// loop over `CertStore::load` while the writer swaps many times, with the pairs made
+/// beforehand so the writes land back to back and versions are pruned as fast as the
+/// store can go.
 #[test]
 fn live_load_never_sees_a_mismatched_pair() {
+    const READERS: usize = 4;
+    const WRITES: usize = 300;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("store");
     let store = ManagedStore::open(&root).unwrap();
-    let (chain, key) = pair("a.example");
+    let pairs: Vec<_> = (0..16).map(|_| pair("a.example")).collect();
     store
-        .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+        .write_cert("a.example", &pairs[0].0, &pairs[0].1, &meta(&["a.example"]))
         .unwrap();
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader = {
-        let (stop, certs) = (stop.clone(), root.join("certs"));
-        std::thread::spawn(move || {
-            let (mut loads, mut bad) = (0u32, Vec::new());
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let (loaded, errors) = CertStore::load(&certs, None).unwrap();
-                loads += 1;
-                for e in errors {
-                    bad.push(format!("{e:?}"));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let (stop, certs) = (stop.clone(), root.join("certs"));
+            std::thread::spawn(move || {
+                let (mut loads, mut bad) = (0u32, Vec::new());
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (loaded, errors) = CertStore::load(&certs, None).unwrap();
+                    loads += 1;
+                    for e in errors {
+                        bad.push(format!("{e:?}"));
+                    }
+                    if loaded.entries().is_empty() {
+                        bad.push("a.example vanished".into());
+                    }
                 }
-                if loaded.entries().is_empty() {
-                    bad.push("a.example vanished".into());
-                }
-            }
-            (loads, bad)
+                (loads, bad)
+            })
         })
-    };
-    for _ in 0..150 {
-        let (chain, key) = pair("a.example");
+        .collect();
+    for i in 0..WRITES {
+        let (chain, key) = &pairs[(i + 1) % pairs.len()];
         store
-            .write_cert("a.example", &chain, &key, &meta(&["a.example"]))
+            .write_cert("a.example", chain, key, &meta(&["a.example"]))
             .unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let (loads, bad) = reader.join().unwrap();
-    assert!(loads > 20, "reader barely ran: {loads} loads");
+    let (mut loads, mut bad) = (0u32, Vec::new());
+    for r in readers {
+        let (l, b) = r.join().unwrap();
+        loads += l;
+        bad.extend(b);
+    }
+    assert!(loads > 20, "readers barely ran: {loads} loads");
     assert!(
         bad.is_empty(),
         "{} bad loads of {loads}: {:?}",

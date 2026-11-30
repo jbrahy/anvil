@@ -309,12 +309,15 @@ version = "0.2.0"
 dependencies = [
  "anvil-policy",
  "arc-swap",
+ "base64 0.23.1",
+ "libc",
  "rcgen",
  "rustls",
  "tempfile",
  "thiserror",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

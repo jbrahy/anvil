@@ -4,14 +4,25 @@
 //! <store>/                          mode 700
 //!   accounts/<sha256 of CA url>.json  mode 600, one account per CA directory
 //!   versions/<dir>/<n>/             mode 700; fullchain.pem, privkey.pem (600), meta.toml
-//!   certs/<dir>  ->  ../versions/<dir>/<n>   a relative symlink; certs/ is what
-//!                                   anvil_tls::CertStore::load reads
+//!   versions/<dir>/current  ->  <n>   a relative symlink: the version being served
+//!   certs/<dir>  ->  ../versions/<dir>/current   a relative symlink, made once; certs/ is
+//!                                   what anvil_tls::CertStore::load reads
 //! ```
 //!
 //! A write puts key, chain and meta (last) into a new numbered version directory, fsyncs
-//! them, then renames a temporary symlink over `certs/<dir>`. That one rename is the whole
-//! swap, so a reader sees the old pair or the new pair and a crash leaves one of them. The
-//! previous version is kept; older ones are pruned.
+//! them, then renames a temporary symlink over `versions/<dir>/current`. That one rename is
+//! the whole swap, so a reader sees the old pair or the new pair and a crash leaves one of
+//! them. `certs/<dir>` is never replaced by a write: a reader listing `certs/` while a
+//! renewal lands always finds the name (a directory entry renamed over during a listing may
+//! be missed, as on btrfs). The previous version is kept; older ones are pruned. A version
+//! is never changed once linked (only its `meta.toml` is replaced, atomically), but pruning
+//! removes it: a reader that resolved the link to it just before two writes landed finds
+//! its files gone, and must resolve the link again (`anvil_tls::CertStore::load` does, and
+//! opens key and chain from the one version it resolved).
+//!
+//! A store written before `current` existed has `certs/<dir> -> ../versions/<dir>/<n>`. It
+//! loads as it is; the next write (or restore) of that directory makes `current` first,
+//! then points `certs/<dir>` at it with one rename, the only time that entry is replaced.
 
 use crate::Challenge;
 use serde::{Deserialize, Serialize};
@@ -26,6 +37,8 @@ const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
 const META: &str = "meta.toml";
 const LINK_TMP: &str = ".link.tmp";
+const CERTS_LINK_TMP: &str = ".certs-link.tmp";
+const CURRENT: &str = "current";
 const STATE: &str = "scheduler-state.json";
 
 #[derive(Debug, thiserror::Error)]
@@ -124,9 +137,12 @@ mod ari_window {
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashPoint {
-    /// The new version is written and fsynced; the link has not been swapped.
+    /// The new version is written and fsynced; `current` has not been swapped.
     BeforeSwap,
-    /// The link is swapped; nothing was pruned.
+    /// `current` is swapped; `certs/<dir>` may not lead to it yet (a first write, or a
+    /// store from before `current` being migrated).
+    BeforeCertsLink,
+    /// `current` is swapped and `certs/<dir>` leads to it; nothing was pruned.
     AfterSwap,
 }
 
@@ -330,7 +346,9 @@ impl ManagedStore {
     }
 
     /// Write a certificate: a new version directory (key mode 600, chain, `meta.toml` last),
-    /// then one atomic swap of `certs/<dir_name>`.
+    /// then one atomic swap of `versions/<dir_name>/current`. `certs/<dir_name>` is made
+    /// (or migrated from a link straight to a version) only when it does not already lead
+    /// to `current`.
     pub fn write_cert(
         &self,
         dir_name: &str,
@@ -345,17 +363,16 @@ impl ManagedStore {
         })?;
         let certs = self.certs_dir();
         let link = certs.join(dir_name);
-        let vdir = self.root.join("versions").join(dir_name);
+        let versions = self.root.join("versions");
+        let vdir = versions.join(dir_name);
         create_private_dir(&vdir)?;
+        // The new `versions/<dir>` entry is durable before anything links to it.
+        fsync_dir(&versions)?;
 
-        // The version the link points at now, if any. A real directory is not ours, unless it
-        // is empty (it holds nothing to lose).
+        // The version served now, if any. A real directory is not ours, unless it is empty
+        // (it holds nothing to lose).
         let previous = match std::fs::symlink_metadata(&link) {
-            Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&link)
-                .map_err(io_err(&link))?
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.parse::<u64>().ok()),
+            Ok(m) if m.file_type().is_symlink() => self.linked_version(dir_name)?,
             Ok(m) if m.is_dir() && std::fs::remove_dir(&link).is_ok() => None,
             Ok(_) => return Err(StoreError::NotManaged(dir_name.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -379,15 +396,14 @@ impl ManagedStore {
             return Err(StoreError::Injected);
         }
 
-        let tmp = vdir.join(LINK_TMP);
-        let _ = std::fs::remove_file(&tmp);
-        let target = Path::new("..")
-            .join("versions")
-            .join(dir_name)
-            .join(n.to_string());
-        std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
-        std::fs::rename(&tmp, &link).map_err(io_err(&link))?;
-        fsync_dir(&certs)?;
+        self.point_current(dir_name, n)?;
+
+        #[cfg(feature = "test-hooks")]
+        if self.crashes_at(CrashPoint::BeforeCertsLink) {
+            return Err(StoreError::Injected);
+        }
+
+        self.link_certs(dir_name)?;
 
         #[cfg(feature = "test-hooks")]
         if self.crashes_at(CrashPoint::AfterSwap) {
@@ -405,16 +421,62 @@ impl ManagedStore {
         fsync_dir(&vdir)
     }
 
-    /// The version `certs/<dir_name>` points at now; `None` when there is no link yet.
+    /// The swap: `versions/<dir_name>/current` renamed over by a link to version `n`.
+    fn point_current(&self, dir_name: &str, n: u64) -> Result<(), StoreError> {
+        let vdir = self.root.join("versions").join(dir_name);
+        let tmp = vdir.join(LINK_TMP);
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(n.to_string(), &tmp).map_err(io_err(&tmp))?;
+        let current = vdir.join(CURRENT);
+        std::fs::rename(&tmp, &current).map_err(io_err(&current))?;
+        fsync_dir(&vdir)
+    }
+
+    /// Make `certs/<dir_name>` lead to `versions/<dir_name>/current`, unless it already
+    /// does: once for a new directory, or for one of a store written before `current`
+    /// existed. The link is made in `versions/<dir_name>/` and renamed into `certs/`, so
+    /// `certs/` never holds a half-made entry.
+    fn link_certs(&self, dir_name: &str) -> Result<(), StoreError> {
+        let certs = self.certs_dir();
+        let link = certs.join(dir_name);
+        let target = current_target(dir_name);
+        if std::fs::read_link(&link).is_ok_and(|t| t == target) {
+            return Ok(());
+        }
+        let tmp = self
+            .root
+            .join("versions")
+            .join(dir_name)
+            .join(CERTS_LINK_TMP);
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
+        std::fs::rename(&tmp, &link).map_err(io_err(&link))?;
+        fsync_dir(&certs)
+    }
+
+    /// The version the symlink `certs/<dir_name>` leads to: through `current`, or (a store
+    /// written before `current` existed) straight to a numbered version. `None` when it
+    /// leads to no version.
+    fn linked_version(&self, dir_name: &str) -> Result<Option<u64>, StoreError> {
+        let link = self.certs_dir().join(dir_name);
+        let target = std::fs::read_link(&link).map_err(io_err(&link))?;
+        if target != current_target(dir_name) {
+            return Ok(version_of(&target));
+        }
+        let current = self.root.join("versions").join(dir_name).join(CURRENT);
+        match std::fs::read_link(&current) {
+            Ok(t) => Ok(version_of(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(&current)(e)),
+        }
+    }
+
+    /// The version `certs/<dir_name>` leads to now; `None` when there is no link yet.
     pub fn current_version(&self, dir_name: &str) -> Result<Option<u64>, StoreError> {
         check_name(dir_name)?;
         let link = self.certs_dir().join(dir_name);
         match std::fs::symlink_metadata(&link) {
-            Ok(m) if m.file_type().is_symlink() => Ok(std::fs::read_link(&link)
-                .map_err(io_err(&link))?
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.parse::<u64>().ok())),
+            Ok(m) if m.file_type().is_symlink() => self.linked_version(dir_name),
             Ok(m) if m.is_dir() && is_empty_dir(&link) => Ok(None),
             Ok(_) => Err(StoreError::NotManaged(dir_name.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -422,31 +484,33 @@ impl ManagedStore {
         }
     }
 
-    /// Point `certs/<dir_name>` back at `version` (one atomic rename), or remove the link
-    /// when `version` is `None` (there was no certificate before).
+    /// Point `certs/<dir_name>` back at `version` (one atomic rename of `current`), or
+    /// remove the link when `version` is `None` (there was no certificate before).
     pub fn restore_version(&self, dir_name: &str, version: Option<u64>) -> Result<(), StoreError> {
         check_name(dir_name)?;
         let certs = self.certs_dir();
         let link = certs.join(dir_name);
         match version {
-            None => match std::fs::remove_file(&link) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_err(&link)(e)),
-            },
+            None => {
+                match std::fs::remove_file(&link) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_err(&link)(e)),
+                }
+                fsync_dir(&certs)?;
+                let current = self.root.join("versions").join(dir_name).join(CURRENT);
+                match std::fs::remove_file(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_err(&current)(e)),
+                }
+                Ok(())
+            }
             Some(n) => {
-                let vdir = self.root.join("versions").join(dir_name);
-                let tmp = vdir.join(LINK_TMP);
-                let _ = std::fs::remove_file(&tmp);
-                let target = Path::new("..")
-                    .join("versions")
-                    .join(dir_name)
-                    .join(n.to_string());
-                std::os::unix::fs::symlink(&target, &tmp).map_err(io_err(&tmp))?;
-                std::fs::rename(&tmp, &link).map_err(io_err(&link))?;
+                self.point_current(dir_name, n)?;
+                self.link_certs(dir_name)
             }
         }
-        fsync_dir(&certs)
     }
 
     /// The scheduler's saved state, `<store>/scheduler-state.json`, if any. A file group or
@@ -511,6 +575,19 @@ impl ManagedStore {
                 reason: e.to_string(),
             })
     }
+}
+
+/// What `certs/<dir_name>` holds in this layout: `../versions/<dir_name>/current`.
+fn current_target(dir_name: &str) -> PathBuf {
+    Path::new("..")
+        .join("versions")
+        .join(dir_name)
+        .join(CURRENT)
+}
+
+/// The version number a link target names (its last component).
+fn version_of(target: &Path) -> Option<u64> {
+    target.file_name()?.to_str()?.parse().ok()
 }
 
 fn is_empty_dir(path: &Path) -> bool {

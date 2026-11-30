@@ -11,7 +11,7 @@ use crate::{CertInfo, Challenge};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -192,8 +192,26 @@ fn lineage_name(os: &std::ffi::OsStr, is_dir: bool) -> (String, Option<&'static 
 
 #[cfg(test)]
 mod tests {
-    use super::lineage_name;
+    use super::{MAX_FILE, lineage_name, read_capped};
     use std::os::unix::ffi::OsStrExt;
+
+    /// Regression caught: the read grows its buffer as it goes, and each reallocation leaves
+    /// an unwiped copy of what was read so far (a private key) in freed memory. The buffer
+    /// is sized from the file's length once, so it never moves; the cap still holds.
+    #[test]
+    fn a_capped_read_never_reallocates() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("privkey.pem");
+        std::fs::write(&path, vec![b'k'; 5000]).unwrap();
+        let out = read_capped(&path).unwrap();
+        assert_eq!(out.len(), 5000);
+        assert_eq!(out.capacity(), 5001, "sized once, never grown");
+        let len = usize::try_from(MAX_FILE).unwrap();
+        std::fs::write(&path, vec![b'k'; len]).unwrap();
+        assert_eq!(read_capped(&path).unwrap().len(), len);
+        std::fs::write(&path, vec![b'k'; len + 1]).unwrap();
+        assert!(read_capped(&path).is_err());
+    }
 
     // Catches: a lineage whose name is not UTF-8 vanishing from the report (some
     // filesystems, macOS among them, cannot even create such a name for an integration test).
@@ -269,13 +287,19 @@ fn read_conf(certbot_dir: &Path, name: &str) -> Conf {
 /// KiB; a link to a device or a huge file is refused, not read into memory.
 const MAX_FILE: u64 = 1 << 20;
 
-/// Read a file of at most `MAX_FILE` bytes; a bigger one is an error.
+/// Read a file of at most `MAX_FILE` bytes; a bigger one is an error. The buffer is sized
+/// from the open file's length first, so a key is not moved (leaving an unwiped copy) while
+/// it is read.
 fn read_capped(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_FILE {
+        return Err(std::io::Error::other("too large"));
+    }
     let mut out = Zeroizing::new(Vec::new());
-    std::fs::File::open(path)?
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut out)?;
+    out.reserve_exact(usize::try_from(len).unwrap_or(0).saturating_add(1));
+    file.take(MAX_FILE + 1).read_to_end(&mut out)?;
     if out.len() as u64 > MAX_FILE {
         return Err(std::io::Error::other("too large"));
     }
@@ -333,10 +357,10 @@ fn key_matches(chain: &str, key_pem: &str) -> bool {
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(&der) else {
         return false;
     };
-    let Ok(key) = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) else {
+    let Ok(key) = anvil_tls::PemKey::parse(key_pem.as_bytes()) else {
         return false;
     };
-    let Ok(signing) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key) else {
+    let Ok(signing) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key.key()) else {
         return false;
     };
     signing

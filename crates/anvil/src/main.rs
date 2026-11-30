@@ -52,7 +52,8 @@ enum Command {
         socket: Option<PathBuf>,
     },
     /// Ask a running anvil to reload its config, certificates and listeners, as SIGHUP does,
-    /// through its admin socket. Exits 0 when it reloaded, else 1 with the reasons.
+    /// through its admin socket. Exits 0 when it reloaded cleanly, 3 when it reloaded but a
+    /// certificate directory failed to load (on stderr), 1 when nothing was applied.
     Reload {
         /// The admin socket [default: /run/anvil/admin.sock].
         #[arg(long)]
@@ -256,8 +257,10 @@ fn admin(cmd: String, fields: &[String], socket: Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// `anvil reload`: `reloaded`, each warning and listener change on stdout; or `reload
-/// failed` and each reason on stderr.
+/// `anvil reload`: `reloaded`, each warning and listener change on stdout, and each error
+/// of a reload that applied (a certificate directory that failed to load, its certificate
+/// kept or dropped) on stderr; exit 0 when there was no such error, 3 when there was. Or
+/// `reload failed` and each reason on stderr, exit 1: nothing was applied.
 fn reload(socket: Option<PathBuf>) -> ExitCode {
     let socket = socket.unwrap_or_else(|| anvil::DEFAULT_ADMIN_SOCKET.into());
     let request = anvil::AdminRequest {
@@ -295,8 +298,14 @@ fn reload(socket: Option<PathBuf>) -> ExitCode {
         }
     };
     println!("reloaded");
+    let mut errors = false;
     for d in &outcome.diagnostics {
-        println!("{d}");
+        if d.starts_with("error: ") {
+            eprintln!("{d}");
+            errors = true;
+        } else {
+            println!("{d}");
+        }
     }
     for c in &outcome.listener_changes {
         match c {
@@ -308,7 +317,12 @@ fn reload(socket: Option<PathBuf>) -> ExitCode {
             }
         }
     }
-    ExitCode::SUCCESS
+    // Applied, but a certificate is stale or missing: not a clean reload.
+    if errors {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// `anvil import haproxy`.

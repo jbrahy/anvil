@@ -112,7 +112,7 @@ Configuration errors exit with status 1. `run` performs the same validation befo
 
 ### `run`, `reload` and `admin`
 
-`run --upgrade-from` takes the listening sockets over from the Anvil serving that admin socket (a binary upgrade). `reload` and `admin` talk to a running Anvil through its admin socket, by default `/run/anvil/admin.sock`. `reload` exits 0 when the reload succeeded and 1 when it did not. `admin` prints the JSON response and exits 0 when it says `ok`, 1 when it does not or the exchange fails, and 2 on bad field arguments. The commands are listed in [Operations](docs/running.md#commands).
+`run --upgrade-from` takes the listening sockets over from the Anvil serving that admin socket (a binary upgrade). `reload` and `admin` talk to a running Anvil through its admin socket, by default `/run/anvil/admin.sock`. `reload` exits 0 when the reload succeeded, 3 when it applied but a certificate directory failed to load, and 1 when nothing was applied. `admin` prints the JSON response and exits 0 when it says `ok`, 1 when it does not or the exchange fails, and 2 on bad field arguments. The commands are listed in [Operations](docs/running.md#commands).
 
 ### `explain`
 
@@ -532,7 +532,7 @@ kill -HUP <anvil-pid>
 anvil reload            # needs [global] admin_socket
 ```
 
-A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller. A failed reload reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
+A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller and exits 0, or 3 when the reload applied but a certificate directory failed to load (its errors go to stderr). A failed reload (exit 1) reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
 
 Reload can change:
 

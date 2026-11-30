@@ -719,6 +719,60 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
     );
 }
 
+/// Regression caught: `anvil reload` prints a certificate directory that failed to load
+/// on stdout among the routine lines and exits 0, so an operator, a script or systemd's
+/// `ExecReload` takes a reload that kept a stale certificate (or dropped one) for a clean
+/// one. Each `error:` line goes to stderr and the exit code is 3 (applied, with
+/// certificate errors); a warning alone (a stray file) stays on stdout with exit 0.
+#[test]
+fn anvil_reload_cli_exits_3_on_a_certificate_error() {
+    let port = free_port();
+    let certs_dir = tempfile::tempdir().unwrap();
+    let certs = certs_dir.path().join("certs");
+    common::Ca::new().write_leaf(&certs, "a", &["a.test"]);
+    let tls = format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n",
+        certs.display()
+    );
+    let listener = respond("a", port, "a").replace(
+        &format!("bind = [\"127.0.0.1:{port}\"]"),
+        &format!("bind = [\"127.0.0.1:{port}\"]\ntls = \"auto\""),
+    );
+    let anvil = Anvil::start_unguarded(&tls, &listener, 1);
+    let socket = anvil.socket.to_str().unwrap().to_string();
+    let reload = || {
+        let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    std::fs::write(certs.join("README"), "x").unwrap();
+    let (code, stdout, stderr) = reload();
+    assert_eq!(code, Some(0), "a warning alone: {stdout}{stderr}");
+    assert!(
+        stdout.contains("reloaded") && stdout.contains("warning: certificate directory"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+
+    std::fs::create_dir(certs.join("broken")).unwrap();
+    let (code, stdout, stderr) = reload();
+    assert_eq!(code, Some(3), "{stdout}{stderr}");
+    assert!(stdout.contains("reloaded"), "{stdout}");
+    assert!(
+        stderr.contains("error: certificate directory") && stderr.contains("/broken"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("error:"), "{stdout}");
+    assert!(
+        stdout.contains("warning: certificate directory") && stdout.contains("/README"),
+        "{stdout}"
+    );
+}
+
 /// Regression that fails it: an admin client that disconnects right after sending
 /// `reload` cancels the reload part way (the reload runs in the connection's future, and
 /// that future is dropped once the client is seen to have gone).

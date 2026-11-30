@@ -149,9 +149,11 @@ fn fingerprint(cert: &[u8]) -> String {
         .join(":")
 }
 
-/// The instance key from its PEM, PKCS#1 or PKCS#8.
+/// The instance key from its PEM, PKCS#1 or PKCS#8, decoded by `anvil_tls::PemKey` so the
+/// base64 and DER copies are wiped.
 fn instance_key(pem: &[u8]) -> Option<KeyPair> {
-    match PrivateKeyDer::from_pem_slice(pem).ok()? {
+    let key = anvil_tls::PemKey::parse(pem).ok()?;
+    match key.key() {
         PrivateKeyDer::Pkcs1(k) => KeyPair::from_der(k.secret_pkcs1_der()).ok(),
         PrivateKeyDer::Pkcs8(k) => KeyPair::from_pkcs8(k.secret_pkcs8_der()).ok(),
         _ => None,
@@ -498,6 +500,56 @@ impl DnsProvider for Oci {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            STANDARD.encode(der)
+        )
+    }
+
+    /// The privateKey OCTET STRING of a PKCS#8 PrivateKeyInfo (for RSA, the PKCS#1 key).
+    fn pkcs8_inner(der: &[u8]) -> Vec<u8> {
+        // SEQUENCE { INTEGER version, SEQUENCE algorithm, OCTET STRING privateKey }, each
+        // with a short, 0x81 or 0x82 length, as an RSA 2048 key has.
+        let element = |d: &[u8]| -> (usize, usize) {
+            match d[1] {
+                0x82 => (4, (usize::from(d[2]) << 8) | usize::from(d[3])),
+                0x81 => (3, usize::from(d[2])),
+                n => (2, usize::from(n)),
+            }
+        };
+        let (h, _) = element(der);
+        let mut rest = &der[h..];
+        for _ in 0..2 {
+            let (h, l) = element(rest);
+            rest = &rest[h + l..];
+        }
+        let (h, l) = element(rest);
+        rest[h..h + l].to_vec()
+    }
+
+    /// The instance key is decoded by `anvil_tls::PemKey` (which wipes its copies): a PKCS#1
+    /// `RSA PRIVATE KEY`, as the metadata service serves it, and a PKCS#8 `PRIVATE KEY` both
+    /// give the RSA signer; an EC key or broken armor gives none.
+    #[test]
+    fn instance_key_reads_pkcs1_and_pkcs8_rsa() {
+        let kp = KeyPair::generate(KeySize::Rsa2048).unwrap();
+        let pkcs8 = AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&kp).unwrap();
+        let pkcs8 = pkcs8.as_ref();
+        let spki = kp.public_key().as_ref().to_vec();
+        for pem in [
+            pem("PRIVATE KEY", pkcs8),
+            pem("RSA PRIVATE KEY", &pkcs8_inner(pkcs8)),
+        ] {
+            let key = instance_key(pem.as_bytes()).expect("an RSA key");
+            assert_eq!(key.public_key().as_ref(), &spki[..]);
+        }
+        let ec = rcgen::KeyPair::generate().unwrap();
+        assert!(instance_key(ec.serialize_pem().as_bytes()).is_none());
+        let broken = pem("RSA PRIVATE KEY", &pkcs8_inner(pkcs8)).replace("-----END", "--END");
+        assert!(instance_key(broken.as_bytes()).is_none());
+    }
 
     /// Regression caught: a region from the metadata service is put into a host name as is, so
     /// a bad answer sends the instance certificate and token to another host.

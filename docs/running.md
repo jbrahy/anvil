@@ -6,12 +6,28 @@ anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then d
 [Draining](#draining)). A listener with
 `tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
-`fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
-a stray `.DS_Store`, is a warning on stderr and is skipped; the `default_cert` failing to
-load stops startup. On TLS the TLS handshake must finish within `header_timeout`, and every
-request's Host must be a name the connection's certificate covers (exact, or one label
+`fullchain.pem` and `privkey.pem` (key mode 0600), each a regular file (or a link to one)
+of at most 1 MiB; a FIFO or a device is refused, not read. At startup a directory that fails to
+load, such as one whose key group can read, is reported on stderr and skipped (its names get the
+default certificate); the `default_cert` failing to load stops startup. On a reload a
+directory that fails keeps the certificate loaded from it before, unless neither
+`fullchain.pem` nor `privkey.pem` is found in it (see [Reloading (SIGHUP)](#reloading-sighup)).
+An entry whose name starts with a dot (`.DS_Store`, `.git`) is never loaded. To stop serving a
+certificate, remove its directory (or both files), or rename it to a dot name
+(`b` to `.b.disabled`), and reload. On TLS the TLS
+handshake must finish within `header_timeout`, and every request's Host must be a name the
+connection's certificate covers (exact, or one label
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
+
+`privkey.pem` holds exactly one private key, as `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY`
+(PKCS#1) or `EC PRIVATE KEY` (SEC1); a file with two keys, an encrypted key, a header line in
+the key block, broken armor, or bytes after the key's DER is refused. Other blocks
+(`EC PARAMETERS`) and text around the key are ignored. Anvil decodes the key itself and wipes
+every copy it makes (the file's bytes, the base64 text, the decoded DER) once the key is loaded.
+`anvil import certbot` and the OCI DNS provider (for its instance key) decode keys the same way.
+Outside its control: aws-lc holds the key in its own memory for as long as the certificate is
+served, and how aws-lc clears what it frees is up to aws-lc.
 
 On Linux, `anvil run` also confines itself before serving; see [Sandbox](#sandbox).
 
@@ -358,17 +374,29 @@ the same account issued it.
 <store>/                       mode 700
   accounts/<sha256 of CA directory URL>.json    mode 600, one account per CA directory
   versions/<dir>/<n>/          mode 700: fullchain.pem, privkey.pem (600), meta.toml
-  certs/<dir>  ->  ../versions/<dir>/<n>        a relative symlink
+  versions/<dir>/current  ->  <n>               a relative symlink: the version served
+  certs/<dir>  ->  ../versions/<dir>/current    a relative symlink, made once
   scheduler-state.json         mode 600
 ```
 
 `certs/` is what the live resolver loads. A write puts key, chain and `meta.toml` into a new
-numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
-the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
+numbered version, fsyncs them, then swaps the `versions/<dir>/current` link with one rename, so a
+reader sees the old pair or the new pair. `certs/<dir>` itself is never replaced by a write, so a
+reload listing `certs/` while a renewal lands always finds the name (some filesystems, btrfs and
+overlayfs among them, can leave an entry renamed over during a listing out of it). The previous
+version is kept; older ones are pruned. The loader opens key and chain from the one version the
+link led to; if a burst of writes pruned that version before both were open, it follows the link
+again, up to 10 times, so a renewal landing during a load does not make it fail. A store
+written by an older anvil has `certs/<dir> -> ../versions/<dir>/<n>`: it loads as it is, and the
+next renewal of that directory makes `current` and points `certs/<dir>` at it (the one time that
+entry is replaced). Once a directory has been migrated, going back to an anvil binary from
+before the `versions/<dir>/current` layout is not supported: keep a copy of the store from
+before the upgrade if a downgrade has to stay possible. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
-the mode (`chmod 700`). A key group or other can read is not loaded: that directory is skipped
-with a warning on stderr and the rest load, except that the `default_cert` failing this way
-stops startup (and fails a reload).
+the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
+skipped with a warning on stderr and the rest load, except that the `default_cert` failing this
+way stops startup; on a reload it keeps the certificate loaded from it before (see
+[Reloading (SIGHUP)](#reloading-sighup)).
 
 When several certificates cover a name, the one served is an unexpired one with the latest
 expiry (an exact name before a wildcard), so a freshly issued certificate wins over an older
@@ -913,8 +941,45 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   [ASN database](#asn-blocking) (read again, with an empty cache), upstreams (with fresh
   health state: the old health checks stop and new ones start, servers start up;
   `set-server` states and [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
-  listeners, and the certificate store with its default certificate. A certificate directory
-  other than the default that fails to load is skipped with a warning, as at startup.
+  listeners, and the certificate store with its default certificate.
+- **A broken certificate directory keeps its certificate.** A directory that loaded before
+  and now fails (a certbot renewal caught half way through its per-file links, a key left
+  group-readable, a chain half written, only one of the two files removed) keeps serving
+  the certificate loaded from it before, for the same names, until a reload finds it fixed
+  and loads the new one. Each such directory is logged at error level with the directory
+  and the reason (never key material) and listed in the reload's `diagnostics` as
+  `error: certificate directory <dir>: <reason>; keeping the certificate loaded from it
+  before`. A directory that never loaded (a new one) has nothing to keep: it is left out,
+  its names get the default certificate, and it is reported the same way without the
+  `keeping` part. The old certificate is not kept either when certificates loaded by the
+  same reload (unexpired ones, from other directories) cover all of its names: otherwise
+  its later expiry would win over them (see [The store](#the-store)), so the new home of a
+  name would stay hidden behind a broken directory.
+- **Removing a certificate stops serving it.** A directory that is removed is dropped, and
+  so is one where, following links, neither `fullchain.pem` nor `privkey.pem` is found any
+  more (both missing, or both links leading nowhere, as after shredding the archive files a
+  certbot directory links to); the second is reported as an error without the `keeping`
+  part. So to stop serving a certificate (a leaked key, say), remove its directory, or both
+  files, and reload: its names get the default certificate. Removing or breaking only one
+  of the two files keeps the old certificate served, as above. Only "not found" drops a
+  directory: one anvil cannot read (a directory reset to mode 700 under another owner,
+  permission denied, an I/O error) keeps its certificate, so a package upgrade that tightens
+  `/etc/letsencrypt/live` does not drop every certificate at the next reload.
+- **Stray entries are warnings.** A file in `cert_dir` (a README) or an entry whose name
+  starts with a dot (`.DS_Store`) is not a certificate: it is logged at warn level and
+  listed as `warning: ...`, as at startup. A directory whose name starts with a dot is
+  skipped without being read, whatever it holds, so renaming a certificate directory to a
+  dot name (`b` to `.b.disabled`) and reloading disables it: the old name is gone, so its
+  certificate is dropped. Renaming it back and reloading serves it again.
+- **The default certificate has no fallback.** The `default_cert` failing to load (broken,
+  or holding neither file) fails the whole reload, whether or not it loaded before; the
+  running config and every certificate stay. Only a reload of the same `cert_dir` (or
+  `[acme] store`) keeps anything: a reload that moves `cert_dir` keeps nothing from the old
+  directory. Startup has nothing loaded before, so it skips a failing directory as
+  described in [Running anvil](#running-anvil), and so does a
+  [binary upgrade](#binary-upgrade): the new process loads the store as a startup does. When
+  the running anvil loads its store again by itself (after an ACME write), a failing
+  directory keeps its certificate as on a reload.
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
   `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
   listener when anvil started without one; and any reload once a
@@ -1049,7 +1114,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
-| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings) and `listener_changes`. |
+| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries`. |
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
@@ -1095,9 +1160,21 @@ neither does a SIGHUP reload (it reports on stderr).
 `kill -HUP <pid>`, `anvil reload [--socket <path>]` and `anvil admin reload` run the same
 reload; [Reloading (SIGHUP)](#reloading-sighup) says what it swaps and refuses. The difference
 is who hears the result. `anvil reload` prints `reloaded`, each warning and each listener
-change, and exits 0; or it prints `reload failed, keeping the running config` and each reason
-on stderr and exits 1. Reloads run one at a time. One sent during an upgrade handoff waits for
-it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
+change on stdout, and each `error:` line (a certificate directory that failed to load,
+whose certificate was kept or dropped; the reload still applied) on stderr; or it prints
+`reload failed, keeping the running config` and each reason on stderr. Its exit code:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Reloaded cleanly (warnings, such as a stray file in `cert_dir`, do not count). |
+| 1 | Nothing was applied: the reload failed, or the admin socket could not be reached. |
+| 3 | Reloaded, the new config is running, but at least one `error:` line was printed: a certificate is stale (kept from before) or no longer served. |
+
+Under systemd, `ExecReload=/usr/bin/anvil reload` exiting 3 makes `systemctl reload` fail and
+`systemctl status` list the reload process as failed (`status=3`), while the service stays
+active and keeps running with the new config. That is the honest signal: the config applied, a certificate needs attention, and
+the journal (or the command's stderr) names the directory. Reloads run one at a time. One sent
+during an upgrade handoff waits for it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
 
 **Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest
 alone, all or nothing. An address is identified by listener name, `bind` and TLS on or off, so
@@ -1269,7 +1346,10 @@ TimeoutStopSec=60
 - anvil sends `READY=1` once it accepts on every listener. It does not send `RELOADING=1`, so
   use `Type=notify`, not `notify-reload`.
 - `ExecReload` is a config and listener reload, **never a binary upgrade**. It needs
-  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`.
+  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`. A reload that
+  applied but could not load a certificate directory exits 3, so `systemctl reload` reports
+  a failure although the new config runs (see
+  [Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 - `User=` makes the owner of the `RuntimeDirectory` the user anvil starts as. The capability
   is for binding ports below 1024 at startup; anvil [drops it](#capabilities-and-the-user) once
   bound, so adding such a port later takes `systemctl restart`.

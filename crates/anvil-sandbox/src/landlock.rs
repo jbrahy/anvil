@@ -97,8 +97,9 @@ pub(crate) mod linux {
     pub(crate) const READ: BitFlags<AccessFs> = make_bitflags!(AccessFs::{ReadFile | ReadDir});
 
     /// What the ACME store's writes take: files written (`std::fs::write` truncates),
-    /// version directories made and pruned, the `certs/<dir>` symlink made in
-    /// `versions/<dir>/` and renamed into `certs/` (a rename between directories).
+    /// version directories made and pruned, the `versions/<dir>/current` symlink swapped,
+    /// and the `certs/<dir>` symlink made in `versions/<dir>/` and renamed into `certs/` (a
+    /// rename between directories, on a directory's first write or its migration).
     pub(crate) const READ_WRITE: BitFlags<AccessFs> = make_bitflags!(AccessFs::{
         ReadFile | ReadDir | WriteFile | Truncate | MakeReg | MakeDir | MakeSym
             | RemoveFile | RemoveDir | Refer
