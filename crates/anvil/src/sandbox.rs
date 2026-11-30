@@ -116,6 +116,10 @@ enum Use {
     /// A certificate directory read, and wherever the links in it (and in its entries)
     /// lead, as in certbot's `live/<name>/*.pem` into `archive/<name>/`.
     CertDir,
+    /// A file read again after startup, granted alone (never its directory): a `conf.d`
+    /// member that is a link to a file elsewhere. Replacing that file with a new one (a
+    /// rename over it) takes a restart.
+    ExactFile,
     /// A directory read and written.
     DirReadWrite,
     /// A directory read, never written (a `[handlers.static_files]` root, `conf.d`); never
@@ -148,15 +152,19 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         config_path.to_path_buf(),
         Use::File,
     );
-    // `conf.d` and each file in it, read again on every reload: the directory itself (the
-    // config file's own grant does not cover it when that file sits directly in a broad
-    // directory, or when `conf.d` is a link elsewhere) and each member (a link to a file
-    // elsewhere grants that file's directory, as for any file).
-    let confd = config_path.with_file_name("conf.d");
-    if std::fs::metadata(&confd).is_ok_and(|m| m.is_dir()) {
+    // `conf.d`, read again on every reload, when there is one (never beside a config in a
+    // broad directory: see `anvil_config::confd::confd_dir`). The directory itself,
+    // read-only (the config file's own grant does not cover it when `conf.d` is a link
+    // elsewhere), which covers every member in it; and a member that is a link, its file
+    // alone, wherever it leads.
+    if let Some(confd) = anvil_config::confd::confd_dir(config_path)
+        && std::fs::metadata(&confd).is_ok_and(|m| m.is_dir())
+    {
         if let Ok(files) = anvil_config::confd::member_files(config_path) {
             for f in files.into_iter().skip(1) {
-                need("the conf.d file".to_string(), f, Use::File);
+                if std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_symlink()) {
+                    need("the linked conf.d file".to_string(), f, Use::ExactFile);
+                }
             }
         }
         need("the conf.d directory".to_string(), confd, Use::DirRead);
@@ -393,6 +401,16 @@ impl Grants<'_> {
                     }
                 }
                 self.read.push(dir);
+            }
+            Use::ExactFile => {
+                let target = resolve(&n.path).map_err(|e| cannot(&n.what, &n.path, e))?;
+                if is_root(&target) {
+                    return Err(cannot(&n.what, &n.path, "/ is never granted"));
+                }
+                self.notes
+                    .entry(target.clone())
+                    .or_insert_with(|| format!("{} {} leads here", n.what, n.path.display()));
+                self.read.push(target);
             }
             Use::DirReadWrite => {
                 let dir = if self.preview && is_missing(&n.path) {
@@ -1055,7 +1073,7 @@ impl Guard {
             ));
         }
         match how {
-            Use::File => self.readable(&resolved).err().map(|why| match why {
+            Use::File | Use::ExactFile => self.readable(&resolved).err().map(|why| match why {
                 Denied::Outside => outside("reading", "extra_read"),
                 Denied::ReplacedFile => self.replaced(what, path, &resolved),
                 Denied::ReplacedDir(d) => replaced_dir(what, path, &d),
@@ -1276,9 +1294,11 @@ mod tests {
         confd
     }
 
-    /// Regression (B1): with the config file directly in a broad directory (`/etc/anvil.toml`)
-    /// only the file was granted, so every reload found `conf.d` unreadable (and before B1
-    /// took it for absent, dropping its rules). `conf.d` is granted read-only.
+    /// Regression (B1): with the config file's directory not granted (it was directly in a
+    /// broad directory), every reload found `conf.d` unreadable (and before B1 took it for
+    /// absent, dropping its rules). `conf.d` is granted read-only on its own. Since ruling
+    /// R7 a config file directly in a real broad directory has no `conf.d` at all; the
+    /// `plan` broad list here only keeps the config file's directory out of the grant.
     #[cfg(unix)]
     #[test]
     fn conf_d_beside_a_config_in_a_broad_directory_is_granted() {
@@ -1327,13 +1347,60 @@ mod tests {
         assert_eq!(loaded.config.sites.len(), 2);
         let e = build_envelope(&loaded).unwrap();
         assert!(e.read_only.contains(&real_confd), "{e:?}");
-        assert!(e.read_only.contains(&elsewhere), "{e:?}");
+        // The linked member's file alone, never the directory it sits in.
+        assert!(e.read_only.contains(&target), "{e:?}");
+        assert!(!e.read_only.contains(&elsewhere), "{e:?}");
         // And the reload guard passes the same config.
         let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
         assert!(
             guard.check_config_file(&conf.join("anvil.toml")).is_empty(),
             "{:?}",
             guard.check_config_file(&conf.join("anvil.toml"))
+        );
+    }
+
+    /// Regression (fix round 1): every `conf.d` member had its own grant, a member that is a
+    /// link granted the whole directory its target sits in, and a member directly in
+    /// `conf.d` (already covered by the `conf.d` grant) was granted again. Only a linked
+    /// member needs a grant, and only for its file.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_linked_conf_d_member_is_granted_and_only_its_file() {
+        let (_tmp, dir) = canonical_tempdir();
+        let confd = confd(
+            &dir,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let (_m_tmp, elsewhere) = canonical_tempdir();
+        let target = elsewhere.join("b.toml");
+        std::fs::write(
+            &target,
+            "[[sites.b.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, confd.join("b.toml")).unwrap();
+        let loaded = loaded_from(&dir, LISTENERS);
+        assert_eq!(loaded.config.sites.len(), 2);
+        let (needs, _) = needs(&loaded.config, &loaded.config_path);
+        let members: Vec<&PathBuf> = needs
+            .iter()
+            .filter(|n| n.what.contains("conf.d file"))
+            .map(|n| &n.path)
+            .collect();
+        assert_eq!(members, vec![&confd.join("b.toml")], "{needs:?}");
+        let p = plan(&loaded, &[]).unwrap();
+        assert!(p.envelope.read_only.contains(&target), "{:?}", p.envelope);
+        assert!(
+            !p.envelope.read_only.contains(&elsewhere),
+            "{:?}",
+            p.envelope
         );
     }
 
