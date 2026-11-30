@@ -327,7 +327,11 @@ fn path_approximation_names_the_parameter_refusal() {
     let text = front(" acl a path_beg /admin/\n http-request deny if a");
     let r = run(&text);
     let u = approximate(&r, &text, "deny if a");
-    assert!(u.reason.contains("HAProxy reads the path as received"), "{}", u.reason);
+    assert!(
+        u.reason.contains("HAProxy reads the path as received"),
+        "{}",
+        u.reason
+    );
     assert!(u.reason.contains("refuses with 400"), "{}", u.reason);
     assert!(u.reason.contains("\";\" parameters"), "{}", u.reason);
 }
