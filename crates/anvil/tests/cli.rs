@@ -45,6 +45,45 @@ fn validate_prints_exact_summary_line() {
         .stdout("ok: 1 listeners, 5 sites, 5 upstreams, 2 maps (4 entries), 3 lists (6 entries)\n");
 }
 
+/// A `var` fed from `{path}` and checked by a deny rule draws a warning on stderr; the
+/// config is still valid. A path matcher for the same check draws none.
+#[test]
+fn validate_warns_about_a_var_set_from_the_raw_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    let base = "[upstreams.up]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"up\"\n\
+                [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n";
+    std::fs::write(
+        &path,
+        format!(
+            "{base}[[listeners.rules]]\nthen = [{{ set_var = {{ name = \"p\", value = \"{{path}}\" }} }}]\n\
+             [[listeners.rules]]\nmatch = {{ var = {{ name = \"p\", equals = \"/admin\" }} }}\n\
+             then = [{{ deny = 403 }}]\n"
+        ),
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"))
+        .stderr(
+            "warning: listener \"web\" rule 2: var \"p\" is set from {path}, the raw request \
+             path (`/admin;x`, `/%61dmin` and `//admin` are not `/admin`); use a path matcher \
+             for access control\n",
+        );
+    std::fs::write(
+        &path,
+        format!("{base}[[listeners.rules]]\nmatch = {{ path = \"/admin\" }}\nthen = [{{ deny = 403 }}]\n"),
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr("");
+}
+
 /// Regression: `validate`, `explain` or `run` accepts a `handler` action naming a
 /// handler this build does not register, which would only fail when a request came.
 #[test]

@@ -1347,3 +1347,62 @@ fn admin_group_is_resolved() {
     let e = global_error(&format!("admin_group = \"{mine}\""));
     assert!(e.contains("admin_socket"), "{e}");
 }
+
+/// `{path}` is the raw request path, so a `var` fed from it misses `/admin;x`,
+/// `/%61dmin` and `//admin`. Each rule that checks such a var and denies, tarpits,
+/// redirects or gates payment gets one warning; other uses do not.
+#[test]
+fn path_var_warnings_name_access_control_checks_of_a_raw_path() {
+    let src = r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.app]
+upstream = "up"
+[[sites.app.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ redirect = { status = 302, location = "/login" } }]
+
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+default_site = "app"
+[[listeners.rules]]
+then = [
+  { set_var = { name = "p", value = "{path}" } },
+  { set_var = { name = "h", value = "{host}" } },
+  { set_var = { name = "lit", value = "{{path}}" } },
+  { set_var = { name = "q", value = "{host}{path}" } },
+]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { all = [{ method = "POST" }, { not = { var = { name = "q", equals = "a.test/pub" } } }] }
+then = [{ x402 = {} }, { site = "app" }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/slow" } }
+then = [{ tarpit = {} }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/x" } }
+then = [{ set_header = { name = "x-p", value = "1" } }]
+[[listeners.rules]]
+match = { var = { name = "h", equals = "a.test" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "lit", equals = "{path}" } }
+then = [{ deny = 403 }]
+"#;
+    let config = parse_str(src, Path::new("t.toml")).unwrap();
+    let w = anvil_policy::path_var_warnings(&config);
+    let tail = "is set from {path}, the raw request path (`/admin;x`, `/%61dmin` and \
+                `//admin` are not `/admin`); use a path matcher for access control";
+    assert_eq!(
+        w,
+        [
+            format!("listener \"http\" rule 2: var \"p\" {tail}"),
+            format!("listener \"http\" rule 3: var \"q\" {tail}"),
+            format!("listener \"http\" rule 4: var \"p\" {tail}"),
+            format!("site \"app\" rule 1: var \"p\" {tail}"),
+        ]
+    );
+}
