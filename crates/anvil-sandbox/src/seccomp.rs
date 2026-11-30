@@ -112,6 +112,11 @@ pub(crate) mod linux {
         SYS_statx,
         SYS_getdents64,
         SYS_readlinkat,
+        // glibc's realpath (Rust's canonicalize) probes the final component with these before
+        // resolving it; faccessat2 is the direct syscall (kernel 5.8+), faccessat the
+        // pre-5.8 fallback glibc takes when the kernel answers faccessat2 with ENOSYS.
+        SYS_faccessat2,
+        SYS_faccessat,
         SYS_unlinkat,
         SYS_mkdirat,
         SYS_symlinkat,
