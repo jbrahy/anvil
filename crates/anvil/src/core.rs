@@ -372,7 +372,8 @@ pub(crate) async fn handler_parts(
         facts.path.decoded().to_owned(),
         headers,
         decision.client_ip,
-    );
+    )
+    .with_query(facts.query.map(str::to_owned));
     let response = runner
         .run(handler, request)
         .await

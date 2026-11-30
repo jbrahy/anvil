@@ -80,6 +80,7 @@ pub trait Handler: Send + Sync {
 pub struct HandlerRequest {
     method: Method,
     path: String,
+    query: Option<String>,
     headers: HeaderMap,
     client_ip: IpAddr,
     slot: Slot,
@@ -102,10 +103,17 @@ impl HandlerRequest {
         HandlerRequest {
             method,
             path,
+            query: None,
             headers,
             client_ip,
             slot: Slot::default(),
         }
+    }
+
+    /// This request with `query` (the query string as received, without the `?`).
+    pub fn with_query(mut self, query: Option<String>) -> Self {
+        self.query = query;
+        self
     }
 
     pub fn method(&self) -> &Method {
@@ -115,6 +123,11 @@ impl HandlerRequest {
     /// Percent-decoded once, runs of `/` collapsed; no query.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The query string as received (not decoded, without the `?`), when there is one.
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
     }
 
     /// The headers the client sent.

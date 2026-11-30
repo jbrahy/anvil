@@ -11,8 +11,9 @@
 //! release `current` link) is followed once, then, and not again until a reload.
 //!
 //! A path without a trailing `/` that names a directory redirects to add one (matching
-//! every web server's own default); a path with a trailing `/` that names a directory
-//! serves that directory's own `index.html`. A path that names nothing falls back to the
+//! every web server's own default), percent-encoded, with the query string kept; a path
+//! with a trailing `/` that names a directory serves that directory's own `index.html`,
+//! and one that names a regular file is a 404 that never falls back. A path that names nothing falls back to the
 //! configured `fallback` name (opened the same way, without a second fallback or
 //! redirect) when one is set. Only a regular file is served, and only up to
 //! [`MAX_FILE_LEN`] bytes, counted as they are read.
@@ -133,14 +134,49 @@ impl Handler for StaticFilesHandler {
     }
 }
 
+/// Where a directory reached without a trailing `/` redirects: `path` with one added,
+/// percent-encoded (every byte but an unreserved one, a sub-delimiter, `:`, `@` and the
+/// `/` separators, so `%` itself and a literal `;` too: `%3B` is refused, R6) and always a
+/// same-origin path starting with exactly one `/` (leading slashes are collapsed and `\`
+/// is encoded, so never `//host` or `/\host`), then `?` and `query` when it is not empty,
+/// with any byte a header may not hold encoded. The result is always a valid header value.
+fn directory_location(path: &str, query: Option<&str>) -> String {
+    fn push_encoded(out: &mut String, b: u8) {
+        out.push_str(&format!("%{b:02X}"));
+    }
+    let mut out = String::from("/");
+    for &b in path.trim_start_matches('/').as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            push_encoded(&mut out, b);
+        }
+    }
+    if !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        out.push('?');
+        for &b in q.as_bytes() {
+            if b.is_ascii_graphic() && b != b'#' {
+                out.push(char::from(b));
+            } else {
+                push_encoded(&mut out, b);
+            }
+        }
+    }
+    out
+}
+
 /// What resolving a request path found.
 enum Resolved {
     File {
         content_type: &'static str,
         body: Bytes,
     },
-    /// A directory, reached without a trailing `/`: redirect to this path with one added.
-    Redirect(String),
+    /// A directory, reached without a trailing `/`: redirect to the request's path with
+    /// one added (see [`directory_location`]).
+    Redirect,
     NotFound,
     TooBig,
     /// The blocking resolver did not finish (it panicked): a server error.
@@ -167,12 +203,17 @@ impl StaticFilesHandler {
                     .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
                 r
             }
-            Resolved::Redirect(location) => {
-                let mut r = status(StatusCode::MOVED_PERMANENTLY);
-                if let Ok(v) = HeaderValue::from_str(&location) {
-                    r.headers_mut().insert(LOCATION, v);
+            Resolved::Redirect => {
+                let location = directory_location(request.path(), request.query());
+                // Always valid (see `directory_location`); never a 301 without a target.
+                match HeaderValue::from_str(&location) {
+                    Ok(v) => {
+                        let mut r = status(StatusCode::MOVED_PERMANENTLY);
+                        r.headers_mut().insert(LOCATION, v);
+                        r
+                    }
+                    Err(_) => status(StatusCode::NOT_FOUND),
                 }
-                r
             }
             Resolved::NotFound => status(StatusCode::NOT_FOUND),
             Resolved::TooBig | Resolved::Failed => status(StatusCode::INTERNAL_SERVER_ERROR),
@@ -205,7 +246,8 @@ impl StaticFilesHandler {
 /// `path` (decoded, no `.`/`..` segment, always starting with `/`) opened beneath `root`;
 /// a miss falls back to `fallback`, when set, opened the same way and only once (a
 /// fallback that is a directory or missing is a plain 404, never a second fallback or
-/// redirect). A path that is [refused](Opened::Refused) is a 404 and never falls back.
+/// redirect). A path that is [refused](Opened::Refused), or that names a regular file with
+/// a trailing `/`, is a 404 and never falls back.
 fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolved {
     if has_hidden_segment(path) || path.chars().any(is_default_ignorable) {
         return Resolved::NotFound;
@@ -213,8 +255,10 @@ fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolv
     let rel = path.trim_start_matches('/');
     match open_beneath(root, rel) {
         Opened::Refused => Resolved::NotFound,
+        // `/file/`: a file is not a directory, and is served at one URL only.
+        Opened::File(..) if path.ends_with('/') => Resolved::NotFound,
         Opened::File(file, len) => serve(file, len, rel),
-        Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect(format!("{path}/")),
+        Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect,
         Opened::Dir(dir) => match open_beneath(&dir, "index.html") {
             Opened::File(file, len) => serve(file, len, "index.html"),
             Opened::Refused => Resolved::NotFound,
@@ -913,6 +957,82 @@ mod tests {
         let h = StaticFilesHandler::new(config(dir.path(), Some("index.html")));
         let r = h.run(&request(Method::GET, "/f.txt/more")).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Audit F3: a directory whose name holds a byte a header may not (a space, a
+    /// non-ASCII letter) was answered 301 with no `Location` at all, since the decoded
+    /// path went into the header as it was. The redirect percent-encodes it, `%` itself
+    /// included.
+    #[tokio::test]
+    async fn a_directory_redirect_percent_encodes_the_path() {
+        let dir = tempdir();
+        for d in ["sub dir", "caf\u{e9}", "100%", "a;b"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        for (path, location) in [
+            ("/sub dir", "/sub%20dir/"),
+            ("/caf\u{e9}", "/caf%C3%A9/"),
+            ("/100%", "/100%25/"),
+            // A literal `;` stays literal: `%3B` is refused (R6).
+            ("/a;b", "/a;b/"),
+        ] {
+            let r = h.run(&request(Method::GET, path)).await;
+            assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+            assert_eq!(
+                r.headers().get(LOCATION).map(|v| v.as_bytes()),
+                Some(location.as_bytes()),
+                "{path}"
+            );
+        }
+    }
+
+    /// Audit F3: the directory redirect dropped the query string, so `/docs?page=2` landed
+    /// on `/docs/` without it.
+    #[tokio::test]
+    async fn a_directory_redirect_keeps_the_query() {
+        let dir = tempdir();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        let r = h
+            .run(&request(Method::GET, "/sub").with_query(Some("a=1&b=%20".to_owned())))
+            .await;
+        assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r.headers().get(LOCATION).unwrap(), "/sub/?a=1&b=%20");
+    }
+
+    /// Audit F3: the redirect is a same-origin path starting with exactly one `/`, never
+    /// `//host` or `/\host` (which browsers take for another host), whatever the path.
+    #[test]
+    fn a_directory_location_is_always_a_same_origin_path() {
+        for (path, query, location) in [
+            ("/sub", None, "/sub/"),
+            ("//evil.example", None, "/evil.example/"),
+            ("///evil.example/x", None, "/evil.example/x/"),
+            ("/\\evil.example", None, "/%5Cevil.example/"),
+            ("/a", Some("q=\u{e9} x"), "/a/?q=%C3%A9%20x"),
+            ("/a", Some(""), "/a/"),
+        ] {
+            let got = directory_location(path, query);
+            assert_eq!(got, location, "{path:?} {query:?}");
+            assert!(got.starts_with('/') && !got.starts_with("//"), "{got}");
+            assert!(HeaderValue::from_str(&got).is_ok(), "{got}");
+        }
+    }
+
+    /// Audit F3: `/file/` where `file` is a regular file served the file, so one file
+    /// answered at two URLs (and relative links in it resolved against the wrong base).
+    /// A trailing `/` on a file is a 404 that never falls back.
+    #[tokio::test]
+    async fn a_file_with_a_trailing_slash_is_404_with_no_fallback() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("index.html"), b"shell").unwrap();
+        std::fs::write(dir.path().join("f.txt"), b"f").unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), Some("index.html")));
+        let r = h.run(&request(Method::GET, "/f.txt/")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = h.run(&request(Method::GET, "/f.txt")).await;
+        assert_eq!(body(r).await, b"f");
     }
 
     /// Fix round 3: the blocking open and read is not cancelled when the runner's time

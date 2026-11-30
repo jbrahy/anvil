@@ -979,3 +979,34 @@ async fn static_files_never_serve_hidden_or_backup_files() {
         assert_eq!((r.status, r.body.as_str()), (200, "shell"), "{proto:?}");
     }
 }
+
+/// Audit F3: a directory redirect from `static_files` dropped the query string and, for a
+/// name a header may not hold (a space, here sent as `%20`), had no `Location` at all.
+/// Through the server, on both protocols: the path percent-encoded, the query kept, and
+/// `/file/` a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::create_dir(p.join("sub dir")).unwrap();
+    std::fs::write(p.join("ok.txt"), "fine").unwrap();
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[handlers.static_files.files]\nroot = {:?}\n",
+            p.display().to_string()
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                      then = [{ handler = \"files\" }]\n"
+            .into();
+        let s = start(opts).await;
+        let r = s.get(proto, "/sub%20dir?page=2&q=a%20b").await;
+        assert_eq!(r.status, 301, "{proto:?}");
+        assert_eq!(
+            r.header("location"),
+            Some("/sub%20dir/?page=2&q=a%20b"),
+            "{proto:?}"
+        );
+        assert_eq!(s.get(proto, "/ok.txt/").await.status, 404, "{proto:?}");
+    }
+}
