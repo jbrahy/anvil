@@ -20,9 +20,10 @@
 //! A path is refused, a 404 that never falls back, when any segment is [hidden or a
 //! backup](is_hidden) (a dotfile or dot directory such as `.env` or `.git/config`, except
 //! a segment that is exactly `.well-known`; an editor or backup copy, ending in `~`,
-//! `.swp`, `.bak` or `.orig`); and when opening it meets a link, a FIFO, a socket, a
-//! device, or a file where a directory was expected. The checks run on the decoded path,
-//! so `/%2eenv` is `/.env` here.
+//! `.swp`, `.bak` or `.orig`), or holds a [default-ignorable](is_default_ignorable) code
+//! point; and when opening it meets a link, a FIFO, a socket, a device, or a file where a
+//! directory was expected. The checks run on the decoded path, so `/%2eenv` is `/.env`
+//! here.
 
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::StaticFiles;
@@ -72,11 +73,11 @@ impl StaticFilesConfig {
             ));
         }
         if let Some(fb) = &s.fallback
-            && has_hidden_segment(fb)
+            && (has_hidden_segment(fb) || fb.chars().any(is_default_ignorable))
         {
             return Err(format!(
                 "[handlers.static_files.{name}] fallback {fb:?} is a hidden or backup file \
-                 name, which is never served"
+                 name, or holds an invisible character, so it is never served"
             ));
         }
         Ok(StaticFilesConfig {
@@ -165,7 +166,7 @@ impl StaticFilesHandler {
 /// fallback that is a directory or missing is a plain 404, never a second fallback or
 /// redirect). A path that is [refused](Opened::Refused) is a 404 and never falls back.
 fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolved {
-    if has_hidden_segment(path) {
+    if has_hidden_segment(path) || path.chars().any(is_default_ignorable) {
         return Resolved::NotFound;
     }
     let rel = path.trim_start_matches('/');
@@ -289,6 +290,34 @@ fn refused_or_missing(e: rustix::io::Errno) -> Opened {
     } else {
         Opened::Refused
     }
+}
+
+/// Whether `c` is a Unicode `Default_Ignorable_Code_Point`: invisible characters (zero
+/// width spaces and joiners, bidirectional marks, variation selectors, tags) that a
+/// case-insensitive filesystem may drop when it compares names (Linux ext4 and f2fs
+/// casefolding on older kernels), so a request for `a.ba\u{200c}k` could open `a.bak`.
+/// A path holding one is refused.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
@@ -771,6 +800,43 @@ mod tests {
             None
         );
         assert_eq!(read_capped(std::io::repeat(7), 16).unwrap(), None);
+    }
+
+    /// Fix round 2: a request segment holding a Unicode default-ignorable code point (a
+    /// zero-width non-joiner, say) is a 404 with no fallback: a casefolding filesystem on an
+    /// older Linux kernel ignores them, so `a.ba\u{200c}k` could open `a.bak`.
+    #[tokio::test]
+    async fn a_default_ignorable_code_point_in_the_path_is_404_with_no_fallback() {
+        let dir = leaky_root();
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(dir.path(), fallback));
+            for path in [
+                "/config.php.ba\u{200c}k",
+                "/ok\u{200b}.txt",
+                "/ok.txt\u{feff}",
+                "/\u{ad}ok.txt",
+                "/ok.txt\u{e0001}",
+                "/ok.txt\u{1d173}",
+            ] {
+                let r = h.run(&request(Method::GET, path)).await;
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path:?} {fallback:?}");
+            }
+        }
+        let schema = StaticFiles {
+            root: dir.path().to_path_buf(),
+            fallback: Some("index\u{200b}.html".to_owned()),
+        };
+        assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
+        for c in [
+            'a',
+            '\u{e9}',
+            '\u{200a}',
+            '\u{2010}',
+            '\u{fe10}',
+            '\u{e1000}',
+        ] {
+            assert!(!is_default_ignorable(c), "{c:?}");
+        }
     }
 
     /// R10: a root that is itself a link (a release `current` link) is followed once, when

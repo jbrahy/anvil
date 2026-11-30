@@ -2175,6 +2175,12 @@ then = [{ handler = "docs" }]
   way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
   long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
   refused at load.
+- A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
+  a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
+  character and the like) is a 404 that never falls back, because a case-insensitive
+  filesystem (ext4 or f2fs casefolding on Linux) may ignore it when it compares names, so
+  `/a.ba%E2%80%8Ck` could otherwise open `a.bak`. A `fallback` holding one is refused at
+  load.
 - A file larger than 1 MiB is a 500, never read whole. The limit holds on the bytes read
   too, so a file that grows while it is read is a 500 as well.
 - `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
