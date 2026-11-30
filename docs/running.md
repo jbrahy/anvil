@@ -21,11 +21,13 @@ under a wildcard), otherwise the answer is 421 and the connection stays open. Wi
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
 
 `privkey.pem` holds exactly one private key, as `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY`
-(PKCS#1) or `EC PRIVATE KEY` (SEC1); a file with two keys, an encrypted key or broken armor is
-refused. Other blocks (`EC PARAMETERS`) and text around the key are ignored. Anvil decodes the
-key itself and wipes every copy it makes (the file's bytes, the base64 text, the decoded DER)
-once the key is loaded. Outside its control: aws-lc holds the key in its own memory for as
-long as the certificate is served, and how aws-lc clears what it frees is up to aws-lc.
+(PKCS#1) or `EC PRIVATE KEY` (SEC1); a file with two keys, an encrypted key, a header line in
+the key block, broken armor, or bytes after the key's DER is refused. Other blocks
+(`EC PARAMETERS`) and text around the key are ignored. Anvil decodes the key itself and wipes
+every copy it makes (the file's bytes, the base64 text, the decoded DER) once the key is loaded.
+`anvil import certbot` and the OCI DNS provider (for its instance key) decode keys the same way.
+Outside its control: aws-lc holds the key in its own memory for as long as the certificate is
+served, and how aws-lc clears what it frees is up to aws-lc.
 
 On Linux, `anvil run` also confines itself before serving; see [Sandbox](#sandbox).
 
