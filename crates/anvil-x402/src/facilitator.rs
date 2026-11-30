@@ -203,7 +203,8 @@ impl Facilitator {
         self
     }
 
-    /// `payment` is the client's original decoded JSON, forwarded unchanged.
+    /// `payment` is the client's payment JSON as `decode_signature` parsed it, sent
+    /// re-serialized: top-level members anvil does not model go along unchecked.
     pub async fn verify(
         &self,
         payment: &Value,
@@ -217,7 +218,8 @@ impl Facilitator {
         Ok(v)
     }
 
-    /// `payment` is the client's original decoded JSON, forwarded unchanged.
+    /// `payment` is the client's payment JSON as `decode_signature` parsed it, sent
+    /// re-serialized: top-level members anvil does not model go along unchecked.
     pub async fn settle(
         &self,
         payment: &Value,
@@ -249,9 +251,11 @@ impl Facilitator {
             return Err(FacError::Busy);
         }
         let url = format!("{}{path}", self.base);
-        // Forward the parsed and checked Value, never the client's raw bytes. JSON allows
-        // duplicate keys, and parsers differ on which one wins, so raw bytes could let anvil
-        // (replay key, time window) and the facilitator read different authorizations.
+        // Forward the parsed Value, never the client's raw bytes. JSON allows duplicate keys,
+        // and parsers differ on which one wins, so raw bytes could let anvil (replay key, time
+        // window) and the facilitator read different authorizations. The Value's inner
+        // `payload` was checked to be exactly EIP-3009 (`local_check`); its other top-level
+        // members go as the client sent them, unchecked.
         let body = serde_json::to_vec(&json!({
             "x402Version": 2,
             "paymentPayload": payment,

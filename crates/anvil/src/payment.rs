@@ -35,7 +35,9 @@ pub(crate) const PAYMENT_SIGNATURE: HeaderName = HeaderName::from_static("paymen
 
 /// A payment the facilitator verified, waiting for the response status.
 pub(crate) struct Verified {
-    /// The client's decoded payment JSON, forwarded unchanged to settle.
+    /// The client's payment JSON as parsed (one value per key), sent to settle as verify
+    /// was sent it: its inner `payload` is exactly EIP-3009, its other top-level members
+    /// are forwarded unchecked.
     payload: Value,
     /// The terms anvil offered for this request (never the client's copy).
     offered: PaymentRequirements,
@@ -176,6 +178,9 @@ pub(crate) async fn gate(
     let Some(header) = facts.headers.get(PAYMENT_SIGNATURE) else {
         return challenge(None, X402Log::Challenged);
     };
+    // Checked here: `x402Version`, the `accepted` terms against the offer, and the inner
+    // `payload` (exactly EIP-3009). Other top-level members are not checked; they reach the
+    // facilitator in `raw`, the parsed JSON.
     let (payload, raw) = match decode_signature(header) {
         Ok(p) => p,
         Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),

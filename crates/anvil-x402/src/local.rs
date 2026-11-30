@@ -86,8 +86,10 @@ pub fn encode_header<T: Serialize>(value: &T) -> HeaderValue {
 
 /// Decodes a `PAYMENT-SIGNATURE` header with an 8 KiB encoded-size limit.
 ///
-/// Returns the typed payment and the client's original JSON, so the facilitator can be sent
-/// exactly what the client signed, including fields this crate does not model.
+/// Returns the typed payment and the parsed JSON (a `Value`, one value per key), which is
+/// what the facilitator is sent, re-serialized, never the client's bytes. Top-level members
+/// this crate does not model are kept in it and forwarded unchecked; only the inner
+/// `payload` is held to an exact shape, by [`local_check`].
 pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value), LocalReject> {
     if header.as_bytes().len() > MAX_SIGNATURE_HEADER_BYTES {
         return Err(LocalReject::HeaderTooLarge);
@@ -104,11 +106,15 @@ pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value),
     Ok((payment, raw))
 }
 
-/// Checks the signed authorization against the exact terms Anvil offered. The `payload` must
-/// be exactly an EIP-3009 `signature` and `authorization` (see `eip3009_shape`). Its `validBefore`
-/// must be more than `MIN_REMAINING_SECONDS` away, and at most `max_authorization_seconds`
-/// (the longest window accepted, normally the offered `maxTimeoutSeconds`) plus
-/// `CLOCK_SKEW_SECONDS`.
+/// Checks the payment against the offer, field by field: `x402Version` is 2; the
+/// client's `accepted` copy has the offer's `scheme`, `network` and `amount` exactly and
+/// its `asset` and `payTo` ignoring ASCII case (its `maxTimeoutSeconds` and `extra` are not
+/// compared, nor is `resource`). The `payload` must be exactly an EIP-3009 `signature` and
+/// `authorization` (see `eip3009_shape`), whose `value` is the offered amount exactly and
+/// whose `to` is the offered `payTo` ignoring ASCII case. Its `validAfter` must not be in
+/// the future, its `validBefore` must be more than `MIN_REMAINING_SECONDS` away, and
+/// `validBefore - now` at most `max_authorization_seconds` (the longest window accepted,
+/// by default the offered `maxTimeoutSeconds`) plus `CLOCK_SKEW_SECONDS`.
 pub fn local_check(
     payment: &PaymentPayload,
     offered: &PaymentRequirements,
