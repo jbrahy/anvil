@@ -192,6 +192,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-haproxy"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "anvil-message"
 version = "0.2.0"
 dependencies = [
