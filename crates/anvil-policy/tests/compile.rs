@@ -1350,7 +1350,8 @@ fn admin_group_is_resolved() {
 
 /// `{path}` is the raw request path, so a `var` fed from it misses `/admin;x`,
 /// `/%61dmin` and `//admin`. Each rule that checks such a var and denies, tarpits,
-/// redirects or gates payment gets one warning; other uses do not.
+/// redirects, responds, answers with a handler or gates payment gets one warning, and
+/// so does each stick table keyed on such a var; other uses do not.
 #[test]
 fn path_var_warnings_name_access_control_checks_of_a_raw_path() {
     let src = r#"
@@ -1391,6 +1392,23 @@ then = [{ deny = 403 }]
 [[listeners.rules]]
 match = { var = { name = "lit", equals = "{path}" } }
 then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/private" } }
+then = [{ respond = { status = 403 } }]
+[[listeners.rules]]
+match = { any = [{ var = { name = "p", equals = "/h" } }] }
+then = [{ handler = "click_redirect" }]
+
+[stick_tables.by_path]
+key = { var = "p" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
+[stick_tables.by_host]
+key = { var = "h" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
 "#;
     let config = parse_str(src, Path::new("t.toml")).unwrap();
     let w = anvil_policy::path_var_warnings(&config);
@@ -1402,7 +1420,13 @@ then = [{ deny = 403 }]
             format!("listener \"http\" rule 2: var \"p\" {tail}"),
             format!("listener \"http\" rule 3: var \"q\" {tail}"),
             format!("listener \"http\" rule 4: var \"p\" {tail}"),
+            format!("listener \"http\" rule 8: var \"p\" {tail}"),
+            format!("listener \"http\" rule 9: var \"p\" {tail}"),
             format!("site \"app\" rule 1: var \"p\" {tail}"),
+            "stick table \"by_path\": its key, var \"p\", is set from {path}, the raw request \
+             path, so each spelling of a path (`/admin;x`, `/%61dmin`, `//admin`) gets its own \
+             counter; key the table on src_ip or a header"
+                .to_string(),
         ]
     );
 }

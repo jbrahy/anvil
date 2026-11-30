@@ -2,13 +2,14 @@
 //! as warnings.
 
 use crate::template::Template;
-use anvil_config::schema::{Action, Config, Match, Rule};
+use anvil_config::schema::{Action, Config, Match, Rule, StickKey};
 use std::collections::BTreeSet;
 
 /// One warning per rule that checks a `var` set from `{path}` and then denies, tarpits,
-/// redirects or gates payment. `{path}` is the raw request path: `/admin;x`, `/%61dmin`
-/// and `//admin` all differ from `/admin` there, while a path matcher reads them as
-/// the backend does.
+/// redirects, responds, answers with a handler or gates payment, and one per stick table
+/// keyed on such a var. `{path}` is the raw request path: `/admin;x`, `/%61dmin` and
+/// `//admin` all differ from `/admin` there, while a path matcher reads them as the
+/// backend does.
 pub fn path_var_warnings(cfg: &Config) -> Vec<String> {
     let rules: Vec<(String, usize, &Rule)> = cfg
         .listeners
@@ -43,7 +44,12 @@ pub fn path_var_warnings(cfg: &Config) -> Vec<String> {
         let gates = rule.then.iter().any(|a| {
             matches!(
                 a,
-                Action::Deny(_) | Action::Tarpit(_) | Action::Redirect { .. } | Action::X402(_)
+                Action::Deny(_)
+                    | Action::Tarpit(_)
+                    | Action::Redirect { .. }
+                    | Action::Respond { .. }
+                    | Action::Handler(_)
+                    | Action::X402(_)
             )
         });
         if !gates {
@@ -56,6 +62,17 @@ pub fn path_var_warnings(cfg: &Config) -> Vec<String> {
                 "{owner} rule {n}: var {var:?} is set from {{path}}, the raw request path \
                  (`/admin;x`, `/%61dmin` and `//admin` are not `/admin`); use a path matcher \
                  for access control"
+            ));
+        }
+    }
+    for (name, table) in &cfg.stick_tables {
+        if let StickKey::Var(var) = &table.key
+            && from_path.contains(var.as_str())
+        {
+            out.push(format!(
+                "stick table {name:?}: its key, var {var:?}, is set from {{path}}, the raw \
+                 request path, so each spelling of a path (`/admin;x`, `/%61dmin`, \
+                 `//admin`) gets its own counter; key the table on src_ip or a header"
             ));
         }
     }
