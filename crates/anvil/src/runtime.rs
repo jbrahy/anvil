@@ -281,7 +281,7 @@ pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) -> Vec<String>
                 tracing::error!(
                     dir = %e.dir.display(),
                     reason = %e.reason,
-                    "certificate directory failed to load; not served, its names get the default certificate"
+                    "certificate directory failed to load; not served, its names get another certificate that covers them or the default certificate"
                 );
             }
             format!("error: {e}")

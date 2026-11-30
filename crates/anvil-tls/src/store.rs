@@ -74,14 +74,16 @@ impl CertStore {
 
     /// `load` again, for a reload of the same `dir`: a directory that fails keeps its entry
     /// from `previous` (the store loaded before, same name, same certificate), reported with
-    /// `kept` set, so its names do not fall to the default certificate while it is broken
-    /// (a certbot rotation half done, a key left group-readable). A directory with no
-    /// previous entry is skipped as in `load`. A directory that is gone, or where following
+    /// `kept` set, so its names do not fall to the default certificate while it is broken (a
+    /// certbot rotation half done, a key left group-readable), unless unexpired entries loaded
+    /// afresh serve all of its names (then its later expiry would hide them). A directory with
+    /// no previous entry is skipped as in `load`. A directory that is gone, or where following
     /// links finds neither `privkey.pem` nor `fullchain.pem` (both not found), is dropped:
     /// removing a directory or both files (or the files their links lead to) is how a
     /// certificate stops being served. Any other error on either file (a directory anvil may
-    /// not search, an I/O error) keeps the previous entry. The `default` failing stays fatal, as in `load`: the caller
-    /// keeps everything it serves (a failed reload), which drops nothing.
+    /// not search, an I/O error) keeps the previous entry. The `default` failing stays fatal,
+    /// as in `load`: the caller keeps everything it serves (a failed reload), which drops
+    /// nothing.
     pub fn load_keeping(
         dir: &Path,
         default: Option<&str>,
@@ -125,52 +127,48 @@ fn load_listed(
     dirs.sort();
 
     let mut entries = Vec::new();
-    let mut errors = Vec::new();
+    let mut failed = Vec::new();
     let mut default_failure = None;
     for path in dirs {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name.starts_with('.') {
+        let loaded = if name.starts_with('.') {
             // `.DS_Store`, `.git`, or a directory renamed to a dot name to disable it.
-            let reason = "the name starts with a dot; skipped".to_string();
-            if default == Some(name.as_str()) {
-                default_failure = Some(reason.clone());
-            }
-            errors.push(LoadError {
-                dir: path,
-                reason,
-                kept: false,
-                stray: true,
-            });
-            continue;
-        }
-        let loaded = load_dir(&path, &name, &mut |_| {});
+            Err("the name starts with a dot; skipped".to_string())
+        } else {
+            load_dir(&path, &name, &mut |_| {})
+        };
         match loaded {
             Ok(e) => entries.push(Arc::new(e)),
-            Err(reason) => {
-                if default == Some(name.as_str()) {
-                    default_failure = Some(reason);
-                    continue;
-                }
-                let kept = previous
-                    .iter()
-                    .find(|e| e.name == name)
-                    .filter(|_| holds_a_pair_file(&path));
-                if let Some(e) = kept {
-                    entries.push(e.clone());
-                }
-                let stray = std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
-                errors.push(LoadError {
-                    dir: path,
-                    reason,
-                    kept: kept.is_some(),
-                    stray,
-                });
-            }
+            Err(reason) if default == Some(name.as_str()) => default_failure = Some(reason),
+            Err(reason) => failed.push((path, name, reason)),
         }
     }
+    // A previous entry is kept only once every directory has loaded: one whose names the
+    // fresh entries all serve is dropped, or its later expiry would hide the fresh one.
+    let fresh = entries.len();
+    let mut errors = Vec::new();
+    for (path, name, reason) in failed {
+        let dot = name.starts_with('.');
+        let kept = previous
+            .iter()
+            .find(|e| !dot && e.name == name)
+            .filter(|_| holds_a_pair_file(&path))
+            .filter(|e| !covered(&e.dns_names, &entries[..fresh]));
+        if let Some(e) = kept {
+            entries.push(e.clone());
+        }
+        let stray = dot || std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
+        errors.push(LoadError {
+            dir: path,
+            reason,
+            kept: kept.is_some(),
+            stray,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let default = match default {
         None => None,
         Some(name) => match entries.iter().find(|e| e.name == name) {
@@ -185,6 +183,23 @@ fn load_listed(
         },
     };
     Ok((CertStore { entries, default }, errors))
+}
+
+/// Whether unexpired `fresh` entries serve every one of `names`: the same name, or, for a
+/// name that is not a wildcard, a wildcard one label above it.
+fn covered(names: &[String], fresh: &[Arc<CertEntry>]) -> bool {
+    let now = SystemTime::now();
+    let serves = |f: &str, n: &str| {
+        f == n
+            || (!n.starts_with("*.")
+                && f.strip_prefix("*.")
+                    .is_some_and(|rest| n.split_once('.').is_some_and(|(_, tail)| tail == rest)))
+    };
+    names.iter().all(|n| {
+        fresh
+            .iter()
+            .any(|e| e.not_after > now && e.dns_names.iter().any(|f| serves(f, n)))
+    })
 }
 
 /// Whether the directory at `path` may still hold its `privkey.pem` or `fullchain.pem`:

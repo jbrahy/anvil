@@ -700,6 +700,60 @@ fn renaming_a_directory_to_a_dot_name_disables_it() {
     ));
 }
 
+/// Regression caught: a reload keeps the old entry of a broken directory, and that entry,
+/// having the latest expiry, goes on answering for its names although another directory
+/// now loads a good certificate for all of them. A kept entry whose names the freshly
+/// loaded entries all cover (an exact name, or one label under a wildcard) is dropped; one
+/// with a name nothing fresh covers is kept. A wildcard name is covered only by the same
+/// wildcard.
+#[cfg(unix)]
+#[test]
+fn a_kept_entry_covered_by_a_fresh_one_is_dropped() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert_until(
+        t.path(),
+        "old",
+        &["www.example.com", "w.wild.example"],
+        2040,
+    );
+    write_cert_until(t.path(), "new", &["www.example.com"], 2035);
+    write_cert_until(t.path(), "wild", &["*.wild.example"], 2035);
+    write_cert_until(
+        t.path(),
+        "partial",
+        &["x.example.com", "y.example.com"],
+        2040,
+    );
+    write_cert_until(t.path(), "x", &["x.example.com"], 2035);
+    write_cert_until(t.path(), "oldwild", &["*.z.example"], 2040);
+    write_cert_until(t.path(), "z", &["a.z.example"], 2035);
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    for d in ["old", "partial", "oldwild"] {
+        std::fs::write(
+            t.path().join(d).join("fullchain.pem"),
+            "-----BEGIN CERTIFICATE-----\n",
+        )
+        .unwrap();
+    }
+    let (store, errs) = CertStore::load_keeping(t.path(), None, first.entries()).unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["new", "oldwild", "partial", "wild", "x", "z"]);
+    assert_eq!(
+        errs,
+        [
+            ("old".to_string(), false),
+            ("oldwild".to_string(), true),
+            ("partial".to_string(), true),
+        ]
+    );
+    let r = SniResolver::new(&store);
+    assert!(Arc::ptr_eq(
+        &r.select(Some("www.example.com")).unwrap(),
+        &entry(&store, "new").key
+    ));
+}
+
 /// Runs `CertStore::load(dir)` on its own thread; panics when it has not returned in 10s.
 fn load_within(dir: &Path) -> Vec<anvil_tls::LoadError> {
     let (tx, rx) = std::sync::mpsc::channel();

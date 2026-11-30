@@ -940,7 +940,10 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   `error: certificate directory <dir>: <reason>; keeping the certificate loaded from it
   before`. A directory that never loaded (a new one) has nothing to keep: it is left out,
   its names get the default certificate, and it is reported the same way without the
-  `keeping` part.
+  `keeping` part. The old certificate is not kept either when certificates loaded by the
+  same reload (unexpired ones, from other directories) cover all of its names: otherwise
+  its later expiry would win over them (see [The store](#the-store)), so the new home of a
+  name would stay hidden behind a broken directory.
 - **Removing a certificate stops serving it.** A directory that is removed is dropped, and
   so is one where, following links, neither `fullchain.pem` nor `privkey.pem` is found any
   more (both missing, or both links leading nowhere, as after shredding the archive files a
