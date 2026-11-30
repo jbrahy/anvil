@@ -58,6 +58,12 @@ cargo run -q -p anvil -- reload --socket /tmp/anvil-kitchen-sink/admin/admin.soc
 
 Stop it with Ctrl-C.
 
+**Known problem, glibc Linux with the sandbox on: do not reload this file as it stands.** SIGHUP and
+`anvil reload` end anvil with SIGSYS (exit status 159), because `[asn] database` is a relative path
+containing `..`. Starting and serving work. To try reload there, copy the database next to
+`anvil.toml` and name it without `..` (`database = "test-asn.mmdb"`); do not commit the copy. macOS
+is not affected.
+
 ### HTTPS
 
 No certificate is committed and, as configured, none is ordered, so the HTTPS listener has nothing
