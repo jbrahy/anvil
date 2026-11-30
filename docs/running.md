@@ -2358,8 +2358,9 @@ facilitator's settle fails for a nonce already used on chain: the chain never ac
 nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
 entirely on the facilitator reporting that failure. If your facilitator's settle might be
 idempotent (answering success again for a nonce it already settled), run a single instance, or
-route by payer (the authorization's `from` address) so the same payer always reaches the same
-instance. Even then a restart or upgrade empties the record, so a replay right after one could be
+put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header to route by payer (the
+authorization's `from` address), so the same payer always reaches the same instance; an ordinary
+load balancer cannot see that address. Even then a restart or upgrade empties the record, so a replay right after one could be
 served again.
 
 - An entry is made before verify and lives until 60 seconds after the authorization's

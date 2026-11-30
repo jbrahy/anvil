@@ -249,6 +249,9 @@ impl Facilitator {
             return Err(FacError::Busy);
         }
         let url = format!("{}{path}", self.base);
+        // Forward the parsed and checked Value, never the client's raw bytes. JSON allows
+        // duplicate keys, and parsers differ on which one wins, so raw bytes could let anvil
+        // (replay key, time window) and the facilitator read different authorizations.
         let body = serde_json::to_vec(&json!({
             "x402Version": 2,
             "paymentPayload": payment,

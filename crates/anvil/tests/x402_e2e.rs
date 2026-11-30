@@ -665,9 +665,10 @@ async fn h2_paid_pending(
 }
 
 /// Regression (B10, round 1): a request the client abandons while its payment is being
-/// verified keeping the entry (an honest retry refused as used until `validBefore`). The
-/// HTTP/2 stream is reset with verify still unanswered: the stream is logged with no status
-/// (cancelled, not answered at verify's timeout) and the same signature then goes through.
+/// verified keeping the entry (an honest retry refused as used until `validBefore` plus the
+/// 60 s skew). The HTTP/2 stream is reset with verify still unanswered: the stream is logged
+/// with no status (cancelled, not answered at verify's timeout) and the same signature then
+/// goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_during_verify_releases_entry() {
     let t = setup(Proto::H2).await;
