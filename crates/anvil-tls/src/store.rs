@@ -2,9 +2,12 @@ use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use zeroize::Zeroizing;
 
 const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
@@ -100,16 +103,7 @@ impl CertStore {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            // metadata() follows symlinks, so certbot-style link layouts load.
-            let loaded = match std::fs::metadata(&path) {
-                // Resolve links once: every file is then read from the same directory, so a
-                // link swapped mid-load (a renewal) cannot pair a new chain with an old key.
-                Ok(m) if m.is_dir() => std::fs::canonicalize(&path)
-                    .map_err(|e| format!("cannot be resolved: {e}"))
-                    .and_then(|real| load_entry(&real, &name)),
-                Ok(_) => Err("not a directory".to_string()),
-                Err(e) => Err(format!("cannot be read: {e}")),
-            };
+            let loaded = load_dir(&path, &name, &mut |_| {});
             match loaded {
                 Ok(e) => entries.push(Arc::new(e)),
                 Err(reason) => {
@@ -154,18 +148,68 @@ impl CertStore {
     }
 }
 
-fn load_entry(dir: &Path, name: &str) -> Result<CertEntry, String> {
-    let key_path = dir.join(PRIVKEY);
-    check_key_mode(&key_path)?;
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join(FULLCHAIN))
-        .map_err(|e| format!("{FULLCHAIN}: {e}"))?
+/// How many times `load_dir` resolves a directory whose files vanished while it opened them.
+const ATTEMPTS: u32 = 10;
+
+/// Load the certificate directory at `path`. A version directory of the managed store is
+/// never changed once linked, but a write prunes the one before the previous: a load that
+/// resolved `certs/<dir>` to it just before two writes landed finds its files gone. Then
+/// the link is resolved again (it now leads to a complete version), up to `ATTEMPTS`
+/// times; anything else missing fails as before. `resolved` runs each time `path` has been
+/// resolved, before its files are opened (a test seam for a write landing right there).
+fn load_dir(path: &Path, name: &str, resolved: &mut dyn FnMut(&Path)) -> Result<CertEntry, String> {
+    let mut attempt = 1;
+    loop {
+        match open_pair(path, resolved) {
+            Ok((key, chain)) => return load_entry(key, chain, name),
+            Err((_, true)) if attempt < ATTEMPTS => attempt += 1,
+            Err((reason, _)) => return Err(reason),
+        }
+    }
+}
+
+/// Resolve `path` once and open the key and the chain from that one directory, so a link
+/// swapped meanwhile (a renewal) cannot pair a new chain with an old key; once both are
+/// open their content is fixed. `metadata` follows links, so certbot-style link layouts
+/// load. The error says whether something was missing.
+fn open_pair(path: &Path, resolved: &mut dyn FnMut(&Path)) -> Result<(File, File), (String, bool)> {
+    let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let meta =
+        std::fs::metadata(path).map_err(|e| (format!("cannot be read: {e}"), missing(&e)))?;
+    if !meta.is_dir() {
+        return Err(("not a directory".to_string(), false));
+    }
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| (format!("cannot be resolved: {e}"), missing(&e)))?;
+    resolved(&real);
+    let key =
+        File::open(real.join(PRIVKEY)).map_err(|e| (format!("{PRIVKEY}: {e}"), missing(&e)))?;
+    let chain =
+        File::open(real.join(FULLCHAIN)).map_err(|e| (format!("{FULLCHAIN}: {e}"), missing(&e)))?;
+    Ok((key, chain))
+}
+
+fn load_entry(mut key_file: File, mut chain_file: File, name: &str) -> Result<CertEntry, String> {
+    let key_len = check_key_mode(&key_file)?;
+    let mut chain_pem = Vec::new();
+    chain_file
+        .read_to_end(&mut chain_pem)
+        .map_err(|e| format!("{FULLCHAIN}: {e}"))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&chain_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("{FULLCHAIN}: {e}"))?;
     let leaf = chain
         .first()
         .ok_or_else(|| format!("{FULLCHAIN} holds no certificate"))?;
     let (dns_names, not_after) = leaf_facts(leaf)?;
-    let key = PrivateKeyDer::from_pem_file(&key_path).map_err(|e| format!("{PRIVKEY}: {e}"))?;
+    // Sized up front so the buffer holding the key is not moved (leaving a copy) while read.
+    let mut key_pem = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(key_len).unwrap_or(0).saturating_add(1),
+    ));
+    key_file
+        .read_to_end(&mut key_pem)
+        .map_err(|e| format!("{PRIVKEY}: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let signer =
         aws_lc_rs::sign::any_supported_type(&key).map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let key = CertifiedKey::new(chain, signer);
@@ -182,23 +226,25 @@ fn load_entry(dir: &Path, name: &str) -> Result<CertEntry, String> {
     })
 }
 
-/// A private key readable by group or other is refused.
+/// A private key readable by group or other is refused. Returns the key file's size.
 #[cfg(unix)]
-fn check_key_mode(path: &Path) -> Result<(), String> {
+fn check_key_mode(key: &File) -> Result<u64, String> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{PRIVKEY}: {e}"))?;
+    let meta = key.metadata().map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
             "{PRIVKEY} has mode {mode:04o}; group and other must have no access (chmod 600)"
         ));
     }
-    Ok(())
+    Ok(meta.len())
 }
 
 #[cfg(not(unix))]
-fn check_key_mode(_path: &Path) -> Result<(), String> {
-    Ok(())
+fn check_key_mode(key: &File) -> Result<u64, String> {
+    key.metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("{PRIVKEY}: {e}"))
 }
 
 /// The DNS names (lowercase) in the leaf of a certificate chain; empty when the chain has no
@@ -239,4 +285,65 @@ fn leaf_facts(der: &CertificateDer<'_>) -> Result<(Vec<String>, SystemTime), Str
         Err(_) => SystemTime::UNIX_EPOCH,
     };
     Ok((names, not_after))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A self-signed pair for `name`, written into `dir` (key mode 600). Returns the leaf.
+    fn write_pair(dir: &Path, name: &str) -> Vec<u8> {
+        use std::os::unix::fs::PermissionsExt;
+        let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(FULLCHAIN), ck.cert.pem()).unwrap();
+        let key = dir.join(PRIVKEY);
+        std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ck.cert.der().to_vec()
+    }
+
+    /// Regression caught (the pre-existing `live_load_never_sees_a_mismatched_pair` race):
+    /// the loader resolves `certs/a` to version 1, then two writes land before it opens the
+    /// files, the second pruning version 1, so the load fails with `privkey.pem: No such
+    /// file or directory` and the name vanishes from the store. The write lands at exactly
+    /// that point here, every time.
+    #[test]
+    fn a_version_pruned_after_resolving_is_resolved_again() {
+        let t = tempfile::tempdir().unwrap();
+        let versions = t.path().join("versions");
+        write_pair(&versions.join("1"), "a.example");
+        let new_leaf = write_pair(&versions.join("3"), "a.example");
+        let certs = t.path().join("certs");
+        std::fs::create_dir(&certs).unwrap();
+        std::os::unix::fs::symlink("../versions/1", certs.join("a")).unwrap();
+
+        let mut resolved = Vec::new();
+        let entry = load_dir(&certs.join("a"), "a", &mut |real| {
+            resolved.push(real.to_path_buf());
+            if resolved.len() == 1 {
+                // The writer: swap the link to the new version, prune the old one.
+                std::os::unix::fs::symlink("../versions/3", certs.join(".tmp")).unwrap();
+                std::fs::rename(certs.join(".tmp"), certs.join("a")).unwrap();
+                std::fs::remove_dir_all(versions.join("1")).unwrap();
+            }
+        })
+        .unwrap_or_else(|e| panic!("the load lost the race: {e}"));
+        assert_eq!(entry.key.cert[0].as_ref(), new_leaf.as_slice());
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[1].ends_with("versions/3"), "{resolved:?}");
+    }
+
+    /// A key that is really missing (not a race) still fails, after a bounded number of
+    /// attempts, naming the file.
+    #[test]
+    fn a_missing_key_fails_after_a_few_attempts() {
+        let t = tempfile::tempdir().unwrap();
+        write_pair(&t.path().join("a"), "a.example");
+        std::fs::remove_file(t.path().join("a").join(PRIVKEY)).unwrap();
+        let mut attempts = 0;
+        let err = load_dir(&t.path().join("a"), "a", &mut |_| attempts += 1).unwrap_err();
+        assert!(err.starts_with("privkey.pem: "), "{err}");
+        assert_eq!(attempts, ATTEMPTS, "bounded");
+    }
 }

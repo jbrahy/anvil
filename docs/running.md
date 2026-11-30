@@ -366,7 +366,10 @@ the same account issued it.
 
 `certs/` is what the live resolver loads. A write puts key, chain and `meta.toml` into a new
 numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
-the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
+the old pair or the new pair. The previous version is kept; older ones are pruned. The loader
+opens key and chain from the one version the link led to; if a burst of writes pruned that
+version before both were open, it follows the link again, so a load never fails (or drops the
+name) because a renewal landed during it. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
 the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
 skipped with a warning on stderr and the rest load, except that the `default_cert` failing this
