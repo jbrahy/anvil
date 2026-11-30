@@ -254,6 +254,16 @@ Header values, redirect locations, and `set_var` values support these placeholde
 
 Use `{{` and `}}` for literal braces. Templates expand exactly once and are never parsed again, and they cannot construct an upstream address. Response regex replacements are separate and use capture syntax such as `${1}`.
 
+A redirect location, and a `Location` or `Content-Location` set by a response `set_header`, never lets slashes a client made start an authority (a host):
+
+- When the rendered value begins with two or more `/` or `\` characters (in any mix, with any spaces or tabs among them) and a placeholder value supplied any of them, that run collapses to a single `/`. For example, `location = "{path}/"` with the request path `//evil.example/x` gives `/evil.example/x/`, not the host `evil.example`.
+- After a literal scheme such as `https:`, a run of one or more slashes that a placeholder helped make is replaced, scheme included, by a single `/`: `https:{path}` with `//evil.example/x` gives `/evil.example/x`. (A browser on a page of another scheme reads even `https:/evil.example/x` as the host `evil.example`.)
+- A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written.
+
+`{query}` may appear in these values only after a literal `?` (`"/new?{query}"`, `"{path}?{query}"`); anywhere else it could set the scheme or host (`https://other.example{query}` with the query `@evil.example/`), so `validate` refuses it. A response `Refresh` header may not hold placeholders at all, since browsers parse its `url=` part loosely. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is syntax-validated.
+
+`{host}` is only syntax-validated: it is not checked against the hosts a site serves. On a listener whose `default_site` answers any Host, `https://{host}{path}` reflects whatever syntactically valid Host the client sent (as nginx `$host` does), so a redirect there can point at a host you do not own. Write the literal host instead, for example `https://www.example.com{path}`.
+
 ## Maps, lists, and host-based site selection
 
 A map file has exactly two whitespace-separated fields per line: host key and site name. Keys are normalized while loading. A list file has one field per line. Blank lines and lines beginning with `#` are ignored; inline comments and values containing whitespace are not supported.
@@ -340,7 +350,31 @@ then = [{ set_real_ip = "cloudflare" }]
 
 `set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address.
 
-Before proxying, Anvil removes client-supplied `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, and `CF-Connecting-IP`. It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward and can deliberately override them.
+Before proxying (HTTP/1, HTTP/2 and WebSocket or other upgrades alike), Anvil removes these client-supplied headers:
+
+- Forwarding: `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`.
+- Path overrides (honored by IIS, Symfony, Spring, Envoy and others): `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`, `X-Forwarded-Uri`, `X-Forwarded-Path`, `X-Original-URI`, `X-Envoy-Original-Path`, `X-Script-Name`.
+- Method overrides: `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`, `X-Forwarded-Method`, `X-Original-Method`. Otherwise the upstream could act on a method that no `method` matcher saw.
+- Scheme, host and server overrides: `X-Forwarded-Server`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`, `X-Forwarded-Protocol`, `X-Scheme`, `Front-End-Https`, `X-Arr-Ssl`, `CF-Visitor`, `X-Url-Scheme`, `X-Host`, `X-Original-Host`.
+- Client address overrides: `X-Cluster-Client-IP`, `Fastly-Client-IP`, `Client-IP`, `X-Originating-IP`, `X-Forwarded`, `Forwarded-For`, `Proxy-Client-IP`, `WL-Proxy-Client-IP`, `X-Original-Forwarded-For`, `X-ProxyUser-Ip`, `X-Remote-IP`, `X-Remote-Addr`, `X-Envoy-External-Address`, `X-Envoy-Internal`, `CF-Connecting-IPv6`, `CF-Pseudo-IPv4`, `DO-Connecting-IP`, `X-AppEngine-User-IP`, `Fly-Client-IP`, `X-Azure-ClientIP`, `X-Azure-SocketIP`.
+- Client certificate claims and verdicts (Anvil does not verify client certificates): `X-SSL-Client-Cert`, `X-Client-Cert`, `X-Forwarded-Client-Cert`, `X-Forwarded-Tls-Client-Cert`, `X-ARR-ClientCert`, `SSL-Client-Cert`, `X-SSL-Client-Verify`, `X-Client-Verify`, `X-SSL-Client-DN`. These are dropped even when a trusted front proxy that terminates mTLS (an ALB, Cloudflare) set them, and cannot be passed through: Anvil does not verify client certificates, and a rule cannot copy a request header's value.
+- Framework-internal headers: `X-Middleware-Subrequest` (Next.js skips its middleware, and any auth check in it, for a request that carries it; CVE-2025-29927).
+
+An application that relies on clients sending one of these (for example a JavaScript client that tunnels `DELETE` through `X-HTTP-Method-Override`) stops getting it. Either change the client to send the real method, or match the request in a rule and set the header there, so the decision is made where Anvil's rules can see it.
+
+Identity headers that an upstream may trust from a front-end auth layer (`Remote-User`, `X-Remote-User`, `X-Forwarded-User`, `X-Auth-Request-*`, `X-WEBAUTH-USER`) are passed through as the client sent them; remove each with `del_header` unless Anvil itself sets it, listing each `X-Auth-Request-*` header by name, since `del_header` takes exact names.
+
+It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward, so a rule can deliberately send any of these headers; the upstream then sees the rule's value, never the client's. For example, a backend mounted under `/app` that reads `X-Forwarded-Prefix`, or one behind Fastly that reads `Fastly-Client-IP`:
+
+```toml
+[[listeners.rules]]
+then = [
+  { set_header = { name = "X-Forwarded-Prefix", value = "/app" } },
+  { set_header = { name = "Fastly-Client-IP", value = "{src_ip}" } },
+]
+```
+
+`set_real_ip` reads the client's headers before any of this, so a trusted proxy's `CF-Connecting-IP` or `Fastly-Client-IP` still sets the effective client IP.
 
 ## HTTPS listeners
 

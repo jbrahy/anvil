@@ -560,7 +560,7 @@ impl Policy {
                 CompiledAction::Redirect(status, t) => {
                     return RuleResult::Done(Terminal::Outcome(Outcome::Redirect {
                         status: *status,
-                        location: t.render(req, state),
+                        location: t.render_location(req, state),
                     }));
                 }
                 CompiledAction::Respond(status, ct, body) => {

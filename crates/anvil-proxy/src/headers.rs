@@ -3,7 +3,9 @@
 use crate::upstream::ProxyError;
 use anvil_message::{Reject, ValidRequest, strip_hop_by_hop};
 use anvil_policy::{Decision, EvalState, HeaderOp, RequestFacts, ResponseOp};
-use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_LOCATION, HOST, LOCATION, TRANSFER_ENCODING, UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -13,13 +15,90 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// Client-supplied headers dropped before proxying: forwarding information only anvil
+/// may state, and headers some backends (IIS, Symfony, Spring, Rack, Envoy, WebLogic,
+/// Next.js, client-IP libraries) honor to override the request path, method, scheme,
+/// host, client address or client certificate, or to skip framework middleware. A rule's
+/// `set_header` runs afterward, so an operator can still send any of them deliberately.
+const CLIENT_FORWARDING_HEADERS: [&str; 61] = [
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    // Path overrides.
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-prefix",
+    "x-forwarded-uri",
+    "x-forwarded-path",
+    "x-original-uri",
+    "x-envoy-original-path",
+    "x-script-name",
+    // Method overrides: the upstream would act on a method no `method` matcher saw.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-forwarded-method",
+    "x-original-method",
+    // Scheme, host and server overrides.
+    "x-forwarded-server",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-protocol",
+    "x-scheme",
+    "front-end-https",
+    "x-url-scheme",
+    "x-host",
+    "x-original-host",
+    "x-arr-ssl",
+    "cf-visitor",
+    // Client address overrides.
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "client-ip",
+    "x-originating-ip",
+    "x-forwarded",
+    "forwarded-for",
+    "proxy-client-ip",
+    "wl-proxy-client-ip",
+    "x-original-forwarded-for",
+    "x-proxyuser-ip",
+    "x-remote-ip",
+    "x-remote-addr",
+    "x-envoy-external-address",
+    "x-envoy-internal",
+    "cf-connecting-ipv6",
+    "cf-pseudo-ipv4",
+    "do-connecting-ip",
+    "x-appengine-user-ip",
+    "fly-client-ip",
+    "x-azure-clientip",
+    "x-azure-socketip",
+    // Client certificate claims and verdicts: anvil does not verify client certificates.
+    "x-ssl-client-cert",
+    "x-client-cert",
+    "x-forwarded-client-cert",
+    "x-forwarded-tls-client-cert",
+    "x-arr-clientcert",
+    "x-ssl-client-verify",
+    "x-client-verify",
+    "ssl-client-cert",
+    "x-ssl-client-dn",
+    // Framework-internal headers: Next.js skips its middleware (and any auth check in it)
+    // for a request carrying this one (CVE-2025-29927).
+    "x-middleware-subrequest",
+];
+
 /// Builds the header map sent upstream.
 ///
 /// Copies the client headers (dropping names that contain `_`, which CGI-style
 /// backends fold into `-`), strips hop-by-hop fields, drops the client's
 /// framing headers (hyper derives framing from the body), replaces
-/// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded`, sets Host
-/// from the validated request, then applies the decision's request ops. With `upgrade`
+/// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded` and the
+/// `CLIENT_FORWARDING_HEADERS`, sets Host from the validated request, then
+/// applies the decision's request ops. With `upgrade`
 /// (an upgrade candidate, see `is_upgrade_request`) the client's `Connection` and
 /// `Upgrade` are kept as sent.
 pub fn upstream_request_headers(
@@ -46,14 +125,7 @@ pub fn upstream_request_headers(
     h.remove(CONTENT_LENGTH);
     h.remove(TRANSFER_ENCODING);
     h.remove(http::header::FORWARDED);
-    for n in [
-        "x-real-ip",
-        "x-forwarded-host",
-        "x-forwarded-port",
-        "x-client-ip",
-        "true-client-ip",
-        "cf-connecting-ip",
-    ] {
+    for n in CLIENT_FORWARDING_HEADERS {
         h.remove(n);
     }
     let xff = HeaderValue::from_str(&decision.client_ip.to_string())
@@ -104,7 +176,13 @@ pub fn apply_response_ops(
     for op in ops {
         match op {
             ResponseOp::Set { name, value, .. } => {
-                match HeaderValue::from_str(&value.render(facts, &state)) {
+                // A URL a client follows gets the redirect location rules.
+                let rendered = if name == LOCATION || name == CONTENT_LOCATION {
+                    value.render_location(facts, &state)
+                } else {
+                    value.render(facts, &state)
+                };
+                match HeaderValue::from_str(&rendered) {
                     Ok(v) => {
                         headers.insert(name.clone(), v);
                     }
@@ -398,6 +476,134 @@ mod tests {
         }
     }
 
+    /// The headers the security review requires dropped: path, method, scheme, server,
+    /// client address and client certificate overrides that some backends (IIS, Symfony,
+    /// Spring, Rack, Envoy, WebLogic, client-IP libraries) honor.
+    const SPEC: [&str; 55] = [
+        "x-original-url",
+        "x-rewrite-url",
+        "x-forwarded-prefix",
+        "x-forwarded-uri",
+        "x-forwarded-path",
+        "x-original-uri",
+        "x-envoy-original-path",
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+        "x-forwarded-server",
+        "x-forwarded-ssl",
+        "x-forwarded-scheme",
+        "x-forwarded-protocol",
+        "x-scheme",
+        "front-end-https",
+        "x-url-scheme",
+        "x-host",
+        "x-original-host",
+        "x-cluster-client-ip",
+        "fastly-client-ip",
+        "client-ip",
+        "x-originating-ip",
+        "x-forwarded",
+        "forwarded-for",
+        "proxy-client-ip",
+        "wl-proxy-client-ip",
+        "x-original-forwarded-for",
+        "x-ssl-client-cert",
+        "x-client-cert",
+        "x-forwarded-client-cert",
+        "x-forwarded-tls-client-cert",
+        "x-proxyuser-ip",
+        "x-remote-ip",
+        "x-remote-addr",
+        "x-arr-ssl",
+        "x-forwarded-method",
+        "x-original-method",
+        "x-script-name",
+        "x-envoy-external-address",
+        "x-envoy-internal",
+        "cf-connecting-ipv6",
+        "cf-pseudo-ipv4",
+        "do-connecting-ip",
+        "x-appengine-user-ip",
+        "fly-client-ip",
+        "x-azure-clientip",
+        "x-azure-socketip",
+        "cf-visitor",
+        "x-arr-clientcert",
+        "x-ssl-client-verify",
+        "x-client-verify",
+        "ssl-client-cert",
+        "x-ssl-client-dn",
+        "x-middleware-subrequest",
+    ];
+
+    /// Regression caught: an override header the review named was left off the list.
+    #[test]
+    fn every_spec_header_is_in_the_dropped_list() {
+        for n in SPEC {
+            assert!(CLIENT_FORWARDING_HEADERS.contains(&n), "{n}");
+        }
+        for n in CLIENT_FORWARDING_HEADERS {
+            assert_eq!(n, n.to_ascii_lowercase(), "{n} must be lowercase");
+        }
+    }
+
+    /// Regression caught: a client's `X-Original-URL: /admin` (or a spoofed client IP in
+    /// `Client-IP`, `Fastly-Client-IP` and the like) reached the upstream as sent, on a
+    /// plain request and on an upgrade alike. `X-Real-IP` is replaced, not dropped.
+    #[test]
+    fn client_override_headers_dropped() {
+        let pairs: Vec<(&str, &str)> = CLIENT_FORWARDING_HEADERS
+            .iter()
+            .map(|n| (*n, "6.6.6.6"))
+            .collect();
+        let c = hm(&pairs);
+        for upgrade in [false, true] {
+            let h =
+                upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", upgrade)
+                    .unwrap();
+            for n in CLIENT_FORWARDING_HEADERS {
+                let want: Vec<&str> = if n == "x-real-ip" {
+                    vec!["203.0.113.9"]
+                } else {
+                    vec![]
+                };
+                let got: Vec<&str> = h.get_all(n).iter().map(|v| v.to_str().unwrap()).collect();
+                assert_eq!(got, want, "{n} (upgrade {upgrade})");
+            }
+        }
+    }
+
+    /// A rule that sets one of the dropped headers deliberately still reaches the upstream,
+    /// in place of the client's value.
+    #[test]
+    fn set_op_for_dropped_header_reaches_upstream() {
+        let ops = vec![
+            HeaderOp::Set(
+                HeaderName::from_static("x-forwarded-prefix"),
+                Template::parse("/app").unwrap(),
+            ),
+            HeaderOp::Set(
+                HeaderName::from_static("x-original-url"),
+                Template::parse("/from-rule").unwrap(),
+            ),
+        ];
+        let c = hm(&[
+            ("x-forwarded-prefix", "/evil"),
+            ("x-original-url", "/admin"),
+        ]);
+        let h =
+            upstream_request_headers(&c, &valid("a.test"), &decision(ops), "http", false).unwrap();
+        assert_eq!(
+            h.get_all("x-forwarded-prefix").iter().collect::<Vec<_>>(),
+            vec!["/app"]
+        );
+        assert_eq!(
+            h.get_all("x-original-url").iter().collect::<Vec<_>>(),
+            vec!["/from-rule"]
+        );
+    }
+
     #[test]
     fn del_host_op_keeps_client_host() {
         let ops = vec![HeaderOp::Del(HeaderName::from_static("host"))];
@@ -450,9 +656,13 @@ mod tests {
     }
 
     fn run_ops(headers: &mut HeaderMap, ops: &[ResponseOp]) {
+        run_ops_at(headers, ops, "/p");
+    }
+
+    fn run_ops_at(headers: &mut HeaderMap, ops: &[ResponseOp], path: &str) {
         let ctx = Ctx {
             host: Host::parse("a.test").unwrap(),
-            path: NormalizedPath::parse("/p").unwrap(),
+            path: NormalizedPath::parse(path).unwrap(),
             headers: HeaderMap::new(),
         };
         let facts = anvil_policy::RequestFacts {
@@ -494,6 +704,27 @@ mod tests {
         let mut h = hm(&[("location", "http://a.test/x")]);
         run_ops(&mut h, &[replace("^http://", "x\r\nSet-Cookie: a=b\r\n")]);
         assert_eq!(h["location"], "http://a.test/x");
+    }
+
+    /// Regression caught: a response `set_header` for `Location` skipped the redirect
+    /// slash collapse, so `{path}/` with `//evil.example/x` sent the client to another host.
+    #[test]
+    fn response_location_set_collapses_client_slashes() {
+        let set = |name: &'static str| ResponseOp::Set {
+            name: HeaderName::from_static(name),
+            value: Template::parse("{path}/").unwrap(),
+            always: true,
+        };
+        let mut h = HeaderMap::new();
+        run_ops_at(
+            &mut h,
+            &[set("location"), set("content-location"), set("x-other")],
+            "//evil.example/x",
+        );
+        assert_eq!(h["location"], "/evil.example/x/");
+        assert_eq!(h["content-location"], "/evil.example/x/");
+        // Not a URL header: rendered as is.
+        assert_eq!(h["x-other"], "//evil.example/x/");
     }
 
     #[test]

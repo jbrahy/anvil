@@ -32,6 +32,38 @@ async fn get_is_proxied_with_xff_and_host() {
     assert_eq!(seen[0].header("host").unwrap(), "example.test");
 }
 
+/// Regression caught: client headers some backends honor to override the path or client
+/// IP (`X-Original-URL`, `Client-IP`, ...) reached the upstream as sent. A rule that sets
+/// one deliberately still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_override_headers_dropped_rule_set_kept() {
+    let up = upstream(|_| ok("hello")).await;
+    let rule = r#"
+[[listeners.rules]]
+then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rule)).await;
+    let resp = anvil
+        .roundtrip(
+            "GET / HTTP/1.1\r\nHost: example.test\r\nX-Original-URL: /admin\r\n\
+             X-Rewrite-URL: /admin\r\nClient-IP: 6.6.6.6\r\nX-Cluster-Client-IP: 6.6.6.6\r\n\
+             X-HTTP-Method-Override: DELETE\r\nX-Forwarded-Prefix: /evil\r\n\r\n",
+        )
+        .await;
+    assert_eq!(resp.status, 200);
+    let seen = up.seen();
+    for n in [
+        "x-original-url",
+        "x-rewrite-url",
+        "client-ip",
+        "x-cluster-client-ip",
+        "x-http-method-override",
+    ] {
+        assert!(seen[0].header(n).is_none(), "{n}");
+    }
+    assert_eq!(seen[0].header("x-forwarded-prefix").unwrap(), "/app");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_length_body_forwarded() {
     let (up, anvil) = simple().await;
@@ -159,6 +191,62 @@ async fn redirect_respond_deny_outcomes() {
         .map(|l| l["outcome"].as_str().unwrap())
         .collect();
     assert_eq!(outcomes, ["redirect", "respond", "deny"]);
+}
+
+/// Regression caught: a redirect to `{path}/` sent `//3232235777/x` back as
+/// `Location: //3232235777/x/`, a protocol-relative redirect to another host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_template_never_leads_with_client_slashes() {
+    let up = upstream(|_| ok("hello")).await;
+    let rules = r#"
+[[listeners.rules]]
+match = { path = { prefix = "/q" } }
+then = [{ redirect = { status = 302, location = "https:{path}?{query}" } }]
+
+[[listeners.rules]]
+then = [{ redirect = { status = 301, location = "{path}/" } }]
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rules)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |target: &str| {
+        let req = format!("GET {target} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    for (target, want) in [
+        ("//3232235777/x", "/3232235777/x/"),
+        ("///evil.example", "/evil.example/"),
+        ("/a//b", "/a//b/"),
+        ("/q?//evil.example", "/q?//evil.example"),
+        ("//q/evil.example", "/q/evil.example?"),
+    ] {
+        let r = next(target).await;
+        assert!(r.status == 301 || r.status == 302, "{target}: {}", r.status);
+        assert_eq!(r.header("location").unwrap(), want, "{target}");
+    }
+    assert!(up.seen().is_empty());
+}
+
+/// Regression caught: a `Location` set by a response `set_header` skipped the redirect
+/// slash collapse, so `{path}/` with `//evil.example/x` answered
+/// `Location: //evil.example/x/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_location_header_never_leads_with_client_slashes() {
+    let up = upstream(|_| ok("hello")).await;
+    let rules = r#"
+[[listeners.rules]]
+then = [{ respond = { status = 302 } }]
+
+[[listeners.response]]
+set_header = { name = "Location", value = "{path}/", always = true }
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rules)).await;
+    let r = anvil
+        .roundtrip("GET //evil.example/x HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await;
+    assert_eq!(r.status, 302);
+    assert_eq!(r.header("location").unwrap(), "/evil.example/x/");
+    assert!(up.seen().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
