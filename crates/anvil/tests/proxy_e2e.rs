@@ -47,7 +47,7 @@ then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
         .roundtrip(
             "GET / HTTP/1.1\r\nHost: example.test\r\nX-Original-URL: /admin\r\n\
              X-Rewrite-URL: /admin\r\nClient-IP: 6.6.6.6\r\nX-Cluster-Client-IP: 6.6.6.6\r\n\
-             X-Forwarded-Prefix: /evil\r\n\r\n",
+             X-HTTP-Method-Override: DELETE\r\nX-Forwarded-Prefix: /evil\r\n\r\n",
         )
         .await;
     assert_eq!(resp.status, 200);
@@ -57,6 +57,7 @@ then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
         "x-rewrite-url",
         "client-ip",
         "x-cluster-client-ip",
+        "x-http-method-override",
     ] {
         assert!(seen[0].header(n).is_none(), "{n}");
     }

@@ -14,10 +14,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Client-supplied headers dropped before proxying: forwarding information only anvil
-/// may state, and headers some backends (IIS, Symfony, Spring, Rack, client-IP libraries)
-/// honor to override the request path, scheme or client address. A rule's `set_header`
-/// runs afterward, so an operator can still send any of them deliberately.
-const CLIENT_FORWARDING_HEADERS: [&str; 23] = [
+/// may state, and headers some backends (IIS, Symfony, Spring, Rack, Envoy, WebLogic,
+/// client-IP libraries) honor to override the request path, method, scheme, host, client
+/// address or client certificate. A rule's `set_header` runs afterward, so an operator can
+/// still send any of them deliberately.
+const CLIENT_FORWARDING_HEADERS: [&str; 38] = [
     "x-real-ip",
     "x-forwarded-host",
     "x-forwarded-port",
@@ -29,14 +30,23 @@ const CLIENT_FORWARDING_HEADERS: [&str; 23] = [
     "x-rewrite-url",
     "x-forwarded-prefix",
     "x-forwarded-uri",
-    // Scheme and server overrides.
+    "x-forwarded-path",
+    "x-original-uri",
+    "x-envoy-original-path",
+    // Method overrides: the upstream would act on a method no `method` matcher saw.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    // Scheme, host and server overrides.
     "x-forwarded-server",
     "x-forwarded-ssl",
     "x-forwarded-scheme",
     "x-forwarded-protocol",
+    "x-scheme",
     "front-end-https",
     "x-url-scheme",
     "x-host",
+    "x-original-host",
     // Client address overrides.
     "x-cluster-client-ip",
     "fastly-client-ip",
@@ -44,6 +54,14 @@ const CLIENT_FORWARDING_HEADERS: [&str; 23] = [
     "x-originating-ip",
     "x-forwarded",
     "forwarded-for",
+    "proxy-client-ip",
+    "wl-proxy-client-ip",
+    "x-original-forwarded-for",
+    // Client certificate claims: anvil does not verify client certificates.
+    "x-ssl-client-cert",
+    "x-client-cert",
+    "x-forwarded-client-cert",
+    "x-forwarded-tls-client-cert",
 ];
 
 /// Builds the header map sent upstream.
@@ -425,41 +443,77 @@ mod tests {
         }
     }
 
-    /// Client headers some backends (IIS, Symfony, Spring, Rack, IP libraries) honor to
-    /// override the request path, scheme or client address.
-    const OVERRIDES: [&str; 17] = [
+    /// The headers the security review requires dropped: path, method, scheme, server,
+    /// client address and client certificate overrides that some backends (IIS, Symfony,
+    /// Spring, Rack, Envoy, WebLogic, client-IP libraries) honor.
+    const SPEC: [&str; 32] = [
         "x-original-url",
         "x-rewrite-url",
         "x-forwarded-prefix",
         "x-forwarded-uri",
+        "x-forwarded-path",
+        "x-original-uri",
+        "x-envoy-original-path",
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
         "x-forwarded-server",
         "x-forwarded-ssl",
         "x-forwarded-scheme",
         "x-forwarded-protocol",
+        "x-scheme",
         "front-end-https",
         "x-url-scheme",
         "x-host",
+        "x-original-host",
         "x-cluster-client-ip",
         "fastly-client-ip",
         "client-ip",
         "x-originating-ip",
         "x-forwarded",
         "forwarded-for",
+        "proxy-client-ip",
+        "wl-proxy-client-ip",
+        "x-original-forwarded-for",
+        "x-ssl-client-cert",
+        "x-client-cert",
+        "x-forwarded-client-cert",
+        "x-forwarded-tls-client-cert",
     ];
+
+    /// Regression caught: an override header the review named was left off the list.
+    #[test]
+    fn every_spec_header_is_in_the_dropped_list() {
+        for n in SPEC {
+            assert!(CLIENT_FORWARDING_HEADERS.contains(&n), "{n}");
+        }
+        for n in CLIENT_FORWARDING_HEADERS {
+            assert_eq!(n, n.to_ascii_lowercase(), "{n} must be lowercase");
+        }
+    }
 
     /// Regression caught: a client's `X-Original-URL: /admin` (or a spoofed client IP in
     /// `Client-IP`, `Fastly-Client-IP` and the like) reached the upstream as sent, on a
-    /// plain request and on an upgrade alike.
+    /// plain request and on an upgrade alike. `X-Real-IP` is replaced, not dropped.
     #[test]
     fn client_override_headers_dropped() {
-        let pairs: Vec<(&str, &str)> = OVERRIDES.iter().map(|n| (*n, "6.6.6.6")).collect();
+        let pairs: Vec<(&str, &str)> = CLIENT_FORWARDING_HEADERS
+            .iter()
+            .map(|n| (*n, "6.6.6.6"))
+            .collect();
         let c = hm(&pairs);
         for upgrade in [false, true] {
             let h =
                 upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", upgrade)
                     .unwrap();
-            for n in OVERRIDES {
-                assert!(h.get(n).is_none(), "{n} (upgrade {upgrade})");
+            for n in CLIENT_FORWARDING_HEADERS {
+                let want: Vec<&str> = if n == "x-real-ip" {
+                    vec!["203.0.113.9"]
+                } else {
+                    vec![]
+                };
+                let got: Vec<&str> = h.get_all(n).iter().map(|v| v.to_str().unwrap()).collect();
+                assert_eq!(got, want, "{n} (upgrade {upgrade})");
             }
         }
     }
