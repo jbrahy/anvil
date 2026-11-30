@@ -783,6 +783,20 @@ async fn h2_local_outcomes() {
     assert_eq!(outcomes, ["redirect", "respond", "deny", "respond"]);
 }
 
+/// The h2 path refuses a `;` parameter that changes a rule's answer with 400 and logs the
+/// reason, as HTTP/1 does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_ambiguous_path_parameters_are_refused_and_logged() {
+    let t = start_h2(hello().await, "", LOCAL_RULES).await;
+    let (sr, _conn) = connect(&t).await;
+    let r = get(&sr, "/admin;jsessionid=1").await;
+    assert_eq!(r.status, 400);
+    assert!(t.up.seen().is_empty());
+    let lines = t.anvil.log.lines(1).await;
+    assert_eq!(lines[0]["outcome"], "deny");
+    assert_eq!(lines[0]["term"], "ambiguous_path");
+}
+
 /// A proxied HEAD keeps the upstream's Content-Length and sends no body; hyper does not
 /// complain about the length versus the empty body. A 304 likewise. Regression caught:
 /// the length is dropped, or a body is expected and the stream is reset.

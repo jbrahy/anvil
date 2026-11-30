@@ -413,6 +413,9 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     log.applied = applied;
     log.limited = crate::stick::limited_label(&decision);
     log.client_ip = decision.client_ip;
+    if decision.ambiguous_path {
+        log.term = Term::AmbiguousPath;
+    }
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             log.outcome = OutcomeKind::Proxy;

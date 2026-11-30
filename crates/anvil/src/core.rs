@@ -469,6 +469,9 @@ pub(crate) fn log_entry<'a>(
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
     entry.limited = crate::stick::limited_label(decision);
+    if decision.ambiguous_path {
+        entry.term = Term::AmbiguousPath;
+    }
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             entry.outcome = OutcomeKind::Proxy;
@@ -805,10 +808,10 @@ mod tests {
             response_ops: vec![],
             tracks: vec![],
             limited: None,
+            ambiguous_path: false,
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
             let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
-            ambiguous_path: false,
                 panic!("the request builds");
             };
             assert_eq!(req.upgrade, want);
@@ -840,10 +843,10 @@ mod tests {
             request_ops: vec![],
             tracks: vec![],
             limited: None,
+            ambiguous_path: false,
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),
-            ambiguous_path: false,
                 ResponseOp::Del(HeaderName::from_static("date")),
             ],
         };

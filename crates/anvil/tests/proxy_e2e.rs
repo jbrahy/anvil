@@ -161,6 +161,33 @@ async fn redirect_respond_deny_outcomes() {
     assert_eq!(outcomes, ["redirect", "respond", "deny"]);
 }
 
+/// A `;` parameter that changes a rule's answer is refused with 400 and the log says why;
+/// one that does not change it passes. Here exact `/admin` holds for `/admin` but not for
+/// `/admin;jsessionid=1`, while the stripped view is `/admin`: the two views disagree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_path_parameters_are_refused_and_logged() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |path: &str| {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    let r = next("/admin;jsessionid=1").await;
+    assert_eq!(r.status, 400);
+    assert!(up.seen().is_empty());
+    let r = next("/app;jsessionid=1").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(up.seen().len(), 1);
+    let lines = anvil.log.lines(2).await;
+    assert_eq!(lines[0]["outcome"], "deny");
+    assert_eq!(lines[0]["status"], 400);
+    assert_eq!(lines[0]["term"], "ambiguous_path");
+    assert_eq!(lines[1]["outcome"], "proxy");
+    assert_eq!(lines[1]["term"], "ok");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_on_respond_rule_has_no_body() {
     let up = upstream(|_| ok("hello")).await;
