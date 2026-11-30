@@ -319,6 +319,19 @@ fn approximate_mappings_are_emitted_and_reported() {
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
 }
 
+/// The path approximation tells the operator what anvil does with `;` parameters:
+/// it refuses a path whose parameters change a rule's answer (400), where HAProxy
+/// matches the path as received.
+#[test]
+fn path_approximation_names_the_parameter_refusal() {
+    let text = front(" acl a path_beg /admin/\n http-request deny if a");
+    let r = run(&text);
+    let u = approximate(&r, &text, "deny if a");
+    assert!(u.reason.contains("HAProxy reads the path as received"), "{}", u.reason);
+    assert!(u.reason.contains("refuses with 400"), "{}", u.reason);
+    assert!(u.reason.contains("\";\" parameters"), "{}", u.reason);
+}
+
 /// anvil matches header values as bytes, as HAProxy does, so a header substring
 /// mapping is exact: no approximation is reported for it, under negation or not.
 #[test]
