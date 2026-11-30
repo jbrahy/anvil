@@ -499,7 +499,12 @@ impl Matcher {
     }
 
     /// Evaluate with no stick tables read: a `rate` matcher is false. The ASN cache is
-    /// read, not written. Path matchers read the path as received (`decoded`).
+    /// read, not written.
+    ///
+    /// Path matchers read only the path as received (`decoded`), never the
+    /// `;`-stripped view, so this is not an access decision for a path with `;`.
+    /// Policy evaluation does not call it: `Policy` evaluates each rule that reads the
+    /// path on both views and refuses the request when they disagree (ruling R6).
     pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
         self.matches_view(req.path.decoded(), req, state, data)
     }
