@@ -9,6 +9,9 @@ asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"    # USDC on Base Sepolia
 asset_decimals = 6
 asset_name = "USDC"                                     # EIP-712 domain on Base Sepolia (x402 Go library 2.22.0)
 asset_version = "2"
+# Offered timeout stays 60 seconds, but the Go SDK (x402-payclient) signs validBefore = now+3600
+# whatever is offered: accept authorizations up to an hour long.
+max_authorization_seconds = 3600
 
 # Stage 1: the public x402.org facilitator, no account needed.
 facilitator = "https://x402.org/facilitator"

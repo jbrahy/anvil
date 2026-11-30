@@ -257,6 +257,53 @@ async fn replayed_payment_refused_after_settle() {
     }
 }
 
+/// `sig` with its authorization's `validBefore` set to now plus `secs`.
+fn valid_for(sig: &str, secs: u64) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    p["payload"]["authorization"]["validBefore"] = json!((now + secs).to_string());
+    STANDARD.encode(p.to_string())
+}
+
+/// Regression (R8): the only way to accept a client that signs for an hour whatever the offer
+/// says (the Go SDK's exact EVM client) was to offer an hour to every client. By default
+/// such an authorization is refused before any call; with `max_authorization_seconds = 3600`
+/// it is accepted while the offer still says 60 seconds, and one longer is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_authorization_seconds_accepts_longer_signatures() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = valid_for(&signature(&t.challenge("/a").await), 3600);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            "payment authorization outlives the offered timeout"
+        );
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+
+        let t = setup_with(proto, |cfg, _| {
+            cfg.replace("[x402]\n", "[x402]\nmax_authorization_seconds = 3600\n")
+        })
+        .await;
+        let required = t.challenge("/a").await;
+        assert_eq!(required["accepts"][0]["maxTimeoutSeconds"], 60, "{proto:?}");
+        let r = t
+            .paid_get("/a", &valid_for(&signature(&required), 3600))
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        let r = t
+            .paid_get("/a", &valid_for(&signature(&required), 3600 + 61 + 5))
+            .await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(t.fake.verifies(), 1, "{proto:?}");
+    }
+}
+
 /// Regression (B10): two requests carrying the same payment at the same time both verified
 /// (and both fetched upstream). With verify slow, exactly one verify call reaches the
 /// facilitator: one request is served and the other refused at once.

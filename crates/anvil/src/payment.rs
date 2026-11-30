@@ -180,7 +180,8 @@ pub(crate) async fn gate(
         Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
     };
     let now = SystemTime::now();
-    if let Err(r) = local_check(&payload, &offered, now) {
+    let window = u64::from(x.max_authorization_seconds);
+    if let Err(r) = local_check(&payload, &offered, now, window) {
         return challenge(Some(r.to_string()), X402Log::Invalid);
     }
     let (key, valid_before) = match replay_key(&payload) {
@@ -189,7 +190,7 @@ pub(crate) async fn gate(
     };
     // Before verify, so a duplicate in flight is refused here and never reaches the
     // facilitator. Every return below that is not `Verified` drops the claim: released.
-    let claim = match replay.claim(key, valid_before, now) {
+    let claim = match replay.claim(key, valid_before, now, x.replay_capacity) {
         Ok(c) => c,
         Err(r) => {
             let log = match r {

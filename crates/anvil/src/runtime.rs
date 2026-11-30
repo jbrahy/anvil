@@ -618,7 +618,7 @@ impl ReloadHandle {
         let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
         let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
-        let replay = Arc::new(ReplaySet::new(anvil_x402::MAX_REPLAY_ENTRIES));
+        let replay = Arc::new(ReplaySet::default());
         let runtime = Runtime::new(
             policy,
             registry,

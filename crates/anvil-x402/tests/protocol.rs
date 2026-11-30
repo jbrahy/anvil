@@ -9,6 +9,8 @@ use serde_json::json;
 use std::time::{Duration, SystemTime};
 
 const NOW_SECONDS: u64 = 1_700_000_100;
+/// The longest authorization window accepted: the offered `maxTimeoutSeconds`, as by default.
+const WINDOW: u64 = 60;
 const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const PAY_TO: &str = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 
@@ -131,7 +133,7 @@ fn wrong_version_rejected() {
         Err(LocalReject::WrongVersion)
     );
     assert_eq!(
-        local_check(&payment, &requirements(), now()),
+        local_check(&payment, &requirements(), now(), WINDOW),
         Err(LocalReject::WrongVersion)
     );
 }
@@ -160,7 +162,7 @@ fn accepted_must_equal_offer() {
             _ => unreachable!(),
         }
         assert_eq!(
-            local_check(&payment, &requirements(), now()),
+            local_check(&payment, &requirements(), now(), WINDOW),
             Err(expected),
             "changed field: {field}"
         );
@@ -179,7 +181,8 @@ fn time_window_enforced() {
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after - 1)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after - 1),
+            WINDOW
         ),
         Err(LocalReject::NotYetValid)
     );
@@ -187,23 +190,25 @@ fn time_window_enforced() {
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_after),
+            WINDOW
         )
         .is_ok()
     );
-    assert!(local_check(&payment, &offered, now()).is_ok());
+    assert!(local_check(&payment, &offered, now(), WINDOW).is_ok());
     assert_eq!(
         local_check(
             &payment,
             &offered,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_before)
+            SystemTime::UNIX_EPOCH + Duration::from_secs(valid_before),
+            WINDOW
         ),
         Err(LocalReject::Expired)
     );
 
     payment.payload["authorization"]["validAfter"] = json!("not-a-number");
     assert_eq!(
-        local_check(&payment, &offered, now()),
+        local_check(&payment, &offered, now(), WINDOW),
         Err(LocalReject::MalformedAuthorization)
     );
 }
@@ -218,7 +223,7 @@ fn validity_window_bounded() {
     let check = |valid_before: u64| {
         let mut p = payment();
         p.payload["authorization"]["validBefore"] = json!(valid_before.to_string());
-        local_check(&p, &offered, now())
+        local_check(&p, &offered, now(), WINDOW)
     };
     // What a client following the spec signs: now plus maxTimeoutSeconds.
     assert_eq!(check(NOW_SECONDS + 60), Ok(()));
@@ -234,13 +239,19 @@ fn validity_window_bounded() {
         Err(LocalReject::WindowTooLong)
     );
     assert_eq!(check(u64::MAX), Err(LocalReject::WindowTooLong));
-    // A longer offer allows a longer window.
-    let mut long = offered.clone();
-    long.max_timeout_seconds = 3600;
-    let mut p = payment();
-    p.payload["authorization"]["validBefore"] = json!((NOW_SECONDS + 3600).to_string());
-    p.accepted.max_timeout_seconds = 3600;
-    assert_eq!(local_check(&p, &long, now()), Ok(()));
+    // A longer accepted window (`max_authorization_seconds`) allows a longer authorization
+    // than offered, as the Go SDK signs (now plus an hour), and no longer.
+    let hour = |valid_before: u64| {
+        let mut p = payment();
+        p.payload["authorization"]["validBefore"] = json!(valid_before.to_string());
+        local_check(&p, &offered, now(), 3600)
+    };
+    assert_eq!(hour(NOW_SECONDS + 3600), Ok(()));
+    assert_eq!(hour(NOW_SECONDS + 3600 + 60), Ok(()));
+    assert_eq!(
+        hour(NOW_SECONDS + 3600 + 61),
+        Err(LocalReject::WindowTooLong)
+    );
     // At least the minimum remaining time.
     assert_eq!(check(NOW_SECONDS + 7), Ok(()));
     assert_eq!(check(NOW_SECONDS + 6), Err(LocalReject::ExpiresTooSoon));
@@ -255,7 +266,7 @@ fn value_and_to_checked() {
     let mut underpaid = payment();
     underpaid.payload["authorization"]["value"] = json!("249999");
     assert_eq!(
-        local_check(&underpaid, &offered, now()),
+        local_check(&underpaid, &offered, now(), WINDOW),
         Err(LocalReject::ValueMismatch)
     );
 
@@ -263,13 +274,13 @@ fn value_and_to_checked() {
     wrong_recipient.payload["authorization"]["to"] =
         json!("0x0000000000000000000000000000000000000000");
     assert_eq!(
-        local_check(&wrong_recipient, &offered, now()),
+        local_check(&wrong_recipient, &offered, now(), WINDOW),
         Err(LocalReject::ToMismatch)
     );
 
     let mut case_insensitive = payment();
     case_insensitive.payload["authorization"]["to"] = json!(PAY_TO.to_uppercase());
-    assert!(local_check(&case_insensitive, &offered, now()).is_ok());
+    assert!(local_check(&case_insensitive, &offered, now(), WINDOW).is_ok());
 }
 
 /// Regression caught: missing or wrongly typed authorization fields cause a panic or accidental acceptance.
@@ -288,7 +299,7 @@ fn malformed_authorization_rejected() {
         let mut payment = payment();
         payment.payload = value;
         assert_eq!(
-            local_check(&payment, &requirements(), now()),
+            local_check(&payment, &requirements(), now(), WINDOW),
             Err(LocalReject::MalformedAuthorization)
         );
     }
@@ -326,18 +337,18 @@ fn unknown_response_fields_ignored() {
 fn asset_and_pay_to_compare_case_insensitively() {
     let mut p = payment();
     p.accepted.asset = ASSET.to_ascii_lowercase();
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
     p.accepted.asset = ASSET.to_ascii_uppercase().replace("0X", "0x");
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
 
     let mut p = payment();
     p.accepted.pay_to = PAY_TO.to_ascii_uppercase().replace("0X", "0x");
-    assert_eq!(local_check(&p, &requirements(), now()), Ok(()));
+    assert_eq!(local_check(&p, &requirements(), now(), WINDOW), Ok(()));
 
     let mut p = payment();
     p.accepted.asset = "0x0000000000000000000000000000000000000001".to_owned();
     assert_eq!(
-        local_check(&p, &requirements(), now()),
+        local_check(&p, &requirements(), now(), WINDOW),
         Err(LocalReject::AssetMismatch)
     );
 }

@@ -173,8 +173,15 @@ pub struct X402 {
     pub auth: X402Auth,
     /// Required when `auth = "cdp"`: a mode 600 file with `key_id` and `key_secret` lines.
     pub credentials_file: Option<PathBuf>,
+    /// Offered to clients as `maxTimeoutSeconds`: how long they should sign for.
     #[serde(default = "default_x402_timeout")]
     pub max_timeout_seconds: u32,
+    /// The longest authorization accepted (its `validBefore` minus now, plus the clock skew
+    /// allowance), never offered. Unset: `max_timeout_seconds`.
+    pub max_authorization_seconds: Option<u32>,
+    /// Payment authorizations the replay record holds once charged (or possibly charged).
+    #[serde(default = "default_x402_replay_capacity")]
+    pub replay_capacity: usize,
     /// List file that replaces the built-in bot list.
     pub bot_list: Option<PathBuf>,
     /// List file whose tokens are added to the bot list.
@@ -215,6 +222,10 @@ fn default_x402_asset_version() -> String {
 
 fn default_x402_timeout() -> u32 {
     60
+}
+
+fn default_x402_replay_capacity() -> usize {
+    65_536
 }
 
 /// Certificate store for listeners with `tls = "auto"`.

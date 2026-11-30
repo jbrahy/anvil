@@ -141,13 +141,23 @@ pub struct CompiledX402 {
     pub pay_to: String,
     pub facilitator: String,
     pub auth: X402Auth,
+    /// Offered to clients as `maxTimeoutSeconds`.
     pub max_timeout_seconds: u32,
+    /// The longest authorization window accepted (before the clock skew allowance): at least
+    /// `max_timeout_seconds`, never offered.
+    pub max_authorization_seconds: u32,
+    /// Charged (or possibly charged) authorizations the replay record holds.
+    pub replay_capacity: usize,
 }
 
 /// The range of `[x402]` `max_timeout_seconds`: at least 10 seconds, so an authorization a
 /// client signs for that long still has more than the facilitator's 6 second floor left when
 /// it arrives, and at most a day, so none is meant to live longer (nor its replay entry).
 const X402_SECONDS: std::ops::RangeInclusive<u32> = 10..=86_400;
+
+/// The range of `[x402]` `replay_capacity`. Each entry costs a few hundred bytes (see the
+/// replay record in docs/running.md), so the top is about a GiB.
+const REPLAY_CAPACITY: std::ops::RangeInclusive<usize> = 1024..=4_194_304;
 
 /// Convert a USD decimal string to atomic units without rounding. At most `decimals` places,
 /// above 0 and at most 100.
@@ -593,6 +603,40 @@ impl Compiler<'_> {
                 ),
             );
         }
+        // Unset, it is `max_timeout_seconds`, checked above.
+        let max_authorization_seconds =
+            x.max_authorization_seconds.unwrap_or(x.max_timeout_seconds);
+        if x.max_authorization_seconds.is_some()
+            && !X402_SECONDS.contains(&max_authorization_seconds)
+        {
+            self.err(
+                ctx,
+                format!(
+                    "max_authorization_seconds must be from {} to {} (it is {max_authorization_seconds})",
+                    X402_SECONDS.start(),
+                    X402_SECONDS.end(),
+                ),
+            );
+        } else if max_authorization_seconds < x.max_timeout_seconds {
+            self.err(
+                ctx,
+                format!(
+                    "max_authorization_seconds ({max_authorization_seconds}) must be at least max_timeout_seconds ({}): clients sign for what is offered",
+                    x.max_timeout_seconds
+                ),
+            );
+        }
+        if !REPLAY_CAPACITY.contains(&x.replay_capacity) {
+            self.err(
+                ctx,
+                format!(
+                    "replay_capacity must be from {} to {} (it is {})",
+                    REPLAY_CAPACITY.start(),
+                    REPLAY_CAPACITY.end(),
+                    x.replay_capacity
+                ),
+            );
+        }
         let base = self.loaded.config_path.parent().unwrap_or(Path::new(""));
         let auth = match (x.auth, &x.credentials_file) {
             (CfgAuth::None, _) => X402Auth::None,
@@ -622,6 +666,8 @@ impl Compiler<'_> {
             facilitator: x.facilitator.clone(),
             auth,
             max_timeout_seconds: x.max_timeout_seconds,
+            max_authorization_seconds,
+            replay_capacity: x.replay_capacity,
         })
     }
 

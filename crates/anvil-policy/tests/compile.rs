@@ -1189,6 +1189,55 @@ fn max_timeout_seconds_bounded() {
 }
 
 #[test]
+fn acceptance_window_and_replay_capacity() {
+    // Regression (R8): no way to accept clients that sign for longer than the offered
+    // timeout (the Go SDK signs for an hour) without offering that to everyone, no way to
+    // size the replay record, or either knob compiling out of range.
+    let x = |line: &str| {
+        let p = x402_with(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        let x = p.x402().unwrap().clone();
+        (
+            x.max_timeout_seconds,
+            x.max_authorization_seconds,
+            x.replay_capacity,
+        )
+    };
+    // Defaults: the window accepted is the one offered.
+    assert_eq!(x(""), (60, 60, 65_536));
+    assert_eq!(x("max_timeout_seconds = 90"), (90, 90, 65_536));
+    assert_eq!(x("max_authorization_seconds = 3600"), (60, 3600, 65_536));
+    assert_eq!(x("max_authorization_seconds = 86400"), (60, 86_400, 65_536));
+    assert_eq!(x("replay_capacity = 1024"), (60, 60, 1024));
+    assert_eq!(x("replay_capacity = 4194304"), (60, 60, 4_194_304));
+    for (line, want) in [
+        (
+            "max_authorization_seconds = 9",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 86401",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 30",
+            "max_authorization_seconds (30) must be at least max_timeout_seconds (60)",
+        ),
+        (
+            "replay_capacity = 1023",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+        (
+            "replay_capacity = 4194305",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+    ] {
+        let e = x402_with(line).unwrap_err();
+        assert_eq!(e.len(), 1, "{line}: {e:?}");
+        assert!(e[0].contains(want), "{line}: {e:?}");
+    }
+}
+
+#[test]
 fn cdp_needs_credentials_mode_600() {
     // Regression: accepting a group- or world-readable credentials file, a
     // missing one, or auth = "cdp" with no file at all.

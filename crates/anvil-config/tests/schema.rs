@@ -197,6 +197,11 @@ fn x402_section_defaults_and_strictness() {
     assert_eq!(x.network, "eip155:8453");
     assert_eq!(x.asset, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
     assert_eq!((x.asset_decimals, x.max_timeout_seconds), (6, 60));
+    // Unset, the window accepted is the one offered (the compiler fills it in).
+    assert_eq!(
+        (x.max_authorization_seconds, x.replay_capacity),
+        (None, 65_536)
+    );
     assert_eq!(
         (x.asset_name.as_str(), x.asset_version.as_str()),
         ("USD Coin", "2")

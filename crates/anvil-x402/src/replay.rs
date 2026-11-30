@@ -18,12 +18,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Authorizations recorded at most, per process. An entry costs about 100 bytes, so a full
-/// record is a few MiB. Only payments the facilitator verified stay past their request (and
-/// only those that were, or may have been, charged), so filling it takes that many paid
-/// requests within one authorization window.
-pub const MAX_REPLAY_ENTRIES: usize = 65_536;
-
 /// One authorization: the payer address and the EIP-3009 nonce. `Debug` shows neither.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReplayKey {
@@ -113,9 +107,9 @@ impl Entries {
 }
 
 /// The record. Share it with `Arc`; every config snapshot uses the same one.
+#[derive(Default)]
 pub struct ReplaySet {
     entries: Mutex<Entries>,
-    capacity: usize,
 }
 
 impl fmt::Debug for ReplaySet {
@@ -124,34 +118,22 @@ impl fmt::Debug for ReplaySet {
     }
 }
 
-impl Default for ReplaySet {
-    fn default() -> Self {
-        ReplaySet::new(MAX_REPLAY_ENTRIES)
-    }
-}
-
 impl ReplaySet {
-    /// A record of at most `capacity` entries.
-    pub fn new(capacity: usize) -> ReplaySet {
-        ReplaySet {
-            entries: Mutex::default(),
-            capacity,
-        }
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
         // A panic while held cannot leave the two maps out of step (each change is
         // complete before the next statement), so a poisoned lock is still usable.
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Records `key` until `valid_before`. Call before verify: of two requests with the same
-    /// authorization, only the first gets a claim. Expired entries are dropped first.
+    /// Records `key` until `valid_before`, if fewer than `capacity` entries are recorded. Call
+    /// before verify: of two requests with the same authorization, only the first gets a
+    /// claim. Expired entries are dropped first.
     pub fn claim(
         self: &Arc<Self>,
         key: ReplayKey,
         valid_before: u64,
         now: SystemTime,
+        capacity: usize,
     ) -> Result<Claim, ReplayRefusal> {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut entries = self.lock();
@@ -159,7 +141,7 @@ impl ReplaySet {
         if entries.expiry.contains_key(&key) {
             return Err(ReplayRefusal::InUse);
         }
-        if entries.expiry.len() >= self.capacity {
+        if entries.expiry.len() >= capacity {
             return Err(ReplayRefusal::Full);
         }
         let id = entries.next_id;
@@ -263,25 +245,25 @@ mod tests {
     /// first is in flight or kept, or a released one staying refused.
     #[test]
     fn claim_is_exclusive_until_released() {
-        let set = Arc::new(ReplaySet::new(8));
-        let c = set.claim(key(1), NOW + 60, at(NOW)).unwrap();
+        let set = Arc::new(ReplaySet::default());
+        let c = set.claim(key(1), NOW + 60, at(NOW), 8).unwrap();
         assert_eq!(
-            set.claim(key(1), NOW + 60, at(NOW)).err(),
+            set.claim(key(1), NOW + 60, at(NOW), 8).err(),
             Some(ReplayRefusal::InUse)
         );
-        assert!(set.claim(key(2), NOW + 60, at(NOW)).is_ok());
+        assert!(set.claim(key(2), NOW + 60, at(NOW), 8).is_ok());
         c.release();
         assert_eq!(set.len(), 0, "key 2's claim was dropped, key 1 released");
-        let c = set.claim(key(1), NOW + 60, at(NOW)).unwrap();
+        let c = set.claim(key(1), NOW + 60, at(NOW), 8).unwrap();
         c.keep();
         drop(c);
         assert_eq!(
-            set.claim(key(1), NOW + 60, at(NOW)).err(),
+            set.claim(key(1), NOW + 60, at(NOW), 8).err(),
             Some(ReplayRefusal::InUse),
             "a kept entry outlives its claim"
         );
         // An armed claim dropped (the request ended before settle) is removed.
-        drop(set.claim(key(3), NOW + 60, at(NOW)).unwrap());
+        drop(set.claim(key(3), NOW + 60, at(NOW), 8).unwrap());
         assert_eq!(set.len(), 1);
     }
 
@@ -289,14 +271,14 @@ mod tests {
     /// entry, or release then drop removing it twice.
     #[test]
     fn release_after_keep_removes() {
-        let set = Arc::new(ReplaySet::new(8));
-        let c = set.claim(key(1), NOW + 60, at(NOW)).unwrap();
+        let set = Arc::new(ReplaySet::default());
+        let c = set.claim(key(1), NOW + 60, at(NOW), 8).unwrap();
         c.keep();
         c.release();
         c.release();
         drop(c);
         assert!(set.is_empty());
-        assert!(set.claim(key(1), NOW + 60, at(NOW)).is_ok());
+        assert!(set.claim(key(1), NOW + 60, at(NOW), 8).is_ok());
     }
 
     /// Regression caught: the record growing past its bound, or skipping the check when
@@ -304,32 +286,32 @@ mod tests {
     /// use, and room comes back once an entry expires or is released.
     #[test]
     fn full_record_refuses_new_payments() {
-        let set = Arc::new(ReplaySet::new(3));
+        let set = Arc::new(ReplaySet::default());
         let mut held = Vec::new();
         for (n, expiry) in [(1, NOW + 10), (2, NOW + 60), (3, NOW + 60)] {
-            let c = set.claim(key(n), expiry, at(NOW)).unwrap();
+            let c = set.claim(key(n), expiry, at(NOW), 3).unwrap();
             c.keep();
             held.push(c);
         }
         assert_eq!(set.len(), 3);
         assert_eq!(
-            set.claim(key(4), NOW + 60, at(NOW)).err(),
+            set.claim(key(4), NOW + 60, at(NOW), 3).err(),
             Some(ReplayRefusal::Full)
         );
         assert_eq!(
-            set.claim(key(2), NOW + 60, at(NOW)).err(),
+            set.claim(key(2), NOW + 60, at(NOW), 3).err(),
             Some(ReplayRefusal::InUse)
         );
         assert_eq!(set.len(), 3);
         // Key 1 expires at NOW + 10: the next claim prunes it and fits.
-        let c = set.claim(key(4), NOW + 60, at(NOW + 10)).unwrap();
+        let c = set.claim(key(4), NOW + 60, at(NOW + 10), 3).unwrap();
         assert_eq!(set.len(), 3);
         assert_eq!(
-            set.claim(key(5), NOW + 60, at(NOW + 10)).err(),
+            set.claim(key(5), NOW + 60, at(NOW + 10), 3).err(),
             Some(ReplayRefusal::Full)
         );
         c.release();
-        assert!(set.claim(key(5), NOW + 60, at(NOW + 10)).is_ok());
+        assert!(set.claim(key(5), NOW + 60, at(NOW + 10), 3).is_ok());
     }
 
     /// Regression caught: an entry living past its `validBefore` (the record fills with
@@ -337,17 +319,17 @@ mod tests {
     /// a slow request whose entry expired removing the entry a later claim made for the key.
     #[test]
     fn entries_expire_at_valid_before() {
-        let set = Arc::new(ReplaySet::new(8));
-        set.claim(key(1), NOW + 30, at(NOW)).unwrap().keep();
+        let set = Arc::new(ReplaySet::default());
+        set.claim(key(1), NOW + 30, at(NOW), 8).unwrap().keep();
         assert_eq!(
-            set.claim(key(1), NOW + 30, at(NOW + 29)).err(),
+            set.claim(key(1), NOW + 30, at(NOW + 29), 8).err(),
             Some(ReplayRefusal::InUse)
         );
-        let late = set.claim(key(1), NOW + 90, at(NOW + 30)).unwrap();
+        let late = set.claim(key(1), NOW + 90, at(NOW + 30), 8).unwrap();
         assert_eq!(set.len(), 1);
 
-        let old = set.claim(key(2), NOW + 5, at(NOW)).unwrap();
-        let new = set.claim(key(2), NOW + 90, at(NOW + 5)).unwrap();
+        let old = set.claim(key(2), NOW + 5, at(NOW), 8).unwrap();
+        let new = set.claim(key(2), NOW + 90, at(NOW + 5), 8).unwrap();
         drop(old);
         assert_eq!(
             set.len(),
@@ -355,7 +337,7 @@ mod tests {
             "the expired claim removed its successor's entry"
         );
         assert_eq!(
-            set.claim(key(2), NOW + 90, at(NOW + 6)).err(),
+            set.claim(key(2), NOW + 90, at(NOW + 6), 8).err(),
             Some(ReplayRefusal::InUse)
         );
         new.release();

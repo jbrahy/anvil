@@ -8,15 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_SIGNATURE_HEADER_BYTES: usize = 8192;
 
-/// How far an authorization's `validBefore` may lie beyond now plus the offered
-/// `maxTimeoutSeconds`: room for a client clock running ahead of anvil's and for the time the
-/// request takes to arrive. A client that follows the spec signs `validBefore = now +
+/// How far an authorization's `validBefore` may lie beyond now plus the longest window
+/// accepted: room for a client clock running ahead of anvil's and for the time the request
+/// takes to arrive. A client that follows the spec signs `validBefore = now +
 /// maxTimeoutSeconds`.
 pub const CLOCK_SKEW_SECONDS: u64 = 60;
 
-/// The least time an authorization must have left (`validBefore` beyond now): enough to verify
-/// and settle it. The reference facilitator refuses one with less than 6 seconds left, so
-/// anything shorter would only cost a verify call.
+/// The least time an authorization must have left (`validBefore` beyond now). This is the
+/// facilitator's floor, not enough time to settle in every case (verify and settle may take
+/// up to 2 and 5 seconds): the reference facilitator refuses one with less than 6 seconds
+/// left, so anything shorter would only cost a verify call.
 pub const MIN_REMAINING_SECONDS: u64 = 6;
 
 /// A fixed, non-sensitive reason for rejecting a payment locally.
@@ -96,12 +97,14 @@ pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value),
 }
 
 /// Checks the signed authorization against the exact terms Anvil offered. Its `validBefore`
-/// must be more than `MIN_REMAINING_SECONDS` away, and at most the offered
-/// `maxTimeoutSeconds` plus `CLOCK_SKEW_SECONDS`.
+/// must be more than `MIN_REMAINING_SECONDS` away, and at most `max_authorization_seconds`
+/// (the longest window accepted, normally the offered `maxTimeoutSeconds`) plus
+/// `CLOCK_SKEW_SECONDS`.
 pub fn local_check(
     payment: &PaymentPayload,
     offered: &PaymentRequirements,
     now: SystemTime,
+    max_authorization_seconds: u64,
 ) -> Result<(), LocalReject> {
     if payment.x402_version != 2 {
         return Err(LocalReject::WrongVersion);
@@ -144,9 +147,7 @@ pub fn local_check(
     if authorization.valid_before <= now.saturating_add(MIN_REMAINING_SECONDS) {
         return Err(LocalReject::ExpiresTooSoon);
     }
-    let longest = offered
-        .max_timeout_seconds
-        .saturating_add(CLOCK_SKEW_SECONDS);
+    let longest = max_authorization_seconds.saturating_add(CLOCK_SKEW_SECONDS);
     if authorization.valid_before - now > longest {
         return Err(LocalReject::WindowTooLong);
     }
