@@ -2244,7 +2244,7 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
-| `max_timeout_seconds` | `60` | Nonzero. Offered to the client; an authorization whose `validBefore` is more than this plus 60 seconds away is refused. Some clients ignore it and always sign for an hour (the Go x402 SDK's exact EVM client does); raise it to `3600` to accept them, at the cost of replay record entries that live that long. |
+| `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client; an authorization whose `validBefore` is more than this plus 60 seconds away is refused. Some clients ignore it and always sign for an hour (the Go x402 SDK's exact EVM client does); raise it to `3600` to accept them, at the cost of replay record entries that live that long. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
 

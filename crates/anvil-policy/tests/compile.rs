@@ -1162,6 +1162,32 @@ fn x402_section_fields_validated_and_collected() {
     assert!(compile(&x402_src(X402_OK, ""), FILES).is_ok());
 }
 
+/// The `[x402]` section with `line` added, compiled: its errors' messages, or the policy.
+fn x402_with(line: &str) -> Result<Policy, Vec<String>> {
+    compile(&x402_src(&format!("{X402_OK}{line}\n"), X402_RULE), FILES)
+        .map_err(|e| e.into_iter().map(|d| d.message).collect())
+}
+
+#[test]
+fn max_timeout_seconds_bounded() {
+    // Regression: a 0, 1 or years-long timeout compiling. Offered to clients, it sets how
+    // long they sign authorizations for, so it must leave time to verify and settle and
+    // must not keep authorizations (and their replay entries) alive for months.
+    for ok in [10, 60, 86_400] {
+        let p = x402_with(&format!("max_timeout_seconds = {ok}"))
+            .unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert_eq!(p.x402().unwrap().max_timeout_seconds, ok);
+    }
+    for bad in [0, 1, 9, 86_401, 4_000_000_000u32] {
+        let e = x402_with(&format!("max_timeout_seconds = {bad}")).unwrap_err();
+        assert_eq!(e.len(), 1, "{bad}: {e:?}");
+        assert!(
+            e[0].contains("max_timeout_seconds must be from 10 to 86400"),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
 #[test]
 fn cdp_needs_credentials_mode_600() {
     // Regression: accepting a group- or world-readable credentials file, a

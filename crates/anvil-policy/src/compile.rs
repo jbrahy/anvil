@@ -144,6 +144,11 @@ pub struct CompiledX402 {
     pub max_timeout_seconds: u32,
 }
 
+/// The range of `[x402]` `max_timeout_seconds`: at least 10 seconds, so an authorization a
+/// client signs for that long still has more than the facilitator's 6 second floor left when
+/// it arrives, and at most a day, so none is meant to live longer (nor its replay entry).
+const X402_SECONDS: std::ops::RangeInclusive<u32> = 10..=86_400;
+
 /// Convert a USD decimal string to atomic units without rounding. At most `decimals` places,
 /// above 0 and at most 100.
 pub(crate) fn price_to_atomic(price: &str, decimals: u8) -> Result<u64, String> {
@@ -577,8 +582,16 @@ impl Compiler<'_> {
                 ),
             );
         }
-        if x.max_timeout_seconds == 0 {
-            self.err(ctx, "max_timeout_seconds must not be 0".to_string());
+        if !X402_SECONDS.contains(&x.max_timeout_seconds) {
+            self.err(
+                ctx,
+                format!(
+                    "max_timeout_seconds must be from {} to {} (it is {})",
+                    X402_SECONDS.start(),
+                    X402_SECONDS.end(),
+                    x.max_timeout_seconds
+                ),
+            );
         }
         let base = self.loaded.config_path.parent().unwrap_or(Path::new(""));
         let auth = match (x.auth, &x.credentials_file) {
