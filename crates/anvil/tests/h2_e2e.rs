@@ -783,6 +783,20 @@ async fn h2_local_outcomes() {
     assert_eq!(outcomes, ["redirect", "respond", "deny", "respond"]);
 }
 
+/// An encoded `;` in the path is refused over h2 as over HTTP/1; in the query it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_encoded_semicolon_in_the_path_is_refused_not_in_the_query() {
+    let t = start_h2(hello().await, "", LOCAL_RULES).await;
+    for path in ["/admin;a/public%3Bx/secret", "/a%3bb"] {
+        let (sr, _conn) = connect(&t).await;
+        assert_eq!(get(&sr, path).await.status, 400, "{path}");
+    }
+    assert!(t.up.seen().is_empty());
+    let (sr, _conn) = connect(&t).await;
+    assert_eq!(get(&sr, "/app?q=a%3Bb").await.status, 200);
+    assert_eq!(t.up.seen().len(), 1);
+}
+
 /// The h2 path refuses a `;` parameter that changes a rule's answer with 400 and logs the
 /// reason, as HTTP/1 does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
