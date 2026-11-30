@@ -27,6 +27,70 @@ pub fn broad_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// System directories that hold secrets or kernel state: a static root may not be one, hold
+/// one, or sit anywhere inside one (`/etc/letsencrypt`, `/etc/ssl/private`, `/proc/self`).
+pub const SECRET_DIRS: &[&str] = &["/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run"];
+
+/// [`SECRET_DIRS`] as written and, for those that exist, resolved (`/etc` is
+/// `/private/etc` on macOS), so a root is compared with both.
+fn secret_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in SECRET_DIRS.iter().map(PathBuf::from) {
+        if let Ok(r) = std::fs::canonicalize(&p)
+            && r != p
+        {
+            out.push(r);
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Most links followed in a certificate directory (its entries and theirs).
+pub const MAX_CERT_LINKS: usize = 4096;
+
+/// The links in `dir` and in its subdirectories (one level), resolved: what reading the
+/// certificates there opens (the sandbox grants these, and a static root may not serve
+/// them). At most [`MAX_CERT_LINKS`]; a link that leads nowhere is left
+/// out (loading it fails on its own).
+pub fn link_targets(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = 0;
+    let mut visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            return;
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > MAX_CERT_LINKS {
+                return;
+            }
+            let path = e.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if let Ok(t) = std::fs::canonicalize(&path) {
+                        // An entry that links to a directory (`a.test -> .../live/a.test`)
+                        // is read through: what is in it is visited like a subdirectory.
+                        if t.is_dir() {
+                            subdirs.push(t.clone());
+                        }
+                        out.push(t);
+                    }
+                }
+                Ok(m) if m.is_dir() => subdirs.push(path),
+                _ => {}
+            }
+        }
+    };
+    let mut subdirs = Vec::new();
+    visit(dir, &mut out, &mut subdirs);
+    let mut ignored = Vec::new();
+    for s in subdirs {
+        visit(&s, &mut out, &mut ignored);
+    }
+    out
+}
+
 /// `path` made absolute and resolved as far as it exists: the deepest existing ancestor is
 /// canonicalized and the rest appended, so a directory not yet created (an ACME store
 /// before the first run) still compares correctly. `None` when it cannot be made absolute.
@@ -45,9 +109,9 @@ fn resolve_lenient(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The directories a static root must neither be, sit inside, nor hold, each with what it
-/// is. Paths are taken the way anvil uses them: relative `[x402] credentials_file` against
-/// the config file's directory, the others as written.
+/// The paths a static root must neither be, sit inside, nor hold, each with what it is.
+/// Paths are taken the way anvil uses them: relative `[x402] credentials_file` against the
+/// config file's directory, the others as written; each is resolved (links followed).
 fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut out: Vec<(String, PathBuf)> = Vec::new();
@@ -57,6 +121,27 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
         }
     };
     add("the config file's directory".to_string(), Some(base));
+    // A config file that is a link (a ConfigMap's `anvil.toml -> ..data/anvil.toml`):
+    // where it leads too.
+    if std::fs::symlink_metadata(config_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        add(
+            "where the config file links to,".to_string(),
+            Some(config_path),
+        );
+    }
+    // `conf.d` (a link to a directory elsewhere is followed) and each of its files that
+    // is a link to a file elsewhere.
+    let confd = config_path.with_file_name("conf.d");
+    if std::fs::symlink_metadata(&confd).is_ok() {
+        add("the conf.d directory".to_string(), Some(&confd));
+    }
+    if let Ok(files) = crate::confd::member_files(config_path) {
+        for f in files.iter().skip(1) {
+            if std::fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_symlink()) {
+                add("a conf.d file".to_string(), Some(f));
+            }
+        }
+    }
     if let Some(a) = &config.acme {
         add("the [acme] store".to_string(), Some(&a.store));
         for (label, d) in &a.dns {
@@ -70,6 +155,18 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
     }
     if let Some(dir) = config.tls.as_ref().and_then(|t| t.cert_dir.as_ref()) {
         add("[tls] cert_dir".to_string(), Some(dir));
+    }
+    // Where the links in the certificate directory lead (the sandbox grants them): a
+    // directory, or the directory holding a file.
+    if let Some((dir, _)) = config.cert_store() {
+        for t in link_targets(&dir) {
+            let held = if t.is_dir() {
+                Some(t.as_path())
+            } else {
+                t.parent()
+            };
+            add("where a [tls] cert_dir link leads,".to_string(), held);
+        }
     }
     if let Some(sock) = &config.global.admin_socket {
         add(
@@ -92,10 +189,13 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Every `[handlers.static_files]` root of `config` (read from `config_path`) that would
-/// expose anvil's own files: a root that is, sits inside, or holds the config file's
-/// directory, the `[acme]` store, `[tls] cert_dir`, the admin socket's directory or the
-/// directory of a credentials file; and a root that is or holds one of the
-/// [broad directories](broad_dirs). A root that cannot be resolved is refused too. `config`
+/// expose anvil's own files or the system's secrets: a root that is, sits inside, or holds
+/// the config file's directory (or where the config file links to), `conf.d` and where
+/// its linked files lead, the `[acme]` store, `[tls] cert_dir` and where its links lead,
+/// the admin socket's directory or the directory of a credentials file; a root that is,
+/// holds or sits inside one of the [secret system directories](SECRET_DIRS); a root that
+/// is or holds one of the [broad directories](broad_dirs); and a root beneath a hidden
+/// directory (a name starting with `.`). A root that cannot be resolved is refused too. `config`
 /// comes from [`crate::parse_config`], so each root is already resolved against the config
 /// file's directory. Paths are compared resolved (symlinks followed).
 pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnostic> {
@@ -105,22 +205,17 @@ pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnost
     }
     let guarded = guarded(config, config_path);
     let broad = broad_dirs();
+    let secret = secret_dirs();
     let mut out = Vec::new();
     for (name, s) in statics {
-        // Resolved once by `parse_config`, never joined again here.
-        let root = match std::fs::canonicalize(&s.root) {
-            Ok(root) => root,
-            Err(e) => {
-                out.push(Diagnostic {
-                    file: config_path.to_path_buf(),
-                    line: None,
-                    message: format!(
-                        "[handlers.static_files.{name}] root {} cannot be resolved: {e}",
-                        s.root.display()
-                    ),
-                });
-                continue;
-            }
+        // Resolved once by `parse_config`, never joined again here. One that does not
+        // exist (yet) is still compared, resolved as far as it exists, then refused.
+        let (root, missing) = match std::fs::canonicalize(&s.root) {
+            Ok(root) => (root, None),
+            Err(e) => match resolve_lenient(&s.root) {
+                Some(root) => (root, Some(e)),
+                None => (s.root.clone(), Some(e)),
+            },
         };
         let head = format!("[handlers.static_files.{name}] root {}", s.root.display());
         let shown = if root == s.root {
@@ -128,17 +223,39 @@ pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnost
         } else {
             format!(" (resolved {})", root.display())
         };
-        if let Some(b) = broad.iter().find(|b| b.starts_with(&root)) {
+        let mut refuse = |message: String| {
             out.push(Diagnostic {
                 file: config_path.to_path_buf(),
                 line: None,
-                message: format!(
-                    "{head}{shown} is too broad: it is or holds the system directory {}; \
-                     serve a directory made for the site",
-                    b.display()
-                ),
-            });
-            continue;
+                message,
+            })
+        };
+        if let Some(b) = broad.iter().find(|b| b.starts_with(&root)) {
+            refuse(format!(
+                "{head}{shown} is too broad: it is or holds the system directory {}; \
+                 serve a directory made for the site",
+                b.display()
+            ));
+        } else if let Some(d) = secret
+            .iter()
+            .find(|d| root.starts_with(d) || d.starts_with(&root))
+        {
+            refuse(format!(
+                "{head}{shown} is, holds or is inside the system directory {}, which must \
+                 never be served; serve a directory made for the site",
+                d.display()
+            ));
+        }
+        if let Some(seg) = root.components().find_map(|c| match c {
+            std::path::Component::Normal(n) if n.as_encoded_bytes().first() == Some(&b'.') => {
+                Some(n.to_string_lossy().into_owned())
+            }
+            _ => None,
+        }) {
+            refuse(format!(
+                "{head}{shown} is beneath the hidden directory {seg:?} (a name starting with \
+                 `.`, such as ~/.ssh or .git), which is never served"
+            ));
         }
         for (what, p) in &guarded {
             let how = if root == *p {
@@ -150,15 +267,14 @@ pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnost
             } else {
                 continue;
             };
-            out.push(Diagnostic {
-                file: config_path.to_path_buf(),
-                line: None,
-                message: format!(
-                    "{head}{shown} {how} {what} {}, which must never be served; \
-                     serve a directory outside it",
-                    p.display()
-                ),
-            });
+            refuse(format!(
+                "{head}{shown} {how} {what} {}, which must never be served; \
+                 serve a directory outside it",
+                p.display()
+            ));
+        }
+        if let Some(e) = missing {
+            refuse(format!("{head} cannot be resolved: {e}"));
         }
     }
     out
@@ -192,8 +308,10 @@ mod tests {
         crate::load(&path)
     }
 
+    /// A scratch directory whose own name does not start with `.` (a root beneath a
+    /// hidden directory is refused).
     fn scratch() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap();
         (tmp, dir)
     }
@@ -305,5 +423,114 @@ mod tests {
         let msg = &errs[0].message;
         assert!(msg.contains(&conf.display().to_string()), "{msg}");
         assert_eq!(errs[0].file, conf.join("anvil.toml"));
+    }
+
+    /// Regression (fix round 1): the system directories that hold secrets were refused
+    /// only when the root was or held them, so `/etc/letsencrypt`, `/etc/ssl/private` or
+    /// `/proc` could be served. A root inside one is refused too, whether it exists or not.
+    #[test]
+    fn a_root_inside_a_secret_system_directory_is_refused() {
+        let (_tmp, dir) = scratch();
+        for root in [
+            "/etc/letsencrypt",
+            "/etc/ssl/private",
+            "/etc",
+            "/root/site",
+            "/proc",
+            "/proc/self",
+            "/sys/kernel",
+            "/dev/shm",
+            "/boot/efi",
+            "/run/secrets",
+        ] {
+            let errs = load(&dir, "", Path::new(root))
+                .err()
+                .unwrap_or_else(|| panic!("{root}"));
+            assert!(
+                errs.iter()
+                    .any(|e| e.message.contains("[handlers.static_files.w] root")
+                        && e.message.contains("system directory")),
+                "{root}: {errs:?}"
+            );
+        }
+    }
+
+    /// Regression (fix round 1): a root beneath a hidden directory (`~/.ssh`, `~/.aws`,
+    /// a checkout's `.git`) was served.
+    #[test]
+    fn a_root_beneath_a_hidden_directory_is_refused() {
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("home/.ssh")).unwrap();
+        fs::create_dir_all(dir.join("repo/.git/objects")).unwrap();
+        refused(load(&dir, "", &dir.join("home/.ssh")), "hidden");
+        refused(load(&dir, "", &dir.join("repo/.git/objects")), "hidden");
+        fs::create_dir_all(dir.join("home/www")).unwrap();
+        assert!(load(&dir, "", &dir.join("home/www")).is_ok());
+    }
+
+    /// Regression (fix round 1): where the links in `[tls] cert_dir` lead (certbot's
+    /// `live/` into `archive/`, which the sandbox grants) could be served.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_at_a_cert_dir_link_target_is_refused() {
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("archive/a")).unwrap();
+        fs::write(dir.join("archive/a/privkey1.pem"), "key").unwrap();
+        fs::create_dir_all(dir.join("files/b")).unwrap();
+        fs::write(dir.join("files/b/privkey1.pem"), "key").unwrap();
+        fs::create_dir_all(dir.join("live/b")).unwrap();
+        // An entry that is a link to a directory, and a file link one level down.
+        std::os::unix::fs::symlink(dir.join("archive/a"), dir.join("live/a")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("files/b/privkey1.pem"),
+            dir.join("live/b/privkey.pem"),
+        )
+        .unwrap();
+        let tls = format!(
+            "[tls]\ncert_dir = {:?}\n",
+            dir.join("live").display().to_string()
+        );
+        refused(
+            load(&dir, &tls, &dir.join("archive/a")),
+            "[tls] cert_dir link",
+        );
+        refused(
+            load(&dir, &tls, &dir.join("archive")),
+            "[tls] cert_dir link",
+        );
+        refused(
+            load(&dir, &tls, &dir.join("files/b")),
+            "[tls] cert_dir link",
+        );
+        fs::create_dir_all(dir.join("www")).unwrap();
+        assert!(load(&dir, &tls, &dir.join("www")).is_ok());
+    }
+
+    /// Regression (fix round 1): a `conf.d` that is a link to a directory outside the config
+    /// directory, or a `conf.d` file that is a link to a file elsewhere, could be served.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_over_conf_d_or_a_linked_member_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = scratch();
+        let real = dir.join("confd-real");
+        let sites = dir.join("sites");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&sites).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = sites.join("x.toml");
+        fs::write(
+            &target,
+            "[[sites.x.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, real.join("x.toml")).unwrap();
+        fs::create_dir_all(dir.join("conf")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("conf/conf.d")).unwrap();
+        refused(load(&dir, "", &real), "the conf.d directory");
+        refused(load(&dir, "", &sites), "a conf.d file");
+        fs::create_dir_all(dir.join("www")).unwrap();
+        assert!(load(&dir, "", &dir.join("www")).is_ok());
     }
 }

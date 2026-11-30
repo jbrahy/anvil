@@ -109,7 +109,7 @@ fn load_returns_data_and_a_single_diagnostic_on_bad_config() {
 /// `[asn]`), which resolve against the config file's directory.
 #[test]
 fn a_relative_static_root_resolves_against_the_config_directory() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     let conf = dir.path().join("conf");
     fs::create_dir(&conf).unwrap();
     fs::create_dir(dir.path().join("www")).unwrap();

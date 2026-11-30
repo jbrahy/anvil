@@ -766,7 +766,7 @@ then = [{ deny = 404 }]
         let (dir, main, confd) = layout();
         write(dir.path(), "m.map", "a.test a\n");
         write(dir.path(), "l.list", "a.test\n");
-        let www = tempfile::tempdir().unwrap();
+        let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
         write(
             &confd,
             "10-a.toml",

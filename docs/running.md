@@ -2114,16 +2114,24 @@ then = [{ handler = "docs" }]
   lead out of it, as `../www` does.
 - `root` may not expose anvil's own files. `validate`, startup and every reload refuse a
   `root` that is, sits inside, or holds any of: the config file's directory (so the config,
-  its `conf.d` and anything kept beside them); the `[acme]` store; `[tls] cert_dir`; the
-  directory of `[global] admin_socket`; the directory of `[x402] credentials_file` or of an
-  `[acme.dns.<label>] credentials_file`. It also refuses a `root` that is or holds `/` or
-  one of the broad system directories the [sandbox](#sandbox) never grants whole (`/etc`,
-  `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv` and `$HOME`); a
-  directory beneath one of them (`/srv/www/docs`) is fine. Paths are compared with symbolic
-  links resolved, and the error names `[handlers.static_files.<name>] root`, the path and
-  what it collides with. A `root` that does not exist or cannot be resolved is refused too.
-  The root is resolved once, at load, and the check, the sandbox and the handler all use
-  that one resolved path.
+  its `conf.d` and anything kept beside them); where the config file leads, when it is a
+  symbolic link; the `conf.d` directory and where each `conf.d` file that is a link leads;
+  the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
+  directory of a linked directory, the directory holding the target of a linked file, as
+  certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
+  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`.
+- `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
+  state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
+  `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
+  other broad directories the [sandbox](#sandbox) never grants whole (`/home`, `/usr`,
+  `/var`, `/tmp`, `/opt`, `/srv` and `$HOME`); a directory beneath one of those
+  (`/srv/www/docs`) is fine.
+- `root` may not be or sit beneath a hidden directory: a `root` whose resolved path has
+  any segment starting with `.` (`~/.ssh`, `/srv/site/.git`, `~/.local/share/www`) is refused.
+- Paths are compared with symbolic links resolved, and the error names
+  `[handlers.static_files.<name>] root`, the path and what it collides with. A `root` that
+  does not exist or cannot be resolved is refused too. The root is resolved once, at load,
+  and the check, the sandbox and the handler all use that one resolved path.
 - The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
   that resolves outside `root` (through a symbolic link, say) is 404. A directory without
   a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.

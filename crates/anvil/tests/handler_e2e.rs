@@ -913,7 +913,7 @@ async fn click_redirect_refuses_the_loop_marker_on_both_protocols() {
 /// decoded, so they must be refused the same way, on both protocols, with no SPA fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_files_never_serve_hidden_or_backup_files() {
-    let www = tempfile::tempdir().unwrap();
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     let p = www.path();
     std::fs::write(p.join(".env"), "SECRET=1").unwrap();
     std::fs::create_dir(p.join(".git")).unwrap();

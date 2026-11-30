@@ -978,7 +978,7 @@ fn validate_refuses_a_conf_d_file_that_configures_the_server() {
 /// depending on where it was run from.
 #[test]
 fn a_relative_static_root_validates_from_any_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     let conf = dir.path().join("conf");
     std::fs::create_dir(&conf).unwrap();
     std::fs::create_dir(dir.path().join("www")).unwrap();

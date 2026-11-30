@@ -56,9 +56,6 @@ const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 /// present: systemd-resolved and systemd's user database (NSS modules), nscd.
 const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
 
-/// Most links followed in a `[tls] cert_dir` (its entries and theirs).
-const MAX_CERT_LINKS: usize = 4096;
-
 /// Directories never accepted as the admin socket's directory where the sandbox confines
 /// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
 /// renaming entries anywhere beneath it) would reach files that are not anvil's.
@@ -274,47 +271,6 @@ fn is_root(p: &Path) -> bool {
     p.has_root() && p.parent().is_none()
 }
 
-/// The links in `dir` and in its subdirectories (one level), resolved: what reading the
-/// certificates there opens. At most `MAX_CERT_LINKS`; a link that leads nowhere is left
-/// out (loading it fails on its own).
-fn link_targets(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = 0;
-    let mut visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
-        let Ok(entries) = std::fs::read_dir(d) else {
-            return;
-        };
-        for e in entries.flatten() {
-            seen += 1;
-            if seen > MAX_CERT_LINKS {
-                return;
-            }
-            let path = e.path();
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    if let Ok(t) = std::fs::canonicalize(&path) {
-                        // An entry that links to a directory (`a.test -> .../live/a.test`)
-                        // is read through: what is in it is visited like a subdirectory.
-                        if t.is_dir() {
-                            subdirs.push(t.clone());
-                        }
-                        out.push(t);
-                    }
-                }
-                Ok(m) if m.is_dir() => subdirs.push(path),
-                _ => {}
-            }
-        }
-    };
-    let mut subdirs = Vec::new();
-    visit(dir, &mut out, &mut subdirs);
-    let mut ignored = Vec::new();
-    for s in subdirs {
-        visit(&s, &mut out, &mut ignored);
-    }
-    out
-}
-
 /// What `confine` applies: the envelope, and a warning per file granted alone.
 struct Plan {
     envelope: SandboxEnvelope,
@@ -408,7 +364,7 @@ impl Grants<'_> {
             Use::File => self.file(&n.what, &n.path)?,
             Use::CertDir => {
                 let dir = self.dir(&n.what, &n.path)?;
-                for t in link_targets(&dir) {
+                for t in anvil_config::paths::link_targets(&dir) {
                     if t.is_dir() {
                         if is_root(&t) {
                             return Err(cannot(&n.what, &n.path, "a link in it leads to /"));
@@ -1110,13 +1066,15 @@ impl Guard {
                     Err(Denied::ReplacedDir(d)) => return Some(replaced_dir(what, path, &d)),
                     Err(_) => return Some(outside("reading", "extra_read")),
                 }
-                link_targets(&resolved).into_iter().find_map(|t| {
-                    let ok = if t.is_dir() {
-                        beneath(&self.read_dirs, &t).is_ok()
-                    } else {
-                        self.readable(&t).is_ok()
-                    };
-                    (!ok).then(|| {
+                anvil_config::paths::link_targets(&resolved)
+                    .into_iter()
+                    .find_map(|t| {
+                        let ok = if t.is_dir() {
+                            beneath(&self.read_dirs, &t).is_ok()
+                        } else {
+                            self.readable(&t).is_ok()
+                        };
+                        (!ok).then(|| {
                         format!(
                             "sandbox: {what} {}: a link in it leads to {}, which is outside the \
                              sandbox fixed at startup; reading it takes a restart",
@@ -1124,7 +1082,7 @@ impl Guard {
                             t.display()
                         )
                     })
-                })
+                    })
             }
             Use::DirReadWrite => match beneath(&self.write, &resolved) {
                 Ok(()) => None,
@@ -1190,8 +1148,9 @@ mod tests {
                              \"127.0.0.1:8080\"]\n[[listeners]]\nname = \"b\"\nbind = \
                              [\"[::1]:9443\"]\n";
 
+    /// Named without a leading `.`: a static root beneath a hidden directory is refused.
     fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
         (tmp, dir)
     }
