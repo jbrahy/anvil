@@ -34,25 +34,46 @@ pub struct EvalState {
     pub vars: BTreeMap<String, String>,
 }
 
+/// The compiled size limit of one config regex.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
 /// Compile a config regex, enforcing the length and size limits.
 pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
+    check_regex_len(pattern)?;
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| regex_error(pattern, &e))
+}
+
+/// As `build_regex`, for matching bytes that need not be UTF-8 (header values).
+/// The syntax and flags are the same, Unicode mode on by default: on valid UTF-8 it
+/// matches exactly what `build_regex` would.
+fn build_bytes_regex(pattern: &str) -> Result<regex::bytes::Regex, String> {
+    check_regex_len(pattern)?;
+    regex::bytes::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| regex_error(pattern, &e))
+}
+
+fn check_regex_len(pattern: &str) -> Result<(), String> {
     if pattern.chars().count() > MAX_REGEX_LEN {
         return Err(format!("regex is longer than {MAX_REGEX_LEN} characters"));
     }
-    RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .build()
-        // The regex error spans several lines; keep the diagnostic on one.
-        .map_err(|e| {
-            let detail: Vec<String> = e
-                .to_string()
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect();
-            format!("bad regex {pattern:?}: {}", detail.join(" "))
-        })
+    Ok(())
+}
+
+/// The regex error spans several lines; keep the diagnostic on one.
+fn regex_error(pattern: &str, e: &regex::Error) -> String {
+    let detail: Vec<String> = e
+        .to_string()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    format!("bad regex {pattern:?}: {}", detail.join(" "))
 }
 
 /// A regex compared by its pattern string.
@@ -65,14 +86,25 @@ impl PartialEq for Rx {
     }
 }
 
+/// A bytes regex compared by its pattern string.
+#[derive(Debug, Clone)]
+struct BytesRx(regex::bytes::Regex);
+
+impl PartialEq for BytesRx {
+    fn eq(&self, other: &BytesRx) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+/// Header values are matched as bytes, so a value that is not UTF-8 is still seen.
 #[derive(Debug, Clone, PartialEq)]
 enum HeaderTest {
     Exact(String),
-    /// Lowercased needle.
+    /// ASCII-lowercased needle.
     Contains(String),
-    /// Lowercased needles.
+    /// ASCII-lowercased needles.
     ContainsAny(Vec<String>),
-    Regex(Rx),
+    Regex(BytesRx),
     Present(bool),
 }
 
@@ -257,10 +289,11 @@ impl Ctx<'_> {
                 vs.iter().map(|v| v.to_ascii_lowercase()).collect(),
             ));
         }
-        if let Some(p) = &h.regex
-            && let Some(rx) = self.regex(p)
-        {
-            push(HeaderTest::Regex(rx));
+        if let Some(p) = &h.regex {
+            match build_bytes_regex(p) {
+                Ok(rx) => push(HeaderTest::Regex(BytesRx(rx))),
+                Err(e) => self.err(e),
+            }
         }
         if let Some(b) = h.present {
             push(HeaderTest::Present(b));
@@ -691,18 +724,24 @@ fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTes
     if let HeaderTest::Present(b) = test {
         return headers.contains_key(name) == *b;
     }
-    headers
-        .get_all(name)
-        .iter()
-        .filter_map(|v| std::str::from_utf8(v.as_bytes()).ok())
-        .any(|v| match test {
-            HeaderTest::Exact(e) => v == e,
-            HeaderTest::Contains(n) => v.to_ascii_lowercase().contains(n.as_str()),
+    // Every value is tested as bytes: skipping one that is not UTF-8 would let a
+    // single stray byte hide it from a deny rule.
+    headers.get_all(name).iter().any(|v| {
+        let v = v.as_bytes();
+        match test {
+            HeaderTest::Exact(e) => v == e.as_bytes(),
+            HeaderTest::Contains(n) => contains_bytes(&v.to_ascii_lowercase(), n.as_bytes()),
             HeaderTest::ContainsAny(ns) => {
                 let lower = v.to_ascii_lowercase();
-                ns.iter().any(|n| lower.contains(n.as_str()))
+                ns.iter().any(|n| contains_bytes(&lower, n.as_bytes()))
             }
             HeaderTest::Regex(r) => r.0.is_match(v),
             HeaderTest::Present(_) => false,
-        })
+        }
+    })
+}
+
+/// True when `needle` occurs in `hay`; the empty needle occurs everywhere.
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
