@@ -908,3 +908,67 @@ fn conf_d_sites_route_and_the_catch_all_still_runs_last() {
     // in after both of them, is what answers.
     assert!(explain("nobody.example.com").contains("decision: deny 404"));
 }
+
+/// A main config with listener `https` and a `conf.d` beside it, both mode 755/644.
+#[cfg(unix)]
+fn confd_layout(member: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("anvil.toml");
+    std::fs::write(
+        &main,
+        "[[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n",
+    )
+    .unwrap();
+    let confd = dir.path().join("conf.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = confd.join("10-a.toml");
+    std::fs::write(&file, member).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    (dir, main)
+}
+
+/// Regression (B1): `validate` took a `conf.d` it could not read for no `conf.d`, and
+/// passed with every rule in it dropped.
+#[test]
+#[cfg(unix)]
+fn validate_fails_when_conf_d_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, main) = confd_layout(
+        "[[listeners]]\nname = \"https\"\n[[listeners.rules]]\nthen = [{ deny = 404 }]\n",
+    );
+    let confd = dir.path().join("conf.d");
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&confd).is_ok();
+    let out = anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: the mode does not stop the read
+    }
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(&confd.display().to_string()), "{stderr}");
+    assert!(stderr.contains("cannot read conf.d directory"), "{stderr}");
+}
+
+/// Regression (B2): a `conf.d` file turned the sandbox off (or set any other server key
+/// the main file left unset), and `validate` passed.
+#[test]
+#[cfg(unix)]
+fn validate_refuses_a_conf_d_file_that_configures_the_server() {
+    let (dir, main) = confd_layout("[global.sandbox]\nmode = \"off\"\n");
+    anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            dir.path().join("conf.d/10-a.toml").display().to_string(),
+        ))
+        .stderr(predicates::str::contains(
+            "`global` cannot be set in a conf.d file",
+        ));
+}

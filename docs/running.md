@@ -24,22 +24,40 @@ stderr. The log never contains a query string, a request header or a body.
 A single `anvil.toml` works fine for a handful of sites, but gets hard to review and to
 give to different owners once there are many. If a `conf.d` directory sits next to the
 config file passed to `anvil run`/`anvil validate`, every `*.toml` file in it is read too
-and merged in, sorted by filename. Nothing changes when there is no `conf.d` directory.
+and merged in, sorted by filename. A file whose name starts with `.` (`.x.toml`, an
+editor's `.#x.toml`) is skipped. Nothing changes when there is no `conf.d` directory.
+
+**conf.d is for sites, not for the server.** A `conf.d` file may hold only:
+
+- `[sites.*]`, `[upstreams.*]`, `[maps.*]`, `[lists.*]` and `[handlers.static_files.*]`;
+- `[[listeners]]` entries holding only `name` and `rules`, where `name` is a listener the
+  main file defines. Their rules are appended to that listener's.
+
+Anything else in a `conf.d` file is refused, naming the file and the key: `[global]` (the
+sandbox, the admin socket and group, limits), `[trusted_proxies]`, `[stick_tables]`,
+`[tls]`, `[acme]`, `[x402]`, `[asn]`, `[handlers.click_redirect]`, a new listener, and a
+listener's `bind`, `tls`, `default_site`, `upgrade_idle_timeout` or `response`. Those live
+in the main file only, so whoever may drop a site file into `conf.d` cannot turn the
+sandbox off, trust a new proxy header or open a port.
+
+A missing `conf.d` is the only "no conf.d". Any other error is fatal at `validate`,
+startup and reload (a reload keeps the running config): a `conf.d` that cannot be listed
+(for example `Permission denied`), an entry or member file that cannot be read, more than
+1024 entries in `conf.d` (every entry counts, skipped ones too), a member file over 1 MiB,
+and on unix a `conf.d` directory or member file that its group or everyone may write
+(`mode & 022`; fix it with `chmod go-w`). The error names the path. A member that is a
+symbolic link is judged by the file it leads to.
 
 Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
-Setting the same `[sites.x]`, `[upstreams.y]`, `[tls]`, and so on in two files is a
+Setting the same `[sites.x]`, `[upstreams.y]`, and so on in two files is a
 validate-time error naming both files, the same as it would be inside one file. This is
 what makes `conf.d` safe to split by ownership: nothing in one file can silently shadow or
 reorder something in another.
 
 The one exception is `[[listeners]]`, because every site's rules have to attach to the
-*same* listener. Listener entries merge by `name`: declare `bind`/`tls` once (normally in
-the main file), then let every other file holding that `name` contribute only `rules`
-and/or `response`, which are concatenated **in file order**. Setting `bind`, `tls`,
-`default_site` or `upgrade_idle_timeout` a second time for a listener that already has one
-is an error, even if the value is identical, except when the two values are exactly equal
-(so restating a listener's `tls = "auto"` in a file that only needed to add a rule is
-harmless).
+*same* listener. Declare the listener (`bind`, `tls`, `response` and the rest) in the main
+file, then let each `conf.d` file holding that `name` contribute only `rules`, which are
+appended **in file order** after the main file's own.
 
 Because rules run in the order they end up in, and that order is file order, **a rule that
 must be evaluated last has to live in a file that sorts last.** A catch-all `deny` belongs
@@ -95,8 +113,10 @@ then = [{ deny = 404 }]
 
 `anvil validate -v` reports on the merged config exactly as it would on one file; a merge
 conflict is printed the same way a duplicate key inside one file would be, just naming the
-two files involved instead of two lines in one. A `conf.d` file with a genuine TOML syntax
-error still gets its own exact line number, the same as the main file.
+two files involved instead of two lines in one. A `conf.d` file with a TOML syntax error or
+a schema error (an unknown field, a wrong type) gets its own file and line number, the same
+as the main file. An error that only the merged config has is reported against the main
+file and says it came from the config merged from it and its `conf.d` files.
 
 `examples/conf-d/` is a runnable version of the layout above (`anvil validate
 examples/conf-d/anvil.toml`), without TLS so it needs no certificate store; see

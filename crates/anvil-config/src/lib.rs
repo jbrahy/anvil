@@ -32,12 +32,33 @@ pub fn parse_str(src: &str, file: &Path) -> Result<Config, Diagnostic> {
     })
 }
 
-/// Parse an already-merged table (from a single file or a `conf.d` merge) into `Config`.
-/// Schema errors have no line: the table may no longer match any one file's text.
+/// Parse the merged table of the main config file and its `conf.d` members into `Config`.
+/// Each file was already schema-checked on its own (with lines), so an error here comes
+/// from the merge itself: it names the main file and says so.
 fn parse_table(table: toml::Table, file: &Path) -> Result<Config, Diagnostic> {
     Config::deserialize(toml::Value::Table(table)).map_err(|e| Diagnostic {
         file: file.to_path_buf(),
         line: None,
-        message: e.to_string(),
+        message: format!(
+            "in the config merged from this file and its conf.d files: {}",
+            e.message()
+        ),
     })
+}
+
+/// The config at `config_path` with its `conf.d` files merged in (see [`confd`]), parsed.
+/// No data file is read.
+pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
+    let files = confd::member_files(config_path)?;
+    let config = if files.len() == 1 {
+        let src = std::fs::read_to_string(config_path).map_err(|e| Diagnostic {
+            file: config_path.to_path_buf(),
+            line: None,
+            message: format!("cannot read file: {e}"),
+        })?;
+        parse_str(&src, config_path)?
+    } else {
+        parse_table(confd::merge_files(&files)?, config_path)?
+    };
+    Ok(config)
 }
