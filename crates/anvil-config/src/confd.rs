@@ -1177,4 +1177,33 @@ then = [{ deny = 404 }]
         assert_eq!(confd_dir(Path::new("/etc/anvil.toml")), None);
         assert_eq!(confd_dir(&main), Some(confd));
     }
+
+    /// Edge: a directory named like a member (`x.toml/`) is refused as not a regular file,
+    /// not skipped.
+    #[test]
+    fn a_directory_named_like_a_member_is_refused() {
+        let (_dir, main, confd) = layout();
+        mkdir(&confd.join("10-a.toml"));
+        let errs = crate::load(&main).unwrap_err();
+        assert_eq!(errs[0].file, confd.join("10-a.toml"), "{errs:?}");
+        assert!(errs[0].message.contains("not a regular file"), "{errs:?}");
+    }
+
+    /// Edge: a member that is a link is judged by the file it leads to, so a link with a
+    /// trusted mode to a file its group may write is refused.
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_member_is_judged_by_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, main, confd) = layout();
+        write(dir.path(), "target.toml", "[sites.a]\n");
+        let target = dir.path().join("target.toml");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o664)).unwrap();
+        std::os::unix::fs::symlink(&target, confd.join("10-a.toml")).unwrap();
+        let errs = crate::load(&main).unwrap_err();
+        assert_eq!(errs[0].file, confd.join("10-a.toml"), "{errs:?}");
+        assert!(errs[0].message.contains("writable"), "{errs:?}");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(crate::load(&main).is_ok());
+    }
 }
