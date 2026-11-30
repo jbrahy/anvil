@@ -111,8 +111,10 @@ fn resolve_lenient(path: &Path) -> Option<PathBuf> {
 
 /// The paths a static root must neither be, sit inside, nor hold, each with what it is.
 /// Paths are taken the way anvil uses them: relative `[x402] credentials_file` against the
-/// config file's directory, the others as written; each is resolved (links followed).
-fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
+/// config file's directory, the others as written; each is resolved (links followed). An
+/// error listing the `conf.d` files is returned, never dropped: without that list the
+/// linked members cannot be guarded.
+fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut add = |what: String, dir: Option<&Path>| {
@@ -136,11 +138,9 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
     {
         add("the conf.d directory".to_string(), Some(&confd));
     }
-    if let Ok(files) = crate::confd::member_files(config_path) {
-        for f in files.iter().skip(1) {
-            if std::fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_symlink()) {
-                add("a conf.d file".to_string(), Some(f));
-            }
+    for f in crate::confd::member_files(config_path)?.iter().skip(1) {
+        if std::fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_symlink()) {
+            add("a conf.d file".to_string(), Some(f));
         }
     }
     if let Some(a) = &config.acme {
@@ -186,7 +186,7 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
             p.parent(),
         );
     }
-    out
+    Ok(out)
 }
 
 /// Every `[handlers.static_files]` root of `config` (read from `config_path`) that would
@@ -201,7 +201,8 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
 /// file's directory. Paths are compared resolved (symlinks followed).
 ///
 /// Each refusal names the file that set the root: its entry in `sources` (from
-/// [`crate::parse_config_sourced`]), else the config file.
+/// [`crate::parse_config_sourced`]), else the config file. When the `conf.d` files cannot
+/// be listed, that error is the one returned.
 pub fn static_root_problems(
     config: &Config,
     config_path: &Path,
@@ -211,7 +212,10 @@ pub fn static_root_problems(
     if statics.is_empty() {
         return Vec::new();
     }
-    let guarded = guarded(config, config_path);
+    let guarded = match guarded(config, config_path) {
+        Ok(guarded) => guarded,
+        Err(d) => return vec![d],
+    };
     let broad = broad_dirs();
     let secret = secret_dirs();
     let mut out = Vec::new();
@@ -543,5 +547,31 @@ mod tests {
         refused(load(&dir, "", &sites), "a conf.d file");
         fs::create_dir_all(dir.join("www")).unwrap();
         assert!(load(&dir, "", &dir.join("www")).is_ok());
+    }
+
+    /// Fix round 2: a `conf.d` whose files cannot be listed (here a dangling link) left the
+    /// linked-member collisions out of the static root check without a word; the error is
+    /// reported now, not dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_conf_d_that_cannot_be_listed_is_reported_by_the_static_root_check() {
+        let (_tmp, dir) = scratch();
+        let conf = dir.join("conf");
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(dir.join("www")).unwrap();
+        let path = conf.join("anvil.toml");
+        let src = format!(
+            "[handlers.static_files.w]\nroot = {:?}\n{LISTENER}",
+            dir.join("www").display().to_string()
+        );
+        let config = crate::parse_str(&src, &path).unwrap();
+        let sources = crate::confd::Sources::new();
+        assert!(super::static_root_problems(&config, &path, &sources).is_empty());
+        std::os::unix::fs::symlink(dir.join("nowhere"), conf.join("conf.d")).unwrap();
+        let problems = super::static_root_problems(&config, &path, &sources);
+        assert!(
+            problems.iter().any(|d| d.message.contains("conf.d")),
+            "{problems:?}"
+        );
     }
 }
