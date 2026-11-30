@@ -215,11 +215,14 @@ pub struct T {
     pub ca: Ca,
     pub proto: Proto,
     pub dir: tempfile::TempDir,
+    /// The upstream holds a request for `/held-<n>` until `held[n]` is set to true.
+    pub held: [tokio::sync::watch::Sender<bool>; 2],
 }
 
 /// Bots' GETs are payment-gated at the default price (0.25 USD, 250000 atomic); `/cheap`
 /// costs 0.05 on the site; `/denied` is denied; `/local` is answered locally; the upstream
-/// answers `/broken` with a 500 and everything else with `UPSTREAM_BODY`.
+/// answers `/broken` with a 500, holds `/held-<n>` until `T::held[n]` opens, and answers
+/// everything else with `UPSTREAM_BODY`.
 pub fn config_text(
     proto: Proto,
     up: std::net::SocketAddr,
@@ -284,8 +287,18 @@ pub async fn setup(proto: Proto) -> T {
 pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> String) -> T {
     let ca = Ca::new();
     let fake = fake(&ca).await;
-    let up = upstream(|r| {
+    let held = [
+        tokio::sync::watch::channel(false),
+        tokio::sync::watch::channel(false),
+    ];
+    let opens = [held[0].1.clone(), held[1].1.clone()];
+    let up = upstream(move |r| {
         let line = r.request_line();
+        if let Some(n) = (0..opens.len()).find(|n| line.contains(&format!("/held-{n} "))) {
+            let mut steps = vec![Step::Until(opens[n].clone())];
+            steps.extend(ok(UPSTREAM_BODY));
+            return steps;
+        }
         // Payment headers no upstream may set on a gated response.
         let forged = "Payment-Response: forged\r\nPayment-Required: forged\r\n";
         let write = |s: String| vec![Step::Write(s.into_bytes())];
@@ -322,6 +335,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
     let anvil = start_with_roots(&cfg, access, log, tls, Some(ca.roots())).await;
+    let [(open0, _), (open1, _)] = held;
     T {
         anvil,
         up,
@@ -329,6 +343,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
         ca,
         proto,
         dir,
+        held: [open0, open1],
     }
 }
 
