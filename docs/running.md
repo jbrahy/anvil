@@ -59,6 +59,14 @@ it with `chmod go-w`) or that is owned by neither root nor the user anvil runs a
 with `chown`). The error names the path. A member that is a symbolic link is judged by the
 file it leads to, and `conf.d` itself, when a link, by the directory it leads to.
 
+The mode and owner checks apply to `conf.d` and its files only. The main config file gets
+no mode or owner check: it is read as it is, so protect it and its directory yourself (owned
+by root, not writable by the service user or anyone else). The owner check compares with the
+effective user id of the process reading the config, so `sudo anvil validate` (root)
+refuses a `conf.d` owned by the service user, which is then neither root nor the user
+running `validate`. Validate as the service user (`sudo -u anvil anvil validate ...`), or
+have root own `conf.d` and its files.
+
 Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
 Each `[sites.x]`, `[upstreams.y]`, `[maps.z]`, `[lists.w]` and
 `[handlers.static_files.v]` entry belongs to the one file that defines it: naming it again
