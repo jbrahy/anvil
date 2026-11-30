@@ -542,9 +542,11 @@ fn eval(
             .maps
             .get(n)
             .is_some_and(|m| m.lookup(req.host).is_some()),
-        Inner::PathExact(p) => req.path.decoded() == p,
-        Inner::PathPrefix(p) => req.path.decoded().starts_with(p.as_str()),
-        Inner::PathRegex(r) => r.0.is_match(req.path.decoded()),
+        // Either view: `/manager;x/html` is `/manager/html` to a Java backend, and
+        // `not` of a path matcher holds only when neither view matches.
+        Inner::PathExact(p) => req.path.views().any(|v| v == p),
+        Inner::PathPrefix(p) => req.path.views().any(|v| v.starts_with(p.as_str())),
+        Inner::PathRegex(r) => req.path.views().any(|v| r.0.is_match(v)),
         Inner::Method(ms) => ms.iter().any(|m| m == req.method.as_str()),
         Inner::Header(name, test) => header_matches(req.headers, name, test),
         Inner::Query(param, test) => {

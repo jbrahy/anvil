@@ -1,9 +1,12 @@
 /// A request path that passed strict validation. `raw` is what the client
 /// sent; `decoded` is percent-decoded exactly once, with runs of `/` collapsed.
+/// `unparamed` is `decoded` with every segment's `;` parameters removed, kept
+/// only when `decoded` holds a `;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedPath {
     raw: String,
     decoded: String,
+    unparamed: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -72,16 +75,18 @@ impl NormalizedPath {
         }
         // Matching sees runs of '/' as one, so `//admin` cannot slip past a
         // rule for `/admin`. The raw form, forwarded upstream, is unchanged.
-        let mut collapsed = String::with_capacity(decoded.len());
-        for c in decoded.chars() {
-            if c == '/' && collapsed.ends_with('/') {
-                continue;
-            }
-            collapsed.push(c);
-        }
+        let collapsed = collapse_slashes(decoded.split('/'));
+        let unparamed = collapsed.contains(';').then(|| {
+            collapse_slashes(
+                collapsed
+                    .split('/')
+                    .map(|seg| seg.split_once(';').map_or(seg, |(name, _)| name)),
+            )
+        });
         Ok(NormalizedPath {
             raw: raw.to_owned(),
             decoded: collapsed,
+            unparamed,
         })
     }
 
@@ -94,6 +99,33 @@ impl NormalizedPath {
     pub fn decoded(&self) -> &str {
         &self.decoded
     }
+
+    /// `decoded` with the `;` parameters of every segment removed and runs of `/`
+    /// collapsed again, as Tomcat and Spring route it: `/a;x/b;y` is `/a/b`. `None`
+    /// when `decoded` has no `;`. A `%3B` in the request counts as `;`, since it is
+    /// one in `decoded`; Tomcat would keep it in the segment name, so this view can
+    /// match where the backend would not, never the other way round.
+    pub fn unparamed(&self) -> Option<&str> {
+        self.unparamed.as_deref()
+    }
+
+    /// Every view a path matcher tests: `decoded`, then `unparamed` when there is one.
+    /// A matcher holds when it holds for either view.
+    pub fn views(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.decoded.as_str()).chain(self.unparamed.as_deref())
+    }
+}
+
+/// Join segments with `/`, keeping one `/` where several meet.
+fn collapse_slashes<'a>(segments: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (i, seg) in segments.enumerate() {
+        if i > 0 && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 fn is_control(b: u8) -> bool {

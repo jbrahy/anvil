@@ -150,6 +150,22 @@ proptest! {
     }
 
     #[test]
+    fn unparamed_has_no_params_no_double_slash_and_no_dot_segment(
+        s in prop_oneof![any::<String>(), "/[a-z.;=%3bB/]{0,24}"]
+    ) {
+        if let Ok(p) = NormalizedPath::parse(&s) {
+            prop_assert_eq!(p.unparamed().is_some(), p.decoded().contains(';'));
+            prop_assert_eq!(p.views().count(), 1 + usize::from(p.unparamed().is_some()));
+            if let Some(u) = p.unparamed() {
+                prop_assert!(u.starts_with('/'));
+                prop_assert!(!u.contains(';'));
+                prop_assert!(!u.contains("//"));
+                prop_assert!(!u.split('/').any(|seg| seg == "." || seg == ".."));
+            }
+        }
+    }
+
+    #[test]
     fn host_parse_is_idempotent(
         s in prop_oneof![any::<String>(), "[a-zA-Z0-9._:\\[\\]-]{0,40}"]
     ) {
@@ -187,5 +203,34 @@ fn repeated_slashes_collapse_in_decoded_only() {
         let p = NormalizedPath::parse(raw).unwrap();
         assert_eq!(p.decoded(), decoded, "{raw}");
         assert_eq!(p.raw(), raw);
+    }
+}
+
+#[test]
+fn unparamed_drops_each_segments_params_after_normalization() {
+    for (raw, decoded, unparamed) in [
+        ("/manager;x/html", "/manager;x/html", Some("/manager/html")),
+        ("/actuator/env;", "/actuator/env;", Some("/actuator/env")),
+        ("/a;/b", "/a;/b", Some("/a/b")),
+        ("/a;x;y/b", "/a;x;y/b", Some("/a/b")),
+        ("/a;x=1,2/b;y", "/a;x=1,2/b;y", Some("/a/b")),
+        // A segment that is only parameters leaves an empty segment, collapsed.
+        ("/a/;x/b", "/a/;x/b", Some("/a/b")),
+        ("//a;x//;y//b", "/a;x/;y/b", Some("/a/b")),
+        ("/;x", "/;x", Some("/")),
+        ("/a;x/", "/a;x/", Some("/a/")),
+        // `%3B` decodes to `;` and counts as one.
+        ("/a%3bx/b", "/a;x/b", Some("/a/b")),
+        ("/a%3B/b", "/a;/b", Some("/a/b")),
+        ("/a/b", "/a/b", None),
+        ("/a%20b", "/a b", None),
+    ] {
+        let p = NormalizedPath::parse(raw).unwrap();
+        assert_eq!(p.decoded(), decoded, "{raw}");
+        assert_eq!(p.unparamed(), unparamed, "{raw}");
+        assert_eq!(p.raw(), raw, "the forwarded path is unchanged");
+        let views: Vec<&str> = p.views().collect();
+        assert_eq!(views[0], decoded, "{raw}");
+        assert_eq!(views.get(1).copied(), unparamed, "{raw}");
     }
 }

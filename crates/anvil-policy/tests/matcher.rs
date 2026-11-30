@@ -626,3 +626,57 @@ fn empty_bot_list_is_an_error() {
     let e = compile_data(&cfg, &ds).expect_err("an empty bot_list must not compile");
     assert!(e[0].message.contains("no tokens"), "{e:?}");
 }
+
+/// Java backends (Tomcat, Spring) drop `;params` from each segment before routing,
+/// so `/manager;x/html` reaches `/manager/html`. A path matcher also sees that view.
+#[test]
+fn path_params_cannot_bypass_prefix_exact_or_regex() {
+    let d = Data::default();
+    let prefix = compile(r#"path = { prefix = "/manager/" }"#, &d).unwrap();
+    let exact = compile(r#"path = "/actuator/env""#, &d).unwrap();
+    let regex = compile(r#"path = { regex = "^/manager/html$" }"#, &d).unwrap();
+    for p in [
+        "/manager;x/html",
+        "/manager;/html",
+        "/manager;x;y/html",
+        "/manager;jsessionid=1/html;x",
+        "/manager/;x/html",
+        // `%3b` decodes to `;` in the matched path, so it is treated the same.
+        "/manager%3bx/html",
+    ] {
+        let r = Req::new("GET", p);
+        assert!(r.eval(&prefix, &d), "prefix {p}");
+        assert!(r.eval(&regex, &d), "regex {p}");
+    }
+    for p in [
+        "/actuator/env;",
+        "/actuator/env;x=1",
+        "/actuator;/env",
+        "/actuator;a;b/env;c",
+        "/actuator%3B/env",
+    ] {
+        assert!(Req::new("GET", p).eval(&exact, &d), "exact {p}");
+    }
+    // Paths without the protected prefix still do not match.
+    for p in ["/managerx/html", "/manager.html", "/a;/manager/html"] {
+        assert!(!Req::new("GET", p).eval(&prefix, &d), "prefix {p}");
+    }
+    assert!(!Req::new("GET", "/actuator/envx;").eval(&exact, &d));
+}
+
+#[test]
+fn path_params_keep_the_as_received_view_and_not_stays_sound() {
+    let d = Data::default();
+    // The decoded path itself still matches, `;` included.
+    let with_param = compile(r#"path = { prefix = "/a;v=1/" }"#, &d).unwrap();
+    assert!(Req::new("GET", "/a;v=1/b").eval(&with_param, &d));
+    let exact = compile(r#"path = "/a;x""#, &d).unwrap();
+    assert!(Req::new("GET", "/a;x").eval(&exact, &d));
+    let rx = compile(r#"path = { regex = ";jsessionid=" }"#, &d).unwrap();
+    assert!(Req::new("GET", "/a;jsessionid=1/b").eval(&rx, &d));
+    // `not` holds only when neither view matches.
+    let not = compile(r#"not = { path = { prefix = "/manager/" } }"#, &d).unwrap();
+    assert!(!Req::new("GET", "/manager;x/html").eval(&not, &d));
+    assert!(!Req::new("GET", "/manager/html").eval(&not, &d));
+    assert!(Req::new("GET", "/other;x/html").eval(&not, &d));
+}
