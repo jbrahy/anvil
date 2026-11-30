@@ -265,7 +265,10 @@ written `_wildcard.example.com`; a base name with its wildcard uses the base nam
   suffix is not in the Public Suffix List (`.internal`, `.lan`, `.local`, `.test` and the like):
   Let's Encrypt refuses such names;
 - with `-v`, for each managed certificate in the store holding a name anvil cannot renew
-  (see "Certificates anvil cannot renew" below). It only reads the store.
+  (see "Certificates anvil cannot renew" below). It only reads the store;
+- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects,
+  responds, answers with a handler or gates payment, and for each stick table keyed on such a
+  var (see [Variables set from `{path}`](#variables-set-from-path)).
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
 served from the store until it expires, and stays there after that: anvil never deletes it. An
@@ -757,9 +760,8 @@ The approximations are:
 
 | Mapping | How anvil differs |
 |---|---|
-| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match (fewer under negation) |
+| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match, except an encoded `;` (`%3B`), which is refused with 400; a path with `;` parameters whose stripped form gives a rule another answer is refused with 400 (see [Paths with `;` parameters](#paths-with--parameters)) |
 | `hdr(host) -i`, and a backend looked up by Host in a map | ignores a port and trailing dot in Host |
-| header substring (`-m sub`) | a value that is not UTF-8 never matches |
 | `-m found` | whether HAProxy counts an empty header is not verified |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
 | a `429` after a rate match | anvil adds `Retry-After` |
@@ -793,6 +795,99 @@ Files and secrets:
   Files from an earlier run that this run does not write stay behind.
 - `unsupported.txt` and the printed report replace credentials with `<redacted>` (a best effort
   by name: authorization, cookie, key, token, secret, password and similar). Look before sharing.
+
+## Path and header matching
+
+A `path` matcher (exact, `prefix` or `regex`) compares the path percent-decoded once, with
+dot segments refused and runs of `/` merged. The path sent upstream is the one the client sent.
+
+### Paths with `;` parameters
+
+Tomcat and Spring drop the `;` parameters of every segment before routing: `/manager;x/html`
+reaches `/manager/html`. A rule that reads only the path as received would let
+`/manager/html;.css` slip past a deny on `/manager/` that excepts `.css` files, or
+`/;x/api/foo` slip past `not = { path = { prefix = "/api/" } }`.
+
+This handling targets Java servers (Tomcat, Jetty, Spring). Other path tricks are not stripped:
+ASP.NET's cookieless session segments such as `/(S(abc))/admin` reach `/admin` there, so in
+front of an ASP.NET backend add a rule that refuses them, for example
+`match = { path = { regex = '^/\([A-Z]\(' } }` with `then = [{ deny = 400 }]`.
+
+So when the decoded path holds a `;`, anvil builds a second view of it: every segment with its
+`;` parameters removed, then runs of `/` merged again. Each rule whose `match` contains a path
+matcher (at any depth, under `not`, `any` or `all`) is then evaluated twice, once on each view,
+with everything else the same:
+
+- The two answers agree: that answer is used, and the walk goes on as usual.
+- They differ: the request is refused with **400** before that rule's actions run. The access
+  log line has outcome `deny`, status 400 and term `ambiguous_path`, and `anvil explain`
+  names the rule ("ambiguous path parameters").
+
+Rules are evaluated in order, so only rules reached before the request's outcome is decided can
+refuse it. A path without `;`, and a rule without a path matcher, is evaluated once. A `rate`
+matcher in a rule evaluated twice counts the request once.
+
+| Request path | Views |
+|---|---|
+| `/manager;x/html` | `/manager;x/html`, `/manager/html` |
+| `/actuator/env;` | `/actuator/env;`, `/actuator/env` |
+| `/a;/b`, `/a;x;y/b` | as sent, then `/a/b` |
+| `/a/;x/b` | `/a/;x/b`, `/a/b` (the emptied segment is merged away) |
+| `/a%3Bx/b`, `/a%3bx/b` | none: refused with 400 before any rule runs (see below) |
+| `/a/b` | `/a/b` only |
+
+What that means in practice:
+
+- `/app/page;jsessionid=1` under `path = { prefix = "/app/" }` matches on both views and is
+  routed as usual. A `;` that comes after the end of a prefix never changes that rule's answer.
+- `/x;jsessionid=1` under an exact `path = "/x"` gets **400**: the path as received is not
+  `/x`, the stripped one is. The same goes for a prefix that ends at the parameter (`/api;x/`
+  under `prefix = "/api/"`) and for a regex anchored at the end (`\.css$` with
+  `/admin/a;.css` versus `/admin/a`). A site that puts session ids in the path should match
+  such paths with a prefix, or with a regex that allows `(;[^/]*)?` where the parameter goes.
+- The 400 applies whatever the backend, also one that does not strip parameters and so would
+  not have read the two paths differently. A refused request is never sent upstream.
+
+An encoded `;` (`%3B` or `%3b`) anywhere in the path is refused with 400 (log term
+`bad_request`) before any rule runs, as an encoded `/` (`%2F`) and an encoded `\` (`%5C`) are.
+Tomcat, Spring and Jetty cut the `;` parameters from the raw segments and decode afterwards, so
+`%3B` stays in the segment name there; were anvil to decode it first, the two would route a path
+that mixes both spellings differently (`/admin;a/public%3Bx/secret` is `/admin/public;x/secret`
+to Tomcat, but would be `/admin/public/secret` once cut after decoding). Refusing it keeps the
+stripped view exactly what those servers route. Spring Security's `StrictHttpFirewall` refuses it
+too. The cost: an application that puts an encoded `;` in a path segment gets 400. A `%3B` in the
+query string is not affected, and a path matcher value in the config cannot hold one either
+(`bad path ...: path contains an encoded semicolon`).
+
+### Variables set from `{path}`
+
+The `{path}` placeholder is the raw request path, exactly as the client sent it, not the path
+that `path` matchers read. A `var` set from it is compared as written: with
+`set_var = { name = "p", value = "{path}" }`, the check `var = { name = "p", equals = "/admin" }`
+misses `/admin;x`, `/%61dmin` and `//admin`, which a backend routes to `/admin`. Never feed an
+access-control `var` check from `{path}`; use a `path` matcher, which reads the decoded path with
+`/` runs merged and with `;` parameters handled as above. A stick table keyed on such a var
+counts each spelling of a path apart, so a limit on `/login` can be spread over `/login;a`,
+`/login;b` and so on; key it on `src_ip` or a header instead. `anvil validate` warns for each
+rule that checks such a var and denies, tarpits, redirects, responds, answers with a handler or
+gates payment, and for each stick table keyed on one.
+
+### Header values
+
+A `header` matcher tests every value of the header as bytes, so a value holding bytes that are
+not UTF-8 is still tested. `exact` compares every byte, with case. `contains` and
+`contains_any` ignore ASCII case only; other bytes compare as they are. `regex` runs on the
+bytes with the usual syntax and Unicode mode on, so on a UTF-8 value it matches exactly as on
+text. A value that is not UTF-8 is tested twice, and the regex holds when either matches: once
+as bytes, and once with each invalid byte replaced by U+FFFD. That way `.`, `[^}]`, `\S` and
+`\D` step over an invalid byte as they would over any other character, and
+`jndi:ldap://a\xff}` still matches `\$\{jndi:.*\}` (under `not`, the rule holds only when
+neither test matches). A regex can still name a raw byte with `(?-u:\xff)`.
+
+A response `replace_header` works on text only: a value from the upstream with any byte outside
+visible ASCII (a byte that is not UTF-8, but also UTF-8 text such as `é`) is kept unchanged,
+with a warning that names the header. A `header` matcher reads request headers only, so this
+does not affect matching.
 
 ## Upstreams
 
@@ -2247,7 +2342,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
 | `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |

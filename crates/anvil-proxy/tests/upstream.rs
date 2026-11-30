@@ -152,6 +152,7 @@ async fn client_content_length_not_forwarded() {
         response_ops: vec![],
         tracks: vec![],
         limited: None,
+        ambiguous_path: false,
     };
     let hdrs = anvil_proxy::upstream_request_headers(&c, &valid, &dec, "http", false).unwrap();
     let mut r = Request::builder()

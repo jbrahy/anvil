@@ -80,6 +80,11 @@ impl Template {
         }
     }
 
+    /// True when the template holds `{path}`, the raw request path.
+    pub(crate) fn reads_path(&self) -> bool {
+        self.parts.contains(&Part::Path)
+    }
+
     /// The template text as written in the config. For a value that was
     /// already rendered (request header ops), the rendered value itself.
     pub fn as_str(&self) -> &str {

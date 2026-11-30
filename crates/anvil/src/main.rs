@@ -573,6 +573,9 @@ fn main() -> ExitCode {
                 if let Some(acme) = &loaded.config.acme {
                     cert_warnings(acme, &policy, verbose);
                 }
+                for w in anvil_policy::path_var_warnings(&loaded.config) {
+                    eprintln!("warning: {w}");
+                }
                 if verbose {
                     for line in anvil::sandbox_preview(&loaded) {
                         println!("{line}");

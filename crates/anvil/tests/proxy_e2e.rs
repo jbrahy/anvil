@@ -249,6 +249,80 @@ set_header = { name = "Location", value = "{path}/", always = true }
     assert!(up.seen().is_empty());
 }
 
+const ADMIN_EXCEPT_PUBLIC: &str = r#"
+[[listeners.rules]]
+match = { all = [{ path = { prefix = "/admin/" } }, { not = { path = { prefix = "/admin/public/" } } }] }
+then = [{ deny = 403 }]
+"#;
+
+/// Regression: `/admin;a/public%3Bx/secret` is `/admin/public;x/secret` to Tomcat, which
+/// this rule denies, but cutting `;` after decoding read it as `/admin/public/secret` and
+/// let it through. An encoded `;` in the path is now refused, upper or lower case, before
+/// any rule runs. In the query it is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encoded_semicolon_in_the_path_is_refused_not_in_the_query() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", ADMIN_EXCEPT_PUBLIC)).await;
+    // A 400 for a bad path closes the connection: one connection per request.
+    let next = async |target: &str| {
+        let mut c = anvil.connect().await;
+        let req = format!("GET {target} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    for target in ["/admin;a/public%3Bx/secret", "/admin/public%3bx/secret"] {
+        assert_eq!(next(target).await.status, 400, "{target}");
+    }
+    assert!(up.seen().is_empty());
+    assert_eq!(next("/admin/secret").await.status, 403);
+    let r = next("/admin/public/page?q=a%3Bb;c=%3b").await;
+    assert_eq!(r.status, 200);
+    let seen = up.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].request_line(),
+        "GET /admin/public/page?q=a%3Bb;c=%3b HTTP/1.1"
+    );
+    let terms: Vec<String> = anvil
+        .log
+        .lines(4)
+        .await
+        .iter()
+        .map(|l| format!("{} {}", l["status"], l["term"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        terms,
+        ["400 bad_request", "400 bad_request", "403 ok", "200 ok"]
+    );
+}
+
+/// A `;` parameter that changes a rule's answer is refused with 400 and the log says why;
+/// one that does not change it passes. Here exact `/admin` holds for `/admin` but not for
+/// `/admin;jsessionid=1`, while the stripped view is `/admin`: the two views disagree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_path_parameters_are_refused_and_logged() {
+    let up = upstream(|_| ok("hello")).await;
+    let anvil = start(&config(up.addr, "5s", "", LOCAL_RULES)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |path: &str| {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    let r = next("/admin;jsessionid=1").await;
+    assert_eq!(r.status, 400);
+    assert!(up.seen().is_empty());
+    let r = next("/app;jsessionid=1").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(up.seen().len(), 1);
+    let lines = anvil.log.lines(2).await;
+    assert_eq!(lines[0]["outcome"], "deny");
+    assert_eq!(lines[0]["status"], 400);
+    assert_eq!(lines[0]["term"], "ambiguous_path");
+    assert_eq!(lines[1]["outcome"], "proxy");
+    assert_eq!(lines[1]["term"], "ok");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_on_respond_rule_has_no_body() {
     let up = upstream(|_| ok("hello")).await;

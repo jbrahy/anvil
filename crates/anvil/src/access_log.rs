@@ -348,6 +348,8 @@ pub(crate) enum Term {
     HandlerLimit,
     /// The handler passed its time limit: 504.
     HandlerTimeout,
+    /// A rule gave different answers for the path with and without its `;` parameters: 400.
+    AmbiguousPath,
 }
 
 /// What the x402 payment gate did with a request (null in the log when it was not gated).

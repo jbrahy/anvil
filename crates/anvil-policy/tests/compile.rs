@@ -1484,3 +1484,101 @@ fn templated_refresh_response_header_refused() {
         listener("response = [{ set_header = { name = \"refresh\", value = \"5; url=/home\" } }]");
     assert!(compile(&literal, FILES).is_ok());
 }
+
+/// `{path}` is the raw request path, so a `var` fed from it misses `/admin;x`,
+/// `/%61dmin` and `//admin`. Each rule that checks such a var and denies, tarpits,
+/// redirects, responds, answers with a handler or gates payment gets one warning, and
+/// so does each stick table keyed on such a var; other uses do not.
+#[test]
+fn path_var_warnings_name_access_control_checks_of_a_raw_path() {
+    let src = r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.app]
+upstream = "up"
+[[sites.app.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ redirect = { status = 302, location = "/login" } }]
+
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+default_site = "app"
+[[listeners.rules]]
+then = [
+  { set_var = { name = "p", value = "{path}" } },
+  { set_var = { name = "h", value = "{host}" } },
+  { set_var = { name = "lit", value = "{{path}}" } },
+  { set_var = { name = "q", value = "{host}{path}" } },
+]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { all = [{ method = "POST" }, { not = { var = { name = "q", equals = "a.test/pub" } } }] }
+then = [{ x402 = {} }, { site = "app" }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/slow" } }
+then = [{ tarpit = {} }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/x" } }
+then = [{ set_header = { name = "x-p", value = "1" } }]
+[[listeners.rules]]
+match = { var = { name = "h", equals = "a.test" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "lit", equals = "{path}" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/private" } }
+then = [{ respond = { status = 403 } }]
+[[listeners.rules]]
+match = { any = [{ var = { name = "p", equals = "/h" } }] }
+then = [{ handler = "click_redirect" }]
+
+[stick_tables.by_path]
+key = { var = "p" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
+[stick_tables.by_host]
+key = { var = "h" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
+"#;
+    let config = parse_str(src, Path::new("t.toml")).unwrap();
+    let w = anvil_policy::path_var_warnings(&config);
+    let tail = "is set from {path}, the raw request path (`/admin;x`, `/%61dmin` and \
+                `//admin` are not `/admin`); use a path matcher for access control";
+    assert_eq!(
+        w,
+        [
+            format!("listener \"http\" rule 2: var \"p\" {tail}"),
+            format!("listener \"http\" rule 3: var \"q\" {tail}"),
+            format!("listener \"http\" rule 4: var \"p\" {tail}"),
+            format!("listener \"http\" rule 8: var \"p\" {tail}"),
+            format!("listener \"http\" rule 9: var \"p\" {tail}"),
+            format!("site \"app\" rule 1: var \"p\" {tail}"),
+            "stick table \"by_path\": its key, var \"p\", is set from {path}, the raw request \
+             path, so each spelling of a path (`/admin;x`, `/%61dmin`, `//admin`) gets its own \
+             counter; key the table on src_ip or a header"
+                .to_string(),
+        ]
+    );
+}
+
+/// A path matcher value with an encoded `;` could never match, since such a request
+/// is refused: the config is refused, with the reason.
+#[test]
+fn a_path_value_with_an_encoded_semicolon_is_refused() {
+    let src = "[[listeners]]\nname = \"w\"\nbind = [\"0.0.0.0:80\"]\n\
+               [[listeners.rules]]\nmatch = { path = \"/a%3Bb\" }\nthen = [{ deny = 403 }]\n";
+    let errs = compile(src, &[]).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            .message
+            .contains("bad path \"/a%3Bb\": path contains an encoded semicolon")),
+        "{errs:?}"
+    );
+}

@@ -902,3 +902,71 @@ fn identity_ignores_store_order() {
     assert!(a.same_identity(&b));
     assert!(!a.same_identity(&mk("[\"gpc(2)\", \"http_req_rate(2m)\", \"conn_cur\"]")));
 }
+
+/// Counts counter reads: one per `rate` matcher evaluation.
+struct Counting {
+    value: u64,
+    reads: std::cell::Cell<usize>,
+}
+
+impl Counters for Counting {
+    fn read(&self, _: &str, _: &Key, _: Counter) -> u64 {
+        self.reads.set(self.reads.get() + 1);
+        self.value
+    }
+}
+
+/// A path with `;` evaluates a rule that reads the path on both views; any other
+/// request, or a rule that never reads the path, is evaluated once.
+#[test]
+fn path_views_are_evaluated_twice_only_when_needed() {
+    let with_path = r#"
+[[listeners.rules]]
+match = { all = [{ path = { prefix = "/" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 3 } }] }
+then = [{ deny = 429 }]
+"#;
+    let p = compile("", with_path);
+    let reads = |path: &str, value: u64| {
+        let mut r = req();
+        r.path = NormalizedPath::parse(path).unwrap();
+        let c = Counting {
+            value,
+            reads: Default::default(),
+        };
+        let d = r.eval_with(&p, &c);
+        (d, c.reads.get())
+    };
+    let (d, n) = reads("/a/b", 0);
+    assert_eq!(n, 1);
+    assert!(!denied(&d));
+    let (d, n) = reads("/a;x/b", 0);
+    assert_eq!(n, 2);
+    assert!(!denied(&d) && !d.ambiguous_path);
+    // Both views hit the limit: one deny, its limit reported once, as without `;`.
+    let (d, n) = reads("/a;x/b", 10);
+    assert_eq!(n, 2);
+    assert_eq!(
+        d.outcome,
+        Outcome::Deny {
+            status: StatusCode::TOO_MANY_REQUESTS
+        }
+    );
+    let limited = d.limited.expect("limited");
+    assert_eq!(limited.table, "per_ip");
+    assert!(!d.ambiguous_path);
+    let (plain, _) = reads("/a/b", 10);
+    assert_eq!(plain.limited.unwrap().retry_after, limited.retry_after);
+
+    // No path matcher: one evaluation, `;` or not.
+    let p = compile("", &rate_deny("per_ip", "http_req_rate", 3));
+    for path in ["/a/b", "/a;x/b"] {
+        let mut r = req();
+        r.path = NormalizedPath::parse(path).unwrap();
+        let c = Counting {
+            value: 10,
+            reads: Default::default(),
+        };
+        assert!(denied(&r.eval_with(&p, &c)));
+        assert_eq!(c.reads.get(), 1, "{path}");
+    }
+}
