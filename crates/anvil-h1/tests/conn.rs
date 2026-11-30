@@ -368,7 +368,8 @@ async fn trickled_head_scan_work_is_linear() {
     let head = many_line_head(LEN);
     let mut l = limits();
     l.head.max_header_bytes = 2 * LEN;
-    l.head.max_headers = LEN;
+    // A field per 6 bytes, so under a quarter of LEN (and under the 24,576 ceiling).
+    l.head.max_headers = LEN / 4;
     // A one-byte pipe: every read sees exactly one new byte.
     let (mut client, server) = duplex(1);
     let mut conn = H1Conn::new(server, l);

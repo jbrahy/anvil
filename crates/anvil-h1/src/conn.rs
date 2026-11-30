@@ -139,7 +139,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         close
     }
 
-    /// How many times `parse_head` has run. Pins the no-rescan rule in tests.
+    /// How many times the head has been parsed (a `HeadScan` call: a scan of the new bytes,
+    /// and the full parse once the head is complete). Pins the no-reparse rule in tests.
     #[doc(hidden)]
     pub fn head_parse_attempts(&self) -> u64 {
         self.parse_attempts
