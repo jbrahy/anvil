@@ -13,6 +13,7 @@ workspace = true
 test-hooks = []
 
 [dependencies]
+anvil-tls = { path = "../anvil-tls" }
 aws-lc-rs = "1.19.0"
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -41,7 +42,6 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 anvil-acme = { path = ".", features = ["test-hooks"] }
-anvil-tls = { path = "../anvil-tls" }
 rcgen = "0.14.10"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

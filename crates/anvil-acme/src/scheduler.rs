@@ -553,7 +553,7 @@ impl Entry {
 /// Whether `key_pem` parses and matches the leaf of `chain_pem`, as the live resolver would
 /// load them.
 fn pair_matches(chain_pem: &str, key_pem: &[u8]) -> bool {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
     let Ok(chain) = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
     else {
@@ -562,10 +562,11 @@ fn pair_matches(chain_pem: &str, key_pem: &[u8]) -> bool {
     if chain.is_empty() {
         return false;
     }
-    let Ok(key) = PrivateKeyDer::from_pem_slice(key_pem) else {
+    // Decoded as the live resolver decodes it, wiping the base64 and the DER after.
+    let Ok(key) = anvil_tls::PemKey::parse(key_pem) else {
         return false;
     };
-    let Ok(signer) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key) else {
+    let Ok(signer) = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key.key()) else {
         return false;
     };
     rustls::sign::CertifiedKey::new(chain, signer)

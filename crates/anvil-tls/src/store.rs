@@ -1,6 +1,7 @@
+use crate::pem::PemKey;
 use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use std::fs::File;
 use std::io::{self, Read};
@@ -314,12 +315,11 @@ fn load_entry(mut key_file: File, mut chain_file: File, name: &str) -> Result<Ce
     let (dns_names, not_after) = leaf_facts(leaf)?;
     let mut key_pem = Zeroizing::new(Vec::new());
     read_capped(&mut key_file, PRIVKEY, key_meta.len(), &mut key_pem)?;
-    // The decoded key is wiped too once the signer holds its own copy.
-    let key = Zeroizing::new(
-        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| format!("{PRIVKEY}: {e}"))?,
-    );
+    // Decoded by anvil, so the base64 and the DER are wiped too once the signer holds its
+    // own copy.
+    let key = PemKey::parse(&key_pem).map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let signer =
-        aws_lc_rs::sign::any_supported_type(&key).map_err(|e| format!("{PRIVKEY}: {e}"))?;
+        aws_lc_rs::sign::any_supported_type(&key.key()).map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let key = CertifiedKey::new(chain, signer);
     key.keys_match()
         .map_err(|e| format!("{PRIVKEY} does not match {FULLCHAIN}: {e}"))?;

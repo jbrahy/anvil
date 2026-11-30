@@ -754,6 +754,93 @@ fn a_kept_entry_covered_by_a_fresh_one_is_dropped() {
     ));
 }
 
+/// The value of the DER element at the start of `der` (tag, length, value), and the rest.
+fn der_element(der: &[u8]) -> (&[u8], &[u8]) {
+    let (len, at) = match der[1] {
+        n if n < 0x80 => (usize::from(n), 2),
+        n => {
+            let k = usize::from(n & 0x7f);
+            let len = der[2..2 + k]
+                .iter()
+                .fold(0, |acc, b| (acc << 8) | usize::from(*b));
+            (len, 2 + k)
+        }
+    };
+    (&der[at..at + len], &der[at + len..])
+}
+
+/// The privateKey of a PKCS#8 PrivateKeyInfo: PKCS#1 for RSA, SEC1 for EC.
+fn pkcs8_inner(pkcs8: &[u8]) -> Vec<u8> {
+    let (info, _) = der_element(pkcs8);
+    let (_, rest) = der_element(info); // version
+    let (_, rest) = der_element(rest); // algorithm
+    assert_eq!(rest[0], 0x04, "an OCTET STRING");
+    der_element(rest).0.to_vec()
+}
+
+fn pem_of(label: &str, der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+/// anvil decodes the key's PEM itself (so it can wipe every copy): a key in each of the
+/// three PEM forms certbot, openssl and anvil write loads and serves, and one whose armor
+/// is broken is refused with a reason that names no key content.
+#[test]
+fn each_private_key_label_loads() {
+    let t = tempfile::tempdir().unwrap();
+    let rsa = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+    let ec = KeyPair::generate().unwrap();
+    let pairs = [
+        ("pkcs8", &ec, pem_of("PRIVATE KEY", &ec.serialize_der())),
+        (
+            "pkcs1",
+            &rsa,
+            pem_of("RSA PRIVATE KEY", &pkcs8_inner(&rsa.serialize_der())),
+        ),
+        (
+            "sec1",
+            &ec,
+            pem_of("EC PRIVATE KEY", &pkcs8_inner(&ec.serialize_der())),
+        ),
+        (
+            "broken",
+            &ec,
+            ec.serialize_pem().replace("-----END PRIVATE KEY-----", ""),
+        ),
+    ];
+    for (dir, key, pem) in &pairs {
+        let mut params = CertificateParams::new(vec![format!("{dir}.example")]).unwrap();
+        params.subject_alt_names = vec![SanType::DnsName(
+            format!("{dir}.example").try_into().unwrap(),
+        )];
+        let cert = params.self_signed(*key).unwrap();
+        let d = t.path().join(dir);
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("fullchain.pem"), cert.pem()).unwrap();
+        std::fs::write(d.join("privkey.pem"), pem).unwrap();
+        set_mode(&d.join("privkey.pem"), 0o600);
+    }
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert_eq!(dirs, ["pkcs1", "pkcs8", "sec1"]);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].reason, "privkey.pem: the PEM armor is malformed");
+    let r = SniResolver::new(&store);
+    for d in ["pkcs1", "pkcs8", "sec1"] {
+        assert!(r.select(Some(&format!("{d}.example"))).is_some(), "{d}");
+    }
+}
+
 /// Runs `CertStore::load(dir)` on its own thread; panics when it has not returned in 10s.
 fn load_within(dir: &Path) -> Vec<anvil_tls::LoadError> {
     let (tx, rx) = std::sync::mpsc::channel();
