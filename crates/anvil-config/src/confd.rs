@@ -148,7 +148,9 @@ pub fn skipped_confd_warning_with(config_path: &Path, broad: &[PathBuf]) -> Opti
          site files, keep anvil.toml in its own directory (such as /etc/anvil/) with conf.d \
          beside it",
         confd.display(),
-        config_dir(config_path).display()
+        std::fs::canonicalize(config_dir(config_path))
+            .unwrap_or_else(|_| config_dir(config_path).to_path_buf())
+            .display()
     ))
 }
 
@@ -1261,6 +1263,21 @@ then = [{ deny = 404 }]
             std::os::unix::fs::symlink(dir.path().join("nowhere"), &confd).unwrap();
             assert_eq!(skipped_confd_with(&main, &broad), Some(confd));
         }
+    }
+
+    /// The warning names the config's directory resolved, not as spelled: a relative or
+    /// dotted path printed "directly in ., a broad directory".
+    #[test]
+    fn the_skipped_conf_d_warning_names_the_resolved_directory() {
+        let (dir, _main, _confd) = layout();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let resolved = fs::canonicalize(dir.path()).unwrap();
+        let dotted = dir.path().join("sub").join("..").join("anvil.toml");
+        let w = skipped_confd_warning_with(&dotted, &[resolved.clone()]).expect("a warning");
+        assert!(
+            w.contains(&format!("directly in {}, a broad", resolved.display())),
+            "{w}"
+        );
     }
 
     /// No warning when nothing is at `conf.d`, or when the config's directory is not broad.
