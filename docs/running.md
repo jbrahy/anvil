@@ -2182,6 +2182,8 @@ then = [{ handler = "docs" }]
 - Only a regular file or a directory is answered. A FIFO, socket or device in `root` is a
   404 that never falls back, and opening one never waits (a FIFO cannot hold a worker). A
   path that goes on beneath a regular file (`/a.txt/b`) is a 404 that never falls back.
+  A file or directory anvil cannot open (permission denied, `EACCES`) is a 404 that never
+  falls back, too.
 - A directory without a trailing `/` redirects (301) to add one; with one, its own
   `index.html` is served (opened the same way, so an `index.html` that is a link is a 404).
   A path that names nothing is answered by `fallback` when one is set, and the `fallback`

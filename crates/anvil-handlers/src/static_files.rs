@@ -51,20 +51,35 @@ pub struct StaticFilesConfig {
 
 impl StaticFilesConfig {
     pub fn from_schema(name: &str, s: &StaticFiles) -> Result<StaticFilesConfig, String> {
-        let root = std::fs::canonicalize(&s.root)
-            .map_err(|e| format!("[handlers.static_files.{name}] root {:?}: {e}", s.root))?;
-        if !root.is_dir() {
-            return Err(format!(
-                "[handlers.static_files.{name}] root {:?} is not a directory",
-                s.root
-            ));
-        }
+        // Opened once, following a root that is a link (resolved at load), then checked
+        // to be the very directory the resolved path names: the one the config check
+        // (no secret, broad or hidden directory) judged.
         let root_fd = rustix::fs::open(
-            &root,
+            &s.root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| format!("[handlers.static_files.{name}] root {:?}: {e}", s.root))?;
+        .map_err(|e| {
+            if e == rustix::io::Errno::NOTDIR {
+                format!(
+                    "[handlers.static_files.{name}] root {:?} is not a directory",
+                    s.root
+                )
+            } else {
+                format!("[handlers.static_files.{name}] root {:?}: {e}", s.root)
+            }
+        })?;
+        let root = std::fs::canonicalize(&s.root)
+            .map_err(|e| format!("[handlers.static_files.{name}] root {:?}: {e}", s.root))?;
+        let same = same_directory(&root_fd, &root)
+            .map_err(|e| format!("[handlers.static_files.{name}] root {:?}: {e}", s.root))?;
+        if !same {
+            return Err(format!(
+                "[handlers.static_files.{name}] root {:?} changed while it was opened; \
+                 try again",
+                s.root
+            ));
+        }
         if let Some(fb) = &s.fallback
             && (fb.is_empty() || fb.starts_with('/') || fb.contains('\0'))
         {
@@ -85,6 +100,13 @@ impl StaticFilesConfig {
             fallback: s.fallback.clone(),
         })
     }
+}
+
+/// Whether `held` is the directory `path` names now (same device and inode).
+fn same_directory(held: &OwnedFd, path: &Path) -> rustix::io::Result<bool> {
+    let held = rustix::fs::fstat(held)?;
+    let named = rustix::fs::stat(path)?;
+    Ok(held.st_dev == named.st_dev && held.st_ino == named.st_ino)
 }
 
 pub struct StaticFilesHandler {
@@ -955,5 +977,20 @@ mod tests {
                 Err(e) => panic!("{e:?}"),
             }
         }
+    }
+
+    /// Fix round 3: the root was resolved, then opened again by that path, so a swap in
+    /// between could open a directory other than the one the config check judged. The
+    /// handle is now compared with the resolved path, device and inode, and a mismatch is
+    /// refused.
+    #[test]
+    fn the_root_handle_must_be_the_resolved_root() {
+        let (a, b) = (tempdir(), tempdir());
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let held = rustix::fs::open(a.path(), flags, Mode::empty()).unwrap();
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert!(same_directory(&held, &real(a.path())).unwrap());
+        assert!(!same_directory(&held, &real(b.path())).unwrap());
+        assert!(same_directory(&held, &a.path().join("missing")).is_err());
     }
 }
