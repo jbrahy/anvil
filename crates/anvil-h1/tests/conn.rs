@@ -349,6 +349,47 @@ async fn trickled_head_reparses_only_on_line_breaks() {
     assert_eq!(conn.head_parse_attempts(), 6);
 }
 
+/// A head of at least `len` bytes, dense with line breaks: `A: 1` lines up to the size.
+fn many_line_head(len: usize) -> Vec<u8> {
+    let mut head = b"GET / HTTP/1.1\r\nHost: a.test\r\n".to_vec();
+    while head.len() + 2 < len {
+        head.extend_from_slice(b"A: 1\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// Regression (B13): every CR or LF that arrived made the end-of-head scan start over
+/// from the first byte, so a head trickled one byte per read cost quadratic work in its
+/// size. The scan must examine each byte a bounded number of times.
+#[tokio::test(start_paused = true)]
+async fn trickled_head_scan_work_is_linear() {
+    const LEN: usize = 64 * 1024;
+    let head = many_line_head(LEN);
+    let mut l = limits();
+    l.head.max_header_bytes = 2 * LEN;
+    l.head.max_headers = LEN;
+    // A one-byte pipe: every read sees exactly one new byte.
+    let (mut client, server) = duplex(1);
+    let mut conn = H1Conn::new(server, l);
+    let writer = async {
+        client.write_all(&head).await.unwrap();
+    };
+    let (parsed, ()) = tokio::join!(conn.next_request(), writer);
+    parsed.unwrap().unwrap();
+    let breaks = head.iter().filter(|b| matches!(b, b'\r' | b'\n')).count();
+    // Still one parse per read that brought a CR or LF.
+    assert_eq!(conn.head_parse_attempts(), breaks as u64);
+    // Each byte once, plus a few bytes of look-behind per parse.
+    let bound = (head.len() + 4 * breaks) as u64;
+    assert!(
+        conn.head_scan_bytes() <= bound,
+        "scanned {} bytes for a {}-byte head (bound {bound})",
+        conn.head_scan_bytes(),
+        head.len()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn long_head_without_line_breaks_still_gets_431() {
     let mut l = limits();

@@ -58,14 +58,19 @@ fn bad(reason: &'static str) -> HeadError {
     rej(StatusCode::BAD_REQUEST, reason)
 }
 
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+/// The end of the first CRLFCRLF that starts at or after `from`.
+fn find_head_end(buf: &[u8], from: usize) -> Option<usize> {
+    buf[from..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| from + i + 4)
 }
 
-/// Any LF without a preceding CR, or CR without a following LF. A CR that is
-/// the last byte received is not yet decidable and waits for more data.
-fn bad_line_ending(region: &[u8]) -> bool {
-    region.iter().enumerate().any(|(i, &b)| match b {
+/// Any LF without a preceding CR, or CR without a following LF, at index `from` or
+/// later (the bytes before `from` are still looked at to decide). A CR that is the last
+/// byte received is not yet decidable and waits for more data.
+fn bad_line_ending(region: &[u8], from: usize) -> bool {
+    region.iter().enumerate().skip(from).any(|(i, &b)| match b {
         b'\n' => i == 0 || region[i - 1] != b'\r',
         b'\r' => region.get(i + 1).is_some_and(|&n| n != b'\n'),
         _ => false,
@@ -95,26 +100,89 @@ pub fn request_line_version(buf: &[u8]) -> Option<Version> {
 /// Parses one request head from the start of `buf`. On success the `usize` is
 /// the number of bytes the head used.
 pub fn parse_head(buf: &[u8], limits: &HeadLimits) -> Result<(RequestHead, usize), HeadError> {
-    if buf.starts_with(b"\r\n") {
-        return Err(bad("blank line before request line"));
-    }
-    let end = find_head_end(buf);
-    if bad_line_ending(&buf[..end.unwrap_or(buf.len())]) {
-        return Err(bad("bare CR or LF"));
-    }
-    let too_large = || {
-        rej(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            "head too large",
-        )
-    };
-    let end = match end {
-        Some(e) if e > limits.max_header_bytes => return Err(too_large()),
-        Some(e) => e,
-        None if buf.len() >= limits.max_header_bytes => return Err(too_large()),
-        None => return Err(HeadError::Incomplete),
-    };
+    HeadScan::new().parse(buf, limits)
+}
 
+/// `parse_head` for a buffer that grows between calls, as a head arriving over several
+/// reads does. Each call looks for the end of the head (and for bare CR or LF) only in the
+/// bytes that are new since the last call, plus the three bytes before them, so feeding a
+/// head in any number of pieces costs work linear in its size. The full parse runs once,
+/// when the end of the head is found.
+///
+/// Every call must see the buffer of the previous call with bytes appended (nothing
+/// consumed or changed), and only `Incomplete` may have been returned so far. Under that
+/// rule each call returns exactly what `parse_head` returns for the same buffer. For a new
+/// head, use a new `HeadScan`.
+#[derive(Debug, Default)]
+pub struct HeadScan {
+    /// `buf[..scanned]` holds no CRLFCRLF and no bare CR or LF, except that its last byte
+    /// may be a CR whose next byte was not there yet.
+    scanned: usize,
+    /// Buffer bytes examined over all calls.
+    examined: u64,
+}
+
+impl HeadScan {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many buffer bytes the scans so far have examined. A test hook.
+    #[doc(hidden)]
+    pub fn examined(&self) -> u64 {
+        self.examined
+    }
+
+    /// See the type: the result of `parse_head(buf, limits)`.
+    pub fn parse(
+        &mut self,
+        buf: &[u8],
+        limits: &HeadLimits,
+    ) -> Result<(RequestHead, usize), HeadError> {
+        if buf.starts_with(b"\r\n") {
+            return Err(bad("blank line before request line"));
+        }
+        // A shorter buffer breaks the rule; scanning it all is still correct.
+        let scanned = if self.scanned <= buf.len() {
+            self.scanned
+        } else {
+            0
+        };
+        // A terminator not wholly in the scanned bytes starts at most three bytes back.
+        let find_from = scanned.saturating_sub(3);
+        // Only the scanned bytes' last one, a CR, can have been undecided.
+        let check_from = scanned.saturating_sub(1);
+        self.examined += (buf.len() - find_from) as u64;
+        let end = find_head_end(buf, find_from);
+        if bad_line_ending(&buf[..end.unwrap_or(buf.len())], check_from) {
+            return Err(bad("bare CR or LF"));
+        }
+        let too_large = || {
+            rej(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "head too large",
+            )
+        };
+        let end = match end {
+            Some(e) if e > limits.max_header_bytes => return Err(too_large()),
+            Some(e) => e,
+            None if buf.len() >= limits.max_header_bytes => return Err(too_large()),
+            None => {
+                self.scanned = buf.len();
+                return Err(HeadError::Incomplete);
+            }
+        };
+        parse_complete(buf, end, limits)
+    }
+}
+
+/// The full parse of a head that ends at `end` (just past its CRLFCRLF), already checked
+/// for bare CR or LF and for size.
+fn parse_complete(
+    buf: &[u8],
+    end: usize,
+    limits: &HeadLimits,
+) -> Result<(RequestHead, usize), HeadError> {
     let mut storage = vec![httparse::EMPTY_HEADER; limits.max_headers];
     let mut parsed = httparse::Request::new(&mut storage);
     match parsed.parse(&buf[..end]) {

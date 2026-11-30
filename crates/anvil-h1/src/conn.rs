@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::body::{BodySender, BoxError};
 use crate::chunked::{Chunk, ChunkedDecoder};
 use crate::head::{
-    BodyFraming, HeadError, HeadLimits, RequestHead, parse_head, request_line_version,
+    BodyFraming, HeadError, HeadLimits, HeadScan, RequestHead, request_line_version,
 };
 use crate::response::{
     LAST_CHUNK, ResponseFraming, encode_chunk, encode_head, encode_switching_head,
@@ -86,6 +86,8 @@ pub struct H1Conn<IO> {
     buf: BytesMut,
     limits: ConnLimits,
     parse_attempts: u64,
+    /// Buffer bytes the end-of-head scan has examined, over all parse attempts.
+    head_scan_bytes: u64,
     /// The client closed its write side: nothing more can arrive.
     peer_eof: bool,
     /// When set and true, every response head written says `Connection: close`.
@@ -101,6 +103,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
             buf: BytesMut::new(),
             limits,
             parse_attempts: 0,
+            head_scan_bytes: 0,
             peer_eof: false,
             closing: None,
             announced_close: false,
@@ -142,6 +145,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         self.parse_attempts
     }
 
+    /// How many buffer bytes the end-of-head scan has examined. Pins linear scan work for a
+    /// trickled head in tests.
+    #[doc(hidden)]
+    pub fn head_scan_bytes(&self) -> u64 {
+        self.head_scan_bytes
+    }
+
     /// The version in the request line of the head that `next_request` just failed on, when
     /// the line was complete (for logging the rejection).
     pub fn failed_head_version(&self) -> Option<http::Version> {
@@ -151,10 +161,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
     /// Waits up to `idle_timeout` for the first byte (`None` on clean EOF or idle timeout),
     /// then up to `header_timeout` for the whole head.
     ///
-    /// `parse_head` rescans the buffer, so it runs again only when the newly read bytes hold
-    /// a CR or LF, or the buffer reached `max_header_bytes` (so 431 still fires). A head
-    /// trickled one byte at a time therefore costs linear work.
+    /// The head is parsed again only when the newly read bytes hold a CR or LF, or the
+    /// buffer reached `max_header_bytes` (so 431 still fires). Each parse scans only the
+    /// bytes new since the last one (`HeadScan`), so a head trickled one byte at a time
+    /// costs work linear in its size.
     pub async fn next_request(&mut self) -> Result<Option<RequestHead>, ConnError> {
+        // Within this call the buffer only grows, as `HeadScan` needs.
+        let mut scan = HeadScan::new();
         let mut deadline = None;
         let mut should_parse = !self.buf.is_empty();
         if should_parse {
@@ -163,7 +176,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> H1Conn<IO> {
         loop {
             if should_parse {
                 self.parse_attempts += 1;
-                match parse_head(&self.buf, &self.limits.head) {
+                let examined = scan.examined();
+                let parsed = scan.parse(&self.buf, &self.limits.head);
+                self.head_scan_bytes += scan.examined() - examined;
+                match parsed {
                     Ok((head, used)) => {
                         self.buf.advance(used);
                         return Ok(Some(head));
