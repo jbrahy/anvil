@@ -166,6 +166,37 @@ proptest! {
     }
 
     #[test]
+    fn views_start_with_decoded(
+        s in prop_oneof![any::<String>(), "/[a-z.;=%3bB/]{0,24}"]
+    ) {
+        if let Ok(p) = NormalizedPath::parse(&s) {
+            prop_assert_eq!(p.views().next(), Some(p.decoded()));
+            prop_assert_eq!(p.views().nth(1), p.unparamed());
+        }
+    }
+
+    /// The stripped view equals the plain recipe: cut each segment of `decoded` at its
+    /// first `;`, join with `/`, then squeeze runs of `/` to one.
+    #[test]
+    fn unparamed_is_a_per_segment_strip(
+        s in prop_oneof![any::<String>(), "/[a-z.;=%3bB/]{0,24}"]
+    ) {
+        if let Ok(p) = NormalizedPath::parse(&s) {
+            let mut want = p
+                .decoded()
+                .split('/')
+                .map(|seg| seg.split(';').next().unwrap_or(seg))
+                .collect::<Vec<_>>()
+                .join("/");
+            while want.contains("//") {
+                want = want.replace("//", "/");
+            }
+            let got = p.unparamed().unwrap_or(p.decoded());
+            prop_assert_eq!(got, want.as_str());
+        }
+    }
+
+    #[test]
     fn host_parse_is_idempotent(
         s in prop_oneof![any::<String>(), "[a-zA-Z0-9._:\\[\\]-]{0,40}"]
     ) {

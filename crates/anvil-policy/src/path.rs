@@ -75,12 +75,13 @@ impl NormalizedPath {
         }
         // Matching sees runs of '/' as one, so `//admin` cannot slip past a
         // rule for `/admin`. The raw form, forwarded upstream, is unchanged.
-        let collapsed = collapse_slashes(decoded.split('/'));
+        let collapsed = collapse_slashes(decoded.split('/'), decoded.len());
         let unparamed = collapsed.contains(';').then(|| {
             collapse_slashes(
                 collapsed
                     .split('/')
                     .map(|seg| seg.split_once(';').map_or(seg, |(name, _)| name)),
+                collapsed.len(),
             )
         });
         Ok(NormalizedPath {
@@ -103,22 +104,24 @@ impl NormalizedPath {
     /// `decoded` with the `;` parameters of every segment removed and runs of `/`
     /// collapsed again, as Tomcat and Spring route it: `/a;x/b;y` is `/a/b`. `None`
     /// when `decoded` has no `;`. A `%3B` in the request counts as `;`, since it is
-    /// one in `decoded`; Tomcat would keep it in the segment name, so this view can
-    /// match where the backend would not, never the other way round.
+    /// one in `decoded`; Tomcat would keep it in the segment name, so such a request
+    /// can be refused as ambiguous where the backend would see no parameter.
     pub fn unparamed(&self) -> Option<&str> {
         self.unparamed.as_deref()
     }
 
-    /// Every view a path matcher tests: `decoded`, then `unparamed` when there is one.
-    /// A matcher holds when it holds for either view.
+    /// Every view of the path: `decoded`, then `unparamed` when there is one. The
+    /// policy evaluates a rule that reads the path on each and refuses the request
+    /// when the answers differ.
     pub fn views(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.decoded.as_str()).chain(self.unparamed.as_deref())
     }
 }
 
 /// Join segments with `/`, keeping one `/` where several meet.
-fn collapse_slashes<'a>(segments: impl Iterator<Item = &'a str>) -> String {
-    let mut out = String::new();
+/// `len` is the length of the text the segments came from, an upper bound on the result.
+fn collapse_slashes<'a>(segments: impl Iterator<Item = &'a str>, len: usize) -> String {
+    let mut out = String::with_capacity(len);
     for (i, seg) in segments.enumerate() {
         if i > 0 && !out.ends_with('/') {
             out.push('/');
