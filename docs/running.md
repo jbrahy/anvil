@@ -8,11 +8,13 @@ anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then d
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
 `fullchain.pem` and `privkey.pem` (key mode 0600), each a regular file (or a link to one)
 of at most 1 MiB; a FIFO or a device is refused, not read. At startup a directory that fails to
-load, such as a stray `.DS_Store`, is a warning on stderr and is skipped (its names get the
+load, such as one whose key group can read, is reported on stderr and skipped (its names get the
 default certificate); the `default_cert` failing to load stops startup. On a reload a
 directory that fails keeps the certificate loaded from it before, unless neither
 `fullchain.pem` nor `privkey.pem` is found in it (see [Reloading (SIGHUP)](#reloading-sighup)).
-To stop serving a certificate, remove its directory (or both files) and reload. On TLS the TLS
+An entry whose name starts with a dot (`.DS_Store`, `.git`) is never loaded. To stop serving a
+certificate, remove its directory (or both files), or rename it to a dot name
+(`b` to `.b.disabled`), and reload. On TLS the TLS
 handshake must finish within `header_timeout`, and every request's Host must be a name the
 connection's certificate covers (exact, or one label
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
@@ -951,7 +953,10 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   `/etc/letsencrypt/live` does not drop every certificate at the next reload.
 - **Stray entries are warnings.** A file in `cert_dir` (a README) or an entry whose name
   starts with a dot (`.DS_Store`) is not a certificate: it is logged at warn level and
-  listed as `warning: ...`, as at startup.
+  listed as `warning: ...`, as at startup. A directory whose name starts with a dot is
+  skipped without being read, whatever it holds, so renaming a certificate directory to a
+  dot name (`b` to `.b.disabled`) and reloading disables it: the old name is gone, so its
+  certificate is dropped. Renaming it back and reloading serves it again.
 - **The default certificate has no fallback.** The `default_cert` failing to load (broken,
   or holding neither file) fails the whole reload, whether or not it loaded before; the
   running config and every certificate stay. Only a reload of the same `cert_dir` (or

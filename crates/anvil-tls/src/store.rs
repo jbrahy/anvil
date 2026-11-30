@@ -17,7 +17,8 @@ const MAX_FILE: u64 = 1 << 20;
 /// One certificate directory that could not be loaded. `kept`: the certificate loaded from
 /// it before (by `CertStore::load_keeping`) stays in the store in its place. `stray`: the
 /// entry is not a certificate directory at all (a file such as a README, or a name that
-/// starts with a dot such as `.DS_Store`), worth a warning rather than an error.
+/// starts with a dot such as `.DS_Store`, which is never loaded), worth a warning rather
+/// than an error.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "certificate directory {}: {reason}{}",
@@ -60,7 +61,8 @@ pub struct CertStore {
 }
 
 impl CertStore {
-    /// Load every subdirectory of `dir`. A directory that fails is skipped and
+    /// Load every subdirectory of `dir` whose name does not start with a dot (a dot name
+    /// is reported as stray and never loaded). A directory that fails is skipped and
     /// reported in the returned list; the configured `default` failing (or being
     /// absent) is fatal. Entries are ordered by directory name.
     pub fn load(
@@ -130,6 +132,20 @@ fn load_listed(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if name.starts_with('.') {
+            // `.DS_Store`, `.git`, or a directory renamed to a dot name to disable it.
+            let reason = "the name starts with a dot; skipped".to_string();
+            if default == Some(name.as_str()) {
+                default_failure = Some(reason.clone());
+            }
+            errors.push(LoadError {
+                dir: path,
+                reason,
+                kept: false,
+                stray: true,
+            });
+            continue;
+        }
         let loaded = load_dir(&path, &name, &mut |_| {});
         match loaded {
             Ok(e) => entries.push(Arc::new(e)),
@@ -145,8 +161,7 @@ fn load_listed(
                 if let Some(e) = kept {
                     entries.push(e.clone());
                 }
-                let stray =
-                    name.starts_with('.') || std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
+                let stray = std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
                 errors.push(LoadError {
                     dir: path,
                     reason,

@@ -639,18 +639,24 @@ fn a_certificate_directory_that_cannot_be_read_keeps_its_certificate() {
 }
 
 /// Regression caught: a stray file in the certificate directory (`.DS_Store`, a README)
-/// reported like a broken certificate, which a reload logs at error level every time.
-/// An entry that is not a directory, or whose name starts with a dot, is marked stray (a
-/// warning); a directory that holds no certificate is not.
+/// reported like a broken certificate, which a reload logs at error level every time; and
+/// a directory whose name starts with a dot, called stray, is loaded and served all the
+/// same (`.b.disabled/` serves b.example). An entry that is not a directory, or whose name
+/// starts with a dot, is marked stray (a warning), and a dot name is never loaded; a
+/// directory that holds no certificate is not stray.
 #[test]
 fn a_stray_entry_is_marked_stray() {
     let t = tempfile::tempdir().unwrap();
     write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), ".b.disabled", &["b.example"]);
     std::fs::write(t.path().join(".DS_Store"), "x").unwrap();
     std::fs::write(t.path().join("README"), "x").unwrap();
     std::fs::create_dir(t.path().join(".git")).unwrap();
     std::fs::create_dir(t.path().join("empty")).unwrap();
-    let (_, errs) = CertStore::load(t.path(), None).unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    let dirs: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(dirs, ["a"]);
+    assert!(SniResolver::new(&store).select(Some("b.example")).is_none());
     let stray: Vec<(String, bool)> = errs
         .iter()
         .map(|e| {
@@ -664,11 +670,34 @@ fn a_stray_entry_is_marked_stray() {
         stray,
         [
             (".DS_Store".to_string(), true),
+            (".b.disabled".to_string(), true),
             (".git".to_string(), true),
             ("README".to_string(), true),
             ("empty".to_string(), false),
         ]
     );
+}
+
+/// Renaming a certificate directory to a dot name and reloading stops serving it: the
+/// old name is gone, so its entry is dropped, and the dot name is skipped as stray.
+#[test]
+fn renaming_a_directory_to_a_dot_name_disables_it() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    std::fs::rename(t.path().join("b"), t.path().join(".b.disabled")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), None, first.entries()).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert_eq!(dirs, ["a"]);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].dir.ends_with(".b.disabled") && errs[0].stray && !errs[0].kept);
+    // A default certificate under a dot name is refused like a missing one.
+    assert!(matches!(
+        CertStore::load(t.path(), Some(".b.disabled")),
+        Err(StoreError::Default { .. })
+    ));
 }
 
 /// Runs `CertStore::load(dir)` on its own thread; panics when it has not returned in 10s.
