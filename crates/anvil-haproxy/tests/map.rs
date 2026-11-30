@@ -333,7 +333,11 @@ fn path_approximation_names_the_parameter_refusal() {
         u.reason
     );
     assert!(u.reason.contains("refuses with 400"), "{}", u.reason);
-    assert!(u.reason.contains("refuses an encoded \";\" (%3B)"), "{}", u.reason);
+    assert!(
+        u.reason.contains("refuses an encoded \";\" (%3B)"),
+        "{}",
+        u.reason
+    );
     assert!(u.reason.contains("\";\" parameters"), "{}", u.reason);
 }
 

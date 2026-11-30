@@ -652,11 +652,7 @@ fn path_matchers_read_one_view_per_evaluation() {
     let exact = compile(r#"path = "/actuator/env""#, &d).unwrap();
     let regex = compile(r#"path = { regex = "^/manager/html$" }"#, &d).unwrap();
     let not = compile(r#"not = { path = { prefix = "/manager/" } }"#, &d).unwrap();
-    for p in [
-        "/manager;x/html",
-        "/manager;/html",
-        "/manager;x;y/html",
-    ] {
+    for p in ["/manager;x/html", "/manager;/html", "/manager;x;y/html"] {
         let r = Req::new("GET", p);
         let u = r.path.unparamed().unwrap();
         assert_eq!(u, "/manager/html", "{p}");

@@ -202,7 +202,10 @@ async fn encoded_semicolon_in_the_path_is_refused_not_in_the_query() {
         .iter()
         .map(|l| format!("{} {}", l["status"], l["term"].as_str().unwrap()))
         .collect();
-    assert_eq!(terms, ["400 bad_request", "400 bad_request", "403 ok", "200 ok"]);
+    assert_eq!(
+        terms,
+        ["400 bad_request", "400 bad_request", "403 ok", "200 ok"]
+    );
 }
 
 /// A `;` parameter that changes a rule's answer is refused with 400 and the log says why;

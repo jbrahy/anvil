@@ -120,12 +120,7 @@ fn path_edge_cases() {
 
 #[test]
 fn semicolon_dot_segments_rejected() {
-    for p in [
-        "/a/..;/b",
-        "/a/.;/b",
-        "/a/..;x=1/b",
-        "/..;",
-    ] {
+    for p in ["/a/..;/b", "/a/.;/b", "/a/..;x=1/b", "/..;"] {
         assert_eq!(NormalizedPath::parse(p), Err(PathError::DotSegment), "{p}");
     }
     for p in ["/a/.%3b/b", "/a/..%3B/b"] {
