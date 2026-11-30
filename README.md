@@ -210,9 +210,9 @@ A selected site then evaluates its own ordered rules. If no listener rule select
 | Matcher | TOML form and behavior |
 |---|---|
 | Host | `host = "www.example.com"`, `host = "@host_list"`, `host = { suffix = "example.com" }`, or `host = { map = "host_map" }`. Hosts are lowercased, trailing dots and ports removed. A leading-dot suffix matches subdomains only. |
-| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed; when it holds a `;`, the path with each segment's `;` parameters removed is also tested, as Tomcat and Spring route it (see [Path and header matching](docs/running.md#path-and-header-matching)). |
+| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed. When it holds a `;`, a rule with a path matcher is also evaluated on the path with each segment's `;` parameters removed, as Tomcat and Spring route it, and the request gets 400 if the two answers differ: `/x;jsessionid=1` under exact `/x` is refused, while `/app/x;jsessionid=1` under prefix `/app/` is not (see [Paths with `;` parameters](docs/running.md#paths-with--parameters)). |
 | Method | `method = "GET"` or `method = ["GET", "HEAD"]`. Methods must be uppercase. |
-| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Values are tested as bytes, so one that is not UTF-8 still matches. Contains tests ignore ASCII case; exact and regex tests are case-sensitive. `present = false` tests absence. |
+| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Every value is tested, including one with bytes that are not UTF-8: tests compare bytes, and a regex also tries such a value with each invalid byte read as U+FFFD (see [Header values](docs/running.md#header-values)). Contains tests ignore ASCII case; exact and regex tests are case-sensitive. `present = false` tests absence. |
 | Query | `query = { param = "preview", present = true }` or `query = { param = "mode", exact = "full" }`. Names and values are form-decoded once; every repeated value is tested. |
 | Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
 | Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
@@ -314,7 +314,7 @@ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https:
 
 - `set_header` replaces all existing values. `always = false` is the default.
 - `del_header` removes all values.
-- `replace_header` applies a regular-expression replacement to every value of the named header.
+- `replace_header` applies a regular-expression replacement to every value of the named header. A value with any byte outside visible ASCII is kept unchanged, with a warning.
 - On proxied responses and [handler](docs/running.md#handlers-and-click_redirect) answers, all operations apply.
 - On local redirects, responses, denials, and Anvil-generated errors after policy evaluation, only `set_header` operations with `always = true` apply. Errors rejected before policy evaluation have no configured response operations.
 
@@ -481,8 +481,8 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Allowed methods are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, and `PATCH`; other methods receive 501.
 - Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
 - The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
-- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. Path matchers also test the path with `;` segment parameters removed, so `/manager;x/html` cannot slip past a rule for `/manager/`. The original path and query are forwarded upstream.
-- Header matchers test values as bytes, so a byte that is not UTF-8 cannot hide a value from a rule.
+- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. When the path holds `;` segment parameters, a rule that reads the path is evaluated on it with and without them, and a request on which the two disagree gets 400, so `/manager/html;.css` cannot slip past a rule for `/manager/` that excepts `.css`. The original path and query are forwarded upstream.
+- Header matchers test values as bytes, and a regex also reads an invalid byte as U+FFFD, so a byte that is not UTF-8 cannot hide a value from a rule.
 - Hop-by-hop headers and fields named by `Connection` are stripped in both directions, except for an [HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) such as WebSocket. Upstream informational responses are rejected, except the 101 that answers such an upgrade. HTTP trailers are not forwarded.
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
 - Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
@@ -520,7 +520,7 @@ Example:
 | `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, or `handler_timeout`.
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 

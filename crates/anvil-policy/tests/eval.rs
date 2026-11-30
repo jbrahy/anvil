@@ -864,6 +864,28 @@ then = [{{ site = "sms" }}]
     );
 }
 
+/// The remedy running.md gives for an exact path that takes a session id: a regex that
+/// allows the parameter holds on both views, so the request is routed, not refused.
+#[test]
+fn a_regex_that_allows_the_parameter_agrees() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ path = {{ regex = "^/login(;[^/]*)?$" }} }}
+then = [{{ site = "x402" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in ["/login", "/login;jsessionid=1"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, proxy("x402", "x_up"), "{path}");
+        assert!(!d.ambiguous_path, "{path}");
+    }
+}
+
 #[test]
 fn site_routing_with_path_params() {
     let src = r#"
