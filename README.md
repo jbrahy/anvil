@@ -254,7 +254,13 @@ Header values, redirect locations, and `set_var` values support these placeholde
 
 Use `{{` and `}}` for literal braces. Templates expand exactly once and are never parsed again, and they cannot construct an upstream address. Response regex replacements are separate and use capture syntax such as `${1}`.
 
-A redirect location never starts with a run of slashes a client made. When the rendered location begins with two or more `/` or `\` characters (in any mix, with any spaces or tabs among them) and a placeholder value supplied any of them, that run collapses to a single `/`. For example, `location = "{path}/"` with the request path `//evil.example/x` redirects to `/evil.example/x/`, not to the host `evil.example`. A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written. Other text is not checked: a location that starts with `{query}` sends the client wherever the query says, so do not write one. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is validated.
+A redirect location, and a `Location` or `Content-Location` set by a response `set_header`, never lets slashes a client made start an authority (a host):
+
+- When the rendered value begins with two or more `/` or `\` characters (in any mix, with any spaces or tabs among them) and a placeholder value supplied any of them, that run collapses to a single `/`. For example, `location = "{path}/"` with the request path `//evil.example/x` gives `/evil.example/x/`, not the host `evil.example`.
+- After a literal scheme such as `https:`, a run of one or more slashes that a placeholder helped make is replaced, scheme included, by a single `/`: `https:{path}` with `//evil.example/x` gives `/evil.example/x`. (A browser on a page of another scheme reads even `https:/evil.example/x` as the host `evil.example`.)
+- A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written.
+
+`{query}` may appear in these values only after a literal `?` (`"/new?{query}"`, `"{path}?{query}"`); anywhere else it could set the scheme or host (`https://other.example{query}` with the query `@evil.example/`), so `validate` refuses it. A response `Refresh` header may not hold placeholders at all, since browsers parse its `url=` part loosely. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is validated.
 
 ## Maps, lists, and host-based site selection
 
@@ -345,9 +351,13 @@ then = [{ set_real_ip = "cloudflare" }]
 Before proxying (HTTP/1, HTTP/2 and WebSocket or other upgrades alike), Anvil removes these client-supplied headers:
 
 - Forwarding: `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`.
-- Path overrides (honored by IIS, Symfony, Spring and others): `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`, `X-Forwarded-Uri`.
-- Scheme and server overrides: `X-Forwarded-Server`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`, `X-Forwarded-Protocol`, `Front-End-Https`, `X-Url-Scheme`, `X-Host`.
-- Client address overrides: `X-Cluster-Client-IP`, `Fastly-Client-IP`, `Client-IP`, `X-Originating-IP`, `X-Forwarded`, `Forwarded-For`.
+- Path overrides (honored by IIS, Symfony, Spring, Envoy and others): `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`, `X-Forwarded-Uri`, `X-Forwarded-Path`, `X-Original-URI`, `X-Envoy-Original-Path`.
+- Method overrides: `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`. Otherwise the upstream could act on a method that no `method` matcher saw.
+- Scheme, host and server overrides: `X-Forwarded-Server`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`, `X-Forwarded-Protocol`, `X-Scheme`, `Front-End-Https`, `X-Url-Scheme`, `X-Host`, `X-Original-Host`.
+- Client address overrides: `X-Cluster-Client-IP`, `Fastly-Client-IP`, `Client-IP`, `X-Originating-IP`, `X-Forwarded`, `Forwarded-For`, `Proxy-Client-IP`, `WL-Proxy-Client-IP`, `X-Original-Forwarded-For`.
+- Client certificate claims (Anvil does not verify client certificates): `X-SSL-Client-Cert`, `X-Client-Cert`, `X-Forwarded-Client-Cert`, `X-Forwarded-Tls-Client-Cert`.
+
+An application that relies on clients sending one of these (for example an HTML form that tunnels `DELETE` through `X-HTTP-Method-Override`) stops getting it. Either change the client to send the real method, or match the request in a rule and set the header there, so the decision is made where Anvil's rules can see it.
 
 It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward, so a rule can deliberately send any of these headers; the upstream then sees the rule's value, never the client's. For example, a backend mounted under `/app` that reads `X-Forwarded-Prefix`, or one behind Fastly that reads `Fastly-Client-IP`:
 
