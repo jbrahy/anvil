@@ -1,6 +1,6 @@
 //! Frontends and the frontend side of `listen`: binds, rules and backend choice.
 
-use super::cond::{Conditions, State, acls};
+use super::cond::{Condition, Conditions, State, acls};
 use super::files::{CopiedKind, data_lines, plain_host, unique};
 use super::rules::{Kind, RuleList};
 use super::section::{Line, Setting, setting};
@@ -78,6 +78,13 @@ impl<'a> Mapper<'a> {
             }
             match bind(line.args()) {
                 Ok((addresses, tls, certificates)) => {
+                    if tls && !line.args().iter().any(|a| a == "alpn") {
+                        self.report.note(
+                            line.d.line,
+                            "anvil offers HTTP/2 and HTTP/1.1 by ALPN; HAProxy before 2.8 \
+                             offers no ALPN without `alpn`",
+                        );
+                    }
                     for a in addresses {
                         if self.bound.insert(a) {
                             out[usize::from(tls)].push(a.to_string());
@@ -133,7 +140,7 @@ impl<'a> Mapper<'a> {
                     i + 1 == switches.len(),
                     line,
                     &front.state,
-                    &condition.matcher,
+                    &condition,
                     &mut front.rules,
                     &mut targets,
                 )
@@ -141,13 +148,14 @@ impl<'a> Mapper<'a> {
                 self.site_for(target, proxy.name).map(|()| {
                     targets.insert(target.to_string());
                     let site = one("site", string(target));
-                    if let Err(by) = front.rules.push(
+                    match front.rules.push(
                         line.d.line,
                         condition.matcher.clone(),
                         site,
                         Kind::Terminal,
                     ) {
-                        self.unreachable(line, by);
+                        Ok(()) => self.approximations(line, &condition, false),
+                        Err(by) => self.unreachable(line, by),
                     }
                 })
             };
@@ -276,7 +284,7 @@ impl<'a> Mapper<'a> {
         last: bool,
         line: &Line<'a>,
         state: &State,
-        matcher: &Table,
+        condition: &Condition,
         rules: &mut RuleList,
         targets: &mut BTreeSet<String>,
     ) -> Result<(), String> {
@@ -343,24 +351,31 @@ impl<'a> Mapper<'a> {
             );
         }
         for why in omitted {
-            self.report
-                .reject(line, format!("{why}; its host goes to the default backend"));
+            self.report.approximate(
+                line,
+                true,
+                &format!("{why}; its host goes to the default backend"),
+            );
         }
         targets.extend(entries.values().cloned());
         let name = self.files.add(source, CopiedKind::Map, &order);
         let from_map = table([("from_map", string(name))]);
         let site = one("site", Value::Table(from_map));
+        let matcher = &condition.matcher;
         if let Err(by) = rules.push(line.d.line, matcher.clone(), site, Kind::FromMap) {
             self.unreachable(line, by);
+            return Ok(());
         }
+        self.approximations(line, condition, false);
         if let Some(f) = fallback {
             targets.insert(f.to_string());
             let site = one("site", string(f));
             // Shadowed only if the map rule was.
             let _ = rules.push(line.d.line, matcher.clone(), site, Kind::Terminal);
         }
-        self.report.note(
-            line.d.line,
+        self.report.approximate(
+            line,
+            true,
             "the map is looked up with the Host without its port or trailing dot, which \
              HAProxy keeps",
         );

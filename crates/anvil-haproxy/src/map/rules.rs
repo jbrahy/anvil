@@ -1,7 +1,7 @@
 //! `http-request` and `http-response` lines.
 
 use super::Mapper;
-use super::cond::{Condition, Conditions, State, Track, acls, scoped};
+use super::cond::{Approximation, Condition, Conditions, State, Track, acls, scoped};
 use super::section::{Line, Setting, setting};
 use super::values::{PROXY_OWNED, duration, header_name, int, literal, millis, one, string, table};
 use toml::{Table, Value};
@@ -87,7 +87,10 @@ struct Action {
     effect: Effect,
     /// Lines the action reads besides its own.
     reads: Vec<usize>,
-    note: Option<&'static str>,
+    /// A `deny` or `tarpit`, and with which status.
+    refuses: Option<u16>,
+    /// How the action itself differs, in a way that lets more requests through.
+    approximation: Option<&'static str>,
 }
 
 enum Effect {
@@ -104,7 +107,8 @@ impl Action {
             kind,
             effect: Effect::None,
             reads: Vec::new(),
-            note: None,
+            refuses: None,
+            approximation: None,
         }
     }
 }
@@ -186,7 +190,7 @@ impl<'a> Mapper<'a> {
                 .action(section, lines, action_words, state)
                 .and_then(|a| Ok((a, condition?)));
             match result {
-                Ok((mut action, condition)) => {
+                Ok((action, condition)) => {
                     if let Effect::Track(slot, table) = &action.effect {
                         let track = Track {
                             table: table.clone(),
@@ -194,7 +198,6 @@ impl<'a> Mapper<'a> {
                         };
                         state.tracks.insert(*slot, track);
                     }
-                    let note = action.note.take();
                     match list.push(
                         line.d.line,
                         condition.matcher.clone(),
@@ -205,11 +208,24 @@ impl<'a> Mapper<'a> {
                             if let Effect::Header(name) = action.effect {
                                 state.taint.headers.insert(name);
                             }
-                            if let Some(n) = note {
-                                self.report.note(line.d.line, n);
-                            }
                             for used in action.reads {
                                 self.report.translated.insert(used);
+                            }
+                            self.approximations(line, &condition, action.refuses.is_some());
+                            if let Some(how) = action.approximation {
+                                self.report.approximate(line, true, how);
+                            }
+                            state.rated |= condition
+                                .approximations
+                                .iter()
+                                .any(|(a, _)| *a == Approximation::Rate);
+                            if state.rated && action.refuses == Some(429) {
+                                self.report.approximate(
+                                    line,
+                                    false,
+                                    "anvil adds Retry-After to a 429 answered after a rate \
+                                     match, HAProxy does not",
+                                );
                             }
                         }
                         Err(by) => self.unreachable(line, by),
@@ -239,8 +255,23 @@ impl<'a> Mapper<'a> {
         for used in &condition.used {
             self.report.translated.insert(*used);
         }
-        for (at, note) in &condition.notes {
-            self.report.note(*at, *note);
+    }
+
+    /// Report how an emitted rule's condition differs. `refuses`: the rule denies or
+    /// tarpits, so matching more requests than HAProxy only refuses more.
+    pub(crate) fn approximations(&mut self, line: &Line, condition: &Condition, refuses: bool) {
+        let mut how = Vec::new();
+        let mut security = false;
+        for (approximation, negated) in &condition.approximations {
+            security |= !refuses
+                || *approximation == Approximation::Rate
+                || approximation.holds_less(*negated);
+            if !how.contains(&approximation.how()) {
+                how.push(approximation.how());
+            }
+        }
+        if !how.is_empty() {
+            self.report.approximate(line, security, &how.join("; "));
         }
     }
 
@@ -275,7 +306,9 @@ impl<'a> Mapper<'a> {
                 let s = status(args, 403)
                     .filter(|s| (200..=599).contains(s))
                     .ok_or("anvil's deny takes a status from 200 to 599 and nothing else")?;
-                Ok(Action::new(one("deny", int(s.into())), Kind::Terminal))
+                let mut action = Action::new(one("deny", int(s.into())), Kind::Terminal);
+                action.refuses = Some(s);
+                Ok(action)
             }
             ("tarpit", _) => {
                 let s = status(args, 500)
@@ -286,7 +319,11 @@ impl<'a> Mapper<'a> {
                 let mut action = Action::new(one("tarpit", Value::Table(tarpit)), Kind::Terminal);
                 // `timeout connect` has a second meaning, which is not translated.
                 action.reads.extend(from);
-                action.note = Some("anvil holds at most max_tarpit (1024) tarpitted requests");
+                action.refuses = Some(s);
+                action.approximation = Some(
+                    "anvil holds at most [global.limits] max_tarpit (1024) tarpitted requests \
+                     and answers further ones at once",
+                );
                 Ok(action)
             }
             ("redirect", _) => redirect(args),

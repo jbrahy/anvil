@@ -1,6 +1,6 @@
 //! Stick tables, servers, health checks and the sites backends become.
 
-use super::cond::{State, TableInfo};
+use super::cond::{Approximation, State, TableInfo};
 use super::rules::RuleList;
 use super::section::{Line, Setting, setting};
 use super::values::{duration, int, millis, number, string, strings, table};
@@ -66,23 +66,23 @@ impl<'a> Mapper<'a> {
                     self.stick.insert(name.to_string(), Value::Table(value));
                     self.tables.insert(name.to_string(), info);
                     self.report.done(&line);
+                    self.report
+                        .approximate(&line, true, Approximation::Rate.how());
                     if left_out {
-                        self.report.reject(
+                        self.report.approximate(
                             &line,
+                            true,
                             "the table is emitted without the counters anvil does not keep",
                         );
                     }
                     let v4_only = line.args().windows(2).any(|w| w == ["type", "ip"]);
                     if v4_only && ipv6 {
-                        self.report.reject(
+                        self.report.approximate(
                             &line,
-                            "HAProxy does not count IPv6 clients in a type ip table, anvil does, \
-                             and the config binds IPv6: they would be limited where they were not",
-                        );
-                    } else if v4_only {
-                        self.report.note(
-                            line.d.line,
-                            "a type ip table does not count IPv6 clients in HAProxy; anvil does",
+                            true,
+                            "HAProxy does not count IPv6 clients in a type ip table, anvil \
+                             does, and the config binds IPv6: they are limited where they \
+                             were not",
                         );
                     }
                 }
@@ -165,7 +165,7 @@ impl<'a> Mapper<'a> {
                 Ok((server, hostname)) => {
                     self.report.done(line);
                     if hostname {
-                        self.report.reject(line, HOSTNAME);
+                        self.report.approximate(line, true, HOSTNAME);
                     }
                     out.push(server);
                 }
@@ -187,9 +187,10 @@ impl<'a> Mapper<'a> {
             if l.args() == ["roundrobin"] {
                 self.report.done(&l);
             } else {
-                self.report.reject(
+                self.report.approximate(
                     &l,
-                    "anvil only balances round-robin, which the upstream will use instead",
+                    true,
+                    "anvil only balances round-robin, which the upstream uses instead",
                 );
             }
         }
@@ -290,13 +291,17 @@ impl<'a> Mapper<'a> {
         if let Some(host) = &probe.host {
             health.insert("host".to_string(), string(host));
         }
+        let mut how = "anvil bounds a whole check by just under inter, sends its own \
+                       User-Agent and Connection headers, and also marks a server down after \
+                       3 failed connects"
+            .to_string();
         if !probe.http11 || probe.host.is_none() {
-            self.report.reject(
-                &option,
-                "HAProxy probes with HTTP/1.0 or without Host here; anvil probes with \
-                 HTTP/1.1 and a Host (the server address unless set)",
+            how.push_str(
+                "; HAProxy probes with HTTP/1.0 or without Host here, anvil with HTTP/1.1 \
+                 and a Host (the server address unless set)",
             );
         }
+        self.report.approximate(&option, true, &how);
         Some(health)
     }
 }

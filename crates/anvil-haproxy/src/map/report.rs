@@ -27,6 +27,15 @@ pub struct Unsupported {
 impl Unsupported {
     /// The line concerns blocking, authentication, rate limits, client addresses or TLS
     /// verification, and the output does not do what it did.
+    /// The line is in the output, but anvil does not behave exactly as HAProxy does.
+    pub fn is_approximate(&self) -> bool {
+        let reason = self
+            .reason
+            .strip_prefix("SECURITY: ")
+            .unwrap_or(&self.reason);
+        reason.starts_with("APPROXIMATE: ")
+    }
+
     pub fn is_security(&self) -> bool {
         self.reason.starts_with("SECURITY: ")
     }
@@ -91,9 +100,24 @@ impl Report {
             || self.notes.iter().any(|n| n.line == line)
     }
 
-    /// A line that matters to security whatever its words are.
-    pub fn reject_security(&mut self, line: &Line, reason: &str) {
-        self.reject(line, format!("SECURITY: {reason}"));
+    /// `line` is emitted, but anvil behaves differently, as `how` says. `security` when
+    /// anvil could block or limit less than HAProxy, when it decides routing or what is
+    /// counted, or when the direction is unclear.
+    pub fn approximate(&mut self, line: &Line, security: bool, how: &str) {
+        let prefix = if security { "SECURITY: " } else { "" };
+        let reason = format!("{prefix}APPROXIMATE: {how}");
+        let d = line.d;
+        if self.seen.insert((d.line, reason.clone())) {
+            let userlist = line.section.is_userlist();
+            self.push(
+                line.section.label(),
+                userlist,
+                &d.name,
+                &d.args,
+                d.line,
+                reason,
+            );
+        }
     }
 
     pub fn reject(&mut self, line: &Line, reason: impl Into<String>) {
@@ -140,11 +164,22 @@ impl Report {
             "http-response" => reason.push_str("; responses are not changed as it would"),
             _ => {}
         }
-        if !reason.starts_with("SECURITY: ")
-            && (userlist || is_security(directive, args.iter().chain(also)))
-        {
+        if userlist || is_security(directive, args.iter().chain(also)) {
             reason.insert_str(0, "SECURITY: ");
         }
+        self.push(section, userlist, directive, args, line, reason);
+    }
+
+    /// The only place an entry is made, so nothing skips redaction.
+    fn push(
+        &mut self,
+        section: String,
+        userlist: bool,
+        directive: &str,
+        args: &[String],
+        line: usize,
+        reason: String,
+    ) {
         self.unsupported.push(Unsupported {
             section,
             directive: directive.to_string(),
@@ -156,7 +191,28 @@ impl Report {
     }
 }
 
+/// `http-request` actions that only concern logging and scheduling.
+const HARMLESS: [&str; 7] = [
+    "capture",
+    "set-log-level",
+    "set-nice",
+    "set-mark",
+    "set-tos",
+    "set-priority-class",
+    "set-priority-offset",
+];
+
 fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -> bool {
+    let mut args = args.peekable();
+    // Any other rule left out may be what blocks, hides or answers a request.
+    match directive {
+        "redirect" | "block" => return true,
+        "http-request" => {
+            let verb = args.peek().map_or("", |v| v.as_str());
+            return !HARMLESS.contains(&verb.split('(').next().unwrap_or(verb));
+        }
+        _ => {}
+    }
     const PARTS: [&str; 18] = [
         "deny",
         "reject",

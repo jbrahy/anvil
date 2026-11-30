@@ -91,11 +91,20 @@ impl MapResult {
         self.unsupported.iter().filter(|u| u.is_security()).count()
     }
 
+    /// How many entries are `APPROXIMATE:`: emitted, but not exactly as HAProxy behaves.
+    pub fn approximate_count(&self) -> usize {
+        self.unsupported
+            .iter()
+            .filter(|u| u.is_approximate())
+            .count()
+    }
+
     /// The text of `unsupported.txt`: redacted, one escaped line per entry.
     pub fn report_text(&self) -> String {
         let mut out = format!(
-            "{MARKER}# {} not translated, {} of them SECURITY\n",
+            "{MARKER}# {} not translated exactly: {} APPROXIMATE, {} SECURITY\n",
             self.unsupported.len(),
+            self.approximate_count(),
             self.security_count()
         );
         for u in &self.unsupported {
@@ -205,12 +214,14 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
             seen.taint
                 .slots
                 .extend(front.state().tracks.keys().copied());
+            seen.rated |= front.state().rated;
             fronts.push(front);
         }
     }
     for p in proxies.iter().filter(|p| p.problem.is_none() && p.serves()) {
         let before = State {
             taint: seen.taint.clone(),
+            rated: seen.rated,
             ..State::default()
         };
         if let Some(site) = m.backend(p, before) {
@@ -254,6 +265,11 @@ impl<'a> Mapper<'a> {
                     let limits = table([("max_connections", int(n))]);
                     out.insert("limits".to_string(), Value::Table(limits));
                     self.report.done(&l);
+                    self.report.approximate(
+                        &l,
+                        false,
+                        "over the limit anvil closes new connections, HAProxy queues them",
+                    );
                 }
                 _ => self
                     .report
@@ -266,8 +282,9 @@ impl<'a> Mapper<'a> {
         {
             out.insert("user".to_string(), string(l.arg(0)));
             self.report.done(&l);
-            self.report.reject_security(
+            self.report.approximate(
                 &l,
+                true,
                 "[global] user is written but anvil does not apply it: an anvil started as \
                  root stays root, so start it as that user",
             );
@@ -414,7 +431,8 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// An ACL no directive of its section names does nothing, here or in HAProxy.
+    /// An ACL nothing translated: either nothing names it (no effect, here or in
+    /// HAProxy), or every rule that does was left out.
     fn unread_acls(&mut self, proxies: &[Proxy]) {
         for p in proxies.iter().filter(|p| p.problem.is_none()) {
             for l in p.lines.iter().filter(|l| l.name() == "acl" && !l.inherited) {
@@ -425,7 +443,13 @@ impl<'a> Mapper<'a> {
                 });
                 let emitted = self.report.translated.contains(&p.section.line)
                     || self.sites.contains_key(p.name);
-                if !read && emitted && l.bad.is_none() {
+                if !emitted || l.bad.is_some() || self.report.is_accounted(l.d.line) {
+                    continue;
+                }
+                if read {
+                    self.report
+                        .reject(l, "the rules that read this ACL were not translated");
+                } else {
                     self.report
                         .note(l.d.line, "the ACL is declared but nothing reads it");
                 }
@@ -543,16 +567,14 @@ impl<'a> Mapper<'a> {
 
         let mut text = MARKER.to_string();
         if !report.unsupported.is_empty() {
-            let security = report
-                .unsupported
-                .iter()
-                .filter(|u| u.is_security())
-                .count();
+            let all = &report.unsupported;
+            let security = all.iter().filter(|u| u.is_security()).count();
+            let approximate = all.iter().filter(|u| u.is_approximate()).count();
             let _ = writeln!(
                 text,
-                "# INCOMPLETE: {} items were not translated ({security} SECURITY); see \
-                 unsupported.txt",
-                report.unsupported.len()
+                "# INCOMPLETE: {} items were not translated exactly ({approximate} \
+                 APPROXIMATE, {security} SECURITY); see unsupported.txt",
+                all.len()
             );
         }
         text.push_str("# Differences from HAProxy that remain:\n");

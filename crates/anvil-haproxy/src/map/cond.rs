@@ -2,7 +2,7 @@
 //! HAProxy's ACLs see what earlier rules changed, so each criterion also checks that
 //! nothing before it touched what it reads.
 
-use super::files::{CopiedKind, Files, cidr, plain_host};
+use super::files::{CopiedKind, Files, plain_host, source_nets};
 use super::report::Report;
 use super::section::Line;
 use super::values::{header_name, int, one, string, strings, table};
@@ -10,12 +10,54 @@ use anvil_policy::NormalizedPath;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
 
-pub(crate) const PATH_NOTE: &str = "path matchers read the percent-decoded path with repeated \
-     slashes merged, HAProxy the path as received: encoded spellings also match in anvil (and \
-     are excluded by a negated match)";
-pub(crate) const HOST_NOTE: &str = "host matchers ignore a port and a trailing dot in the Host \
-     header, which HAProxy compares too";
-const BYTES_NOTE: &str = "a header value that is not UTF-8 never matches in anvil";
+/// How a matcher differs from the criterion it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approximation {
+    Path,
+    Host,
+    HeaderBytes,
+    HeaderPresence,
+    Rate,
+}
+
+impl Approximation {
+    pub fn how(self) -> &'static str {
+        match self {
+            Approximation::Path => {
+                "path matchers read the percent-decoded path with repeated slashes merged, \
+                 HAProxy the path as received, so anvil also matches encoded spellings"
+            }
+            Approximation::Host => {
+                "host matchers ignore a port and a trailing dot in the Host header, so anvil \
+                 also matches those"
+            }
+            Approximation::HeaderBytes => {
+                "a header value that is not UTF-8 never matches in anvil, HAProxy compares \
+                 its bytes"
+            }
+            Approximation::HeaderPresence => {
+                "whether HAProxy counts an empty header as found is not verified; anvil does"
+            }
+            Approximation::Rate => {
+                "anvil's rate window is aligned on the clock and rounds down, and a full \
+                 table evicts its least recently used entry, so a limit can trip at another \
+                 request than in HAProxy"
+            }
+        }
+    }
+
+    /// Whether anvil's condition can hold for fewer requests than HAProxy's, given
+    /// whether the matcher sits under an odd number of negations.
+    pub fn holds_less(self, negated: bool) -> bool {
+        match self {
+            // anvil matches more.
+            Approximation::Path | Approximation::Host => negated,
+            // anvil matches less.
+            Approximation::HeaderBytes => !negated,
+            Approximation::HeaderPresence | Approximation::Rate => true,
+        }
+    }
+}
 
 /// ACL names HAProxy predefines.
 const PREDEFINED: [&str; 20] = [
@@ -146,6 +188,8 @@ pub(crate) struct Track {
 pub(crate) struct State {
     pub taint: Taint,
     pub tracks: BTreeMap<u8, Track>,
+    /// An emitted rule has a `rate` matcher: anvil then puts Retry-After on a later 429.
+    pub rated: bool,
 }
 
 /// A translated stick table, as far as `rate` criteria care.
@@ -169,8 +213,8 @@ pub(crate) struct Condition {
     pub matcher: Table,
     /// The ACL lines it reads.
     pub used: Vec<usize>,
-    /// Approximations it depends on, by line.
-    pub notes: Vec<(usize, &'static str)>,
+    /// The approximations it depends on, each with whether it is negated.
+    pub approximations: Vec<(Approximation, bool)>,
 }
 
 pub(crate) struct Conditions<'a, 'b> {
@@ -214,7 +258,7 @@ impl Conditions<'_, '_> {
         let mut out = Condition {
             matcher: Table::new(),
             used: Vec::new(),
-            notes: Vec::new(),
+            approximations: Vec::new(),
         };
         let Some((keyword, words)) = words.split_first() else {
             return Ok(out);
@@ -242,7 +286,12 @@ impl Conditions<'_, '_> {
                 return Err("anonymous { } ACLs are not translated; name the ACL".to_string());
             }
             // Every term is looked at, so each untranslatable ACL is reported.
-            match self.named(name, &mut out) {
+            let first = out.approximations.len();
+            let found = self.named(name, &mut out);
+            for (_, under) in &mut out.approximations[first..] {
+                *under = negated ^ (keyword == "unless");
+            }
+            match found {
                 Ok(m) => {
                     let m = if negated { negate(m) } else { m };
                     if let Some(group) = groups.last_mut() {
@@ -287,10 +336,10 @@ impl Conditions<'_, '_> {
         let mut failure = None;
         for line in lines {
             match self.line(line) {
-                Ok((mut matchers, note)) => {
+                Ok((mut matchers, approximation)) => {
                     alternatives.append(&mut matchers);
                     out.used.push(line.d.line);
-                    out.notes.extend(note.map(|n| (line.d.line, n)));
+                    out.approximations.extend(approximation.map(|a| (a, false)));
                 }
                 Err(why) => {
                     self.report.reject(line, why.clone());
@@ -308,7 +357,7 @@ impl Conditions<'_, '_> {
     }
 
     /// The alternatives of one `acl <name> <criterion> [flags] [values]` line.
-    fn line(&mut self, line: &Line) -> Result<(Vec<Table>, Option<&'static str>), String> {
+    fn line(&mut self, line: &Line) -> Matched {
         if let Some(why) = line.bad {
             return Err(why.to_string());
         }
@@ -412,7 +461,7 @@ impl Conditions<'_, '_> {
                 one("path", string(v))
             });
         }
-        Ok((out, Some(PATH_NOTE)))
+        Ok((out, Some(Approximation::Path)))
     }
 
     fn method(&mut self, acl: &Acl) -> Matched {
@@ -440,8 +489,8 @@ impl Conditions<'_, '_> {
         }
         let mut inline = Vec::new();
         for v in acl.values {
-            let net = cidr(v).ok_or("a source value is not an address or CIDR")?;
-            inline.push(net.to_string());
+            let nets = source_nets(v).ok_or("a source value is not an address or CIDR")?;
+            inline.extend(nets);
         }
         let mut out = Vec::new();
         for f in &acl.files {
@@ -515,7 +564,7 @@ impl Conditions<'_, '_> {
                 }
                 out.push(one("host", string(v.to_ascii_lowercase())));
             }
-            return non_empty(out).map(|out| (out, Some(HOST_NOTE)));
+            return non_empty(out).map(|out| (out, Some(Approximation::Host)));
         }
         if !acl.files.is_empty() {
             return Err("anvil has no list matcher for this header".to_string());
@@ -529,7 +578,8 @@ impl Conditions<'_, '_> {
         let tidy = |v: &String| !v.is_empty() && v.trim() == v && !v.starts_with('@');
         match kind {
             "found" if full && acl.values.is_empty() => {
-                Ok((vec![header("present", Value::Boolean(true))], None))
+                let present = header("present", Value::Boolean(true));
+                Ok((vec![present], Some(Approximation::HeaderPresence)))
             }
             "sub" => {
                 // `hdr` splits values at commas: a needle without one is found in a
@@ -548,7 +598,7 @@ impl Conditions<'_, '_> {
                     [one_needle] => header("contains", string(one_needle)),
                     _ => header("contains_any", strings(needles)),
                 };
-                Ok((vec![test], Some(BYTES_NOTE)))
+                Ok((vec![test], Some(Approximation::HeaderBytes)))
             }
             "str" if full => {
                 if acl.fold || acl.values.is_empty() || !acl.values.iter().all(tidy) {
@@ -598,11 +648,12 @@ impl Conditions<'_, '_> {
             ("counter", string("http_req_rate")),
             ("above", int(above)),
         ]);
-        Ok((vec![one("rate", Value::Table(rate))], None))
+        let rate = one("rate", Value::Table(rate));
+        Ok((vec![rate], Some(Approximation::Rate)))
     }
 }
 
-type Matched = Result<(Vec<Table>, Option<&'static str>), String>;
+type Matched = Result<(Vec<Table>, Option<Approximation>), String>;
 
 struct Acl<'a> {
     base: &'a str,

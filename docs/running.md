@@ -582,20 +582,28 @@ cutover.**
 
 | Exit | Meaning |
 |---|---|
-| 0 | Every directive was translated or noted. |
-| 1 | The output was written, but something was not translated: read `unsupported.txt`. |
+| 0 | Every directive was translated exactly, or noted. |
+| 1 | The output was written, but something was left out or is only approximate: read `unsupported.txt`. |
 | 2 | No usable output: unreadable input, a parse error, an unwritable directory, or no listener could be translated (then only `unsupported.txt` is written). |
 
 `--dry-run` makes the same checks, prints the same report and writes nothing.
 
-**When something is not translated, the new config behaves differently.** A rule that is left out
-does not deny, redirect, limit or route anything, so its requests fall through to later rules and
-the default backend. Entries marked `SECURITY:` concern blocking, authentication, rate limits,
-client addresses or TLS verification. A condition with one untranslatable part drops the whole
-rule. anvil has no `allow`: after an `http-request allow` (or `auth`, `return`, or an unknown
-action) that is left out, no later `http-request` rule of that section is translated, so a `deny`
-behind it is missing until you rewrite the pair. When any item is untranslated, `anvil.toml` says
-`INCOMPLETE` at the top.
+**An entry in `unsupported.txt` means the new config behaves differently.** Two kinds:
+
+- **Left out.** The rule or setting is not in the output. A rule that is left out does not deny,
+  redirect, limit or route anything, so its requests fall through to later rules and the default
+  backend. A condition with one untranslatable part drops the whole rule. anvil has no `allow`:
+  after an `http-request allow` (or `auth`, `return`, or an unknown action) that is left out, no
+  later `http-request` rule of that section is translated, so a `deny` behind it is missing until
+  you rewrite the pair.
+- **`APPROXIMATE:`.** The line is in the output, and anvil behaves differently in the way the
+  entry says.
+
+Entries starting `SECURITY:` need attention first: something that could block, hide, limit or
+check a client is left out, or an approximation lets anvil refuse less than HAProxy, decides
+routing or counting, or has an unclear direction. Any dropped `http-request` rule is marked unless
+it only concerns logging or scheduling. When there is any entry, `anvil.toml` says `INCOMPLETE`
+at the top, and the summary counts the approximate and security entries.
 
 What is translated (anything else is listed):
 
@@ -622,14 +630,28 @@ Nothing at or after a line continued with a trailing backslash is translated, an
 anything inside `.if` blocks, after an `.include` in the same section, or holding an environment
 variable.
 
-Differences that remain even at exit 0 are printed as notes and repeated at the top of
-`anvil.toml`. The ones to check first:
+The approximations are:
 
-- `path` matchers read the percent-decoded path with repeated slashes merged; HAProxy reads it as
-  received. `host` matchers ignore a port and trailing dot. In both cases anvil matches more
-  spellings, and a negated match correspondingly fewer.
-- anvil's own defaults apply: forwarding headers, allowed methods, body and header limits,
-  upstream timeouts, empty bodies on generated answers (see the rest of this document).
+| Mapping | How anvil differs |
+|---|---|
+| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match (fewer under negation) |
+| `hdr(host) -i`, and a backend looked up by Host in a map | ignores a port and trailing dot in Host |
+| header substring (`-m sub`) | a value that is not UTF-8 never matches |
+| `-m found` | whether HAProxy counts an empty header is not verified |
+| `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
+| a `429` after a rate match | anvil adds `Retry-After` |
+| `tarpit` | at most `max_tarpit` (1024) requests are held |
+| health checks | the timeout covers the whole check, just under `inter`; failed connects also mark a server down |
+| hostname servers, other `balance` | resolved per connection; round-robin |
+| `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
+
+`src` patterns are exact: for each IPv4 pattern the output also lists the `2002:` and `::` IPv6
+forms HAProxy matches, and an IPv6 pattern covering the IPv4-mapped range also lists `0.0.0.0/0`.
+
+Differences that come from anvil itself, whatever the config says, are printed as notes at every
+run and repeated at the top of `anvil.toml`: its own forwarding headers, allowed methods, body and
+header limits, upstream timeouts, empty bodies on generated answers, and ALPN on TLS binds (see the
+rest of this document). They do not change the exit code.
 
 TLS listeners read `anvil-store/certs`, relative to the directory anvil is started in. Fill it with
 `anvil import certbot <letsencrypt dir> --store anvil-store` (see above). The converter reads and

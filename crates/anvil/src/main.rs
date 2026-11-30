@@ -97,8 +97,9 @@ enum ImportFrom {
         dry_run: bool,
     },
     /// Convert an haproxy.cfg, and the map and list files beside it, into an anvil
-    /// config. Exits 0 when everything was translated, 1 when something was not (see
-    /// unsupported.txt; the output is still written), 2 when there is no usable output.
+    /// config. Exits 0 when everything was translated exactly, 1 when something was not or
+    /// only approximately (see unsupported.txt; the output is still written), 2 when there
+    /// is no usable output.
     Haproxy {
         /// The haproxy.cfg. It and the files it names are only read.
         config: PathBuf,
@@ -339,7 +340,7 @@ fn read_haproxy(config: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Whether everything was translated; `Err` when there is no usable output.
+/// Whether everything was translated exactly; `Err` when there is no usable output.
 fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, String> {
     let shown = config.display();
     let text = read_haproxy(config).map_err(|e| format!("{shown} cannot be read: {e}"))?;
@@ -354,7 +355,10 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
     for line in result.note_lines() {
         let _ = writeln!(stdout, "note: {line}");
     }
-    let _ = write!(stdout, "{}", result.report_text());
+    // The first line marks the file as the converter's; it says nothing here.
+    for line in result.report_text().lines().skip(1) {
+        let _ = writeln!(stdout, "{line}");
+    }
     let report_only = |why: &str| match anvil_haproxy::write_report(&result, out, dry_run) {
         Ok(_) if dry_run => why.to_string(),
         Ok(_) => format!(
@@ -392,14 +396,15 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
     };
     let _ = writeln!(
         stdout,
-        "{prefix}{} not translated, {} of them SECURITY",
+        "{prefix}{} not translated exactly: {} APPROXIMATE, {} SECURITY",
         result.unsupported.len(),
+        result.approximate_count(),
         result.security_count()
     );
     Ok(result.unsupported.is_empty())
 }
 
-/// The `certificates:` line,and with `-v` every name and its challenges or reason.
+/// The `certificates:` line, and with `-v` every name and its challenges or reason.
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
     let names: usize = plan.certs.iter().map(|c| c.names.len()).sum();

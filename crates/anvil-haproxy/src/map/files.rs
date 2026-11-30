@@ -5,7 +5,7 @@ use super::report::MARKER;
 use anvil_policy::Host;
 use ipnet::IpNet;
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// Largest map or list file read.
@@ -97,21 +97,17 @@ impl Files {
         let (source, text) = self.read(written)?;
         let mut entries = Vec::new();
         for (line, entry) in data_lines(&text) {
-            let ok = !entry.contains(char::is_whitespace)
-                && match kind {
-                    CopiedKind::CidrList => cidr(entry).is_some(),
-                    _ => plain_host(entry),
-                };
-            if !ok {
-                return Err(format!(
-                    "list file line {line} is not one {} anvil can hold",
-                    match kind {
-                        CopiedKind::CidrList => "address or CIDR",
-                        _ => "host name without port",
-                    }
-                ));
+            match kind {
+                CopiedKind::CidrList => entries.extend(source_nets(entry).ok_or_else(|| {
+                    format!("list file line {line} is not one address or CIDR anvil can hold")
+                })?),
+                _ if plain_host(entry) => entries.push(entry.to_string()),
+                _ => {
+                    return Err(format!(
+                        "list file line {line} is not one host name without port anvil can hold"
+                    ));
+                }
             }
-            entries.push(entry.to_string());
         }
         Ok(self.add(source, kind, &entries))
     }
@@ -188,11 +184,41 @@ pub(crate) fn data_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
 }
 
-/// An address or CIDR, as a network.
-pub(crate) fn cidr(text: &str) -> Option<IpNet> {
-    text.parse::<IpNet>()
+/// The CIDRs that make anvil match the clients HAProxy matches with the pattern
+/// `text` (configuration manual 7.1.6, "Matching IPv4 and IPv6 addresses"). anvil
+/// compares an IPv4-mapped client (`::ffff:a.b.c.d`) as IPv4, so:
+///
+/// - an IPv4 pattern also matches IPv6 clients written `2002:<v4>::` or `::<v4>`;
+/// - an IPv6 pattern covering all of `::ffff:0:0/96` also matches every IPv4 client.
+pub(crate) fn source_nets(text: &str) -> Option<Vec<String>> {
+    let net = text
+        .parse::<IpNet>()
         .ok()
-        .or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from))
+        .or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from))?;
+    match net {
+        IpNet::V4(v4) => {
+            let [a, b, c, d] = v4.network().octets().map(u16::from);
+            let (high, low) = (a << 8 | b, c << 8 | d);
+            let six_to_four = Ipv6Addr::new(0x2002, high, low, 0, 0, 0, 0, 0);
+            let compatible = Ipv6Addr::new(0, 0, 0, 0, 0, 0, high, low);
+            Some(vec![
+                v4.to_string(),
+                format!("{six_to_four}/{}", 16 + v4.prefix_len()),
+                format!("{compatible}/{}", 96 + v4.prefix_len()),
+            ])
+        }
+        // Without its host bits: anvil refuses a mapped address with a shorter prefix.
+        IpNet::V6(v6) => {
+            let v6 = v6.trunc();
+            let mut out = vec![v6.to_string()];
+            let mapped = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
+            // anvil itself reads a mapped network (prefix 96 or longer) as IPv4.
+            if v6.prefix_len() < 96 && v6.contains(&mapped) {
+                out.push("0.0.0.0/0".to_string());
+            }
+            Some(out)
+        }
+    }
 }
 
 /// A host name anvil compares as written, but for letter case: no port, no trailing dot.

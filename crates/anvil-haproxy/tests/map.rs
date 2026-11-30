@@ -74,15 +74,55 @@ fn rules_text(r: &MapResult) -> String {
     format!("{:?}", listeners.chain(sites).collect::<Vec<_>>())
 }
 
+/// Nothing is missing from the output; what is only approximate is allowed.
+fn nothing_lost(r: &MapResult) {
+    let lost: Vec<_> = r
+        .unsupported
+        .iter()
+        .filter(|u| !u.is_approximate())
+        .collect();
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// The one approximation entry of the line holding `needle`.
+fn approximate(r: &MapResult, text: &str, needle: &str) -> Unsupported {
+    let line = line_of(text, needle);
+    let found: Vec<_> = at(r, line)
+        .into_iter()
+        .filter(|u| u.is_approximate())
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "line {line} ({needle:?}) in\n{text}\n{:#?}",
+        r.unsupported
+    );
+    found[0].clone()
+}
+
 fn rule_count(r: &MapResult) -> usize {
     r.config.listeners[0].rules.len()
 }
 
 fn decide(p: &Policy, method: &str, host: &str, path: &str, ip: &str) -> Outcome {
+    decide_with(p, method, host, path, ip, &[])
+}
+
+fn decide_with(
+    p: &Policy,
+    method: &str,
+    host: &str,
+    path: &str,
+    ip: &str,
+    fields: &[(&'static str, &'static str)],
+) -> Outcome {
     let method: http::Method = method.parse().unwrap();
     let host = Host::parse(host).unwrap();
     let path = NormalizedPath::parse(path).unwrap();
-    let headers = http::HeaderMap::new();
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in fields {
+        headers.append(*name, http::HeaderValue::from_static(value));
+    }
     let facts = RequestFacts {
         method: &method,
         host: &host,
@@ -104,9 +144,6 @@ fn frontend_acl_use_backend_round_trips() {
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     let expected = table(
         r#"
-        [global.limits]
-        max_connections = 2000
-
         [lists.internal]
         file = "internal.lst"
         kind = "cidr"
@@ -132,7 +169,7 @@ fn frontend_acl_use_backend_round_trips() {
         response = [{ del_header = "server" }]
 
         [[listeners.rules]]
-        match = { all = [{ path = { prefix = "/api" } }, { not = { src_ip = "@internal" } }] }
+        match = { all = [{ header = { name = "x-api", exact = "yes" } }, { not = { src_ip = "@internal" } }] }
         then = [{ deny = 403 }]
 
         [[listeners.rules]]
@@ -140,11 +177,11 @@ fn frontend_acl_use_backend_round_trips() {
         then = [{ set_header = { name = "x-edge", value = "yes" } }]
 
         [[listeners.rules]]
-        match = { any = [{ all = [{ host = "example.test" }, { path = { prefix = "/api" } }] }, { method = "POST" }] }
+        match = { any = [{ all = [{ header = { name = "x-canary", exact = "on" } }, { header = { name = "x-api", exact = "yes" } }] }, { method = "POST" }] }
         then = [{ site = "api" }]
 
         [[listeners.rules]]
-        match = { not = { host = "example.test" } }
+        match = { not = { header = { name = "x-canary", exact = "on" } } }
         then = [{ site = "static" }]
         "#,
     );
@@ -160,30 +197,365 @@ fn frontend_acl_use_backend_round_trips() {
         upstream: s.to_string(),
     };
     let outside = "198.51.100.1";
-    assert_eq!(
-        decide(&p, "GET", "example.test", "/", outside),
-        proxy("app")
-    );
-    assert_eq!(
-        decide(&p, "GET", "example.test", "/api/x", "192.0.2.7"),
-        proxy("api")
-    );
-    assert_eq!(
-        decide(&p, "GET", "other.test", "/", outside),
-        proxy("static")
-    );
+    let go = |ip, fields: &[(&'static str, &'static str)]| {
+        decide_with(&p, "GET", "example.test", "/", ip, fields)
+    };
+    let canary = ("x-canary", "on");
+    let api = ("x-api", "yes");
+    assert_eq!(go(outside, &[canary]), proxy("app"));
+    assert_eq!(go("192.0.2.7", &[canary, api]), proxy("api"));
+    assert_eq!(go(outside, &[]), proxy("static"));
     assert!(matches!(
-        decide(&p, "GET", "example.test", "/api", outside),
+        go(outside, &[api]),
         Outcome::Deny { status } if status == 403
     ));
-    // The path and host approximations are disclosed.
+}
+
+/// Regression: a mapping anvil only approximates exits 0, or a deny that anvil applies to
+/// fewer requests (or a routing choice) goes unmarked.
+#[test]
+fn approximate_mappings_are_emitted_and_reported() {
+    // (ACL, rule, differs how, SECURITY)
+    for (acl, rule, how, security) in [
+        // anvil matches more: stricter in a deny, looser under negation.
+        (
+            "hdr(host) -i a.test",
+            "http-request deny if a",
+            "port",
+            false,
+        ),
+        (
+            "hdr(host) -i a.test",
+            "http-request deny unless a",
+            "port",
+            true,
+        ),
+        (
+            "hdr(host) -i a.test",
+            "http-request deny if !a",
+            "port",
+            true,
+        ),
+        (
+            "hdr(host) -i a.test",
+            "http-request deny unless !a",
+            "port",
+            false,
+        ),
+        (
+            "hdr(host) -i a.test",
+            "http-request tarpit if !a",
+            "port",
+            true,
+        ),
+        ("path /a", "http-request deny if a", "decoded", false),
+        ("path_beg /a", "http-request deny unless a", "decoded", true),
+        // anvil matches less: the other way round.
+        (
+            "hdr_sub(user-agent) -i sqlmap",
+            "http-request deny if a",
+            "UTF-8",
+            true,
+        ),
+        (
+            "req.fhdr(x) -i -m sub a b",
+            "http-request deny if a",
+            "UTF-8",
+            true,
+        ),
+        (
+            "hdr(x) -i -m sub a",
+            "http-request deny unless a",
+            "UTF-8",
+            false,
+        ),
+        // Presence of an empty header is not verified either way.
+        (
+            "req.fhdr(x) -m found",
+            "http-request deny if a",
+            "empty",
+            true,
+        ),
+        // Anything that routes, rewrites or redirects.
+        ("path /a", "use_backend other if a", "decoded", true),
+        (
+            "hdr(host) -i a.test",
+            "http-request redirect location /x if a",
+            "port",
+            true,
+        ),
+        (
+            "path /a",
+            "http-request set-header x-b 1 if a",
+            "decoded",
+            true,
+        ),
+        (
+            "path /a",
+            "http-request set-var(txn.b) str(1) if a",
+            "decoded",
+            true,
+        ),
+    ] {
+        let delay = if rule.contains("tarpit") {
+            " timeout tarpit 2s\n"
+        } else {
+            ""
+        };
+        let text = front(&format!("{delay} acl a {acl}\n {rule}"));
+        let r = run(&text);
+        nothing_lost(&r);
+        assert_eq!(rule_count(&r), 1, "{acl} {rule}: {}", r.toml);
+        let line = line_of(&text, rule);
+        let entries: Vec<_> = at(&r, line)
+            .into_iter()
+            .filter(|u| u.reason.contains(how))
+            .collect();
+        assert_eq!(entries.len(), 1, "{acl} {rule}: {:#?}", r.unsupported);
+        let reason = &entries[0].reason;
+        let prefix = if security {
+            "SECURITY: APPROXIMATE: "
+        } else {
+            "APPROXIMATE: "
+        };
+        assert!(reason.starts_with(prefix), "{acl} {rule}: {reason}");
+        assert!(!reason.contains("fall through"), "{reason}");
+        assert!(r.approximate_count() >= 1);
+        assert!(r.report_text().contains("APPROXIMATE"));
+        assert!(r.toml.contains("INCOMPLETE"), "{}", r.toml);
+        compiled(&r);
+    }
+    // An approximate rule that can never run is not emitted, so says nothing.
+    let text = front(" acl a path /a\n http-request deny\n http-request deny if a");
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+}
+
+/// Regression: a setting anvil only approximates is written without saying so.
+#[test]
+fn approximate_settings_are_reported() {
+    let (text, r) = fixture("stick.cfg");
+    nothing_lost(&r);
+    for needle in [
+        "stick-table",
+        "deny deny_status 429",
+        "tarpit if blocked",
+        "tarpit if very_fast",
+    ] {
+        assert!(
+            at(&r, line_of(&text, needle))
+                .iter()
+                .any(|u| u.reason.starts_with("SECURITY: APPROXIMATE: ")),
+            "{needle}: {:#?}",
+            r.unsupported
+        );
+    }
+    // The rate itself, and the header anvil adds to a rate-limited 429.
+    let deny = at(&r, line_of(&text, "deny deny_status 429"));
     assert!(
-        r.notes.iter().any(|n| n.text.contains("decoded")),
-        "{:?}",
-        r.notes
+        deny.iter().any(|u| u.reason.contains("window")),
+        "{deny:#?}"
     );
-    assert!(r.toml.contains("decoded"), "{}", r.toml);
-    assert!(r.notes.iter().any(|n| n.text.contains("port")));
+    assert!(
+        deny.iter()
+            .any(|u| u.reason.starts_with("APPROXIMATE: ") && u.reason.contains("Retry-After")),
+        "{deny:#?}"
+    );
+    // No Retry-After without a rate match, or with another status.
+    let blocked = at(&r, line_of(&text, "tarpit if blocked"));
+    assert!(!blocked.iter().any(|u| u.reason.contains("Retry-After")));
+    let r = run(&front(" http-request deny deny_status 429"));
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    // A 429 behind an earlier rate rule, also in the backend, gains it too.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:1\n \
+                stick-table type ip size 9 expire 1m store http_req_rate(1s)\n \
+                http-request track-sc0 src\n acl r sc0_http_req_rate gt 1\n \
+                http-request set-header x-r 1 if r\n default_backend app\nbackend app\n \
+                http-request deny deny_status 429\n server a 127.0.0.1:2\n";
+    let r = run(text);
+    let late = at(&r, line_of(text, "http-request deny"));
+    assert!(
+        late.iter().any(|u| u.reason.contains("Retry-After")),
+        "{late:#?}"
+    );
+
+    let text = format!("global\n maxconn 10\n{}", front(""));
+    let u = approximate(&run(&text), &text, "maxconn");
+    assert!(u.reason.starts_with("APPROXIMATE: "), "{}", u.reason);
+    for (body, needle) in [
+        (
+            "\nbackend x\n balance source\n server a 127.0.0.1:2",
+            "balance",
+        ),
+        ("\nbackend x\n server h backend.example.test:80", "server h"),
+        (
+            "\nbackend x\n option httpchk GET / HTTP/1.1 a.test\n server a 127.0.0.1:2 check",
+            "option httpchk",
+        ),
+        (
+            " stick-table type ip size 9 expire 1m store http_req_rate(1s),conn_rate(1s)",
+            "stick-table",
+        ),
+    ] {
+        let text = front(body);
+        let r = run(&text);
+        assert!(
+            at(&r, line_of(&text, needle))
+                .iter()
+                .any(|u| u.reason.starts_with("SECURITY: APPROXIMATE: ")),
+            "{needle}: {:#?}",
+            r.unsupported
+        );
+        compiled(&r);
+    }
+    let (text, r) = fixture("maps.cfg");
+    nothing_lost(&r);
+    let u = approximate(&r, &text, "use_backend");
+    assert!(
+        u.reason.starts_with("SECURITY: APPROXIMATE: "),
+        "{}",
+        u.reason
+    );
+}
+
+/// Regression: an IPv6 client carrying an IPv4 address HAProxy matches passes anvil.
+#[test]
+fn source_patterns_cover_the_address_families_haproxy_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("n.lst"), "192.0.2.0/24\n").unwrap();
+    // (pattern, matched, not matched)
+    let cases: [(&str, &[&str], &[&str]); 7] = [
+        (
+            "192.0.2.1",
+            &[
+                "192.0.2.1",
+                "::ffff:192.0.2.1",
+                "2002:c000:201::7",
+                "::192.0.2.1",
+            ],
+            &[
+                "192.0.2.2",
+                "2002:c000:202::",
+                "::192.0.2.2",
+                "2001:db8::c000:201",
+                "::1:c000:201",
+            ],
+        ),
+        (
+            "192.0.2.77/24",
+            &["192.0.2.9", "2002:c000:2ff:1::", "::192.0.2.200"],
+            &["192.0.3.1", "2002:c000:300::", "::192.0.3.1"],
+        ),
+        (
+            "0.0.0.0/0",
+            &["203.0.113.1", "2002::1", "::1", "::203.0.113.1"],
+            &["2001:db8::1", "::1:0:1", "2003::"],
+        ),
+        ("::/0", &["203.0.113.1", "2001:db8::1", "::1"], &[]),
+        (
+            "::ffff:0:0/96",
+            &["203.0.113.1"],
+            &["2001:db8::1", "::203.0.113.1"],
+        ),
+        (
+            "::ffff:192.0.2.1/80",
+            &["203.0.113.1", "::1"],
+            &["2001:db8::1", "::1:0:0:1"],
+        ),
+        (
+            "2001:db8::/32",
+            &["2001:db8::5"],
+            &["203.0.113.1", "2001:db9::"],
+        ),
+    ];
+    for (pattern, yes, no) in cases {
+        for source in [
+            pattern.to_string(),
+            // The same through a list file.
+            "-f p.lst".to_string(),
+        ] {
+            std::fs::write(dir.path().join("p.lst"), format!("{pattern}\n")).unwrap();
+            let text = front(&format!(" acl a src {source}\n http-request deny if a"));
+            let r = run_in(dir.path(), &text);
+            assert!(r.unsupported.is_empty(), "{pattern}: {:#?}", r.unsupported);
+            let p = compiled(&r);
+            for (ips, denied) in [(yes, true), (no, false)] {
+                for ip in ips {
+                    let got = decide(&p, "GET", "a.test", "/", ip);
+                    assert_eq!(
+                        matches!(got, Outcome::Deny { .. }),
+                        denied,
+                        "{source} {pattern} {ip}: {}",
+                        r.toml
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Regression: dropping an `http-request` rule that blocks or hides something is not
+/// marked.
+#[test]
+fn a_dropped_http_request_rule_is_security_unless_harmless() {
+    for rule in [
+        "return status 403",
+        "return status 503 content-type text/plain string no",
+        "redirect scheme https",
+        "redirect prefix https://a.test",
+        "del-header x-forwarded-user",
+        "set-header x-a %[src]",
+        "replace-path /a /b",
+        "lua.check",
+        "wait-for-body time 1s",
+        "cache-use c",
+        "set-var(txn.a) src",
+    ] {
+        // A condition that cannot be translated drops even a rule anvil has.
+        let text = front(&format!(" acl q req.ssl_sni x\n http-request {rule} if q"));
+        let r = run(&text);
+        assert!(reported(&r, &text, "http-request").is_security(), "{rule}");
+    }
+    for rule in [
+        "capture req.hdr(host) len 10",
+        "set-log-level silent",
+        "set-nice 1",
+    ] {
+        let text = front(&format!(" http-request {rule}"));
+        let r = run(&text);
+        assert!(!reported(&r, &text, "http-request").is_security(), "{rule}");
+    }
+    let text = front(" redirect scheme https");
+    assert!(reported(&run(&text), &text, "redirect scheme").is_security());
+}
+
+/// Regression: an ACL whose rules were all dropped is described as untranslatable.
+#[test]
+fn an_acl_read_only_by_dropped_rules_says_so() {
+    let text = front(" acl a path /a\n http-request set-path /b if a");
+    let r = run(&text);
+    let u = reported(&r, &text, "acl a ");
+    assert!(
+        u.reason
+            .contains("the rules that read this ACL were not translated"),
+        "{}",
+        u.reason
+    );
+}
+
+/// Regression: a TLS bind silently starts offering HTTP/2.
+#[test]
+fn a_tls_bind_without_alpn_is_noted() {
+    let note = |bind: &str| {
+        let text = format!("defaults\n mode http\nfrontend web\n bind {bind}\n");
+        let r = run(&text);
+        r.notes
+            .iter()
+            .any(|n| n.line == 4 && n.text.contains("ALPN"))
+    };
+    assert!(note("127.0.0.1:1 ssl crt a.pem"));
+    assert!(!note("127.0.0.1:1 ssl crt a.pem alpn h2,http/1.1"));
+    assert!(!note("127.0.0.1:1"));
 }
 
 /// Regression: a criterion anvil lacks is guessed at, or its deny vanishes unreported.
@@ -310,12 +682,21 @@ fn supported_matcher_forms_map_exactly() {
         ("method GET HEAD", r#"{ method = ["GET", "HEAD"] }"#),
         (
             "src 192.0.2.1 10.0.0.0/8",
-            r#"{ src_ip = ["192.0.2.1/32", "10.0.0.0/8"] }"#,
+            r#"{ src_ip = ["192.0.2.1/32", "2002:c000:201::/48", "::c000:201/128", "10.0.0.0/8", "2002:a00::/24", "::a00:0/104"] }"#,
         ),
     ] {
         let text = front(&format!(" acl a {acl}\n http-request deny if a"));
         let r = run(&text);
-        assert!(r.unsupported.is_empty(), "{acl}: {:#?}", r.unsupported);
+        nothing_lost(&r);
+        let exact = ["method", "src", "-m str Vv"]
+            .iter()
+            .any(|e| acl.contains(e));
+        assert_eq!(
+            r.approximate_count(),
+            usize::from(!exact),
+            "{acl}: {:#?}",
+            r.unsupported
+        );
         let rule = &out(&r)["listeners"][0]["rules"][0];
         assert_eq!(
             rule["match"],
@@ -349,7 +730,7 @@ fn conditions_combine_like_haproxy() {
     ] {
         let text = front(&format!("{acls} http-request deny {cond}"));
         let r = run(&text);
-        assert!(r.unsupported.is_empty(), "{cond}: {:#?}", r.unsupported);
+        nothing_lost(&r);
         let rule = &out(&r)["listeners"][0]["rules"][0];
         assert_eq!(
             rule["match"],
@@ -425,7 +806,7 @@ fn a_frontend_without_a_default_backend_answers_503() {
 fn http_request_rules_come_before_use_backend() {
     let text = front(" acl a path /a\n use_backend other if a\n http-request deny if a");
     let r = run(&text);
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    nothing_lost(&r);
     assert_eq!(rule_count(&r), 1, "{}", r.toml);
     assert!(
         out(&r)["listeners"][0]["rules"][0]["then"][0]
@@ -664,7 +1045,7 @@ fn every_directive_line_of_the_fixtures_is_accounted_for() {
 #[test]
 fn stick_table_and_rate_criteria_map_to_3a_shapes() {
     let (_, r) = fixture("stick.cfg");
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    nothing_lost(&r);
     let v = out(&r);
     assert_eq!(
         v["stick_tables"]["web"],
@@ -690,7 +1071,7 @@ fn stick_table_and_rate_criteria_map_to_3a_shapes() {
     assert_eq!(
         rules[2],
         table(
-            "match = { src_ip = [\"192.0.2.1/32\"] }\n\
+            "match = { src_ip = [\"192.0.2.1/32\", \"2002:c000:201::/48\", \"::c000:201/128\"] }\n\
              then = [{ tarpit = { status = 500, delay = \"5000ms\" } }]"
         )
     );
@@ -799,11 +1180,17 @@ fn health_check_lines_map_to_upstream_health() {
     assert_eq!(s["host"].as_str(), Some("ping.example.test"));
     // HAProxy probes `defaulted` with HTTP/1.0 and no Host, which anvil cannot: the one
     // thing reported.
-    assert_eq!(r.unsupported.len(), 1, "{:#?}", r.unsupported);
-    let u = &r.unsupported[0];
-    assert!(u.reason.contains("HTTP/1.0"), "{}", u.reason);
+    nothing_lost(&r);
+    // One approximation per health check, each on its `option httpchk`.
+    assert_eq!(r.unsupported.len(), 3, "{:#?}", r.unsupported);
     let defaulted = 1 + text.lines().position(|l| l == "backend defaulted").unwrap();
-    assert_eq!(u.line, defaulted + 1);
+    let old: Vec<_> = r
+        .unsupported
+        .iter()
+        .filter(|u| u.reason.contains("HTTP/1.0"))
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(old, [defaulted + 1]);
     compiled(&r);
 }
 
@@ -914,7 +1301,7 @@ fn actions_map_with_haproxy_defaults() {
         let left: Vec<_> = r
             .unsupported
             .iter()
-            .filter(|u| u.directive != "timeout")
+            .filter(|u| u.directive != "timeout" && !u.is_approximate())
             .collect();
         assert!(left.is_empty(), "{line}: {left:#?}");
         let then = &out(&r)["listeners"][0]["rules"][0]["then"][0];
@@ -1056,12 +1443,13 @@ fn rules_after_an_untranslated_allow_are_not_emitted() {
 fn a_type_ip_table_with_an_ipv6_bind_is_reported() {
     let table = " stick-table type ip size 10 expire 1m store http_req_rate(10s)";
     let r = run(&front(table));
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    assert!(!r.unsupported.iter().any(|u| u.reason.contains("IPv6")));
     let text = front(&format!(" bind [::1]:1\n{table}"));
+    let r = run(&text);
     assert!(
-        reported(&run(&text), &text, "stick-table")
-            .reason
-            .contains("IPv6")
+        at(&r, line_of(&text, "stick-table"))
+            .iter()
+            .any(|u| u.reason.starts_with("SECURITY: APPROXIMATE: ") && u.reason.contains("IPv6"))
     );
 }
 
@@ -1111,7 +1499,7 @@ fn backend_rules_become_site_rules() {
                 backend app\n acl a path /a\n http-request deny if a\n \
                 http-response set-header x-b 1\n server a 127.0.0.1:2\n";
     let r = run(text);
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    nothing_lost(&r);
     assert_eq!(r.config.sites["app"].rules.len(), 1);
     assert_eq!(r.config.sites["app"].response.len(), 1);
     compiled(&r);
@@ -1130,7 +1518,7 @@ fn listen_sections_serve_their_own_servers() {
     let text = "defaults\n mode http\nlisten both\n bind 127.0.0.1:1\n acl a path /a\n \
                 http-request deny if a\n server a 127.0.0.1:2\n";
     let r = run(text);
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    nothing_lost(&r);
     assert_eq!(r.config.listeners[0].default_site.as_deref(), Some("both"));
     assert_eq!(r.config.listeners[0].rules.len(), 1);
     assert!(r.config.sites["both"].rules.is_empty());
@@ -1231,7 +1619,7 @@ fn global_user_is_mapped_and_flagged_as_not_applied() {
 #[test]
 fn copied_map_and_list_files_match_anvil_format() {
     let (_, r) = fixture("maps.cfg");
-    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    nothing_lost(&r);
     let dir = tempfile::tempdir().unwrap();
     let summary = write_output(&r, dir.path(), false).unwrap();
     assert_eq!(summary.written.len(), 5, "{summary:?}");
@@ -1247,9 +1635,19 @@ fn copied_map_and_list_files_match_anvil_format() {
         data("hosts.map"),
         ["a.example.test app", "b.example.test other"]
     );
-    assert_eq!(data("internal.lst"), ["127.0.0.0/8", "192.0.2.7"]);
+    assert_eq!(
+        data("internal.lst"),
+        [
+            "127.0.0.0/8",
+            "2002:7f00::/24",
+            "::7f00:0/104",
+            "192.0.2.7/32",
+            "2002:c000:207::/48",
+            "::c000:207/128",
+        ]
+    );
     assert_eq!(data("parked.lst"), ["parked.example.test"]);
-    assert!(read("unsupported.txt").lines().all(|l| l.starts_with('#')));
+    assert_eq!(read("unsupported.txt"), r.report_text());
     // The written tree loads exactly as `anvil validate` loads it.
     let loaded = anvil_config::load(&dir.path().join("anvil.toml")).unwrap();
     assert_eq!(loaded.config, r.config);
@@ -1297,7 +1695,10 @@ fn map_lookups_that_differ_are_reported() {
     let (text, r) = go(" use_backend %[req.hdr(host),lower,map(bad.map)]");
     assert_eq!(r.copied_files.len(), 1);
     assert!(r.copied_files[0].contents.ends_with("\na.test app\n"));
-    let found = at(&r, line_of(&text, "use_backend"));
+    let found: Vec<_> = at(&r, line_of(&text, "use_backend"))
+        .into_iter()
+        .filter(|u| u.reason.contains("map file line"))
+        .collect();
     assert_eq!(found.len(), 5, "{found:#?}");
 }
 
