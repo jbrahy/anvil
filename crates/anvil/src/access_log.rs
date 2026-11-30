@@ -356,6 +356,8 @@ pub(crate) enum Term {
 pub(crate) enum X402Log {
     /// No payment header: 402 with the offer.
     Challenged,
+    /// Marked for payment, but the method is neither GET nor HEAD: 405, never the resource.
+    MethodNotAllowed,
     /// The payment failed the local checks or verify said it is invalid: 402.
     Invalid,
     /// The facilitator failed, timed out or was at its in-flight cap: 402.

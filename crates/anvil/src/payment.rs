@@ -16,7 +16,7 @@ use anvil_x402::{
     local_check, offer,
 };
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
+use http::header::{ALLOW, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::time::SystemTime;
@@ -39,7 +39,8 @@ pub(crate) struct Verified {
 pub(crate) enum Gate {
     /// No payment requirement.
     Free,
-    /// A 402 with `PAYMENT-REQUIRED`, and the log value.
+    /// An answer instead of the resource (a 402 with `PAYMENT-REQUIRED`, a 405 for a method
+    /// that cannot be charged, or a 500), and the log value.
     Challenge(LocalParts, X402Log),
     Verified(Verified),
 }
@@ -112,8 +113,9 @@ pub(crate) fn strip_upstream(headers: &mut HeaderMap) {
 
 /// Checks the request's payment. `scheme` is the client-facing `http` or `https` and
 /// `host_header` the request's validated Host (or `:authority`); the offer is for
-/// `scheme://host[:port]/path`, with no query. Only GET and HEAD are ever charged, whatever
-/// the rule says. `Deny` never reaches here with a payment.
+/// `scheme://host[:port]/path`, with no query. Only GET and HEAD can be charged: any other
+/// method on a request the decision marked for payment gets 405 with `Allow: GET, HEAD`,
+/// never the resource. `Deny` never reaches here with a payment.
 pub(crate) async fn gate(
     rt: &Runtime,
     decision: &Decision,
@@ -125,7 +127,12 @@ pub(crate) async fn gate(
         return Gate::Free;
     };
     if facts.method != Method::GET && facts.method != Method::HEAD {
-        return Gate::Free;
+        let mut parts = error_parts(StatusCode::METHOD_NOT_ALLOWED, Some(decision), Some(facts));
+        parts
+            .headers
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        parts.outcome = decided(&decision.outcome);
+        return Gate::Challenge(parts, X402Log::MethodNotAllowed);
     }
     let (Some(x), Some(facilitator)) = (rt.policy.x402(), rt.facilitator.as_ref()) else {
         // A payment is only ever set with an `[x402]` section, which always builds a

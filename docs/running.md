@@ -2024,7 +2024,8 @@ slots until the resolver gives up.
 before the handler and settles on any 2xx or 3xx, so **a paid request is charged for the
 302, a fallback 302 included**. A 502 is not charged. The click server has been called
 before settlement, and a failed settlement replaces the answer with 402. As on every paid
-route, methods other than `GET` and `HEAD` are not charged (here they get 405).
+route, a method other than `GET` and `HEAD` gets 405 from the payment gate, before the
+handler.
 
 **Logs.** The access log line of a request the policy gave to `click_redirect` has a
 `handler` key with the name and `upstream` null. Every answer the handler itself writes
@@ -2033,7 +2034,8 @@ on `term` do not see click failures; the stderr line below gives the reason. Whe
 answers in place of the handler (503 `handler_limit`, 504 `handler_timeout`, 500
 `internal`) the line has `outcome` `error`, and still the `handler` key. On a paid route
 the key and `outcome` `handler` are there even when the handler was never called: a 402
-from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`) never reached
+from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`), or its 405
+(`method_not_allowed`), never reached
 it, so check the `x402` field. Each call with a valid method and token that runs to its end
 also writes one `INFO` line to stderr:
 
@@ -2168,7 +2170,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
-| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
+| `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 
@@ -2211,7 +2213,11 @@ Nothing is charged unless a rule says so, and no test or demo here contacts a re
 - The `bot` matcher decides who is a bot: a case-insensitive User-Agent substring match against the
   built-in list (or `bot_list`, plus `bot_list_extra`). A request with no User-Agent is not a bot,
   and HTTP libraries such as curl are not on the built-in list.
-- Only `GET` and `HEAD` are ever charged, whatever the rule says. A bot's `POST` is served as usual.
+- Only `GET` and `HEAD` can be charged. Any other method (`POST`, `PUT`, `OPTIONS` and so on) on a
+  request a rule marked for payment gets `405 Method Not Allowed` with `Allow: GET, HEAD`, never the
+  resource, and no facilitator call (log `x402 = "method_not_allowed"`). To serve a bot's `POST`,
+  limit the marking rule to `method = ["GET", "HEAD"]`, as the usual rule below does; a request no
+  rule marks is served as usual.
 - `deny` is never charged: a denied request is denied, and a later deny cancels the marker.
 - The usual rule, at the top of a listener's rules:
 
@@ -2285,6 +2291,7 @@ directory.
 
 | Condition | Status | `x402` log |
 |---|---|---|
+| Marked for payment, method not `GET` or `HEAD` | 405, `Allow: GET, HEAD` | `method_not_allowed` |
 | Bot, no payment header | 402 | `challenged` |
 | Local check fails, or verify says invalid | 402 | `invalid` |
 | Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |

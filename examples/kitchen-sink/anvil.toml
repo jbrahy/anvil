@@ -367,6 +367,8 @@ then = [{ x402 = {} }, { respond = { status = 200, body = "paid content\n" } }]
 match = { path = "/paid", bot = false }
 then = [{ respond = { status = 200, body = "free for people\n" } }]
 
+# No bot or method test: everyone's GET and HEAD are charged, and any other method gets 405
+# (only GET and HEAD can be paid for).
 [[listeners.rules]]
 match = { path = "/premium" }
 then = [{ x402 = { price = "0.10" } }, { respond = { status = 200, body = "premium content\n" } }]

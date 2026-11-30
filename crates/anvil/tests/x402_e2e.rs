@@ -411,22 +411,43 @@ async fn startup_fails_on_unusable_credentials() {
     assert!(!err.contains(secret), "{err}");
 }
 
-/// Regression: a rule that marks every method charging a bot's POST (spec 4.2: only GET and
-/// HEAD are ever charged). The `/any` rule matches bots with no method test.
+/// Regression (B9): a rule that marks every method letting a bot's POST, PUT, OPTIONS or
+/// DELETE through for free (only GET and HEAD can be charged, so any other method of a
+/// payment-marked request must never get the resource). The `/any` rule matches bots with no
+/// method test: each other method gets 405 with `Allow: GET, HEAD`, never the body, never
+/// reaches the upstream or the facilitator (even with a payment header), and is logged
+/// `method_not_allowed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_get_and_head_are_charged() {
+async fn paid_route_refuses_other_methods() {
     for proto in PROTOS {
         let t = setup(proto).await;
-        let r = t.send("POST", "/any/x", &[("user-agent", BOT)]).await;
-        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
-        assert_eq!(r.text(), UPSTREAM_BODY);
-        assert!(r.header("payment-required").is_none());
+        let required = t.challenge("/any/x").await;
+        assert_eq!(required["accepts"][0]["amount"], "250000");
+        let sig = signature(&required);
+        let mut lines = 1;
+        for method in ["POST", "PUT", "OPTIONS", "DELETE", "PATCH"] {
+            for paid in [false, true] {
+                let mut headers = vec![("user-agent", BOT)];
+                if paid {
+                    headers.push(("payment-signature", sig.as_str()));
+                }
+                let r = t.send(method, "/any/x", &headers).await;
+                assert_eq!(r.status, 405, "{proto:?} {method} paid={paid}: {r:?}");
+                assert_eq!(r.header("allow"), Some("GET, HEAD"), "{proto:?} {method}");
+                assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?} {method}");
+                assert!(r.header("payment-required").is_none(), "{proto:?} {method}");
+                lines += 1;
+                let line = t.line(lines).await;
+                assert_eq!(line["x402"], "method_not_allowed", "{proto:?}: {line}");
+                assert_eq!(line["status"], 405, "{proto:?}: {line}");
+                assert!(line["upstream"].is_null(), "{proto:?}: {line}");
+            }
+        }
+        assert!(t.up.seen().is_empty(), "{proto:?}: reached the upstream");
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
-        // The same rule does gate a GET.
-        assert_eq!(
-            t.challenge("/any/x").await["accepts"][0]["amount"],
-            "250000"
-        );
+        // A request the rule does not mark (a person's POST) is served as usual.
+        let r = t.send("POST", "/any/x", &[("user-agent", BROWSER)]).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
     }
 }
 
