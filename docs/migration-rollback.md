@@ -24,8 +24,12 @@ HAProxy's or certbot's directories.
 
 What **can** differ from before the migration, and is not undone by starting HAProxy:
 
-- Changes you made by hand: the log capture added for the shadow run, disabled units and
-  timers, the anvil unit, user and directories, firewall or other host changes.
+- Changes you made by hand: the log capture added for the shadow run, disabled or masked
+  units and timers, certbot renewal settings and hooks, the anvil unit, user and
+  directories, firewall or other host changes.
+- **The ACME account.** If the import brought certbot's account into anvil's store, both use
+  the same account at the CA: anvil's orders, failed validations and rate limits are
+  certbot's too. Do not deactivate that account. Otherwise anvil registered its own.
 - **Certificates age.** If you stopped certbot's renewal at cutover, HAProxy's certificates
   have not been renewed since. Certificates anvil issued are only in anvil's store; HAProxy
   does not see them. anvil's orders count against the CA's limits for your domains, and a
@@ -57,12 +61,13 @@ What **can** differ from before the migration, and is not undone by starting HAP
 - [ ] Confirm nothing still listens on ports 80 and 443:
 
   ```sh
-  ss -ltnp
+  ss -ltnp '( sport = :80 or sport = :443 )'
   ```
 
 - [ ] Start HAProxy:
 
   ```sh
+  systemctl unmask haproxy     # only needed if you masked it
   systemctl enable haproxy
   systemctl start haproxy
   systemctl status haproxy
@@ -70,8 +75,8 @@ What **can** differ from before the migration, and is not undone by starting HAP
 
 - [ ] From another machine, request each important host over HTTP and HTTPS. Check status,
       redirects and the certificate served.
-- [ ] Re-enable the certificate renewal you stopped at cutover, for example
-      `systemctl enable --now certbot.timer`.
+- [ ] Restore certbot as it was: the renewal settings and hooks you changed, then the
+      renewal you stopped, for example `systemctl enable --now certbot.timer`.
 - [ ] Check the expiry of every certificate HAProxy serves:
 
   ```sh
@@ -89,7 +94,11 @@ What **can** differ from before the migration, and is not undone by starting HAP
 ## Trying again
 
 Fix the cause, repeat the [shadow run](migration-shadow-run.md), then the
-[cutover](migration-cutover.md) from the start. Import the certificates again: certbot's may
-be newer. The import keeps whichever certificate of a lineage expires later, so it is safe to
-repeat with anvil stopped (see
-[Importing from certbot](running.md#importing-from-certbot)).
+[cutover](migration-cutover.md) from the start. Import the certificates again, with anvil
+stopped: certbot's may be newer. The import keeps whichever certificate of a lineage expires
+later, so **a lineage anvil renewed is skipped**
+(`the store holds a certificate that expires later`) and anvil would serve its own copy, which
+may hold fewer names. For every such skip, compare the names of both certificates, and if the
+store's is not the one you want, remove its link and import again as in
+[cutover step 3](migration-cutover.md#stop-certificate-renewal). See also
+[Importing from certbot](running.md#importing-from-certbot).

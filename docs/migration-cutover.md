@@ -59,10 +59,12 @@ All of these, before choosing a date:
 - [ ] Turn the shadow config into the production config:
   - Set every `bind` to the real addresses and ports.
   - Set `[global] admin_socket = "/run/anvil/admin.sock"`.
-  - For anvil to renew certificates, add `[acme]` and **remove `[tls] cert_dir`** (setting
-    both is an error). Keep `default_cert`. Leave `http_port` and `tls_port` at their
-    defaults (80 and 443) unless port forwarding says otherwise. Wildcards need a DNS
-    provider section. See [Automatic certificates](running.md#automatic-certificates).
+  - For anvil to renew certificates, add `[acme]`. In the `[tls]` table **already in the
+    file** (a second `[tls]` table is an error), delete the `cert_dir` line (setting it
+    together with `[acme]` is an error) and keep `default_cert`. Leave `http_port` and
+    `tls_port` at their defaults (80 and 443) unless port forwarding says otherwise.
+    Wildcards need a DNS provider section. See
+    [Automatic certificates](running.md#automatic-certificates). The two tables then read:
 
     ```toml
     [tls]
@@ -73,8 +75,17 @@ All of these, before choosing a date:
     store = "/var/lib/anvil/acme"
     ```
 
+    `expect_addresses`, set to this host's public addresses, keeps anvil from ordering for a
+    name that resolves elsewhere ([the address check](running.md#the-address-check)).
+  - Without `[acme]` (certbot keeps renewing), change the `cert_dir` the converter wrote,
+    which is relative (`anvil-store/certs`), to the absolute path of the production store:
+    `cert_dir = "/var/lib/anvil/acme/certs"`.
+  - Either way, set `default_cert` to a directory name in that store. The converter writes
+    none, and without one a client that sends no SNI fails the handshake.
+
 - [ ] **Name every host that needs a certificate. A converted config usually names none.**
-      anvil renews only names found in `host` matchers of rules on `tls = "auto"` listeners.
+      With `[acme]`, anvil renews only names found in `host` matchers of rules on
+      `tls = "auto"` listeners.
       `default_site` and a `use_backend` map lookup (`site = { from_map = ... }`) do not
       count. A name that is not found is **never renewed**, with no `cannot_renew` line. Add
       the names to a list file, and a rule that matches them and changes nothing, on each TLS
@@ -99,9 +110,49 @@ All of these, before choosing a date:
   The rules for which matchers count are in
   [Which names get certificates](running.md#which-names-get-certificates).
 
-- [ ] Install the unit from [systemd](running.md#systemd) (`Type=notify`, `User=anvil`,
-      `WorkingDirectory=/etc/anvil`, `RuntimeDirectory=anvil`, the bind capability,
-      `TimeoutStopSec`), then `systemctl daemon-reload`. Do not start or enable it yet.
+- [ ] Install this unit as `/etc/systemd/system/anvil.service`, then
+      `systemctl daemon-reload`. Do not start or enable it yet. It is the unit in
+      [systemd](running.md#systemd) with what a production host also needs; the `[Install]`
+      section is required, or `systemctl enable` has nothing to do and anvil does not come
+      back after a reboot.
+
+  ```ini
+  [Unit]
+  Description=anvil edge proxy
+  Wants=network-online.target
+  After=network-online.target
+
+  [Service]
+  Type=notify
+  ExecStart=/usr/bin/anvil run /etc/anvil/anvil.toml
+  ExecReload=/usr/bin/anvil reload
+  WorkingDirectory=/etc/anvil
+  RuntimeDirectory=anvil
+  User=anvil
+  AmbientCapabilities=CAP_NET_BIND_SERVICE
+  TimeoutStopSec=60
+  Restart=on-failure
+  RestartSec=2s
+  LimitNOFILE=65536
+  LogRateLimitIntervalSec=0
+
+  [Install]
+  WantedBy=multi-user.target
+  ```
+
+  - `AmbientCapabilities` lets the unprivileged user bind ports 80 and 443. anvil drops the
+    capability once they are bound, on Linux in every sandbox mode.
+  - `Restart=on-failure` brings anvil back after a crash or a sandbox kill. A config that
+    does not load fails repeatedly until systemd's start limit stops it.
+  - `LimitNOFILE` must be well above twice `[global.limits] max_connections` (8000 unless
+    set; each proxied connection can need a second socket to an upstream) plus the
+    `max_connections` of every upstream (1024 each unless set). Raise 65536 if your sum
+    comes near it.
+  - `LogRateLimitIntervalSec=0` stops journald from dropping access log lines. Check that
+    the journal's size limits keep at least the week you are going to watch.
+  - If `TimeoutStopSec` or `drain_cap` change, keep the first about 20 seconds above the
+    second.
+
 - [ ] Record the HAProxy error rate now, from its logs, to compare against later.
 
 ## 2. Import certificates
@@ -141,20 +192,103 @@ cd /etc/anvil && sudo -u anvil anvil validate -v /etc/anvil/anvil.toml
 - [ ] Exit 0.
 - [ ] No `anvil run would stop with:` line (the exit status does not reflect it). Read the
       sandbox warnings and paths.
-- [ ] With `[acme]`: the `certificates: N names ...` line and the list under it show **every
-      name you imported**. `0 names` means nothing will be renewed. Fix the config before
-      going on.
-- [ ] Only then find what renews certificates (`systemctl list-timers`, cron) and stop it,
-      for example `systemctl disable --now certbot.timer`. Write down what you stopped. For a
-      lineage anvil cannot renew, keep certbot for it (it then needs a challenge that works
-      without ports 80 and 443, such as DNS), and repeat the import, with anvil stopped,
-      after each renewal. Without `[acme]` that applies to every lineage, and `[tls]
-      cert_dir` names a directory you keep filled.
+- [ ] The store is readable by the service user, and the default certificate is in it
+      (`<default_cert>` is the directory name you configured):
+
+  ```sh
+  sudo -u anvil test -r /var/lib/anvil/acme/certs/<default_cert>/fullchain.pem && echo ok
+  sudo -u anvil test -r /var/lib/anvil/acme/certs/<default_cert>/privkey.pem && echo ok
+  ```
+
+  Both must print `ok`. `validate` does not check this.
+
+### Check the names of every lineage (with `[acme]`)
+
+**anvil renews an imported certificate with only those of its names that the config plans.
+Any other name on it is silently dropped from the new certificate.** If none of its names is
+planned, it is never renewed. Do this before the first start and before any `renew-cert`.
+
+- [ ] List the names (SANs) of every lineage. `-ext` needs OpenSSL 1.1.1 or later; with an
+      older tool use `-text` and read the `Subject Alternative Name` line.
+
+  ```sh
+  for chain in /etc/letsencrypt/live/*/fullchain.pem; do
+    echo "$chain"
+    openssl x509 -noout -ext subjectAltName -in "$chain"
+  done
+  ```
+
+- [ ] Compare each name with the list under `certificates:` in `validate -v`, where a name
+      shows either its challenges or `cannot be issued: <why>`. Every lineage must be in one
+      of the first three rows:
+
+  | A lineage's names in `validate -v` | What happens | Who renews |
+  |---|---|---|
+  | **All** listed with challenges (a name one label under a listed wildcard counts) | Renewed with those names | anvil |
+  | At least one listed as `cannot be issued` (or one label or more under a wildcard listed that way) | While unexpired it is kept whole and not renewed; a `cannot_renew` line appears daily once it is due. After it expires anvil orders the listed names without the stuck ones, and any name not listed at all is dropped too. | certbot |
+  | **None** listed at all | Never renewed; only expiry lines | certbot |
+  | Some listed with challenges, others **not listed at all**, none `cannot be issued` | The unlisted names are dropped at the next renewal. **Not acceptable** unless you mean to retire them: add them to the config. | |
+
+- [ ] Wildcard lineages. Listing only the apex (`example.com`) **drops `*.example.com`**.
+      Choose one:
+  - anvil renews it: add a DNS provider (`[acme.dns.<label>]`) and a suffix matcher, for
+    example `match = { host = { suffix = "example.com" } }` in the same kind of rule as
+    above (without a leading dot it covers the apex too). `validate -v` must list
+    `*.example.com: dns-01`. A `*.*.example.com: cannot be issued` line is expected: it
+    stands for names two or more labels down, and a lineage holding such a name needs that
+    name listed itself.
+  - certbot renews it, anvil knows it is stuck: the suffix matcher without a DNS provider.
+    `validate -v` must list `*.example.com: cannot be issued`.
+  - certbot renews it, anvil ignores it: no suffix matcher, and none of its names in any
+    host matcher.
+
+- [ ] Names under `cannot be issued` or missing altogether are the lineages certbot keeps.
+      `certificates: 0 names` means anvil renews nothing.
+
+### Stop certificate renewal
+
+- [ ] Find what renews certificates (`systemctl list-timers`, cron) and what its hooks run:
+
+  ```sh
+  grep -H hook /etc/letsencrypt/renewal/*.conf
+  ls /etc/letsencrypt/renewal-hooks/*/
+  ```
+
+  A hook that stops, starts or reloads HAProxy (common with the standalone method) must not
+  run once anvil holds the ports. Change it, or mask HAProxy in step 4.
+- [ ] If anvil renews every lineage, stop certbot's renewal, for example
+      `systemctl disable --now certbot.timer`. Write down everything you stop or change.
+- [ ] For lineages certbot keeps (without `[acme]`, all of them): keep certbot renewing them
+      with a challenge that works without ports 80 and 443, such as DNS, and stop it from
+      renewing the others (record the renewal settings you change). After each renewal, and
+      well before anvil's copy expires, stop anvil, import again, repeat the `chown`, and
+      start anvil.
+- [ ] An import prints `skipped <name>: the store holds a certificate that expires later`
+      when anvil's copy is newer, for example one it ordered without the stuck names. anvil
+      then keeps serving its own. Compare the names of both certificates; if the store's is
+      missing names, with anvil stopped remove that one link (not the directory behind it)
+      and import again, then repeat the `chown`:
+
+  ```sh
+  rm -- /var/lib/anvil/acme/certs/<name>
+  ```
+
+  If the config still plans some of those names, anvil can do the same again.
 - [ ] If certbot renewed anything since the import, import again (and repeat the `chown`).
 
-If you postpone the cutover, re-enable the renewal you stopped.
+If you postpone the cutover, restore the renewal you stopped or changed.
 
 ## 4. Switch
+
+**With `[acme]`, the first start contacts the real CA at once**: it registers or loads the
+account, orders a certificate for every planned name that no certificate in the store holds,
+and renews any imported certificate that is due. Before you start:
+
+- [ ] Every listed name resolves to this host (or has a DNS provider for DNS-01).
+- [ ] Every listed name that no imported certificate holds is one you want ordered now.
+      Failed orders spend the CA's rate limits.
+
+Then:
 
 - [ ] Stop HAProxy and start anvil:
 
@@ -168,8 +302,14 @@ If you postpone the cutover, re-enable the renewal you stopped.
       below fails and you cannot fix it at once, [roll back](migration-rollback.md) now.
 - [ ] `journalctl -u anvil` shows an `anvil: listener` line for every bind and no
       `... skipped:` sandbox line you did not expect.
+- [ ] The file limit is what the unit says:
+
+  ```sh
+  grep 'open files' "/proc/$(systemctl show -p MainPID --value anvil)/limits"
+  ```
+
 - [ ] From another machine, request each important host over HTTP and HTTPS and check the
-      status, redirects and certificate. Test a rule that must deny.
+      status, redirects and certificate (its names and expiry). Test a rule that must deny.
 - [ ] Check certificates and backends, as root or the `anvil` user (the admin socket admits
       no one else):
 
@@ -178,16 +318,33 @@ If you postpone the cutover, re-enable the renewal you stopped.
   anvil admin show-server
   ```
 
-  With `[acme]`, `planned` must match what `validate -v` showed, and each certificate should
-  be `valid`.
+  With `[acme]`, `planned` must match the number of certificates `validate -v` showed.
+  Not every row has to be `valid`: anvil plans one directory per name, and a name that a
+  certificate in **another** directory already holds (a lineage with several names) is not
+  ordered, so its own row has `not_after` null and status `error`. For each such row, find
+  the name among the SANs of a `valid` certificate:
+
+  ```sh
+  openssl x509 -noout -enddate -ext subjectAltName \
+    -in /var/lib/anvil/acme/certs/<directory>/fullchain.pem
+  ```
+
+  A name on no unexpired certificate is not covered.
 - [ ] Only now make it permanent, so a reboot starts anvil and not HAProxy:
 
   ```sh
-  systemctl disable haproxy
   systemctl enable anvil
+  systemctl is-enabled anvil     # must print: enabled
   ```
 
-  Leave HAProxy installed, with its config and certificates as they are.
+  **Do not disable HAProxy until that prints `enabled`.** Then:
+
+  ```sh
+  systemctl disable haproxy
+  ```
+
+  If any hook or other tool can start HAProxy, also `systemctl mask haproxy` (rollback
+  unmasks it). Leave HAProxy installed, with its config and certificates as they are.
 
 ## 5. Watch for a week
 
@@ -213,20 +370,31 @@ both are in the journal.
     'acme account|acme_order|cert_expiring|cert_expired|cannot_renew|acme_given_up|dns_cleanup_failed'
   ```
 
-  `status` `error`, a `failed` order, `cannot_renew` or `acme_given_up` needs action. While
-  the ACME account cannot be loaded (`anvil: acme account at ...: retrying`), no order runs
-  and **no expiry line is written**, so silence is not proof. See
+  A `failed` order, `cannot_renew`, `acme_given_up`, or a `status` of `error` on a name no
+  certificate covers (step 4) needs action. For lineages certbot keeps, check that the
+  import after each renewal happened. While the ACME account cannot be loaded
+  (`anvil: acme account at ...: retrying`), no order runs and **no expiry line is written**,
+  so silence is not proof. See
   [Log lines](running.md#log-lines).
 - [ ] Once, prove that renewal works, because none may fall due in the week. This places a
-      real order, which counts against the CA's limits. `<name>` is the `name` that
-      `show-certs` prints:
+      real order, which counts against the CA's limits, and the new certificate holds only
+      the planned names (check the table in step 3 first).
 
   ```sh
-  anvil admin renew-cert --name <name>
+  anvil admin renew-cert --name <directory>
   ```
 
-  `unknown certificate` means anvil does not plan it (step 1). Then watch for its
-  `acme_order` line with `"result":"issued"`.
+  `<directory>` must be a directory of anvil's **plan**: the name itself, `example.com` for
+  an apex shared with its wildcard, or `_wildcard.example.com` for a wildcard alone. Pick one
+  that `show-certs` lists with a `not_after`. `unknown certificate` means the plan has no
+  such directory; that includes an imported lineage stored under another name (such as
+  `example.com-0001`), which anvil renews on schedule but cannot be asked to. Success is an
+  `acme_order` line for it with `"result":"issued"`. No such line, or `"started":false`,
+  means no order was placed or it failed: another directory holds its names (then it is never
+  ordered), backoff or an order limit is holding it, the account is not loaded, or the order
+  failed (a `failed` line).
+- [ ] Daily, restarts. `systemctl show -p NRestarts anvil` should stay at 0. Also look for
+      suppressed log messages (`journalctl -u systemd-journald`).
 - [ ] Unit restarts: `status=31/SYS` is the sandbox killing anvil
       ([diagnosis](running.md#diagnosing-a-seccomp-kill)). `Permission denied` on a readable
       file is [Landlock](running.md#diagnosing-a-landlock-denial). A replaced system file such

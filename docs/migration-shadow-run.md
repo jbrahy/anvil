@@ -52,8 +52,8 @@ commands below assume they are on your `PATH`.
 
   Map and list files named by an **absolute path** are not copied, and the rules using them
   are left out. If your config has any, copy `haproxy.cfg` and those files into one
-  directory under `$work`, change the paths in the copy to relative ones, and convert the
-  copy.
+  directory, `$work/hapcopy`, change the paths in the copy to relative ones, and convert
+  `hapcopy/haproxy.cfg`. The copy holds whatever secrets the original does.
 
   Exit 0: everything translated exactly. Exit 1: output written, but something is left out
   or approximate (expect this). Exit 2: no usable output.
@@ -90,9 +90,10 @@ In `conv/shadow.toml`:
   The `[acme] http_port` and `tls_port` settings say which listeners the CA reaches. Do not
   add them with the alternate ports to a shadow config: they belong to a section that must
   not be there.
-- [ ] If a listener has `tls = "auto"`, add `default_cert` under `[tls]`, naming one
-      certificate directory (the certbot lineage name, step 4). The converter does not set
-      it, and without it a client that sends no SNI fails the handshake.
+- [ ] If a listener has `tls = "auto"`, add a `default_cert` line to the `[tls]` table
+      **already in the file** (a second `[tls]` table is an error), naming one certificate
+      directory (the certbot lineage name, step 4). The converter does not set it, and
+      without it a client that sends no SNI fails the handshake. The table then reads:
 
   ```toml
   [tls]
@@ -171,11 +172,18 @@ anvil explain conv/shadow.toml --listener web --host shop.example.com --path /so
 ## 6. Sample the access log
 
 The default `option httplog` line has no `Host`. Unless your log already has it, add a
-capture to each HTTP frontend, reload HAProxy, and wait for new traffic. This is your own
-change to the live proxy; note it for later.
+capture to each HTTP frontend, check the config, reload HAProxy, and wait for new traffic.
+This is your own change to the live proxy; note it for later. It also changes the log line
+format (a `{...}` block appears), so check anything else that parses these logs first.
 
 ```text
 capture request header Host len 255
+```
+
+After editing, and before the reload (`systemctl reload haproxy`):
+
+```sh
+haproxy -c -f /etc/haproxy/haproxy.cfg
 ```
 
 All frontends in the sampled log must declare their captures in the same order.
@@ -257,8 +265,13 @@ anvil-shadow-diff https-filtered.jsonl --baseline https://127.0.0.1:443 \
 - [ ] **Start at `--concurrency 1`** (the default is 4). It caps requests in flight, not
       requests per second, and there is **no circuit breaker**: a failing server keeps
       receiving requests until the sample ends. Watch HAProxy and the backends, start with a
-      short sample (`head -n 20`), and stop with Ctrl-C if anything is wrong. Raise it only
-      after a clean short run.
+      short sample, and stop with Ctrl-C if anything is wrong. Raise it only after a clean
+      short run. A short sample (replay these files first):
+
+  ```sh
+  head -n 20 http-filtered.jsonl > http-short.jsonl
+  head -n 20 https-filtered.jsonl > https-short.jsonl
+  ```
 - Over `https`, SNI and certificate verification use each request's `Host`, not the address
   in the URL. `--insecure-candidate` stops verifying the candidate only.
 - Requests are HTTP/1.1, without a body, and only `User-Agent` is replayed. Add others with
@@ -312,7 +325,13 @@ or error, or nothing compared; **2** bad arguments, unreadable sample or unwrita
 
   ```sh
   rm -f -- access.log http.log https.log http.jsonl https.jsonl \
-    http-filtered.jsonl https-filtered.jsonl
+    http-filtered.jsonl https-filtered.jsonl http-short.jsonl https-short.jsonl
+  ```
+
+- [ ] If you made a copy of the config for the converter, delete it, from `$work`:
+
+  ```sh
+  rm -r -- hapcopy
   ```
 
 - `access.jsonl` and the reports hold request paths. `anvil-store/` holds **private keys**.
