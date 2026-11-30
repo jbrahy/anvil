@@ -16,7 +16,8 @@
 //! exactly `.well-known`; an editor or backup copy (a segment ending in `~`, `.swp`, `.bak`
 //! or `.orig`). The check runs on the decoded path, so `/%2eenv` is `/.env` here, and again
 //! on the path a request resolves to beneath the root, so a symlink with an ordinary name
-//! cannot lead to a hidden file.
+//! cannot lead to a hidden file. Such a path, and one that resolves outside the root, is
+//! refused the same way: a 404 that never falls back.
 
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::StaticFiles;
@@ -132,17 +133,22 @@ impl StaticFilesHandler {
     /// `path` (decoded, no `.`/`..` segment, always starting with `/`) resolved under the
     /// root; a miss falls back to `fallback`, when set, resolved the same way and only
     /// once (a fallback that is itself a directory or missing is a plain 404, never a
-    /// second fallback or redirect).
+    /// second fallback or redirect). A path that is [refused](Canon::Refused) is a 404
+    /// and never falls back.
     async fn resolve(&self, path: &str) -> Resolved {
         if has_hidden_segment(path) {
             return Resolved::NotFound;
         }
         let rel = path.trim_start_matches('/');
-        if !path.ends_with('/')
-            && let Some(real) = self.canonical(rel).await
-            && tokio::fs::metadata(&real).await.is_ok_and(|m| m.is_dir())
-        {
-            return Resolved::Redirect(format!("{path}/"));
+        match self.canonical(rel).await {
+            Canon::Refused => return Resolved::NotFound,
+            Canon::Found(real)
+                if !path.ends_with('/')
+                    && tokio::fs::metadata(&real).await.is_ok_and(|m| m.is_dir()) =>
+            {
+                return Resolved::Redirect(format!("{path}/"));
+            }
+            Canon::Found(_) | Canon::Missing => {}
         }
         if let Some(found) = self.read(rel).await {
             return found;
@@ -156,9 +162,13 @@ impl StaticFilesHandler {
     /// `rel` joined onto the root and read, when it canonicalizes to a file beneath the
     /// root; a directory reads that directory's own `index.html` the same way. `None` for
     /// anything that does not exist (including a directory with no `index.html`), so the
-    /// caller can try the fallback.
+    /// caller can try the fallback; a refused path is a 404 here, so it never does.
     async fn read(&self, rel: &str) -> Option<Resolved> {
-        let real = self.canonical(rel).await?;
+        let real = match self.canonical(rel).await {
+            Canon::Found(real) => real,
+            Canon::Refused => return Some(Resolved::NotFound),
+            Canon::Missing => return None,
+        };
         let meta = tokio::fs::metadata(&real).await.ok()?;
         if meta.is_dir() {
             let index = format!("{}/index.html", rel.trim_end_matches('/'));
@@ -168,9 +178,13 @@ impl StaticFilesHandler {
     }
 
     /// `rel` joined onto the root and read, when it canonicalizes to a file beneath the
-    /// root; `None` for a directory or anything that does not exist.
+    /// root; `None` for a directory or anything that does not exist, a 404 when refused.
     async fn read_file(&self, rel: &str) -> Option<Resolved> {
-        let real = self.canonical(rel).await?;
+        let real = match self.canonical(rel).await {
+            Canon::Found(real) => real,
+            Canon::Refused => return Some(Resolved::NotFound),
+            Canon::Missing => return None,
+        };
         let meta = tokio::fs::metadata(&real).await.ok()?;
         self.read_file_at(real, meta).await
     }
@@ -186,24 +200,45 @@ impl StaticFilesHandler {
         Some(Resolved::File(real, Bytes::from(bytes)))
     }
 
-    /// `rel` joined onto the root, canonicalized; `None` unless the real path is beneath
-    /// the canonical root, so a symlink leading outside it is refused, and none of its
-    /// segments beneath the root is hidden, so a symlink to a dotfile is refused too.
-    async fn canonical(&self, rel: &str) -> Option<PathBuf> {
+    /// `rel` joined onto the root and canonicalized: [`Canon::Found`] when the real path is
+    /// beneath the canonical root and none of its segments beneath the root is hidden;
+    /// [`Canon::Refused`] when it leads outside the root (a symlink) or to a hidden name
+    /// (a link `g -> .git`, or a name a case-insensitive filesystem folds to one);
+    /// [`Canon::Missing`] when nothing is there.
+    async fn canonical(&self, rel: &str) -> Canon {
         let candidate = self.config.root.join(rel);
-        let real = tokio::fs::canonicalize(&candidate).await.ok()?;
-        let beneath = real.strip_prefix(&self.config.root).ok()?;
+        let Ok(real) = tokio::fs::canonicalize(&candidate).await else {
+            return Canon::Missing;
+        };
+        let Ok(beneath) = real.strip_prefix(&self.config.root) else {
+            return Canon::Refused;
+        };
         let hidden = beneath
             .components()
             .any(|c| is_hidden(&c.as_os_str().to_string_lossy()));
-        (!hidden).then_some(real)
+        if hidden {
+            Canon::Refused
+        } else {
+            Canon::Found(real)
+        }
     }
+}
+
+/// What canonicalizing a request path under the root found.
+enum Canon {
+    /// A real path beneath the root, with no hidden segment beneath it.
+    Found(PathBuf),
+    /// Something that must not be served: outside the root, or hidden. A 404 with no
+    /// fallback, so the answer does not differ from any other refused path.
+    Refused,
+    /// Nothing there: the fallback may answer.
+    Missing,
 }
 
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
 /// (except exactly `.well-known`, RFC 8615), or an editor or backup copy (ending in `~`, or
-/// in `.swp`, `.bak` or `.orig` in any letter case, since a case-insensitive filesystem
-/// serves `a.BAK` as `a.bak`).
+/// in `.swp`, `.bak` or `.orig` in any letter case or case folding, since a
+/// case-insensitive filesystem serves `a.BAK` and `a.\u{17f}wp` as `a.bak` and `a.swp`).
 fn is_hidden(segment: &str) -> bool {
     if segment.starts_with('.') {
         return segment != ".well-known";
@@ -211,8 +246,13 @@ fn is_hidden(segment: &str) -> bool {
     if segment.ends_with('~') {
         return true;
     }
-    let lower = segment.to_ascii_lowercase();
-    [".swp", ".bak", ".orig"].iter().any(|s| lower.ends_with(s))
+    // Folded the way a case-insensitive filesystem may (APFS, NTFS): letter case, and the
+    // long s (U+017F) and Kelvin sign (U+212A), the two non-ASCII letters that fold to
+    // ASCII ones, so `a.\u{17f}wp` is `a.swp` here as it is on disk.
+    let folded = segment.to_lowercase().replace('\u{17f}', "s");
+    [".swp", ".bak", ".orig"]
+        .iter()
+        .any(|s| folded.ends_with(s))
 }
 
 /// Whether any segment of `path` (split on `/`) [is hidden](is_hidden).
@@ -540,6 +580,32 @@ mod tests {
                 StaticFilesConfig::from_schema("t", &schema).is_err(),
                 "{fb}"
             );
+        }
+    }
+
+    /// Regression (fix round 1): a hidden file reached through an ordinary name (a link
+    /// `g -> .git`) was taken by the resolver for "nothing here", so with a `fallback` the
+    /// SPA shell answered; and on a case-insensitive filesystem (APFS) `config.php.\u{17f}wp`
+    /// (U+017F, which folds to `s`) opened `config.php.swp` and served it. Both are a
+    /// plain 404, never the fallback.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_hidden_file_reached_by_a_link_or_case_folding_is_404_with_no_fallback() {
+        let dir = leaky_root();
+        std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("g")).unwrap();
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(dir.path(), fallback));
+            for path in [
+                "/g/config",
+                "/g/",
+                "/g",
+                "/config.php.\u{17f}wp",
+                "/config.php.\u{17f}WP",
+            ] {
+                let r = h.run(&request(Method::GET, path)).await;
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} {fallback:?}");
+                assert!(body(r).await.is_empty(), "{path} {fallback:?}");
+            }
         }
     }
 }
