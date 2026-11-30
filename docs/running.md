@@ -2577,7 +2577,7 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
 | `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`: how long to sign the authorization for. |
-| `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, at least `max_timeout_seconds`. Never offered: the longest authorization accepted. One whose `validBefore` is more than this plus 60 seconds (clock skew) away is refused. Some clients ignore the offer and always sign for an hour (the Go x402 SDK's exact EVM client does); set `3600` to accept them, at the cost of replay record entries that live that long. |
+| `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, at least `max_timeout_seconds`. Never offered: the longest authorization accepted. One whose `validBefore - now` is more than this plus 60 seconds (clock skew) is refused. Some clients ignore the offer and always sign for an hour (the Go x402 SDK's exact EVM client does); set `3600` to accept them, at the cost of replay record entries that live that long. |
 | `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](#replay-record) holds. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
@@ -2603,14 +2603,17 @@ directory.
    JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is
    not contacted. Log `x402 = "challenged"`.
 2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
-   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, its `payload` is
-   exactly an EIP-3009 `signature` and `authorization` (the latter with exactly `from`, `to`, `value`,
-   `validAfter`, `validBefore` and `nonce`, all strings; any other member, such as
-   `permit2Authorization`, is refused, since Permit2 is not supported), and the authorization
-   window is current. Its `validBefore` must be more than 6 seconds away (the reference facilitator's
-   floor; it does not guarantee time to settle, since verify and settle may take up to 2 and 5 seconds)
-   and at most `max_authorization_seconds` plus 60 seconds of clock skew away, so a client cannot sign
-   one authorization that stays usable for years. A failure is a fresh `402` with `error` set. Log
+   most 8192 bytes, and is x402 version 2. Its `accepted` has the offer's `scheme`, `network` and
+   `amount` exactly, and its `asset` and `payTo` ignoring ASCII letter case; its `maxTimeoutSeconds`
+   and `extra` are not compared, and neither is `resource`. Its `payload` is exactly an EIP-3009
+   `signature` and `authorization` (the latter with exactly `from`, `to`, `value`, `validAfter`,
+   `validBefore` and `nonce`, all strings; any other member, such as `permit2Authorization`, is
+   refused, since Permit2 is not supported). The authorization's `value` is the offered `amount`
+   exactly and its `to` is the offered `payTo` ignoring case. Its window is current: `validAfter` is
+   not after now, and `validBefore - now` is more than 6 seconds (the reference facilitator's floor;
+   it does not guarantee time to settle, since verify and settle may take up to 2 and 5 seconds) and
+   at most `max_authorization_seconds` plus 60 seconds of clock skew, so a client cannot sign one
+   authorization that stays usable for years. A failure is a fresh `402` with `error` set. Log
    `invalid`.
 3. Replay check, still without any call: the authorization (its payer address and EIP-3009 nonce,
    compared as bytes, so hex case does not matter) is recorded before verify. One that is already
