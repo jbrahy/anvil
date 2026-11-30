@@ -5,7 +5,8 @@
 # working directory; maps, lists, [asn] and bot lists are relative to this file's directory).
 # `validate` and `run` need these directories first. See README.md.
 #
-#   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/extra
+#   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin \
+#     /tmp/anvil-kitchen-sink/extra
 #   anvil validate examples/kitchen-sink/anvil.toml
 #   anvil run examples/kitchen-sink/anvil.toml
 #
@@ -16,9 +17,9 @@
 
 [global]
 user = "anvil"                      # accepted and not used: anvil does not change user
-# The directory must exist and be writable by its owner only. On Linux with Landlock it must
-# also hold nothing else anvil uses, which here it does: see README.md, "Linux".
-admin_socket = "/tmp/anvil-kitchen-sink/admin.sock"
+# The directory must exist, be writable by its owner only and hold nothing else anvil uses
+# (a sandboxed run on Linux refuses to start otherwise), so the socket has one of its own.
+admin_socket = "/tmp/anvil-kitchen-sink/admin/admin.sock"
 # admin_group = "anvil-admin"       # commented out: the group must exist on this host and the
 #                                     user running anvil must be in it; no name suits every host
 
@@ -324,6 +325,10 @@ then = [{ deny = 403 }]
 [[listeners.rules]]
 match = { path = "/needs-token", header = { name = "X-Demo-Token", present = false } }
 then = [{ respond = { status = 401, body = "token required\n" } }]
+
+[[listeners.rules]]
+match = { path = "/search", query = { param = "q", present = false } }
+then = [{ respond = { status = 400, body = "q required\n" } }]
 
 [[listeners.rules]]
 match = { query = { param = "trace", present = true } }

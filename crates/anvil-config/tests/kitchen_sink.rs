@@ -4,6 +4,10 @@
 //! `..`) and exhaustive matches (no `_` arm), so a new field or variant fails to compile
 //! here until it is handled. Each option the example sets is recorded under a label, and the
 //! labels recorded must equal `EXPECTED`. Comments in the file cannot satisfy it.
+//!
+//! Adding a field or variant: the compile error is only the first step. Record a label for it
+//! in the walk AND add that label to `EXPECTED`, then give it an example. Binding it to `_`
+//! alone would leave it unchecked.
 
 use anvil_config::schema::*;
 use std::collections::BTreeSet;
@@ -58,7 +62,7 @@ const EXPECTED: &str = "
     method.one method.many
     header.name header.exact header.contains header.contains_any header.regex
     header.present=true header.present=false
-    query.param query.exact query.present
+    query.param query.exact query.present=true query.present=false
     src_ip.list src_ip.cidrs
     var.name var.equals
     rate.table rate.counter=http_req_rate rate.counter=http_err_rate rate.counter=conn_cur
@@ -66,7 +70,7 @@ const EXPECTED: &str = "
     asn.in asn.not_in
     action.set_header action.del_header action.set_var action.set_real_ip action.site.named
     action.site.from_map action.proxy action.redirect action.respond
-    action.respond.content_type action.deny action.track action.inc_gpc action.tarpit
+    action.respond.content_type action.respond.body action.deny action.track action.inc_gpc action.tarpit
     action.tarpit.status action.tarpit.delay action.tarpit.defaults action.x402
     action.x402.price action.x402.default_price action.handler
     response.set_header response.set_header.always response.set_header.not_always
@@ -574,7 +578,8 @@ impl Walk {
             self.see("match.query", true);
             self.see("query.param", !param.is_empty());
             self.see("query.exact", exact.is_some());
-            self.see("query.present", present.is_some());
+            self.see("query.present=true", *present == Some(true));
+            self.see("query.present=false", *present == Some(false));
         }
         if let Some(ip) = src_ip {
             self.see("match.src_ip", true);
@@ -639,9 +644,10 @@ impl Walk {
             Action::Respond {
                 status: _,
                 content_type,
-                body: _,
+                body,
             } => {
                 self.see("action.respond.content_type", content_type.is_some());
+                self.see("action.respond.body", !body.is_empty());
                 "action.respond"
             }
             Action::Deny(_) => "action.deny",
@@ -708,4 +714,28 @@ fn the_kitchen_sink_example_covers_every_option() {
         missing.is_empty() && unlisted.is_empty(),
         "examples/kitchen-sink/anvil.toml lacks: {missing:?}\nrecorded but not in EXPECTED: {unlisted:?}"
     );
+}
+
+/// Regression caught: the admin socket shares its directory with the certificate store or an
+/// extra sandbox path, so a sandboxed `run` refuses to start on Linux. Checked here because
+/// anvil itself checks it only where Landlock applies.
+#[test]
+fn the_kitchen_sink_admin_socket_has_a_directory_of_its_own() {
+    let src = std::fs::read_to_string(EXAMPLE).unwrap();
+    let config = anvil_config::parse_str(&src, Path::new(EXAMPLE)).unwrap();
+    let socket = config.global.admin_socket.unwrap();
+    let dir = socket.parent().unwrap();
+    let sandbox = config.global.sandbox;
+    let store = config.acme.unwrap().store;
+    for path in std::iter::once(&store)
+        .chain(&sandbox.extra_read)
+        .chain(&sandbox.extra_read_write)
+    {
+        assert!(
+            !path.starts_with(dir),
+            "{} lies under the admin socket's directory {}",
+            path.display(),
+            dir.display()
+        );
+    }
 }

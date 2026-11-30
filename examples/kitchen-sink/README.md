@@ -3,8 +3,10 @@
 [`anvil.toml`](anvil.toml) holds an example of every option that can live in one config, for trying
 anvil's features by hand. Everything stays on this machine: names are under `localhost` or
 `example.test`, the wallet is a placeholder and nothing listens at the CA, DNS, facilitator or
-click server addresses unless you start something there. `crates/anvil-config/tests/kitchen_sink.rs`
-fails when the schema gains a field or variant that has no example here, or when one is removed.
+click server addresses unless you start something there. One exception: on glibc Linux, with the
+sandbox mode not `off`, `anvil run` asks the system resolver once for `warmup.invalid` at startup, so
+a query can leave the machine. `crates/anvil-config/tests/kitchen_sink.rs` fails when the schema
+gains a field or variant that has no example here, or when one is removed.
 
 ## Run it
 
@@ -12,14 +14,15 @@ All commands run from the repository root (`ca_roots_file` and upstream `tls.ca_
 to the working directory).
 
 ```bash
-mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/extra
+mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra
 cargo run -q -p anvil -- validate examples/kitchen-sink/anvil.toml       # prints "ok: ..."
 cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # tables, certificates, sandbox
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml
 ```
 
-`validate` needs both directories: the admin socket's parent and the `extra_read_write` path must
-exist. `/tmp/anvil-kitchen-sink` must belong to you and not be writable by group or others.
+`validate` needs the admin socket's parent and the `extra_read_write` path to exist. The directories
+must belong to you and not be writable by group or others. The socket has a directory of its own
+because a sandboxed `run` on Linux refuses a socket directory that holds anything else anvil uses.
 
 Origins are optional. Without them proxied requests answer 502 or 503 while everything anvil
 answers itself works. For the plain ones, in other terminals:
@@ -40,6 +43,7 @@ curl -i  -H 'X-Demo-Client-IP: 192.0.2.5' http://127.0.0.1:18200/               
 curl -i  -A 'my-scraper' http://127.0.0.1:18200/                                 # header deny
 curl -i  http://127.0.0.1:18200/needs-token                                      # header absent
 curl -i 'http://127.0.0.1:18200/x?debug=1'                                       # query
+curl -i  http://127.0.0.1:18200/search                                           # query absent
 for i in 1 2 3 4 5 6 7; do curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18200/api; done   # rate limit
 for i in 1 2 3 4 5; do curl -s -o /dev/null -w '%{http_code} %{time_total}\n' http://127.0.0.1:18200/flag; done   # inc_gpc, tarpit
 curl -s -o /dev/null -w '%{http_code} %{time_total}\n' http://127.0.0.1:18200/slow               # tarpit
@@ -48,7 +52,8 @@ curl -i  http://127.0.0.1:18200/paid                                            
 curl -i  http://127.0.0.1:18200/go/abc123                                        # click_redirect: 502, no click server
 curl -i  -H 'Host: static.localhost' http://127.0.0.1:18200/                     # host matcher
 curl -I  -H 'Host: mapped.localhost' http://127.0.0.1:18200/anvil.toml           # map
-cargo run -q -p anvil -- admin show-server --socket /tmp/anvil-kitchen-sink/admin.sock
+cargo run -q -p anvil -- admin show-server --socket /tmp/anvil-kitchen-sink/admin/admin.sock
+cargo run -q -p anvil -- reload --socket /tmp/anvil-kitchen-sink/admin/admin.sock
 ```
 
 Stop it with Ctrl-C.
@@ -56,8 +61,8 @@ Stop it with Ctrl-C.
 ### HTTPS
 
 No certificate is committed and, as configured, none is ordered, so the HTTPS listener has nothing
-to serve until you give it one. A throwaway self-signed one, outside the repository, before `run`
-(or followed by `anvil reload`):
+to serve until you give it one. Make a throwaway self-signed one, outside the repository, before
+`run` (or afterwards, followed by the reload command below):
 
 ```bash
 mkdir -m 700 -p /tmp/anvil-kitchen-sink/store /tmp/anvil-kitchen-sink/store/certs \
@@ -66,6 +71,8 @@ mkdir -m 700 -p /tmp/anvil-kitchen-sink/store /tmp/anvil-kitchen-sink/store/cert
   -subj /CN=app.localhost -addext 'subjectAltName=DNS:app.localhost,DNS:static.localhost' \
   -keyout /tmp/anvil-kitchen-sink/store/certs/app.localhost/privkey.pem \
   -out /tmp/anvil-kitchen-sink/store/certs/app.localhost/fullchain.pem)
+# If anvil was already running:
+cargo run -q -p anvil -- reload --socket /tmp/anvil-kitchen-sink/admin/admin.sock
 curl -ik --resolve static.localhost:18243:127.0.0.1 https://static.localhost:18243/
 ```
 
@@ -138,11 +145,3 @@ number the groups.
 | 18209 | x402 facilitator |
 | 18253, 18254 (UDP) | DNS resolver and nameserver |
 | 14000 | ACME directory (Pebble) |
-
-## Linux
-
-Where Landlock applies, `run` refuses an admin socket directory that also holds anything else anvil
-uses, and here `/tmp/anvil-kitchen-sink/` holds the store and the `extra` directory as well, in
-`best-effort` mode too. Before running on such a host, give the socket its own directory: set
-`admin_socket = "/tmp/anvil-kitchen-sink-admin/admin.sock"`, create that directory with mode 700,
-and pass the same path to `anvil admin --socket`. macOS has no Landlock and runs the file as it is.
