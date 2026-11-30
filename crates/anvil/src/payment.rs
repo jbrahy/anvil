@@ -9,10 +9,11 @@
 //!
 //! Each authorization (payer and nonce) is recorded in the runtime's replay set before verify,
 //! so of two requests carrying it only one reaches the facilitator. The entry is released
-//! whenever nothing was charged (verify failed, the response was not settled, or the
-//! facilitator answered that settle failed or was never called) and kept until the
-//! authorization's `validBefore` once it was, or may have been: settle succeeded, or its call
-//! failed or was cut short with the outcome unknown.
+//! whenever nothing was charged (verify failed, the response was not settled, the
+//! facilitator answered that settle failed and named no transaction, or settle was never
+//! called) and kept until the authorization's `validBefore` once it was, or may have been:
+//! settle succeeded, it failed naming a transaction, or its call failed or was cut short
+//! with the outcome unknown.
 
 use crate::access_log::{OutcomeKind, X402Log};
 use crate::core::{LocalParts, error_parts};
@@ -282,8 +283,11 @@ pub(crate) async fn settle(
             };
         }
         Ok(s) => {
-            // The facilitator answered that it did not settle.
-            paid.claim.release();
+            // The facilitator answered that it did not settle. Released only when it names no
+            // transaction: one it did send may still land on chain, so that entry is kept.
+            if s.transaction.is_empty() {
+                paid.claim.release();
+            }
             s
         }
         Err(e) => {

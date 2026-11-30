@@ -2339,10 +2339,11 @@ accepts one EIP-3009 nonce twice).
   check holds to at most `max_authorization_seconds` plus 60 seconds away.
 - It is removed at once when nothing was charged, so the same signature can be retried: verify said
   invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator answered that
-  settle failed, settle was refused by the in-flight cap (no call), or the request ended before
-  settle.
-- It is kept until `validBefore` when the payment was charged, or may have been: settle succeeded, or
-  the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
+  settle failed and named no transaction, settle was refused by the in-flight cap (no call), or the
+  request ended before settle.
+- It is kept until `validBefore` when the payment was charged, or may have been: settle succeeded,
+  the facilitator answered that settle failed but named a transaction (it may still land on chain),
+  or the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
   `settle_outcome_unknown` should check the chain before signing a new authorization, because the
   first one may have been paid.
 - Two limits, and when either is reached, after dropping expired entries, new payments get a `402`

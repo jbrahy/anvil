@@ -461,6 +461,47 @@ async fn replay_full_refuses_new_payments() {
     }
 }
 
+/// Regression (B10, round 1): a settle answered `success: false` but naming a transaction
+/// released the entry, though a transaction may have gone on chain, so the same signature was
+/// verified and settled again. Kept: the retry is refused as used. With no transaction named,
+/// it is released and the retry goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_failure_naming_a_transaction_keeps_entry() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let failed_with_tx = Answer::Json(json!({
+            "success": false,
+            "errorReason": "transaction_failed",
+            "payer": PAYER,
+            "transaction": format!("0x{}", "cd".repeat(32)),
+            "network": "eip155:8453",
+        }));
+        let sig = signature(&required);
+        t.fake.script(vec![valid()], vec![failed_with_tx]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        t.fake.script(vec![valid()], vec![settled()]);
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 1), "{proto:?}");
+
+        let sig = signature(&required);
+        t.fake
+            .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 402, "{proto:?}");
+        t.fake.script(vec![valid()], vec![settled()]);
+        assert_eq!(t.paid_get("/a", &sig).await.status, 200, "{proto:?}");
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (3, 3), "{proto:?}");
+    }
+}
+
 /// Regression (B10): the replay record kept per config snapshot, so a reload forgets every
 /// settled payment and they can all be replayed. After a reload to another facilitator, a
 /// payment settled before it is still refused and the new facilitator never sees it.
