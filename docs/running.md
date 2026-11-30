@@ -1983,7 +1983,10 @@ Fixed limits, for all handlers together:
 | 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
 
 There is no per-client share of the 1024. A client that goes away cancels its call (on
-HTTP/1 a half-close after the request counts as gone), and nothing is written.
+HTTP/1 a half-close after the request counts as gone), and nothing is written. Blocking
+file work (a [`static_files`](#static_files) open and read) cannot be cancelled: a call
+given up on keeps its place in the 1024 until that work ends, so a hung filesystem fills
+the cap (503s) rather than piling up blocked threads past it.
 
 ### click_redirect
 

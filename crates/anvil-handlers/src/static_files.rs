@@ -89,11 +89,19 @@ impl StaticFilesConfig {
 
 pub struct StaticFilesHandler {
     config: StaticFilesConfig,
+    /// Test seam: run on the blocking pool before the path is opened, to hold the blocking
+    /// work the way a hung filesystem would.
+    #[cfg(test)]
+    before_open: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl StaticFilesHandler {
     pub fn new(config: StaticFilesConfig) -> Self {
-        StaticFilesHandler { config }
+        StaticFilesHandler {
+            config,
+            #[cfg(test)]
+            before_open: None,
+        }
     }
 }
 
@@ -125,7 +133,7 @@ impl StaticFilesHandler {
                 .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
             return r;
         }
-        match self.resolve(request.path()).await {
+        match self.resolve(request).await {
             Resolved::File { content_type, body } => {
                 let body = if *request.method() == Method::HEAD {
                     Bytes::new()
@@ -150,14 +158,25 @@ impl StaticFilesHandler {
     }
 
     /// [`resolve_beneath`] on the blocking pool: opening and reading a file are blocking
-    /// calls.
-    async fn resolve(&self, path: &str) -> Resolved {
+    /// calls. The request's [slot](crate::Slot) goes with it, so a call given up on (the
+    /// time limit, the client gone) keeps its in-flight slot until the blocking work ends.
+    async fn resolve(&self, request: &HandlerRequest) -> Resolved {
         let root = Arc::clone(&self.config.root_fd);
         let fallback = self.config.fallback.clone();
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || resolve_beneath(&root, fallback.as_deref(), &path))
-            .await
-            .unwrap_or(Resolved::Failed)
+        let path = request.path().to_owned();
+        let slot = request.slot();
+        #[cfg(test)]
+        let before_open = self.before_open.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            #[cfg(test)]
+            if let Some(hold) = before_open {
+                hold();
+            }
+            resolve_beneath(&root, fallback.as_deref(), &path)
+        })
+        .await
+        .unwrap_or(Resolved::Failed)
     }
 }
 
@@ -872,5 +891,69 @@ mod tests {
         let h = StaticFilesHandler::new(config(dir.path(), Some("index.html")));
         let r = h.run(&request(Method::GET, "/f.txt/more")).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Fix round 3: the blocking open and read is not cancelled when the runner's time
+    /// limit fires, so on a hung filesystem abandoned reads freed their slot and could
+    /// pile up past the in-flight cap. The slot now stays taken until the blocking work
+    /// ends: with one slot, a call after a timed-out one is refused as busy, without
+    /// starting more blocking work, until the held read finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_read_keeps_its_slot_until_it_ends() {
+        use crate::{Failure, Runner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let dir = tempdir();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        // Held until `release` is dropped: `recv` then returns at once, now and after.
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut handler = StaticFilesHandler::new(config(dir.path(), None));
+        handler.before_open = Some({
+            let (gate, started) = (gate.clone(), started.clone());
+            Arc::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _ = gate.lock().map(|g| g.recv());
+            })
+        });
+        let handler: Arc<dyn Handler> = Arc::new(handler);
+        let runner = Runner::new(1, Duration::from_millis(100));
+        let got = runner
+            .run(handler.clone(), request(Method::GET, "/a.txt"))
+            .await;
+        assert_eq!(got.map(drop), Err(Failure::Timeout));
+        // Time for the runtime to drop the aborted call's future, which used to free the
+        // slot while the blocking read went on.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..5 {
+            let got = runner
+                .run(handler.clone(), request(Method::GET, "/a.txt"))
+                .await;
+            assert_eq!(got.map(drop), Err(Failure::Busy));
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "more blocking work started"
+        );
+        drop(release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match runner
+                .run(handler.clone(), request(Method::GET, "/a.txt"))
+                .await
+            {
+                Ok(r) => {
+                    assert_eq!(r.status(), StatusCode::OK);
+                    break;
+                }
+                Err(Failure::Busy) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
     }
 }
