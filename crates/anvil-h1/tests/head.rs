@@ -544,3 +544,37 @@ fn parse_head_in_pieces_keeps_reads_ascending() {
         .collect();
     assert_eq!(ends, [9, 20, head.len()]);
 }
+
+/// Regression: a head with more fields than an `http::HeaderMap` holds (24,576) panicked
+/// in `HeaderMap::with_capacity` when `max_headers` let it through. It is 431, as for
+/// any head over `max_headers`. Both duplicate and distinct names.
+#[test]
+fn header_count_past_the_headermap_ceiling_is_431() {
+    let l = HeadLimits {
+        max_header_bytes: 1 << 20,
+        max_headers: 40_000,
+        ..limits()
+    };
+    let head = |fields: usize, distinct: bool| {
+        let mut h = String::from("GET / HTTP/1.1\r\nHost: a.example\r\n");
+        for i in 1..fields {
+            if distinct {
+                h += &format!("a{i}: 1\r\n");
+            } else {
+                h += "A: 1\r\n";
+            }
+        }
+        h + "\r\n"
+    };
+    for distinct in [false, true] {
+        let (h, _) = parse_head(head(24_576, distinct).as_bytes(), &l).unwrap();
+        assert_eq!(h.headers.len(), 24_576);
+        match parse_head(head(24_577, distinct).as_bytes(), &l) {
+            Err(HeadError::Reject(r)) => {
+                assert_eq!(r.status.as_u16(), 431);
+                assert_eq!(r.reason, "too many headers");
+            }
+            other => panic!("expected 431, got {other:?}"),
+        }
+    }
+}

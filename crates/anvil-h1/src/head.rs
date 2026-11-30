@@ -9,6 +9,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 #[derive(Debug, Clone, Copy)]
 pub struct HeadLimits {
     pub max_header_bytes: usize,
+    /// Most header fields a head may carry; more is 431 "too many headers". An
+    /// `http::HeaderMap` holds at most 24,576 fields, so a head with more is refused the
+    /// same way whatever this is set to.
     pub max_headers: usize,
     pub max_body: u64,
 }
@@ -52,6 +55,14 @@ pub enum HeadError {
 
 fn rej(status: StatusCode, reason: &'static str) -> HeadError {
     HeadError::Reject(Reject { status, reason })
+}
+
+/// More fields than `max_headers`, or than an `http::HeaderMap` holds.
+fn too_many_headers() -> HeadError {
+    rej(
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        "too many headers",
+    )
 }
 
 fn bad(reason: &'static str) -> HeadError {
@@ -236,10 +247,7 @@ fn parse_complete(
         Ok(httparse::Status::Complete(n)) if n == end => {}
         Ok(_) => return Err(bad("malformed request head")),
         Err(httparse::Error::TooManyHeaders) => {
-            return Err(rej(
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                "too many headers",
-            ));
+            return Err(too_many_headers());
         }
         Err(httparse::Error::Version) => {
             return Err(rej(
@@ -264,7 +272,8 @@ fn parse_complete(
         .map_err(|_| bad("invalid method"))?;
     let target = parsed.path.unwrap_or("");
 
-    let mut headers = HeaderMap::with_capacity(parsed.headers.len());
+    let mut headers =
+        HeaderMap::try_with_capacity(parsed.headers.len()).map_err(|_| too_many_headers())?;
     for h in parsed.headers.iter() {
         let name =
             HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| bad("invalid header name"))?;
@@ -272,7 +281,9 @@ fn parse_complete(
             return Err(bad("invalid header value"));
         }
         let value = HeaderValue::from_bytes(h.value).map_err(|_| bad("invalid header value"))?;
-        headers.append(name, value);
+        headers
+            .try_append(name, value)
+            .map_err(|_| too_many_headers())?;
     }
 
     let valid = validate_request(&method, target, &headers).map_err(HeadError::Reject)?;
