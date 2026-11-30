@@ -34,7 +34,7 @@ const REFUSED_HEADERS: [&str; 10] = [
 ];
 
 /// One request to replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub method: String,
@@ -42,6 +42,20 @@ pub struct Request {
     pub host: String,
     #[serde(deserialize_with = "unique_keys")]
     pub headers: BTreeMap<String, String>,
+}
+
+/// A query and header values can be secrets or personal data: `Debug` shows neither.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = &self.path[..self.path.find('?').unwrap_or(self.path.len())];
+        let headers: Vec<&String> = self.headers.keys().collect();
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("host", &self.host)
+            .field("path", &path)
+            .field("headers", &headers)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Which part of a [`Request`] cannot be sent.

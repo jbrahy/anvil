@@ -10,7 +10,7 @@ pub(crate) const RETRY_AFTER: &str =
     "anvil adds Retry-After to a 429 answered after a rate match, HAProxy does not";
 
 /// One phase's anvil rules, in order, leaving out what could never run.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct RuleList {
     pub rules: Vec<Table>,
     /// Matchers of rules that end evaluation, with their HAProxy line.

@@ -1,6 +1,10 @@
 //! The parsed form of an haproxy.cfg. Nothing here is interpreted: the model keeps
 //! every word and its line so a later mapping pass can report what it cannot translate.
+//!
+//! The words hold passwords and tokens, so `Debug` shows keywords, section names, line
+//! numbers and counts of the rest, never arguments or file paths.
 
+use std::fmt;
 use std::path::PathBuf;
 
 /// A whole parsed configuration, in file order within each list.
@@ -34,7 +38,7 @@ pub enum SectionKind {
     Other(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Section {
     pub kind: SectionKind,
     pub name: Option<String>,
@@ -56,7 +60,7 @@ pub struct Section {
     pub directives: Vec<Directive>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Directive {
     /// The first word of the line.
     pub name: String,
@@ -97,7 +101,7 @@ pub enum FileKind {
     Include,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReferencedFile {
     pub kind: FileKind,
     /// As written, without a `file@` or `opt@` prefix. Not resolved or checked.
@@ -105,4 +109,37 @@ pub struct ReferencedFile {
     pub referenced_from_line: usize,
     /// Written with `opt@`: HAProxy accepts a missing file.
     pub optional: bool,
+}
+
+impl fmt::Debug for Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Section")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("from", &self.from)
+            .field("extra_args", &self.extra_args.len())
+            .field("line", &self.line)
+            .field("directives", &self.directives)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Directive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Directive")
+            .field("name", &self.name)
+            .field("args", &self.args.len())
+            .field("line", &self.line)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ReferencedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReferencedFile")
+            .field("kind", &self.kind)
+            .field("line", &self.referenced_from_line)
+            .field("optional", &self.optional)
+            .finish_non_exhaustive()
+    }
 }

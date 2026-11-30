@@ -45,7 +45,7 @@ pub struct ParseError {
 }
 
 /// The words of one line, after joining continuations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LogicalLine {
     /// First physical line, counted from 1.
     pub line: usize,
@@ -54,6 +54,16 @@ pub(crate) struct LogicalLine {
     pub env_expansion: bool,
     /// More than one physical line was joined.
     pub continued: bool,
+}
+
+/// The words can be credentials: only their number is shown.
+impl std::fmt::Debug for LogicalLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogicalLine")
+            .field("line", &self.line)
+            .field("words", &self.words.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Split `text` into logical lines, following HAProxy's quoting and escaping rules.
@@ -356,5 +366,16 @@ mod tests {
         assert_eq!(error("a \\xzz"), (1, BadHexEscape));
         assert_eq!(error("a \\x+1"), (1, BadHexEscape));
         assert_eq!(error("a\nb \\xff"), (2, InvalidUtf8));
+    }
+
+    /// Regression: a derived `Debug` prints the words of a line, credentials included.
+    #[test]
+    fn debug_shows_a_line_without_its_words() {
+        let lines = tokenize("password pl4nteds3cret\n").unwrap();
+        for text in [format!("{lines:?}"), format!("{lines:#?}")] {
+            assert!(!text.contains("pl4nteds3cret"), "{text}");
+            assert!(!text.contains("password"), "{text}");
+            assert!(text.contains("words: 2"), "{text}");
+        }
     }
 }

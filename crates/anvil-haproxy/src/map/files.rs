@@ -20,7 +20,7 @@ pub enum CopiedKind {
 }
 
 /// A file to write beside the config.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CopiedFile {
     /// The file it was made from, canonicalized.
     pub source: PathBuf,
@@ -30,6 +30,18 @@ pub struct CopiedFile {
     pub kind: CopiedKind,
     /// Its name under `[maps]` or `[lists]`.
     pub name: String,
+}
+
+/// The contents can be secret: only their length is shown.
+impl std::fmt::Debug for CopiedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopiedFile")
+            .field("target", &self.target)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("bytes", &self.contents.len())
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct Files {

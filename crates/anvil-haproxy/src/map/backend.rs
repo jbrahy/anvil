@@ -14,7 +14,7 @@ const HOSTNAME: &str = "anvil resolves a hostname server on every new connection
                         at startup unless resolvers are set; a dns_ttl may suit better";
 
 /// A backend (or the backend side of a `listen`) in the output.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Site {
     pub upstream: Option<Table>,
     pub rules: RuleList,

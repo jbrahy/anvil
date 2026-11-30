@@ -14,7 +14,7 @@ const REDACTED: &str = "<redacted>";
 
 /// A directive, or part of one, that the output does not reproduce. `args` have
 /// credentials replaced; nothing here is escaped (see `MapResult::report_text`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Unsupported {
     pub section: String,
     pub directive: String,
@@ -22,6 +22,19 @@ pub struct Unsupported {
     pub line: usize,
     pub closest_anvil_concept: Option<String>,
     pub reason: String,
+}
+
+/// Redaction only knows what looks like a credential, so `Debug` shows no argument.
+impl std::fmt::Debug for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unsupported")
+            .field("section", &self.section)
+            .field("directive", &self.directive)
+            .field("args", &self.args.len())
+            .field("line", &self.line)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Unsupported {

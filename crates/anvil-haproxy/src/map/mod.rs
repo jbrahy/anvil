@@ -25,7 +25,7 @@ use files::Files;
 use report::{BEHAVIOR, Report};
 use section::{Line, Setting, header_problem, setting};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -36,7 +36,6 @@ use values::{int, number, string, table};
 const CERT_STORE: &str = "anvil-store";
 
 /// The outcome of a conversion.
-#[derive(Debug)]
 pub struct MapResult {
     /// `toml`, parsed. With no listeners there is nothing anvil could serve.
     pub config: anvil_config::Config,
@@ -51,6 +50,20 @@ pub struct MapResult {
     pub translated: BTreeSet<usize>,
     /// The input's directory, which the output may not go into.
     pub(crate) base_dir: Option<PathBuf>,
+}
+
+/// The config, the copied files and the report's entries hold config text, which can be
+/// secret: only names, counts and line numbers are shown.
+impl fmt::Debug for MapResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MapResult")
+            .field("listeners", &self.config.listeners.len())
+            .field("copied_files", &self.copied_files)
+            .field("unsupported", &self.unsupported.len())
+            .field("notes", &self.notes.len())
+            .field("translated", &self.translated)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MapResult {
