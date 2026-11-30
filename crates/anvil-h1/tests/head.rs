@@ -1,4 +1,4 @@
-use anvil_h1::{BodyFraming, HeadError, HeadLimits, RequestHead, parse_head};
+use anvil_h1::{BodyFraming, HeadError, HeadLimits, HeadScan, RequestHead, parse_head};
 
 fn limits() -> HeadLimits {
     HeadLimits {
@@ -344,4 +344,195 @@ fn rejection_ignores_bytes_after_head() {
     // A bare LF in the body must not turn a good head into a rejection.
     let raw = "POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\n\r\n\n\r\r";
     assert!(parse_head(raw.as_bytes(), &limits()).is_ok());
+}
+
+// `HeadScan` must answer exactly as `parse_head` does on the same bytes, however the
+// head is cut into reads (B13: the scan resumes where the last one stopped).
+
+fn outcome(r: Result<(RequestHead, usize), HeadError>) -> String {
+    format!("{r:?}")
+}
+
+/// Feeds `input` to one `HeadScan` as the prefixes ending at `cuts` (ascending) and then
+/// at its full length, checking every answer against `parse_head` on the same prefix,
+/// up to the first answer that is not `Incomplete`.
+fn check_pieces(input: &[u8], cuts: &[usize], l: &HeadLimits) {
+    let mut scan = HeadScan::new();
+    for &end in cuts.iter().chain(std::iter::once(&input.len())) {
+        let want = parse_head(&input[..end], l);
+        let done = !matches!(want, Err(HeadError::Incomplete));
+        assert_eq!(
+            outcome(scan.parse(&input[..end], l)),
+            outcome(want),
+            "input {:?}, cuts {cuts:?}, at {end}, max_header_bytes {}",
+            String::from_utf8_lossy(input),
+            l.max_header_bytes
+        );
+        if done {
+            return;
+        }
+    }
+}
+
+/// One byte at a time, then every 2-way split.
+fn check_splits(input: &[u8], l: &HeadLimits) {
+    let every: Vec<usize> = (1..input.len()).collect();
+    check_pieces(input, &every, l);
+    for cut in 1..input.len() {
+        check_pieces(input, &[cut], l);
+    }
+}
+
+/// Limits around where `input` ends its head and where it ends.
+fn limits_around(input: &[u8]) -> Vec<HeadLimits> {
+    let end = input
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4);
+    let mut maxes = vec![
+        1,
+        2,
+        3,
+        4,
+        5,
+        16384,
+        input.len().saturating_sub(1),
+        input.len(),
+    ];
+    maxes.push(input.len() + 1);
+    if let Some(e) = end {
+        maxes.extend([e - 1, e, e + 1]);
+    }
+    maxes
+        .into_iter()
+        .map(|m| HeadLimits {
+            max_header_bytes: m,
+            ..limits()
+        })
+        .collect()
+}
+
+fn corpus() -> Vec<Vec<u8>> {
+    let long = format!("GET / HTTP/1.1\r\n{H}X-A: {}\r\n\r\n", "a".repeat(60));
+    let three = "GET / HTTP/1.1\r\nHost: a.example\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+    [
+        "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.example\r\n\r\nGET /next HTTP/1.1\r\n",
+        "POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\n\r\n\n\r\r",
+        "POST / HTTP/1.1\r\nHost: a.example\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello",
+        "POST / HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.0\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\nHost: a.example\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.example\rX\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.example\r\n\n",
+        "GET / HTTP/1.1\r\nHost: a.example\r\n\r\r\n",
+        "GET / HTTP/1.1\r\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.example\r\nX: a\r\n b\r\n\r\n",
+        "\r\nGET / HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        "\nGET / HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        "\rGET / HTTP/1.1\r\nHost: a.example\r\n\r\n",
+        "\r\n\r\n",
+        "\r\r\n\n",
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.exa",
+        "GET / HTTP/1.1\r",
+        &long,
+        three,
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect()
+}
+
+#[test]
+fn head_scan_matches_parse_head_at_every_split() {
+    for input in corpus() {
+        for l in limits_around(&input) {
+            check_splits(&input, &l);
+        }
+        let few = HeadLimits {
+            max_headers: 3,
+            ..limits()
+        };
+        check_splits(&input, &few);
+    }
+}
+
+#[test]
+fn head_scan_matches_parse_head_in_three_pieces() {
+    for input in corpus() {
+        for a in 1..input.len() {
+            for b in a + 1..input.len() {
+                check_pieces(&input, &[a, b], &limits());
+            }
+        }
+    }
+}
+
+/// Inputs built from the bytes the scan cares about, in a fixed pseudo-random order.
+#[test]
+fn head_scan_matches_parse_head_on_generated_inputs() {
+    const ALPHABET: &[u8] = b"\r\r\n\n\r\n:a ";
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for i in 0..3000 {
+        let mut input = if i % 2 == 0 {
+            b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec()
+        } else {
+            Vec::new()
+        };
+        let len = (next() % 24) as usize;
+        input.extend((0..len).map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize]));
+        if input.is_empty() {
+            continue;
+        }
+        let l = HeadLimits {
+            max_header_bytes: 1 + (next() % 48) as usize,
+            ..limits()
+        };
+        check_splits(&input, &l);
+        check_splits(&input, &limits());
+    }
+}
+
+/// The size limit holds for a head fed one byte at a time: exactly at the limit is
+/// accepted, one byte over is 431, and so is a buffer that reaches the limit with no
+/// terminator yet.
+#[test]
+fn head_scan_limit_is_exact_when_trickled() {
+    let head = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+    let feed = |input: &[u8], max: usize| {
+        let l = HeadLimits {
+            max_header_bytes: max,
+            ..limits()
+        };
+        let mut scan = HeadScan::new();
+        for end in 1..=input.len() {
+            match scan.parse(&input[..end], &l) {
+                Err(HeadError::Incomplete) => {}
+                other => return (end, other),
+            }
+        }
+        panic!(
+            "incomplete after all of {:?}",
+            String::from_utf8_lossy(input)
+        );
+    };
+    let (at, r) = feed(head, head.len());
+    assert_eq!(at, head.len());
+    assert_eq!(r.unwrap().1, head.len());
+    let (at, r) = feed(head, head.len() - 1);
+    // Rejected once the buffer is full, before the final LF arrives.
+    assert_eq!(at, head.len() - 1);
+    match r {
+        Err(HeadError::Reject(r)) => assert_eq!(r.status.as_u16(), 431),
+        other => panic!("expected 431, got {other:?}"),
+    }
 }

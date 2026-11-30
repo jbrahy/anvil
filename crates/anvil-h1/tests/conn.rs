@@ -390,6 +390,62 @@ async fn trickled_head_scan_work_is_linear() {
     );
 }
 
+/// What `next_request` answers for `pieces`, each sent as its own read.
+async fn answer_in_reads(pieces: &[&[u8]], l: ConnLimits) -> String {
+    let (mut client, mut conn) = pair(l);
+    let writer = async {
+        for p in pieces {
+            client.write_all(p).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (res, ()) = tokio::join!(conn.next_request(), writer);
+    match res {
+        Ok(Some(head)) => format!("Ok({head:?})"),
+        Err(ConnError::Reject(r)) => format!("Err({r:?})"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The end of the head, or a bare CR or LF, is found wherever the reads split it, with the
+/// answer the whole head gets in one read.
+#[tokio::test(start_paused = true)]
+async fn head_split_across_two_reads_at_every_point() {
+    let inputs: [&[u8]; 4] = [
+        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.test\nX: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.test\rX: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\r\n\r\n",
+    ];
+    for input in inputs {
+        let whole = answer_in_reads(&[input], limits()).await;
+        for cut in 1..input.len() {
+            let (a, b) = input.split_at(cut);
+            assert_eq!(
+                answer_in_reads(&[a, b], limits()).await,
+                whole,
+                "{:?} cut at {cut}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+}
+
+/// `max_header_bytes` is exact for a head trickled one byte per read: a head of exactly
+/// the limit is served, one byte more is 431.
+#[tokio::test(start_paused = true)]
+async fn trickled_head_at_the_limit_and_one_over() {
+    let head = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let bytes: Vec<&[u8]> = head.chunks(1).collect();
+    let mut l = limits();
+    l.head.max_header_bytes = head.len();
+    let at = answer_in_reads(&bytes, l).await;
+    assert!(at.starts_with("Ok("), "{at}");
+    l.head.max_header_bytes = head.len() - 1;
+    let over = answer_in_reads(&bytes, l).await;
+    assert!(over.contains("431"), "{over}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn long_head_without_line_breaks_still_gets_431() {
     let mut l = limits();
