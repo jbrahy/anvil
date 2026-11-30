@@ -39,6 +39,7 @@ const EXPECTED: &str = "
     x402.pay_to x402.facilitator x402.auth=none x402.max_timeout_seconds x402.bot_list
     x402.bot_list_extra
     click.click_server_url click.token_prefix click.blocked_domains click.insecure_hosts
+    static.root static.fallback
     asn.database asn.asn_cache_size asn.asn_cache_ttl
     map.file map.match=exact map.match=suffix
     list.file list.kind=host list.kind=cidr list.kind=string
@@ -180,7 +181,14 @@ impl Walk {
         if let Some(x) = x402 {
             self.x402(x);
         }
-        let Handlers { click_redirect } = handlers;
+        let Handlers {
+            click_redirect,
+            static_files,
+        } = handlers;
+        for StaticFiles { root, fallback } in static_files.values() {
+            self.see("static.root", !root.as_os_str().is_empty());
+            self.see("static.fallback", fallback.is_some());
+        }
         if let Some(ClickRedirect {
             click_server_url,
             token_prefix: _,

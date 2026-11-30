@@ -30,7 +30,7 @@ fn validate_kitchen_sink_example_ok() {
     ));
 
     let run = root.join("run");
-    for dir in ["admin", "extra"] {
+    for dir in ["admin", "extra", "www"] {
         std::fs::create_dir_all(run.join(dir)).unwrap();
     }
     let config = root.join(example).join("anvil.toml");

@@ -19,6 +19,90 @@ The access log goes to stdout, one JSON object per request (plus one per state-c
 admin command, see [Admin log lines](#admin-log-lines)). Startup and accept errors go to
 stderr. The log never contains a query string, a request header or a body.
 
+## Splitting config across files (`conf.d`)
+
+A single `anvil.toml` works fine for a handful of sites, but gets hard to review and to
+give to different owners once there are many. If a `conf.d` directory sits next to the
+config file passed to `anvil run`/`anvil validate`, every `*.toml` file in it is read too
+and merged in, sorted by filename. Nothing changes when there is no `conf.d` directory.
+
+Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
+Setting the same `[sites.x]`, `[upstreams.y]`, `[tls]`, and so on in two files is a
+validate-time error naming both files, the same as it would be inside one file. This is
+what makes `conf.d` safe to split by ownership: nothing in one file can silently shadow or
+reorder something in another.
+
+The one exception is `[[listeners]]`, because every site's rules have to attach to the
+*same* listener. Listener entries merge by `name`: declare `bind`/`tls` once (normally in
+the main file), then let every other file holding that `name` contribute only `rules`
+and/or `response`, which are concatenated **in file order**. Setting `bind`, `tls`,
+`default_site` or `upgrade_idle_timeout` a second time for a listener that already has one
+is an error, even if the value is identical, except when the two values are exactly equal
+(so restating a listener's `tls = "auto"` in a file that only needed to add a rule is
+harmless).
+
+Because rules run in the order they end up in, and that order is file order, **a rule that
+must be evaluated last has to live in a file that sorts last.** A catch-all `deny` belongs
+in something like `conf.d/zz-default.toml`, not in the main file, or every rule a later
+`conf.d` file adds would never be reached. A numeric prefix (`10-example.toml`,
+`20-shop.toml`, `zz-default.toml`) makes that order visible at a glance, the same
+convention nginx and Apache's own `conf.d` directories use.
+
+A minimal split, main file plus two site files:
+
+```toml
+# anvil.toml: everything that is genuinely shared.
+[tls]
+default_cert = "example.com"
+
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+```
+
+```toml
+# conf.d/10-example.toml: everything example.com needs, in one place.
+[upstreams.example_api]
+servers = ["127.0.0.1:8081"]
+
+[sites.example_api]
+upstream = "example_api"
+
+[[sites.example_api.rules]]
+then = [{ proxy = "example_api" }]
+
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+match = { host = "example.com" }
+then = [{ site = "example_api" }]
+```
+
+```toml
+# conf.d/zz-default.toml: the catch-all, kept last by filename so it runs last.
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+then = [{ deny = 404 }]
+```
+
+`anvil validate -v` reports on the merged config exactly as it would on one file; a merge
+conflict is printed the same way a duplicate key inside one file would be, just naming the
+two files involved instead of two lines in one. A `conf.d` file with a genuine TOML syntax
+error still gets its own exact line number, the same as the main file.
+
+`examples/conf-d/` is a runnable version of the layout above (`anvil validate
+examples/conf-d/anvil.toml`), without TLS so it needs no certificate store; see
+[Automatic certificates](#automatic-certificates) for how `[acme]` fits into a split
+config the same way `[tls]`/`[[listeners]]` do here, as a section only the main file sets.
+
 ## Loopback demo
 
 `examples/local-demo/anvil.toml` listens on `127.0.0.1:18088` and proxies to upstream `demo`

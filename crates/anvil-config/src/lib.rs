@@ -1,10 +1,12 @@
 //! Typed configuration schema for anvil.
 
+pub mod confd;
 pub mod data;
 pub mod diag;
 pub mod duration;
 pub mod schema;
 
+use serde::Deserialize;
 use std::path::Path;
 
 pub use data::{
@@ -27,5 +29,15 @@ pub fn parse_str(src: &str, file: &Path) -> Result<Config, Diagnostic> {
             line,
             message: e.message().to_string(),
         }
+    })
+}
+
+/// Parse an already-merged table (from a single file or a `conf.d` merge) into `Config`.
+/// Schema errors have no line: the table may no longer match any one file's text.
+fn parse_table(table: toml::Table, file: &Path) -> Result<Config, Diagnostic> {
+    Config::deserialize(toml::Value::Table(table)).map_err(|e| Diagnostic {
+        file: file.to_path_buf(),
+        line: None,
+        message: e.to_string(),
     })
 }

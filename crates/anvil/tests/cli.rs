@@ -866,3 +866,45 @@ fn dry_run_writes_nothing() {
     assert!(!out.exists());
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
+
+const CONFD_CFG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/conf-d/anvil.toml"
+);
+
+/// `examples/conf-d`: one site per `conf.d` file, merged with the shared `anvil.toml`.
+/// See docs/running.md, "Splitting config across files (conf.d)".
+#[test]
+fn validate_merges_conf_d_examples() {
+    anvil()
+        .args(["validate", CONFD_CFG])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with(
+            "ok: 1 listeners, 2 sites, 2 upstreams,",
+        ));
+}
+
+#[test]
+fn conf_d_sites_route_and_the_catch_all_still_runs_last() {
+    let explain = |host: &str| {
+        let out = anvil()
+            .args(["explain", CONFD_CFG, "--listener", "https"])
+            .args(["--host", host, "--path", "/"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(
+        explain("alpha.example.com").contains("decision: proxy site=alpha_api upstream=alpha_api"),
+    );
+    assert!(
+        explain("beta.example.com").contains("decision: proxy site=beta_api upstream=beta_api"),
+    );
+    // Neither conf.d file matches this host: the catch-all from zz-default.toml, sorted
+    // in after both of them, is what answers.
+    assert!(explain("nobody.example.com").contains("decision: deny 404"));
+}

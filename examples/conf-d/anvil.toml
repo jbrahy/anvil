@@ -1,0 +1,15 @@
+# Two sites, one per file under conf.d/, instead of one shared anvil.toml. See
+# docs/running.md, "Splitting config across files (conf.d)", for the merge rules this
+# relies on. Only what is genuinely shared across every site lives here: the listener's
+# bind address, and a health check every site sits behind. (No `tls = "auto"` here, to
+# keep this example free of a real certificate store; see examples/acme-demo for that.)
+
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+
+# Listed first (in the file anvil always reads first) so it is checked ahead of any
+# host-specific rule a conf.d file adds below, whatever host the check itself uses.
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]

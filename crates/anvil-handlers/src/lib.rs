@@ -7,6 +7,7 @@
 
 pub mod click_redirect;
 mod client;
+pub mod static_files;
 
 #[doc(hidden)]
 pub use client::DialHook;
@@ -165,6 +166,11 @@ pub fn builtin(config: &Config) -> Result<HandlerRegistry, String> {
             .map_err(|e| format!("[handlers.click_redirect] {}", e.join("; ")))?;
         let handler = click_redirect::ClickRedirectHandler::new(cfg, GuardedClient::system());
         registry.register("click_redirect", Arc::new(handler))?;
+    }
+    for (name, block) in &config.handlers.static_files {
+        let cfg = static_files::StaticFilesConfig::from_schema(name, block)?;
+        let handler = static_files::StaticFilesHandler::new(cfg);
+        registry.register(name, Arc::new(handler))?;
     }
     Ok(registry)
 }

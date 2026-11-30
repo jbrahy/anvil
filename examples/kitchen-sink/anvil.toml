@@ -6,7 +6,7 @@
 # `validate` and `run` need these directories first. See README.md.
 #
 #   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin \
-#     /tmp/anvil-kitchen-sink/extra
+#     /tmp/anvil-kitchen-sink/extra /tmp/anvil-kitchen-sink/www
 #   anvil validate examples/kitchen-sink/anvil.toml
 #   anvil run examples/kitchen-sink/anvil.toml
 #
@@ -111,6 +111,12 @@ click_server_url = "http://127.0.0.1:18205/click"
 token_prefix = "/go/"
 blocked_domains = ["blocked.example.test", "tracker"]
 insecure_hosts = ["localhost"]      # the certificates of these hosts are NOT verified
+
+# A named static root; a rule's `handler = "docs"` action serves from it. Granted to the
+# sandbox read-only from this block.
+[handlers.static_files.docs]
+root = "/tmp/anvil-kitchen-sink/www"
+fallback = "index.html"             # answers a directory, or a GET/HEAD that found nothing
 
 # The SYNTHETIC test database of this repository (documentation networks, private-use AS
 # numbers; AS64500 is 192.0.2.0/24).
