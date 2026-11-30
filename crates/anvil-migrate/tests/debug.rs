@@ -10,9 +10,12 @@ fn a_request_shows_no_query_and_no_header_value() {
         method: "GET".to_string(),
         path: "/account?token=pl4ntedquery".to_string(),
         host: "shadow.example".to_string(),
-        headers: [("cookie", "sid=pl4ntedcookie"), ("user-agent", "pl4ntedagent")]
-            .map(|(n, v)| (n.to_string(), v.to_string()))
-            .into(),
+        headers: [
+            ("cookie", "sid=pl4ntedcookie"),
+            ("user-agent", "pl4ntedagent"),
+        ]
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .into(),
     };
     request.validate().unwrap();
     for text in [format!("{request:?}"), format!("{request:#?}")] {

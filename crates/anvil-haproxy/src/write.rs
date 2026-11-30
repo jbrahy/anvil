@@ -52,16 +52,15 @@ pub fn write_report(result: &MapResult, dir: &Path, dry_run: bool) -> io::Result
         std::fs::remove_file(path)?;
     }
     let report = result.report_text();
-    let mut summary =
-        write(result, dir, &[("unsupported.txt", &report)], dry_run).map_err(|e| {
-            match &removed {
-                Some(path) if !dry_run => io::Error::new(
-                    e.kind(),
-                    format!("{e} ({} of an earlier run was removed)", path.display()),
-                ),
-                _ => e,
-            }
-        })?;
+    let mut summary = write(result, dir, &[("unsupported.txt", &report)], dry_run).map_err(
+        |e| match &removed {
+            Some(path) if !dry_run => io::Error::new(
+                e.kind(),
+                format!("{e} ({} of an earlier run was removed)", path.display()),
+            ),
+            _ => e,
+        },
+    )?;
     summary.removed = removed;
     Ok(summary)
 }

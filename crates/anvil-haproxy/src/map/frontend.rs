@@ -290,7 +290,9 @@ impl<'a> Mapper<'a> {
         if pushed.is_ok() {
             self.approximations(line, condition, true);
         }
-        self.report.translated.extend(condition.used.iter().copied());
+        self.report
+            .translated
+            .extend(condition.used.iter().copied());
     }
 
     /// Whether requests of the proxy `from` can be sent to the site of backend `name`.

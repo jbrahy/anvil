@@ -765,7 +765,8 @@ fn unmappable_backend_reference_is_reported() {
     let u = reported(&r, &text, "use_backend nowhere");
     assert!(u.is_security(), "{}", u.reason);
     assert!(
-        u.reason.contains("go to later rules or the default backend"),
+        u.reason
+            .contains("go to later rules or the default backend"),
         "{}",
         u.reason
     );
@@ -904,7 +905,8 @@ fn a_use_backend_with_an_unusable_condition_says_where_its_requests_go() {
         let u = reported(&r, &text, needle.trim());
         assert!(u.is_security(), "{}", u.reason);
         assert!(
-            u.reason.contains("go to later rules or the default backend"),
+            u.reason
+                .contains("go to later rules or the default backend"),
             "{rule}: {}",
             u.reason
         );
@@ -954,7 +956,13 @@ fn a_map_entry_that_loses_its_backend_answers_503() {
         ));
         let r = run_in(dir.path(), &text);
         let p = compiled(&r);
-        for host in ["lost.test", "LOST.test:80", "gone.test", "ruled.test", "twice.test"] {
+        for host in [
+            "lost.test",
+            "LOST.test:80",
+            "gone.test",
+            "ruled.test",
+            "twice.test",
+        ] {
             assert!(is_503(at_host(&p, host)), "{host}: {}", r.toml);
         }
         assert_eq!(at_host(&p, "fine.test"), proxy("ok"), "{}", r.toml);
@@ -2152,7 +2160,10 @@ fn a_report_only_write_removes_only_its_own_earlier_config() {
     let config = out.path().join("anvil.toml");
     std::fs::write(&config, "# hand written\n").unwrap();
     assert_eq!(write_report(&bad, out.path(), false).unwrap().removed, None);
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), "# hand written\n");
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "# hand written\n"
+    );
 
     // A link stays, and so does what it points to, marker or not.
     let out = tempfile::tempdir().unwrap();
