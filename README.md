@@ -254,6 +254,8 @@ Header values, redirect locations, and `set_var` values support these placeholde
 
 Use `{{` and `}}` for literal braces. Templates expand exactly once and are never parsed again, and they cannot construct an upstream address. Response regex replacements are separate and use capture syntax such as `${1}`.
 
+A redirect location never starts with a run of slashes a client made. When the rendered location begins with two or more `/` or `\` characters (in any mix, with any spaces or tabs among them) and a placeholder value supplied any of them, that run collapses to a single `/`. For example, `location = "{path}/"` with the request path `//evil.example/x` redirects to `/evil.example/x/`, not to the host `evil.example`. A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written. Other text is not checked: a location that starts with `{query}` sends the client wherever the query says, so do not write one. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is validated.
+
 ## Maps, lists, and host-based site selection
 
 A map file has exactly two whitespace-separated fields per line: host key and site name. Keys are normalized while loading. A list file has one field per line. Blank lines and lines beginning with `#` are ignored; inline comments and values containing whitespace are not supported.
@@ -340,7 +342,24 @@ then = [{ set_real_ip = "cloudflare" }]
 
 `set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address.
 
-Before proxying, Anvil removes client-supplied `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, and `CF-Connecting-IP`. It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward and can deliberately override them.
+Before proxying (HTTP/1, HTTP/2 and WebSocket or other upgrades alike), Anvil removes these client-supplied headers:
+
+- Forwarding: `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`.
+- Path overrides (honored by IIS, Symfony, Spring and others): `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`, `X-Forwarded-Uri`.
+- Scheme and server overrides: `X-Forwarded-Server`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`, `X-Forwarded-Protocol`, `Front-End-Https`, `X-Url-Scheme`, `X-Host`.
+- Client address overrides: `X-Cluster-Client-IP`, `Fastly-Client-IP`, `Client-IP`, `X-Originating-IP`, `X-Forwarded`, `Forwarded-For`.
+
+It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward, so a rule can deliberately send any of these headers; the upstream then sees the rule's value, never the client's. For example, a backend mounted under `/app` that reads `X-Forwarded-Prefix`, or one behind Fastly that reads `Fastly-Client-IP`:
+
+```toml
+[[listeners.rules]]
+then = [
+  { set_header = { name = "X-Forwarded-Prefix", value = "/app" } },
+  { set_header = { name = "Fastly-Client-IP", value = "{src_ip}" } },
+]
+```
+
+`set_real_ip` reads the client's headers before any of this, so a trusted proxy's `CF-Connecting-IP` or `Fastly-Client-IP` still sets the effective client IP.
 
 ## HTTPS listeners
 
