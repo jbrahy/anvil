@@ -584,7 +584,7 @@ cutover.**
 |---|---|
 | 0 | Every directive was translated exactly, or noted. |
 | 1 | The output was written, but something was left out or is only approximate: read `unsupported.txt`. |
-| 2 | No usable output: unreadable input, a parse error, an unwritable directory, or no listener could be translated (then only `unsupported.txt` is written). |
+| 2 | No usable output: unreadable input, a parse error, an unwritable directory, or no listener could be translated or the generated config does not compile. In the last two cases only `unsupported.txt` is written, and an `anvil.toml` the converter wrote there earlier is removed (a file without its first-line marker, or a link, is left alone). Any other failure leaves earlier output in place. |
 
 `--dry-run` makes the same checks, prints the same report and writes nothing.
 

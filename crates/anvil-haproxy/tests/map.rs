@@ -1,6 +1,6 @@
 //! Mapping a parsed haproxy.cfg to anvil's configuration. All hosts are examples.
 
-use anvil_haproxy::{MapResult, Unsupported, map, parse, write_output};
+use anvil_haproxy::{MapResult, Unsupported, map, parse, write_output, write_report};
 use anvil_policy::{Host, NoCounters, NormalizedPath, Outcome, Policy, RequestFacts};
 use std::path::{Path, PathBuf};
 
@@ -2120,6 +2120,66 @@ fn write_output_refuses_the_input_directory_symlinks_and_foreign_files() {
     write_output(&r, out.path(), false).unwrap();
     write_output(&r, out.path(), false).unwrap();
     assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+}
+
+/// Regression: a run without usable output leaves the earlier run's anvil.toml, which
+/// then passes for current output; or the removal takes a file that is not ours.
+#[test]
+fn a_report_only_write_removes_only_its_own_earlier_config() {
+    let good = run(&front(""));
+    let bad = run("frontend f\n bind 127.0.0.1:1\n");
+    assert!(bad.config.listeners.is_empty());
+    for by_output in [false, true] {
+        let out = tempfile::tempdir().unwrap();
+        let config = out.path().join("anvil.toml");
+        write_output(&good, out.path(), false).unwrap();
+        let go = |dry| {
+            if by_output {
+                write_output(&bad, out.path(), dry).unwrap()
+            } else {
+                write_report(&bad, out.path(), dry).unwrap()
+            }
+        };
+        assert_eq!(go(true).removed, Some(config.clone()));
+        assert!(config.exists());
+        assert_eq!(go(false).removed, Some(config.clone()));
+        assert!(!config.exists());
+        assert_eq!(go(false).removed, None);
+    }
+
+    // A file without the marker stays.
+    let out = tempfile::tempdir().unwrap();
+    let config = out.path().join("anvil.toml");
+    std::fs::write(&config, "# hand written\n").unwrap();
+    assert_eq!(write_report(&bad, out.path(), false).unwrap().removed, None);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "# hand written\n");
+
+    // A link stays, and so does what it points to, marker or not.
+    let out = tempfile::tempdir().unwrap();
+    let victim = out.path().join("victim");
+    let config = out.path().join("anvil.toml");
+    std::fs::write(&victim, &good.toml).unwrap();
+    std::os::unix::fs::symlink(&victim, &config).unwrap();
+    assert_eq!(write_report(&bad, out.path(), false).unwrap().removed, None);
+    assert!(std::fs::symlink_metadata(&config).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), good.toml);
+
+    // The stale config goes even when the report cannot be written.
+    let out = tempfile::tempdir().unwrap();
+    let config = out.path().join("anvil.toml");
+    std::fs::write(&config, &good.toml).unwrap();
+    std::fs::write(out.path().join("unsupported.txt"), "mine\n").unwrap();
+    let error = write_report(&bad, out.path(), false).unwrap_err();
+    assert!(error.to_string().contains("was removed"), "{error}");
+    assert!(!config.exists());
+
+    // Nothing is touched in the input's own directory.
+    let src = tempfile::tempdir().unwrap();
+    let r = run_in(src.path(), "frontend f\n bind 127.0.0.1:1\n");
+    let config = src.path().join("anvil.toml");
+    std::fs::write(&config, &good.toml).unwrap();
+    assert!(write_report(&r, src.path(), false).is_err());
+    assert!(config.exists());
 }
 
 #[test]

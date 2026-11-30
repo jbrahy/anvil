@@ -360,11 +360,25 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
         let _ = writeln!(stdout, "{line}");
     }
     let report_only = |why: &str| match anvil_haproxy::write_report(&result, out, dry_run) {
-        Ok(_) if dry_run => why.to_string(),
-        Ok(_) => format!(
-            "{why}; only unsupported.txt was written (an anvil.toml already there is from an \
-             earlier run)"
-        ),
+        Ok(summary) => {
+            let mut message = why.to_string();
+            if !dry_run {
+                message.push_str("; only unsupported.txt was written");
+            }
+            if summary.removed.is_some() {
+                message.push_str(if dry_run {
+                    "; the anvil.toml of an earlier run would be removed"
+                } else {
+                    "; the anvil.toml of an earlier run was removed"
+                });
+            } else if out.join("anvil.toml").symlink_metadata().is_ok() {
+                message.push_str(
+                    "; the anvil.toml there was not written by this converter and is left \
+                     alone",
+                );
+            }
+            message
+        }
         Err(e) => format!("{why}; unsupported.txt cannot be written: {e}"),
     };
     if result.config.listeners.is_empty() {

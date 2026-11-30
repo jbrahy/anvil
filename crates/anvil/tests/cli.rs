@@ -811,6 +811,31 @@ fn nothing_translatable_is_fatal_but_reported() {
     assert!(!out.join("anvil.toml").exists());
 }
 
+/// Regression: the anvil.toml of an earlier run stays beside the new report and passes
+/// for the current output.
+#[test]
+fn a_failed_import_removes_the_config_of_an_earlier_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("tcp.cfg");
+    std::fs::write(&cfg, "frontend f\n bind 127.0.0.1:1\n").unwrap();
+    let out = tmp.path().join("out");
+    let config = out.join("anvil.toml");
+    import(&fixture("chain.cfg"), &out, &[]).code(0);
+    import(&cfg, &out, &["--dry-run"])
+        .code(2)
+        .stderr(predicates::str::contains("would be removed"));
+    assert!(config.exists());
+    import(&cfg, &out, &[])
+        .code(2)
+        .stderr(predicates::str::contains("earlier run was removed"));
+    assert!(!config.exists());
+    std::fs::write(&config, "# hand written\n").unwrap();
+    import(&cfg, &out, &[])
+        .code(2)
+        .stderr(predicates::str::contains("left alone"));
+    assert!(config.exists());
+}
+
 #[test]
 fn output_written_even_with_unsupported_directives() {
     let tmp = tempfile::tempdir().unwrap();

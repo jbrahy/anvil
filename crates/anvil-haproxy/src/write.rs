@@ -4,6 +4,9 @@
 //! line) is overwritten; a symlink or any other file at a destination refuses the whole
 //! write. Each file is written to a new temporary file and renamed into place, readable
 //! by its owner only, since the config can hold values the HAProxy config kept secret.
+//!
+//! When only the report is written, an `anvil.toml` of an earlier run is removed, so it
+//! cannot pass for current output. Anything else at that name is left alone.
 
 use crate::MapResult;
 use crate::map::MARKER;
@@ -12,10 +15,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// The files written, or with a dry run those that would be.
+/// The files written and removed, or with a dry run those that would be.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct WriteSummary {
     pub written: Vec<PathBuf>,
+    /// The `anvil.toml` of an earlier run, when only the report is written.
+    pub removed: Option<PathBuf>,
 }
 
 /// Write the config, its map and list files and `unsupported.txt` into `dir`. Without a
@@ -37,10 +42,28 @@ pub fn write_output(result: &MapResult, dir: &Path, dry_run: bool) -> io::Result
     write(result, dir, &files, dry_run)
 }
 
-/// Write `unsupported.txt` alone.
+/// Write `unsupported.txt` alone, and remove the `anvil.toml` of an earlier run.
 pub fn write_report(result: &MapResult, dir: &Path, dry_run: bool) -> io::Result<WriteSummary> {
+    check_dir(result, dir)?;
+    let config = dir.join("anvil.toml");
+    // First, so that it goes even when the report cannot be written.
+    let removed = ours(&config)?.then_some(config);
+    if let Some(path) = removed.as_ref().filter(|_| !dry_run) {
+        std::fs::remove_file(path)?;
+    }
     let report = result.report_text();
-    write(result, dir, &[("unsupported.txt", &report)], dry_run)
+    let mut summary =
+        write(result, dir, &[("unsupported.txt", &report)], dry_run).map_err(|e| {
+            match &removed {
+                Some(path) if !dry_run => io::Error::new(
+                    e.kind(),
+                    format!("{e} ({} of an earlier run was removed)", path.display()),
+                ),
+                _ => e,
+            }
+        })?;
+    summary.removed = removed;
+    Ok(summary)
 }
 
 fn refused(why: String) -> io::Error {
@@ -76,10 +99,11 @@ fn check_dir(result: &MapResult, dir: &Path) -> io::Result<()> {
     }
 }
 
-fn check_destination(path: &Path) -> io::Result<()> {
+/// Whether `path` is a regular file, not a link, starting with the converter's marker.
+fn ours(path: &Path) -> io::Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let mut head = Vec::new();
@@ -88,13 +112,17 @@ fn check_destination(path: &Path) -> io::Result<()> {
             .take(MARKER.len() as u64)
             .read_to_end(&mut head)?;
     }
-    if head == MARKER.as_bytes() {
-        Ok(())
-    } else {
-        Err(refused(format!(
+    Ok(head == MARKER.as_bytes())
+}
+
+fn check_destination(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ if ours(path)? => Ok(()),
+        _ => Err(refused(format!(
             "{} exists and was not written by this converter; it is left alone",
             path.display()
-        )))
+        ))),
     }
 }
 
@@ -110,6 +138,7 @@ fn write(
     }
     let summary = WriteSummary {
         written: files.iter().map(|(name, _)| dir.join(name)).collect(),
+        removed: None,
     };
     if dry_run {
         return Ok(summary);
