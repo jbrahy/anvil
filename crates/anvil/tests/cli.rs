@@ -972,3 +972,27 @@ fn validate_refuses_a_conf_d_file_that_configures_the_server() {
             "`global` cannot be set in a conf.d file",
         ));
 }
+
+/// Regression: a relative static root resolved against the working directory `validate`
+/// ran in, not the config file's directory, so the same config passed or failed
+/// depending on where it was run from.
+#[test]
+fn a_relative_static_root_validates_from_any_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::create_dir(dir.path().join("www")).unwrap();
+    let path = conf.join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \"../www\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    anvil()
+        .current_dir(elsewhere.path())
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success();
+}

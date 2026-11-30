@@ -103,3 +103,37 @@ fn load_returns_data_and_a_single_diagnostic_on_bad_config() {
     assert_eq!(errs.len(), 1);
     assert_eq!(errs[0].file, broken);
 }
+
+/// Regression: a relative `[handlers.static_files]` root resolved against the process's
+/// working directory, unlike every other relative path in the config (maps, lists,
+/// `[asn]`), which resolve against the config file's directory.
+#[test]
+fn a_relative_static_root_resolves_against_the_config_directory() {
+    let dir = tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    fs::create_dir(&conf).unwrap();
+    fs::create_dir(dir.path().join("www")).unwrap();
+    let path = conf.join("anvil.toml");
+    fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \"../www\"\n\n[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n",
+    )
+    .unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        loaded.config.handlers.static_files["w"].root,
+        conf.join("../www")
+    );
+    // An absolute root is kept as written.
+    let abs = dir.path().join("www");
+    fs::write(
+        &path,
+        format!(
+            "[handlers.static_files.w]\nroot = {:?}\n\n[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n",
+            abs.display().to_string()
+        ),
+    )
+    .unwrap();
+    let loaded = anvil_config::load(&path).unwrap();
+    assert_eq!(loaded.config.handlers.static_files["w"].root, abs);
+}

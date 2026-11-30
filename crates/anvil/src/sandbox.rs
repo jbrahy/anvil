@@ -143,8 +143,9 @@ struct Need {
 }
 
 /// Every path a config makes anvil use after startup, and every port it binds, each path
-/// as anvil opens it: map, list, `[x402]` and `[asn]` files joined to the config file's
-/// directory (as `load` and `compile` do), the others as written (so a relative one is
+/// as anvil opens it: map, list, `[x402]` and `[asn]` files and `[handlers.static_files]`
+/// roots joined to the config file's directory (as `load` and `compile` do), the others
+/// as written (so a relative one is
 /// relative to the working directory, as the code that opens it sees it).
 fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String, u16)>) {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -208,7 +209,7 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
     for (name, s) in &config.handlers.static_files {
         need(
             format!("[handlers.static_files.{name}] root"),
-            s.root.clone(),
+            base.join(&s.root),
             Use::DirRead,
         );
     }
@@ -1230,6 +1231,36 @@ mod tests {
                 .chain(&e.socket_dirs)
                 .all(|p| p.is_absolute()),
             "{e:?}"
+        );
+    }
+
+    /// Regression: a relative `[handlers.static_files]` root was granted relative to the
+    /// working directory, while the handler (and every other relative config path) uses the
+    /// config file's directory.
+    #[test]
+    fn a_relative_static_root_is_granted_from_the_config_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        let www = dir.join("www");
+        std::fs::create_dir(&www).unwrap();
+        let path = conf.join("anvil.toml");
+        std::fs::write(
+            &path,
+            format!("[handlers.static_files.w]\nroot = \"../www\"\n{LISTENERS}"),
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&www), "{e:?}");
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        // The guard judges a config as parsed from the file (the root as written).
+        let raw = anvil_config::parse_str(&std::fs::read_to_string(&path).unwrap(), &path).unwrap();
+        assert!(guard.check_config(&raw, &path).is_empty());
+        let (needs, _) = needs(&raw, &path);
+        assert!(
+            needs.iter().any(|n| n.path == conf.join("../www")),
+            "{needs:?}"
         );
     }
 

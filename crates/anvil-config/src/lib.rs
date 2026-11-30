@@ -46,11 +46,13 @@ fn parse_table(table: toml::Table, file: &Path) -> Result<Config, Diagnostic> {
     })
 }
 
-/// The config at `config_path` with its `conf.d` files merged in (see [`confd`]), parsed.
-/// No data file is read.
+/// The config at `config_path` with its `conf.d` files merged in (see [`confd`]), parsed,
+/// with each `[handlers.static_files]` root joined to the config file's directory (so a
+/// relative one resolves there, as map, list and `[asn]` paths do; an absolute one is
+/// kept). No data file is read.
 pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
     let files = confd::member_files(config_path)?;
-    let config = if files.len() == 1 {
+    let mut config = if files.len() == 1 {
         let src = std::fs::read_to_string(config_path).map_err(|e| Diagnostic {
             file: config_path.to_path_buf(),
             line: None,
@@ -60,5 +62,9 @@ pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
     } else {
         parse_table(confd::merge_files(&files)?, config_path)?
     };
+    let base = config_path.parent().unwrap_or_else(|| Path::new(""));
+    for s in config.handlers.static_files.values_mut() {
+        s.root = base.join(&s.root);
+    }
     Ok(config)
 }

@@ -1930,8 +1930,8 @@ listener and site rules. There is no plugin loading: anvil registers each built-
 by name when its `[handlers.<name>]` block is present. `validate`, `explain`, `run` and
 reload refuse a name that is not registered (`unknown handler`), and a bad block. Each
 reload builds the handlers again from the new config; `reload-map` keeps the running ones.
-`explain` prints `decision: handler <name>` and runs nothing. `click_redirect` is the only
-built-in handler.
+`explain` prints `decision: handler <name>` and runs nothing. The built-in handlers are
+`click_redirect` and [`static_files`](#static_files).
 
 A handler is given a read-only view of the request: the method, the path (percent-decoded
 once, repeated slashes collapsed, no query), the headers the client sent (without
@@ -2090,6 +2090,29 @@ on this edge or another anvil, gets 508, so two click routes cannot be chained.
 
 So also put a [rate](#rate-limits-and-tarpit) or `conn_cur` rule in front of handler
 routes, keyed on the client IP, to bound what any one source can start.
+
+### static_files
+
+Each `[handlers.static_files.<name>]` block registers a handler named `<name>` that answers
+GET and HEAD with a file under `root` (any other method is 405 with `Allow: GET, HEAD`):
+
+```toml
+[handlers.static_files.docs]
+root = "/srv/www/docs"
+fallback = "index.html"   # optional: answers a GET/HEAD that found nothing (an SPA shell)
+
+[[sites.docs.rules]]
+then = [{ handler = "docs" }]
+```
+
+- `root` must be a directory. A relative `root` is relative to the config file's directory
+  (as map, list and `[asn]` paths are), not to the directory anvil was started in.
+- The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
+  that resolves outside `root` (through a symbolic link, say) is 404. A directory without
+  a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.
+- A file larger than 1 MiB is a 500, never read whole.
+- `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
+  entry is needed.
 
 ## ASN blocking
 
