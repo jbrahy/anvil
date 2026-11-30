@@ -1838,9 +1838,9 @@ the failing path or port with the envelope `validate -v` prints; add the path to
 ### Limits
 
 - **x86_64 is verified. Not a blocker.** The seccomp filter and Landlock confinement have both
-  run anvil's Linux test suite on a real x86_64 kernel (AlmaLinux 9.8, 5.14.0-687.17.1.el9_8,
-  `testhost`, 2026-11-29), with glibc and with a musl cross-build matching the edge's static
-  artifact. Tested: aarch64, Linux 7.2, glibc 2.41 and musl; x86_64, Linux 5.14, glibc and musl.
+  run anvil's Linux test suite on a real x86_64 kernel (a dedicated x86_64 AlmaLinux 9 host:
+  AlmaLinux 9.8, 5.14.0-687.17.1.el9_8, 2026-11-29), with glibc and with a musl cross-build
+  matching the edge's static artifact. Tested: aarch64, Linux 7.2, glibc 2.41 and musl; x86_64, Linux 5.14, glibc and musl.
 - **System files replaced by a rename** stop being readable until a restart (see
   [the envelope](#the-envelope)). This is the accepted trade-off against granting `/etc` itself,
   which would make `/etc/shadow` readable to a root anvil; not a blocker before a trial.

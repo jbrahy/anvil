@@ -219,7 +219,7 @@ pub(crate) mod linux {
     #[cfg(target_arch = "aarch64")]
     const UNVERIFIED: Option<&str> = None;
     /// x86_64, glibc and musl: run by the full suite on a real kernel (AlmaLinux 9.8,
-    /// 5.14.0-687.17.1.el9_8, `testhost`, 2026-11-29; musl cross-built with musl.cc's
+    /// 5.14.0-687.17.1.el9_8, a dedicated x86_64 host, 2026-11-29; musl cross-built with musl.cc's
     /// x86_64-linux-musl-cross, matching the edge's static artifact).
     #[cfg(target_arch = "x86_64")]
     const UNVERIFIED: Option<&str> = None;
