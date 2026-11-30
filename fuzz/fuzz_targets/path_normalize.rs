@@ -12,5 +12,12 @@ fuzz_target!(|data: &str| {
         assert!(!d.ends_with("/.."));
         assert!(!d.ends_with("/."));
         assert_eq!(p.raw(), data);
+        assert_eq!(p.unparamed().is_some(), d.contains(';'));
+        if let Some(u) = p.unparamed() {
+            assert!(u.starts_with('/'));
+            assert!(!u.contains(';'));
+            assert!(!u.contains("//"));
+            assert!(!u.split('/').any(|seg| seg == "." || seg == ".."));
+        }
     }
 });
