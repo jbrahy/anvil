@@ -304,6 +304,47 @@ async fn h2_get_proxied() {
     assert!(seen[0].header("transfer-encoding").is_none());
 }
 
+/// Regression caught: client headers some backends honor to override the path or client
+/// IP reached the upstream as sent over HTTP/2. A rule that sets one deliberately still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_client_override_headers_dropped_rule_set_kept() {
+    let rule = r#"
+[[listeners.rules]]
+then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
+"#;
+    let t = start_h2(hello().await, "", rule).await;
+    let (sr, _conn) = connect(&t).await;
+    let r = send(
+        &sr,
+        Send {
+            headers: &[
+                ("x-original-url", "/admin"),
+                ("x-rewrite-url", "/admin"),
+                ("fastly-client-ip", "6.6.6.6"),
+                ("x-originating-ip", "6.6.6.6"),
+                ("x-forwarded-prefix", "/evil"),
+            ],
+            ..Send::get("/")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let seen = t.up.seen();
+    for n in [
+        "x-original-url",
+        "x-rewrite-url",
+        "fastly-client-ip",
+        "x-originating-ip",
+    ] {
+        assert!(seen[0].header(n).is_none(), "{n}");
+    }
+    assert_eq!(
+        seen[0].header("x-forwarded-prefix").as_deref(),
+        Some("/app")
+    );
+}
+
 /// Regression caught: the request body is not forwarded (or a trailers frame from the
 /// client fails or hangs the upstream request). A body without Content-Length goes
 /// upstream chunked, one with it keeps its length; `te: trailers` never reaches the

@@ -13,13 +13,47 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// Client-supplied headers dropped before proxying: forwarding information only anvil
+/// may state, and headers some backends (IIS, Symfony, Spring, Rack, client-IP libraries)
+/// honor to override the request path, scheme or client address. A rule's `set_header`
+/// runs afterward, so an operator can still send any of them deliberately.
+const CLIENT_FORWARDING_HEADERS: [&str; 23] = [
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    // Path overrides.
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-prefix",
+    "x-forwarded-uri",
+    // Scheme and server overrides.
+    "x-forwarded-server",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-protocol",
+    "front-end-https",
+    "x-url-scheme",
+    "x-host",
+    // Client address overrides.
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "client-ip",
+    "x-originating-ip",
+    "x-forwarded",
+    "forwarded-for",
+];
+
 /// Builds the header map sent upstream.
 ///
 /// Copies the client headers (dropping names that contain `_`, which CGI-style
 /// backends fold into `-`), strips hop-by-hop fields, drops the client's
 /// framing headers (hyper derives framing from the body), replaces
-/// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded`, sets Host
-/// from the validated request, then applies the decision's request ops. With `upgrade`
+/// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded` and the
+/// `CLIENT_FORWARDING_HEADERS`, sets Host from the validated request, then
+/// applies the decision's request ops. With `upgrade`
 /// (an upgrade candidate, see `is_upgrade_request`) the client's `Connection` and
 /// `Upgrade` are kept as sent.
 pub fn upstream_request_headers(
@@ -46,14 +80,7 @@ pub fn upstream_request_headers(
     h.remove(CONTENT_LENGTH);
     h.remove(TRANSFER_ENCODING);
     h.remove(http::header::FORWARDED);
-    for n in [
-        "x-real-ip",
-        "x-forwarded-host",
-        "x-forwarded-port",
-        "x-client-ip",
-        "true-client-ip",
-        "cf-connecting-ip",
-    ] {
+    for n in CLIENT_FORWARDING_HEADERS {
         h.remove(n);
     }
     let xff = HeaderValue::from_str(&decision.client_ip.to_string())
@@ -396,6 +423,75 @@ mod tests {
         ] {
             assert!(h.get(n).is_none(), "{n}");
         }
+    }
+
+    /// Client headers some backends (IIS, Symfony, Spring, Rack, IP libraries) honor to
+    /// override the request path, scheme or client address.
+    const OVERRIDES: [&str; 17] = [
+        "x-original-url",
+        "x-rewrite-url",
+        "x-forwarded-prefix",
+        "x-forwarded-uri",
+        "x-forwarded-server",
+        "x-forwarded-ssl",
+        "x-forwarded-scheme",
+        "x-forwarded-protocol",
+        "front-end-https",
+        "x-url-scheme",
+        "x-host",
+        "x-cluster-client-ip",
+        "fastly-client-ip",
+        "client-ip",
+        "x-originating-ip",
+        "x-forwarded",
+        "forwarded-for",
+    ];
+
+    /// Regression caught: a client's `X-Original-URL: /admin` (or a spoofed client IP in
+    /// `Client-IP`, `Fastly-Client-IP` and the like) reached the upstream as sent, on a
+    /// plain request and on an upgrade alike.
+    #[test]
+    fn client_override_headers_dropped() {
+        let pairs: Vec<(&str, &str)> = OVERRIDES.iter().map(|n| (*n, "6.6.6.6")).collect();
+        let c = hm(&pairs);
+        for upgrade in [false, true] {
+            let h =
+                upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", upgrade)
+                    .unwrap();
+            for n in OVERRIDES {
+                assert!(h.get(n).is_none(), "{n} (upgrade {upgrade})");
+            }
+        }
+    }
+
+    /// A rule that sets one of the dropped headers deliberately still reaches the upstream,
+    /// in place of the client's value.
+    #[test]
+    fn set_op_for_dropped_header_reaches_upstream() {
+        let ops = vec![
+            HeaderOp::Set(
+                HeaderName::from_static("x-forwarded-prefix"),
+                Template::parse("/app").unwrap(),
+            ),
+            HeaderOp::Set(
+                HeaderName::from_static("x-original-url"),
+                Template::parse("/from-rule").unwrap(),
+            ),
+        ];
+        let c = hm(&[
+            ("x-forwarded-prefix", "/evil"),
+            ("x-original-url", "/admin"),
+        ]);
+        let h =
+            upstream_request_headers(&c, &valid("a.test"), &decision(ops), "http", false).unwrap();
+        assert_eq!(
+            h.get_all("x-forwarded-prefix").iter().collect::<Vec<_>>(),
+            vec!["/app"]
+        );
+        assert_eq!(
+            h.get_all("x-original-url").iter().collect::<Vec<_>>(),
+            vec!["/from-rule"]
+        );
     }
 
     #[test]

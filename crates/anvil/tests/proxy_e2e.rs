@@ -32,6 +32,37 @@ async fn get_is_proxied_with_xff_and_host() {
     assert_eq!(seen[0].header("host").unwrap(), "example.test");
 }
 
+/// Regression caught: client headers some backends honor to override the path or client
+/// IP (`X-Original-URL`, `Client-IP`, ...) reached the upstream as sent. A rule that sets
+/// one deliberately still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_override_headers_dropped_rule_set_kept() {
+    let up = upstream(|_| ok("hello")).await;
+    let rule = r#"
+[[listeners.rules]]
+then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rule)).await;
+    let resp = anvil
+        .roundtrip(
+            "GET / HTTP/1.1\r\nHost: example.test\r\nX-Original-URL: /admin\r\n\
+             X-Rewrite-URL: /admin\r\nClient-IP: 6.6.6.6\r\nX-Cluster-Client-IP: 6.6.6.6\r\n\
+             X-Forwarded-Prefix: /evil\r\n\r\n",
+        )
+        .await;
+    assert_eq!(resp.status, 200);
+    let seen = up.seen();
+    for n in [
+        "x-original-url",
+        "x-rewrite-url",
+        "client-ip",
+        "x-cluster-client-ip",
+    ] {
+        assert!(seen[0].header(n).is_none(), "{n}");
+    }
+    assert_eq!(seen[0].header("x-forwarded-prefix").unwrap(), "/app");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_length_body_forwarded() {
     let (up, anvil) = simple().await;
