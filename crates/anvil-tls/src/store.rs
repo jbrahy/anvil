@@ -11,6 +11,8 @@ use zeroize::Zeroizing;
 
 const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
+/// What one certificate file may hold at most; a bigger one is refused, not read whole.
+const MAX_FILE: u64 = 1 << 20;
 
 /// One certificate directory that could not be loaded. `kept`: the certificate loaded from
 /// it before (by `CertStore::load_keeping`) stays in the store in its place. `stray`: the
@@ -212,18 +214,58 @@ fn open_pair(path: &Path, resolved: &mut dyn FnMut(&Path)) -> Result<(File, File
         .map_err(|e| (format!("cannot be resolved: {e}"), missing(&e)))?;
     resolved(&real);
     let key =
-        File::open(real.join(PRIVKEY)).map_err(|e| (format!("{PRIVKEY}: {e}"), missing(&e)))?;
+        open_file(&real.join(PRIVKEY)).map_err(|e| (format!("{PRIVKEY}: {e}"), missing(&e)))?;
     let chain =
-        File::open(real.join(FULLCHAIN)).map_err(|e| (format!("{FULLCHAIN}: {e}"), missing(&e)))?;
+        open_file(&real.join(FULLCHAIN)).map_err(|e| (format!("{FULLCHAIN}: {e}"), missing(&e)))?;
     Ok((key, chain))
 }
 
+/// Open `path` for reading without blocking: a FIFO opens at once (and is then refused as
+/// not a regular file) instead of waiting for a writer, under the reload lock.
+fn open_file(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// The metadata of the open file `what`, which must be a regular file (not a FIFO, a
+/// device, a directory).
+fn regular_file(file: &File, what: &str) -> Result<std::fs::Metadata, String> {
+    let meta = file.metadata().map_err(|e| format!("{what}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{what} is not a regular file"));
+    }
+    Ok(meta)
+}
+
+/// Read the open file `what` into `buf`, at most `MAX_FILE` bytes; a file bigger than that
+/// (or grown past it while read) is refused. `buf` is sized for `len` first, so a key is
+/// not moved (leaving a copy) while it is read.
+fn read_capped(file: &mut File, what: &str, len: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+    if len > MAX_FILE {
+        return Err(format!("{what} is larger than 1 MiB"));
+    }
+    buf.reserve_exact(usize::try_from(len).unwrap_or(0).saturating_add(1));
+    file.take(MAX_FILE + 1)
+        .read_to_end(buf)
+        .map_err(|e| format!("{what}: {e}"))?;
+    if buf.len() as u64 > MAX_FILE {
+        return Err(format!("{what} is larger than 1 MiB"));
+    }
+    Ok(())
+}
+
 fn load_entry(mut key_file: File, mut chain_file: File, name: &str) -> Result<CertEntry, String> {
-    let key_len = check_key_mode(&key_file)?;
+    let key_meta = regular_file(&key_file, PRIVKEY)?;
+    check_key_mode(&key_meta)?;
+    let chain_meta = regular_file(&chain_file, FULLCHAIN)?;
     let mut chain_pem = Vec::new();
-    chain_file
-        .read_to_end(&mut chain_pem)
-        .map_err(|e| format!("{FULLCHAIN}: {e}"))?;
+    read_capped(&mut chain_file, FULLCHAIN, chain_meta.len(), &mut chain_pem)?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&chain_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("{FULLCHAIN}: {e}"))?;
@@ -231,14 +273,12 @@ fn load_entry(mut key_file: File, mut chain_file: File, name: &str) -> Result<Ce
         .first()
         .ok_or_else(|| format!("{FULLCHAIN} holds no certificate"))?;
     let (dns_names, not_after) = leaf_facts(leaf)?;
-    // Sized up front so the buffer holding the key is not moved (leaving a copy) while read.
-    let mut key_pem = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(key_len).unwrap_or(0).saturating_add(1),
-    ));
-    key_file
-        .read_to_end(&mut key_pem)
-        .map_err(|e| format!("{PRIVKEY}: {e}"))?;
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| format!("{PRIVKEY}: {e}"))?;
+    let mut key_pem = Zeroizing::new(Vec::new());
+    read_capped(&mut key_file, PRIVKEY, key_meta.len(), &mut key_pem)?;
+    // The decoded key is wiped too once the signer holds its own copy.
+    let key = Zeroizing::new(
+        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| format!("{PRIVKEY}: {e}"))?,
+    );
     let signer =
         aws_lc_rs::sign::any_supported_type(&key).map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let key = CertifiedKey::new(chain, signer);
@@ -255,25 +295,22 @@ fn load_entry(mut key_file: File, mut chain_file: File, name: &str) -> Result<Ce
     })
 }
 
-/// A private key readable by group or other is refused. Returns the key file's size.
+/// A private key readable by group or other is refused.
 #[cfg(unix)]
-fn check_key_mode(key: &File) -> Result<u64, String> {
+fn check_key_mode(meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = key.metadata().map_err(|e| format!("{PRIVKEY}: {e}"))?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
             "{PRIVKEY} has mode {mode:04o}; group and other must have no access (chmod 600)"
         ));
     }
-    Ok(meta.len())
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn check_key_mode(key: &File) -> Result<u64, String> {
-    key.metadata()
-        .map(|m| m.len())
-        .map_err(|e| format!("{PRIVKEY}: {e}"))
+fn check_key_mode(_meta: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
 }
 
 /// The DNS names (lowercase) in the leaf of a certificate chain; empty when the chain has no

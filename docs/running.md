@@ -6,7 +6,8 @@ anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then d
 [Draining](#draining)). A listener with
 `tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
-`fullchain.pem` and `privkey.pem` (key mode 0600). At startup a directory that fails to
+`fullchain.pem` and `privkey.pem` (key mode 0600), each a regular file (or a link to one)
+of at most 1 MiB; a FIFO or a device is refused, not read. At startup a directory that fails to
 load, such as a stray `.DS_Store`, is a warning on stderr and is skipped (its names get the
 default certificate); the `default_cert` failing to load stops startup. On a reload a
 directory that fails keeps the certificate loaded from it before, unless it holds neither

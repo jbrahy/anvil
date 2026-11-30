@@ -600,3 +600,66 @@ fn a_stray_entry_is_marked_stray() {
         ]
     );
 }
+
+/// Runs `CertStore::load(dir)` on its own thread; panics when it has not returned in 10s.
+fn load_within(dir: &Path) -> Vec<anvil_tls::LoadError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(CertStore::load(&dir, None).map(|(_, errs)| errs));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the load blocked")
+        .unwrap()
+}
+
+/// Regression caught: a FIFO named `privkey.pem` (or a chain linked to a device) blocks
+/// the load forever, under the reload lock, so no reload or ACME write ever finishes. It
+/// is refused as not a regular file.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_a_certificate_directory_does_not_block_the_load() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    let key = t.path().join("a/privkey.pem");
+    std::fs::remove_file(&key).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(t.path().join("b/fullchain.pem")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", t.path().join("b/fullchain.pem")).unwrap();
+    let errs = load_within(t.path());
+    let reasons: Vec<&str> = errs.iter().map(|e| e.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "privkey.pem is not a regular file",
+            "fullchain.pem is not a regular file"
+        ]
+    );
+}
+
+/// Regression caught: a certificate file is read without a limit (a chain grown huge, or
+/// linked to an endless file), so one directory can take all the memory. Files over 1 MiB
+/// are refused.
+#[test]
+fn an_oversized_certificate_file_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    let chain = t.path().join("a/fullchain.pem");
+    let mut pem = std::fs::read(&chain).unwrap();
+    pem.resize(pem.len() + (1 << 20), b'\n');
+    std::fs::write(&chain, pem).unwrap();
+    let errs = load_within(t.path());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].reason, "fullchain.pem is larger than 1 MiB");
+    // A file of exactly 1 MiB still loads.
+    write_cert(t.path(), "a", &["a.example"]);
+    let mut pem = std::fs::read(&chain).unwrap();
+    pem.resize(1 << 20, b'\n');
+    std::fs::write(&chain, pem).unwrap();
+    assert!(load_within(t.path()).is_empty());
+}
