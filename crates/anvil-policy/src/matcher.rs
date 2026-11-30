@@ -499,21 +499,57 @@ impl Matcher {
     }
 
     /// Evaluate with no stick tables read: a `rate` matcher is false. The ASN cache is
-    /// read, not written.
+    /// read, not written. Path matchers read the path as received (`decoded`).
     pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
-        eval(&self.0, req, state, data, &NoRate, true)
+        self.matches_view(req.path.decoded(), req, state, data)
     }
 
-    /// `read_only` leaves the ASN cache as it is (for `explain`).
+    /// As `matches`, with every path matcher reading `path`, one of `req.path.views()`.
+    /// The policy evaluates a rule on each view and refuses the request when they differ.
+    pub fn matches_view(
+        &self,
+        path: &str,
+        req: &RequestFacts,
+        state: &EvalState,
+        data: &Data,
+    ) -> bool {
+        let ctx = Eval {
+            req,
+            path,
+            state,
+            data,
+            env: &NoRate,
+            read_only: true,
+        };
+        eval(&self.0, &ctx)
+    }
+
+    /// `path` is the view path matchers read; `read_only` leaves the ASN cache as it is
+    /// (for `explain`).
     pub(crate) fn matches_with(
         &self,
+        path: &str,
         req: &RequestFacts,
         state: &EvalState,
         data: &Data,
         env: &dyn RateEnv,
         read_only: bool,
     ) -> bool {
-        eval(&self.0, req, state, data, env, read_only)
+        let ctx = Eval {
+            req,
+            path,
+            state,
+            data,
+            env,
+            read_only,
+        };
+        eval(&self.0, &ctx)
+    }
+
+    /// True when a path matcher appears anywhere in the matcher, so its result can
+    /// depend on which view of the path it reads.
+    pub(crate) fn reads_path(&self) -> bool {
+        reads_path(&self.0)
     }
 
     /// True when the matcher accepts every request (an empty `Match`).
@@ -551,19 +587,52 @@ fn reads_state(i: &Inner) -> bool {
     }
 }
 
+fn reads_path(i: &Inner) -> bool {
+    match i {
+        Inner::PathExact(_) | Inner::PathPrefix(_) | Inner::PathRegex(_) => true,
+        Inner::And(v) | Inner::Or(v) => v.iter().any(reads_path),
+        Inner::Not(c) => reads_path(c),
+        Inner::HostExact(_)
+        | Inner::HostList(_)
+        | Inner::HostSuffix(_)
+        | Inner::HostMap(_)
+        | Inner::Method(_)
+        | Inner::Header(..)
+        | Inner::Query(..)
+        | Inner::SrcList(_)
+        | Inner::SrcCidrs(_)
+        | Inner::Var(..)
+        | Inner::Bot(_)
+        | Inner::Rate(..)
+        | Inner::Asn(..) => false,
+    }
+}
+
 fn match_all(i: &Inner) -> bool {
     matches!(i, Inner::And(v) if v.iter().all(match_all))
 }
 
-fn eval(
-    i: &Inner,
-    req: &RequestFacts,
-    state: &EvalState,
-    data: &Data,
-    env: &dyn RateEnv,
+/// One evaluation of a matcher: the request, the one view of its path every path
+/// matcher reads, and the evaluation state.
+struct Eval<'a> {
+    req: &'a RequestFacts<'a>,
+    path: &'a str,
+    state: &'a EvalState,
+    data: &'a Data,
+    env: &'a dyn RateEnv,
     read_only: bool,
-) -> bool {
-    let eval = |c: &Inner| eval(c, req, state, data, env, read_only);
+}
+
+fn eval(i: &Inner, ctx: &Eval) -> bool {
+    let Eval {
+        req,
+        path,
+        state,
+        data,
+        env,
+        read_only,
+    } = *ctx;
+    let eval = |c: &Inner| eval(c, ctx);
     match i {
         Inner::HostExact(h) => req.host == h,
         Inner::HostList(n) => matches!(
@@ -575,11 +644,9 @@ fn eval(
             .maps
             .get(n)
             .is_some_and(|m| m.lookup(req.host).is_some()),
-        // Either view: `/manager;x/html` is `/manager/html` to a Java backend, and
-        // `not` of a path matcher holds only when neither view matches.
-        Inner::PathExact(p) => req.path.views().any(|v| v == p),
-        Inner::PathPrefix(p) => req.path.views().any(|v| v.starts_with(p.as_str())),
-        Inner::PathRegex(r) => req.path.views().any(|v| r.0.is_match(v)),
+        Inner::PathExact(p) => path == p,
+        Inner::PathPrefix(p) => path.starts_with(p.as_str()),
+        Inner::PathRegex(r) => r.0.is_match(path),
         Inner::Method(ms) => ms.iter().any(|m| m == req.method.as_str()),
         Inner::Header(name, test) => header_matches(req.headers, name, test),
         Inner::Query(param, test) => {

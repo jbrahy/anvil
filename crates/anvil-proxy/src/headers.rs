@@ -288,6 +288,7 @@ mod tests {
             response_ops: vec![],
             tracks: vec![],
             limited: None,
+            ambiguous_path: false,
         }
     }
 

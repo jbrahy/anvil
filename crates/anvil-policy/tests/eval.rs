@@ -728,3 +728,208 @@ fn deny_clears_payment() {
     );
     assert!(d.payment.is_none());
 }
+
+// Ruling R6: a path with `;` is evaluated per rule on two views, as received and with
+// every segment's `;` parameters removed (as Tomcat and Spring route it). When the
+// views disagree on a rule, the request is refused with 400.
+
+fn bad_request() -> Outcome {
+    Outcome::Deny {
+        status: StatusCode::BAD_REQUEST,
+    }
+}
+
+fn forbidden() -> Outcome {
+    Outcome::Deny {
+        status: StatusCode::FORBIDDEN,
+    }
+}
+
+/// A deny with an exception for static files, the shape Shiro's CVE-2020-1957 bypassed.
+#[test]
+fn path_params_cannot_dodge_a_deny_exception() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ all = [{{ path = {{ prefix = "/manager/" }} }}, {{ not = {{ path = {{ regex = '\.(css|js|png)$' }} }} }}] }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    assert_eq!(
+        req("a.example", "/manager/html").eval(&p, "https").outcome,
+        forbidden()
+    );
+    assert_eq!(
+        req("a.example", "/manager/style.css")
+            .eval(&p, "https")
+            .outcome,
+        proxy("sms", "sms_up")
+    );
+    for path in [
+        "/manager/html;.css",
+        "/manager;x/html;.js",
+        "/manager/html;x=.png",
+    ] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+    }
+    // Both views agree: an exception that holds either way still applies.
+    assert_eq!(
+        req("a.example", "/manager/a;v=1/style.css")
+            .eval(&p, "https")
+            .outcome,
+        proxy("sms", "sms_up")
+    );
+}
+
+#[test]
+fn path_params_cannot_dodge_a_negated_prefix() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ not = {{ path = {{ prefix = "/api/" }} }} }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    assert_eq!(
+        req("a.example", "/x/api/foo").eval(&p, "https").outcome,
+        forbidden()
+    );
+    assert_eq!(
+        req("a.example", "/api/foo").eval(&p, "https").outcome,
+        proxy("sms", "sms_up")
+    );
+    for path in ["/;x/api/foo", "/api;x/foo"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+    }
+    let d = req("a.example", "/api/foo;jsessionid=1").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+    assert!(!d.ambiguous_path);
+}
+
+#[test]
+fn jsessionid_on_a_prefix_agrees_and_on_an_exact_path_is_refused() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ path = "/admin" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+match = {{ path = "/login" }}
+then = [{{ site = "x402" }}]
+[[listeners.rules]]
+match = {{ path = {{ prefix = "/app/" }} }}
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in [
+        "/app/page;jsessionid=1",
+        "/app/a;jsessionid=1/b",
+        "/app/page;jsessionid=1;x=2",
+    ] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, proxy("sms", "sms_up"), "{path}");
+        assert!(!d.ambiguous_path, "{path}");
+    }
+    // An exact match differs between the views, deny or route alike.
+    for path in ["/login;jsessionid=1", "/admin;jsessionid=1", "/admin;"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+        assert!(d.limited.is_none());
+        assert!(d.payment.is_none());
+    }
+    assert_eq!(
+        req("a.example", "/login").eval(&p, "https").outcome,
+        proxy("x402", "x_up")
+    );
+}
+
+#[test]
+fn site_routing_with_path_params() {
+    let src = r#"
+[upstreams.a_up]
+servers = ["10.0.0.1:80"]
+[upstreams.b_up]
+servers = ["10.0.0.2:80"]
+[sites.a]
+upstream = "a_up"
+[[sites.a.rules]]
+match = { path = "/a/admin" }
+then = [{ deny = 403 }]
+[sites.b]
+upstream = "b_up"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = { path = { prefix = "/a/" } }
+then = [{ site = "a" }]
+[[listeners.rules]]
+then = [{ site = "b" }]
+"#;
+    let p = policy(src, &[]);
+    let go = |path: &str| req("a.example", path).eval(&p, "https");
+    assert_eq!(go("/a/x;v=1").outcome, proxy("a", "a_up"));
+    assert_eq!(go("/other;v=1/x").outcome, proxy("b", "b_up"));
+    // The listener's `site` rule disagrees: refused, not sent to either site.
+    let d = go("/a;v=1/x");
+    assert_eq!(d.outcome, bad_request());
+    assert!(d.ambiguous_path);
+    // The listener agrees, the site rule does not.
+    let d = go("/a/admin;x");
+    assert_eq!(d.outcome, bad_request());
+    assert!(d.ambiguous_path);
+    assert_eq!(go("/a/admin").outcome, forbidden());
+    assert!(!go("/a/x").ambiguous_path);
+}
+
+#[test]
+fn explain_names_the_ambiguous_rule() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ header = {{ name = "X-Nope", present = true }} }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+match = {{ path = "/x" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    let r = req("a.example", "/x;y");
+    let (d, trace) = p.explain("https", &r.facts(&Method::GET), &NoCounters);
+    assert_eq!(d.outcome, bad_request());
+    assert_eq!(
+        trace,
+        [
+            "listener https rule 1: no match",
+            "listener https rule 2: ambiguous path parameters (the path with and without `;` parameters disagree), refused",
+            "decision: deny 400",
+        ]
+    );
+}

@@ -808,6 +808,7 @@ mod tests {
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
             let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
+            ambiguous_path: false,
                 panic!("the request builds");
             };
             assert_eq!(req.upgrade, want);
@@ -842,6 +843,7 @@ mod tests {
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),
+            ambiguous_path: false,
                 ResponseOp::Del(HeaderName::from_static("date")),
             ],
         };

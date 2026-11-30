@@ -95,6 +95,21 @@ impl Req {
         };
         self.eval_with(matcher, data, &state)
     }
+    fn eval_view(&self, matcher: &Matcher, data: &Data, view: &str) -> bool {
+        let state = EvalState {
+            client_ip: self.peer,
+            vars: BTreeMap::new(),
+        };
+        let facts = RequestFacts {
+            method: &self.method,
+            host: &self.host,
+            path: &self.path,
+            query: self.query.as_deref(),
+            headers: &self.headers,
+            peer_ip: self.peer,
+        };
+        matcher.matches_view(view, &facts, &state, data)
+    }
     fn eval_with(&self, matcher: &Matcher, data: &Data, state: &EvalState) -> bool {
         let facts = RequestFacts {
             method: &self.method,
@@ -628,58 +643,45 @@ fn empty_bot_list_is_an_error() {
     assert!(e[0].message.contains("no tokens"), "{e:?}");
 }
 
-/// Java backends (Tomcat, Spring) drop `;params` from each segment before routing,
-/// so `/manager;x/html` reaches `/manager/html`. A path matcher also sees that view.
+/// One view per evaluation: `matches` reads the path as received, `matches_view` the
+/// view it is given. The policy compares the two (see `tests/eval.rs`).
 #[test]
-fn path_params_cannot_bypass_prefix_exact_or_regex() {
+fn path_matchers_read_one_view_per_evaluation() {
     let d = Data::default();
     let prefix = compile(r#"path = { prefix = "/manager/" }"#, &d).unwrap();
     let exact = compile(r#"path = "/actuator/env""#, &d).unwrap();
     let regex = compile(r#"path = { regex = "^/manager/html$" }"#, &d).unwrap();
+    let not = compile(r#"not = { path = { prefix = "/manager/" } }"#, &d).unwrap();
     for p in [
         "/manager;x/html",
         "/manager;/html",
         "/manager;x;y/html",
-        "/manager;jsessionid=1/html;x",
-        "/manager/;x/html",
-        // `%3b` decodes to `;` in the matched path, so it is treated the same.
         "/manager%3bx/html",
     ] {
         let r = Req::new("GET", p);
-        assert!(r.eval(&prefix, &d), "prefix {p}");
-        assert!(r.eval(&regex, &d), "regex {p}");
+        let u = r.path.unparamed().unwrap();
+        assert_eq!(u, "/manager/html", "{p}");
+        assert!(!r.eval(&prefix, &d), "prefix {p} as received");
+        assert!(r.eval_view(&prefix, &d, u), "prefix {p} unparamed");
+        assert!(!r.eval(&regex, &d), "regex {p} as received");
+        assert!(r.eval_view(&regex, &d, u), "regex {p} unparamed");
+        assert!(r.eval(&not, &d), "not {p} as received");
+        assert!(!r.eval_view(&not, &d, u), "not {p} unparamed");
     }
-    for p in [
-        "/actuator/env;",
-        "/actuator/env;x=1",
-        "/actuator;/env",
-        "/actuator;a;b/env;c",
-        "/actuator%3B/env",
-    ] {
-        assert!(Req::new("GET", p).eval(&exact, &d), "exact {p}");
+    for p in ["/actuator/env;", "/actuator/env;x=1", "/actuator;a;b/env;c"] {
+        let r = Req::new("GET", p);
+        assert!(!r.eval(&exact, &d), "exact {p}");
+        assert!(r.eval_view(&exact, &d, r.path.unparamed().unwrap()), "{p}");
     }
-    // Paths without the protected prefix still do not match.
-    for p in ["/managerx/html", "/manager.html", "/a;/manager/html"] {
-        assert!(!Req::new("GET", p).eval(&prefix, &d), "prefix {p}");
-    }
-    assert!(!Req::new("GET", "/actuator/envx;").eval(&exact, &d));
-}
-
-#[test]
-fn path_params_keep_the_as_received_view_and_not_stays_sound() {
-    let d = Data::default();
-    // The decoded path itself still matches, `;` included.
+    // The as-received view keeps `;`, so a rule written with one still matches it.
     let with_param = compile(r#"path = { prefix = "/a;v=1/" }"#, &d).unwrap();
     assert!(Req::new("GET", "/a;v=1/b").eval(&with_param, &d));
-    let exact = compile(r#"path = "/a;x""#, &d).unwrap();
-    assert!(Req::new("GET", "/a;x").eval(&exact, &d));
     let rx = compile(r#"path = { regex = ";jsessionid=" }"#, &d).unwrap();
     assert!(Req::new("GET", "/a;jsessionid=1/b").eval(&rx, &d));
-    // `not` holds only when neither view matches.
-    let not = compile(r#"not = { path = { prefix = "/manager/" } }"#, &d).unwrap();
-    assert!(!Req::new("GET", "/manager;x/html").eval(&not, &d));
-    assert!(!Req::new("GET", "/manager/html").eval(&not, &d));
-    assert!(Req::new("GET", "/other;x/html").eval(&not, &d));
+    // Without `;` there is one view.
+    let r = Req::new("GET", "/manager/html");
+    assert!(r.path.unparamed().is_none());
+    assert!(r.eval(&prefix, &d) && !r.eval(&not, &d));
 }
 
 /// A non-UTF-8 byte must not hide a header value from a deny rule.
