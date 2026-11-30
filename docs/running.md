@@ -2279,7 +2279,10 @@ directory.
    JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is
    not contacted. Log `x402 = "challenged"`.
 2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
-   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, and the authorization
+   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, its `payload` is
+   exactly an EIP-3009 `signature` and `authorization` (the latter with exactly `from`, `to`, `value`,
+   `validAfter`, `validBefore` and `nonce`, all strings; any other member, such as
+   `permit2Authorization`, is refused, since Permit2 is not supported), and the authorization
    window is current. Its `validBefore` must be more than 6 seconds away (the reference facilitator's
    floor; it does not guarantee time to settle, since verify and settle may take up to 2 and 5 seconds)
    and at most `max_authorization_seconds` plus 60 seconds of clock skew away, so a client cannot sign
@@ -2332,14 +2335,14 @@ The access log never holds a payment header, a payload, a signature, a token or 
   settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
 - The replay record holds at most `replay_capacity` charged authorizations plus 8,192 in flight
-  (about 16 MiB at the default); see below.
+  (about 19 MiB at the default); see below.
 - Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
 
 ### Replay record
 
-Anvil keeps, in memory, the authorizations it is working on or has charged, so one signed payment
-is verified and settled at most once at a time and is never served twice. The record belongs to the
-process:
+Anvil keeps, in memory, the authorizations it is working on or has charged, so within one process
+a signed payment is verified and settled at most once at a time and is never served twice. That
+guarantee is the process's own, because the record belongs to the process:
 
 - Every reload keeps it, including a reload that removes `[x402]` and a later one that adds it
   back. A new `replay_capacity` applies from the next payment; set below the entries already held,
@@ -2348,11 +2351,16 @@ process:
   process each have their own record, and the new one starts empty.
 - Each anvil instance has its own.
 
-Across processes and instances the facilitator and the chain remain the last word: the chain never
-accepts one EIP-3009 nonce twice. An authorization charged by another process can reach the
-facilitator and the upstream again, but the facilitator refuses it at verify or its settle fails,
-so the response is discarded and the client gets a `402`: it is never served twice and never
-charged twice.
+Across a restart, a binary upgrade or several instances, anvil itself does not refuse a replay. An
+authorization charged by another process (or by this one before it restarted) passes the local
+checks, reaches the facilitator and the upstream again, and is refused only because the
+facilitator's settle fails for a nonce already used on chain: the chain never accepts one EIP-3009
+nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
+entirely on the facilitator reporting that failure. If your facilitator's settle might be
+idempotent (answering success again for a nonce it already settled), run a single instance, or
+route by payer (the authorization's `from` address) so the same payer always reaches the same
+instance. Even then a restart or upgrade empties the record, so a replay right after one could be
+served again.
 
 - An entry is made before verify and lives until 60 seconds after the authorization's
   `validBefore`, which the local check holds to at most `max_authorization_seconds` plus 60 seconds
@@ -2391,9 +2399,9 @@ charged twice.
     up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
     payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
     seconds) and costs about 2 MiB.
-- Memory: about 250 to 280 bytes per entry (hash table and expiry index, measured), so about 16 MiB
-  with the default capacity and the in-flight cap full, and about 1.1 GiB at the largest
-  `replay_capacity`.
+- Memory: about 250 to 290 bytes per entry (hash table and expiry index, measured), so about 19 MiB
+  with the default capacity and the in-flight cap full (about 18 MiB for the 65,536 kept entries
+  alone), and about 1.1 GiB at the largest `replay_capacity`.
 
 ### Consequences of charging every bot
 
