@@ -45,8 +45,9 @@ impl PemKey {
     /// Decode the one private key in `pem`: a `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY`
     /// (PKCS#1) or `EC PRIVATE KEY` (SEC1) block. Other blocks (`EC PARAMETERS`, say) and
     /// text outside the armor are ignored. Refused: no private key, more than one, an
-    /// encrypted one, armor left open or closed with another label, and base64 that does not
-    /// decode. No error carries any of the file's bytes.
+    /// encrypted one, a header line in the key block, armor left open or closed with another
+    /// label, base64 that does not decode, and a decoded key that is not exactly one DER
+    /// SEQUENCE (bytes after it, or cut short). No error carries any of the file's bytes.
     pub fn parse(pem: &[u8]) -> Result<PemKey, String> {
         // Sized for the whole file, so joining the lines never reallocates (which would
         // leave an unwiped copy behind).
@@ -81,8 +82,7 @@ impl PemKey {
                         return Err(MALFORMED.to_string());
                     } else if kind.is_some() {
                         if line.contains(&b':') {
-                            // `Proc-Type: 4,ENCRYPTED` and its kin.
-                            return Err(ENCRYPTED.to_string());
+                            return Err(header_error(line).to_string());
                         }
                         b64.extend_from_slice(line);
                     }
@@ -102,6 +102,9 @@ impl PemKey {
             return Err("the private key is empty".to_string());
         }
         der.truncate(len);
+        if !one_sequence(&der) {
+            return Err(NOT_ONE_SEQUENCE.to_string());
+        }
         Ok(PemKey { der, kind })
     }
 
@@ -118,6 +121,40 @@ impl PemKey {
 
 const MALFORMED: &str = "the PEM armor is malformed";
 const ENCRYPTED: &str = "an encrypted private key is not supported";
+const HEADER: &str = "the private key block has a PEM header";
+const NOT_ONE_SEQUENCE: &str = "the private key is not exactly one DER SEQUENCE";
+
+/// The error for the header line `line` inside a key block: the RFC 1421 headers of an
+/// encrypted key (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: ...`) say so; any other header is
+/// refused as a header.
+fn header_error(line: &[u8]) -> &'static str {
+    let value = |name: &[u8]| line.strip_prefix(name).map(<[u8]>::trim_ascii);
+    if value(b"Proc-Type:") == Some(b"4,ENCRYPTED") || value(b"DEK-Info:").is_some() {
+        ENCRYPTED
+    } else {
+        HEADER
+    }
+}
+
+/// Whether `der` is exactly one SEQUENCE with a definite length (short form, or long form
+/// of up to 4 bytes) that ends where `der` ends: nothing after it, nothing cut short.
+fn one_sequence(der: &[u8]) -> bool {
+    let [0x30, first, rest @ ..] = der else {
+        return false;
+    };
+    let (len, body) = if *first < 0x80 {
+        (usize::from(*first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return false;
+        }
+        let (len, body) = rest.split_at(n);
+        let len = len.iter().fold(0, |acc, b| (acc << 8) | usize::from(*b));
+        (len, body)
+    };
+    len == body.len()
+}
 
 /// The label of an armor line `<prefix><label>-----`.
 fn armor<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
@@ -170,6 +207,50 @@ mod tests {
         assert!(PemKey::parse(pem.as_bytes()).is_ok());
     }
 
+    fn pem_of(der: &[u8]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
+    }
+
+    /// The block holds one DER SEQUENCE and nothing else: a byte after it, a SEQUENCE cut
+    /// short, another outer tag or a length beyond the block are refused. Long-form lengths
+    /// (an RSA key) still load.
+    #[test]
+    fn the_key_must_be_exactly_one_der_sequence() {
+        let ec = rcgen::KeyPair::generate().unwrap().serialize_der();
+        let rsa = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
+            .unwrap()
+            .serialize_der();
+        assert!(rsa[1] == 0x82, "a long-form length");
+        for der in [&ec, &rsa] {
+            assert_eq!(
+                &PemKey::parse(pem_of(der).as_bytes()).unwrap().der[..],
+                &der[..]
+            );
+        }
+        let mut trailing = ec.clone();
+        trailing.push(0);
+        let mut other_tag = ec.clone();
+        other_tag[0] = 0x31;
+        let mut too_long = rsa.clone();
+        too_long[3] = too_long[3].wrapping_add(1);
+        for der in [
+            trailing,
+            ec[..ec.len() - 1].to_vec(),
+            other_tag,
+            too_long,
+            rsa[..1].to_vec(),
+            vec![0x30, 0x80, 0, 0],
+            vec![0x30, 0x85, 0, 0, 0, 0, 1, 0],
+        ] {
+            assert_eq!(
+                PemKey::parse(pem_of(&der).as_bytes()).unwrap_err(),
+                NOT_ONE_SEQUENCE,
+                "{der:02x?}"
+            );
+        }
+    }
+
     /// Bad armor, a second key, no key, an encrypted key and bad base64 are refused, and
     /// no error repeats the file's content.
     #[test]
@@ -196,6 +277,27 @@ mod tests {
             ),
             (
                 good.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY"),
+                ENCRYPTED,
+            ),
+            (
+                good.replace(
+                    "-----BEGIN PRIVATE KEY-----\n",
+                    "-----BEGIN PRIVATE KEY-----\nComment: made by hand\n",
+                ),
+                HEADER,
+            ),
+            (
+                good.replace(
+                    "-----BEGIN PRIVATE KEY-----\n",
+                    "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,CRL\n",
+                ),
+                HEADER,
+            ),
+            (
+                good.replace(
+                    "-----BEGIN PRIVATE KEY-----\n",
+                    "-----BEGIN PRIVATE KEY-----\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n",
+                ),
                 ENCRYPTED,
             ),
             (
