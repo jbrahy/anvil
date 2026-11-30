@@ -1400,9 +1400,17 @@ impl Inner {
                 return Err(refused);
             }
         }
+        // Logged whether or not the reload applies: a skipped conf.d is often why it fails.
+        let skipped_confd = anvil_config::confd::skipped_confd_warning(&self.path);
+        if let Some(w) = &skipped_confd {
+            tracing::warn!("{w}");
+        }
         let loaded = anvil_config::load(&self.path).map_err(text)?;
         let mut errors = Vec::new();
-        let mut diagnostics = Vec::new();
+        let mut diagnostics: Vec<String> = skipped_confd
+            .into_iter()
+            .map(|w| format!("warning: {w}"))
+            .collect();
         if loaded.config.global.sandbox != self.sandbox {
             errors.push(
                 "[global.sandbox] changed; a sandbox change takes a restart (or a binary \

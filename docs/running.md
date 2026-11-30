@@ -44,11 +44,15 @@ and merged in, sorted by filename. A file whose name starts with `.` (`.x.toml`,
 editor's `.#x.toml`) is skipped. Nothing changes when there is no `conf.d` directory.
 
 `conf.d` is only looked for when the config file's directory is not one of the broad
-directories (`/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv`
-and `$HOME`, compared with links resolved). A `conf.d` there belongs to something else (on
-Alpine and Gentoo, `/etc/conf.d` holds OpenRC's service settings), so `/etc/anvil.toml`
-never merges it, and it is neither read nor granted to the sandbox. Keep a config that uses
-`conf.d` in a directory of its own, such as `/etc/anvil/anvil.toml`.
+directories `/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt` and `/srv`
+(compared with links resolved). That list is fixed: no environment variable changes it, so
+the same files merge the same way whoever runs `anvil validate`. A `conf.d` in one of those
+directories belongs to something else (on Alpine and Gentoo, `/etc/conf.d` holds OpenRC's
+service settings), so `/etc/anvil.toml` never merges it, and it is neither read nor granted
+to the sandbox. When something is at `conf.d` there, `anvil validate` prints a `warning:`
+naming it and startup and reload log the same warning; it is not an error, since that
+`conf.d` is usually not anvil's. Keep a config that uses `conf.d` in a directory of its
+own, such as `/etc/anvil/anvil.toml`.
 
 **conf.d is for sites, not for the server.** A `conf.d` file may hold only:
 

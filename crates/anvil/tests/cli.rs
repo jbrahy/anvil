@@ -968,6 +968,25 @@ fn confd_layout(member: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, main)
 }
 
+/// Audit M1: with `$HOME` set to the config's directory, `conf.d` was not read, so the
+/// same files validated differently for different users. `$HOME` no longer decides it.
+#[test]
+#[cfg(unix)]
+fn conf_d_is_read_whatever_home_is() {
+    let (dir, main) =
+        confd_layout("[sites.a]\n[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n");
+    let out = anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.starts_with("ok: 1 listeners, 1 sites,"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("conf.d"), "{stderr}");
+}
+
 /// Regression (B1): `validate` took a `conf.d` it could not read for no `conf.d`, and
 /// passed with every rule in it dropped.
 #[test]

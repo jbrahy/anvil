@@ -174,9 +174,15 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         (None, Some(passed)) => anvil::Listeners::Systemd(passed),
         (None, None) => anvil::Listeners::Bind,
     };
+    let skipped_confd = anvil_config::confd::skipped_confd_warning(config);
     let (loaded, policy) = match load_and_compile(config) {
         Ok(compiled) => compiled,
-        Err(code) => return code,
+        Err(code) => {
+            if let Some(w) = &skipped_confd {
+                eprintln!("warning: {w}");
+            }
+            return code;
+        }
     };
     // Warnings go to stderr; stdout is the access log.
     tracing_subscriber::fmt()
@@ -184,6 +190,9 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         .with_ansi(false)
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .init();
+    if let Some(w) = &skipped_confd {
+        tracing::warn!("{w}");
+    }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
     let workers = worker_threads();
     let result = anvil::open(&loaded, &policy, listeners)
@@ -506,6 +515,45 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
     }
 }
 
+/// `anvil validate`: the summary on stdout and warnings on stderr, exit 0; or each
+/// diagnostic on stderr, exit 1.
+fn validate(config: &Path, verbose: bool) -> ExitCode {
+    match load_and_compile(config) {
+        Ok((loaded, policy)) => {
+            let s = policy.summary();
+            println!(
+                "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
+                s.listeners, s.sites, s.upstreams, s.maps, s.map_entries, s.lists, s.list_entries
+            );
+            if verbose {
+                for (name, spec) in policy.stick_tables() {
+                    println!(
+                        "table {name}: up to {} entries, about {} bytes",
+                        spec.table.size,
+                        spec.estimated_bytes()
+                    );
+                }
+            }
+            if policy.has_acme() {
+                print_cert_summary(&policy, verbose);
+            }
+            if let Some(acme) = &loaded.config.acme {
+                cert_warnings(acme, &policy, verbose);
+            }
+            for w in anvil_policy::path_var_warnings(&loaded.config) {
+                eprintln!("warning: {w}");
+            }
+            if verbose {
+                for line in anvil::sandbox_preview(&loaded) {
+                    println!("{line}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run {
@@ -545,46 +593,13 @@ fn main() -> ExitCode {
                     dry_run,
                 },
         } => import_haproxy(&config, &out, dry_run),
-        Command::Validate { config, verbose } => match load_and_compile(&config) {
-            Ok((loaded, policy)) => {
-                let s = policy.summary();
-                println!(
-                    "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
-                    s.listeners,
-                    s.sites,
-                    s.upstreams,
-                    s.maps,
-                    s.map_entries,
-                    s.lists,
-                    s.list_entries
-                );
-                if verbose {
-                    for (name, spec) in policy.stick_tables() {
-                        println!(
-                            "table {name}: up to {} entries, about {} bytes",
-                            spec.table.size,
-                            spec.estimated_bytes()
-                        );
-                    }
-                }
-                if policy.has_acme() {
-                    print_cert_summary(&policy, verbose);
-                }
-                if let Some(acme) = &loaded.config.acme {
-                    cert_warnings(acme, &policy, verbose);
-                }
-                for w in anvil_policy::path_var_warnings(&loaded.config) {
-                    eprintln!("warning: {w}");
-                }
-                if verbose {
-                    for line in anvil::sandbox_preview(&loaded) {
-                        println!("{line}");
-                    }
-                }
-                ExitCode::SUCCESS
+        Command::Validate { config, verbose } => {
+            // Said whether or not the config loads: a skipped conf.d is often why it does not.
+            if let Some(w) = anvil_config::confd::skipped_confd_warning(&config) {
+                eprintln!("warning: {w}");
             }
-            Err(code) => code,
-        },
+            validate(&config, verbose)
+        }
         Command::Explain {
             config,
             listener,

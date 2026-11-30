@@ -13,16 +13,28 @@ pub const BROAD_DIRS: &[&str] = &[
     "/", "/etc", "/root", "/home", "/usr", "/var", "/tmp", "/run", "/opt", "/srv",
 ];
 
-/// [`BROAD_DIRS`] and the home directory, resolved (those that exist), `/` always.
-pub fn broad_dirs() -> Vec<PathBuf> {
+/// [`BROAD_DIRS`] resolved (those that exist), `/` always: no environment variable
+/// changes it. Whether `conf.d` is read is judged against this list (see
+/// [`crate::confd::confd_dir`]), so the same files merge the same way for every user.
+pub fn system_broad_dirs() -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/")];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for p in BROAD_DIRS.iter().map(PathBuf::from).chain(home) {
-        if p.is_absolute()
-            && let Ok(r) = std::fs::canonicalize(&p)
-        {
-            out.push(r);
-        }
+    out.extend(
+        BROAD_DIRS
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok()),
+    );
+    out
+}
+
+/// [`system_broad_dirs`] and the home directory (`$HOME`, when absolute and present),
+/// resolved: what the sandbox never grants as a directory and a static root may not be.
+pub fn broad_dirs() -> Vec<PathBuf> {
+    let mut out = system_broad_dirs();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_absolute()
+        && let Ok(r) = std::fs::canonicalize(&home)
+    {
+        out.push(r);
     }
     out
 }

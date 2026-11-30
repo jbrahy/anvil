@@ -94,21 +94,62 @@ fn trusted(_: &Path, _: &std::fs::Metadata, _: &str) -> Result<(), Diagnostic> {
 }
 
 /// The `conf.d` directory beside `config_path`, or `None` when the config file's directory
-/// is one of the [broad directories](crate::paths::broad_dirs): a `conf.d` there is not
-/// anvil's (`/etc/conf.d` holds OpenRC's service settings), so `/etc/anvil.toml` never
-/// merges it. `conf.d` itself need not exist.
+/// is one of the [fixed broad directories](crate::paths::system_broad_dirs): a `conf.d`
+/// there is not anvil's (`/etc/conf.d` holds OpenRC's service settings), so
+/// `/etc/anvil.toml` never merges it. No environment variable (`$HOME` included) changes
+/// the answer. `conf.d` itself need not exist.
 pub fn confd_dir(config_path: &Path) -> Option<PathBuf> {
-    confd_dir_with(config_path, &crate::paths::broad_dirs())
+    confd_dir_with(config_path, &crate::paths::system_broad_dirs())
+}
+
+/// The config file's directory, `.` for a bare file name.
+fn config_dir(config_path: &Path) -> &Path {
+    match config_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// [`confd_dir`] judged against `broad` (resolved paths) rather than the broad directories.
 pub fn confd_dir_with(config_path: &Path, broad: &[PathBuf]) -> Option<PathBuf> {
-    let parent = match config_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let parent = config_dir(config_path);
     let resolved = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     (!broad.contains(&resolved)).then(|| config_path.with_file_name("conf.d"))
+}
+
+/// The `conf.d` beside `config_path` that is not read because the config file's directory
+/// is a broad one (see [`confd_dir`]), when something (a link included) is there.
+pub fn skipped_confd(config_path: &Path) -> Option<PathBuf> {
+    skipped_confd_with(config_path, &crate::paths::system_broad_dirs())
+}
+
+/// [`skipped_confd`] judged against `broad` (resolved paths).
+pub fn skipped_confd_with(config_path: &Path, broad: &[PathBuf]) -> Option<PathBuf> {
+    if confd_dir_with(config_path, broad).is_some() {
+        return None;
+    }
+    let confd = config_dir(config_path).join("conf.d");
+    std::fs::symlink_metadata(&confd).is_ok().then_some(confd)
+}
+
+/// The warning `validate`, startup and reload give for a [skipped](skipped_confd)
+/// `conf.d`, naming it and the fix. A warning, not a refusal: such a `conf.d` is usually
+/// not anvil's (`/etc/conf.d` on OpenRC hosts).
+pub fn skipped_confd_warning(config_path: &Path) -> Option<String> {
+    skipped_confd_warning_with(config_path, &crate::paths::system_broad_dirs())
+}
+
+/// [`skipped_confd_warning`] judged against `broad` (resolved paths).
+pub fn skipped_confd_warning_with(config_path: &Path, broad: &[PathBuf]) -> Option<String> {
+    let confd = skipped_confd_with(config_path, broad)?;
+    Some(format!(
+        "{} is not read: the config file is directly in {}, a broad directory, and conf.d \
+         is merged only beside a config file in a directory of its own; if it holds anvil \
+         site files, keep anvil.toml in its own directory (such as /etc/anvil/) with conf.d \
+         beside it",
+        confd.display(),
+        config_dir(config_path).display()
+    ))
 }
 
 /// The main config file, then every `conf.d/*.toml` file beside it (dotfiles skipped),
@@ -119,7 +160,7 @@ pub fn confd_dir_with(config_path: &Path, broad: &[PathBuf]) -> Option<PathBuf> 
 /// entries, and (unix) a directory that is not [trusted](trust_problem). Each member is
 /// checked when it is read (see [`read_member`]).
 pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
-    member_files_with(config_path, &crate::paths::broad_dirs())
+    member_files_with(config_path, &crate::paths::system_broad_dirs())
 }
 
 /// [`member_files`] with `broad` as the broad directories (see [`confd_dir_with`]).
@@ -1176,6 +1217,62 @@ then = [{ deny = 404 }]
         // With the real list: /etc is one, so /etc/anvil.toml has no conf.d.
         assert_eq!(confd_dir(Path::new("/etc/anvil.toml")), None);
         assert_eq!(confd_dir(&main), Some(confd));
+    }
+
+    /// Audit M1: whether `conf.d` is read depended on `$HOME`, so the same files merged for
+    /// one user and not for another (a `sudo anvil validate` against the service's run).
+    /// Only the fixed broad directories decide it now.
+    #[test]
+    fn the_conf_d_decision_does_not_depend_on_home() {
+        let fixed: Vec<PathBuf> = std::iter::once(PathBuf::from("/"))
+            .chain(
+                crate::paths::BROAD_DIRS
+                    .iter()
+                    .filter_map(|d| fs::canonicalize(d).ok()),
+            )
+            .collect();
+        assert_eq!(crate::paths::system_broad_dirs(), fixed);
+        let Some(home) = std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()) else {
+            return;
+        };
+        if fixed.contains(&home) {
+            return; // `/root` for root: broad by the fixed list
+        }
+        let main = home.join("anvil.toml");
+        assert_eq!(confd_dir(&main), Some(home.join("conf.d")));
+        assert_eq!(skipped_confd(&main), None);
+    }
+
+    /// Audit M1: a `conf.d` beside a config in a broad directory is skipped without a
+    /// word, so an operator who put `anvil.toml` in `/etc` lost every site in it. The
+    /// skip is now named, with the fix.
+    #[test]
+    fn a_conf_d_skipped_beside_a_config_in_a_broad_directory_is_named() {
+        let (dir, main, confd) = layout();
+        let broad = [fs::canonicalize(dir.path()).unwrap()];
+        assert_eq!(skipped_confd_with(&main, &broad), Some(confd.clone()));
+        let w = skipped_confd_warning_with(&main, &broad).expect("a warning");
+        assert!(w.contains(&confd.display().to_string()), "{w}");
+        assert!(w.contains("/etc/anvil/"), "{w}");
+        // A link at `conf.d`, even one leading nowhere, is an entry there too.
+        fs::remove_dir(&confd).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &confd).unwrap();
+            assert_eq!(skipped_confd_with(&main, &broad), Some(confd));
+        }
+    }
+
+    /// No warning when nothing is at `conf.d`, or when the config's directory is not broad.
+    #[test]
+    fn no_conf_d_warning_without_a_skipped_conf_d() {
+        let (dir, main, confd) = layout();
+        let broad = [fs::canonicalize(dir.path()).unwrap()];
+        assert_eq!(skipped_confd_with(&main, &[]), None);
+        assert_eq!(skipped_confd_warning_with(&main, &[]), None);
+        fs::remove_dir(&confd).unwrap();
+        assert_eq!(skipped_confd_with(&main, &broad), None);
+        assert_eq!(skipped_confd_warning_with(&main, &broad), None);
     }
 
     /// Edge: a directory named like a member (`x.toml/`) is refused as not a regular file,
