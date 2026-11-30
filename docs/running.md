@@ -52,7 +52,9 @@ service settings), so `/etc/anvil.toml` never merges it, and it is neither read 
 to the sandbox. When something is at `conf.d` there, `anvil validate` prints a `warning:`
 naming it and startup and reload log the same warning; it is not an error, since that
 `conf.d` is usually not anvil's. Keep a config that uses `conf.d` in a directory of its
-own, such as `/etc/anvil/anvil.toml`.
+own, such as `/etc/anvil/anvil.toml`. A config directly in your home directory does merge
+the `conf.d` beside it; the [sandbox](#sandbox) then grants that `conf.d` read-only on its
+own, not the home directory.
 
 **conf.d is for sites, not for the server.** A `conf.d` file may hold only:
 
@@ -1640,7 +1642,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 
 | Rights | What is in it |
 |---|---|
-| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in a broad directory), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in one of the fixed broad directories `conf.d` skips; a config directly in `$HOME` does get its `conf.d` granted, alone), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |

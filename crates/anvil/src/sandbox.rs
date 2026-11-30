@@ -152,8 +152,9 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         config_path.to_path_buf(),
         Use::File,
     );
-    // `conf.d`, read again on every reload, when there is one (never beside a config in a
-    // broad directory: see `anvil_config::confd::confd_dir`). The directory itself,
+    // `conf.d`, read again on every reload, when there is one (never beside a config in
+    // one of the fixed broad directories: see `anvil_config::confd::confd_dir`; beside a
+    // config directly in `$HOME` there is one, and only it is granted). The directory itself,
     // read-only (the config file's own grant does not cover it when `conf.d` is a link
     // elsewhere), which covers every member in it; and a member that is a link, its file
     // alone, wherever it leads.
@@ -1297,8 +1298,9 @@ mod tests {
     /// Regression (B1): with the config file's directory not granted (it was directly in a
     /// broad directory), every reload found `conf.d` unreadable (and before B1 took it for
     /// absent, dropping its rules). `conf.d` is granted read-only on its own. Since ruling
-    /// R7 a config file directly in a real broad directory has no `conf.d` at all; the
-    /// `plan` broad list here only keeps the config file's directory out of the grant.
+    /// R7 a config file directly in a fixed broad directory has no `conf.d` at all, but one
+    /// directly in `$HOME` (broad for the sandbox only) does: that is this case, with the
+    /// `plan` broad list keeping the config file's directory out of the grant.
     #[cfg(unix)]
     #[test]
     fn conf_d_beside_a_config_in_a_broad_directory_is_granted() {

@@ -987,6 +987,31 @@ fn conf_d_is_read_whatever_home_is() {
     assert!(!stderr.contains("conf.d"), "{stderr}");
 }
 
+/// Audit M1, the sandbox side: a config directly in `$HOME` now merges its `conf.d`, and
+/// `$HOME` is too broad for the sandbox to grant, so `conf.d` must be granted read-only on
+/// its own or every reload under Landlock would fail to read it. The config's directory
+/// stays out of the envelope.
+#[test]
+#[cfg(unix)]
+fn the_sandbox_grants_conf_d_beside_a_config_in_home() {
+    let (dir, main) =
+        confd_layout("[sites.a]\n[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n");
+    let out = anvil()
+        .args(["validate", "-v", main.to_str().unwrap()])
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let home = std::fs::canonicalize(dir.path()).unwrap();
+    let confd = home.join("conf.d").display().to_string();
+    let config = home.join("anvil.toml").display().to_string();
+    let listed = |line: String| stdout.lines().any(|l| l.trim() == line);
+    assert!(listed(format!("directory {confd}")), "{stdout}");
+    assert!(listed(format!("file only {config}")), "{stdout}");
+    assert!(!listed(format!("directory {}", home.display())), "{stdout}");
+}
+
 /// Regression (B1): `validate` took a `conf.d` it could not read for no `conf.d`, and
 /// passed with every rule in it dropped.
 #[test]
