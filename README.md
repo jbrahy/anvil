@@ -215,7 +215,7 @@ A selected site then evaluates its own ordered rules. If no listener rule select
 | Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Every value is tested, including one with bytes that are not UTF-8: tests compare bytes, and a regex also tries such a value with each invalid byte read as U+FFFD (see [Header values](docs/running.md#header-values)). Contains tests ignore ASCII case; exact and regex tests are case-sensitive. `present = false` tests absence. |
 | Query | `query = { param = "preview", present = true }` or `query = { param = "mode", exact = "full" }`. Names and values are form-decoded once; every repeated value is tested. |
 | Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
-| Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
+| Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. A var set from `{path}` holds the raw path, so use a `path` matcher for access control. |
 | Bot | `bot = true` or `bot = false`, using case-insensitive User-Agent substring matching. |
 | ASN | `asn = { in = [64500] }` or `asn = { not_in = [64500] }`, on the effective client IP; needs `[asn]`. `not_in` also matches [unknown addresses](docs/running.md#asn-blocking). |
 | Composition | `all = [{ ... }, { ... }]`, `any = [{ ... }, { ... }]`, and `not = { ... }`. |
@@ -247,7 +247,7 @@ Header values, redirect locations, and `set_var` values support these placeholde
 | Placeholder | Value |
 |---|---|
 | `{host}` | Normalized host, lowercase with no port or trailing dot. |
-| `{path}` | Original request path without the query string. |
+| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect or x402 rule checks a var set from `{path}`. |
 | `{query}` | Raw query string without `?`, or empty when absent. |
 | `{src_ip}` | Effective client IP at the point the action runs. |
 | `{method}` | Request method. |
@@ -481,7 +481,7 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Allowed methods are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, and `PATCH`; other methods receive 501.
 - Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
 - The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
-- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. When the path holds `;` segment parameters, a rule that reads the path is evaluated on it with and without them, and a request on which the two disagree gets 400, so `/manager/html;.css` cannot slip past a rule for `/manager/` that excepts `.css`. The original path and query are forwarded upstream.
+- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes, backslashes or semicolons (`%2F`, `%5C`, `%3B`), literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. When the path holds `;` segment parameters, a rule that reads the path is evaluated on it with and without them, and a request on which the two disagree gets 400, so `/manager/html;.css` cannot slip past a rule for `/manager/` that excepts `.css`. The original path and query are forwarded upstream.
 - Header matchers test values as bytes, and a regex also reads an invalid byte as U+FFFD, so a byte that is not UTF-8 cannot hide a value from a rule.
 - Hop-by-hop headers and fields named by `Connection` are stripped in both directions, except for an [HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) such as WebSocket. Upstream informational responses are rejected, except the 101 that answers such an upgrade. HTTP trailers are not forwarded.
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.

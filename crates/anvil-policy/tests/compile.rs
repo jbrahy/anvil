@@ -1406,3 +1406,18 @@ then = [{ deny = 403 }]
         ]
     );
 }
+
+/// A path matcher value with an encoded `;` could never match, since such a request
+/// is refused: the config is refused, with the reason.
+#[test]
+fn a_path_value_with_an_encoded_semicolon_is_refused() {
+    let src = "[[listeners]]\nname = \"w\"\nbind = [\"0.0.0.0:80\"]\n\
+               [[listeners.rules]]\nmatch = { path = \"/a%3Bb\" }\nthen = [{ deny = 403 }]\n";
+    let errs = compile(src, &[]).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            .message
+            .contains("bad path \"/a%3Bb\": path contains an encoded semicolon")),
+        "{errs:?}"
+    );
+}

@@ -249,7 +249,9 @@ written `_wildcard.example.com`; a base name with its wildcard uses the base nam
   suffix is not in the Public Suffix List (`.internal`, `.lan`, `.local`, `.test` and the like):
   Let's Encrypt refuses such names;
 - with `-v`, for each managed certificate in the store holding a name anvil cannot renew
-  (see "Certificates anvil cannot renew" below). It only reads the store.
+  (see "Certificates anvil cannot renew" below). It only reads the store;
+- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects or
+  gates payment (see [Variables set from `{path}`](#variables-set-from-path)).
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
 served from the store until it expires, and stays there after that: anvil never deletes it. An
@@ -729,7 +731,7 @@ The approximations are:
 
 | Mapping | How anvil differs |
 |---|---|
-| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match; a path with `;` parameters whose stripped form gives a rule another answer is refused with 400 (see [Paths with `;` parameters](#paths-with--parameters)) |
+| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match, except an encoded `;` (`%3B`), which is refused with 400; a path with `;` parameters whose stripped form gives a rule another answer is refused with 400 (see [Paths with `;` parameters](#paths-with--parameters)) |
 | `hdr(host) -i`, and a backend looked up by Host in a map | ignores a port and trailing dot in Host |
 | `-m found` | whether HAProxy counts an empty header is not verified |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
@@ -797,7 +799,7 @@ matcher in a rule evaluated twice counts the request once.
 | `/actuator/env;` | `/actuator/env;`, `/actuator/env` |
 | `/a;/b`, `/a;x;y/b` | as sent, then `/a/b` |
 | `/a/;x/b` | `/a/;x/b`, `/a/b` (the emptied segment is merged away) |
-| `/a%3Bx/b` | `/a;x/b`, `/a/b` |
+| `/a%3Bx/b`, `/a%3bx/b` | none: refused with 400 before any rule runs (see below) |
 | `/a/b` | `/a/b` only |
 
 What that means in practice:
@@ -809,10 +811,29 @@ What that means in practice:
   under `prefix = "/api/"`) and for a regex anchored at the end (`\.css$` with
   `/admin/a;.css` versus `/admin/a`). A site that puts session ids in the path should match
   such paths with a prefix, or with a regex that allows `(;[^/]*)?` where the parameter goes.
-- A `%3B` decodes to `;` before matching, so it counts as one. Tomcat keeps an encoded `;` in the
-  segment name instead, so a request with `%3B` can be refused here although the backend sees no
-  parameter. The same holds for a literal `;` in front of a backend that does not strip
-  parameters. A request that is refused this way is never sent upstream.
+- The 400 applies whatever the backend, also one that does not strip parameters and so would
+  not have read the two paths differently. A refused request is never sent upstream.
+
+An encoded `;` (`%3B` or `%3b`) anywhere in the path is refused with 400 (log term
+`bad_request`) before any rule runs, as an encoded `/` (`%2F`) and an encoded `\` (`%5C`) are.
+Tomcat, Spring and Jetty cut the `;` parameters from the raw segments and decode afterwards, so
+`%3B` stays in the segment name there; were anvil to decode it first, the two would route a path
+that mixes both spellings differently (`/admin;a/public%3Bx/secret` is `/admin/public;x/secret`
+to Tomcat, but would be `/admin/public/secret` once cut after decoding). Refusing it keeps the
+stripped view exactly what those servers route. Spring Security's `StrictHttpFirewall` refuses it
+too. The cost: an application that puts an encoded `;` in a path segment gets 400. A `%3B` in the
+query string is not affected, and a path matcher value in the config cannot hold one either
+(`bad path ...: path contains an encoded semicolon`).
+
+### Variables set from `{path}`
+
+The `{path}` placeholder is the raw request path, exactly as the client sent it, not the path
+that `path` matchers read. A `var` set from it is compared as written: with
+`set_var = { name = "p", value = "{path}" }`, the check `var = { name = "p", equals = "/admin" }`
+misses `/admin;x`, `/%61dmin` and `//admin`, which a backend routes to `/admin`. Never feed an
+access-control `var` check from `{path}`; use a `path` matcher, which reads the decoded path with
+`/` runs merged and with `;` parameters handled as above. `anvil validate` warns for each rule
+that checks such a var and denies, tarpits, redirects or gates payment.
 
 ### Header values
 
