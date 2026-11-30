@@ -2218,6 +2218,14 @@ Nothing is charged unless a rule says so, and no test or demo here contacts a re
   resource, and no facilitator call (log `x402 = "method_not_allowed"`). To serve a bot's `POST`,
   limit the marking rule to `method = ["GET", "HEAD"]`, as the usual rule below does; a request no
   rule marks is served as usual.
+- The same goes for CORS. A marking rule with no method test also marks `OPTIONS`, so a CORS
+  preflight gets `405` and the browser never sends the real request. A browser x402 client always
+  triggers a preflight on a cross-origin paid request, because `PAYMENT-SIGNATURE` is not a
+  CORS-safelisted header. If browsers are to pay, use `method = ["GET", "HEAD"]` so that the
+  preflight is not marked and goes to the upstream (or a rule) that answers it.
+- Methods are case-sensitive, and anvil accepts only `GET`, `HEAD`, `POST`, `PUT`, `DELETE`,
+  `OPTIONS` and `PATCH`. Anything else (`get`, `Get`, `PURGE`, `PROPFIND`) gets `501` before any
+  rule runs, so a lowercase `get` cannot slip past a `method = ["GET", "HEAD"]` rule.
 - `deny` is never charged: a denied request is denied, and a later deny cancels the marker.
 - The usual rule, at the top of a listener's rules:
 
@@ -2331,9 +2339,20 @@ The access log never holds a payment header, a payload, a signature, a token or 
 
 Anvil keeps, in memory, the authorizations it is working on or has charged, so one signed payment
 is verified and settled at most once at a time and is never served twice. The record belongs to the
-process: a reload keeps it (as long as `[x402]` stays), a restart empties it, and each anvil instance
-has its own, so the facilitator and the chain remain the last word across instances (the chain never
-accepts one EIP-3009 nonce twice).
+process:
+
+- Every reload keeps it, including a reload that removes `[x402]` and a later one that adds it
+  back. A new `replay_capacity` applies from the next payment; set below the entries already held,
+  it refuses new payments until enough of them expire.
+- A restart empties it, and so does a [binary upgrade](#binary-upgrade): the old and the new
+  process each have their own record, and the new one starts empty.
+- Each anvil instance has its own.
+
+Across processes and instances the facilitator and the chain remain the last word: the chain never
+accepts one EIP-3009 nonce twice. An authorization charged by another process can reach the
+facilitator and the upstream again, but the facilitator refuses it at verify or its settle fails,
+so the response is discarded and the client gets a `402`: it is never served twice and never
+charged twice.
 
 - An entry is made before verify and lives until the authorization's `validBefore`, which the local
   check holds to at most `max_authorization_seconds` plus 60 seconds away.
@@ -2350,18 +2369,24 @@ accepts one EIP-3009 nonce twice).
   with `error` `too many payments in progress` (log `replay_full`): anvil refuses rather than skip
   the check.
   - Kept entries: at most `replay_capacity` (default 65,536). Each is a verified payment that was,
-    or may have been, charged, so filling it takes that many paid requests within one
-    authorization lifetime. Sustained, that is `replay_capacity / (max_authorization_seconds + 60)`
+    or may have been, charged, so filling it takes that many payments that reached settle within
+    one authorization lifetime. Sustained, that is `replay_capacity / (max_authorization_seconds + 60)`
     paid requests a second: about 546 a second at the defaults (65,536 over 120 seconds), but only
     about 18 a second with `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
     window to keep the same rate. A request that may be charged is always given room, so the kept
     entries can pass the capacity by the in-flight cap.
   - In-flight entries (being verified, or verified and waiting for the response to settle): at
-    most 8,192, counted apart, so they never take room from kept ones. These cost nothing to make:
-    anyone with a funded wallet can sign without limit, and a request held open (a slow upstream, a
-    slow HTTP/2 stream) holds its entry. Holding 8,192 at once refuses new payments until they end,
-    like the facilitator in-flight cap above. Over HTTP/1 the default `max_connections` (8000) binds
-    first.
+    most 8,192, counted apart, so they never take room from kept ones. These cost nothing: the
+    entry is made before verify, and one released without a charge leaves nothing behind. Entries
+    waiting on verify are few, because at most 56 verify calls run at once (each at most 2
+    seconds) and a payment refused by that cap is released at once. Entries verified and waiting
+    for the response need a payment the facilitator accepts, but nothing is charged until settle,
+    and a request held open (a slow upstream, a slow HTTP/2 stream) holds its entry. Holding 8,192
+    at once refuses new payments until they end, as the facilitator in-flight cap does. Over
+    HTTP/1 the default `max_connections` (8000) binds first; over HTTP/2 each connection can carry
+    up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
+    payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
+    seconds) and costs about 2 MiB.
 - Memory: about 250 to 280 bytes per entry (hash table and expiry index, measured), so about 16 MiB
   with the default capacity and the in-flight cap full, and about 1.1 GiB at the largest
   `replay_capacity`.
