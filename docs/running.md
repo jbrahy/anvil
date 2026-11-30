@@ -1431,7 +1431,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 
 | Rights | What is in it |
 |---|---|
-| Read only | The directory of the config file, of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read only | The directory of the config file; its `conf.d` directory (never a broad one) and the directory of each `conf.d` file (so of a link's target when a file there is a link); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |

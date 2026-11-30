@@ -121,7 +121,8 @@ enum Use {
     CertDir,
     /// A directory read and written.
     DirReadWrite,
-    /// A directory read, never written (a `[handlers.static_files]` root).
+    /// A directory read, never written (a `[handlers.static_files]` root, `conf.d`); never
+    /// a broad directory.
     DirRead,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
@@ -149,6 +150,19 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         config_path.to_path_buf(),
         Use::File,
     );
+    // `conf.d` and each file in it, read again on every reload: the directory itself (the
+    // config file's own grant does not cover it when that file sits directly in a broad
+    // directory, or when `conf.d` is a link elsewhere) and each member (a link to a file
+    // elsewhere grants that file's directory, as for any file).
+    let confd = config_path.with_file_name("conf.d");
+    if std::fs::metadata(&confd).is_ok_and(|m| m.is_dir()) {
+        if let Ok(files) = anvil_config::confd::member_files(config_path) {
+            for f in files.into_iter().skip(1) {
+                need("the conf.d file".to_string(), f, Use::File);
+            }
+        }
+        need("the conf.d directory".to_string(), confd, Use::DirRead);
+    }
     for (name, m) in &config.maps {
         need(format!("map {name:?} file"), base.join(&m.file), Use::File);
     }
@@ -438,6 +452,16 @@ impl Grants<'_> {
             }
             Use::DirRead => {
                 let dir = self.dir(&n.what, &n.path)?;
+                if self.broad.contains(&dir) {
+                    return Err(cannot(
+                        &n.what,
+                        &n.path,
+                        format!(
+                            "it is {}, too broad to grant: give it a directory of its own",
+                            dir.display()
+                        ),
+                    ));
+                }
                 self.read.push(dir);
             }
             Use::SocketDir => {
@@ -1278,6 +1302,95 @@ mod tests {
             refused.iter().any(|r| r.contains("list \"x\" file")),
             "{refused:?}"
         );
+    }
+
+    /// A `conf.d` directory with mode 755 holding `files` (name, text), each mode 644.
+    #[cfg(unix)]
+    fn confd(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let confd = dir.join("conf.d");
+        std::fs::create_dir_all(&confd).unwrap();
+        std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, text) in files {
+            let f = confd.join(name);
+            std::fs::write(&f, text).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        confd
+    }
+
+    /// Regression (B1): with the config file directly in a broad directory (`/etc/anvil.toml`)
+    /// only the file was granted, so every reload found `conf.d` unreadable (and before B1
+    /// took it for absent, dropping its rules). `conf.d` is granted read-only.
+    #[cfg(unix)]
+    #[test]
+    fn conf_d_beside_a_config_in_a_broad_directory_is_granted() {
+        let (_tmp, dir) = canonical_tempdir();
+        let confd = confd(
+            &dir,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let loaded = loaded_from(&dir, LISTENERS);
+        let p = plan(&loaded, std::slice::from_ref(&dir)).unwrap();
+        assert!(p.envelope.read_only.contains(&confd), "{:?}", p.envelope);
+        assert!(!p.envelope.read_only.contains(&dir), "{:?}", p.envelope);
+    }
+
+    /// Regression (B1): a `conf.d` that is a link to a directory elsewhere, or a member that
+    /// is a link to a file elsewhere, was not granted, so a reload could not read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_conf_d_and_a_linked_member_are_granted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = canonical_tempdir();
+        let (_real_tmp, real) = canonical_tempdir();
+        let real_confd = confd(
+            &real,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let (_m_tmp, elsewhere) = canonical_tempdir();
+        let target = elsewhere.join("b.toml");
+        std::fs::write(
+            &target,
+            "[[sites.b.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, real_confd.join("b.toml")).unwrap();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        std::os::unix::fs::symlink(&real_confd, conf.join("conf.d")).unwrap();
+        let loaded = loaded_from(&conf, LISTENERS);
+        assert_eq!(loaded.config.sites.len(), 2);
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&real_confd), "{e:?}");
+        assert!(e.read_only.contains(&elsewhere), "{e:?}");
+        // And the reload guard passes the same config.
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(
+            guard.check_config_file(&conf.join("anvil.toml")).is_empty(),
+            "{:?}",
+            guard.check_config_file(&conf.join("anvil.toml"))
+        );
+    }
+
+    /// A `conf.d` link to a broad directory is refused, never granted whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_conf_d_link_to_a_broad_directory_is_refused() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (_b_tmp, broad) = canonical_tempdir();
+        std::os::unix::fs::symlink(&broad, dir.join("conf.d")).unwrap();
+        let loaded = loaded_from(&dir, LISTENERS);
+        let e = plan(&loaded, std::slice::from_ref(&broad)).err().unwrap();
+        assert!(e.to_string().contains("conf.d"), "{e}");
+        assert!(e.to_string().contains("too broad"), "{e}");
     }
 
     /// Regression: the admin socket's directory granted read-write, so a socket in
