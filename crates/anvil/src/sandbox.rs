@@ -137,9 +137,10 @@ struct Need {
 }
 
 /// Every path a config makes anvil use after startup, and every port it binds, each path
-/// as anvil opens it: map, list, `[x402]` and `[asn]` files and `[handlers.static_files]`
-/// roots joined to the config file's directory (as `load` and `compile` do), the others
-/// as written (so a relative one is
+/// as anvil opens it: map, list, `[x402]` and `[asn]` files joined to the config file's
+/// directory (as `load` and `compile` do), `[handlers.static_files]` roots as
+/// `anvil_config::parse_config` resolved them (so `config` must come from it: `load` or
+/// `parse_config`, never `parse_str`), the others as written (so a relative one is
 /// relative to the working directory, as the code that opens it sees it).
 fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String, u16)>) {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -216,7 +217,7 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
     for (name, s) in &config.handlers.static_files {
         need(
             format!("[handlers.static_files.{name}] root"),
-            base.join(&s.root),
+            s.root.clone(),
             Use::DirRead,
         );
     }
@@ -1255,14 +1256,11 @@ mod tests {
         let e = build_envelope(&loaded).unwrap();
         assert!(e.read_only.contains(&www), "{e:?}");
         let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
-        // The guard judges a config as parsed from the file (the root as written).
-        let raw = anvil_config::parse_str(&std::fs::read_to_string(&path).unwrap(), &path).unwrap();
-        assert!(guard.check_config(&raw, &path).is_empty());
-        let (needs, _) = needs(&raw, &path);
-        assert!(
-            needs.iter().any(|n| n.path == conf.join("../www")),
-            "{needs:?}"
-        );
+        // The guard judges the config as `parse_config` resolves it (the root once).
+        assert!(guard.check_config_file(&path).is_empty());
+        let parsed = anvil_config::parse_config(&path).unwrap();
+        let (needs, _) = needs(&parsed, &path);
+        assert!(needs.iter().any(|n| n.path == www), "{needs:?}");
     }
 
     /// Regression: the reload guard judged the main config file alone, so a list (or map,
