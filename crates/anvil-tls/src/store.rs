@@ -261,14 +261,15 @@ fn open_pair(path: &Path, resolved: &mut dyn FnMut(&Path)) -> Result<(File, File
 }
 
 /// Open `path` for reading without blocking: a FIFO opens at once (and is then refused as
-/// not a regular file) instead of waiting for a writer, under the reload lock.
+/// not a regular file) instead of waiting for a writer, under the reload lock. A terminal
+/// device opened by mistake never becomes anvil's controlling terminal.
 fn open_file(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     options.open(path)
 }
