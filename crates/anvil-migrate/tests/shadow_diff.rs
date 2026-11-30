@@ -1,8 +1,8 @@
 //! `anvil-shadow-diff`, driven as the built binary against loopback stub servers, so every
 //! assertion about secrecy covers the real standard output and standard error.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -938,13 +938,40 @@ fn nothing_compared_exits_one() {
     assert_eq!(r.code, 1);
 }
 
+/// A loopback address that refuses connections for as long as the first value is held.
+fn refused() -> (impl Sized, SocketAddr) {
+    // The client's end of an open connection: its port is in use and nothing listens on
+    // it. (A socket only bound would not do: macOS leaves its SYNs unanswered.)
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    let address = client.local_addr().unwrap();
+    ((client, accepted), address)
+}
+
+/// Regression caught: the port of the "refused" side is free, so a stub of a test running
+/// beside this one can be given it and answer.
+#[test]
+fn the_refused_address_stays_reserved() {
+    let (_held, address) = refused();
+    // Without SO_REUSEADDR, which the standard library's listener sets.
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    let taken = other.bind(address);
+    assert_eq!(taken.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
+    drop(other);
+    let connected = TcpStream::connect(address).map(drop);
+    assert_eq!(
+        connected.map_err(|e| e.kind()),
+        Err(ErrorKind::ConnectionRefused)
+    );
+}
+
 /// Regression caught: a failed side is counted as a match.
 #[test]
 fn failures_on_either_side_are_errors_never_matches() {
     let good = fixed(ok());
-    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = format!("http://{}", dead.local_addr().unwrap());
-    drop(dead);
+    let (_held, address) = refused();
+    let closed = format!("http://{address}");
     let slow = fixed(Reply {
         delay: Duration::from_secs(5),
         ..ok()
