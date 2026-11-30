@@ -720,11 +720,12 @@ fn anvil_reload_cli_prints_diagnostics_and_exit_code() {
 }
 
 /// Regression caught: `anvil reload` prints a certificate directory that failed to load
-/// on stdout among the routine lines, so an operator (or a script reading stderr) misses
-/// it. The reload applied, so it exits 0, with each `error:` line on stderr; the
-/// warning for a stray file stays on stdout.
+/// on stdout among the routine lines and exits 0, so an operator, a script or systemd's
+/// `ExecReload` takes a reload that kept a stale certificate (or dropped one) for a clean
+/// one. Each `error:` line goes to stderr and the exit code is 3 (applied, with
+/// certificate errors); a warning alone (a stray file) stays on stdout with exit 0.
 #[test]
-fn anvil_reload_cli_puts_certificate_errors_on_stderr() {
+fn anvil_reload_cli_exits_3_on_a_certificate_error() {
     let port = free_port();
     let certs_dir = tempfile::tempdir().unwrap();
     let certs = certs_dir.path().join("certs");
@@ -739,12 +740,27 @@ fn anvil_reload_cli_puts_certificate_errors_on_stderr() {
     );
     let anvil = Anvil::start_unguarded(&tls, &listener, 1);
     let socket = anvil.socket.to_str().unwrap().to_string();
-    std::fs::create_dir(certs.join("broken")).unwrap();
+    let reload = || {
+        let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
     std::fs::write(certs.join("README"), "x").unwrap();
-    let out = ports::output(Command::new(BIN).args(["reload", "--socket", &socket])).unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let (code, stdout, stderr) = reload();
+    assert_eq!(code, Some(0), "a warning alone: {stdout}{stderr}");
+    assert!(
+        stdout.contains("reloaded") && stdout.contains("warning: certificate directory"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+
+    std::fs::create_dir(certs.join("broken")).unwrap();
+    let (code, stdout, stderr) = reload();
+    assert_eq!(code, Some(3), "{stdout}{stderr}");
     assert!(stdout.contains("reloaded"), "{stdout}");
     assert!(
         stderr.contains("error: certificate directory") && stderr.contains("/broken"),

@@ -1156,9 +1156,20 @@ neither does a SIGHUP reload (it reports on stderr).
 `kill -HUP <pid>`, `anvil reload [--socket <path>]` and `anvil admin reload` run the same
 reload; [Reloading (SIGHUP)](#reloading-sighup) says what it swaps and refuses. The difference
 is who hears the result. `anvil reload` prints `reloaded`, each warning and each listener
-change on stdout, and each `error:` line (a certificate directory that failed to load; the
-reload still applied) on stderr, and exits 0; or it prints `reload failed, keeping the
-running config` and each reason on stderr and exits 1. Reloads run one at a time. One sent
+change on stdout, and each `error:` line (a certificate directory that failed to load,
+whose certificate was kept or dropped; the reload still applied) on stderr; or it prints
+`reload failed, keeping the running config` and each reason on stderr. Its exit code:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Reloaded cleanly (warnings, such as a stray file in `cert_dir`, do not count). |
+| 1 | Nothing was applied: the reload failed, or the admin socket could not be reached. |
+| 3 | Reloaded, the new config is running, but at least one `error:` line was printed: a certificate is stale (kept from before) or no longer served. |
+
+Under systemd, `ExecReload=/usr/bin/anvil reload` exiting 3 makes `systemctl reload` fail and
+`systemctl status` list the reload process as failed (`status=3`), while the service stays
+active and keeps running with the new config. That is the honest signal: the config applied, a certificate needs attention, and
+the journal (or the command's stderr) names the directory. Reloads run one at a time. One sent
 during an upgrade handoff waits for it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
 
 **Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest
@@ -1331,7 +1342,10 @@ TimeoutStopSec=60
 - anvil sends `READY=1` once it accepts on every listener. It does not send `RELOADING=1`, so
   use `Type=notify`, not `notify-reload`.
 - `ExecReload` is a config and listener reload, **never a binary upgrade**. It needs
-  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`.
+  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`. A reload that
+  applied but could not load a certificate directory exits 3, so `systemctl reload` reports
+  a failure although the new config runs (see
+  [Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 - `User=` makes the owner of the `RuntimeDirectory` the user anvil starts as. The capability
   is for binding ports below 1024 at startup; anvil [drops it](#capabilities-and-the-user) once
   bound, so adding such a port later takes `systemctl restart`.

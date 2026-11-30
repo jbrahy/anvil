@@ -532,7 +532,7 @@ kill -HUP <anvil-pid>
 anvil reload            # needs [global] admin_socket
 ```
 
-A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller. A failed reload reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
+A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller and exits 0, or 3 when the reload applied but a certificate directory failed to load (its errors go to stderr). A failed reload (exit 1) reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
 
 Reload can change:
 
