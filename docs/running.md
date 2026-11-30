@@ -729,9 +729,8 @@ The approximations are:
 
 | Mapping | How anvil differs |
 |---|---|
-| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match (fewer under negation) |
+| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, and that path with `;` parameters removed (see [Path and header matching](#path-and-header-matching)), so encoded spellings and spellings with `;` parameters also match (fewer under negation) |
 | `hdr(host) -i`, and a backend looked up by Host in a map | ignores a port and trailing dot in Host |
-| header substring (`-m sub`) | a value that is not UTF-8 never matches |
 | `-m found` | whether HAProxy counts an empty header is not verified |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
 | a `429` after a rate match | anvil adds `Retry-After` |
@@ -765,6 +764,38 @@ Files and secrets:
   Files from an earlier run that this run does not write stay behind.
 - `unsupported.txt` and the printed report replace credentials with `<redacted>` (a best effort
   by name: authorization, cookie, key, token, secret, password and similar). Look before sharing.
+
+## Path and header matching
+
+A `path` matcher (exact, `prefix` or `regex`) compares the path percent-decoded once, with
+dot segments refused and runs of `/` merged. When that path holds a `;`, the matcher also
+compares a second view of it: every segment with its `;` parameters removed, then runs of `/`
+merged again. The matcher holds when either view matches, and `not` of it holds only when
+neither does. The path sent upstream is the one the client sent.
+
+This is how Tomcat and Spring route a path: `/manager;x/html` reaches `/manager/html`, so a
+deny on `path = { prefix = "/manager/" }` must see it too. With the second view:
+
+| Request path | Views compared |
+|---|---|
+| `/manager;x/html` | `/manager;x/html`, `/manager/html` |
+| `/actuator/env;` | `/actuator/env;`, `/actuator/env` |
+| `/a;/b`, `/a;x;y/b` | as sent, then `/a/b` |
+| `/a/;x/b` | `/a/;x/b`, `/a/b` (the emptied segment is merged away) |
+| `/a%3Bx/b` | `/a;x/b`, `/a/b` |
+| `/a/b` | `/a/b` only |
+
+A `%3B` decodes to `;` before matching, so it counts as one. Tomcat keeps an encoded `;` in the
+segment name instead, so for `%3B` this view can match a path the backend does not route the
+same way: a deny catches more, and an allow (or a route) on a prefix also takes `/public%3Bx/...`.
+The same holds for a literal `;` in front of a backend that does not strip parameters. A rule
+that must not match those spellings can exclude them with `not = { path = { regex = ";" } }`.
+
+A `header` matcher tests every value of the header as bytes, so a value holding bytes that are
+not UTF-8 is still tested. `exact` compares every byte, with case. `contains` and
+`contains_any` ignore ASCII case only; other bytes compare as they are. `regex` runs on the
+bytes with the usual syntax and Unicode mode on: on a UTF-8 value it matches exactly as on text,
+and `.` or `\w` never match a byte that is not part of valid UTF-8 (`(?-u:.)` does).
 
 ## Upstreams
 

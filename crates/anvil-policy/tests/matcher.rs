@@ -748,6 +748,8 @@ fn header_byte_matching_folds_ascii_case_only() {
     // In Unicode mode `.` is one UTF-8 character, never a lone invalid byte.
     let dot = compile(r#"header = { name = "X-A", regex = "^ABC.$" }"#, &d).unwrap();
     assert!(!r.eval(&dot, &d));
+    let any_byte = compile(r#"header = { name = "X-A", regex = "^ABC(?-u:.)$" }"#, &d).unwrap();
+    assert!(r.eval(&any_byte, &d));
     r.headers
         .insert("x-a", HeaderValue::from_bytes("ABCé".as_bytes()).unwrap());
     assert!(r.eval(&dot, &d));

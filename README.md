@@ -210,9 +210,9 @@ A selected site then evaluates its own ordered rules. If no listener rule select
 | Matcher | TOML form and behavior |
 |---|---|
 | Host | `host = "www.example.com"`, `host = "@host_list"`, `host = { suffix = "example.com" }`, or `host = { map = "host_map" }`. Hosts are lowercased, trailing dots and ports removed. A leading-dot suffix matches subdomains only. |
-| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed. |
+| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed; when it holds a `;`, the path with each segment's `;` parameters removed is also tested, as Tomcat and Spring route it (see [Path and header matching](docs/running.md#path-and-header-matching)). |
 | Method | `method = "GET"` or `method = ["GET", "HEAD"]`. Methods must be uppercase. |
-| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Contains tests are case-insensitive; exact and regex tests are case-sensitive. `present = false` tests absence. |
+| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Values are tested as bytes, so one that is not UTF-8 still matches. Contains tests ignore ASCII case; exact and regex tests are case-sensitive. `present = false` tests absence. |
 | Query | `query = { param = "preview", present = true }` or `query = { param = "mode", exact = "full" }`. Names and values are form-decoded once; every repeated value is tested. |
 | Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
 | Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
@@ -481,7 +481,8 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Allowed methods are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, and `PATCH`; other methods receive 501.
 - Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
 - The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
-- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. The original path and query are forwarded upstream.
+- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. Path matchers also test the path with `;` segment parameters removed, so `/manager;x/html` cannot slip past a rule for `/manager/`. The original path and query are forwarded upstream.
+- Header matchers test values as bytes, so a byte that is not UTF-8 cannot hide a value from a rule.
 - Hop-by-hop headers and fields named by `Connection` are stripped in both directions, except for an [HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) such as WebSocket. Upstream informational responses are rejected, except the 101 that answers such an upgrade. HTTP trailers are not forwarded.
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
 - Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
