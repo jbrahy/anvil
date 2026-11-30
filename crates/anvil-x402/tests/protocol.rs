@@ -1,6 +1,7 @@
 use anvil_x402::{
-    LocalReject, OfferSettings, PaymentPayload, PaymentRequirements, SettleResponse,
-    VerifyResponse, decode_signature, encode_header, local_check, offer,
+    CLOCK_SKEW_SECONDS, LocalReject, MIN_REMAINING_SECONDS, OfferSettings, PaymentPayload,
+    PaymentRequirements, SettleResponse, VerifyResponse, decode_signature, encode_header,
+    local_check, offer,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::HeaderValue;
@@ -46,7 +47,7 @@ fn payment() -> PaymentPayload {
                 "value": "250000",
                 "validAfter": (NOW_SECONDS - 10).to_string(),
                 "validBefore": (NOW_SECONDS + 10).to_string(),
-                "nonce": "0x01"
+                "nonce": format!("0x{}", "01".repeat(32))
             },
             "signature": "0x02"
         }),
@@ -205,6 +206,46 @@ fn time_window_enforced() {
         local_check(&payment, &offered, now()),
         Err(LocalReject::MalformedAuthorization)
     );
+}
+
+/// Regression caught (B11): an authorization valid for ten years (or any window longer than
+/// the offered `maxTimeoutSeconds` plus clock skew) accepted, or one that expires before
+/// verify and settle can finish sent to the facilitator.
+#[test]
+fn validity_window_bounded() {
+    assert_eq!((CLOCK_SKEW_SECONDS, MIN_REMAINING_SECONDS), (60, 6));
+    let offered = requirements();
+    let check = |valid_before: u64| {
+        let mut p = payment();
+        p.payload["authorization"]["validBefore"] = json!(valid_before.to_string());
+        local_check(&p, &offered, now())
+    };
+    // What a client following the spec signs: now plus maxTimeoutSeconds.
+    assert_eq!(check(NOW_SECONDS + 60), Ok(()));
+    // Up to the offered timeout plus the skew allowance.
+    assert_eq!(check(NOW_SECONDS + 60 + 60), Ok(()));
+    assert_eq!(
+        check(NOW_SECONDS + 60 + 61),
+        Err(LocalReject::WindowTooLong)
+    );
+    assert_eq!(check(NOW_SECONDS + 3600), Err(LocalReject::WindowTooLong));
+    assert_eq!(
+        check(NOW_SECONDS + 10 * 365 * 24 * 3600),
+        Err(LocalReject::WindowTooLong)
+    );
+    assert_eq!(check(u64::MAX), Err(LocalReject::WindowTooLong));
+    // A longer offer allows a longer window.
+    let mut long = offered.clone();
+    long.max_timeout_seconds = 3600;
+    let mut p = payment();
+    p.payload["authorization"]["validBefore"] = json!((NOW_SECONDS + 3600).to_string());
+    p.accepted.max_timeout_seconds = 3600;
+    assert_eq!(local_check(&p, &long, now()), Ok(()));
+    // At least the minimum remaining time.
+    assert_eq!(check(NOW_SECONDS + 7), Ok(()));
+    assert_eq!(check(NOW_SECONDS + 6), Err(LocalReject::ExpiresTooSoon));
+    assert_eq!(check(NOW_SECONDS + 1), Err(LocalReject::ExpiresTooSoon));
+    assert_eq!(check(NOW_SECONDS), Err(LocalReject::Expired));
 }
 
 /// Regression caught: matching metadata hides an authorization that underpays or pays another wallet.

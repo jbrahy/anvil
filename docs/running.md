@@ -2244,7 +2244,7 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
-| `max_timeout_seconds` | `60` | Nonzero. Offered to the client. |
+| `max_timeout_seconds` | `60` | Nonzero. Offered to the client; an authorization whose `validBefore` is more than this plus 60 seconds away is refused. Some clients ignore it and always sign for an hour (the Go x402 SDK's exact EVM client does); raise it to `3600` to accept them, at the cost of replay record entries that live that long. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
 
@@ -2270,7 +2270,10 @@ directory.
    not contacted. Log `x402 = "challenged"`.
 2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
    most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, and the authorization
-   window is current. A failure is a fresh `402` with `error` set. Log `invalid`.
+   window is current. Its `validBefore` must be more than 6 seconds away (enough to verify and settle;
+   the reference facilitator refuses less) and at most `max_timeout_seconds` plus 60 seconds of clock
+   skew away, so a client cannot sign one authorization that stays usable for years. A failure is a
+   fresh `402` with `error` set. Log `invalid`.
 3. Replay check, still without any call: the authorization (its payer address and EIP-3009 nonce,
    compared as bytes, so hex case does not matter) is recorded before verify. One that is already
    recorded, because another request carrying it is being verified or settled or because it was or
@@ -2328,7 +2331,8 @@ process: a reload keeps it (as long as `[x402]` stays), a restart empties it, an
 has its own, so the facilitator and the chain remain the last word across instances (the chain never
 accepts one EIP-3009 nonce twice).
 
-- An entry is made before verify and lives until the authorization's `validBefore`.
+- An entry is made before verify and lives until the authorization's `validBefore`, which the local
+  check holds to at most `max_timeout_seconds` plus 60 seconds away.
 - It is removed at once when nothing was charged, so the same signature can be retried: verify said
   invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator answered that
   settle failed, settle was refused by the in-flight cap (no call), or the request ended before

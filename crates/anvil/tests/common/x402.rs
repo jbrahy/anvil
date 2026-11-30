@@ -464,7 +464,7 @@ impl T {
 
 /// A `PAYMENT-SIGNATURE` that passes anvil's local checks for the first offer in `required`:
 /// `accepted` is the offer, `value` its amount, `to` its payTo, and the validity window spans
-/// now. Each call has a new nonce, so it is a new authorization; reuse the string to replay
+/// now and ends `maxTimeoutSeconds` later, as a client following the spec signs it. Each call has a new nonce, so it is a new authorization; reuse the string to replay
 /// one. The signature bytes are a placeholder; the fake facilitator decides validity.
 pub fn signature(required: &Value) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -486,7 +486,7 @@ pub fn signature(required: &Value) -> String {
                 "to": offer["payTo"],
                 "value": offer["amount"],
                 "validAfter": (now - 60).to_string(),
-                "validBefore": (now + 300).to_string(),
+                "validBefore": (now + offer["maxTimeoutSeconds"].as_u64().unwrap()).to_string(),
                 "nonce": format!("0x{nonce:064x}"),
             }
         }

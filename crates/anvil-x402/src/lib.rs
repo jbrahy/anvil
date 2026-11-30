@@ -13,7 +13,8 @@ pub use facilitator::{
     system_roots,
 };
 pub use local::{
-    LocalReject, MAX_SIGNATURE_HEADER_BYTES, decode_signature, encode_header, local_check,
+    CLOCK_SKEW_SECONDS, LocalReject, MAX_SIGNATURE_HEADER_BYTES, MIN_REMAINING_SECONDS,
+    decode_signature, encode_header, local_check,
 };
 pub use replay::{Claim, MAX_REPLAY_ENTRIES, ReplayKey, ReplayRefusal, ReplaySet, replay_key};
 pub use types::{

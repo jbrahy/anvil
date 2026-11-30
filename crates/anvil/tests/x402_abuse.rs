@@ -403,6 +403,15 @@ async fn oversized_and_garbage_signatures_402() {
         wrong_amount["accepted"]["amount"] = json!("1");
         let mut expired = valid_json.clone();
         expired["payload"]["authorization"]["validBefore"] = json!("1");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut ten_years = valid_json.clone();
+        ten_years["payload"]["authorization"]["validBefore"] =
+            json!((now + 10 * 365 * 24 * 3600).to_string());
+        let mut too_soon = valid_json.clone();
+        too_soon["payload"]["authorization"]["validBefore"] = json!((now + 3).to_string());
         let enc = |v: &Value| STANDARD.encode(v.to_string());
         let cases: Vec<(&str, String)> = vec![
             ("oversized valid payment", enc(&padded)),
@@ -416,6 +425,8 @@ async fn oversized_and_garbage_signatures_402() {
             ("version 1", enc(&v1)),
             ("wrong amount", enc(&wrong_amount)),
             ("expired authorization", enc(&expired)),
+            ("ten-year authorization", enc(&ten_years)),
+            ("authorization about to expire", enc(&too_soon)),
             ("single character", "x".to_owned()),
         ];
         // The challenge logged before the cases: a line is written after its response, so
