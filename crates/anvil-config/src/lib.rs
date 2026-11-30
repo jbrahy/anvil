@@ -64,20 +64,27 @@ fn resolve_root(joined: &Path) -> PathBuf {
 /// check, the sandbox, the handler) takes the root as it is here and never joins it
 /// again. No data file is read.
 pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
+    parse_config_sourced(config_path).map(|(config, _)| config)
+}
+
+/// [`parse_config`], with which file defined each site, upstream, map, list and static
+/// root (empty with no `conf.d` file: the config file defined them all).
+pub fn parse_config_sourced(config_path: &Path) -> Result<(Config, confd::Sources), Diagnostic> {
     let files = confd::member_files(config_path)?;
-    let mut config = if files.len() == 1 {
+    let (mut config, sources) = if files.len() == 1 {
         let src = std::fs::read_to_string(config_path).map_err(|e| Diagnostic {
             file: config_path.to_path_buf(),
             line: None,
             message: format!("cannot read file: {e}"),
         })?;
-        parse_str(&src, config_path)?
+        (parse_str(&src, config_path)?, confd::Sources::new())
     } else {
-        parse_table(confd::merge_files(&files)?, config_path)?
+        let (table, sources) = confd::merge_files_sourced(&files)?;
+        (parse_table(table, config_path)?, sources)
     };
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     for s in config.handlers.static_files.values_mut() {
         s.root = resolve_root(&base.join(&s.root));
     }
-    Ok(config)
+    Ok((config, sources))
 }

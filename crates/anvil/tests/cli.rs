@@ -1069,3 +1069,24 @@ fn a_static_root_that_does_not_exist_is_refused() {
         .stderr(predicates::str::contains("[handlers.static_files.w] root"))
         .stderr(predicates::str::contains("nope-anvil-missing"));
 }
+
+/// Regression (fix round 1): with a `conf.d` member present, two `[[listeners]]` entries of
+/// one name in the main file were merged into one and `validate` passed, where the main
+/// file alone is refused for it.
+#[test]
+#[cfg(unix)]
+fn validate_refuses_duplicate_main_listeners_with_a_conf_d_member() {
+    let (_dir, main) = confd_layout("[sites.a]\n");
+    std::fs::write(
+        &main,
+        "[[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners.rules]]\nthen = [{ deny = 403 }]\n",
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", main.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("used more than once"));
+}

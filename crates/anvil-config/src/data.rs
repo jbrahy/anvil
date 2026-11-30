@@ -2,7 +2,7 @@
 //! normalizing them is the policy crate's job. The `[asn]` database is read as bytes;
 //! parsing it is the policy crate's job too.
 
-use crate::{Config, Diagnostic, parse_config};
+use crate::{Config, Diagnostic};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -163,7 +163,7 @@ pub fn read_asn_database(path: &Path) -> Result<BinaryFile, Vec<Diagnostic>> {
 /// `[handlers.static_files]` root that would serve anvil's own files is refused (see
 /// [`crate::paths::static_root_problems`]).
 pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
-    let config = parse_config(config_path).map_err(|d| vec![d])?;
+    let (config, sources) = crate::parse_config_sourced(config_path).map_err(|d| vec![d])?;
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut data = DataSet::default();
     let mut errors: Vec<Diagnostic> = config
@@ -177,7 +177,11 @@ pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
             message,
         })
         .collect();
-    errors.extend(crate::paths::static_root_problems(&config, config_path));
+    errors.extend(crate::paths::static_root_problems(
+        &config,
+        config_path,
+        &sources,
+    ));
     for (name, def) in &config.maps {
         match read_map_file(&base.join(&def.file)) {
             Ok(f) => {

@@ -53,15 +53,18 @@ with `chown`). The error names the path. A member that is a symbolic link is jud
 file it leads to, and `conf.d` itself, when a link, by the directory it leads to.
 
 Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
-Setting the same `[sites.x]`, `[upstreams.y]`, and so on in two files is a
-validate-time error naming both files, the same as it would be inside one file. This is
+Each `[sites.x]`, `[upstreams.y]`, `[maps.z]`, `[lists.w]` and
+`[handlers.static_files.v]` entry belongs to the one file that defines it: naming it again
+in another file is a validate-time error naming both files, even when the second file only
+adds a field or rules the first left unset. This is
 what makes `conf.d` safe to split by ownership: nothing in one file can silently shadow or
 reorder something in another.
 
 The one exception is `[[listeners]]`, because every site's rules have to attach to the
 *same* listener. Declare the listener (`bind`, `tls`, `response` and the rest) in the main
 file, then let each `conf.d` file holding that `name` contribute only `rules`, which are
-appended **in file order** after the main file's own.
+appended **in file order** after the main file's own. Within the main file, two
+`[[listeners]]` of one name are refused, with or without `conf.d`.
 
 Because rules run in the order they end up in, and that order is file order, **a rule that
 must be evaluated last has to live in a file that sorts last.** A catch-all `deny` belongs
@@ -2132,8 +2135,9 @@ then = [{ handler = "docs" }]
   (`/srv/www/docs`) is fine.
 - `root` may not be or sit beneath a hidden directory: a `root` whose resolved path has
   any segment starting with `.` (`~/.ssh`, `/srv/site/.git`, `~/.local/share/www`) is refused.
-- Paths are compared with symbolic links resolved, and the error names
-  `[handlers.static_files.<name>] root`, the path and what it collides with. A `root` that
+- Paths are compared with symbolic links resolved, and the error names the file that set
+  the root (a `conf.d` file, when one did), `[handlers.static_files.<name>] root`, the path
+  and what it collides with. A `root` that
   does not exist or cannot be resolved is refused too. The root is resolved once, at load,
   and the check, the sandbox and the handler all use that one resolved path.
 - The request path (percent-decoded once) is joined onto `root` and canonicalized; a path

@@ -198,7 +198,14 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
 /// directory (a name starting with `.`). A root that cannot be resolved is refused too. `config`
 /// comes from [`crate::parse_config`], so each root is already resolved against the config
 /// file's directory. Paths are compared resolved (symlinks followed).
-pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnostic> {
+///
+/// Each refusal names the file that set the root: its entry in `sources` (from
+/// [`crate::parse_config_sourced`]), else the config file.
+pub fn static_root_problems(
+    config: &Config,
+    config_path: &Path,
+    sources: &crate::confd::Sources,
+) -> Vec<Diagnostic> {
     let statics = &config.handlers.static_files;
     if statics.is_empty() {
         return Vec::new();
@@ -223,9 +230,12 @@ pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnost
         } else {
             format!(" (resolved {})", root.display())
         };
+        let file = sources
+            .get(&("handlers.static_files".to_string(), name.clone()))
+            .map_or(config_path, PathBuf::as_path);
         let mut refuse = |message: String| {
             out.push(Diagnostic {
-                file: config_path.to_path_buf(),
+                file: file.to_path_buf(),
                 line: None,
                 message,
             })

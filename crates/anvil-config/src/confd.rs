@@ -8,8 +8,9 @@
 //! `[upstreams.*]`, `[maps.*]`, `[lists.*]`, `[handlers.static_files.*]`, and
 //! `[[listeners]]` entries holding only `name` and `rules`, for a listener the main file
 //! defines; anything else is refused, naming the member file and the key. A key may be set
-//! by only one file; setting it again anywhere else is a validate-time error naming both
-//! files. A listener's `rules` are the one thing that merges: each `conf.d` file's rules
+//! by only one file, and each site, upstream, map, list and static root belongs to the file
+//! that defines it: naming it again anywhere else, even to add a field, is a validate-time
+//! error naming both files. A listener's `rules` are the one thing that merges: each `conf.d` file's rules
 //! are appended to the main file's listener of that `name`, in file order, so a rule that
 //! must run last (a catch-all `deny`) belongs in a `conf.d` file whose name sorts last
 //! (`zz-default.toml`, say) rather than in the main file.
@@ -305,20 +306,78 @@ fn check_member(
     Ok(())
 }
 
+/// Which file defined each entry of a merged config: `(section, name)` to the file, where
+/// `section` is one of [`ENTRY_SECTIONS`]. A file's entries are its own: no other file may
+/// name them again.
+pub type Sources = BTreeMap<(String, String), PathBuf>;
+
+/// The tables whose entries each belong to one file.
+pub const ENTRY_SECTIONS: [&str; 5] = [
+    "sites",
+    "upstreams",
+    "maps",
+    "lists",
+    "handlers.static_files",
+];
+
+/// The table at the dotted `section` of `table`, if there is one.
+fn section<'a>(table: &'a Table, section: &str) -> Option<&'a Table> {
+    let mut t = table;
+    for key in section.split('.') {
+        t = t.get(key)?.as_table()?;
+    }
+    Some(t)
+}
+
+/// Records `file` as the definer of each entry it holds, refusing one an earlier file (in
+/// `sources`) already defines: a file cannot add to or override another's entry.
+fn claim(table: &Table, file: &Path, sources: &mut Sources) -> Result<(), Diagnostic> {
+    for sec in ENTRY_SECTIONS {
+        for name in section(table, sec).into_iter().flat_map(|t| t.keys()) {
+            let key = (sec.to_string(), name.clone());
+            if let Some(prev) = sources.get(&key) {
+                return Err(diag(
+                    file,
+                    format!(
+                        "[{sec}.{name}] is already defined in {}; each entry belongs to the \
+                         one file that defines it, so another file cannot add to or override \
+                         it",
+                        prev.display()
+                    ),
+                ));
+            }
+            sources.insert(key, file.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
 /// Read and merge every file in `files` (in order: the main config file, then the
 /// `conf.d` members) into one table. The main file is schema-checked alone and each
 /// member against what a member may hold, so an error names its own file and line; the
 /// caller still runs the result through the normal schema deserialize step.
 pub fn merge_files(files: &[PathBuf]) -> Result<Table, Diagnostic> {
+    merge_files_sourced(files).map(|(table, _)| table)
+}
+
+/// [`merge_files`], with which file defined each entry.
+pub fn merge_files_sourced(files: &[PathBuf]) -> Result<(Table, Sources), Diagnostic> {
+    let mut sources = Sources::new();
     let Some((main, members)) = files.split_first() else {
-        return Ok(Table::new());
+        return Ok((Table::new(), sources));
     };
     let src =
         std::fs::read_to_string(main).map_err(|e| diag(main, format!("cannot read file: {e}")))?;
-    let table = parse_src(&src, main)?;
+    let mut table = parse_src(&src, main)?;
     let config = crate::parse_str(&src, main)?;
     let listeners: BTreeSet<String> = config.listeners.into_iter().map(|l| l.name).collect();
+    claim(&table, main, &mut sources)?;
     let mut merged = Table::new();
+    // The main file's listeners as written: two of one name stay two, and are refused
+    // as they would be with no conf.d, never merged into one.
+    if let Some(own) = table.remove("listeners") {
+        merged.insert("listeners".to_string(), own);
+    }
     let mut owners: HashMap<String, PathBuf> = HashMap::new();
     merge_top_level(&mut merged, table, main, &mut owners)?;
     for file in members {
@@ -330,9 +389,10 @@ pub fn merge_files(files: &[PathBuf]) -> Result<Table, Diagnostic> {
             line: line_of(&src, &e),
             message: e.message().to_string(),
         })?;
+        claim(&table, file, &mut sources)?;
         merge_top_level(&mut merged, table, file, &mut owners)?;
     }
-    Ok(merged)
+    Ok((merged, sources))
 }
 
 fn merge_top_level(
@@ -555,7 +615,10 @@ mod tests {
             "[sites.a]\nupstream = \"y\"\n",
         );
         let err = merge_files(&member_files(&main).unwrap()).unwrap_err();
-        assert!(err.message.contains("sites.a.upstream"));
+        assert!(
+            err.message.contains("[sites.a] is already defined"),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -895,6 +958,118 @@ then = [{ deny = 404 }]
             errs[0].message.contains(&main.display().to_string()),
             "{errs:?}"
         );
+    }
+
+    /// Regression: a `conf.d` file could add to an entry another file defined (rules for a
+    /// site the main file defines, run for that site; a field that file left unset). Each
+    /// site, upstream, map, list and static root belongs to the one file that defines it;
+    /// naming it again in a later file is refused, naming both files.
+    #[test]
+    fn a_conf_d_file_may_not_add_to_an_entry_another_file_defines() {
+        let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+        let root = format!("root = {:?}\n", www.path().display().to_string());
+        let cases: Vec<(String, String, &str)> = vec![
+            (
+                "[sites.a]\nupstream = \"u\"\n".into(),
+                "[[sites.a.rules]]\nthen = [{ deny = 403 }]\n".into(),
+                "[sites.a]",
+            ),
+            (
+                "[sites.a]\n".into(),
+                "[sites.a]\nupstream = \"u\"\n".into(),
+                "[sites.a]",
+            ),
+            (
+                "[upstreams.u]\nservers = [\"127.0.0.1:1\"]\n".into(),
+                "[upstreams.u]\nservers = [\"127.0.0.1:1\"]\nconnect_timeout = \"1s\"\n".into(),
+                "[upstreams.u]",
+            ),
+            (
+                "[maps.m]\nfile = \"m.map\"\n".into(),
+                "[maps.m]\nfile = \"other.map\"\n".into(),
+                "[maps.m]",
+            ),
+            (
+                "[lists.l]\nfile = \"l.list\"\nkind = \"host\"\n".into(),
+                "[lists.l]\nfile = \"l.list\"\nkind = \"cidr\"\n".into(),
+                "[lists.l]",
+            ),
+            (
+                format!("[handlers.static_files.w]\n{root}"),
+                format!("[handlers.static_files.w]\n{root}fallback = \"index.html\"\n"),
+                "[handlers.static_files.w]",
+            ),
+        ];
+        for (first, second, entry) in &cases {
+            // The main file then a member, and one member then a later one.
+            for in_main in [true, false] {
+                let (dir, main, confd) = layout();
+                let first_file = if in_main {
+                    write(dir.path(), "anvil.toml", &format!("{MAIN}{first}"));
+                    main.clone()
+                } else {
+                    write(&confd, "10-a.toml", first);
+                    confd.join("10-a.toml")
+                };
+                write(&confd, "20-b.toml", second);
+                let err = merge_files(&member_files(&main).unwrap())
+                    .expect_err(&format!("{entry} in_main={in_main}"));
+                assert_eq!(err.file, confd.join("20-b.toml"), "{err:?}");
+                assert!(
+                    err.message.contains(entry)
+                        && err.message.contains("already defined")
+                        && err.message.contains(&first_file.display().to_string()),
+                    "{entry} in_main={in_main}: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// Regression: with a `conf.d` member present, two `[[listeners]]` entries of the same
+    /// name in the main file were merged into one, where the main file alone is refused
+    /// for it. The main file's listeners are taken as written.
+    #[test]
+    fn duplicate_listener_names_in_the_main_file_are_not_merged() {
+        let (dir, main, confd) = layout();
+        write(
+            dir.path(),
+            "anvil.toml",
+            &format!("{MAIN}{MAIN}[[listeners.rules]]\nthen = [{{ deny = 403 }}]\n"),
+        );
+        write(&confd, "10-a.toml", "[sites.a]\n");
+        let merged = merge_files(&member_files(&main).unwrap()).unwrap();
+        let listeners = merged["listeners"].as_array().unwrap();
+        assert_eq!(listeners.len(), 2, "{listeners:?}");
+    }
+
+    /// Regression: a static root refused for a root set in a `conf.d` file named the main
+    /// file. The refusal names the file that set it.
+    #[test]
+    fn a_refused_static_root_names_the_file_that_set_it() {
+        let (dir, main, confd) = layout();
+        let root = format!("root = {:?}\n", dir.path().display().to_string());
+        write(
+            &confd,
+            "10-a.toml",
+            &format!("[handlers.static_files.w]\n{root}"),
+        );
+        let errs = crate::load(&main).unwrap_err();
+        assert!(!errs.is_empty());
+        for e in &errs {
+            assert_eq!(e.file, confd.join("10-a.toml"), "{errs:?}");
+        }
+        fs::remove_file(confd.join("10-a.toml")).unwrap();
+        write(
+            dir.path(),
+            "anvil.toml",
+            &format!("{MAIN}[handlers.static_files.w]\n{root}"),
+        );
+        write(&confd, "10-a.toml", "[sites.a]\n");
+        let errs = crate::load(&main).unwrap_err();
+        assert!(!errs.is_empty());
+        for e in &errs {
+            assert_eq!(e.file, main, "{errs:?}");
+        }
     }
 
     /// Regression: a `conf.d` that is a dangling link was taken for "no conf.d", silently
