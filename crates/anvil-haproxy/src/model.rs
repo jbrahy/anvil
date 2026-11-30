@@ -14,6 +14,12 @@ pub struct HaproxyConfig {
     /// Every line starting with a dot (`.if`, `.elif`, `.else`, `.endif`, `.notice`,
     /// `.warning`, `.alert`, `.diag`, `.include`). They belong to no section and none is evaluated.
     pub preprocessor: Vec<Directive>,
+    /// First physical line of every logical line that spanned more than one, in file order,
+    /// including preprocessor lines and lines that hold no words. The HAProxy manual
+    /// documents no backslash continuation, so HAProxy may read those physical lines
+    /// separately: a section header or `.if` swallowed this way changes what the
+    /// following lines belong to.
+    pub continuation_lines: Vec<usize>,
 }
 
 /// The keyword that opens a section.
@@ -45,6 +51,8 @@ pub struct Section {
     pub inside_conditional: bool,
     /// The header line has a `$` inside double quotes (kept verbatim).
     pub env_expansion: bool,
+    /// The header spanned more than one physical line, joined by a trailing backslash.
+    pub continued: bool,
     pub directives: Vec<Directive>,
 }
 
@@ -62,6 +70,9 @@ pub struct Directive {
     /// an unescaped `$` inside double quotes. The text is kept verbatim. With `${NAME[*]}`
     /// the number of arguments would differ as well.
     pub env_expansion: bool,
+    /// The line spanned more than one physical line, joined by a trailing backslash.
+    /// See [`HaproxyConfig::continuation_lines`].
+    pub continued: bool,
 }
 
 /// One `.if` ... `.endif` block. Its condition words are in the matching
@@ -80,7 +91,7 @@ pub enum FileKind {
     MapFile,
     /// `-f` in an ACL or an anonymous `{ }` condition.
     ListFile,
-    /// `crt-list` on a `bind` line.
+    /// `crt-list` on a `bind` or `default-bind` line.
     CrtList,
     /// `.include`.
     Include,

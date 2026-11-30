@@ -34,11 +34,17 @@ pub fn parse(text: &str) -> Result<HaproxyConfig, ParseError> {
         line,
         mut words,
         env_expansion,
+        continued,
     } in tokenize(text)?
     {
+        if continued {
+            config.continuation_lines.push(line);
+        }
+        if words.is_empty() {
+            continue;
+        }
         let fail = |kind| ParseError { line, kind };
         let args = words.split_off(1);
-        // The tokenizer never yields a line without words.
         let name = words.pop().unwrap_or_default();
         let mut directive = Directive {
             name,
@@ -46,6 +52,7 @@ pub fn parse(text: &str) -> Result<HaproxyConfig, ParseError> {
             line,
             inside_conditional: !open.is_empty(),
             env_expansion,
+            continued,
         };
         if directive.name.starts_with('.') {
             preprocessor(directive, &mut open, &mut config).map_err(fail)?;
@@ -147,9 +154,8 @@ fn section_kind(keyword: &str) -> Option<SectionKind> {
         "backend" => SectionKind::Backend,
         "listen" => SectionKind::Listen,
         "userlist" | "resolvers" | "peers" | "mailers" | "cache" | "http-errors" | "program"
-        | "ring" | "log-forward" | "fcgi-app" | "crt-store" | "traces" | "log-profile" | "acme" => {
-            SectionKind::Other(keyword.to_string())
-        }
+        | "ring" | "log-forward" | "fcgi-app" | "crt-store" | "traces" | "log-profile" | "acme"
+        | "namespace_list" => SectionKind::Other(keyword.to_string()),
         _ => return None,
     })
 }
@@ -182,6 +188,7 @@ fn section(kind: SectionKind, header: Directive) -> Result<Section, ParseErrorKi
         line: header.line,
         inside_conditional: header.inside_conditional,
         env_expansion: header.env_expansion,
+        continued: header.continued,
         directives: Vec::new(),
     })
 }
@@ -200,7 +207,7 @@ fn references(directive: &Directive, found: &mut Vec<ReferencedFile>) {
             acl_flags(args.get(at + 2..).unwrap_or_default(), line, found);
         }
     }
-    if directive.name == "bind" {
+    if matches!(directive.name.as_str(), "bind" | "default-bind") {
         for pair in args.windows(2) {
             if pair[0] == "crt-list" {
                 add_file(FileKind::CrtList, &pair[1], line, found);

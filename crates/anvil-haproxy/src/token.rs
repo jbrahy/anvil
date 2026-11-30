@@ -49,13 +49,15 @@ pub struct ParseError {
 pub(crate) struct LogicalLine {
     /// First physical line, counted from 1.
     pub line: usize,
-    /// Never empty.
+    /// Empty only for a continued line that holds no words.
     pub words: Vec<String>,
     pub env_expansion: bool,
+    /// More than one physical line was joined.
+    pub continued: bool,
 }
 
 /// Split `text` into logical lines, following HAProxy's quoting and escaping rules.
-/// Blank and comment-only lines are dropped.
+/// Blank and comment-only lines are dropped unless a continuation joined them.
 ///
 /// A backslash ending a line, outside single quotes and comments, joins it to the next
 /// one: the backslash and the line break are removed and nothing is put in their place.
@@ -85,11 +87,13 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<LogicalLine>, ParseError> {
         pending.end_word()?;
         let words = std::mem::take(&mut pending.words);
         let env_expansion = std::mem::take(&mut pending.env_expansion);
-        if !words.is_empty() {
+        let continued = number > pending.line;
+        if continued || !words.is_empty() {
             lines.push(LogicalLine {
                 line: pending.line,
                 words,
                 env_expansion,
+                continued,
             });
         }
     }

@@ -131,6 +131,7 @@ fn parse_other_sections_never_attribute_to_the_previous_section() {
         "traces",
         "log-profile",
         "acme",
+        "namespace_list",
     ] {
         let config = ok(&format!("frontend f\n bind :80\n{keyword} n\n inner v\n"));
         assert_eq!(config.sections.len(), 2, "{keyword}");
@@ -162,6 +163,106 @@ fn parse_keeps_directive_source_line() {
     assert_eq!(find(&config, "maxconn").line, 42);
     assert_eq!(find(&config, "user").line, 44);
     assert_eq!(find(&config, "daemon").line, 46);
+}
+
+// Regression: not marking joined lines lets a later pass translate `acl x path /a`
+// as if the swallowed `http-request deny` line had never been written.
+#[test]
+fn parse_marks_continued_directives() {
+    let config = ok("\
+frontend f
+ acl x path /a \\
+ http-request deny if x
+ mode http
+");
+    let directives = &config.sections[0].directives;
+    assert_eq!(names(&config.sections[0]), ["acl", "mode"]);
+    assert!(directives[0].continued);
+    assert!(!directives[1].continued);
+    assert!(!config.sections[0].continued);
+    assert_eq!(config.continuation_lines, [2]);
+}
+
+// Regression: as above, for a swallowed section header: `bind` lands in the
+// preceding section and only the mark shows why.
+#[test]
+fn parse_marks_a_swallowed_section_header() {
+    let config = ok("\
+defaults
+ option httplog \\
+backend admin
+ mode http
+");
+    assert_eq!(config.sections.len(), 1);
+    assert!(config.sections[0].directives[0].continued);
+    assert_eq!(
+        config.sections[0].directives[0].args,
+        ["httplog", "backend", "admin"]
+    );
+    assert_eq!(config.continuation_lines, [2]);
+}
+
+#[test]
+fn parse_marks_continued_section_headers() {
+    let config = ok("global\nbackend \\\n admin\n mode http\n");
+    assert!(!config.sections[0].continued);
+    assert!(config.sections[1].continued);
+    assert_eq!(config.sections[1].line, 2);
+    assert!(!config.sections[1].directives[0].continued);
+    assert_eq!(config.continuation_lines, [2]);
+}
+
+// Regression: a swallowed `.if` and `.endif` pair leaves the lines between them
+// looking unconditional, with no error.
+#[test]
+fn parse_marks_swallowed_and_continued_preprocessor_lines() {
+    let config = ok("\
+global
+ a \\
+.if x
+ b
+ c \\
+.endif
+.notice \\
+ hello
+\\
+
+ \\
+ # only a comment
+");
+    assert!(config.conditional_blocks.is_empty());
+    let got: Vec<_> = config.sections[0]
+        .directives
+        .iter()
+        .map(|d| (d.name.as_str(), d.continued))
+        .collect();
+    assert_eq!(got, [("a", true), ("b", false), ("c", true)]);
+    assert!(config.preprocessor[0].continued);
+    // Joined lines without any word are listed too.
+    assert_eq!(config.continuation_lines, [2, 5, 7, 9, 11]);
+}
+
+// Swallowing only one half of a conditional block is already refused.
+#[test]
+fn parse_rejects_a_half_swallowed_conditional() {
+    use ParseErrorKind::*;
+    assert_eq!(
+        error("global\n a \\\n.if x\n b\n.endif\n"),
+        (5, StrayConditional)
+    );
+    assert_eq!(
+        error("global\n.if x\n b \\\n.endif\n"),
+        (2, UnterminatedConditional)
+    );
+}
+
+#[test]
+fn parse_collects_crt_list_on_default_bind() {
+    let config = ok("global\n default-bind crt-list certs/d.txt\n");
+    assert_eq!(
+        config.referenced_files,
+        [file(FileKind::CrtList, "certs/d.txt", 2)]
+    );
 }
 
 #[test]
@@ -431,6 +532,7 @@ fn unsupported_directive_cites_line() {
             line: 3,
             inside_conditional: false,
             env_expansion: false,
+            continued: false,
         }]
     );
 }
