@@ -10,6 +10,13 @@
 //! directory serves that directory's own `index.html`. A path that resolves to nothing
 //! falls back to the configured `fallback` name (itself resolved the same way, without a
 //! second fallback or redirect) when one is set.
+//!
+//! A path with a [hidden or backup](is_hidden) segment is a 404 before any of that, with no
+//! fallback: a dotfile or dot directory (`.env`, `.git/config`), except a segment that is
+//! exactly `.well-known`; an editor or backup copy (a segment ending in `~`, `.swp`, `.bak`
+//! or `.orig`). The check runs on the decoded path, so `/%2eenv` is `/.env` here, and again
+//! on the path a request resolves to beneath the root, so a symlink with an ordinary name
+//! cannot lead to a hidden file.
 
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::StaticFiles;
@@ -47,6 +54,14 @@ impl StaticFilesConfig {
         {
             return Err(format!(
                 "[handlers.static_files.{name}] fallback {fb:?} must be a plain file name"
+            ));
+        }
+        if let Some(fb) = &s.fallback
+            && has_hidden_segment(fb)
+        {
+            return Err(format!(
+                "[handlers.static_files.{name}] fallback {fb:?} is a hidden or backup file \
+                 name, which is never served"
             ));
         }
         Ok(StaticFilesConfig {
@@ -119,6 +134,9 @@ impl StaticFilesHandler {
     /// once (a fallback that is itself a directory or missing is a plain 404, never a
     /// second fallback or redirect).
     async fn resolve(&self, path: &str) -> Resolved {
+        if has_hidden_segment(path) {
+            return Resolved::NotFound;
+        }
         let rel = path.trim_start_matches('/');
         if !path.ends_with('/')
             && let Some(real) = self.canonical(rel).await
@@ -169,12 +187,37 @@ impl StaticFilesHandler {
     }
 
     /// `rel` joined onto the root, canonicalized; `None` unless the real path is beneath
-    /// the canonical root, so a symlink leading outside it is refused.
+    /// the canonical root, so a symlink leading outside it is refused, and none of its
+    /// segments beneath the root is hidden, so a symlink to a dotfile is refused too.
     async fn canonical(&self, rel: &str) -> Option<PathBuf> {
         let candidate = self.config.root.join(rel);
         let real = tokio::fs::canonicalize(&candidate).await.ok()?;
-        real.starts_with(&self.config.root).then_some(real)
+        let beneath = real.strip_prefix(&self.config.root).ok()?;
+        let hidden = beneath
+            .components()
+            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()));
+        (!hidden).then_some(real)
     }
+}
+
+/// Whether one decoded path segment names a file never served: a dotfile or dot directory
+/// (except exactly `.well-known`, RFC 8615), or an editor or backup copy (ending in `~`, or
+/// in `.swp`, `.bak` or `.orig` in any letter case, since a case-insensitive filesystem
+/// serves `a.BAK` as `a.bak`).
+fn is_hidden(segment: &str) -> bool {
+    if segment.starts_with('.') {
+        return segment != ".well-known";
+    }
+    if segment.ends_with('~') {
+        return true;
+    }
+    let lower = segment.to_ascii_lowercase();
+    [".swp", ".bak", ".orig"].iter().any(|s| lower.ends_with(s))
+}
+
+/// Whether any segment of `path` (split on `/`) [is hidden](is_hidden).
+fn has_hidden_segment(path: &str) -> bool {
+    path.split('/').any(is_hidden)
 }
 
 /// By extension, lowercase, matched exactly; `application/octet-stream` otherwise.
@@ -405,5 +448,98 @@ mod tests {
             fallback: None,
         };
         assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
+    }
+
+    /// A root holding the files a deploy leaves behind beside the site: dotfiles, a VCS
+    /// directory, editor and backup copies, plus an SPA shell and one ordinary file.
+    fn leaky_root() -> TempDir {
+        let dir = tempdir();
+        let p = dir.path();
+        for (name, body) in [
+            (".env", "SECRET=1"),
+            (".htpasswd", "u:x"),
+            ("config.php~", "old"),
+            ("config.php.bak", "old"),
+            ("config.php.BAK", "old"),
+            ("config.php.orig", "old"),
+            ("config.php.swp", "old"),
+            ("index.html", "shell"),
+            ("ok.txt", "fine"),
+        ] {
+            std::fs::write(p.join(name), body).unwrap();
+        }
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join(".git/config"), "[remote]").unwrap();
+        std::fs::create_dir_all(p.join("old.bak")).unwrap();
+        std::fs::write(p.join("old.bak/page.html"), "old").unwrap();
+        std::fs::create_dir_all(p.join(".well-known/acme")).unwrap();
+        std::fs::write(p.join(".well-known/security.txt"), "Contact: x").unwrap();
+        std::fs::write(p.join(".well-known/.hidden"), "no").unwrap();
+        dir
+    }
+
+    /// Regression (B3): dotfiles (`.env`, `.git/config`), editor swap and backup copies
+    /// were served, and with a `fallback` a refused path must not turn into the SPA shell
+    /// either. The request path reaches the handler decoded, so `/%2eenv` arrives as
+    /// `/.env` and is covered here (end to end in `tests/handler_e2e.rs`).
+    #[tokio::test]
+    async fn hidden_and_backup_files_are_404_with_no_fallback() {
+        let dir = leaky_root();
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(dir.path(), fallback));
+            for path in [
+                "/.env",
+                "/.htpasswd",
+                "/.git/config",
+                "/.git/",
+                "/.git",
+                "/config.php~",
+                "/config.php.bak",
+                "/config.php.BAK",
+                "/config.php.orig",
+                "/config.php.swp",
+                "/old.bak/page.html",
+                "/.well-known/.hidden",
+                "/.WELL-KNOWN/security.txt",
+            ] {
+                let r = h.run(&request(Method::GET, path)).await;
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} {fallback:?}");
+            }
+            for (path, want) in [
+                ("/ok.txt", &b"fine"[..]),
+                ("/.well-known/security.txt", &b"Contact: x"[..]),
+            ] {
+                let r = h.run(&request(Method::GET, path)).await;
+                assert_eq!(r.status(), StatusCode::OK, "{path}");
+                assert_eq!(body(r).await, want);
+            }
+        }
+    }
+
+    /// Regression (B3): a symlink with an ordinary name inside the root that leads to a
+    /// dotfile inside it served the dotfile under the ordinary name.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_symlink_to_a_hidden_file_is_404() {
+        let dir = leaky_root();
+        std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("env.txt")).unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        let r = h.run(&request(Method::GET, "/env.txt")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_hidden_or_backup_fallback_is_refused() {
+        let dir = tempdir();
+        for fb in [".env", "index.html~", "index.html.bak"] {
+            let schema = StaticFiles {
+                root: dir.path().to_path_buf(),
+                fallback: Some(fb.to_owned()),
+            };
+            assert!(
+                StaticFilesConfig::from_schema("t", &schema).is_err(),
+                "{fb}"
+            );
+        }
     }
 }

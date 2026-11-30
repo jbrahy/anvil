@@ -2122,6 +2122,13 @@ then = [{ handler = "docs" }]
 - The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
   that resolves outside `root` (through a symbolic link, say) is 404. A directory without
   a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.
+- Hidden and backup files are never served: a request path with a segment that starts
+  with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
+  `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
+  case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too, and again on the path the
+  request resolves to beneath `root`, so a symbolic link with an ordinary name that leads
+  to a hidden file is a 404 as well. A `fallback` with such a name is refused at load.
 - A file larger than 1 MiB is a 500, never read whole.
 - `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
   entry is needed.
