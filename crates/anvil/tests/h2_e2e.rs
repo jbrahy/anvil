@@ -322,6 +322,8 @@ then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
                 ("x-rewrite-url", "/admin"),
                 ("fastly-client-ip", "6.6.6.6"),
                 ("x-originating-ip", "6.6.6.6"),
+                ("x-forwarded-method", "DELETE"),
+                ("cf-connecting-ipv6", "2001:db8::6"),
                 ("x-forwarded-prefix", "/evil"),
             ],
             ..Send::get("/")
@@ -336,6 +338,8 @@ then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
         "x-rewrite-url",
         "fastly-client-ip",
         "x-originating-ip",
+        "x-forwarded-method",
+        "cf-connecting-ipv6",
     ] {
         assert!(seen[0].header(n).is_none(), "{n}");
     }

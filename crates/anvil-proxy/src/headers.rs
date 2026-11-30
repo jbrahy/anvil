@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// client-IP libraries) honor to override the request path, method, scheme, host, client
 /// address or client certificate. A rule's `set_header` runs afterward, so an operator can
 /// still send any of them deliberately.
-const CLIENT_FORWARDING_HEADERS: [&str; 38] = [
+const CLIENT_FORWARDING_HEADERS: [&str; 60] = [
     "x-real-ip",
     "x-forwarded-host",
     "x-forwarded-port",
@@ -35,10 +35,13 @@ const CLIENT_FORWARDING_HEADERS: [&str; 38] = [
     "x-forwarded-path",
     "x-original-uri",
     "x-envoy-original-path",
+    "x-script-name",
     // Method overrides: the upstream would act on a method no `method` matcher saw.
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
+    "x-forwarded-method",
+    "x-original-method",
     // Scheme, host and server overrides.
     "x-forwarded-server",
     "x-forwarded-ssl",
@@ -49,6 +52,8 @@ const CLIENT_FORWARDING_HEADERS: [&str; 38] = [
     "x-url-scheme",
     "x-host",
     "x-original-host",
+    "x-arr-ssl",
+    "cf-visitor",
     // Client address overrides.
     "x-cluster-client-ip",
     "fastly-client-ip",
@@ -59,11 +64,28 @@ const CLIENT_FORWARDING_HEADERS: [&str; 38] = [
     "proxy-client-ip",
     "wl-proxy-client-ip",
     "x-original-forwarded-for",
-    // Client certificate claims: anvil does not verify client certificates.
+    "x-proxyuser-ip",
+    "x-remote-ip",
+    "x-remote-addr",
+    "x-envoy-external-address",
+    "x-envoy-internal",
+    "cf-connecting-ipv6",
+    "cf-pseudo-ipv4",
+    "do-connecting-ip",
+    "x-appengine-user-ip",
+    "fly-client-ip",
+    "x-azure-clientip",
+    "x-azure-socketip",
+    // Client certificate claims and verdicts: anvil does not verify client certificates.
     "x-ssl-client-cert",
     "x-client-cert",
     "x-forwarded-client-cert",
     "x-forwarded-tls-client-cert",
+    "x-arr-clientcert",
+    "x-ssl-client-verify",
+    "x-client-verify",
+    "ssl-client-cert",
+    "x-ssl-client-dn",
 ];
 
 /// Builds the header map sent upstream.
@@ -454,7 +476,7 @@ mod tests {
     /// The headers the security review requires dropped: path, method, scheme, server,
     /// client address and client certificate overrides that some backends (IIS, Symfony,
     /// Spring, Rack, Envoy, WebLogic, client-IP libraries) honor.
-    const SPEC: [&str; 32] = [
+    const SPEC: [&str; 54] = [
         "x-original-url",
         "x-rewrite-url",
         "x-forwarded-prefix",
@@ -487,6 +509,28 @@ mod tests {
         "x-client-cert",
         "x-forwarded-client-cert",
         "x-forwarded-tls-client-cert",
+        "x-proxyuser-ip",
+        "x-remote-ip",
+        "x-remote-addr",
+        "x-arr-ssl",
+        "x-forwarded-method",
+        "x-original-method",
+        "x-script-name",
+        "x-envoy-external-address",
+        "x-envoy-internal",
+        "cf-connecting-ipv6",
+        "cf-pseudo-ipv4",
+        "do-connecting-ip",
+        "x-appengine-user-ip",
+        "fly-client-ip",
+        "x-azure-clientip",
+        "x-azure-socketip",
+        "cf-visitor",
+        "x-arr-clientcert",
+        "x-ssl-client-verify",
+        "x-client-verify",
+        "ssl-client-cert",
+        "x-ssl-client-dn",
     ];
 
     /// Regression caught: an override header the review named was left off the list.
