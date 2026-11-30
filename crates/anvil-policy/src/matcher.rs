@@ -735,7 +735,14 @@ fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTes
                 let lower = v.to_ascii_lowercase();
                 ns.iter().any(|n| contains_bytes(&lower, n.as_bytes()))
             }
-            HeaderTest::Regex(r) => r.0.is_match(v),
+            // Unicode-mode `.`, `[^...]`, `\S` and `\D` never match a lone invalid byte,
+            // so a value that is not UTF-8 is also tested with each invalid sequence
+            // as U+FFFD: one stray byte cannot break a `.*` a deny rule relies on.
+            HeaderTest::Regex(r) => {
+                r.0.is_match(v)
+                    || (std::str::from_utf8(v).is_err()
+                        && r.0.is_match(String::from_utf8_lossy(v).as_bytes()))
+            }
             HeaderTest::Present(_) => false,
         }
     })
