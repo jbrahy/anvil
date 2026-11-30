@@ -1,5 +1,7 @@
 use anvil_h1::{BodyFraming, HeadError, HeadLimits, RequestHead, parse_head, parse_head_in_pieces};
 
+mod reference;
+
 fn limits() -> HeadLimits {
     HeadLimits {
         max_header_bytes: 16384,
@@ -354,12 +356,14 @@ fn outcome(r: Result<(RequestHead, usize), HeadError>) -> String {
 }
 
 /// Feeds `input` to one incremental scan as the prefixes ending at `cuts` (ascending) and
-/// then at its full length, checking every answer against `parse_head` on the same prefix,
-/// up to the first answer that is not `Incomplete`.
+/// then at its full length, checking every answer against the frozen pre-B13 reference
+/// and against `parse_head` on the same prefix, up to the first answer that is not
+/// `Incomplete`.
 fn check_pieces(input: &[u8], cuts: &[usize], l: &HeadLimits) {
     let answers = parse_head_in_pieces(input, cuts, l);
     let last = answers.len() - 1;
     for (i, (end, got)) in answers.into_iter().enumerate() {
+        reference::assert_agrees(&input[..end], l, &got);
         let want = parse_head(&input[..end], l);
         if i < last {
             assert!(matches!(want, Err(HeadError::Incomplete)), "stopped late");
