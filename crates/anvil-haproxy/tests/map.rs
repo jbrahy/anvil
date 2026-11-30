@@ -257,25 +257,6 @@ fn approximate_mappings_are_emitted_and_reported() {
         ),
         ("path /a", "http-request deny if a", "decoded", false),
         ("path_beg /a", "http-request deny unless a", "decoded", true),
-        // anvil matches less: the other way round.
-        (
-            "hdr_sub(user-agent) -i sqlmap",
-            "http-request deny if a",
-            "UTF-8",
-            true,
-        ),
-        (
-            "req.fhdr(x) -i -m sub a b",
-            "http-request deny if a",
-            "UTF-8",
-            true,
-        ),
-        (
-            "hdr(x) -i -m sub a",
-            "http-request deny unless a",
-            "UTF-8",
-            false,
-        ),
         // Presence of an empty header is not verified either way.
         (
             "req.fhdr(x) -m found",
@@ -336,6 +317,29 @@ fn approximate_mappings_are_emitted_and_reported() {
     let text = front(" acl a path /a\n http-request deny\n http-request deny if a");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+}
+
+/// anvil matches header values as bytes, as HAProxy does, so a header substring
+/// mapping is exact: no approximation is reported for it, under negation or not.
+#[test]
+fn header_substring_is_not_approximate() {
+    for (acl, rule) in [
+        ("hdr_sub(user-agent) -i sqlmap", "http-request deny if a"),
+        ("req.fhdr(x) -i -m sub a b", "http-request deny if a"),
+        ("hdr(x) -i -m sub a", "http-request deny unless a"),
+    ] {
+        let text = front(&format!(" acl a {acl}\n {rule}"));
+        let r = run(&text);
+        nothing_lost(&r);
+        assert_eq!(rule_count(&r), 1, "{acl} {rule}: {}", r.toml);
+        assert!(
+            r.unsupported.is_empty(),
+            "{acl} {rule}: {:#?}",
+            r.unsupported
+        );
+        assert_eq!(r.approximate_count(), 0, "{acl} {rule}");
+        compiled(&r);
+    }
 }
 
 /// Regression: a setting anvil only approximates is written without saying so.
@@ -695,7 +699,7 @@ fn supported_matcher_forms_map_exactly() {
         let text = front(&format!(" acl a {acl}\n http-request deny if a"));
         let r = run(&text);
         nothing_lost(&r);
-        let exact = ["method", "src", "-m str Vv"]
+        let exact = ["method", "src", "-m str Vv", "hdr_sub", "-m sub"]
             .iter()
             .any(|e| acl.contains(e));
         assert_eq!(

@@ -15,7 +15,6 @@ use toml::{Table, Value};
 pub(crate) enum Approximation {
     Path,
     Host,
-    HeaderBytes,
     HeaderPresence,
     Rate,
 }
@@ -25,15 +24,13 @@ impl Approximation {
         match self {
             Approximation::Path => {
                 "path matchers read the percent-decoded path with repeated slashes merged, \
-                 HAProxy the path as received, so anvil also matches encoded spellings"
+                 and also that path with each segment's \";\" parameters removed, HAProxy \
+                 the path as received, so anvil also matches encoded spellings and \
+                 spellings with \";\" parameters"
             }
             Approximation::Host => {
                 "host matchers ignore a port and a trailing dot in the Host header, so anvil \
                  also matches those"
-            }
-            Approximation::HeaderBytes => {
-                "a header value that is not UTF-8 never matches in anvil, HAProxy compares \
-                 its bytes"
             }
             Approximation::HeaderPresence => {
                 "whether HAProxy counts an empty header as found is not verified; anvil does"
@@ -52,8 +49,6 @@ impl Approximation {
         match self {
             // anvil matches more.
             Approximation::Path | Approximation::Host => negated,
-            // anvil matches less.
-            Approximation::HeaderBytes => !negated,
             Approximation::HeaderPresence | Approximation::Rate => true,
         }
     }
@@ -598,7 +593,8 @@ impl Conditions<'_, '_> {
                     [one_needle] => header("contains", string(one_needle)),
                     _ => header("contains_any", strings(needles)),
                 };
-                Ok((vec![test], Some(Approximation::HeaderBytes)))
+                // anvil compares the value's bytes, as HAProxy does.
+                Ok((vec![test], None))
             }
             "str" if full => {
                 if acl.fold || acl.values.is_empty() || !acl.values.iter().all(tidy) {
