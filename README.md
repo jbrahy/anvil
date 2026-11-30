@@ -247,7 +247,7 @@ Header values, redirect locations, and `set_var` values support these placeholde
 | Placeholder | Value |
 |---|---|
 | `{host}` | Normalized host, lowercase with no port or trailing dot. |
-| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect or x402 rule checks a var set from `{path}`. |
+| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect, respond, handler or x402 rule checks a var set from `{path}`, and when a stick table is keyed on one. |
 | `{query}` | Raw query string without `?`, or empty when absent. |
 | `{src_ip}` | Effective client IP at the point the action runs. |
 | `{method}` | Request method. |

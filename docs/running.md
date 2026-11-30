@@ -250,8 +250,9 @@ written `_wildcard.example.com`; a base name with its wildcard uses the base nam
   Let's Encrypt refuses such names;
 - with `-v`, for each managed certificate in the store holding a name anvil cannot renew
   (see "Certificates anvil cannot renew" below). It only reads the store;
-- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects or
-  gates payment (see [Variables set from `{path}`](#variables-set-from-path)).
+- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects,
+  responds, answers with a handler or gates payment, and for each stick table keyed on such a
+  var (see [Variables set from `{path}`](#variables-set-from-path)).
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
 served from the store until it expires, and stays there after that: anvil never deletes it. An
@@ -779,6 +780,11 @@ reaches `/manager/html`. A rule that reads only the path as received would let
 `/manager/html;.css` slip past a deny on `/manager/` that excepts `.css` files, or
 `/;x/api/foo` slip past `not = { path = { prefix = "/api/" } }`.
 
+This handling targets Java servers (Tomcat, Jetty, Spring). Other path tricks are not stripped:
+ASP.NET's cookieless session segments such as `/(S(abc))/admin` reach `/admin` there, so in
+front of an ASP.NET backend add a rule that refuses them, for example
+`match = { path = { regex = '^/\([A-Z]\(' } }` with `then = [{ deny = 400 }]`.
+
 So when the decoded path holds a `;`, anvil builds a second view of it: every segment with its
 `;` parameters removed, then runs of `/` merged again. Each rule whose `match` contains a path
 matcher (at any depth, under `not`, `any` or `all`) is then evaluated twice, once on each view,
@@ -832,8 +838,11 @@ that `path` matchers read. A `var` set from it is compared as written: with
 `set_var = { name = "p", value = "{path}" }`, the check `var = { name = "p", equals = "/admin" }`
 misses `/admin;x`, `/%61dmin` and `//admin`, which a backend routes to `/admin`. Never feed an
 access-control `var` check from `{path}`; use a `path` matcher, which reads the decoded path with
-`/` runs merged and with `;` parameters handled as above. `anvil validate` warns for each rule
-that checks such a var and denies, tarpits, redirects or gates payment.
+`/` runs merged and with `;` parameters handled as above. A stick table keyed on such a var
+counts each spelling of a path apart, so a limit on `/login` can be spread over `/login;a`,
+`/login;b` and so on; key it on `src_ip` or a header instead. `anvil validate` warns for each
+rule that checks such a var and denies, tarpits, redirects, responds, answers with a handler or
+gates payment, and for each stick table keyed on one.
 
 ### Header values
 

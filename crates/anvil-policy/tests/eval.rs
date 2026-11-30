@@ -955,3 +955,35 @@ then = [{{ site = "sms" }}]
         ]
     );
 }
+
+/// The rule running.md gives for an ASP.NET backend: cookieless session segments such as
+/// `/(S(abc))/admin` are not stripped by anvil, so the documented regex refuses them.
+#[test]
+fn the_documented_aspnet_cookieless_rule_refuses_session_segments() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+match = {{ path = {{ regex = '^/\([A-Z]\(' }} }}
+then = [{{ deny = 400 }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in ["/(S(abc))/admin", "/(A(x))(F(y))/a"] {
+        assert_eq!(
+            req("a.example", path).eval(&p, "https").outcome,
+            bad_request(),
+            "{path}"
+        );
+    }
+    for path in ["/admin", "/(x)/a", "/a/(S(abc))"] {
+        assert_eq!(
+            req("a.example", path).eval(&p, "https").outcome,
+            proxy("sms", "sms_up"),
+            "{path}"
+        );
+    }
+}
