@@ -11,6 +11,7 @@
 //! * the report shows no request query, replayed header value or response body. Compared
 //!   response header values are printed as the server sent them, except the redacted ones.
 
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -138,13 +139,34 @@ pub struct Options {
 }
 
 /// How one compared request differs. Holds no response body.
-#[derive(Debug)]
 pub struct Mismatch {
     pub request: Request,
     pub status_differs: Option<(u16, u16)>,
-    /// Several `Location` values are joined with a newline.
-    pub location_differs: Option<(Option<String>, Option<String>)>,
-    pub header_differs: Vec<(String, Option<String>, Option<String>)>,
+    pub location_differs: Option<(Fields, Fields)>,
+    pub header_differs: Vec<(String, Fields, Fields)>,
+}
+
+/// The values of one response header, one per header field and in order, one `char` per
+/// byte; `None` when the header is absent.
+pub type Fields = Option<Vec<String>>;
+
+/// Names what differs, with no query and no header or `Location` value: those can be secrets.
+impl fmt::Debug for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<&str> = self.header_differs.iter().map(|h| h.0.as_str()).collect();
+        f.debug_struct("Mismatch")
+            .field("method", &self.request.method)
+            .field("host", &self.request.host)
+            .field("path", &without_query(&self.request.path))
+            .field("status_differs", &self.status_differs)
+            .field("location_differs", &self.location_differs.is_some())
+            .field("headers_differing", &headers)
+            .finish_non_exhaustive()
+    }
+}
+
+fn without_query(path: &str) -> &str {
+    &path[..path.find('?').unwrap_or(path.len())]
 }
 
 /// The counts of one run. Lines about single requests are written as they finish and are not
@@ -437,20 +459,14 @@ fn how_to_show(name: &str) -> Show {
     }
 }
 
-/// All values of a header in order, one `char` per byte so nothing is lost; `None` when
-/// the header is absent. URL values are joined with a newline, which no value can hold, so
-/// each can be redacted on its own.
-fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
-    let separator = match how_to_show(name.as_str()) {
-        Show::Url => "\n",
-        _ => ", ",
-    };
+/// Every field of a header, kept apart so that field counts and boundaries are compared.
+fn fields(headers: &HeaderMap, name: &HeaderName) -> Fields {
     let values: Vec<String> = headers
         .get_all(name)
         .iter()
         .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect())
         .collect();
-    (!values.is_empty()).then(|| values.join(separator))
+    (!values.is_empty()).then_some(values)
 }
 
 /// A URL without its query, fragment and user information. When it is not clear which part
@@ -514,39 +530,50 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// The printable text of a value before escaping and cutting.
-fn visible(show: Show, value: &str) -> String {
+/// The printable text of each field, before joining, escaping and cutting.
+fn visible(show: Show, values: &[String]) -> Vec<String> {
     match show {
-        Show::Url => value
-            .split('\n')
-            .map(redact_url)
-            .collect::<Vec<_>>()
-            .join(", "),
-        _ => value.to_owned(),
+        Show::Url => values.iter().map(|v| redact_url(v)).collect(),
+        _ => values.to_vec(),
     }
 }
 
-fn shown(show: Show, value: Option<&str>) -> String {
-    match value {
+/// The fields of a header as one printed value.
+fn shown(show: Show, values: Option<&[String]>) -> String {
+    match values {
         None => "<absent>".to_owned(),
         Some(_) if show == Show::Redacted => "<redacted>".to_owned(),
-        Some(value) => format!("\"{}\"", escape(&visible(show, value))),
+        Some(values) => format!("\"{}\"", escape(&visible(show, values).join(", "))),
     }
 }
 
-/// `baseline=.. candidate=..`, with a note when two different values print alike.
-fn pair(show: Show, baseline: Option<&str>, candidate: Option<&str>) -> String {
+/// `baseline=.. candidate=..` for two values that differ, with a note when the field counts
+/// differ or both print alike.
+fn pair(show: Show, baseline: Option<&[String]>, candidate: Option<&[String]>) -> String {
     let (a, b) = (shown(show, baseline), shown(show, candidate));
     let mut out = format!("baseline={a} candidate={b}");
-    if let (true, Some(x), Some(y)) = (a == b && show != Show::Redacted, baseline, candidate) {
-        let without_query = |v: &str| -> Vec<String> {
-            v.split('\n')
+    let (Some(x), Some(y)) = (baseline, candidate) else {
+        return out;
+    };
+    if x.len() != y.len() {
+        out.push_str(&format!(
+            " (differs in number of fields: baseline {}, candidate {})",
+            x.len(),
+            y.len()
+        ));
+    } else if a == b && show != Show::Redacted {
+        let (seen_x, seen_y) = (visible(show, x), visible(show, y));
+        let unqueried = |values: &[String]| -> Vec<String> {
+            values
+                .iter()
                 .map(|u| u[..u.find(['?', '#']).unwrap_or(u.len())].to_owned())
                 .collect()
         };
-        out.push_str(if visible(show, x) != visible(show, y) {
+        out.push_str(if seen_x.join(", ") != seen_y.join(", ") {
             " (differs past the shown part)"
-        } else if show == Show::Url && without_query(x) == without_query(y) {
+        } else if seen_x != seen_y {
+            " (differs in how the fields are split)"
+        } else if show == Show::Url && unqueried(x) == unqueried(y) {
             " (differs in query or fragment)"
         } else {
             " (differs in userinfo or another redacted part)"
@@ -557,7 +584,7 @@ fn pair(show: Show, baseline: Option<&str>, candidate: Option<&str>) -> String {
 
 /// Method, Host and the path without its query. All three passed sample validation.
 fn describe(line: u64, request: &Request) -> String {
-    let path = &request.path[..request.path.find('?').unwrap_or(request.path.len())];
+    let path = without_query(&request.path);
     format!(
         "line={line} {} {} {}",
         escape(&request.method),
@@ -612,11 +639,11 @@ impl Run {
             Err((side, failure)) => return (line, request, Outcome::Failed(side, failure)),
         };
         let status_differs = (a.status != b.status).then_some((a.status, b.status));
-        let location = (joined(&a.headers, &LOCATION), joined(&b.headers, &LOCATION));
+        let location = (fields(&a.headers, &LOCATION), fields(&b.headers, &LOCATION));
         let location_differs = (location.0 != location.1).then(|| location.clone());
         let mut header_differs = Vec::new();
         for name in &self.compare {
-            let (x, y) = (joined(&a.headers, name), joined(&b.headers, name));
+            let (x, y) = (fields(&a.headers, name), fields(&b.headers, name));
             if x != y {
                 header_differs.push((name.as_str().to_owned(), x, y));
             }
@@ -633,7 +660,7 @@ impl Run {
                     shown(Show::Url, location.0.as_deref())
                 );
                 for name in &self.compare {
-                    let value = joined(&a.headers, name);
+                    let value = fields(&a.headers, name);
                     let value = shown(how_to_show(name.as_str()), value.as_deref());
                     seen.push_str(&format!(" {name}={value}"));
                 }
@@ -859,7 +886,7 @@ mod tests {
             .build()
             .unwrap();
         let url = BaseUrl::parse("http://127.0.0.1:9").unwrap();
-        let mut options = Options {
+        let options = Options {
             baseline: url.clone(),
             candidate: url,
             concurrency: 1,
@@ -882,7 +909,28 @@ mod tests {
             let out = String::from_utf8(out).unwrap();
             assert_eq!(out.contains("sample truncated"), truncated);
         }
-        options.max_lines = MAX_LINES;
-        assert_eq!(MAX_LINES, 1_000_000);
+    }
+
+    /// Regression caught: `{:?}` of a result carries the query or a header value.
+    #[test]
+    fn debug_output_holds_no_query_or_header_value() {
+        let secret = |s: &str| Some(vec![format!("SECRET-{s}")]);
+        let mismatch = Mismatch {
+            request: Request {
+                method: "GET".into(),
+                path: "/seen?q=SECRET-QUERY".into(),
+                host: "a.example".into(),
+                headers: [("X-Key".to_owned(), "SECRET-HEADER".to_owned())].into(),
+            },
+            status_differs: Some((200, 404)),
+            location_differs: Some((secret("LOCATION"), None)),
+            header_differs: vec![("x-other".into(), secret("A"), secret("B"))],
+        };
+        let report = Report::default();
+        let debug = format!("{mismatch:?} {mismatch:#?} {report:?} {report:#?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+        for kept in ["a.example", "/seen", "404", "x-other"] {
+            assert!(debug.contains(kept), "{kept}: {debug}");
+        }
     }
 }

@@ -429,6 +429,70 @@ fn verbose_flag_includes_matched_requests_in_report() {
     r.lacks("/seen");
 }
 
+/// Regression caught: fields are joined before they are compared, so two header fields
+/// equal one field holding both values with a comma.
+#[test]
+fn split_header_fields_differ_from_one_joined_field() {
+    for (name, show) in [
+        ("Set-Cookie", "baseline=<redacted> candidate=<redacted>"),
+        ("X-Plain", "baseline=\"a=1, b=2\" candidate=\"a=1, b=2\""),
+    ] {
+        let split = fixed(reply(200, &[(name, "a=1"), (name, "b=2")], b""));
+        let one = fixed(reply(200, &[(name, "a=1, b=2")], b""));
+        let flags = ["--compare-header", name];
+        let r = run(&[get("/")], &split, &one, &flags);
+        assert_eq!(r.code, 1, "{}", r.all());
+        r.counts(1, 0, 1, 0);
+        r.has(&format!(
+            "header {} {show} (differs in number of fields: baseline 2, candidate 1)\n",
+            name.to_ascii_lowercase()
+        ));
+        r.lacks("redacted part");
+        let r = run(&[get("/")], &split, &split, &flags);
+        assert_eq!(r.code, 0, "{}", r.all());
+    }
+}
+
+/// Regression caught: a difference in field count or field boundaries is described as a
+/// difference in a redacted part.
+#[test]
+fn notes_name_field_count_and_field_boundary_differences() {
+    let two = fixed(reply(302, &[("Location", "/a"), ("Location", "/b")], b""));
+    let one = fixed(reply(302, &[("Location", "/a, /b")], b""));
+    let r = run(&[get("/")], &two, &one, &[]);
+    r.counts(1, 0, 1, 0);
+    r.has("location baseline=\"/a, /b\" candidate=\"/a, /b\" (differs in number of fields: baseline 2, candidate 1)\n");
+
+    // The count is named when the printed values differ too.
+    let single = fixed(reply(302, &[("Location", "/a")], b""));
+    let r = run(&[get("/")], &single, &two, &[]);
+    r.has("location baseline=\"/a\" candidate=\"/a, /b\" (differs in number of fields: baseline 1, candidate 2)\n");
+
+    let a = fixed(reply(200, &[("X-Many", "1, 2"), ("X-Many", "3")], b""));
+    let b = fixed(reply(200, &[("X-Many", "1"), ("X-Many", "2, 3")], b""));
+    let r = run(&[get("/")], &a, &b, &["--compare-header", "X-Many"]);
+    r.counts(1, 0, 1, 0);
+    r.has("header x-many baseline=\"1, 2, 3\" candidate=\"1, 2, 3\" (differs in how the fields are split)\n");
+}
+
+/// Regression caught: the binary replays more than 1000000 lines of a sample.
+#[test]
+fn the_binary_stops_at_a_million_lines() {
+    // POST lines are never sent, so the stub stays idle and the run is quick.
+    let stub = fixed(ok());
+    let one = line("POST", "/", HOST, &[]);
+    let (_dir, path) = sample(&vec![one; 1_000_001]);
+    let r = finish(
+        command()
+            .arg(&path)
+            .args(["--baseline", &stub.url(), "--candidate", &stub.url()])
+            .output()
+            .unwrap(),
+    );
+    r.has("sample truncated: only the first 1000000 lines were used\ntotal lines: 1000000\n");
+    assert_eq!(stub.hits(), 0);
+}
+
 // ---------------------------------------------------------------------------------------
 // What is sent, and where
 
