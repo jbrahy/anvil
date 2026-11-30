@@ -149,6 +149,7 @@ dependencies = [
 name = "anvil-config"
 version = "0.2.0"
 dependencies = [
+ "rustix",
  "serde",
  "tempfile",
  "thiserror",

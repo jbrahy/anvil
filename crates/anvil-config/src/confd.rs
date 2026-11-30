@@ -16,9 +16,10 @@
 //!
 //! A missing `conf.d` (nothing at that path, not even a link) is the only "no conf.d"; a
 //! `conf.d` link that does not resolve is an error. Any other error on the directory, on one of
-//! its entries or on a member file is fatal, as is a directory or member file its group or
-//! everyone may write (unix): `validate`, startup and reload all fail, and a reload keeps
-//! the running config.
+//! its entries or on a member file is fatal, as is a member that is not a regular file and
+//! (unix) a directory or member file its group or everyone may write or that neither root
+//! nor the user anvil runs as owns: `validate`, startup and reload all fail, and a reload
+//! keeps the running config.
 
 use crate::Diagnostic;
 use crate::schema::{ListDef, MapDef, Rule, Site, StaticFiles, Upstream};
@@ -48,38 +49,55 @@ fn diag(path: &Path, message: String) -> Diagnostic {
     }
 }
 
-/// Refuses `path` (`what`, for the message) when its group or everyone may write it.
+/// Why a `conf.d` directory or file with `mode`, owned by `owner`, is not trusted like the
+/// main config, if it is not: its group or everyone may write it, or its owner is neither
+/// root nor `euid` (the user anvil runs as).
 #[cfg(unix)]
-fn owner_writable_only(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    what: &str,
-) -> Result<(), Diagnostic> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = meta.permissions().mode();
+fn trust_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
     if mode & 0o022 != 0 {
-        return Err(diag(
-            path,
-            format!(
-                "{what} is writable by its group or by everyone (mode {:o}); conf.d is \
-                 trusted like the main config, so only its owner may write it (chmod go-w)",
-                mode & 0o7777
-            ),
+        return Some(format!(
+            "is writable by its group or by everyone (mode {:o})",
+            mode & 0o7777
         ));
     }
-    Ok(())
+    if owner != 0 && owner != euid {
+        return Some(format!(
+            "is owned by uid {owner}, neither root nor the user anvil runs as (uid {euid})"
+        ));
+    }
+    None
+}
+
+/// Refuses `path` (`what`, for the message) unless [`trust_problem`] finds nothing wrong
+/// with `meta` (for a link, the metadata of what it leads to).
+#[cfg(unix)]
+fn trusted(path: &Path, meta: &std::fs::Metadata, what: &str) -> Result<(), Diagnostic> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = rustix::process::geteuid().as_raw();
+    match trust_problem(meta.mode(), meta.uid(), euid) {
+        None => Ok(()),
+        Some(problem) => Err(diag(
+            path,
+            format!(
+                "{what} {problem}; conf.d is trusted like the main config, so it must be \
+                 owned by root or by the user anvil runs as, and only its owner may write it \
+                 (chown, chmod go-w)"
+            ),
+        )),
+    }
 }
 
 #[cfg(not(unix))]
-fn owner_writable_only(_: &Path, _: &std::fs::Metadata, _: &str) -> Result<(), Diagnostic> {
+fn trusted(_: &Path, _: &std::fs::Metadata, _: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
 /// The main config file, then every `conf.d/*.toml` file beside it (dotfiles skipped),
 /// sorted by filename. Just `[config_path]` when there is no `conf.d` directory. Any error
-/// other than `conf.d` not existing is fatal: one that cannot be listed, an entry that
-/// cannot be read, more than [`MAX_CONFD_ENTRIES`] entries, a member that cannot be
-/// read, and (unix) a directory or member its group or everyone may write.
+/// other than nothing at all at `conf.d` is fatal: a link there that does not resolve, one
+/// that cannot be listed, an entry that cannot be read, more than [`MAX_CONFD_ENTRIES`]
+/// entries, and (unix) a directory that is not [trusted](trust_problem). Each member is
+/// checked when it is read (see [`read_member`]).
 pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
     let mut files = vec![config_path.to_path_buf()];
     let dir = config_path.with_file_name("conf.d");
@@ -95,7 +113,7 @@ pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
     if !meta.is_dir() {
         return Err(diag(&dir, "conf.d is not a directory".to_string()));
     }
-    owner_writable_only(&dir, &meta, "the conf.d directory")?;
+    trusted(&dir, &meta, "the conf.d directory")?;
     let read = std::fs::read_dir(&dir).map_err(cannot)?;
     let mut extra = Vec::new();
     for (n, entry) in read.enumerate() {
@@ -115,27 +133,39 @@ pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
         }
     }
     extra.sort();
-    for file in &extra {
-        let meta =
-            std::fs::metadata(file).map_err(|e| diag(file, format!("cannot read file: {e}")))?;
-        owner_writable_only(file, &meta, "this conf.d file")?;
-    }
     files.extend(extra);
     Ok(files)
 }
 
-/// `path` read whole; with `cap`, a file over `cap` bytes is refused unread.
-fn read_src(path: &Path, cap: Option<u64>) -> Result<String, Diagnostic> {
+/// Opens `path` for reading without blocking on open, so a FIFO (or a device) there is
+/// refused by the checks after it rather than waiting forever for a writer.
+#[cfg(unix)]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// The `conf.d` member `path` read whole, at most [`MAX_CONFD_FILE_BYTES`]. It is opened
+/// without blocking, and the open handle (what a link leads to) must be a regular file,
+/// trusted (see [`trust_problem`]) and within the cap before a byte is read.
+fn read_member(path: &Path) -> Result<String, Diagnostic> {
+    let cap = MAX_CONFD_FILE_BYTES;
     let cannot = |e: std::io::Error| diag(path, format!("cannot read file: {e}"));
-    let Some(cap) = cap else {
-        return std::fs::read_to_string(path).map_err(cannot);
-    };
     let too_big = || diag(path, format!("is larger than {cap} bytes"));
-    let file = std::fs::File::open(path).map_err(cannot)?;
+    let file = open_nonblocking(path).map_err(cannot)?;
     let meta = file.metadata().map_err(cannot)?;
     if !meta.is_file() {
         return Err(diag(path, "is not a regular file".to_string()));
     }
+    trusted(path, &meta, "this conf.d file")?;
     if meta.len() > cap {
         return Err(too_big());
     }
@@ -283,7 +313,8 @@ pub fn merge_files(files: &[PathBuf]) -> Result<Table, Diagnostic> {
     let Some((main, members)) = files.split_first() else {
         return Ok(Table::new());
     };
-    let src = read_src(main, None)?;
+    let src =
+        std::fs::read_to_string(main).map_err(|e| diag(main, format!("cannot read file: {e}")))?;
     let table = parse_src(&src, main)?;
     let config = crate::parse_str(&src, main)?;
     let listeners: BTreeSet<String> = config.listeners.into_iter().map(|l| l.name).collect();
@@ -291,7 +322,7 @@ pub fn merge_files(files: &[PathBuf]) -> Result<Table, Diagnostic> {
     let mut owners: HashMap<String, PathBuf> = HashMap::new();
     merge_top_level(&mut merged, table, main, &mut owners)?;
     for file in members {
-        let src = read_src(file, Some(MAX_CONFD_FILE_BYTES))?;
+        let src = read_member(file)?;
         let table = parse_src(&src, file)?;
         check_member(&table, file, main, &listeners)?;
         toml::from_str::<Member>(&src).map_err(|e| Diagnostic {
@@ -880,5 +911,48 @@ then = [{ deny = 404 }]
         assert_eq!(err.file, confd, "{err:?}");
         assert!(err.message.contains("cannot read"), "{err:?}");
         assert!(crate::load(&main).is_err());
+    }
+
+    /// Regression: a FIFO in `conf.d` blocked `validate`, startup or a reload forever on
+    /// open. It is opened without blocking and refused as not a regular file.
+    #[test]
+    #[cfg(unix)]
+    fn a_fifo_member_is_refused_without_hanging() {
+        let (_dir, main, confd) = layout();
+        let fifo = confd.join("10-a.toml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::load(&main));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("loading a config with a FIFO in conf.d hung");
+        let errs = result.unwrap_err();
+        assert_eq!(errs[0].file, fifo, "{errs:?}");
+        assert!(errs[0].message.contains("not a regular file"), "{errs:?}");
+    }
+
+    /// Regression: a `conf.d` directory or file another user owns was trusted like the main
+    /// config. It must be owned by root or by the user anvil runs as, as well as writable
+    /// by its owner only.
+    #[test]
+    #[cfg(unix)]
+    fn conf_d_must_be_owned_by_root_or_anvils_user() {
+        assert_eq!(trust_problem(0o644, 0, 1000), None);
+        assert_eq!(trust_problem(0o755, 1000, 1000), None);
+        assert_eq!(trust_problem(0o600, 0, 0), None);
+        for (owner, euid) in [(1001, 1000), (1001, 0)] {
+            let problem = trust_problem(0o644, owner, euid).expect("another user's file");
+            assert!(problem.contains("owned by uid 1001"), "{problem}");
+        }
+        for (mode, owner) in [(0o664, 1000), (0o646, 0), (0o775, 0)] {
+            let problem = trust_problem(mode, owner, 1000).expect("writable");
+            assert!(problem.contains("writable"), "{problem}");
+        }
     }
 }

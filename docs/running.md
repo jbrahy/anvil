@@ -45,9 +45,12 @@ is fatal at `validate`, startup and reload (a reload keeps the running config): 
 symbolic link that does not resolve (dangling, a loop), a `conf.d` that cannot be listed
 (for example `Permission denied`), an entry or member file that cannot be read, more than
 1024 entries in `conf.d` (every entry counts, skipped ones too), a member file over 1 MiB,
-and on unix a `conf.d` directory or member file that its group or everyone may write
-(`mode & 022`; fix it with `chmod go-w`). The error names the path. A member that is a
-symbolic link is judged by the file it leads to.
+a member that is not a regular file (a FIFO, a device, a directory named `x.toml`; it is
+opened without blocking, so a FIFO is refused rather than waited on), and on unix a
+`conf.d` directory or member file that its group or everyone may write (`mode & 022`; fix
+it with `chmod go-w`) or that is owned by neither root nor the user anvil runs as (fix it
+with `chown`). The error names the path. A member that is a symbolic link is judged by the
+file it leads to, and `conf.d` itself, when a link, by the directory it leads to.
 
 Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
 Setting the same `[sites.x]`, `[upstreams.y]`, and so on in two files is a
