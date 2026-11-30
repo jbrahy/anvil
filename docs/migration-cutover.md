@@ -121,6 +121,8 @@ All of these, before choosing a date:
   Description=anvil edge proxy
   Wants=network-online.target
   After=network-online.target
+  StartLimitIntervalSec=60
+  StartLimitBurst=5
 
   [Service]
   Type=notify
@@ -142,14 +144,19 @@ All of these, before choosing a date:
 
   - `AmbientCapabilities` lets the unprivileged user bind ports 80 and 443. anvil drops the
     capability once they are bound, on Linux in every sandbox mode.
-  - `Restart=on-failure` brings anvil back after a crash or a sandbox kill. A config that
-    does not load fails repeatedly until systemd's start limit stops it.
+  - `Restart=on-failure` brings anvil back after a crash or a sandbox kill. The start limit
+    (5 starts in 60 seconds, manual ones included) makes systemd give up on an anvil that
+    keeps failing quickly, such as with a config that does not load; fix the cause, then
+    `systemctl reset-failed anvil` before starting it. systemd's defaults (5 in 10 seconds)
+    would never be reached with `RestartSec=2s`. A failure that takes longer than about 10
+    seconds each time is not stopped by this limit either.
   - `LimitNOFILE` must be well above twice `[global.limits] max_connections` (8000 unless
     set; each proxied connection can need a second socket to an upstream) plus the
     `max_connections` of every upstream (1024 each unless set). Raise 65536 if your sum
     comes near it.
-  - `LogRateLimitIntervalSec=0` stops journald from dropping access log lines. Check that
-    the journal's size limits keep at least the week you are going to watch.
+  - `LogRateLimitIntervalSec=0` (systemd 240 or later) stops journald from dropping access
+    log lines. Check that the journal's size limits keep at least the week you are going to
+    watch.
   - If `TimeoutStopSec` or `drain_cap` change, keep the first about 20 seconds above the
     second.
 
@@ -224,10 +231,16 @@ planned, it is never renewed. Do this before the first start and before any `ren
 
   | A lineage's names in `validate -v` | What happens | Who renews |
   |---|---|---|
-  | **All** listed with challenges (a name one label under a listed wildcard counts) | Renewed with those names | anvil |
+  | **All** listed with challenges, or one label under a wildcard listed with challenges (see below) | Renewed with the names listed themselves | anvil |
   | At least one listed as `cannot be issued` (or one label or more under a wildcard listed that way) | While unexpired it is kept whole and not renewed; a `cannot_renew` line appears daily once it is due. After it expires anvil orders the listed names without the stuck ones, and any name not listed at all is dropped too. | certbot |
   | **None** listed at all | Never renewed; only expiry lines | certbot |
   | Some listed with challenges, others **not listed at all**, none `cannot be issued` | The unlisted names are dropped at the next renewal. **Not acceptable** unless you mean to retire them: add them to the config. | |
+
+  A name that is not listed itself but is one label under a listed wildcard is **left out of
+  the renewed lineage**. It is covered only by the wildcard certificate, which must be issued
+  over DNS-01: confirm that its `show-certs` row is `valid`. A lineage holding only such
+  names, stored under a directory that is not in anvil's plan, is never renewed. In the last
+  row, "not listed at all" does not include such names.
 
 - [ ] Wildcard lineages. Listing only the apex (`example.com`) **drops `*.example.com`**.
       Choose one:
@@ -329,6 +342,8 @@ Then:
     -in /var/lib/anvil/acme/certs/<directory>/fullchain.pem
   ```
 
+  Here `<directory>` is the `name` of the `valid` row, not of the row showing `error`.
+
   A name on no unexpired certificate is not covered.
 - [ ] Only now make it permanent, so a reboot starts anvil and not HAProxy:
 
@@ -391,8 +406,10 @@ both are in the journal.
   `example.com-0001`), which anvil renews on schedule but cannot be asked to. Success is an
   `acme_order` line for it with `"result":"issued"`. No such line, or `"started":false`,
   means no order was placed or it failed: another directory holds its names (then it is never
-  ordered), backoff or an order limit is holding it, the account is not loaded, or the order
-  failed (a `failed` line).
+  ordered), the certificate in the directory holds a stuck name (one that `cannot be issued`;
+  while unexpired it gets no order, and the `cannot_renew` line appears only once it is due),
+  backoff or an order limit is holding it, the account is not loaded, or the order failed (a
+  `failed` line).
 - [ ] Daily, restarts. `systemctl show -p NRestarts anvil` should stay at 0. Also look for
       suppressed log messages (`journalctl -u systemd-journald`).
 - [ ] Unit restarts: `status=31/SYS` is the sandbox killing anvil
