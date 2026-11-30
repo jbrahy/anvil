@@ -406,6 +406,61 @@ async fn replay_entry_released_only_when_nothing_charged() {
     }
 }
 
+/// Regression (B10, round 1): the replay record growing past `replay_capacity`, skipping the
+/// check once full (fail open), or counting requests still in flight against it. With
+/// `replay_capacity = 1024`, 1024 paid requests fill it; the next payment gets a 402 with
+/// `too many payments in progress` (logged `replay_full`) and never reaches the facilitator,
+/// while a replay of a recorded one is still refused as used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_full_refuses_new_payments() {
+    const CAPACITY: usize = 1024;
+    for proto in PROTOS {
+        let t = Arc::new(
+            setup_with(proto, |cfg, _| {
+                cfg.replace(
+                    "[x402]\n",
+                    &format!("[x402]\nreplay_capacity = {CAPACITY}\n"),
+                )
+            })
+            .await,
+        );
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        assert_eq!(t.paid_get("/a", &first).await.status, 200, "{proto:?}");
+        for batch in 0..(CAPACITY - 1).div_ceil(32) {
+            let n = 32.min(CAPACITY - 1 - batch * 32);
+            let tasks: Vec<_> = (0..n)
+                .map(|_| {
+                    let (t, sig) = (t.clone(), signature(&required));
+                    tokio::spawn(async move { t.paid_get("/a", &sig).await.status })
+                })
+                .collect();
+            for task in tasks {
+                assert_eq!(task.await.unwrap(), 200, "{proto:?}");
+            }
+        }
+        assert_eq!(t.fake.settles(), CAPACITY, "{proto:?}");
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            "too many payments in progress",
+            "{proto:?}"
+        );
+        let r = t.paid_get("/a", &first).await;
+        assert_eq!(
+            r.decoded("payment-required")["error"],
+            REPLAYED,
+            "{proto:?}"
+        );
+        assert_eq!(t.fake.verifies(), CAPACITY, "{proto:?}");
+        let lines = t.anvil.log.lines(CAPACITY + 4).await;
+        let full = lines.iter().filter(|l| l["x402"] == "replay_full").count();
+        assert_eq!(full, 1, "{proto:?}");
+    }
+}
+
 /// Regression (B10): the replay record kept per config snapshot, so a reload forgets every
 /// settled payment and they can all be replayed. After a reload to another facilitator, a
 /// payment settled before it is still refused and the new facilitator never sees it.

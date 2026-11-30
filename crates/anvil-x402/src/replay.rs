@@ -8,6 +8,13 @@
 //! nothing was charged (so an honest retry of the same signature works), kept when it was or
 //! may have been. When the record is full, even after dropping expired entries, new payments
 //! are refused: the check is never skipped. Nothing here prints a key.
+//!
+//! Two limits apply. Entries in flight (claimed, not yet kept: being verified, or verified
+//! and waiting for the response) are capped at [`MAX_IN_FLIGHT_CLAIMS`], since anyone with a
+//! funded wallet can sign as many authorizations as they like and hold their requests open
+//! without ever paying. Kept entries are capped by the capacity each claim passes, and only
+//! they count against it: a kept entry is never refused room, so the record holds at most
+//! the capacity plus the in-flight cap.
 
 use crate::local::LocalReject;
 use crate::types::PaymentPayload;
@@ -17,6 +24,19 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Claims in flight at once, per process: authorizations being verified, or verified and
+/// waiting for their response to settle. Each costs nothing to make (signing is free for a
+/// funded wallet), so they are capped apart from kept entries and never take their room.
+///
+/// Every claim that lasts needs a facilitator verify, and at most 56 verify calls
+/// (`MAX_IN_FLIGHT - SETTLE_RESERVE`) run at once: with a facilitator answering in 200 ms
+/// that admits about 280 payments a second, and 8192 lets each stay in flight about 29
+/// seconds at that rate, more than a paid response should take to start. 8192 is also above
+/// the default `max_connections` (8000), so over HTTP/1 the connection limit binds first; only
+/// HTTP/2 streams (100 per connection) can reach it. Full, it refuses new payments until
+/// requests finish, as the facilitator cap does. It costs at most about 2 MiB.
+pub const MAX_IN_FLIGHT_CLAIMS: usize = 8192;
 
 /// One authorization: the payer address and the EIP-3009 nonce. `Debug` shows neither.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,17 +103,39 @@ impl fmt::Display for ReplayRefusal {
 
 impl std::error::Error for ReplayRefusal {}
 
+struct Entry {
+    /// The authorization's `validBefore`.
+    expiry: u64,
+    /// The claim that recorded it.
+    id: u64,
+    /// Kept (charged or possibly charged), else in flight.
+    kept: bool,
+}
+
 #[derive(Default)]
 struct Entries {
-    /// Each key's expiry (its `validBefore`) and the id of the claim that recorded it.
-    expiry: HashMap<ReplayKey, (u64, u64)>,
+    map: HashMap<ReplayKey, Entry>,
     /// The same entries, oldest expiry first.
     order: BTreeSet<(u64, ReplayKey)>,
+    /// Entries not kept, and kept.
+    in_flight: usize,
+    kept: usize,
     /// The next claim's id.
     next_id: u64,
 }
 
 impl Entries {
+    /// Takes `key`'s entry out of the map and the counts (the caller fixes `order`).
+    fn take(&mut self, key: &ReplayKey) -> Option<Entry> {
+        let entry = self.map.remove(key)?;
+        if entry.kept {
+            self.kept -= 1;
+        } else {
+            self.in_flight -= 1;
+        }
+        Some(entry)
+    }
+
     /// Drops every entry whose `validBefore` is at or before `now`.
     fn prune(&mut self, now: u64) {
         while let Some(&(at, key)) = self.order.first() {
@@ -101,15 +143,21 @@ impl Entries {
                 break;
             }
             self.order.pop_first();
-            self.expiry.remove(&key);
+            self.take(&key);
         }
     }
 }
 
 /// The record. Share it with `Arc`; every config snapshot uses the same one.
-#[derive(Default)]
 pub struct ReplaySet {
     entries: Mutex<Entries>,
+    in_flight_cap: usize,
+}
+
+impl Default for ReplaySet {
+    fn default() -> Self {
+        ReplaySet::new(MAX_IN_FLIGHT_CLAIMS)
+    }
 }
 
 impl fmt::Debug for ReplaySet {
@@ -119,15 +167,24 @@ impl fmt::Debug for ReplaySet {
 }
 
 impl ReplaySet {
+    /// An empty record allowing `in_flight_cap` claims in flight at once.
+    pub fn new(in_flight_cap: usize) -> ReplaySet {
+        ReplaySet {
+            entries: Mutex::default(),
+            in_flight_cap,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
         // A panic while held cannot leave the two maps out of step (each change is
         // complete before the next statement), so a poisoned lock is still usable.
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Records `key` until `valid_before`, if fewer than `capacity` entries are recorded. Call
-    /// before verify: of two requests with the same authorization, only the first gets a
-    /// claim. Expired entries are dropped first.
+    /// Records `key` in flight until `valid_before`, if fewer than the in-flight cap are in
+    /// flight and fewer than `capacity` are kept. Call before verify: of two requests with
+    /// the same authorization, only the first gets a claim. Expired entries are dropped
+    /// first.
     pub fn claim(
         self: &Arc<Self>,
         key: ReplayKey,
@@ -138,16 +195,24 @@ impl ReplaySet {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut entries = self.lock();
         entries.prune(now);
-        if entries.expiry.contains_key(&key) {
+        if entries.map.contains_key(&key) {
             return Err(ReplayRefusal::InUse);
         }
-        if entries.expiry.len() >= capacity {
+        if entries.in_flight >= self.in_flight_cap || entries.kept >= capacity {
             return Err(ReplayRefusal::Full);
         }
         let id = entries.next_id;
         entries.next_id += 1;
-        entries.expiry.insert(key, (valid_before, id));
+        entries.map.insert(
+            key,
+            Entry {
+                expiry: valid_before,
+                id,
+                kept: false,
+            },
+        );
         entries.order.insert((valid_before, key));
+        entries.in_flight += 1;
         drop(entries);
         Ok(Claim {
             set: self.clone(),
@@ -159,7 +224,17 @@ impl ReplaySet {
 
     /// Entries recorded, expired ones included until the next claim drops them.
     pub fn len(&self) -> usize {
-        self.lock().expiry.len()
+        self.lock().map.len()
+    }
+
+    /// Entries in flight (claimed, not kept).
+    pub fn in_flight(&self) -> usize {
+        self.lock().in_flight
+    }
+
+    /// Entries kept until they expire.
+    pub fn kept(&self) -> usize {
+        self.lock().kept
     }
 
     pub fn is_empty(&self) -> bool {
@@ -170,12 +245,26 @@ impl ReplaySet {
     /// the key since).
     fn remove(&self, key: &ReplayKey, id: u64) {
         let mut entries = self.lock();
-        if let Some(&(at, owner)) = entries.expiry.get(key)
-            && owner == id
+        if entries.map.get(key).is_some_and(|e| e.id == id)
+            && let Some(entry) = entries.take(key)
         {
-            entries.expiry.remove(key);
-            entries.order.remove(&(at, *key));
+            entries.order.remove(&(entry.expiry, *key));
         }
+    }
+
+    /// Moves `key` from in flight to kept if claim `id` recorded it (not if it expired
+    /// meanwhile). Never refused: a payment that may be charged always has room.
+    fn mark_kept(&self, key: &ReplayKey, id: u64) {
+        let mut entries = self.lock();
+        let Some(entry) = entries.map.get_mut(key) else {
+            return;
+        };
+        if entry.id != id || entry.kept {
+            return;
+        }
+        entry.kept = true;
+        entries.in_flight -= 1;
+        entries.kept += 1;
     }
 }
 
@@ -202,9 +291,13 @@ impl Claim {
     /// Keeps the entry until it expires, whatever happens to the claim. Call right before
     /// settle: from then on the authorization may be charged, even if the call is cut short.
     pub fn keep(&self) {
-        let _ = self
+        if self
             .state
-            .compare_exchange(ARMED, KEPT, Ordering::SeqCst, Ordering::SeqCst);
+            .compare_exchange(ARMED, KEPT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.set.mark_kept(&self.key, self.id);
+        }
     }
 
     /// Removes the entry now: nothing was charged, so the same authorization may be retried.
@@ -286,7 +379,7 @@ mod tests {
     /// use, and room comes back once an entry expires or is released.
     #[test]
     fn full_record_refuses_new_payments() {
-        let set = Arc::new(ReplaySet::default());
+        let set = Arc::new(ReplaySet::new(8));
         let mut held = Vec::new();
         for (n, expiry) in [(1, NOW + 10), (2, NOW + 60), (3, NOW + 60)] {
             let c = set.claim(key(n), expiry, at(NOW), 3).unwrap();
@@ -305,6 +398,7 @@ mod tests {
         assert_eq!(set.len(), 3);
         // Key 1 expires at NOW + 10: the next claim prunes it and fits.
         let c = set.claim(key(4), NOW + 60, at(NOW + 10), 3).unwrap();
+        c.keep();
         assert_eq!(set.len(), 3);
         assert_eq!(
             set.claim(key(5), NOW + 60, at(NOW + 10), 3).err(),
@@ -312,6 +406,56 @@ mod tests {
         );
         c.release();
         assert!(set.claim(key(5), NOW + 60, at(NOW + 10), 3).is_ok());
+    }
+
+    /// Regression caught (in-flight entries filling the record): a payer who never pays
+    /// (requests verified and then held open before settle, or never verified) filling the
+    /// record so that every real payment is refused. In-flight claims have their own cap and
+    /// do not count against the capacity; kept ones always have room, even past it, so the
+    /// record holds at most capacity plus the in-flight cap.
+    #[test]
+    fn in_flight_claims_have_their_own_cap() {
+        let set = Arc::new(ReplaySet::new(3));
+        let capacity = 2;
+        let held: Vec<_> = (1..=3)
+            .map(|n| set.claim(key(n), NOW + 60, at(NOW), capacity).unwrap())
+            .collect();
+        assert_eq!(set.in_flight(), 3);
+        assert_eq!(
+            set.claim(key(4), NOW + 60, at(NOW), capacity).err(),
+            Some(ReplayRefusal::Full),
+            "in-flight cap"
+        );
+        assert_eq!(
+            set.claim(key(1), NOW + 60, at(NOW), capacity).err(),
+            Some(ReplayRefusal::InUse)
+        );
+        // Each may be charged: all three are kept, one past the capacity.
+        for c in &held {
+            c.keep();
+        }
+        assert_eq!((set.in_flight(), set.kept(), set.len()), (0, 3, 3));
+        assert_eq!(
+            set.claim(key(4), NOW + 60, at(NOW), capacity).err(),
+            Some(ReplayRefusal::Full),
+            "kept capacity"
+        );
+        held[0].release();
+        assert_eq!(
+            set.claim(key(4), NOW + 60, at(NOW), capacity).err(),
+            Some(ReplayRefusal::Full),
+            "still two kept"
+        );
+        held[1].release();
+        let c = set.claim(key(4), NOW + 60, at(NOW), capacity).unwrap();
+        assert_eq!((set.in_flight(), set.kept()), (1, 1));
+        drop(c);
+        assert_eq!((set.in_flight(), set.kept()), (0, 1));
+        // Expired entries leave both counts.
+        let _armed = set.claim(key(5), NOW + 30, at(NOW), capacity).unwrap();
+        assert!(set.claim(key(6), NOW + 90, at(NOW + 60), capacity).is_ok());
+        assert_eq!((set.in_flight(), set.kept(), set.len()), (0, 0, 0));
+        assert_eq!(MAX_IN_FLIGHT_CLAIMS, 8192);
     }
 
     /// Regression caught: an entry living past its `validBefore` (the record fills with

@@ -2323,7 +2323,8 @@ The access log never holds a payment header, a payload, a signature, a token or 
   payloads cannot fill every permit with verify calls and leave a paid request unable to settle. A
   settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
-- The replay record holds at most 65,536 authorizations (a few MiB); see below.
+- The replay record holds at most `replay_capacity` charged authorizations plus 8,192 in flight
+  (about 16 MiB at the default); see below.
 - Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
 
 ### Replay record
@@ -2344,10 +2345,25 @@ accepts one EIP-3009 nonce twice).
   the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
   `settle_outcome_unknown` should check the chain before signing a new authorization, because the
   first one may have been paid.
-- At most 65,536 entries. When full, after dropping expired ones, new payments get a `402` with
-  `error` `too many payments in progress` (log `replay_full`) until entries expire: anvil refuses
-  rather than skip the check. Since every lasting entry is a verified payment that was, or may have
-  been, charged, filling it takes that many paid requests within one authorization window.
+- Two limits, and when either is reached, after dropping expired entries, new payments get a `402`
+  with `error` `too many payments in progress` (log `replay_full`): anvil refuses rather than skip
+  the check.
+  - Kept entries: at most `replay_capacity` (default 65,536). Each is a verified payment that was,
+    or may have been, charged, so filling it takes that many paid requests within one
+    authorization lifetime. Sustained, that is `replay_capacity / (max_authorization_seconds + 60)`
+    paid requests a second: about 546 a second at the defaults (65,536 over 120 seconds), but only
+    about 18 a second with `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
+    window to keep the same rate. A request that may be charged is always given room, so the kept
+    entries can pass the capacity by the in-flight cap.
+  - In-flight entries (being verified, or verified and waiting for the response to settle): at
+    most 8,192, counted apart, so they never take room from kept ones. These cost nothing to make:
+    anyone with a funded wallet can sign without limit, and a request held open (a slow upstream, a
+    slow HTTP/2 stream) holds its entry. Holding 8,192 at once refuses new payments until they end,
+    like the facilitator in-flight cap above. Over HTTP/1 the default `max_connections` (8000) binds
+    first.
+- Memory: about 250 to 280 bytes per entry (hash table and expiry index, measured), so about 16 MiB
+  with the default capacity and the in-flight cap full, and about 1.1 GiB at the largest
+  `replay_capacity`.
 
 ### Consequences of charging every bot
 
