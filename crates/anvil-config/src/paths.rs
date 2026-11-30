@@ -131,8 +131,9 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
     }
     // `conf.d` (a link to a directory elsewhere is followed) and each of its files that
     // is a link to a file elsewhere.
-    let confd = config_path.with_file_name("conf.d");
-    if std::fs::symlink_metadata(&confd).is_ok() {
+    if let Some(confd) = crate::confd::confd_dir(config_path)
+        && std::fs::symlink_metadata(&confd).is_ok()
+    {
         add("the conf.d directory".to_string(), Some(&confd));
     }
     if let Ok(files) = crate::confd::member_files(config_path) {

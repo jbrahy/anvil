@@ -93,15 +93,44 @@ fn trusted(_: &Path, _: &std::fs::Metadata, _: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// The `conf.d` directory beside `config_path`, or `None` when the config file's directory
+/// is one of the [broad directories](crate::paths::broad_dirs): a `conf.d` there is not
+/// anvil's (`/etc/conf.d` holds OpenRC's service settings), so `/etc/anvil.toml` never
+/// merges it. `conf.d` itself need not exist.
+pub fn confd_dir(config_path: &Path) -> Option<PathBuf> {
+    confd_dir_with(config_path, &crate::paths::broad_dirs())
+}
+
+/// [`confd_dir`] judged against `broad` (resolved paths) rather than the broad directories.
+pub fn confd_dir_with(config_path: &Path, broad: &[PathBuf]) -> Option<PathBuf> {
+    let parent = match config_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let resolved = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    (!broad.contains(&resolved)).then(|| config_path.with_file_name("conf.d"))
+}
+
 /// The main config file, then every `conf.d/*.toml` file beside it (dotfiles skipped),
-/// sorted by filename. Just `[config_path]` when there is no `conf.d` directory. Any error
+/// sorted by filename. Just `[config_path]` when there is no `conf.d` directory, or when
+/// the config file's directory is a broad one (see [`confd_dir`]). Any error
 /// other than nothing at all at `conf.d` is fatal: a link there that does not resolve, one
 /// that cannot be listed, an entry that cannot be read, more than [`MAX_CONFD_ENTRIES`]
 /// entries, and (unix) a directory that is not [trusted](trust_problem). Each member is
 /// checked when it is read (see [`read_member`]).
 pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
+    member_files_with(config_path, &crate::paths::broad_dirs())
+}
+
+/// [`member_files`] with `broad` as the broad directories (see [`confd_dir_with`]).
+pub fn member_files_with(
+    config_path: &Path,
+    broad: &[PathBuf],
+) -> Result<Vec<PathBuf>, Diagnostic> {
     let mut files = vec![config_path.to_path_buf()];
-    let dir = config_path.with_file_name("conf.d");
+    let Some(dir) = confd_dir_with(config_path, broad) else {
+        return Ok(files);
+    };
     let cannot = |e: std::io::Error| diag(&dir, format!("cannot read conf.d directory: {e}"));
     // Only nothing at all at `conf.d` is "no conf.d": a link there that does not resolve
     // (dangling, a loop, a target that cannot be reached) is fatal like any other error.
@@ -1129,5 +1158,23 @@ then = [{ deny = 404 }]
             let problem = trust_problem(mode, owner, 1000).expect("writable");
             assert!(problem.contains("writable"), "{problem}");
         }
+    }
+
+    /// Ruling R7: `conf.d` is looked for only beside a config file whose directory is not
+    /// a broad one, so `/etc/anvil.toml` never merges OpenRC's `/etc/conf.d`.
+    #[test]
+    fn conf_d_beside_a_config_in_a_broad_directory_is_not_read() {
+        let (dir, main, confd) = layout();
+        write(&confd, "10-a.toml", "[sites.a]\n");
+        let resolved = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(member_files_with(&main, &[]).unwrap().len(), 2);
+        assert_eq!(
+            member_files_with(&main, std::slice::from_ref(&resolved)).unwrap(),
+            vec![main.clone()]
+        );
+        assert_eq!(confd_dir_with(&main, std::slice::from_ref(&resolved)), None);
+        // With the real list: /etc is one, so /etc/anvil.toml has no conf.d.
+        assert_eq!(confd_dir(Path::new("/etc/anvil.toml")), None);
+        assert_eq!(confd_dir(&main), Some(confd));
     }
 }

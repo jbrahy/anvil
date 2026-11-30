@@ -27,6 +27,13 @@ config file passed to `anvil run`/`anvil validate`, every `*.toml` file in it is
 and merged in, sorted by filename. A file whose name starts with `.` (`.x.toml`, an
 editor's `.#x.toml`) is skipped. Nothing changes when there is no `conf.d` directory.
 
+`conf.d` is only looked for when the config file's directory is not one of the broad
+directories (`/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv`
+and `$HOME`, compared with links resolved). A `conf.d` there belongs to something else (on
+Alpine and Gentoo, `/etc/conf.d` holds OpenRC's service settings), so `/etc/anvil.toml`
+never merges it, and it is neither read nor granted to the sandbox. Keep a config that uses
+`conf.d` in a directory of its own, such as `/etc/anvil/anvil.toml`.
+
 **conf.d is for sites, not for the server.** A `conf.d` file may hold only:
 
 - `[sites.*]`, `[upstreams.*]`, `[maps.*]`, `[lists.*]` and `[handlers.static_files.*]`;
