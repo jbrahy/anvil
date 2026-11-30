@@ -387,7 +387,9 @@ link led to; if a burst of writes pruned that version before both were open, it 
 again, up to 10 times, so a renewal landing during a load does not make it fail. A store
 written by an older anvil has `certs/<dir> -> ../versions/<dir>/<n>`: it loads as it is, and the
 next renewal of that directory makes `current` and points `certs/<dir>` at it (the one time that
-entry is replaced). Anvil refuses
+entry is replaced). Once a directory has been migrated, going back to an anvil binary from
+before the `versions/<dir>/current` layout is not supported: keep a copy of the store from
+before the upgrade if a downgrade has to stay possible. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
 the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
 skipped with a warning on stderr and the rest load, except that the `default_cert` failing this

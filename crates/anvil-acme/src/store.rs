@@ -363,8 +363,11 @@ impl ManagedStore {
         })?;
         let certs = self.certs_dir();
         let link = certs.join(dir_name);
-        let vdir = self.root.join("versions").join(dir_name);
+        let versions = self.root.join("versions");
+        let vdir = versions.join(dir_name);
         create_private_dir(&vdir)?;
+        // The new `versions/<dir>` entry is durable before anything links to it.
+        fsync_dir(&versions)?;
 
         // The version served now, if any. A real directory is not ours, unless it is empty
         // (it holds nothing to lose).
