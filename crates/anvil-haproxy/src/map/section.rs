@@ -8,7 +8,7 @@ use crate::{HaproxyConfig, Section, SectionKind};
 const CONTINUED: &str = "at or after a continued line, which HAProxy may read differently; \
                          join the lines and rerun";
 const CONDITIONAL: &str = "inside a conditional block, which is not evaluated";
-const ENVIRONMENT: &str = "holds an environment variable reference, which is not expanded";
+pub(crate) const ENVIRONMENT: &str = "holds an environment variable reference, which is not expanded";
 const INCLUDED: &str = "follows an .include, so which section it belongs to is unknown";
 
 impl Section {

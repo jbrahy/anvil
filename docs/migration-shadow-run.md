@@ -50,8 +50,8 @@ commands below assume they are on your `PATH`.
   anvil import haproxy /etc/haproxy/haproxy.cfg --out conv
   ```
 
-  Map and list files named by an **absolute path** are not copied, and the rules using them
-  are left out. If your config has any, copy `haproxy.cfg` and those files into one
+  Map and list files named by an **absolute path** are not copied: a rule whose ACL uses one
+  is left out, and a `use_backend` looking one up answers 503. If your config has any, copy `haproxy.cfg` and those files into one
   directory, `$work/hapcopy`, change the paths in the copy to relative ones, and convert
   `hapcopy/haproxy.cfg`. The copy holds whatever secrets the original does.
 
@@ -60,7 +60,9 @@ commands below assume they are on your `PATH`.
 
 - [ ] **Read `conv/unsupported.txt` before anything else runs.** Start with every
       `SECURITY:` entry: something that blocks, limits, checks or routes clients is missing
-      or looser. Then every `APPROXIMATE:` entry: the line is emitted but behaves
+      or looser. An entry saying `answered 503` refuses traffic HAProxy serves; one saying
+  requests `go to later rules or the default backend` can send them to the wrong backend. Fix
+  both before any cutover. Then every `APPROXIMATE:` entry: the line is emitted but behaves
       differently. The meaning of each is in
       [Importing from HAProxy](running.md#importing-from-haproxy).
 - [ ] Read the notes at the top of `conv/anvil.toml`.

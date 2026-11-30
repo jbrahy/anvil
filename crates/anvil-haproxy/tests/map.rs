@@ -134,6 +134,13 @@ fn decide_with(
     p.evaluate("web", &facts, &NoCounters).outcome
 }
 
+fn proxy(site: &str) -> Outcome {
+    Outcome::Proxy {
+        site: site.to_string(),
+        upstream: site.to_string(),
+    }
+}
+
 fn is_503(o: Outcome) -> bool {
     matches!(o, Outcome::Respond { status, .. } if status == 503)
 }
@@ -749,18 +756,33 @@ fn an_acl_nothing_reads_is_noted() {
     assert!(r.notes.iter().any(|n| n.line == line), "{:?}", r.notes);
 }
 
+/// Regression: a rule whose backend cannot be translated is omitted, so the requests it
+/// matches reach later rules and the default backend (public traffic at an admin one).
 #[test]
 fn unmappable_backend_reference_is_reported() {
     let (text, r) = fixture("unsupported.cfg");
-    for needle in ["use_backend nowhere", "use_backend legacy"] {
-        let u = reported(&r, &text, needle);
-        assert!(u.reason.contains("fall through"), "{}", u.reason);
-    }
+    // An anonymous ACL cannot be compiled, so there is nothing to answer 503 to.
+    let u = reported(&r, &text, "use_backend nowhere");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(
+        u.reason.contains("go to later rules or the default backend"),
+        "{}",
+        u.reason
+    );
+    let u = reported(&r, &text, "use_backend legacy");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains("answered 503"), "{}", u.reason);
+    assert!(!u.reason.contains("later rules"), "{}", u.reason);
     reported(&r, &text, "backend legacy");
     reported(&r, &text, "server l ");
     assert!(!r.config.sites.contains_key("legacy"));
     assert!(!r.toml.contains("19009"), "{}", r.toml);
-    compiled(&r);
+    let p = compiled(&r);
+    let go = |path| decide(&p, "GET", "a.test", path, "192.0.2.1");
+    assert!(is_503(go("/old")), "{}", r.toml);
+    assert_eq!(go("/new"), proxy("app"));
+    // The ACL the 503 rule reads is in the output.
+    assert!(at(&r, line_of(&text, "acl is_old")).is_empty());
 
     // A default_backend that is not translated is reported and fails closed.
     let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:1\n default_backend gone\n";
@@ -773,6 +795,196 @@ fn unmappable_backend_reference_is_reported() {
         "/",
         "192.0.2.1"
     )));
+}
+
+/// A frontend routing to an admin backend by default, with a backend that cannot be
+/// translated (its only server has a weight).
+fn losing(rules: &str) -> String {
+    format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:1\n \
+         acl public hdr(host) -i public.test\n{rules}\n default_backend admin\n\
+         backend public\n server p 127.0.0.1:2 weight 10\n\
+         backend ok\n server o 127.0.0.1:3\n\
+         backend admin\n server a 127.0.0.1:4\n\
+         listen ruled\n bind 127.0.0.1:5\n http-request deny if {{ path /x }}\n \
+         server r 127.0.0.1:6\n"
+    )
+}
+
+/// The outcome of a `GET /` to `host` on the listener `web`.
+fn at_host(p: &Policy, host: &str) -> Outcome {
+    decide(p, "GET", host, "/", "192.0.2.1")
+}
+
+/// The line was turned into a 503, and says only that.
+fn answers_503(r: &MapResult, text: &str, needle: &str) {
+    let found = at(r, line_of(text, needle));
+    let lost: Vec<_> = found.iter().filter(|u| !u.is_approximate()).collect();
+    assert!(!lost.is_empty(), "{text}\n{:#?}", r.unsupported);
+    for u in lost {
+        assert!(u.is_security(), "{}", u.reason);
+        assert!(u.reason.contains("answered 503"), "{}", u.reason);
+    }
+    for u in found {
+        assert!(!u.reason.contains("fall through"), "{}", u.reason);
+        assert!(!u.reason.contains("later rules"), "{}", u.reason);
+    }
+}
+
+/// Regression: a `use_backend` whose condition compiles but whose target is lost is
+/// omitted, so its requests reach the default backend.
+#[test]
+fn a_use_backend_that_loses_its_target_answers_503() {
+    for rule in [
+        // No usable server, no such backend, and a listen section with its own rules.
+        " use_backend public if public",
+        " use_backend gone if public",
+        " use_backend ruled if public",
+        // Dynamic: not a map, an unreadable map, a lost default, and not the last rule.
+        " use_backend be_%[req.hdr(host)] if public",
+        " use_backend %[req.hdr(host),lower,map(missing.map)] if public",
+        " use_backend %[req.hdr(host),lower,map(hosts.map,public)] if public",
+        " use_backend %[req.hdr(host),lower,map(hosts.map)] if public\n use_backend ok if { x }",
+    ] {
+        let text = losing(rule);
+        let r = run(&text);
+        answers_503(&r, &text, rule.trim().lines().next().unwrap());
+        let p = compiled(&r);
+        assert!(is_503(at_host(&p, "public.test")), "{rule}: {}", r.toml);
+        assert_eq!(at_host(&p, "other.test"), proxy("admin"), "{rule}");
+    }
+    // Without a condition every request would have gone there.
+    for rule in [" use_backend public", " use_backend be_%[req.hdr(host)]"] {
+        let text = losing(rule);
+        let r = run(&text);
+        answers_503(&r, &text, rule.trim());
+        let p = compiled(&r);
+        assert!(is_503(at_host(&p, "other.test")), "{rule}: {}", r.toml);
+    }
+    // A later rule for the same requests does not take them over.
+    let text = losing(" use_backend public if public\n use_backend ok if public");
+    let r = run(&text);
+    assert!(is_503(at_host(&compiled(&r), "public.test")), "{}", r.toml);
+    // An earlier rule for the same requests still wins, and nothing is added.
+    let text = losing(" use_backend ok if public\n use_backend public if public");
+    let r = run(&text);
+    assert_eq!(at_host(&compiled(&r), "public.test"), proxy("ok"));
+    assert_eq!(rule_count(&r), 1, "{}", r.toml);
+    reported(&r, &text, "use_backend public");
+}
+
+/// Regression: the 503 of an approximate condition loses its APPROXIMATE entry.
+#[test]
+fn an_approximate_condition_on_a_503_is_still_reported() {
+    for (word, security) in [("if", false), ("unless", true)] {
+        let text = losing(&format!(" acl p path /p\n use_backend public {word} p"));
+        let r = run(&text);
+        answers_503(&r, &text, "use_backend public");
+        let how = approximate(&r, &text, "use_backend public");
+        assert!(how.reason.contains("percent-decoded"), "{}", how.reason);
+        assert_eq!(how.is_security(), security, "{}", how.reason);
+        compiled(&r);
+    }
+}
+
+/// Regression: a rule that cannot be reproduced does not say where its requests go.
+#[test]
+fn a_use_backend_with_an_unusable_condition_says_where_its_requests_go() {
+    for rule in [
+        " use_backend ok if { path /x }",
+        " use_backend public if { path /x }",
+        " .if defined(A)\n use_backend public if public\n .endif",
+        // The condition, or the number of words, depends on the environment.
+        " use_backend \"$BE\" if { path \"$P\" }",
+        " use_backend \"${BE[*]}\" if public",
+    ] {
+        let text = losing(rule);
+        let r = run(&text);
+        let needle = rule.lines().find(|l| l.contains("use_backend")).unwrap();
+        let u = reported(&r, &text, needle.trim());
+        assert!(u.is_security(), "{}", u.reason);
+        assert!(
+            u.reason.contains("go to later rules or the default backend"),
+            "{rule}: {}",
+            u.reason
+        );
+        assert!(!u.reason.contains("answered 503"), "{}", u.reason);
+        assert_eq!(rule_count(&r), 0, "{rule}: {}", r.toml);
+        compiled(&r);
+    }
+}
+
+/// Regression: a target holding an environment variable drops the rule although its
+/// condition is certain.
+#[test]
+fn an_environment_target_with_a_certain_condition_answers_503() {
+    for rule in [
+        " use_backend \"$BE\" if public",
+        " use_backend \"be_${BE}\" if public",
+    ] {
+        let text = losing(rule);
+        let r = run(&text);
+        answers_503(&r, &text, "use_backend");
+        let u = reported(&r, &text, "use_backend");
+        assert!(u.reason.contains("environment"), "{}", u.reason);
+        // The untrusted-line entry, which sends requests onward, is replaced.
+        let lost = at(&r, u.line).into_iter().filter(|u| !u.is_approximate());
+        assert_eq!(lost.count(), 1, "{:#?}", r.unsupported);
+        let p = compiled(&r);
+        assert!(is_503(at_host(&p, "public.test")), "{rule}: {}", r.toml);
+        assert_eq!(at_host(&p, "other.test"), proxy("admin"), "{rule}");
+        assert!(!r.toml.contains("BE}"), "{}", r.toml);
+    }
+}
+
+/// Regression: a map entry naming a backend that cannot be translated is left out, so
+/// its host reaches the default backend.
+#[test]
+fn a_map_entry_that_loses_its_backend_answers_503() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("m.map"),
+        "lost.test public\nfine.test ok\ngone.test nowhere\nruled.test ruled\n\
+         twice.test public\ntwice.test ok\nBig.test public\n",
+    )
+    .unwrap();
+    for condition in ["", " if get"] {
+        let text = losing(&format!(
+            " acl get method GET\n use_backend %[req.hdr(host),lower,map(m.map)]{condition}"
+        ));
+        let r = run_in(dir.path(), &text);
+        let p = compiled(&r);
+        for host in ["lost.test", "LOST.test:80", "gone.test", "ruled.test", "twice.test"] {
+            assert!(is_503(at_host(&p, host)), "{host}: {}", r.toml);
+        }
+        assert_eq!(at_host(&p, "fine.test"), proxy("ok"), "{}", r.toml);
+        assert_eq!(at_host(&p, "other.test"), proxy("admin"));
+        // The condition still bounds the 503.
+        let post = decide(&p, "POST", "lost.test", "/", "192.0.2.1");
+        if condition.is_empty() {
+            assert!(is_503(post), "{}", r.toml);
+        } else {
+            assert_eq!(post, proxy("admin"), "{}", r.toml);
+        }
+        let line = line_of(&text, "use_backend");
+        let entry = |n: usize| {
+            let wanted = format!("map file line {n} ");
+            let found: Vec<_> = at(&r, line)
+                .into_iter()
+                .filter(|u| u.reason.contains(&wanted))
+                .collect();
+            assert_eq!(found.len(), 1, "{n}: {:#?}", r.unsupported);
+            assert!(found[0].is_security(), "{}", found[0].reason);
+            found[0].reason.clone()
+        };
+        for n in [1, 3, 4, 5] {
+            assert!(entry(n).contains("answered 503"), "{}", entry(n));
+        }
+        assert!(entry(6).contains("repeats"), "{}", entry(6));
+        // A key anvil cannot hold leaves nothing to match.
+        assert!(entry(7).contains("default backend"), "{}", entry(7));
+        assert!(!r.copied_files[0].contents.contains("twice.test"));
+    }
 }
 
 #[test]

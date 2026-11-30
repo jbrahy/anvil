@@ -225,7 +225,7 @@ pub(crate) struct Conditions<'a, 'b> {
     pub report: &'b mut Report,
 }
 
-fn combine(key: &str, mut parts: Vec<Table>) -> Table {
+pub(crate) fn combine(key: &str, mut parts: Vec<Table>) -> Table {
     if parts.len() == 1 {
         parts.remove(0)
     } else {

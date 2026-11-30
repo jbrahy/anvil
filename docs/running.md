@@ -588,11 +588,21 @@ cutover.**
 
 `--dry-run` makes the same checks, prints the same report and writes nothing.
 
-**An entry in `unsupported.txt` means the new config behaves differently.** Two kinds:
+**An entry in `unsupported.txt` means the new config behaves differently.** Three kinds:
 
+- **Answered 503.** A `use_backend` whose condition is translated (or that has none) and whose
+  backend is not: the backend is missing or has nothing translated, it is a `listen` section
+  with its own rules, or a map lookup cannot be reproduced. The output holds a rule with the
+  same condition that answers 503, so those requests never reach another backend. The same goes
+  for a target holding an environment variable, and for each host of a map whose backend is
+  lost. The entry says `answered 503`. Fix the backend before cutover.
 - **Left out.** The rule or setting is not in the output. A rule that is left out does not deny,
-  redirect, limit or route anything, so its requests fall through to later rules and the default
-  backend. A condition with one untranslatable part drops the whole rule. anvil has no `allow`:
+  redirect, limit or route anything, so its requests go on to later rules and the default
+  backend. That includes a `use_backend` whose condition cannot be translated or whose line is
+  not trusted (a continued line, an `.if` block, an `.include`, an environment variable in the
+  condition), and a map entry whose key anvil cannot hold: **the traffic it matches can reach a
+  different backend than in HAProxy.** A condition with one untranslatable part drops the whole
+  rule. anvil has no `allow`:
   after an `http-request allow` (or `auth`, `return`, or an unknown action) that is left out, no
   later `http-request` rule of that section is translated, so a `deny` behind it is missing until
   you rewrite the pair.

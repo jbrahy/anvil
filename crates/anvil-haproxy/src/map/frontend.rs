@@ -1,9 +1,9 @@
 //! Frontends and the frontend side of `listen`: binds, rules and backend choice.
 
-use super::cond::{Condition, Conditions, State, acls};
+use super::cond::{Condition, Conditions, State, acls, combine};
 use super::files::{CopiedKind, data_lines, plain_host, unique};
-use super::rules::{Kind, RuleList};
-use super::section::{Line, Setting, setting};
+use super::rules::{Kind, RuleList, respond_503};
+use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
 use super::{Mapper, Proxy};
 use crate::SectionKind;
@@ -114,11 +114,15 @@ impl<'a> Mapper<'a> {
         let mut targets = BTreeSet::new();
         let switches: Vec<&Line> = lines.iter().filter(|l| l.name() == "use_backend").collect();
         for (i, line) in switches.iter().enumerate() {
-            if line.bad.is_some() {
-                continue;
-            }
             let target = line.arg(0);
             let condition_words = line.args().get(1..).unwrap_or_default();
+            // Only the target depends on the environment: `[*]` could add words.
+            let lost_target = line.bad == Some(ENVIRONMENT)
+                && !target.contains("[*]")
+                && !condition_words.iter().any(|w| w.contains('$'));
+            if line.bad.is_some() && !lost_target {
+                continue;
+            }
             let mut conditions = Conditions {
                 acls: &acls,
                 state: &front.state,
@@ -130,11 +134,17 @@ impl<'a> Mapper<'a> {
             let condition = match conditions.compile(condition_words) {
                 Ok(c) => c,
                 Err(why) => {
-                    self.report.reject_with(line, why, &read);
+                    // An untrusted line has its entry already.
+                    if !lost_target {
+                        self.report.reject_with(line, why, &read);
+                    }
                     continue;
                 }
             };
-            let outcome = if target.contains('%') {
+            let outcome = if lost_target {
+                self.report.retract(line.d.line);
+                Err(ENVIRONMENT.to_string())
+            } else if target.contains('%') {
                 self.dynamic(
                     target,
                     i + 1 == switches.len(),
@@ -161,7 +171,7 @@ impl<'a> Mapper<'a> {
             };
             match outcome {
                 Ok(()) => self.used(line, &condition),
-                Err(why) => self.report.reject_with(line, why, &read),
+                Err(why) => self.unavailable_switch(line, &why, &condition, &mut front.rules),
             }
         }
         let own = listen && self.sites.contains_key(proxy.name);
@@ -261,6 +271,28 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// A `use_backend` whose condition is known and whose backend is not: the requests
+    /// it matches are answered 503, never handed to a later rule or the default.
+    fn unavailable_switch(
+        &mut self,
+        line: &Line<'a>,
+        why: &str,
+        condition: &Condition,
+        rules: &mut RuleList,
+    ) {
+        let matcher = condition.matcher.clone();
+        let pushed = rules.push(line.d.line, matcher, respond_503(), Kind::Terminal);
+        let then = match pushed {
+            Ok(()) => "the requests it matches are answered 503".to_string(),
+            Err(by) => format!("line {by} already handles every request it matches"),
+        };
+        self.report.lost_backend(line, &format!("{why}; {then}"));
+        if pushed.is_ok() {
+            self.approximations(line, condition, true);
+        }
+        self.report.translated.extend(condition.used.iter().copied());
+    }
+
     /// Whether requests of the proxy `from` can be sent to the site of backend `name`.
     fn site_for(&self, name: &str, from: &str) -> Result<(), String> {
         if !self.sites.contains_key(name) {
@@ -318,31 +350,43 @@ impl<'a> Mapper<'a> {
         let (source, text) = self.files.read(file)?;
         let mut entries = BTreeMap::new();
         let mut order = Vec::new();
+        let mut keys = BTreeSet::new();
         let mut omitted = Vec::new();
+        // Hosts HAProxy sends to a backend the output lacks.
+        let mut lost = Vec::new();
         for (at, entry) in data_lines(&text) {
             let fields: Vec<&str> = entry.split_whitespace().collect();
-            let why = match fields.as_slice() {
-                [key, _] if !plain_host(key) || key.bytes().any(|b| b.is_ascii_uppercase()) => {
-                    "its key is not a lower-case host without a port"
+            let (why, then) = match fields.as_slice() {
+                [key, _] if !plain_host(key) || key.bytes().any(|b| b.is_ascii_uppercase()) => (
+                    "its key is not a lower-case host without a port",
+                    "; its host goes to the default backend",
+                ),
+                [key, _] if !keys.insert(key.to_string()) => {
+                    ("its key repeats an earlier one (the first is used)", "")
                 }
-                [key, _] if entries.contains_key(*key) => {
-                    "its key repeats an earlier one (the first is used)"
-                }
-                [_, value] if self.site_for(value, "").is_err() => {
-                    "its backend does not exist or is not translated"
+                [key, value] if self.site_for(value, "").is_err() => {
+                    lost.push(one("host", string(*key)));
+                    (
+                        "its backend does not exist or is not translated",
+                        "; requests for its host are answered 503",
+                    )
                 }
                 [key, value] => {
                     entries.insert(key.to_string(), value.to_string());
                     order.push(format!("{key} {value}"));
                     continue;
                 }
-                _ => "it is not a key and one backend name",
+                _ => (
+                    "it is not a key and one backend name",
+                    "; its host goes to the default backend",
+                ),
             };
-            omitted.push(format!("map file line {at} is left out: {why}"));
+            omitted.push((format!("map file line {at} is left out: {why}"), then));
         }
         if fallback.is_some() && !omitted.is_empty() {
-            for why in &omitted {
-                self.report.reject(line, why.clone());
+            for (why, _) in &omitted {
+                let then = "so every request the rule matches is answered 503";
+                self.report.lost_backend(line, &format!("{why}, {then}"));
             }
             return Err(
                 "entries of the map are untranslatable, and anvil would give them the map's \
@@ -350,22 +394,33 @@ impl<'a> Mapper<'a> {
                     .to_string(),
             );
         }
-        for why in omitted {
-            self.report.approximate(
-                line,
-                true,
-                &format!("{why}; its host goes to the default backend"),
-            );
+        let matcher = &condition.matcher;
+        if let Some(by) = rules.covered(matcher) {
+            self.unreachable(line, by);
+            return Ok(());
+        }
+        if !lost.is_empty() {
+            let mut hosts = combine("any", lost);
+            if !matcher.is_empty() {
+                hosts = combine("all", vec![matcher.clone(), hosts]);
+            }
+            // Refused only if an earlier rule has this very matcher, and so answers.
+            let _ = rules.push(line.d.line, hosts, respond_503(), Kind::Terminal);
+        }
+        for (why, then) in omitted {
+            let how = format!("{why}{then}");
+            if then.ends_with("503") {
+                self.report.lost_backend(line, &how);
+            } else {
+                self.report.approximate(line, true, &how);
+            }
         }
         targets.extend(entries.values().cloned());
         let name = self.files.add(source, CopiedKind::Map, &order);
         let from_map = table([("from_map", string(name))]);
         let site = one("site", Value::Table(from_map));
-        let matcher = &condition.matcher;
-        if let Err(by) = rules.push(line.d.line, matcher.clone(), site, Kind::FromMap) {
-            self.unreachable(line, by);
-            return Ok(());
-        }
+        // Not covered, as checked above.
+        let _ = rules.push(line.d.line, matcher.clone(), site, Kind::FromMap);
         self.approximations(line, condition, false);
         if let Some(f) = fallback {
             targets.insert(f.to_string());

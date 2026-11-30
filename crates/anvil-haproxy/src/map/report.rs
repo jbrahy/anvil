@@ -121,6 +121,22 @@ impl Report {
         }
     }
 
+    /// A `use_backend` line, or an entry of its map, whose backend is lost. `reason`
+    /// says what the output does with the requests instead.
+    pub fn lost_backend(&mut self, line: &Line, reason: &str) {
+        let reason = format!("SECURITY: {reason}");
+        let d = line.d;
+        if self.seen.insert((d.line, reason.clone())) {
+            let section = line.section.label();
+            self.push(section, false, &d.name, &d.args, d.line, reason);
+        }
+    }
+
+    /// Drop what was said of `line`, for a caller that now says something else.
+    pub fn retract(&mut self, line: usize) {
+        self.unsupported.retain(|u| u.line != line);
+    }
+
     pub fn reject(&mut self, line: &Line, reason: impl Into<String>) {
         self.reject_with(line, reason, &[]);
     }
@@ -158,11 +174,14 @@ impl Report {
             // `allow` blocks nothing; its reason says what leaving it out means.
             "http-request" if args.first().is_some_and(|a| a == "allow") => {}
             _ if harmless(directive, args) => {}
-            "http-request" | "use_backend" | "redirect" | "tcp-request" | "monitor" => reason
-                .push_str(
-                    "; it is not in the output, so requests it would deny, redirect, limit \
-                     or reroute fall through",
-                ),
+            "use_backend" => reason.push_str(
+                "; it is not in the output, so requests it matches go to later rules or the \
+                 default backend",
+            ),
+            "http-request" | "redirect" | "tcp-request" | "monitor" => reason.push_str(
+                "; it is not in the output, so requests it would deny, redirect, limit or \
+                 reroute fall through",
+            ),
             "http-response" => reason.push_str("; responses are not changed as it would"),
             _ => {}
         }

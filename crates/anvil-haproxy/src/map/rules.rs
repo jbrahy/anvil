@@ -40,6 +40,14 @@ pub(crate) enum Kind {
 }
 
 impl RuleList {
+    /// The line that already handles everything `matcher` matches.
+    pub fn covered(&self, matcher: &Table) -> Option<usize> {
+        self.terminal
+            .iter()
+            .find(|(_, t)| t.is_empty() || t == matcher)
+            .map(|(by, _)| *by)
+    }
+
     /// Add the rule, or say which line already handles everything it matches. The same
     /// test `anvil validate` applies.
     pub fn push(
@@ -49,12 +57,8 @@ impl RuleList {
         action: Table,
         kind: Kind,
     ) -> Result<(), usize> {
-        if let Some((by, _)) = self
-            .terminal
-            .iter()
-            .find(|(_, t)| t.is_empty() || *t == matcher)
-        {
-            return Err(*by);
+        if let Some(by) = self.covered(&matcher) {
+            return Err(by);
         }
         if kind == Kind::State {
             self.terminal.retain(|(_, t)| !reads_state(t));
@@ -72,15 +76,14 @@ impl RuleList {
 
     /// The final answer where HAProxy would answer 503 and anvil 404.
     pub fn unavailable(&mut self) {
-        let respond = table([("status", int(503))]);
         // Already handled when every request has an end.
-        let _ = self.push(
-            0,
-            Table::new(),
-            one("respond", Value::Table(respond)),
-            Kind::Terminal,
-        );
+        let _ = self.push(0, Table::new(), respond_503(), Kind::Terminal);
     }
+}
+
+/// The action that fails closed where HAProxy's answer cannot be given.
+pub(crate) fn respond_503() -> Table {
+    one("respond", Value::Table(table([("status", int(503))])))
 }
 
 /// A translated action, before it joins the rules.
