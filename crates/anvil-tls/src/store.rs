@@ -13,7 +13,9 @@ const FULLCHAIN: &str = "fullchain.pem";
 const PRIVKEY: &str = "privkey.pem";
 
 /// One certificate directory that could not be loaded. `kept`: the certificate loaded from
-/// it before (by `CertStore::load_keeping`) stays in the store in its place.
+/// it before (by `CertStore::load_keeping`) stays in the store in its place. `stray`: the
+/// entry is not a certificate directory at all (a file such as a README, or a name that
+/// starts with a dot such as `.DS_Store`), worth a warning rather than an error.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "certificate directory {}: {reason}{}",
@@ -24,6 +26,7 @@ pub struct LoadError {
     pub dir: PathBuf,
     pub reason: String,
     pub kept: bool,
+    pub stray: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,9 +72,11 @@ impl CertStore {
     /// from `previous` (the store loaded before, same name, same certificate), reported with
     /// `kept` set, so its names do not fall to the default certificate while it is broken
     /// (a certbot rotation half done, a key left group-readable). A directory with no
-    /// previous entry is skipped as in `load`. A directory that is gone is dropped: only one
-    /// still there and failing is kept. The `default` failing stays fatal, as in `load`:
-    /// the caller keeps everything it serves (a failed reload), which drops nothing.
+    /// previous entry is skipped as in `load`. A directory that is gone, or that holds
+    /// neither `privkey.pem` nor `fullchain.pem` (a link counts as there, even one that
+    /// leads nowhere), is dropped: removing a directory or both files is how a certificate
+    /// stops being served. The `default` failing stays fatal, as in `load`: the caller
+    /// keeps everything it serves (a failed reload), which drops nothing.
     pub fn load_keeping(
         dir: &Path,
         default: Option<&str>,
@@ -85,58 +90,7 @@ impl CertStore {
         for item in std::fs::read_dir(dir).map_err(read)? {
             dirs.push(item.map_err(read)?.path());
         }
-        // A listing taken while a directory's link is renamed over may miss that name on
-        // some filesystems; a previous name still there is loaded all the same.
-        for e in previous {
-            let path = dir.join(&e.name);
-            if !dirs.contains(&path) && std::fs::symlink_metadata(&path).is_ok() {
-                dirs.push(path);
-            }
-        }
-        dirs.sort();
-
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        let mut default_failure = None;
-        for path in dirs {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let loaded = load_dir(&path, &name, &mut |_| {});
-            match loaded {
-                Ok(e) => entries.push(Arc::new(e)),
-                Err(reason) => {
-                    if default == Some(name.as_str()) {
-                        default_failure = Some(reason);
-                        continue;
-                    }
-                    let kept = previous.iter().find(|e| e.name == name);
-                    if let Some(e) = kept {
-                        entries.push(e.clone());
-                    }
-                    errors.push(LoadError {
-                        dir: path,
-                        reason,
-                        kept: kept.is_some(),
-                    });
-                }
-            }
-        }
-        let default = match default {
-            None => None,
-            Some(name) => match entries.iter().find(|e| e.name == name) {
-                Some(e) if default_failure.is_none() => Some(e.clone()),
-                _ => {
-                    return Err(StoreError::Default {
-                        name: name.to_string(),
-                        reason: default_failure
-                            .unwrap_or_else(|| "no such certificate directory".to_string()),
-                    });
-                }
-            },
-        };
-        Ok((CertStore { entries, default }, errors))
+        load_listed(dir, dirs, default, previous)
     }
 
     pub fn entries(&self) -> &[Arc<CertEntry>] {
@@ -146,6 +100,81 @@ impl CertStore {
     pub fn default_entry(&self) -> Option<&Arc<CertEntry>> {
         self.default.as_ref()
     }
+}
+
+/// `CertStore::load_keeping` with the listing of `dir` taken: `dirs`.
+fn load_listed(
+    dir: &Path,
+    mut dirs: Vec<PathBuf>,
+    default: Option<&str>,
+    previous: &[Arc<CertEntry>],
+) -> Result<(CertStore, Vec<LoadError>), StoreError> {
+    // A listing taken while a directory's link is renamed over may miss that name on
+    // some filesystems; a previous name still there is loaded all the same.
+    for e in previous {
+        let path = dir.join(&e.name);
+        if !dirs.contains(&path) && std::fs::symlink_metadata(&path).is_ok() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    let mut default_failure = None;
+    for path in dirs {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let loaded = load_dir(&path, &name, &mut |_| {});
+        match loaded {
+            Ok(e) => entries.push(Arc::new(e)),
+            Err(reason) => {
+                if default == Some(name.as_str()) {
+                    default_failure = Some(reason);
+                    continue;
+                }
+                let kept = previous
+                    .iter()
+                    .find(|e| e.name == name)
+                    .filter(|_| holds_a_pair_file(&path));
+                if let Some(e) = kept {
+                    entries.push(e.clone());
+                }
+                let stray =
+                    name.starts_with('.') || std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
+                errors.push(LoadError {
+                    dir: path,
+                    reason,
+                    kept: kept.is_some(),
+                    stray,
+                });
+            }
+        }
+    }
+    let default = match default {
+        None => None,
+        Some(name) => match entries.iter().find(|e| e.name == name) {
+            Some(e) if default_failure.is_none() => Some(e.clone()),
+            _ => {
+                return Err(StoreError::Default {
+                    name: name.to_string(),
+                    reason: default_failure
+                        .unwrap_or_else(|| "no such certificate directory".to_string()),
+                });
+            }
+        },
+    };
+    Ok((CertStore { entries, default }, errors))
+}
+
+/// Whether the directory at `path` still has a `privkey.pem` or a `fullchain.pem` entry
+/// (not followed: a link that leads nowhere counts).
+fn holds_a_pair_file(path: &Path) -> bool {
+    [PRIVKEY, FULLCHAIN]
+        .iter()
+        .any(|f| std::fs::symlink_metadata(path.join(f)).is_ok())
 }
 
 /// How many times `load_dir` resolves a directory whose files vanished while it opened them.
@@ -345,5 +374,32 @@ mod tests {
         let err = load_dir(&t.path().join("a"), "a", &mut |_| attempts += 1).unwrap_err();
         assert!(err.starts_with("privkey.pem: "), "{err}");
         assert_eq!(attempts, ATTEMPTS, "bounded");
+    }
+
+    /// Regression caught: a reload whose listing of the certificate directory missed a
+    /// name (an entry renamed over during the listing, as btrfs and overlayfs can) drops
+    /// that certificate for the reload. A name loaded before and still there is loaded
+    /// again from disk; one that is really gone is not.
+    #[test]
+    fn a_name_the_listing_missed_is_loaded_again() {
+        let t = tempfile::tempdir().unwrap();
+        write_pair(&t.path().join("a"), "a.example");
+        write_pair(&t.path().join("b"), "b.example");
+        let (first, errs) = CertStore::load(t.path(), None).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let listing = || vec![t.path().join("a")];
+
+        let new_b = write_pair(&t.path().join("b"), "b.example");
+        let (store, errs) = load_listed(t.path(), listing(), None, first.entries()).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let names: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(store.entries()[1].key.cert[0].as_ref(), new_b.as_slice());
+
+        std::fs::remove_dir_all(t.path().join("b")).unwrap();
+        let (store, errs) = load_listed(t.path(), listing(), None, first.entries()).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let names: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a"]);
     }
 }

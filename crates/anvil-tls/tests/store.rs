@@ -512,3 +512,91 @@ fn load_keeping_keeps_the_previous_entry_of_a_failing_dir() {
     assert_eq!(errs.len(), 1, "only c: {errs:?}");
     assert_eq!(entry(&store, "b").key.cert[0], new_b);
 }
+
+/// The directory names of a load, with whether each failure kept its previous entry.
+fn outcome(store: &CertStore, errs: &[anvil_tls::LoadError]) -> (Vec<String>, Vec<(String, bool)>) {
+    let dirs = store.entries().iter().map(|e| e.name.clone()).collect();
+    let errs = errs
+        .iter()
+        .map(|e| {
+            (
+                e.dir.file_name().unwrap().to_string_lossy().into_owned(),
+                e.kept,
+            )
+        })
+        .collect();
+    (dirs, errs)
+}
+
+/// R9. Regression caught: deleting a directory's key and chain (to stop serving a leaked
+/// key) keeps the old key served on every reload, forever, while a restart drops it. A
+/// directory where neither file is there any more is dropped like a removed directory
+/// (and reported); one where only one of them is missing, or a link to one leads nowhere
+/// (a certbot rotation half done), keeps its certificate.
+#[cfg(unix)]
+#[test]
+fn a_directory_with_neither_file_is_dropped_on_reload() {
+    let t = tempfile::tempdir().unwrap();
+    for d in ["both", "nokey", "nochain", "dangling"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    for f in ["fullchain.pem", "privkey.pem"] {
+        std::fs::remove_file(t.path().join("both").join(f)).unwrap();
+    }
+    std::fs::remove_file(t.path().join("nokey/privkey.pem")).unwrap();
+    std::fs::remove_file(t.path().join("nochain/fullchain.pem")).unwrap();
+    let dangling = t.path().join("dangling");
+    std::fs::remove_file(dangling.join("fullchain.pem")).unwrap();
+    std::fs::remove_file(dangling.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink("../../archive/privkey9.pem", dangling.join("privkey.pem")).unwrap();
+
+    let (store, errs) = CertStore::load_keeping(t.path(), None, &previous).unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["dangling", "nochain", "nokey"]);
+    assert_eq!(
+        errs,
+        [
+            ("both".to_string(), false),
+            ("dangling".to_string(), true),
+            ("nochain".to_string(), true),
+            ("nokey".to_string(), true),
+        ]
+    );
+}
+
+/// Regression caught: a stray file in the certificate directory (`.DS_Store`, a README)
+/// reported like a broken certificate, which a reload logs at error level every time.
+/// An entry that is not a directory, or whose name starts with a dot, is marked stray (a
+/// warning); a directory that holds no certificate is not.
+#[test]
+fn a_stray_entry_is_marked_stray() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    std::fs::write(t.path().join(".DS_Store"), "x").unwrap();
+    std::fs::write(t.path().join("README"), "x").unwrap();
+    std::fs::create_dir(t.path().join(".git")).unwrap();
+    std::fs::create_dir(t.path().join("empty")).unwrap();
+    let (_, errs) = CertStore::load(t.path(), None).unwrap();
+    let stray: Vec<(String, bool)> = errs
+        .iter()
+        .map(|e| {
+            (
+                e.dir.file_name().unwrap().to_string_lossy().into_owned(),
+                e.stray,
+            )
+        })
+        .collect();
+    assert_eq!(
+        stray,
+        [
+            (".DS_Store".to_string(), true),
+            (".git".to_string(), true),
+            ("README".to_string(), true),
+            ("empty".to_string(), false),
+        ]
+    );
+}

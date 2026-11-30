@@ -255,12 +255,22 @@ pub(crate) fn load_certs(
 }
 
 /// Logs each certificate directory a reload could not load, at error level, and returns
-/// the same as diagnostic lines. The reason is a file name and an I/O or parse error, never
-/// key material.
+/// the same as diagnostic lines (`error: ...`). A stray entry (a file such as a README, or
+/// a name starting with a dot) is not a broken certificate: it is logged at warn level and
+/// returned as `warning: ...`, as startup reports it. The reason is a file name and an I/O
+/// or parse error, never key material.
 pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) -> Vec<String> {
     errors
         .iter()
         .map(|e| {
+            if e.stray && !e.kept {
+                tracing::warn!(
+                    dir = %e.dir.display(),
+                    reason = %e.reason,
+                    "not a certificate directory; skipped"
+                );
+                return format!("warning: {e}");
+            }
             if e.kept {
                 tracing::error!(
                     dir = %e.dir.display(),
@@ -1080,8 +1090,8 @@ impl ReloadHandle {
     /// The ACME scheduler wrote certificate directory `dir`: reload the live certificates.
     /// When the store does not load, or `dir` itself does not, the running certificates
     /// stay and the reason goes to stderr. Another directory that fails keeps the
-    /// certificate loaded from it before (logged at error level). Blocks (call it off the async workers); runs
-    /// under the reload lock.
+    /// certificate loaded from it before (logged at error level). Blocks (call it off the
+    /// async workers); runs under the reload lock.
     #[doc(hidden)]
     pub fn certs_written(&self, dir: &str) {
         self.swap_certs(Some(dir));
@@ -1162,10 +1172,11 @@ impl ReloadHandle {
     /// nothing failed is it all committed: the new snapshot, the new listeners accepting
     /// and the removed ones closed (their connections finish on their own). Returns once
     /// the removed listening sockets are closed. A certificate directory other than the
-    /// default that fails to load keeps the certificate loaded from it before (a new one is
-    /// left out); each is logged at error level and listed in the outcome. Refused once a drain began. Runs in its own task: a caller
-    /// that goes away (an admin client that disconnects) does not stop it part way. One
-    /// reload at a time.
+    /// default that fails to load keeps the certificate loaded from it before (a new one,
+    /// or one holding neither key nor chain, is left out); each is logged at error level
+    /// and listed in the outcome. Refused once a drain began. Runs in its own task: a
+    /// caller that goes away (an admin client that disconnects) does not stop it part way.
+    /// One reload at a time.
     pub async fn reload(&self) -> Result<ReloadOutcome, Vec<String>> {
         let me = self.clone();
         tokio::spawn(async move { me.reload_now().await })
