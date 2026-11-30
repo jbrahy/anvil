@@ -2147,20 +2147,36 @@ then = [{ handler = "docs" }]
   and what it collides with. A `root` that
   does not exist or cannot be resolved is refused too. The root is resolved once, at load,
   and the check, the sandbox and the handler all use that one resolved path.
-- The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
-  that resolves outside `root` (through a symbolic link, say) is 404, never the `fallback`. A directory without
-  a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.
+- Symbolic links inside `root` are never followed. The request path (percent-decoded
+  once) is opened beneath `root` one segment at a time, each segment relative to the
+  directory opened before it, and a segment that is a link is a 404, never the
+  `fallback`, even when the link leads to a file inside `root`. This is unlike nginx's
+  default, and matches nginx `disable_symlinks on`. Because what is checked is the handle
+  that is read, a file swapped for a link while a request is answered cannot be read
+  through either. Deploy by copying files into the tree, not by linking them.
+- `root` itself may be a link (a release `current -> releases/7` link, say): it is
+  resolved when the config is loaded, and the handler holds that directory open. After
+  pointing the link at another release, run `anvil reload`; until then the old release is
+  served. Where the [sandbox](#sandbox) applies Landlock, the new release must be inside
+  what was granted at startup (name the releases directory in `extra_read`), or the reload
+  is refused and it takes a restart.
+- Only a regular file or a directory is answered. A FIFO, socket or device in `root` is a
+  404 that never falls back, and opening one never waits (a FIFO cannot hold a worker). A
+  path that goes on beneath a regular file (`/a.txt/b`) is a 404 that never falls back.
+- A directory without a trailing `/` redirects (301) to add one; with one, its own
+  `index.html` is served (opened the same way, so an `index.html` that is a link is a 404).
+  A path that names nothing is answered by `fallback` when one is set, and the `fallback`
+  file is opened the same way; a `fallback` that is missing, a directory or a link is a 404.
 - Hidden and backup files are never served: a request path with a segment that starts
   with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
   `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
   case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
-  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too, and again on the path the
-  request resolves to beneath `root`, so a symbolic link with an ordinary name that leads
-  to a hidden file or directory (`g -> .git`, then `/g/config`) is a 404 as well, never
-  the `fallback`. Letter case is folded the way a case-insensitive filesystem (APFS, NTFS)
-  folds it, so `/config.php.%C5%BFwp` (a long s, U+017F) is `config.php.swp` and refused.
-  A `fallback` with such a name is refused at load.
-- A file larger than 1 MiB is a 500, never read whole.
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
+  way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
+  long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
+  refused at load.
+- A file larger than 1 MiB is a 500, never read whole. The limit holds on the bytes read
+  too, so a file that grows while it is read is a 500 as well.
 - `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
   entry is needed.
 

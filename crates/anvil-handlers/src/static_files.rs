@@ -2,30 +2,38 @@
 //!
 //! The request path (already percent-decoded once, with every `.`/`..` segment, encoded
 //! or literal slash and backslash, and control character refused before this handler is
-//! reached — see `anvil_policy::path::NormalizedPath`) is joined onto `root` and the
-//! result is canonicalized; anything that does not canonicalize to somewhere beneath the
-//! canonical `root` is refused, so a symlink inside `root` that leads outside it cannot be
-//! read through. A path without a trailing `/` that names a directory redirects to add
-//! one (matching every web server's own default); a path with a trailing `/` that names a
-//! directory serves that directory's own `index.html`. A path that resolves to nothing
-//! falls back to the configured `fallback` name (itself resolved the same way, without a
-//! second fallback or redirect) when one is set.
+//! reached, see `anvil_policy::path::NormalizedPath`) is opened beneath `root` one segment
+//! at a time, each relative to the directory opened before it, starting from a handle on
+//! the root taken when the handler is built. No symbolic link below the root is ever
+//! followed (every segment is opened with `O_NOFOLLOW`), so what is checked is what is
+//! read: there is no window between a check and an open for a swapped-in link to use.
+//! The root itself was resolved when the config was loaded, so a root that is a link (a
+//! release `current` link) is followed once, then, and not again until a reload.
 //!
-//! A path with a [hidden or backup](is_hidden) segment is a 404 before any of that, with no
-//! fallback: a dotfile or dot directory (`.env`, `.git/config`), except a segment that is
-//! exactly `.well-known`; an editor or backup copy (a segment ending in `~`, `.swp`, `.bak`
-//! or `.orig`). The check runs on the decoded path, so `/%2eenv` is `/.env` here, and again
-//! on the path a request resolves to beneath the root, so a symlink with an ordinary name
-//! cannot lead to a hidden file. Such a path, and one that resolves outside the root, is
-//! refused the same way: a 404 that never falls back.
+//! A path without a trailing `/` that names a directory redirects to add one (matching
+//! every web server's own default); a path with a trailing `/` that names a directory
+//! serves that directory's own `index.html`. A path that names nothing falls back to the
+//! configured `fallback` name (opened the same way, without a second fallback or
+//! redirect) when one is set. Only a regular file is served, and only up to
+//! [`MAX_FILE_LEN`] bytes, counted as they are read.
+//!
+//! A path is refused, a 404 that never falls back, when any segment is [hidden or a
+//! backup](is_hidden) (a dotfile or dot directory such as `.env` or `.git/config`, except
+//! a segment that is exactly `.well-known`; an editor or backup copy, ending in `~`,
+//! `.swp`, `.bak` or `.orig`); and when opening it meets a link, a FIFO, a socket, a
+//! device, or a file where a directory was expected. The checks run on the decoded path,
+//! so `/%2eenv` is `/.env` here.
 
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::StaticFiles;
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE, LOCATION};
 use http::{HeaderValue, Method, StatusCode};
-use std::fs::Metadata;
-use std::path::{Path, PathBuf};
+use rustix::fs::{Mode, OFlags};
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::Arc;
 
 /// The largest file served; matches the handler response cap (`MAX_RESPONSE_BODY`), so a
 /// larger file is refused here with a clear reason instead of read in full and then
@@ -33,10 +41,10 @@ use std::path::{Path, PathBuf};
 const MAX_FILE_LEN: u64 = crate::MAX_RESPONSE_BODY as u64;
 
 /// A validated `[handlers.static_files.<name>]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct StaticFilesConfig {
-    /// Resolved once at build time, so every request compares against the real directory.
-    root: PathBuf,
+    /// The root directory, opened once at build time; every request is opened beneath it.
+    root_fd: Arc<OwnedFd>,
     fallback: Option<String>,
 }
 
@@ -50,6 +58,12 @@ impl StaticFilesConfig {
                 s.root
             ));
         }
+        let root_fd = rustix::fs::open(
+            &root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("[handlers.static_files.{name}] root {:?}: {e}", s.root))?;
         if let Some(fb) = &s.fallback
             && (fb.is_empty() || fb.starts_with('/') || fb.contains('\0'))
         {
@@ -66,7 +80,7 @@ impl StaticFilesConfig {
             ));
         }
         Ok(StaticFilesConfig {
-            root,
+            root_fd: Arc::new(root_fd),
             fallback: s.fallback.clone(),
         })
     }
@@ -90,11 +104,16 @@ impl Handler for StaticFilesHandler {
 
 /// What resolving a request path found.
 enum Resolved {
-    File(PathBuf, Bytes),
+    File {
+        content_type: &'static str,
+        body: Bytes,
+    },
     /// A directory, reached without a trailing `/`: redirect to this path with one added.
     Redirect(String),
     NotFound,
     TooBig,
+    /// The blocking resolver did not finish (it panicked): a server error.
+    Failed,
 }
 
 impl StaticFilesHandler {
@@ -106,16 +125,15 @@ impl StaticFilesHandler {
             return r;
         }
         match self.resolve(request.path()).await {
-            Resolved::File(path, body) => {
+            Resolved::File { content_type, body } => {
                 let body = if *request.method() == Method::HEAD {
                     Bytes::new()
                 } else {
                     body
                 };
                 let mut r = http::Response::new(body);
-                if let Ok(ct) = HeaderValue::from_str(content_type(&path)) {
-                    r.headers_mut().insert(CONTENT_TYPE, ct);
-                }
+                r.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
                 r
             }
             Resolved::Redirect(location) => {
@@ -126,113 +144,151 @@ impl StaticFilesHandler {
                 r
             }
             Resolved::NotFound => status(StatusCode::NOT_FOUND),
-            Resolved::TooBig => status(StatusCode::INTERNAL_SERVER_ERROR),
+            Resolved::TooBig | Resolved::Failed => status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
 
-    /// `path` (decoded, no `.`/`..` segment, always starting with `/`) resolved under the
-    /// root; a miss falls back to `fallback`, when set, resolved the same way and only
-    /// once (a fallback that is itself a directory or missing is a plain 404, never a
-    /// second fallback or redirect). A path that is [refused](Canon::Refused) is a 404
-    /// and never falls back.
+    /// [`resolve_beneath`] on the blocking pool: opening and reading a file are blocking
+    /// calls.
     async fn resolve(&self, path: &str) -> Resolved {
-        if has_hidden_segment(path) {
-            return Resolved::NotFound;
-        }
-        let rel = path.trim_start_matches('/');
-        match self.canonical(rel).await {
-            Canon::Refused => return Resolved::NotFound,
-            Canon::Found(real)
-                if !path.ends_with('/')
-                    && tokio::fs::metadata(&real).await.is_ok_and(|m| m.is_dir()) =>
-            {
-                return Resolved::Redirect(format!("{path}/"));
-            }
-            Canon::Found(_) | Canon::Missing => {}
-        }
-        if let Some(found) = self.read(rel).await {
-            return found;
-        }
-        match &self.config.fallback {
-            Some(fb) => self.read(fb).await.unwrap_or(Resolved::NotFound),
-            None => Resolved::NotFound,
-        }
-    }
-
-    /// `rel` joined onto the root and read, when it canonicalizes to a file beneath the
-    /// root; a directory reads that directory's own `index.html` the same way. `None` for
-    /// anything that does not exist (including a directory with no `index.html`), so the
-    /// caller can try the fallback; a refused path is a 404 here, so it never does.
-    async fn read(&self, rel: &str) -> Option<Resolved> {
-        let real = match self.canonical(rel).await {
-            Canon::Found(real) => real,
-            Canon::Refused => return Some(Resolved::NotFound),
-            Canon::Missing => return None,
-        };
-        let meta = tokio::fs::metadata(&real).await.ok()?;
-        if meta.is_dir() {
-            let index = format!("{}/index.html", rel.trim_end_matches('/'));
-            return self.read_file(index.trim_start_matches('/')).await;
-        }
-        self.read_file_at(real, meta).await
-    }
-
-    /// `rel` joined onto the root and read, when it canonicalizes to a file beneath the
-    /// root; `None` for a directory or anything that does not exist, a 404 when refused.
-    async fn read_file(&self, rel: &str) -> Option<Resolved> {
-        let real = match self.canonical(rel).await {
-            Canon::Found(real) => real,
-            Canon::Refused => return Some(Resolved::NotFound),
-            Canon::Missing => return None,
-        };
-        let meta = tokio::fs::metadata(&real).await.ok()?;
-        self.read_file_at(real, meta).await
-    }
-
-    async fn read_file_at(&self, real: PathBuf, meta: Metadata) -> Option<Resolved> {
-        if !meta.is_file() {
-            return None;
-        }
-        if meta.len() > MAX_FILE_LEN {
-            return Some(Resolved::TooBig);
-        }
-        let bytes = tokio::fs::read(&real).await.ok()?;
-        Some(Resolved::File(real, Bytes::from(bytes)))
-    }
-
-    /// `rel` joined onto the root and canonicalized: [`Canon::Found`] when the real path is
-    /// beneath the canonical root and none of its segments beneath the root is hidden;
-    /// [`Canon::Refused`] when it leads outside the root (a symlink) or to a hidden name
-    /// (a link `g -> .git`, or a name a case-insensitive filesystem folds to one);
-    /// [`Canon::Missing`] when nothing is there.
-    async fn canonical(&self, rel: &str) -> Canon {
-        let candidate = self.config.root.join(rel);
-        let Ok(real) = tokio::fs::canonicalize(&candidate).await else {
-            return Canon::Missing;
-        };
-        let Ok(beneath) = real.strip_prefix(&self.config.root) else {
-            return Canon::Refused;
-        };
-        let hidden = beneath
-            .components()
-            .any(|c| is_hidden(&c.as_os_str().to_string_lossy()));
-        if hidden {
-            Canon::Refused
-        } else {
-            Canon::Found(real)
-        }
+        let root = Arc::clone(&self.config.root_fd);
+        let fallback = self.config.fallback.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || resolve_beneath(&root, fallback.as_deref(), &path))
+            .await
+            .unwrap_or(Resolved::Failed)
     }
 }
 
-/// What canonicalizing a request path under the root found.
-enum Canon {
-    /// A real path beneath the root, with no hidden segment beneath it.
-    Found(PathBuf),
-    /// Something that must not be served: outside the root, or hidden. A 404 with no
+/// `path` (decoded, no `.`/`..` segment, always starting with `/`) opened beneath `root`;
+/// a miss falls back to `fallback`, when set, opened the same way and only once (a
+/// fallback that is a directory or missing is a plain 404, never a second fallback or
+/// redirect). A path that is [refused](Opened::Refused) is a 404 and never falls back.
+fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolved {
+    if has_hidden_segment(path) {
+        return Resolved::NotFound;
+    }
+    let rel = path.trim_start_matches('/');
+    match open_beneath(root, rel) {
+        Opened::Refused => Resolved::NotFound,
+        Opened::File(file, len) => serve(file, len, rel),
+        Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect(format!("{path}/")),
+        Opened::Dir(dir) => match open_beneath(&dir, "index.html") {
+            Opened::File(file, len) => serve(file, len, "index.html"),
+            Opened::Refused => Resolved::NotFound,
+            Opened::Dir(_) | Opened::Missing => fall_back(root, fallback),
+        },
+        Opened::Missing => fall_back(root, fallback),
+    }
+}
+
+/// The fallback file, when one is set and it opens beneath `root` as a regular file; a
+/// 404 otherwise.
+fn fall_back(root: &OwnedFd, fallback: Option<&str>) -> Resolved {
+    match fallback {
+        Some(fb) => match open_beneath(root, fb) {
+            Opened::File(file, len) => serve(file, len, fb),
+            Opened::Dir(_) | Opened::Refused | Opened::Missing => Resolved::NotFound,
+        },
+        None => Resolved::NotFound,
+    }
+}
+
+/// An opened regular file read in full, refused past [`MAX_FILE_LEN`]: first on the
+/// length `fstat` gave, then on the bytes actually read, so a file that grows while it is
+/// read is refused rather than read past the cap.
+fn serve(file: std::fs::File, len: u64, name: &str) -> Resolved {
+    if len > MAX_FILE_LEN {
+        return Resolved::TooBig;
+    }
+    match read_capped(file, MAX_FILE_LEN) {
+        Ok(Some(body)) => Resolved::File {
+            content_type: content_type(Path::new(name)),
+            body: Bytes::from(body),
+        },
+        Ok(None) => Resolved::TooBig,
+        Err(_) => Resolved::NotFound,
+    }
+}
+
+/// All of `r` when it holds at most `cap` bytes; `None` when it holds more (reading stops
+/// one byte past the cap, so an endless or growing source costs at most `cap + 1` bytes).
+fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    r.take(cap.saturating_add(1)).read_to_end(&mut body)?;
+    if u64::try_from(body.len()).map_or(true, |n| n > cap) {
+        Ok(None)
+    } else {
+        Ok(Some(body))
+    }
+}
+
+/// What opening a relative path beneath a directory found.
+enum Opened {
+    /// A regular file, and its length when opened.
+    File(std::fs::File, u64),
+    Dir(OwnedFd),
+    /// Something that must not be served: a link, a FIFO, socket or device, a file where
+    /// a directory was expected, or anything else the open refused. A 404 with no
     /// fallback, so the answer does not differ from any other refused path.
     Refused,
     /// Nothing there: the fallback may answer.
     Missing,
+}
+
+/// `rel` (segments split on `/`, empty ones skipped, so an empty `rel` is `dir` itself)
+/// opened beneath `dir` one segment at a time, each relative to the directory before it,
+/// with `O_NOFOLLOW` on every one: a link anywhere below `dir` is refused, never followed.
+/// The last segment is opened `O_NONBLOCK`, so a FIFO cannot block the open waiting for a
+/// writer, and `O_NOCTTY`; it is then `fstat`ed on the handle, and anything other than a
+/// regular file or a directory is refused.
+fn open_beneath(dir: &OwnedFd, rel: &str) -> Opened {
+    let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| *s == "." || *s == "..") {
+        return Opened::Refused;
+    }
+    let Some((last, parents)) = segments.split_last() else {
+        return match rustix::fs::openat(dir, ".", dir_flags(), Mode::empty()) {
+            Ok(fd) => Opened::Dir(fd),
+            Err(e) => refused_or_missing(e),
+        };
+    };
+    let mut held: Option<OwnedFd> = None;
+    for segment in parents {
+        let at = held.as_ref().unwrap_or(dir);
+        match rustix::fs::openat(at, *segment, dir_flags(), Mode::empty()) {
+            Ok(fd) => held = Some(fd),
+            Err(e) => return refused_or_missing(e),
+        }
+    }
+    let at = held.as_ref().unwrap_or(dir);
+    let leaf =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = match rustix::fs::openat(at, *last, leaf, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) => return refused_or_missing(e),
+    };
+    match file.metadata() {
+        Ok(m) if m.is_file() => Opened::File(file, m.len()),
+        Ok(m) if m.is_dir() => Opened::Dir(file.into()),
+        _ => Opened::Refused,
+    }
+}
+
+/// Flags for a directory on the way down: never through a link.
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Nothing there (`ENOENT`) is [missing](Opened::Missing); any other failure, a link
+/// (`ELOOP`, or `EMLINK` on some systems) or a file where a directory was expected
+/// (`ENOTDIR`) above all, is [refused](Opened::Refused).
+fn refused_or_missing(e: rustix::io::Errno) -> Opened {
+    if e == rustix::io::Errno::NOENT {
+        Opened::Missing
+    } else {
+        Opened::Refused
+    }
 }
 
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
@@ -484,7 +540,7 @@ mod tests {
     #[test]
     fn a_missing_root_is_refused() {
         let schema = StaticFiles {
-            root: PathBuf::from("/does/not/exist/anvil-test"),
+            root: std::path::PathBuf::from("/does/not/exist/anvil-test"),
             fallback: None,
         };
         assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
@@ -607,5 +663,148 @@ mod tests {
                 assert!(body(r).await.is_empty(), "{path} {fallback:?}");
             }
         }
+    }
+
+    /// Regression (fix round 2, R10): the resolver checked a canonical path, then opened it
+    /// again by path, following links again. A writer inside the root swapping `x` between
+    /// a regular file and a link to a secret outside the root got the secret back within
+    /// a few dozen requests. Links below the root are never followed now, so the secret
+    /// never appears, however the swap interleaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(unix)]
+    async fn a_file_swapped_with_a_link_to_a_secret_never_serves_the_secret() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let top = tempdir();
+        let www = top.path().join("www");
+        std::fs::create_dir(&www).unwrap();
+        let secret = top.path().join("secret.txt");
+        std::fs::write(&secret, b"TOPSECRET").unwrap();
+        std::fs::write(www.join("x"), b"public").unwrap();
+        let h = StaticFilesHandler::new(config(&www, Some("index.html")));
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, www, secret) = (stop.clone(), www.clone(), secret.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(www.join("tmpf"), b"public");
+                    let _ = std::fs::rename(www.join("tmpf"), www.join("x"));
+                    let _ = std::os::unix::fs::symlink(&secret, www.join("tmpl"));
+                    let _ = std::fs::rename(www.join("tmpl"), www.join("x"));
+                }
+            })
+        };
+        let mut served = 0;
+        for _ in 0..3000 {
+            let r = h.run(&request(Method::GET, "/x")).await;
+            let ok = r.status() == StatusCode::OK;
+            let b = body(r).await;
+            if b.windows(9).any(|w| w == b"TOPSECRET") {
+                stop.store(true, Ordering::Relaxed);
+                swapper.join().unwrap();
+                panic!("the secret outside the root was served");
+            }
+            served += usize::from(ok);
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(served > 0, "the regular file was never served");
+    }
+
+    /// R10: a link inside the root is a 404 with no fallback, even when it leads to a file
+    /// or directory inside the root.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_link_inside_the_root_is_404_even_to_a_file_inside_it() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("ok.txt"), b"fine").unwrap();
+        std::fs::write(p.join("index.html"), b"shell").unwrap();
+        std::fs::create_dir(p.join("sub")).unwrap();
+        std::fs::write(p.join("sub/a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink(p.join("ok.txt"), p.join("alias.txt")).unwrap();
+        std::os::unix::fs::symlink("sub", p.join("d")).unwrap();
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(p, fallback));
+            for path in ["/alias.txt", "/d/a.txt", "/d/", "/d"] {
+                let r = h.run(&request(Method::GET, path)).await;
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} {fallback:?}");
+            }
+            let r = h.run(&request(Method::GET, "/sub/a.txt")).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    }
+
+    /// R10: a FIFO (or anything not a regular file or directory) in the root is a 404 with
+    /// no fallback, and opening it does not block a worker waiting for a writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(unix)]
+    async fn a_fifo_in_the_root_is_404_and_does_not_block() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("index.html"), b"shell").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe.txt"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(dir.path(), fallback));
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                h.run(&request(Method::GET, "/pipe.txt")),
+            )
+            .await
+            .expect("a FIFO in the root blocked the request");
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{fallback:?}");
+        }
+    }
+
+    /// R10: the size cap holds on the bytes read, not only on the size `fstat` gave, so a
+    /// file that grows while it is read is refused rather than read past the cap.
+    #[test]
+    fn a_read_past_the_cap_is_refused() {
+        use std::io::Read;
+        assert_eq!(read_capped(&b"abc"[..], 16).unwrap(), Some(b"abc".to_vec()));
+        assert_eq!(read_capped(&[7u8; 16][..], 16).unwrap(), Some(vec![7; 16]));
+        assert_eq!(
+            read_capped(std::io::repeat(7).take(1000), 16).unwrap(),
+            None
+        );
+        assert_eq!(read_capped(std::io::repeat(7), 16).unwrap(), None);
+    }
+
+    /// R10: a root that is itself a link (a release `current` link) is followed once, when
+    /// the handler is built; switching the link later changes nothing until a reload
+    /// builds the handler again.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_linked_root_is_resolved_once_when_built() {
+        let top = tempdir();
+        for (release, text) in [("r1", "one"), ("r2", "two")] {
+            std::fs::create_dir(top.path().join(release)).unwrap();
+            std::fs::write(top.path().join(release).join("v.txt"), text).unwrap();
+        }
+        let current = top.path().join("current");
+        std::os::unix::fs::symlink("r1", &current).unwrap();
+        let h = StaticFilesHandler::new(config(&current, None));
+        std::os::unix::fs::symlink("r2", top.path().join("next")).unwrap();
+        std::fs::rename(top.path().join("next"), &current).unwrap();
+        let r = h.run(&request(Method::GET, "/v.txt")).await;
+        assert_eq!(body(r).await, b"one");
+        let rebuilt = StaticFilesHandler::new(config(&current, None));
+        let r = rebuilt.run(&request(Method::GET, "/v.txt")).await;
+        assert_eq!(body(r).await, b"two");
+    }
+
+    /// R10: a path that goes on beneath a regular file (`ENOTDIR`) is a 404 with no
+    /// fallback.
+    #[tokio::test]
+    async fn a_path_beneath_a_file_is_404_with_no_fallback() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("index.html"), b"shell").unwrap();
+        std::fs::write(dir.path().join("f.txt"), b"f").unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), Some("index.html")));
+        let r = h.run(&request(Method::GET, "/f.txt/more")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }
