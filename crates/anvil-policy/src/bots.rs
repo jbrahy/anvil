@@ -60,7 +60,7 @@ impl BotTokens {
             let ua = v.as_bytes().to_ascii_lowercase();
             self.0
                 .iter()
-                .any(|t| ua.windows(t.len()).any(|w| w == t.as_slice()))
+                .any(|t| memchr::memmem::find(&ua, t).is_some())
         })
     }
 }

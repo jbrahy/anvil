@@ -247,6 +247,7 @@ dependencies = [
  "http",
  "ipnet",
  "maxminddb",
+ "memchr",
  "nix",
  "parking_lot",
  "proptest",

@@ -748,7 +748,8 @@ fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTes
     })
 }
 
-/// True when `needle` occurs in `hay`; the empty needle occurs everywhere.
+/// True when `needle` occurs in `hay`, in time linear in both; the empty needle
+/// occurs everywhere.
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(hay, needle).is_some()
 }
