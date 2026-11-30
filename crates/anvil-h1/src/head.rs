@@ -281,6 +281,8 @@ fn parse_complete(
             return Err(bad("invalid header value"));
         }
         let value = HeaderValue::from_bytes(h.value).map_err(|_| bad("invalid header value"))?;
+        // Unreachable once try_with_capacity has succeeded (it sized the map for every
+        // field); kept as a guard so a change there cannot bring the panic back.
         headers
             .try_append(name, value)
             .map_err(|_| too_many_headers())?;

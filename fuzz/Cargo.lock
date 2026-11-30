@@ -26,10 +26,12 @@ version = "0.0.0"
 dependencies = [
  "anvil-config",
  "anvil-h1",
+ "anvil-message",
  "anvil-policy",
  "anvil-x402",
  "bytes",
  "http",
+ "httparse",
  "libfuzzer-sys",
 ]
 

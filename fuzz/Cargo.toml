@@ -13,8 +13,10 @@ anvil-config = { path = "../crates/anvil-config" }
 anvil-policy = { path = "../crates/anvil-policy" }
 bytes = "1.12.2"
 anvil-h1 = { path = "../crates/anvil-h1" }
+anvil-message = { path = "../crates/anvil-message" }
 anvil-x402 = { path = "../crates/anvil-x402" }
 http = "1.5.0"
+httparse = "1.10.1"
 
 [workspace]
 
