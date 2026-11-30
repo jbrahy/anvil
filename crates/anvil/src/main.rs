@@ -4,7 +4,7 @@ use anvil_config::LoadedConfig;
 use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -58,7 +58,7 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Bring certificates from another tool into anvil's store.
+    /// Bring certificates or a configuration over from another tool.
     Import {
         #[command(subcommand)]
         from: ImportFrom,
@@ -93,6 +93,20 @@ enum ImportFrom {
         #[arg(long)]
         store: PathBuf,
         /// Report what would be imported and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Convert an haproxy.cfg, and the map and list files beside it, into an anvil
+    /// config. Exits 0 when everything was translated, 1 when something was not (see
+    /// unsupported.txt; the output is still written), 2 when there is no usable output.
+    Haproxy {
+        /// The haproxy.cfg. It and the files it names are only read.
+        config: PathBuf,
+        /// The directory to write anvil.toml, the map and list files and
+        /// unsupported.txt into; not the config's own directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Report what would be written and write nothing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -296,7 +310,96 @@ fn reload(socket: Option<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The `certificates:` line, and with `-v` every name and its challenges or reason.
+/// `anvil import haproxy`.
+fn import_haproxy(config: &Path, out: &Path, dry_run: bool) -> ExitCode {
+    match convert_haproxy(config, out, dry_run) {
+        Ok(complete) => ExitCode::from(u8::from(!complete)),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The text of the haproxy.cfg, from a regular file.
+fn read_haproxy(config: &Path) -> std::io::Result<String> {
+    // Checked before opening, so a FIFO is never opened.
+    if !std::fs::metadata(config)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    // One byte past the limit lets the parser refuse a larger file.
+    let limit = anvil_haproxy::MAX_INPUT_BYTES as u64 + 1;
+    std::fs::File::open(config)?
+        .take(limit)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Whether everything was translated; `Err` when there is no usable output.
+fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, String> {
+    let shown = config.display();
+    let text = read_haproxy(config).map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    let parsed = anvil_haproxy::parse(&text).map_err(|e| format!("{shown}: {e}"))?;
+    let base = match config.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let result = anvil_haproxy::map(&parsed, base).map_err(|e| e.to_string())?;
+    // A closed stdout must not turn the exit code into a panic.
+    let mut stdout = std::io::stdout();
+    for line in result.note_lines() {
+        let _ = writeln!(stdout, "note: {line}");
+    }
+    let _ = write!(stdout, "{}", result.report_text());
+    let report_only = |why: &str| match anvil_haproxy::write_report(&result, out, dry_run) {
+        Ok(_) if dry_run => why.to_string(),
+        Ok(_) => format!(
+            "{why}; only unsupported.txt was written (an anvil.toml already there is from an \
+             earlier run)"
+        ),
+        Err(e) => format!("{why}; unsupported.txt cannot be written: {e}"),
+    };
+    if result.config.listeners.is_empty() {
+        return Err(report_only(
+            "no listener could be translated, so no anvil.toml is written",
+        ));
+    }
+    // What `anvil validate` would say of the files about to be written.
+    if let Err(diagnostics) = anvil::compile_policy(&result.loaded(&out.join("anvil.toml"))) {
+        for d in diagnostics {
+            // A diagnostic can quote a value, which can be a credential.
+            let message = d.message.split('"').next().unwrap_or_default();
+            eprintln!("{}", message.escape_debug());
+        }
+        return Err(report_only(
+            "the generated config does not compile, so no anvil.toml is written",
+        ));
+    }
+    let summary = anvil_haproxy::write_output(&result, out, dry_run)
+        .map_err(|e| format!("{} cannot be written: {e}", out.display()))?;
+    let verb = if dry_run { "would write" } else { "wrote" };
+    for path in &summary.written {
+        let _ = writeln!(stdout, "{verb} {}", path.display());
+    }
+    let prefix = if dry_run {
+        "dry run, nothing written: "
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        stdout,
+        "{prefix}{} not translated, {} of them SECURITY",
+        result.unsupported.len(),
+        result.security_count()
+    );
+    Ok(result.unsupported.is_empty())
+}
+
+/// The `certificates:` line,and with `-v` every name and its challenges or reason.
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
     let names: usize = plan.certs.iter().map(|c| c.names.len()).sum();
@@ -400,6 +503,14 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Import {
+            from:
+                ImportFrom::Haproxy {
+                    config,
+                    out,
+                    dry_run,
+                },
+        } => import_haproxy(&config, &out, dry_run),
         Command::Validate { config, verbose } => match load_and_compile(&config) {
             Ok((loaded, policy)) => {
                 let s = policy.summary();

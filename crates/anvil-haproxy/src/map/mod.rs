@@ -1,0 +1,582 @@
+//! Mapping a parsed haproxy.cfg to anvil's configuration.
+//!
+//! The rule: the output never behaves differently from the input without saying so. A
+//! line counts as translated only where a translation marks it; every other line is
+//! reported at the end, so a directive nothing here looks at cannot disappear.
+
+mod backend;
+mod cond;
+mod files;
+mod frontend;
+mod report;
+mod rules;
+mod section;
+mod values;
+
+pub use files::{CopiedFile, CopiedKind};
+pub(crate) use report::{MARKER, describe, printable};
+pub use report::{Note, Unsupported};
+
+use crate::{HaproxyConfig, Section, SectionKind};
+use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile};
+use backend::Site;
+use cond::{State, TableInfo};
+use files::Files;
+use report::{BEHAVIOR, Report};
+use section::{Line, Setting, header_problem, setting};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+use values::{int, number, string, table};
+
+/// Where `anvil import certbot --store` will put what TLS listeners serve, relative to
+/// the directory anvil is started in.
+const CERT_STORE: &str = "anvil-store";
+
+/// The outcome of a conversion.
+#[derive(Debug)]
+pub struct MapResult {
+    /// `toml`, parsed. With no listeners there is nothing anvil could serve.
+    pub config: anvil_config::Config,
+    /// The text of `anvil.toml`.
+    pub toml: String,
+    /// The map and list files the config names.
+    pub copied_files: Vec<CopiedFile>,
+    /// What the output does not reproduce, in line order.
+    pub unsupported: Vec<Unsupported>,
+    pub notes: Vec<Note>,
+    /// Lines the output reproduces (in whole, unless also in `unsupported`).
+    pub translated: BTreeSet<usize>,
+    /// The input's directory, which the output may not go into.
+    pub(crate) base_dir: Option<PathBuf>,
+}
+
+impl MapResult {
+    /// What `anvil_config::load` would return once the files are written beside
+    /// `config_path`.
+    pub fn loaded(&self, config_path: &Path) -> LoadedConfig {
+        let base = config_path.parent().unwrap_or(Path::new(""));
+        let mut data = DataSet::default();
+        for f in &self.copied_files {
+            let entries = files::data_lines(&f.contents)
+                .map(|(line, text)| {
+                    let mut fields = text.split_whitespace().map(str::to_string);
+                    RawEntry {
+                        line,
+                        key: fields.next().unwrap_or_default(),
+                        value: fields.next(),
+                    }
+                })
+                .collect();
+            let raw = RawFile {
+                path: base.join(&f.target),
+                entries,
+            };
+            match f.kind {
+                CopiedKind::Map => data.maps.insert(f.name.clone(), raw),
+                _ => data.lists.insert(f.name.clone(), raw),
+            };
+        }
+        LoadedConfig {
+            config: self.config.clone(),
+            config_path: config_path.to_path_buf(),
+            data,
+        }
+    }
+
+    /// How many entries are marked `SECURITY:`.
+    pub fn security_count(&self) -> usize {
+        self.unsupported.iter().filter(|u| u.is_security()).count()
+    }
+
+    /// The text of `unsupported.txt`: redacted, one escaped line per entry.
+    pub fn report_text(&self) -> String {
+        let mut out = format!(
+            "{MARKER}# {} not translated, {} of them SECURITY\n",
+            self.unsupported.len(),
+            self.security_count()
+        );
+        for u in &self.unsupported {
+            out.push_str(&describe(u));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The notes as printable lines.
+    pub fn note_lines(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .map(|n| match n.line {
+                0 => printable(&n.text),
+                line => printable(&format!("line {line}: {}", n.text)),
+            })
+            .collect()
+    }
+}
+
+/// The converter's own output failed to parse: a bug, reported rather than written.
+#[derive(Debug, thiserror::Error)]
+#[error("the generated config is not valid: {0}")]
+pub struct MapError(String);
+
+/// A `frontend`, `backend` or `listen` section with what it inherits.
+pub(crate) struct Proxy<'a> {
+    pub section: &'a Section,
+    pub name: &'a str,
+    /// Inherited lines, then its own.
+    pub lines: Vec<Line<'a>>,
+    /// Why nothing of it is translated.
+    pub problem: Option<&'static str>,
+    header: crate::Directive,
+}
+
+impl<'a> Proxy<'a> {
+    pub fn header(&'a self) -> Line<'a> {
+        Line {
+            d: &self.header,
+            section: self.section,
+            bad: None,
+            inherited: false,
+        }
+    }
+
+    fn listens(&self) -> bool {
+        self.section.kind != SectionKind::Backend
+    }
+
+    fn serves(&self) -> bool {
+        self.section.kind != SectionKind::Frontend
+    }
+}
+
+pub(crate) struct Mapper<'a> {
+    cfg: &'a HaproxyConfig,
+    pub report: Report,
+    pub files: Files,
+    /// `[stick_tables]` and what `rate` criteria need of them.
+    pub stick: Table,
+    pub tables: BTreeMap<String, TableInfo>,
+    pub sites: BTreeMap<String, Site>,
+    pub listens_with_rules: BTreeSet<String>,
+    pub bound: BTreeSet<SocketAddr>,
+    pub listeners: Vec<Value>,
+    pub listener_names: BTreeSet<String>,
+    pub tls: bool,
+}
+
+/// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
+/// and nowhere else.
+pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> {
+    let base_dir = std::fs::canonicalize(base_dir).ok();
+    let moved = cfg
+        .sections
+        .iter()
+        .flat_map(|s| &s.directives)
+        .any(|d| d.name == "default-path");
+    let mut m = Mapper {
+        cfg,
+        report: Report::default(),
+        files: Files::new(base_dir.clone().filter(|_| !moved)),
+        stick: Table::new(),
+        tables: BTreeMap::new(),
+        sites: BTreeMap::new(),
+        listens_with_rules: BTreeSet::new(),
+        bound: BTreeSet::new(),
+        listeners: Vec::new(),
+        listener_names: BTreeSet::new(),
+        tls: false,
+    };
+    section::preflight(cfg, &mut m.report);
+    let global = m.global();
+    let proxies = m.proxies();
+    m.stick_tables(&proxies);
+    // Frontend rules first: backends see what they changed.
+    let mut fronts = Vec::new();
+    let mut seen = State::default();
+    for (i, p) in proxies.iter().enumerate() {
+        if p.problem.is_none()
+            && p.listens()
+            && let Some(front) = m.frontend(i, p)
+        {
+            seen.taint.union(&front.state().taint);
+            seen.taint
+                .slots
+                .extend(front.state().tracks.keys().copied());
+            fronts.push(front);
+        }
+    }
+    for p in proxies.iter().filter(|p| p.problem.is_none() && p.serves()) {
+        let before = State {
+            taint: seen.taint.clone(),
+            ..State::default()
+        };
+        if let Some(site) = m.backend(p, before) {
+            let rules = p
+                .lines
+                .iter()
+                .any(|l| matches!(l.name(), "http-request" | "http-response"));
+            if p.section.kind == SectionKind::Listen && rules {
+                m.listens_with_rules.insert(p.name.to_string());
+            }
+            m.sites.insert(p.name.to_string(), site);
+        }
+    }
+    for front in fronts {
+        let proxy = &proxies[front.proxy];
+        m.finish(front, proxy);
+    }
+    m.unread_acls(&proxies);
+    m.sweep();
+    m.assemble(global, base_dir)
+}
+
+impl<'a> Mapper<'a> {
+    /// `[global]`: `maxconn` and `user`.
+    fn global(&mut self) -> Table {
+        let lines: Vec<Line> = self
+            .cfg
+            .sections
+            .iter()
+            .filter(|s| s.kind == SectionKind::Global && header_problem(self.cfg, s).is_none())
+            .flat_map(|s| {
+                self.report.translated.insert(s.line);
+                section::lines(self.cfg, s)
+            })
+            .collect();
+        let mut out = Table::new();
+        let maxconn = |l: &Line| l.name() == "maxconn";
+        if let Setting::One(l) = setting(&lines, "maxconn", maxconn, &mut self.report) {
+            match number(l.arg(0)).filter(|n| (1..=1_000_000).contains(n)) {
+                Some(n) if l.args().len() == 1 => {
+                    let limits = table([("max_connections", int(n))]);
+                    out.insert("limits".to_string(), Value::Table(limits));
+                    self.report.done(&l);
+                }
+                _ => self
+                    .report
+                    .reject(&l, "anvil's max_connections is 1 to 1000000"),
+            }
+        }
+        let user = |l: &Line| l.name() == "user";
+        if let Setting::One(l) = setting(&lines, "user", user, &mut self.report)
+            && l.args().len() == 1
+        {
+            out.insert("user".to_string(), string(l.arg(0)));
+            self.report.done(&l);
+            self.report.reject_security(
+                &l,
+                "[global] user is written but anvil does not apply it: an anvil started as \
+                 root stays root, so start it as that user",
+            );
+        }
+        out
+    }
+
+    /// Every proxy section with its inherited lines and whether it can be translated.
+    fn proxies(&mut self) -> Vec<Proxy<'a>> {
+        let cfg = self.cfg;
+        // The defaults section each proxy takes, by index.
+        let takes: Vec<(usize, Option<Result<usize, &'static str>>)> = cfg
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                matches!(
+                    s.kind,
+                    SectionKind::Frontend | SectionKind::Backend | SectionKind::Listen
+                )
+            })
+            .map(|(i, s)| {
+                let earlier = cfg.sections[..i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.kind == SectionKind::Defaults);
+                let found = match &s.from {
+                    Some(from) => {
+                        let mut named = earlier.filter(|(_, d)| d.name.as_ref() == Some(from));
+                        Some(match (named.next(), named.next()) {
+                            (Some((d, _)), None) => Ok(d),
+                            _ => Err("`from` does not name exactly one earlier defaults section"),
+                        })
+                    }
+                    None => earlier.map(|(d, _)| Ok(d)).next_back(),
+                };
+                (i, found)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (i, defaults) in &takes {
+            let s = &cfg.sections[*i];
+            let mut problem = header_problem(cfg, s);
+            let mut lines = Vec::new();
+            match defaults {
+                Some(Err(why)) => problem = problem.or(Some(why)),
+                Some(Ok(d)) => {
+                    let section = &cfg.sections[*d];
+                    let own = header_problem(cfg, section);
+                    if own.is_some() || section.from.is_some() {
+                        problem = problem.or(Some(
+                            "its defaults section is not translated (or takes another with \
+                             `from`)",
+                        ));
+                    } else {
+                        // HAProxy allows rules in a named defaults section used by one
+                        // kind of proxy.
+                        let rules = section
+                            .directives
+                            .iter()
+                            .any(|l| matches!(l.name.as_str(), "http-request" | "http-response"));
+                        let kinds: BTreeSet<&str> = takes
+                            .iter()
+                            .filter(|(_, other)| *other == Some(Ok(*d)))
+                            .map(|(j, _)| cfg.sections[*j].keyword())
+                            .collect();
+                        if rules
+                            && (section.name.is_none()
+                                || kinds.contains("listen")
+                                || kinds.len() > 1)
+                        {
+                            problem = problem.or(Some(
+                                "HAProxy refuses rules in this defaults section (it is \
+                                 anonymous, or used by different kinds of proxy)",
+                            ));
+                        }
+                        self.report.translated.insert(section.line);
+                        lines = section::lines(cfg, section)
+                            .into_iter()
+                            // HAProxy allows neither in a defaults section.
+                            .filter(|l| {
+                                !matches!(l.name(), "use_backend" | "server" | "server-template")
+                            })
+                            .map(|mut l| {
+                                l.inherited = true;
+                                l
+                            })
+                            .collect();
+                    }
+                }
+                None => {}
+            }
+            lines.extend(section::lines(cfg, s));
+            out.push(Proxy {
+                section: s,
+                name: s.name.as_deref().unwrap_or(""),
+                lines,
+                problem,
+                header: s.header(),
+            });
+        }
+        // A name used twice within the frontends or within the backends.
+        let duplicate: Vec<bool> = out
+            .iter()
+            .map(|p| {
+                let same = || out.iter().filter(|o| o.name == p.name);
+                (p.listens() && same().filter(|o| o.listens()).count() > 1)
+                    || (p.serves() && same().filter(|o| o.serves()).count() > 1)
+            })
+            .collect();
+        for (p, duplicate) in out.iter_mut().zip(duplicate) {
+            if duplicate {
+                p.problem = p.problem.or(Some(
+                    "another section has the same name; neither is guessed",
+                ));
+            }
+        }
+        for p in &mut out {
+            if p.problem.is_none() {
+                p.problem = self.mode_and_state(&p.lines);
+            }
+        }
+        for p in &out {
+            if let Some(why) = p.problem {
+                self.report.reject(&p.header(), why);
+            }
+        }
+        out
+    }
+
+    /// Disabled sections and anything but `mode http` are not translated.
+    fn mode_and_state(&mut self, lines: &[Line<'a>]) -> Option<&'static str> {
+        let own = |name: &str| lines.iter().any(|l| !l.inherited && l.name() == name);
+        if own("disabled") || lines.iter().any(|l| l.name() == "disabled") && !own("enabled") {
+            return Some("the section is disabled");
+        }
+        match setting(lines, "mode", |l| l.name() == "mode", &mut self.report) {
+            Setting::One(l) if l.args() == ["http"] => None,
+            Setting::One(_) | Setting::Absent => Some(
+                "mode tcp (HAProxy's mode when none is set) is not supported: anvil only \
+                 serves HTTP",
+            ),
+            Setting::Bad => Some("its mode is not certain"),
+        }
+    }
+
+    /// An ACL no directive of its section names does nothing, here or in HAProxy.
+    fn unread_acls(&mut self, proxies: &[Proxy]) {
+        for p in proxies.iter().filter(|p| p.problem.is_none()) {
+            for l in p.lines.iter().filter(|l| l.name() == "acl" && !l.inherited) {
+                let read = p.lines.iter().filter(|o| o.name() != "acl").any(|o| {
+                    o.args()
+                        .iter()
+                        .any(|w| w.trim_start_matches('!') == l.arg(0))
+                });
+                let emitted = self.report.translated.contains(&p.section.line)
+                    || self.sites.contains_key(p.name);
+                if !read && emitted && l.bad.is_none() {
+                    self.report
+                        .note(l.d.line, "the ACL is declared but nothing reads it");
+                }
+            }
+        }
+    }
+
+    /// Report every line nothing accounted for.
+    fn sweep(&mut self) {
+        for s in &self.cfg.sections {
+            let header = s.header();
+            let all =
+                std::iter::once((&header, true)).chain(s.directives.iter().map(|d| (d, false)));
+            // A section whose header was not translated has nothing translated.
+            let emitted = self.report.translated.contains(&s.line);
+            for (d, is_header) in all {
+                if self.report.is_accounted(d.line) {
+                    continue;
+                }
+                let why = if is_header {
+                    "the section has no effect on the output"
+                } else if emitted {
+                    "not translated: the converter has no equivalent for it as written here"
+                } else {
+                    "not translated, like the rest of its section"
+                };
+                let line = Line {
+                    d,
+                    section: s,
+                    bad: None,
+                    inherited: false,
+                };
+                self.report.reject(&line, why);
+            }
+        }
+    }
+
+    fn assemble(mut self, global: Table, base_dir: Option<PathBuf>) -> Result<MapResult, MapError> {
+        let mut root = Table::new();
+        let section = |root: &mut Table, name: &str, value: Table| {
+            if !value.is_empty() {
+                root.insert(name.to_string(), Value::Table(value));
+            }
+        };
+        section(&mut root, "global", global);
+        let mut maps = Table::new();
+        let mut lists = Table::new();
+        for f in &self.files.copied {
+            let mut def = table([("file", string(&f.target))]);
+            let kind = match f.kind {
+                CopiedKind::Map => None,
+                CopiedKind::HostList => Some("host"),
+                CopiedKind::CidrList => Some("cidr"),
+            };
+            match kind {
+                Some(kind) => {
+                    def.insert("kind".to_string(), string(kind));
+                    lists.insert(f.name.clone(), Value::Table(def));
+                }
+                None => {
+                    maps.insert(f.name.clone(), Value::Table(def));
+                }
+            }
+        }
+        section(&mut root, "maps", maps);
+        section(&mut root, "lists", lists);
+        let mut upstreams = Table::new();
+        let mut sites = Table::new();
+        for (name, site) in std::mem::take(&mut self.sites) {
+            let mut value = Table::new();
+            if let Some(upstream) = site.upstream {
+                upstreams.insert(name.clone(), Value::Table(upstream));
+                value.insert("upstream".to_string(), string(&name));
+            }
+            for (key, items) in [
+                ("rules", site.rules.rules),
+                (
+                    "response",
+                    site.response.into_iter().map(|(_, op)| op).collect(),
+                ),
+            ] {
+                if !items.is_empty() {
+                    let items = items.into_iter().map(Value::Table).collect();
+                    value.insert(key.to_string(), Value::Array(items));
+                }
+            }
+            sites.insert(name, Value::Table(value));
+        }
+        section(&mut root, "upstreams", upstreams);
+        section(&mut root, "sites", sites);
+        section(&mut root, "stick_tables", std::mem::take(&mut self.stick));
+        if self.tls {
+            let dir = format!("{CERT_STORE}/certs");
+            section(&mut root, "tls", table([("cert_dir", string(&dir))]));
+            self.report.note(
+                0,
+                format!(
+                    "TLS listeners serve the certificates in {dir}, relative to the directory \
+                     anvil is started in; fill it with `anvil import certbot <letsencrypt dir> \
+                     --store {CERT_STORE}`. No certificate was read or copied, and nothing \
+                     orders one"
+                ),
+            );
+        }
+        root.insert(
+            "listeners".to_string(),
+            Value::Array(std::mem::take(&mut self.listeners)),
+        );
+        for text in BEHAVIOR {
+            self.report.note(0, text);
+        }
+        let mut report = self.report;
+        report.unsupported.sort_by_key(|u| u.line);
+        report.notes.sort_by_key(|n| n.line);
+
+        let mut text = MARKER.to_string();
+        if !report.unsupported.is_empty() {
+            let security = report
+                .unsupported
+                .iter()
+                .filter(|u| u.is_security())
+                .count();
+            let _ = writeln!(
+                text,
+                "# INCOMPLETE: {} items were not translated ({security} SECURITY); see \
+                 unsupported.txt",
+                report.unsupported.len()
+            );
+        }
+        text.push_str("# Differences from HAProxy that remain:\n");
+        for n in &report.notes {
+            let line = match n.line {
+                0 => format!("#   {}", n.text),
+                at => format!("#   haproxy line {at}: {}", n.text),
+            };
+            text.push_str(&printable(&line));
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&toml::to_string(&root).map_err(|e| MapError(e.to_string()))?);
+        // The parse error is not shown: it would quote the text, credentials included.
+        let config = anvil_config::parse_str(&text, Path::new("anvil.toml"))
+            .map_err(|e| MapError(format!("it does not parse (line {:?})", e.line)))?;
+        Ok(MapResult {
+            config,
+            toml: text,
+            copied_files: self.files.copied,
+            unsupported: report.unsupported,
+            notes: report.notes,
+            translated: report.translated,
+            base_dir,
+        })
+    }
+}

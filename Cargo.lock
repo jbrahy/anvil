@@ -69,6 +69,7 @@ dependencies = [
  "anvil-config",
  "anvil-h1",
  "anvil-handlers",
+ "anvil-haproxy",
  "anvil-message",
  "anvil-policy",
  "anvil-proxy",
@@ -195,7 +196,13 @@ dependencies = [
 name = "anvil-haproxy"
 version = "0.2.0"
 dependencies = [
+ "anvil-config",
+ "anvil-policy",
+ "http",
+ "ipnet",
+ "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

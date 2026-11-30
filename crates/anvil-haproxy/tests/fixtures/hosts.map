@@ -1,0 +1,4 @@
+# hosts
+a.example.test    app
+
+  b.example.test	other

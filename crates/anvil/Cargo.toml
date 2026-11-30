@@ -10,6 +10,7 @@ anvil-acme = { path = "../anvil-acme" }
 anvil-config = { path = "../anvil-config" }
 anvil-h1 = { path = "../anvil-h1" }
 anvil-handlers = { path = "../anvil-handlers" }
+anvil-haproxy = { path = "../anvil-haproxy" }
 anvil-message = { path = "../anvil-message" }
 anvil-policy = { path = "../anvil-policy" }
 anvil-proxy = { path = "../anvil-proxy" }

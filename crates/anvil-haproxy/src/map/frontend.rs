@@ -1,0 +1,411 @@
+//! Frontends and the frontend side of `listen`: binds, rules and backend choice.
+
+use super::cond::{Conditions, State, acls};
+use super::files::{CopiedKind, data_lines, plain_host, unique};
+use super::rules::{Kind, RuleList};
+use super::section::{Line, Setting, setting};
+use super::values::{one, string, strings, table};
+use super::{Mapper, Proxy};
+use crate::SectionKind;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use toml::{Table, Value};
+
+const CERTIFICATES: &str = "certificates are handled separately by `anvil import certbot`";
+
+/// A frontend after its own rules, before backends are chosen.
+pub(crate) struct Front<'a> {
+    pub proxy: usize,
+    /// Cleartext and TLS addresses.
+    binds: [Vec<String>; 2],
+    rules: RuleList,
+    state: State,
+    response: Vec<(String, Table, Line<'a>)>,
+}
+
+impl<'a> Front<'a> {
+    /// What the backends' rules will see.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+}
+
+impl<'a> Mapper<'a> {
+    /// The binds and request rules of a proxy that listens; `None` when it opens no
+    /// address.
+    pub(crate) fn frontend(&mut self, index: usize, proxy: &Proxy<'a>) -> Option<Front<'a>> {
+        let binds = self.binds(&proxy.lines);
+        if binds.iter().all(Vec::is_empty) {
+            self.report.reject(
+                &proxy.header(),
+                "no bind address of this section can be translated, so it is not emitted",
+            );
+            return None;
+        }
+        self.report.done(&proxy.header());
+        for l in proxy
+            .lines
+            .iter()
+            .filter(|l| l.name() == "mode" && l.bad.is_none())
+        {
+            self.report.done(l);
+        }
+        let mut front = Front {
+            proxy: index,
+            binds,
+            rules: RuleList::default(),
+            state: State::default(),
+            response: Vec::new(),
+        };
+        self.requests(proxy.name, &proxy.lines, &mut front.state, &mut front.rules);
+        front.response = self.responses(&proxy.lines);
+        Some(front)
+    }
+
+    fn binds(&mut self, lines: &[Line<'a>]) -> [Vec<String>; 2] {
+        let mut out = [Vec::new(), Vec::new()];
+        let default_bind = lines.iter().any(|l| l.name() == "default-bind");
+        for line in lines
+            .iter()
+            .filter(|l| l.name() == "bind" && l.bad.is_none())
+        {
+            if default_bind || line.inherited {
+                self.report.reject(
+                    line,
+                    "default-bind may add any option to this bind, so it is not opened",
+                );
+                continue;
+            }
+            match bind(line.args()) {
+                Ok((addresses, tls, certificates)) => {
+                    for a in addresses {
+                        if self.bound.insert(a) {
+                            out[usize::from(tls)].push(a.to_string());
+                            self.report.done(line);
+                        } else {
+                            self.report
+                                .reject(line, "the address is bound a second time");
+                        }
+                    }
+                    if certificates {
+                        self.report.note(line.d.line, CERTIFICATES);
+                    }
+                }
+                Err(why) => self
+                    .report
+                    .reject(line, format!("{why}; the address is not opened")),
+            }
+        }
+        out
+    }
+
+    /// Choose backends and add the listeners of `front` to the output.
+    pub(crate) fn finish(&mut self, mut front: Front<'a>, proxy: &Proxy<'a>) {
+        let listen = proxy.section.kind == SectionKind::Listen;
+        let lines = &proxy.lines;
+        let acls = acls(lines);
+        let mut targets = BTreeSet::new();
+        let switches: Vec<&Line> = lines.iter().filter(|l| l.name() == "use_backend").collect();
+        for (i, line) in switches.iter().enumerate() {
+            if line.bad.is_some() {
+                continue;
+            }
+            let target = line.arg(0);
+            let condition_words = line.args().get(1..).unwrap_or_default();
+            let mut conditions = Conditions {
+                acls: &acls,
+                state: &front.state,
+                tables: &self.tables,
+                files: &mut self.files,
+                report: &mut self.report,
+            };
+            let read = conditions.read_by(condition_words);
+            let condition = match conditions.compile(condition_words) {
+                Ok(c) => c,
+                Err(why) => {
+                    self.report.reject_with(line, why, &read);
+                    continue;
+                }
+            };
+            let outcome = if target.contains('%') {
+                self.dynamic(
+                    target,
+                    i + 1 == switches.len(),
+                    line,
+                    &front.state,
+                    &condition.matcher,
+                    &mut front.rules,
+                    &mut targets,
+                )
+            } else {
+                self.site_for(target, proxy.name).map(|()| {
+                    targets.insert(target.to_string());
+                    let site = one("site", string(target));
+                    if let Err(by) = front.rules.push(
+                        line.d.line,
+                        condition.matcher.clone(),
+                        site,
+                        Kind::Terminal,
+                    ) {
+                        self.unreachable(line, by);
+                    }
+                })
+            };
+            match outcome {
+                Ok(()) => self.used(line, &condition),
+                Err(why) => self.report.reject_with(line, why, &read),
+            }
+        }
+        let own = listen && self.sites.contains_key(proxy.name);
+        let has_servers = lines
+            .iter()
+            .any(|l| matches!(l.name(), "server" | "server-template"));
+        let chosen = setting(
+            lines,
+            "default_backend",
+            |l| l.name() == "default_backend",
+            &mut self.report,
+        );
+        let default = match chosen {
+            Setting::One(l) => match self.site_for(l.arg(0), proxy.name) {
+                Ok(()) if l.args().len() == 1 => {
+                    self.report.done(&l);
+                    Some(l.arg(0).to_string())
+                }
+                Ok(()) => {
+                    self.report
+                        .reject(&l, "unexpected words after the backend name");
+                    None
+                }
+                Err(why) => {
+                    self.report
+                        .reject(&l, format!("{why}; requests that would reach it get 503"));
+                    None
+                }
+            },
+            Setting::Absent if own => Some(proxy.name.to_string()),
+            Setting::Absent => {
+                if listen && has_servers {
+                    self.report.reject(
+                        &proxy.header(),
+                        "none of its servers is translated; requests that would reach them \
+                         get 503",
+                    );
+                }
+                None
+            }
+            Setting::Bad => None,
+        };
+        if default.is_none() {
+            front.rules.unavailable();
+        }
+        targets.extend(default.clone());
+        // HAProxy runs the backend's response rules first, anvil the listener's: where
+        // both touch a header the order cannot be kept.
+        let backend_headers: BTreeSet<&str> = targets
+            .iter()
+            .filter_map(|t| self.sites.get(t))
+            .flat_map(|s| s.response.iter().map(|(name, _)| name.as_str()))
+            .collect();
+        let mut response = Vec::new();
+        for (name, op, line) in &front.response {
+            if backend_headers.contains(name.as_str()) {
+                self.report.reject(
+                    line,
+                    "a backend it routes to changes the same header, and anvil would apply \
+                     the two in the other order",
+                );
+            } else {
+                self.report.done(line);
+                response.push(Value::Table(op.clone()));
+            }
+        }
+        let [plain, tls] = front.binds;
+        let mut first = true;
+        for (addresses, secure) in [(plain, false), (tls, true)] {
+            if addresses.is_empty() {
+                continue;
+            }
+            let wanted = if secure && !first {
+                format!("{}-tls", proxy.name)
+            } else {
+                proxy.name.to_string()
+            };
+            first = false;
+            let name = unique(&wanted, |n| self.listener_names.contains(n));
+            self.listener_names.insert(name.clone());
+            let mut listener = table([("name", string(name)), ("bind", strings(addresses))]);
+            if secure {
+                self.tls = true;
+                listener.insert("tls".to_string(), string("auto"));
+            }
+            if let Some(d) = &default {
+                listener.insert("default_site".to_string(), string(d));
+            }
+            if !front.rules.rules.is_empty() {
+                let rules = front.rules.rules.iter().cloned().map(Value::Table);
+                listener.insert("rules".to_string(), Value::Array(rules.collect()));
+            }
+            if !response.is_empty() {
+                listener.insert("response".to_string(), Value::Array(response.clone()));
+            }
+            self.listeners.push(Value::Table(listener));
+        }
+    }
+
+    /// Whether requests of the proxy `from` can be sent to the site of backend `name`.
+    fn site_for(&self, name: &str, from: &str) -> Result<(), String> {
+        if !self.sites.contains_key(name) {
+            Err("it names a backend that does not exist or is not translated".to_string())
+        } else if name != from && self.listens_with_rules.contains(name) {
+            Err(
+                "it names a listen section with its own rules, which anvil would not run \
+                 for another frontend"
+                    .to_string(),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `%[req.hdr(host),lower,map(<file>[,<default>])]` as `site = { from_map }`.
+    #[allow(clippy::too_many_arguments)]
+    fn dynamic(
+        &mut self,
+        target: &str,
+        last: bool,
+        line: &Line<'a>,
+        state: &State,
+        matcher: &Table,
+        rules: &mut RuleList,
+        targets: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let expression = target
+            .strip_prefix("%[req.hdr(host),lower,")
+            .or_else(|| target.strip_prefix("%[hdr(host),lower,"))
+            .and_then(|e| e.strip_suffix(")]"))
+            .and_then(|e| {
+                e.strip_prefix("map(")
+                    .or_else(|| e.strip_prefix("map_str("))
+            })
+            .ok_or("only a backend looked up by lower-cased Host in an exact map is translated")?;
+        let (file, fallback) = match expression.split_once(',') {
+            Some((file, fallback)) => (file, Some(fallback)),
+            None => (expression, None),
+        };
+        if !last {
+            return Err(
+                "HAProxy skips every later use_backend when the map names no backend; anvil \
+                 would try them"
+                    .to_string(),
+            );
+        }
+        if state.taint.all || state.taint.headers.contains("host") {
+            return Err("an earlier rule changes the Host the map reads".to_string());
+        }
+        if let Some(f) = fallback {
+            self.site_for(f, "")
+                .map_err(|why| format!("the map's default cannot be used: {why}"))?;
+        }
+        let (source, text) = self.files.read(file)?;
+        let mut entries = BTreeMap::new();
+        let mut order = Vec::new();
+        let mut omitted = Vec::new();
+        for (at, entry) in data_lines(&text) {
+            let fields: Vec<&str> = entry.split_whitespace().collect();
+            let why = match fields.as_slice() {
+                [key, _] if !plain_host(key) || key.bytes().any(|b| b.is_ascii_uppercase()) => {
+                    "its key is not a lower-case host without a port"
+                }
+                [key, _] if entries.contains_key(*key) => {
+                    "its key repeats an earlier one (the first is used)"
+                }
+                [_, value] if self.site_for(value, "").is_err() => {
+                    "its backend does not exist or is not translated"
+                }
+                [key, value] => {
+                    entries.insert(key.to_string(), value.to_string());
+                    order.push(format!("{key} {value}"));
+                    continue;
+                }
+                _ => "it is not a key and one backend name",
+            };
+            omitted.push(format!("map file line {at} is left out: {why}"));
+        }
+        if fallback.is_some() && !omitted.is_empty() {
+            for why in &omitted {
+                self.report.reject(line, why.clone());
+            }
+            return Err(
+                "entries of the map are untranslatable, and anvil would give them the map's \
+                 default"
+                    .to_string(),
+            );
+        }
+        for why in omitted {
+            self.report
+                .reject(line, format!("{why}; its host goes to the default backend"));
+        }
+        targets.extend(entries.values().cloned());
+        let name = self.files.add(source, CopiedKind::Map, &order);
+        let from_map = table([("from_map", string(name))]);
+        let site = one("site", Value::Table(from_map));
+        if let Err(by) = rules.push(line.d.line, matcher.clone(), site, Kind::FromMap) {
+            self.unreachable(line, by);
+        }
+        if let Some(f) = fallback {
+            targets.insert(f.to_string());
+            let site = one("site", string(f));
+            // Shadowed only if the map rule was.
+            let _ = rules.push(line.d.line, matcher.clone(), site, Kind::Terminal);
+        }
+        self.report.note(
+            line.d.line,
+            "the map is looked up with the Host without its port or trailing dot, which \
+             HAProxy keeps",
+        );
+        Ok(())
+    }
+}
+
+/// The addresses of a `bind` line, whether they serve TLS, and whether certificates are
+/// named. Any option anvil does not reproduce refuses the line.
+fn bind(args: &[String]) -> Result<(Vec<SocketAddr>, bool, bool), &'static str> {
+    let (first, options) = args.split_first().ok_or("bind has no address")?;
+    let mut addresses = Vec::new();
+    for a in first.split(',') {
+        let (host, port) = a.rsplit_once(':').ok_or("not an address with a port")?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or("anvil binds one fixed port per address")?;
+        let ip = match host {
+            "" | "*" => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            "::" => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            _ => host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse()
+                .map_err(|_| "anvil binds IP addresses only")?,
+        };
+        addresses.push(SocketAddr::new(ip, port));
+    }
+    let (mut tls, mut certificates) = (false, false);
+    let mut options = options.iter().map(String::as_str);
+    while let Some(option) = options.next() {
+        match option {
+            "ssl" => tls = true,
+            "crt" | "crt-list" if options.next().is_some() => certificates = true,
+            // anvil offers exactly these, and TLS 1.2 and 1.3.
+            "alpn" if options.next() == Some("h2,http/1.1") => {}
+            "ssl-min-ver" if options.next() == Some("TLSv1.2") => {}
+            _ => return Err("the bind line has an option anvil cannot reproduce"),
+        }
+    }
+    if certificates && !tls {
+        return Err("certificates without ssl");
+    }
+    Ok((addresses, tls, certificates))
+}

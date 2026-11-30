@@ -568,6 +568,84 @@ provider, is in [`acme-staging-run.md`](acme-staging-run.md). Until it has been 
 as tested only against Pebble and a fake DNS server on loopback. On-demand TLS, External Account
 Binding and API-key auth for OCI are not built (see the follow-ups doc).
 
+## Importing from HAProxy
+
+```sh
+anvil import haproxy /path/to/haproxy.cfg --out /path/to/new-dir --dry-run
+anvil import haproxy /path/to/haproxy.cfg --out /path/to/new-dir
+```
+
+The converter reads the config and the map and list files it names, and writes `anvil.toml`,
+copies of those files in anvil's format, and `unsupported.txt`. It opens no connection and runs
+nothing. **Review all of it before use, and compare both servers with real traffic before any
+cutover.**
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every directive was translated or noted. |
+| 1 | The output was written, but something was not translated: read `unsupported.txt`. |
+| 2 | No usable output: unreadable input, a parse error, an unwritable directory, or no listener could be translated (then only `unsupported.txt` is written). |
+
+`--dry-run` makes the same checks, prints the same report and writes nothing.
+
+**When something is not translated, the new config behaves differently.** A rule that is left out
+does not deny, redirect, limit or route anything, so its requests fall through to later rules and
+the default backend. Entries marked `SECURITY:` concern blocking, authentication, rate limits,
+client addresses or TLS verification. A condition with one untranslatable part drops the whole
+rule. anvil has no `allow`: after an `http-request allow` (or `auth`, `return`, or an unknown
+action) that is left out, no later `http-request` rule of that section is translated, so a `deny`
+behind it is missing until you rewrite the pair. When any item is untranslated, `anvil.toml` says
+`INCOMPLETE` at the top.
+
+What is translated (anything else is listed):
+
+- `global`: `maxconn`; `user` (written, but anvil does not apply it, so it is also listed).
+- `mode http` frontends, backends and listen sections, with their `defaults`. `mode tcp`
+  (HAProxy's default) is not supported.
+- `bind` on IP addresses, with `ssl`, `crt`, `crt-list`, `alpn h2,http/1.1` and
+  `ssl-min-ver TLSv1.2`.
+- Named ACLs: `path`, `path_beg`, `method`, `src` (also `-f` lists), `hdr(host) -i`,
+  `req.fhdr(...)` exact (with case) and `-m found`, header substring with `-i`, `var(txn.x)
+  -m str`, and `sc0`/`sc1`/`sc2` `http_req_rate` with `gt` or `ge`. Anonymous `{ }` ACLs are not
+  translated.
+- `http-request`: `deny`, `tarpit`, `redirect location`, `redirect prefix ... drop-query`,
+  `set-header`, `del-header`, `set-var(txn.x) str(...)`, `track-sc0..2 src`. Literal values only.
+- `http-response`: unconditional `set-header` and `del-header`.
+- `use_backend` by name, or by a lower-cased Host looked up in an exact map (the last
+  `use_backend` only), and `default_backend`.
+- `stick-table` of type `ip` or `ipv6`.
+- `server host:port` with `check`, `inter`, `rise`, `fall`; `balance roundrobin`;
+  `option httpchk` with `http-check send` and `expect status`. A server with any other option is
+  left out.
+
+Nothing at or after a line continued with a trailing backslash is translated, and neither is
+anything inside `.if` blocks, after an `.include` in the same section, or holding an environment
+variable.
+
+Differences that remain even at exit 0 are printed as notes and repeated at the top of
+`anvil.toml`. The ones to check first:
+
+- `path` matchers read the percent-decoded path with repeated slashes merged; HAProxy reads it as
+  received. `host` matchers ignore a port and trailing dot. In both cases anvil matches more
+  spellings, and a negated match correspondingly fewer.
+- anvil's own defaults apply: forwarding headers, allowed methods, body and header limits,
+  upstream timeouts, empty bodies on generated answers (see the rest of this document).
+
+TLS listeners read `anvil-store/certs`, relative to the directory anvil is started in. Fill it with
+`anvil import certbot <letsencrypt dir> --store anvil-store` (see above). The converter reads and
+copies no certificate or key and never adds `[acme]`.
+
+Files and secrets:
+
+- Map and list files are resolved against the config's directory. A path that is absolute or leads
+  outside it (symlinks included) is listed, not copied.
+- The output directory may not be the config's own. Only files the converter wrote earlier are
+  overwritten; any other file or a symlink at a destination stops the run. Files are created with
+  mode 600: `anvil.toml` holds any header values the HAProxy config held, so keep it as private.
+  Files from an earlier run that this run does not write stay behind.
+- `unsupported.txt` and the printed report replace credentials with `<redacted>` (a best effort
+  by name: authorization, cookie, key, token, secret, password and similar). Look before sharing.
+
 ## Upstreams
 
 ```toml

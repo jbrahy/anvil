@@ -704,3 +704,115 @@ fn validate_prints_table_memory() {
         "{verbose}"
     );
 }
+
+const HAPROXY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../anvil-haproxy/tests/fixtures"
+);
+
+/// `anvil import haproxy <cfg> --out <out> [extra]`.
+fn import(cfg: &Path, out: &Path, extra: &[&str]) -> assert_cmd::assert::Assert {
+    anvil()
+        .args(["import", "haproxy"])
+        .arg(cfg)
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .assert()
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(HAPROXY).join(name)
+}
+
+#[test]
+fn exit_code_matches_report_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["chain.cfg", "stick.cfg", "tls.cfg", "maps.cfg"] {
+        let out = tmp.path().join(name);
+        import(&fixture(name), &out, &[]).code(0);
+        anvil()
+            .arg("validate")
+            .arg(out.join("anvil.toml"))
+            .assert()
+            .code(0);
+    }
+    // Regression: the printed report shows a password from the config.
+    import(&fixture("unsupported.cfg"), &tmp.path().join("u"), &[])
+        .code(1)
+        .stdout(predicates::str::contains("SECURITY"))
+        .stdout(predicates::str::contains("frobnicate"))
+        .stdout(predicates::str::contains("not-a-real-password").not());
+    // A missing input, an unparsable one and a directory are fatal.
+    let missing = tmp.path().join("missing");
+    import(&fixture("no-such.cfg"), &missing, &[]).code(2);
+    assert!(!missing.exists());
+    // Regression: a parse error echoes the line, which may hold a credential.
+    let bad = tmp.path().join("bad.cfg");
+    std::fs::write(&bad, "global\n  log \"unterminated-example\n").unwrap();
+    import(&bad, &missing, &[])
+        .code(2)
+        .stderr(predicates::str::contains("line 2"))
+        .stderr(predicates::str::contains("unterminated-example").not());
+    import(tmp.path(), &missing, &[]).code(2);
+    assert!(!missing.exists());
+    // An output directory that cannot be made, and the input's own directory.
+    let file = tmp.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    import(&fixture("chain.cfg"), &file.join("out"), &[]).code(2);
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("a.cfg"),
+        "defaults\n mode http\nfrontend f\n bind 127.0.0.1:1\n",
+    )
+    .unwrap();
+    import(&src.join("a.cfg"), &src, &[]).code(2);
+    assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1);
+}
+
+#[test]
+fn nothing_translatable_is_fatal_but_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("tcp.cfg");
+    std::fs::write(&cfg, "frontend f\n bind 127.0.0.1:1\n").unwrap();
+    let out = tmp.path().join("out");
+    import(&cfg, &out, &["--dry-run"]).code(2);
+    assert!(!out.exists());
+    import(&cfg, &out, &[])
+        .code(2)
+        .stderr(predicates::str::contains("no listener"));
+    assert!(out.join("unsupported.txt").exists());
+    assert!(!out.join("anvil.toml").exists());
+}
+
+#[test]
+fn output_written_even_with_unsupported_directives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    import(&fixture("unsupported.cfg"), &out, &[]).code(1);
+    anvil()
+        .arg("validate")
+        .arg(out.join("anvil.toml"))
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"));
+    let report = std::fs::read_to_string(out.join("unsupported.txt")).unwrap();
+    assert!(report.contains("frobnicate"), "{report}");
+    // Regression: unsupported.txt holds a password from the config.
+    assert!(!report.contains("not-a-real-password"), "{report}");
+    let toml = std::fs::read_to_string(out.join("anvil.toml")).unwrap();
+    assert!(toml.lines().take(3).any(|l| l.contains("INCOMPLETE")));
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    import(&fixture("chain.cfg"), &out, &["--dry-run"])
+        .code(0)
+        .stdout(predicates::str::contains("dry run, nothing written"));
+    import(&fixture("unsupported.cfg"), &out, &["--dry-run"]).code(1);
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}

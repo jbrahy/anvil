@@ -9,4 +9,12 @@ publish = false
 workspace = true
 
 [dependencies]
+anvil-config = { path = "../anvil-config" }
+anvil-policy = { path = "../anvil-policy" }
+ipnet = "2.12.2"
 thiserror = "2.0.21"
+toml = "1.2.2"
+
+[dev-dependencies]
+http = "1.5.0"
+tempfile = "3.27.0"
