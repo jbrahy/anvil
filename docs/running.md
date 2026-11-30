@@ -1118,7 +1118,10 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   `/etc/letsencrypt/live` does not drop every certificate at the next reload.
 - **Stray entries are warnings.** A file in `cert_dir` (a README) or an entry whose name
   starts with a dot (`.DS_Store`) is not a certificate: it is logged at warn level and
-  listed as `warning: ...`, as at startup. A directory whose name starts with a dot is
+  listed as `warning: ...`, as at startup. A name that loaded before is never stray: a
+  certificate directory replaced by a regular file (or a link to one) is a broken
+  certificate directory, so it keeps its certificate and is reported as an `error:` line
+  (`anvil reload` exits 3), as above. Remove the entry to stop serving it. A directory whose name starts with a dot is
   skipped without being read, whatever it holds, so renaming a certificate directory to a
   dot name (`b` to `.b.disabled`) and reloading disables it: the old name is gone, so its
   certificate is dropped. Renaming it back and reloading serves it again.

@@ -19,7 +19,7 @@ const MAX_FILE: u64 = 1 << 20;
 /// it before (by `CertStore::load_keeping`) stays in the store in its place. `stray`: the
 /// entry is not a certificate directory at all (a file such as a README, or a name that
 /// starts with a dot such as `.DS_Store`, which is never loaded), worth a warning rather
-/// than an error.
+/// than an error. An entry whose name was loaded before is never stray.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "certificate directory {}: {reason}{}",
@@ -82,7 +82,9 @@ impl CertStore {
     /// links finds neither `privkey.pem` nor `fullchain.pem` (both not found), is dropped:
     /// removing a directory or both files (or the files their links lead to) is how a
     /// certificate stops being served. Any other error on either file (a directory anvil may
-    /// not search, an I/O error) keeps the previous entry. The `default` failing stays fatal,
+    /// not search, an I/O error) keeps the previous entry, and so does something that is not
+    /// a directory where one was (a regular file, a link to one): a name loaded before is
+    /// never taken for a stray entry. The `default` failing stays fatal,
     /// as in `load`: the caller keeps everything it serves (a failed reload), which drops
     /// nothing.
     pub fn load_keeping(
@@ -153,15 +155,16 @@ fn load_listed(
     let mut errors = Vec::new();
     for (path, name, reason) in failed {
         let dot = name.starts_with('.');
-        let kept = previous
-            .iter()
-            .find(|e| !dot && e.name == name)
+        let before = previous.iter().find(|e| !dot && e.name == name);
+        let kept = before
             .filter(|_| holds_a_pair_file(&path))
             .filter(|e| !covered(&e.dns_names, &entries[..fresh]));
         if let Some(e) = kept {
             entries.push(e.clone());
         }
-        let stray = dot || std::fs::metadata(&path).is_ok_and(|m| !m.is_dir());
+        // A name loaded before is a broken certificate (an error), whatever is there now.
+        let stray =
+            before.is_none() && (dot || std::fs::metadata(&path).is_ok_and(|m| !m.is_dir()));
         errors.push(LoadError {
             dir: path,
             reason,
@@ -204,10 +207,18 @@ fn covered(names: &[String], fresh: &[Arc<CertEntry>]) -> bool {
 }
 
 /// Whether the directory at `path` may still hold its `privkey.pem` or `fullchain.pem`:
-/// false only when following links finds neither (not found, or `path` not a directory).
-/// Any other error (permission denied, an I/O error, a stale handle) counts as there, so a
-/// directory anvil cannot read for a while keeps its certificate rather than being dropped.
+/// false only when following links finds nothing at `path`, or finds a directory holding
+/// neither file (both not found). Something that is not a directory at `path` (a regular
+/// file, a link to one, a FIFO) counts as there: it is not how a certificate is removed, so
+/// in doubt the previous certificate is kept and the error reported. Any other error
+/// (permission denied, an I/O error, a stale handle) counts as there too, so a directory
+/// anvil cannot read for a while keeps its certificate rather than being dropped.
 fn holds_a_pair_file(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return true,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    }
     let gone = |e: io::Error| {
         matches!(
             e.kind(),

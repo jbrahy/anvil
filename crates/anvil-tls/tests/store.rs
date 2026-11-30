@@ -638,6 +638,62 @@ fn a_certificate_directory_that_cannot_be_read_keeps_its_certificate() {
     );
 }
 
+/// Audit M4 (R9). Regression caught: a loaded certificate directory replaced by a regular
+/// file (or a link to one) was reported as stray, a warning, and dropped: its names fell
+/// to the default certificate and `anvil reload` exited 0. A name loaded before is never
+/// stray. Something that is not a directory where one was is not how a certificate is
+/// removed (removing the entry is), so the previous entry is kept and reported as an
+/// error, until fresh entries cover its names.
+#[cfg(unix)]
+#[test]
+fn a_loaded_directory_now_a_file_keeps_its_certificate_and_is_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    for d in ["a", "file", "linked", "covered"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    for d in ["file", "linked", "covered"] {
+        std::fs::remove_dir_all(t.path().join(d)).unwrap();
+    }
+    std::fs::write(t.path().join("file"), "x").unwrap();
+    std::fs::write(t.path().join("covered"), "x").unwrap();
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), t.path().join("linked")).unwrap();
+    // A fresh directory now serves covered.example: the kept entry gives way to it.
+    write_cert(t.path(), "covered2", &["covered.example"]);
+
+    let (store, errs) = CertStore::load_keeping(t.path(), None, &previous).unwrap();
+    let stray: Vec<bool> = errs.iter().map(|e| e.stray).collect();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["a", "covered2", "file", "linked"]);
+    assert_eq!(
+        errs,
+        [
+            ("covered".to_string(), false),
+            ("file".to_string(), true),
+            ("linked".to_string(), true),
+        ]
+    );
+    assert_eq!(
+        stray,
+        [false, false, false],
+        "a name loaded before is never stray"
+    );
+    let r = SniResolver::new(&store);
+    for n in ["file.example", "linked.example"] {
+        assert!(r.select(Some(n)).is_some(), "{n} still served");
+    }
+
+    // Removing the entry is what stops serving it.
+    std::fs::remove_file(t.path().join("file")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), None, store.entries()).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert!(!dirs.contains(&"file".to_string()), "{dirs:?}");
+}
+
 /// Regression caught: a stray file in the certificate directory (`.DS_Store`, a README)
 /// reported like a broken certificate, which a reload logs at error level every time; and
 /// a directory whose name starts with a dot, called stray, is loaded and served all the
