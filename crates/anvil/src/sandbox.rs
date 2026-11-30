@@ -128,6 +128,8 @@ enum Use {
     CertDir,
     /// A directory read and written.
     DirReadWrite,
+    /// A directory read, never written (a `[handlers.static_files]` root).
+    DirRead,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
 }
@@ -202,6 +204,13 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         && let Some((dir, _)) = config.cert_store()
     {
         need("[tls] cert_dir".to_string(), dir, Use::CertDir);
+    }
+    for (name, s) in &config.handlers.static_files {
+        need(
+            format!("[handlers.static_files.{name}] root"),
+            s.root.clone(),
+            Use::DirRead,
+        );
     }
     for (name, u) in &config.upstreams {
         if let Some(p) = u.tls.as_ref().and_then(|t| t.ca_file.as_ref()) {
@@ -446,6 +455,10 @@ impl Grants<'_> {
                     self.dir(&n.what, &n.path)?
                 };
                 self.write.push(dir);
+            }
+            Use::DirRead => {
+                let dir = self.dir(&n.what, &n.path)?;
+                self.read.push(dir);
             }
             Use::SocketDir => {
                 let dir = self.dir(&n.what, &n.path)?;
@@ -1114,6 +1127,11 @@ impl Guard {
                 Ok(()) => None,
                 Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
                 Err(_) => Some(outside("writing", "extra_read_write")),
+            },
+            Use::DirRead => match beneath(&self.read_dirs, &resolved) {
+                Ok(()) => None,
+                Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
+                Err(_) => Some(outside("reading", "extra_read")),
             },
             Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
                 format!(
