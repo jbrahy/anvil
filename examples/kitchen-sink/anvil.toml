@@ -104,7 +104,7 @@ auth = "none"
 # credentials_file = "/path/outside/the/repo/cdp.key"
 max_timeout_seconds = 90           # offered to clients: sign for this long
 max_authorization_seconds = 3600   # accepted, never offered: some clients sign for an hour
-replay_capacity = 131072           # charged payments remembered; paid req/s = this / (3600 + 60)
+replay_capacity = 131072           # charged payments remembered; paid req/s = this / (3600 + 120)
 bot_list = "bots.list"              # replaces the built-in bot list
 bot_list_extra = "bots-extra.list"  # adds to it
 

@@ -3,8 +3,9 @@
 //! after it may have been charged.
 //!
 //! An entry is keyed by the payer address and the EIP-3009 nonce (as bytes, so hex case does
-//! not matter) and lives until the authorization's `validBefore`, after which the chain
-//! refuses it anyway. The holder of a [`Claim`] decides when its entry goes: released when
+//! not matter) and lives until the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`
+//! (the chain refuses it after `validBefore` anyway; the skew covers a wall clock stepped
+//! forward). The holder of a [`Claim`] decides when its entry goes: released when
 //! nothing was charged (so an honest retry of the same signature works), kept when it was or
 //! may have been. When the record is full, even after dropping expired entries, new payments
 //! are refused: the check is never skipped. Nothing here prints a key.
@@ -16,7 +17,7 @@
 //! they count against it: a kept entry is never refused room, so the record holds at most
 //! the capacity plus the in-flight cap.
 
-use crate::local::LocalReject;
+use crate::local::{CLOCK_SKEW_SECONDS, LocalReject};
 use crate::types::PaymentPayload;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -104,7 +105,7 @@ impl fmt::Display for ReplayRefusal {
 impl std::error::Error for ReplayRefusal {}
 
 struct Entry {
-    /// The authorization's `validBefore`.
+    /// When the entry may go: the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`.
     expiry: u64,
     /// The claim that recorded it.
     id: u64,
@@ -136,7 +137,7 @@ impl Entries {
         Some(entry)
     }
 
-    /// Drops every entry whose `validBefore` is at or before `now`.
+    /// Drops every entry whose expiry (`validBefore` plus the skew) is at or before `now`.
     fn prune(&mut self, now: u64) {
         while let Some(&(at, key)) = self.order.first() {
             if at > now {
@@ -181,7 +182,7 @@ impl ReplaySet {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Records `key` in flight until `valid_before`, if fewer than the in-flight cap are in
+    /// Records `key` in flight until `valid_before` plus the skew, if fewer than the in-flight cap are in
     /// flight and fewer than `capacity` are kept. Call before verify: of two requests with
     /// the same authorization, only the first gets a claim. Expired entries are dropped
     /// first.
@@ -193,6 +194,12 @@ impl ReplaySet {
         capacity: usize,
     ) -> Result<Claim, ReplayRefusal> {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // Kept past `validBefore` by the skew, so a wall clock stepped forward by up to the
+        // skew cannot drop an entry while its authorization is still live. Dropped at
+        // reading `r >= validBefore + skew` with the clock `d <= skew` ahead, the true time
+        // is `r - d >= validBefore`: the authorization has expired, and `local_check`
+        // refuses it once the clock is set back. Sooner, the replay would pass locally.
+        let expiry = valid_before.saturating_add(CLOCK_SKEW_SECONDS);
         let mut entries = self.lock();
         entries.prune(now);
         if entries.map.contains_key(&key) {
@@ -206,12 +213,12 @@ impl ReplaySet {
         entries.map.insert(
             key,
             Entry {
-                expiry: valid_before,
+                expiry,
                 id,
                 kept: false,
             },
         );
-        entries.order.insert((valid_before, key));
+        entries.order.insert((expiry, key));
         entries.in_flight += 1;
         drop(entries);
         Ok(Claim {
@@ -396,16 +403,17 @@ mod tests {
             Some(ReplayRefusal::InUse)
         );
         assert_eq!(set.len(), 3);
-        // Key 1 expires at NOW + 10: the next claim prunes it and fits.
-        let c = set.claim(key(4), NOW + 60, at(NOW + 10), 3).unwrap();
+        // Key 1 expires at NOW + 10 plus the skew: the next claim prunes it and fits.
+        let later = at(NOW + 10 + CLOCK_SKEW_SECONDS);
+        let c = set.claim(key(4), NOW + 60, later, 3).unwrap();
         c.keep();
         assert_eq!(set.len(), 3);
         assert_eq!(
-            set.claim(key(5), NOW + 60, at(NOW + 10), 3).err(),
+            set.claim(key(5), NOW + 60, later, 3).err(),
             Some(ReplayRefusal::Full)
         );
         c.release();
-        assert!(set.claim(key(5), NOW + 60, at(NOW + 10), 3).is_ok());
+        assert!(set.claim(key(5), NOW + 60, later, 3).is_ok());
     }
 
     /// Regression caught (in-flight entries filling the record): a payer who never pays
@@ -453,27 +461,30 @@ mod tests {
         assert_eq!((set.in_flight(), set.kept()), (0, 1));
         // Expired entries leave both counts.
         let _armed = set.claim(key(5), NOW + 30, at(NOW), capacity).unwrap();
-        assert!(set.claim(key(6), NOW + 90, at(NOW + 60), capacity).is_ok());
+        let later = at(NOW + 60 + CLOCK_SKEW_SECONDS);
+        assert!(set.claim(key(6), NOW + 150, later, capacity).is_ok());
         assert_eq!((set.in_flight(), set.kept(), set.len()), (0, 0, 0));
         assert_eq!(MAX_IN_FLIGHT_CLAIMS, 8192);
     }
 
-    /// Regression caught: an entry living past its `validBefore` (the record fills with
-    /// dead authorizations) or dropped before it (a replay inside the window succeeds); or
-    /// a slow request whose entry expired removing the entry a later claim made for the key.
+    /// Regression caught: an entry living past its `validBefore` plus the skew (the record
+    /// fills with dead authorizations) or dropped before it (a replay inside the window
+    /// succeeds); or a slow request whose entry expired removing the entry a later claim
+    /// made for the key.
     #[test]
-    fn entries_expire_at_valid_before() {
+    fn entries_expire_after_the_skew() {
+        let s = CLOCK_SKEW_SECONDS;
         let set = Arc::new(ReplaySet::default());
         set.claim(key(1), NOW + 30, at(NOW), 8).unwrap().keep();
         assert_eq!(
-            set.claim(key(1), NOW + 30, at(NOW + 29), 8).err(),
+            set.claim(key(1), NOW + 30, at(NOW + 29 + s), 8).err(),
             Some(ReplayRefusal::InUse)
         );
-        let late = set.claim(key(1), NOW + 90, at(NOW + 30), 8).unwrap();
+        let late = set.claim(key(1), NOW + 150, at(NOW + 30 + s), 8).unwrap();
         assert_eq!(set.len(), 1);
 
         let old = set.claim(key(2), NOW + 5, at(NOW), 8).unwrap();
-        let new = set.claim(key(2), NOW + 90, at(NOW + 5), 8).unwrap();
+        let new = set.claim(key(2), NOW + 150, at(NOW + 5 + s), 8).unwrap();
         drop(old);
         assert_eq!(
             set.len(),
@@ -481,12 +492,47 @@ mod tests {
             "the expired claim removed its successor's entry"
         );
         assert_eq!(
-            set.claim(key(2), NOW + 90, at(NOW + 6), 8).err(),
+            set.claim(key(2), NOW + 150, at(NOW + 6 + s), 8).err(),
             Some(ReplayRefusal::InUse)
         );
         new.release();
         late.release();
         assert!(set.is_empty());
+    }
+
+    /// Regression (round 2): a forward step of the wall clock pruning kept entries at once,
+    /// so after the clock is set back a replay inside the authorization's real window is
+    /// accepted. An entry lives until `validBefore` plus the clock skew: a claim the second
+    /// before still reads as in use, one at that second finds it gone (as `local_check`
+    /// treats an authorization as expired at its `validBefore`).
+    #[test]
+    fn entries_outlive_valid_before_by_the_skew() {
+        let skew = crate::local::CLOCK_SKEW_SECONDS;
+        let set = Arc::new(ReplaySet::default());
+        let vb = NOW + 30;
+        set.claim(key(1), vb, at(NOW), 8).unwrap().keep();
+        let _armed = set.claim(key(2), vb, at(NOW), 8).unwrap();
+        for t in [vb, vb + 1, vb + skew - 1] {
+            assert_eq!(
+                set.claim(key(1), vb, at(t), 8).err(),
+                Some(ReplayRefusal::InUse),
+                "kept, clock at validBefore + {}",
+                t - vb
+            );
+            assert_eq!(
+                set.claim(key(2), vb, at(t), 8).err(),
+                Some(ReplayRefusal::InUse),
+                "in flight, clock at validBefore + {}",
+                t - vb
+            );
+        }
+        assert_eq!((set.kept(), set.in_flight()), (1, 1));
+        let _c = set.claim(key(1), vb, at(vb + skew), 8).unwrap();
+        assert_eq!(
+            (set.kept(), set.in_flight()),
+            (0, 1),
+            "both pruned, one new claim"
+        );
     }
 
     /// Regression caught: the payer or nonce compared as text, so a replay in other hex case

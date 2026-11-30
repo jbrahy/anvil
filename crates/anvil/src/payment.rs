@@ -11,9 +11,9 @@
 //! so of two requests carrying it only one reaches the facilitator. The entry is released
 //! whenever nothing was charged (verify failed, the response was not settled, the
 //! facilitator answered that settle failed and named no transaction, or settle was never
-//! called) and kept until the authorization's `validBefore` once it was, or may have been:
-//! settle succeeded, it failed naming a transaction, or its call failed or was cut short
-//! with the outcome unknown.
+//! called) and kept until the authorization's `validBefore` plus the clock skew once it
+//! was, or may have been: settle succeeded, it failed naming a transaction, or its call
+//! failed or was cut short with the outcome unknown.
 
 use crate::access_log::{OutcomeKind, X402Log};
 use crate::core::{LocalParts, error_parts};

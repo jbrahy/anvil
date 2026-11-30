@@ -2354,13 +2354,15 @@ facilitator and the upstream again, but the facilitator refuses it at verify or 
 so the response is discarded and the client gets a `402`: it is never served twice and never
 charged twice.
 
-- An entry is made before verify and lives until the authorization's `validBefore`, which the local
-  check holds to at most `max_authorization_seconds` plus 60 seconds away.
+- An entry is made before verify and lives until 60 seconds after the authorization's
+  `validBefore`, which the local check holds to at most `max_authorization_seconds` plus 60 seconds
+  away. The extra 60 seconds cover a system clock stepped forward by up to a minute: an entry
+  dropped early could be replayed once the clock is set back.
 - It is removed at once when nothing was charged, so the same signature can be retried: verify said
   invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator answered that
   settle failed and named no transaction, settle was refused by the in-flight cap (no call), or the
   request ended before settle.
-- It is kept until `validBefore` when the payment was charged, or may have been: settle succeeded,
+- It is kept until it expires when the payment was charged, or may have been: settle succeeded,
   the facilitator answered that settle failed but named a transaction (it may still land on chain),
   or the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
   `settle_outcome_unknown` should check the chain before signing a new authorization, because the
@@ -2370,9 +2372,11 @@ charged twice.
   the check.
   - Kept entries: at most `replay_capacity` (default 65,536). Each is a verified payment that was,
     or may have been, charged, so filling it takes that many payments that reached settle within
-    one authorization lifetime. Sustained, that is `replay_capacity / (max_authorization_seconds + 60)`
-    paid requests a second: about 546 a second at the defaults (65,536 over 120 seconds), but only
-    about 18 a second with `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
+    one entry lifetime, at most `max_authorization_seconds + 120` seconds (the window, 60 seconds
+    of clock skew in `validBefore`, and the 60 seconds an entry outlives it). Sustained, that is
+    `replay_capacity / (max_authorization_seconds + 120)` paid requests a second: about 364 a
+    second at the defaults (65,536 over 180 seconds), but only about 18 a second with
+    `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
     window to keep the same rate. A request that may be charged is always given room, so the kept
     entries can pass the capacity by the in-flight cap.
   - In-flight entries (being verified, or verified and waiting for the response to settle): at
