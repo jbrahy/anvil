@@ -2121,7 +2121,9 @@ then = [{ handler = "docs" }]
   `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv` and `$HOME`); a
   directory beneath one of them (`/srv/www/docs`) is fine. Paths are compared with symbolic
   links resolved, and the error names `[handlers.static_files.<name>] root`, the path and
-  what it collides with. A `root` that does not exist is reported by the handler instead.
+  what it collides with. A `root` that does not exist or cannot be resolved is refused too.
+  The root is resolved once, at load, and the check, the sandbox and the handler all use
+  that one resolved path.
 - The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
   that resolves outside `root` (through a symbolic link, say) is 404. A directory without
   a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.

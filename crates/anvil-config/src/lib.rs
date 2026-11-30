@@ -8,7 +8,7 @@ pub mod paths;
 pub mod schema;
 
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use data::{
     BinaryFile, DataSet, LoadedConfig, MAX_ASN_DATABASE_BYTES, RawEntry, RawFile, load,
@@ -47,10 +47,22 @@ fn parse_table(table: toml::Table, file: &Path) -> Result<Config, Diagnostic> {
     })
 }
 
+/// A `[handlers.static_files]` root, already joined to the config file's directory,
+/// resolved once for everything that uses it (the B4 check, the sandbox, the handler):
+/// canonical when it resolves, else made absolute (against the working directory, as the
+/// config path itself is), so a root that does not resolve is still refused by name.
+fn resolve_root(joined: &Path) -> PathBuf {
+    std::fs::canonicalize(joined)
+        .or_else(|_| std::path::absolute(joined))
+        .unwrap_or_else(|_| joined.to_path_buf())
+}
+
 /// The config at `config_path` with its `conf.d` files merged in (see [`confd`]), parsed,
 /// with each `[handlers.static_files]` root joined to the config file's directory (so a
 /// relative one resolves there, as map, list and `[asn]` paths do; an absolute one is
-/// kept). No data file is read.
+/// kept) and resolved once, canonical when it exists. Everything after this (the B4
+/// check, the sandbox, the handler) takes the root as it is here and never joins it
+/// again. No data file is read.
 pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
     let files = confd::member_files(config_path)?;
     let mut config = if files.len() == 1 {
@@ -65,7 +77,7 @@ pub fn parse_config(config_path: &Path) -> Result<Config, Diagnostic> {
     };
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     for s in config.handlers.static_files.values_mut() {
-        s.root = base.join(&s.root);
+        s.root = resolve_root(&base.join(&s.root));
     }
     Ok(config)
 }

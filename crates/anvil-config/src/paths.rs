@@ -95,20 +95,32 @@ fn guarded(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
 /// expose anvil's own files: a root that is, sits inside, or holds the config file's
 /// directory, the `[acme]` store, `[tls] cert_dir`, the admin socket's directory or the
 /// directory of a credentials file; and a root that is or holds one of the
-/// [broad directories](broad_dirs). A root that cannot be resolved is left to the
-/// handler, which reports it. Paths are compared resolved (symlinks followed).
+/// [broad directories](broad_dirs). A root that cannot be resolved is refused too. `config`
+/// comes from [`crate::parse_config`], so each root is already resolved against the config
+/// file's directory. Paths are compared resolved (symlinks followed).
 pub fn static_root_problems(config: &Config, config_path: &Path) -> Vec<Diagnostic> {
     let statics = &config.handlers.static_files;
     if statics.is_empty() {
         return Vec::new();
     }
-    let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let guarded = guarded(config, config_path);
     let broad = broad_dirs();
     let mut out = Vec::new();
     for (name, s) in statics {
-        let Ok(root) = std::fs::canonicalize(base.join(&s.root)) else {
-            continue;
+        // Resolved once by `parse_config`, never joined again here.
+        let root = match std::fs::canonicalize(&s.root) {
+            Ok(root) => root,
+            Err(e) => {
+                out.push(Diagnostic {
+                    file: config_path.to_path_buf(),
+                    line: None,
+                    message: format!(
+                        "[handlers.static_files.{name}] root {} cannot be resolved: {e}",
+                        s.root.display()
+                    ),
+                });
+                continue;
+            }
         };
         let head = format!("[handlers.static_files.{name}] root {}", s.root.display());
         let shown = if root == s.root {

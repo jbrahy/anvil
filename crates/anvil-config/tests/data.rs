@@ -120,11 +120,10 @@ fn a_relative_static_root_resolves_against_the_config_directory() {
     )
     .unwrap();
     let loaded = anvil_config::load(&path).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(
-        loaded.config.handlers.static_files["w"].root,
-        conf.join("../www")
-    );
-    // An absolute root is kept as written.
+    // Resolved once, canonical: nothing after the load joins it again.
+    let www = fs::canonicalize(dir.path().join("www")).unwrap();
+    assert_eq!(loaded.config.handlers.static_files["w"].root, www);
+    // An absolute root resolves to the same place.
     let abs = dir.path().join("www");
     fs::write(
         &path,
@@ -135,5 +134,5 @@ fn a_relative_static_root_resolves_against_the_config_directory() {
     )
     .unwrap();
     let loaded = anvil_config::load(&path).unwrap();
-    assert_eq!(loaded.config.handlers.static_files["w"].root, abs);
+    assert_eq!(loaded.config.handlers.static_files["w"].root, www);
 }

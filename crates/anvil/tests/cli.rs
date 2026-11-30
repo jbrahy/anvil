@@ -1021,3 +1021,51 @@ fn a_static_root_over_the_config_directory_is_refused_by_validate_and_run() {
             .stderr(predicates::str::contains("the config file's directory"));
     }
 }
+
+/// Regression (fix round 1): with a relative config path, a relative static root was joined
+/// to the config directory twice by the B4 check (which then found nothing there and
+/// skipped it) but once by the handler, so `validate conf/anvil.toml` with `root = "."`
+/// passed and `run` served the config directory.
+#[test]
+fn a_static_root_over_a_relative_config_directory_is_refused() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(
+        conf.join("anvil.toml"),
+        "[handlers.static_files.w]\nroot = \".\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    for command in ["validate", "run"] {
+        anvil()
+            .current_dir(dir.path())
+            .args([command, "conf/anvil.toml"])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("[handlers.static_files.w] root"))
+            .stderr(predicates::str::contains("the config file's directory"));
+    }
+}
+
+/// Regression (fix round 1): a static root that did not resolve was skipped by the B4
+/// check. It is refused, naming the root.
+#[test]
+fn a_static_root_that_does_not_exist_is_refused() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \"../nope-anvil-missing\"\n\n[[listeners]]\n\
+         name = \"a\"\nbind = [\"127.0.0.1:0\"]\n",
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("[handlers.static_files.w] root"))
+        .stderr(predicates::str::contains("nope-anvil-missing"));
+}
