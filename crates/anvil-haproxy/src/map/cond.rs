@@ -24,9 +24,9 @@ impl Approximation {
         match self {
             Approximation::Path => {
                 "path matchers read the percent-decoded path with repeated slashes merged, \
-                 so anvil also matches encoded spellings, and anvil refuses with 400 a path \
-                 whose \";\" parameters, once removed, change a rule's answer; HAProxy \
-                 reads the path as received"
+                 so anvil also matches encoded spellings; anvil refuses an encoded \";\" \
+                 (%3B) with 400, and refuses with 400 a path whose \";\" parameters, once \
+                 removed, change a rule's answer; HAProxy reads the path as received"
             }
             Approximation::Host => {
                 "host matchers ignore a port and a trailing dot in the Host header, so anvil \
