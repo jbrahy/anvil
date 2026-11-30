@@ -56,13 +56,6 @@ const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 /// present: systemd-resolved and systemd's user database (NSS modules), nscd.
 const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
 
-/// Directories too broad to grant for a file the config names that sits directly in one of
-/// them (with the home directory, `$HOME`): only the file itself is granted. `/` is never
-/// granted as a directory at all.
-const BROAD: &[&str] = &[
-    "/", "/etc", "/root", "/home", "/usr", "/var", "/tmp", "/run", "/opt", "/srv",
-];
-
 /// Most links followed in a `[tls] cert_dir` (its entries and theirs).
 const MAX_CERT_LINKS: usize = 4096;
 
@@ -260,20 +253,6 @@ fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Ok(path)
-}
-
-/// `BROAD` and the home directory, resolved (those that exist), `/` always.
-fn broad_dirs() -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("/")];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for p in BROAD.iter().map(PathBuf::from).chain(home) {
-        if p.is_absolute()
-            && let Ok(r) = std::fs::canonicalize(&p)
-        {
-            out.push(r);
-        }
-    }
-    out
 }
 
 fn is_root(p: &Path) -> bool {
@@ -486,7 +465,7 @@ impl Grants<'_> {
 /// absolute and resolved; `/` is never a directory in it; a missing system path is left
 /// out, a missing configured one is an error.
 pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
-    plan(loaded, &broad_dirs()).map(|p| p.envelope)
+    plan(loaded, &anvil_config::paths::broad_dirs()).map(|p| p.envelope)
 }
 
 fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
@@ -593,7 +572,7 @@ fn startup_plan(
     upgrade_socket: Option<&Path>,
     preview: bool,
 ) -> io::Result<Plan> {
-    let mut plan = plan_with(loaded, &broad_dirs(), preview)?;
+    let mut plan = plan_with(loaded, &anvil_config::paths::broad_dirs(), preview)?;
     // An upgrade connects to the old anvil's admin socket after confinement (D7). One
     // that is not there gets no grant: connecting fails with its own error.
     if let Some(old) = upgrade_socket.and_then(|p| resolve(p).ok()) {

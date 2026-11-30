@@ -996,3 +996,28 @@ fn a_relative_static_root_validates_from_any_directory() {
         .assert()
         .success();
 }
+
+/// Regression (B4): a static root that is the config directory (or the ACME store, the
+/// certificate directory, the admin socket's directory, a credentials file's directory, `/`)
+/// passed `validate` and `run`, so `GET /anvil.toml` served the config.
+#[test]
+fn a_static_root_over_the_config_directory_is_refused_by_validate_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[handlers.static_files.w]\nroot = \".\"\n\n[[listeners]]\nname = \"a\"\n\
+         bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{ handler = \"w\" }]\n",
+    )
+    .unwrap();
+    for command in ["validate", "run"] {
+        anvil()
+            .args([command, path.to_str().unwrap()])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicates::str::contains("[handlers.static_files.w] root "))
+            .stderr(predicates::str::contains("the config file's directory"));
+    }
+}

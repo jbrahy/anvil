@@ -2106,7 +2106,19 @@ then = [{ handler = "docs" }]
 ```
 
 - `root` must be a directory. A relative `root` is relative to the config file's directory
-  (as map, list and `[asn]` paths are), not to the directory anvil was started in.
+  (as map, list and `[asn]` paths are), not to the directory anvil was started in. Since
+  `root` may not be inside the config file's directory (below), a relative `root` has to
+  lead out of it, as `../www` does.
+- `root` may not expose anvil's own files. `validate`, startup and every reload refuse a
+  `root` that is, sits inside, or holds any of: the config file's directory (so the config,
+  its `conf.d` and anything kept beside them); the `[acme]` store; `[tls] cert_dir`; the
+  directory of `[global] admin_socket`; the directory of `[x402] credentials_file` or of an
+  `[acme.dns.<label>] credentials_file`. It also refuses a `root` that is or holds `/` or
+  one of the broad system directories the [sandbox](#sandbox) never grants whole (`/etc`,
+  `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt`, `/srv` and `$HOME`); a
+  directory beneath one of them (`/srv/www/docs`) is fine. Paths are compared with symbolic
+  links resolved, and the error names `[handlers.static_files.<name>] root`, the path and
+  what it collides with. A `root` that does not exist is reported by the handler instead.
 - The request path (percent-decoded once) is joined onto `root` and canonicalized; a path
   that resolves outside `root` (through a symbolic link, say) is 404. A directory without
   a trailing `/` redirects (301) to add one; with one, its own `index.html` is served.

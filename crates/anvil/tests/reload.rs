@@ -512,3 +512,19 @@ then = [{ respond = { status = 200, body = "ok" } }]
         "the catch-all still applies"
     );
 }
+
+/// Regression (B4): a reload could point a static root at the config directory and serve
+/// the config. The reload is refused and the running config kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_serves_the_config_directory_is_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let bad = respond("[handlers.static_files.w]\nroot = \".\"", "two");
+    let errs = s.reload(&bad).await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[handlers.static_files.w] root ")
+                && e.contains("the config file's directory")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "one");
+}

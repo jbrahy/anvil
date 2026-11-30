@@ -159,7 +159,9 @@ pub fn read_asn_database(path: &Path) -> Result<BinaryFile, Vec<Diagnostic>> {
 ///
 /// When a `conf.d` directory sits next to `config_path`, every `*.toml` file in it is
 /// merged in too (sorted by filename); see [`crate::confd`] for the merge rules. Without
-/// one, this reads exactly `config_path`, with the same diagnostics as always.
+/// one, this reads exactly `config_path`, with the same diagnostics as always. A
+/// `[handlers.static_files]` root that would serve anvil's own files is refused (see
+/// [`crate::paths::static_root_problems`]).
 pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
     let config = parse_config(config_path).map_err(|d| vec![d])?;
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -175,6 +177,7 @@ pub fn load(config_path: &Path) -> Result<LoadedConfig, Vec<Diagnostic>> {
             message,
         })
         .collect();
+    errors.extend(crate::paths::static_root_problems(&config, config_path));
     for (name, def) in &config.maps {
         match read_map_file(&base.join(&def.file)) {
             Ok(f) => {

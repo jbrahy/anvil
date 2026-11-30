@@ -4,6 +4,7 @@ pub mod confd;
 pub mod data;
 pub mod diag;
 pub mod duration;
+pub mod paths;
 pub mod schema;
 
 use serde::Deserialize;
