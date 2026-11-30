@@ -1031,13 +1031,11 @@ impl Guard {
         out
     }
 
-    /// The config file at `path` read and parsed, then `check_config`. A file that does not
-    /// read or parse passes: loading it reports why.
+    /// The config file at `path` read and merged with its `conf.d` files (as loading it
+    /// does), then `check_config`. A config that does not read or parse passes: loading it
+    /// reports why.
     pub(crate) fn check_config_file(&self, path: &Path) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        match anvil_config::parse_str(&text, path) {
+        match anvil_config::parse_config(path) {
             Ok(config) => self.check_config(&config, path),
             Err(_) => Vec::new(),
         }
@@ -1240,6 +1238,45 @@ mod tests {
         assert!(
             needs.iter().any(|n| n.path == conf.join("../www")),
             "{needs:?}"
+        );
+    }
+
+    /// Regression: the reload guard judged the main config file alone, so a list (or map,
+    /// or static root) a `conf.d` file added outside the sandbox was not named as outside
+    /// it; the load then failed on a bare permission error instead.
+    #[cfg(unix)]
+    #[test]
+    fn the_reload_guard_judges_the_config_merged_with_conf_d() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        let path = conf.join("anvil.toml");
+        std::fs::write(&path, LISTENERS).unwrap();
+        let e = build_envelope(&anvil_config::load(&path).unwrap()).unwrap();
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check_config_file(&path).is_empty());
+
+        let outside = tempfile::tempdir().unwrap();
+        let list = outside.path().join("x.list");
+        std::fs::write(&list, "a.test\n").unwrap();
+        let confd = conf.join("conf.d");
+        std::fs::create_dir(&confd).unwrap();
+        std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let member = confd.join("x.toml");
+        std::fs::write(
+            &member,
+            format!(
+                "[lists.x]\nfile = {:?}\nkind = \"host\"\n",
+                list.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = guard.check_config_file(&path);
+        assert!(
+            refused.iter().any(|r| r.contains("list \"x\" file")),
+            "{refused:?}"
         );
     }
 

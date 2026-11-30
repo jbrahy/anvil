@@ -1578,6 +1578,9 @@ envelope is refused as a whole, naming it, and the running config stays:
 | A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
 | Any change to `[global.sandbox]` (refused in every mode, with or without Landlock) | `[global.sandbox] changed` |
 
+The guard judges the config as loading it would: the main file merged with its
+[`conf.d`](#splitting-config-across-files-confd) files, so a map, list or static root a `conf.d` file adds is checked too.
+
 `reload-map` and the loading of a newly issued certificate follow the same limits. A link
 re-pointed to a target inside the envelope (a Kubernetes `..data` swap, `current -> releases/N`
 beside the old release) is accepted. The system files are not checked by this guard.
