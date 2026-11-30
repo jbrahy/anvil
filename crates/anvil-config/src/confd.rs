@@ -1273,7 +1273,8 @@ then = [{ deny = 404 }]
         fs::create_dir(dir.path().join("sub")).unwrap();
         let resolved = fs::canonicalize(dir.path()).unwrap();
         let dotted = dir.path().join("sub").join("..").join("anvil.toml");
-        let w = skipped_confd_warning_with(&dotted, &[resolved.clone()]).expect("a warning");
+        let w = skipped_confd_warning_with(&dotted, std::slice::from_ref(&resolved))
+            .expect("a warning");
         assert!(
             w.contains(&format!("directly in {}, a broad", resolved.display())),
             "{w}"
