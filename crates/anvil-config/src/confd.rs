@@ -14,7 +14,8 @@
 //! must run last (a catch-all `deny`) belongs in a `conf.d` file whose name sorts last
 //! (`zz-default.toml`, say) rather than in the main file.
 //!
-//! A missing `conf.d` is the only "no conf.d". Any other error on the directory, on one of
+//! A missing `conf.d` (nothing at that path, not even a link) is the only "no conf.d"; a
+//! `conf.d` link that does not resolve is an error. Any other error on the directory, on one of
 //! its entries or on a member file is fatal, as is a directory or member file its group or
 //! everyone may write (unix): `validate`, startup and reload all fail, and a reload keeps
 //! the running config.
@@ -82,17 +83,20 @@ fn owner_writable_only(_: &Path, _: &std::fs::Metadata, _: &str) -> Result<(), D
 pub fn member_files(config_path: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
     let mut files = vec![config_path.to_path_buf()];
     let dir = config_path.with_file_name("conf.d");
-    let meta = match std::fs::metadata(&dir) {
-        Ok(meta) => meta,
+    let cannot = |e: std::io::Error| diag(&dir, format!("cannot read conf.d directory: {e}"));
+    // Only nothing at all at `conf.d` is "no conf.d": a link there that does not resolve
+    // (dangling, a loop, a target that cannot be reached) is fatal like any other error.
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
-        Err(e) => return Err(diag(&dir, format!("cannot read conf.d directory: {e}"))),
-    };
+        Err(e) => return Err(cannot(e)),
+    }
+    let meta = std::fs::metadata(&dir).map_err(cannot)?;
     if !meta.is_dir() {
         return Err(diag(&dir, "conf.d is not a directory".to_string()));
     }
     owner_writable_only(&dir, &meta, "the conf.d directory")?;
-    let read = std::fs::read_dir(&dir)
-        .map_err(|e| diag(&dir, format!("cannot read conf.d directory: {e}")))?;
+    let read = std::fs::read_dir(&dir).map_err(cannot)?;
     let mut extra = Vec::new();
     for (n, entry) in read.enumerate() {
         if n >= MAX_CONFD_ENTRIES {
@@ -860,5 +864,21 @@ then = [{ deny = 404 }]
             errs[0].message.contains(&main.display().to_string()),
             "{errs:?}"
         );
+    }
+
+    /// Regression: a `conf.d` that is a dangling link was taken for "no conf.d", silently
+    /// dropping every rule it was meant to hold. A link that does not resolve is fatal.
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_conf_d_link_is_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("anvil.toml");
+        write(dir.path(), "anvil.toml", MAIN);
+        let confd = dir.path().join("conf.d");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &confd).unwrap();
+        let err = member_files(&main).unwrap_err();
+        assert_eq!(err.file, confd, "{err:?}");
+        assert!(err.message.contains("cannot read"), "{err:?}");
+        assert!(crate::load(&main).is_err());
     }
 }

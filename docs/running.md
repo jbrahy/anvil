@@ -40,8 +40,9 @@ listener's `bind`, `tls`, `default_site`, `upgrade_idle_timeout` or `response`. 
 in the main file only, so whoever may drop a site file into `conf.d` cannot turn the
 sandbox off, trust a new proxy header or open a port.
 
-A missing `conf.d` is the only "no conf.d". Any other error is fatal at `validate`,
-startup and reload (a reload keeps the running config): a `conf.d` that cannot be listed
+A missing `conf.d` (nothing at all at that path) is the only "no conf.d". Any other error
+is fatal at `validate`, startup and reload (a reload keeps the running config): a `conf.d`
+symbolic link that does not resolve (dangling, a loop), a `conf.d` that cannot be listed
 (for example `Permission denied`), an entry or member file that cannot be read, more than
 1024 entries in `conf.d` (every entry counts, skipped ones too), a member file over 1 MiB,
 and on unix a `conf.d` directory or member file that its group or everyone may write
