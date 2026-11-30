@@ -63,9 +63,8 @@ Merging follows one rule, applied top to bottom: **a key may be set by exactly o
 Each `[sites.x]`, `[upstreams.y]`, `[maps.z]`, `[lists.w]` and
 `[handlers.static_files.v]` entry belongs to the one file that defines it: naming it again
 in another file is a validate-time error naming both files, even when the second file only
-adds a field or rules the first left unset. This is
-what makes `conf.d` safe to split by ownership: nothing in one file can silently shadow or
-reorder something in another.
+adds a field or rules the first left unset. So two files cannot collide by accident: nothing
+in one file can silently shadow or reorder an entry in another.
 
 The one exception is `[[listeners]]`, because every site's rules have to attach to the
 *same* listener. Declare the listener (`bind`, `tls`, `response` and the rest) in the main
@@ -79,6 +78,15 @@ in something like `conf.d/zz-default.toml`, not in the main file, or every rule 
 `conf.d` file adds would never be reached. A numeric prefix (`10-example.toml`,
 `20-shop.toml`, `zz-default.toml`) makes that order visible at a glance, the same
 convention nginx and Apache's own `conf.d` directories use.
+
+**None of this isolates one file from another.** Every `conf.d` file is fully trusted for
+routing across the whole listener its rules join. Rules match by host, path and the rest,
+not by which file they came from, and anvil does not check that a file only routes hostnames
+"it owns". A file that sorts earlier can route another file's hostname to its own site: a
+`conf.d/05-evil.toml` with a rule matching `host = "beta.example"` that sends it to its own
+site takes beta's traffic from `conf.d/20-beta.toml`, and `validate` accepts it. Give write
+access to `conf.d` only to people you would trust with every site on those listeners, and
+review a `conf.d` change as you would a change to the main file.
 
 A minimal split, main file plus two site files:
 
