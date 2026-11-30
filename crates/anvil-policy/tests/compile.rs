@@ -1347,3 +1347,65 @@ fn admin_group_is_resolved() {
     let e = global_error(&format!("admin_group = \"{mine}\""));
     assert!(e.contains("admin_socket"), "{e}");
 }
+
+/// Regression caught: `{query}` ahead of a `?` let the client choose the redirect's host
+/// (`https://other.example{query}` with `@evil.example/`) or scheme (a location that
+/// starts with `{query}` and the query `https:evil.example`).
+#[test]
+fn query_before_question_mark_refused_in_locations() {
+    let want = "uses {query} before a literal '?'";
+    for loc in [
+        "{query}",
+        "/{query}",
+        "https://other.example{query}",
+        "https://other.example/{query}",
+        "{path}{query}",
+    ] {
+        let redirect = listener(&format!(
+            "[[listeners.rules]]\nthen = [{{ redirect = {{ status = 302, location = {loc:?} }} }}]"
+        ));
+        one(&redirect, want);
+        one(&redirect, "location");
+        for name in ["Location", "content-location"] {
+            let response = listener(&format!(
+                "response = [{{ set_header = {{ name = {name:?}, value = {loc:?} }} }}]"
+            ));
+            one(&response, want);
+            one(&response, name);
+        }
+    }
+    for loc in [
+        "/x?{query}",
+        "{path}?{query}",
+        "https://other.example/?from={query}",
+        "/a?b=1&q={query}",
+    ] {
+        let redirect = listener(&format!(
+            "[[listeners.rules]]\nthen = [{{ redirect = {{ status = 302, location = {loc:?} }} }}]"
+        ));
+        assert!(compile(&redirect, FILES).is_ok(), "{loc}");
+        let response = listener(&format!(
+            "response = [{{ set_header = {{ name = \"Location\", value = {loc:?} }} }}]"
+        ));
+        assert!(compile(&response, FILES).is_ok(), "{loc}");
+    }
+    // Other headers may carry the query anywhere.
+    let other = listener("response = [{ set_header = { name = \"X-Q\", value = \"{query}\" } }]");
+    assert!(compile(&other, FILES).is_ok());
+}
+
+/// A `Refresh` header's URL is parsed loosely by browsers (`url=` optional, quotes,
+/// spaces), so a response `Refresh` may not hold placeholders at all.
+#[test]
+fn templated_refresh_response_header_refused() {
+    for v in ["0; url={path}", "5;url=/x?{query}", "{host}"] {
+        let src = listener(&format!(
+            "response = [{{ set_header = {{ name = \"Refresh\", value = {v:?} }} }}]"
+        ));
+        one(&src, "Refresh");
+        one(&src, "placeholder");
+    }
+    let literal =
+        listener("response = [{ set_header = { name = \"refresh\", value = \"5; url=/home\" } }]");
+    assert!(compile(&literal, FILES).is_ok());
+}

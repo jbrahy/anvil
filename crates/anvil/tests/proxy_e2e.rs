@@ -201,7 +201,7 @@ async fn redirect_template_never_leads_with_client_slashes() {
     let rules = r#"
 [[listeners.rules]]
 match = { path = { prefix = "/q" } }
-then = [{ redirect = { status = 302, location = "/{query}" } }]
+then = [{ redirect = { status = 302, location = "https:{path}?{query}" } }]
 
 [[listeners.rules]]
 then = [{ redirect = { status = 301, location = "{path}/" } }]
@@ -217,13 +217,35 @@ then = [{ redirect = { status = 301, location = "{path}/" } }]
         ("//3232235777/x", "/3232235777/x/"),
         ("///evil.example", "/evil.example/"),
         ("/a//b", "/a//b/"),
-        ("/q?\\evil.example", "/evil.example"),
-        ("/q?/\\evil.example", "/evil.example"),
+        ("/q?//evil.example", "/q?//evil.example"),
+        ("//q/evil.example", "/q/evil.example?"),
     ] {
         let r = next(target).await;
         assert!(r.status == 301 || r.status == 302, "{target}: {}", r.status);
         assert_eq!(r.header("location").unwrap(), want, "{target}");
     }
+    assert!(up.seen().is_empty());
+}
+
+/// Regression caught: a `Location` set by a response `set_header` skipped the redirect
+/// slash collapse, so `{path}/` with `//evil.example/x` answered
+/// `Location: //evil.example/x/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_location_header_never_leads_with_client_slashes() {
+    let up = upstream(|_| ok("hello")).await;
+    let rules = r#"
+[[listeners.rules]]
+then = [{ respond = { status = 302 } }]
+
+[[listeners.response]]
+set_header = { name = "Location", value = "{path}/", always = true }
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rules)).await;
+    let r = anvil
+        .roundtrip("GET //evil.example/x HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await;
+    assert_eq!(r.status, 302);
+    assert_eq!(r.header("location").unwrap(), "/evil.example/x/");
     assert!(up.seen().is_empty());
 }
 

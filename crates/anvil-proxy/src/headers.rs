@@ -3,7 +3,9 @@
 use crate::upstream::ProxyError;
 use anvil_message::{Reject, ValidRequest, strip_hop_by_hop};
 use anvil_policy::{Decision, EvalState, HeaderOp, RequestFacts, ResponseOp};
-use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_LOCATION, HOST, LOCATION, TRANSFER_ENCODING, UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
@@ -149,7 +151,13 @@ pub fn apply_response_ops(
     for op in ops {
         match op {
             ResponseOp::Set { name, value, .. } => {
-                match HeaderValue::from_str(&value.render(facts, &state)) {
+                // A URL a client follows gets the redirect location rules.
+                let rendered = if name == LOCATION || name == CONTENT_LOCATION {
+                    value.render_location(facts, &state)
+                } else {
+                    value.render(facts, &state)
+                };
+                match HeaderValue::from_str(&rendered) {
                     Ok(v) => {
                         headers.insert(name.clone(), v);
                     }
@@ -600,9 +608,13 @@ mod tests {
     }
 
     fn run_ops(headers: &mut HeaderMap, ops: &[ResponseOp]) {
+        run_ops_at(headers, ops, "/p");
+    }
+
+    fn run_ops_at(headers: &mut HeaderMap, ops: &[ResponseOp], path: &str) {
         let ctx = Ctx {
             host: Host::parse("a.test").unwrap(),
-            path: NormalizedPath::parse("/p").unwrap(),
+            path: NormalizedPath::parse(path).unwrap(),
             headers: HeaderMap::new(),
         };
         let facts = anvil_policy::RequestFacts {
@@ -644,6 +656,27 @@ mod tests {
         let mut h = hm(&[("location", "http://a.test/x")]);
         run_ops(&mut h, &[replace("^http://", "x\r\nSet-Cookie: a=b\r\n")]);
         assert_eq!(h["location"], "http://a.test/x");
+    }
+
+    /// Regression caught: a response `set_header` for `Location` skipped the redirect
+    /// slash collapse, so `{path}/` with `//evil.example/x` sent the client to another host.
+    #[test]
+    fn response_location_set_collapses_client_slashes() {
+        let set = |name: &'static str| ResponseOp::Set {
+            name: HeaderName::from_static(name),
+            value: Template::parse("{path}/").unwrap(),
+            always: true,
+        };
+        let mut h = HeaderMap::new();
+        run_ops_at(
+            &mut h,
+            &[set("location"), set("content-location"), set("x-other")],
+            "//evil.example/x",
+        );
+        assert_eq!(h["location"], "/evil.example/x/");
+        assert_eq!(h["content-location"], "/evil.example/x/");
+        // Not a URL header: rendered as is.
+        assert_eq!(h["x-other"], "//evil.example/x/");
     }
 
     #[test]

@@ -362,10 +362,27 @@ fn redirect_leading_slashes_from_path_collapse() {
     }
 }
 
-/// A backslash next to a slash reads as `//` to browsers; the path never carries one
-/// (rejected raw or encoded), but `{query}` passes through raw.
+/// Renders `tpl` as a location for a request to `path` with `query`, skipping the
+/// compiler (which refuses `{query}` before a `?` in a location).
+fn location(tpl: &str, path: &str, query: Option<&str>) -> String {
+    let r = match query {
+        Some(q) => req("a.example", path).query(q),
+        None => req("a.example", path),
+    };
+    let st = EvalState {
+        client_ip: r.peer,
+        vars: Default::default(),
+    };
+    Template::parse(tpl)
+        .unwrap()
+        .render_location(&r.facts(&Method::GET), &st)
+}
+
+/// A backslash next to a slash reads as `//` to browsers. The path never carries one
+/// (rejected raw or encoded), and the compiler keeps `{query}` after a `?`, so this checks
+/// the render step on its own.
 #[test]
-fn redirect_leading_slash_backslash_mix_from_query_collapses() {
+fn location_leading_slash_backslash_mix_collapses() {
     for (tpl, query, want) in [
         ("/{query}", "\\evil.example", "/evil.example"),
         ("/{query}", "/evil.example", "/evil.example"),
@@ -377,9 +394,41 @@ fn redirect_leading_slash_backslash_mix_from_query_collapses() {
         ("/{query}", "%2fevil.example", "/%2fevil.example"),
         ("/x?{query}", "//evil.example", "/x?//evil.example"),
     ] {
-        let p = redirect_to(tpl);
-        let d = req("a.example", "/").query(query).eval(&p, "https");
-        assert_eq!(location_of(&d), want, "{tpl} with {query:?}");
+        assert_eq!(
+            location(tpl, "/", Some(query)),
+            want,
+            "{tpl} with {query:?}"
+        );
+    }
+}
+
+/// Regression caught: `https:{path}` with the path `//evil.example/x` rendered
+/// `https://evil.example/x`. After a literal `scheme:`, slashes a placeholder helped make
+/// are never an authority: the scheme goes too, since `https:/evil.example/x` still names
+/// the host `evil.example` to a browser on a page of another scheme.
+#[test]
+fn location_slashes_after_literal_scheme_from_placeholder_dropped() {
+    for (tpl, path, want) in [
+        ("https:{path}", "//evil.example/x", "/evil.example/x"),
+        ("https:{path}", "/evil.example/x", "/evil.example/x"),
+        ("http:/{path}", "/evil.example/x", "/evil.example/x"),
+        ("https://{path}", "/evil.example/x", "/evil.example/x"),
+        ("HTTPS:{path}/", "///evil.example", "/evil.example/"),
+        // Literal authorities are kept.
+        (
+            "https://other.example{path}",
+            "//evil.example",
+            "https://other.example//evil.example",
+        ),
+        (
+            "https://{host}{path}",
+            "//evil.example",
+            "https://a.example//evil.example",
+        ),
+        ("https:{host}{path}", "/x", "https:a.example/x"),
+        ("https://other.example/", "/x", "https://other.example/"),
+    ] {
+        assert_eq!(location(tpl, path, None), want, "{tpl} with {path}");
     }
 }
 

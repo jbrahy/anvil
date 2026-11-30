@@ -13,6 +13,7 @@ use anvil_config::LoadedConfig;
 use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth};
 use anvil_config::schema::{ListKind, MapMatch};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
+use http::header::{CONTENT_LOCATION, LOCATION};
 use http::{HeaderName, HeaderValue, StatusCode};
 use ipnet::{IpNet, Ipv4Net};
 use regex::Regex;
@@ -926,6 +927,13 @@ impl Compiler<'_> {
                     "301, 302, 303, 307 or 308",
                 );
                 let l = self.header_value(ctx, location);
+                let l = l.filter(|t| {
+                    let ok = !t.query_before_question_mark();
+                    if !ok {
+                        self.err(ctx, query_before_question_mark("location", location));
+                    }
+                    ok
+                });
                 CompiledAction::Redirect(s?, l?)
             }
             Action::Respond {
@@ -1151,6 +1159,24 @@ impl Compiler<'_> {
                 } => {
                     let n = self.rewritable_name(&ctx, name);
                     let v = self.header_value(&ctx, value);
+                    if let (Some(n), Some(v)) = (&n, &v) {
+                        let key = format!("set_header {name:?} value");
+                        if (n == LOCATION || n == CONTENT_LOCATION)
+                            && v.query_before_question_mark()
+                        {
+                            self.err(&ctx, query_before_question_mark(&key, value));
+                            continue;
+                        }
+                        if n.as_str() == "refresh" && v.has_placeholders() {
+                            self.err(
+                                &ctx,
+                                format!(
+                                    "{key} {value:?} has a placeholder; a Refresh URL built from the request could send the client to another host, so write the value without placeholders"
+                                ),
+                            );
+                            continue;
+                        }
+                    }
                     if let (Some(name), Some(value)) = (n, v) {
                         out.push(ResponseOp::Set {
                             name,
@@ -1194,6 +1220,14 @@ impl Compiler<'_> {
         }
         out
     }
+}
+
+/// The error for a URL template with `{query}` ahead of any literal `?`. `key` names what
+/// holds the template.
+fn query_before_question_mark(key: &str, src: &str) -> String {
+    format!(
+        "{key} {src:?} uses {{query}} before a literal '?', so the client's query could set the scheme or host; put it after a '?' (for example \"/new?{{query}}\" or \"{{path}}?{{query}}\")"
+    )
 }
 
 /// Check a `replace_header` replacement against the regex crate's syntax:
