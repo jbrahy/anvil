@@ -25,8 +25,6 @@ pub struct Unsupported {
 }
 
 impl Unsupported {
-    /// The line concerns blocking, authentication, rate limits, client addresses or TLS
-    /// verification, and the output does not do what it did.
     /// The line is in the output, but anvil does not behave exactly as HAProxy does.
     pub fn is_approximate(&self) -> bool {
         let reason = self
@@ -36,6 +34,9 @@ impl Unsupported {
         reason.starts_with("APPROXIMATE: ")
     }
 
+    /// The line concerns blocking, routing, authentication, rate limits, client
+    /// addresses, response headers or TLS verification, and the output does not do
+    /// exactly what it did.
     pub fn is_security(&self) -> bool {
         self.reason.starts_with("SECURITY: ")
     }
@@ -156,6 +157,7 @@ impl Report {
         match directive {
             // `allow` blocks nothing; its reason says what leaving it out means.
             "http-request" if args.first().is_some_and(|a| a == "allow") => {}
+            _ if harmless(directive, args) => {}
             "http-request" | "use_backend" | "redirect" | "tcp-request" | "monitor" => reason
                 .push_str(
                     "; it is not in the output, so requests it would deny, redirect, limit \
@@ -191,7 +193,7 @@ impl Report {
     }
 }
 
-/// `http-request` actions that only concern logging and scheduling.
+/// Rule actions that only concern logging and scheduling.
 const HARMLESS: [&str; 7] = [
     "capture",
     "set-log-level",
@@ -202,16 +204,40 @@ const HARMLESS: [&str; 7] = [
     "set-priority-offset",
 ];
 
+/// A rule (or the inspection delay of the TCP rules) whose absence cannot change who is
+/// served what.
+fn harmless(directive: &str, args: &[String]) -> bool {
+    let word = |i: usize| args.get(i).map_or("", String::as_str);
+    let verb = match directive {
+        "http-request" | "http-response" | "http-after-response" => word(0),
+        "tcp-request" | "tcp-response" => match word(0) {
+            "inspect-delay" => return true,
+            "connection" | "content" | "session" => word(1),
+            other => other,
+        },
+        _ => return false,
+    };
+    HARMLESS.contains(&verb.split('(').next().unwrap_or(verb))
+}
+
 fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -> bool {
-    let mut args = args.peekable();
-    // Any other rule left out may be what blocks, hides or answers a request.
-    match directive {
-        "redirect" | "block" => return true,
-        "http-request" => {
-            let verb = args.peek().map_or("", |v| v.as_str());
-            return !HARMLESS.contains(&verb.split('(').next().unwrap_or(verb));
-        }
-        _ => {}
+    let args: Vec<&String> = args.collect();
+    // A rule left out may be what blocks, hides, reroutes or answers a request, or what
+    // sets or removes a response header.
+    if matches!(
+        directive,
+        "http-request"
+            | "http-response"
+            | "http-after-response"
+            | "tcp-request"
+            | "tcp-response"
+            | "use_backend"
+            | "use-server"
+            | "redirect"
+            | "block"
+    ) {
+        let own: Vec<String> = args.iter().map(|a| (*a).clone()).collect();
+        return !harmless(directive, &own);
     }
     const PARTS: [&str; 18] = [
         "deny",
@@ -234,7 +260,7 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         "userlist",
     ];
     std::iter::once(directive)
-        .chain(args.map(String::as_str))
+        .chain(args.into_iter().map(String::as_str))
         .any(|w| {
             let w = w.to_ascii_lowercase();
             PARTS.iter().any(|p| w.contains(p))

@@ -102,7 +102,8 @@ impl MapResult {
     /// The text of `unsupported.txt`: redacted, one escaped line per entry.
     pub fn report_text(&self) -> String {
         let mut out = format!(
-            "{MARKER}# {} not translated exactly: {} APPROXIMATE, {} SECURITY\n",
+            "{MARKER}# {} not translated exactly: {} APPROXIMATE, {} SECURITY (an entry can \
+             be both)\n",
             self.unsupported.len(),
             self.approximate_count(),
             self.security_count()
@@ -174,6 +175,11 @@ pub(crate) struct Mapper<'a> {
     pub listeners: Vec<Value>,
     pub listener_names: BTreeSet<String>,
     pub tls: bool,
+    /// An emitted `use_backend` has a `rate` matcher: anvil then puts Retry-After on a
+    /// 429 of the backend it reaches.
+    pub rate_routed: bool,
+    /// Backend rules answering 429 with no rate match of their own phase before them.
+    pub unrated_429: Vec<Line<'a>>,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
@@ -197,6 +203,8 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         listeners: Vec::new(),
         listener_names: BTreeSet::new(),
         tls: false,
+        rate_routed: false,
+        unrated_429: Vec::new(),
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -218,6 +226,8 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
             fronts.push(front);
         }
     }
+    // Only what the backends add is wanted: frontend rules run before any use_backend.
+    m.unrated_429.clear();
     for p in proxies.iter().filter(|p| p.problem.is_none() && p.serves()) {
         let before = State {
             taint: seen.taint.clone(),
@@ -238,6 +248,12 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     for front in fronts {
         let proxy = &proxies[front.proxy];
         m.finish(front, proxy);
+    }
+    // Backends are built before use_backend is, so this is settled last.
+    if m.rate_routed {
+        for line in std::mem::take(&mut m.unrated_429) {
+            m.report.approximate(&line, false, rules::RETRY_AFTER);
+        }
     }
     m.unread_acls(&proxies);
     m.sweep();
@@ -436,9 +452,12 @@ impl<'a> Mapper<'a> {
     fn unread_acls(&mut self, proxies: &[Proxy]) {
         for p in proxies.iter().filter(|p| p.problem.is_none()) {
             for l in p.lines.iter().filter(|l| l.name() == "acl" && !l.inherited) {
+                // Only a condition reads an ACL.
                 let read = p.lines.iter().filter(|o| o.name() != "acl").any(|o| {
                     o.args()
                         .iter()
+                        .skip_while(|w| *w != "if" && *w != "unless")
+                        .skip(1)
                         .any(|w| w.trim_start_matches('!') == l.arg(0))
                 });
                 let emitted = self.report.translated.contains(&p.section.line)
@@ -573,7 +592,8 @@ impl<'a> Mapper<'a> {
             let _ = writeln!(
                 text,
                 "# INCOMPLETE: {} items were not translated exactly ({approximate} \
-                 APPROXIMATE, {security} SECURITY); see unsupported.txt",
+                 APPROXIMATE, {security} SECURITY, an entry can be both); see \
+                 unsupported.txt",
                 all.len()
             );
         }

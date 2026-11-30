@@ -396,7 +396,8 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
     };
     let _ = writeln!(
         stdout,
-        "{prefix}{} not translated exactly: {} APPROXIMATE, {} SECURITY",
+        "{prefix}{} not translated exactly: {} APPROXIMATE, {} SECURITY (an entry can be \
+         both)",
         result.unsupported.len(),
         result.approximate_count(),
         result.security_count()

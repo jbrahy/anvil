@@ -602,7 +602,8 @@ cutover.**
 Entries starting `SECURITY:` need attention first: something that could block, hide, limit or
 check a client is left out, or an approximation lets anvil refuse less than HAProxy, decides
 routing or counting, or has an unclear direction. Any dropped `http-request` rule is marked unless
-it only concerns logging or scheduling. When there is any entry, `anvil.toml` says `INCOMPLETE`
+it only concerns logging or scheduling; the same holds for `use_backend`, `http-response`,
+`tcp-request`, `tcp-response` and `redirect` rules. An entry can be both. When there is any entry, `anvil.toml` says `INCOMPLETE`
 at the top, and the summary counts the approximate and security entries.
 
 What is translated (anything else is listed):
@@ -647,11 +648,14 @@ The approximations are:
 
 `src` patterns are exact: for each IPv4 pattern the output also lists the `2002:` and `::` IPv6
 forms HAProxy matches, and an IPv6 pattern covering the IPv4-mapped range also lists `0.0.0.0/0`.
+The expansion assumes HAProxy treats any address in `2002:<v4>::/48` as 6to4 carrying `<v4>`,
+whatever its remaining bits (the manual writes `2002:IPV4::`).
 
 Differences that come from anvil itself, whatever the config says, are printed as notes at every
 run and repeated at the top of `anvil.toml`: its own forwarding headers, allowed methods, body and
-header limits, upstream timeouts, empty bodies on generated answers, and ALPN on TLS binds (see the
-rest of this document). They do not change the exit code.
+header limits, upstream timeouts and empty bodies on generated answers (see the rest of this
+document). A TLS bind without `alpn` also gets its own note, since anvil offers HTTP/2 there. Notes
+do not change the exit code.
 
 TLS listeners read `anvil-store/certs`, relative to the directory anvil is started in. Fill it with
 `anvil import certbot <letsencrypt dir> --store anvil-store` (see above). The converter reads and

@@ -6,6 +6,9 @@ use super::section::{Line, Setting, setting};
 use super::values::{PROXY_OWNED, duration, header_name, int, literal, millis, one, string, table};
 use toml::{Table, Value};
 
+pub(crate) const RETRY_AFTER: &str =
+    "anvil adds Retry-After to a 429 answered after a rate match, HAProxy does not";
+
 /// One phase's anvil rules, in order, leaving out what could never run.
 #[derive(Debug, Default)]
 pub(crate) struct RuleList {
@@ -219,13 +222,12 @@ impl<'a> Mapper<'a> {
                                 .approximations
                                 .iter()
                                 .any(|(a, _)| *a == Approximation::Rate);
-                            if state.rated && action.refuses == Some(429) {
-                                self.report.approximate(
-                                    line,
-                                    false,
-                                    "anvil adds Retry-After to a 429 answered after a rate \
-                                     match, HAProxy does not",
-                                );
+                            if action.refuses == Some(429) {
+                                if state.rated {
+                                    self.report.approximate(line, false, RETRY_AFTER);
+                                } else {
+                                    self.unrated_429.push(*line);
+                                }
                             }
                         }
                         Err(by) => self.unreachable(line, by),
@@ -260,6 +262,11 @@ impl<'a> Mapper<'a> {
     /// Report how an emitted rule's condition differs. `refuses`: the rule denies or
     /// tarpits, so matching more requests than HAProxy only refuses more.
     pub(crate) fn approximations(&mut self, line: &Line, condition: &Condition, refuses: bool) {
+        let rated = condition
+            .approximations
+            .iter()
+            .any(|(a, _)| *a == Approximation::Rate);
+        self.rate_routed |= rated && line.name() == "use_backend";
         let mut how = Vec::new();
         let mut security = false;
         for (approximation, negated) in &condition.approximations {

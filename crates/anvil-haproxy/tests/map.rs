@@ -965,6 +965,121 @@ fn every_mix_of_lines_gives_a_config_that_compiles() {
     assert!(listening > 1000, "{listening}");
 }
 
+/// Regression: a 429 behind a rate-matched `use_backend` gains Retry-After in anvil
+/// without being reported.
+#[test]
+fn a_rate_matched_use_backend_marks_later_429s() {
+    let build = |switch: &str| {
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:1\n \
+             stick-table type ip size 9 expire 1m store http_req_rate(1s)\n \
+             http-request track-sc0 src\n acl busy sc0_http_req_rate gt 1\n \
+             acl put method PUT\n http-request deny deny_status 429 if put\n {switch}\n \
+             default_backend app\nbackend app\n server a 127.0.0.1:2\n\
+             backend slow\n http-request deny deny_status 429\n"
+        )
+    };
+    let gains = |text: &str, needle: &str| {
+        let r = run(text);
+        at(&r, line_of(text, needle))
+            .iter()
+            .any(|u| u.reason.contains("Retry-After"))
+    };
+    for switch in ["use_backend slow if busy", "use_backend slow unless busy"] {
+        let text = build(switch);
+        let r = run(&text);
+        let backend = 1 + text
+            .lines()
+            .position(|l| l == " http-request deny deny_status 429")
+            .unwrap();
+        assert!(
+            at(&r, backend)
+                .iter()
+                .any(|u| u.reason.contains("Retry-After")),
+            "{switch}: {:#?}",
+            r.unsupported
+        );
+        // The frontend's own rules run before the backend is chosen.
+        assert!(!gains(&text, "429 if put"), "{switch}");
+    }
+    // No rate match anywhere before it.
+    let text = build("use_backend slow if put");
+    assert!(
+        !run(&text)
+            .unsupported
+            .iter()
+            .any(|u| u.reason.contains("Retry-After"))
+    );
+}
+
+/// Regression: a rule whose loss reroutes traffic, lifts a source restriction or drops a
+/// security response header ranks below an approximation.
+#[test]
+fn a_dropped_rule_is_security_unless_harmless() {
+    for line in [
+        "use_backend other if { x }",
+        "use_backend nowhere",
+        "use-server s if { x }",
+        "http-response set-header Strict-Transport-Security max-age=1 if { x }",
+        "http-response set-header Content-Security-Policy %[x]",
+        "http-response del-header Server if { x }",
+        "http-response add-header x-a b",
+        "http-after-response set-header x-a b",
+        "tcp-request content accept",
+        "tcp-request connection set-var(sess.a) src",
+        "tcp-response content close",
+        "redirect location /x",
+    ] {
+        let text = front(&format!(" {line}"));
+        let r = run(&text);
+        assert!(
+            reported(&r, &text, line).is_security(),
+            "{line}: {:#?}",
+            r.unsupported
+        );
+    }
+    for line in [
+        "http-request capture req.hdr(host) len 5",
+        "http-response set-log-level silent",
+        "http-response capture res.hdr(a) id 0",
+        "tcp-request content capture req.hdr(host) len 5",
+        "tcp-request inspect-delay 5s",
+        "tcp-response inspect-delay 5s",
+    ] {
+        let text = front(&format!(" {line}"));
+        let r = run(&text);
+        let u = reported(&r, &text, line);
+        assert!(!u.is_security(), "{line}: {}", u.reason);
+        assert!(!u.reason.contains("fall through"), "{line}: {}", u.reason);
+        assert!(!u.reason.contains("as it would"), "{line}: {}", u.reason);
+    }
+}
+
+/// Regression: a backend that shares an ACL's name is taken for a use of the ACL.
+#[test]
+fn only_condition_words_read_an_acl() {
+    let text = front(" acl app path_reg ^/a");
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let line = line_of(&text, "acl app");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.line == line && n.text.contains("nothing reads")),
+        "{:?}",
+        r.notes
+    );
+}
+
+/// Regression: the summary reads as if APPROXIMATE and SECURITY entries were disjoint.
+#[test]
+fn the_counts_say_they_overlap() {
+    let (_, r) = fixture("stick.cfg");
+    for text in [r.report_text(), r.toml.clone()] {
+        assert!(text.contains("an entry can be both"), "{text}");
+    }
+}
+
 #[test]
 fn mode_tcp_without_tls_route_is_unsupported() {
     let (text, r) = fixture("unsupported.cfg");
