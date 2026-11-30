@@ -17,10 +17,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Client-supplied headers dropped before proxying: forwarding information only anvil
 /// may state, and headers some backends (IIS, Symfony, Spring, Rack, Envoy, WebLogic,
-/// client-IP libraries) honor to override the request path, method, scheme, host, client
-/// address or client certificate. A rule's `set_header` runs afterward, so an operator can
-/// still send any of them deliberately.
-const CLIENT_FORWARDING_HEADERS: [&str; 60] = [
+/// Next.js, client-IP libraries) honor to override the request path, method, scheme,
+/// host, client address or client certificate, or to skip framework middleware. A rule's
+/// `set_header` runs afterward, so an operator can still send any of them deliberately.
+const CLIENT_FORWARDING_HEADERS: [&str; 61] = [
     "x-real-ip",
     "x-forwarded-host",
     "x-forwarded-port",
@@ -86,6 +86,9 @@ const CLIENT_FORWARDING_HEADERS: [&str; 60] = [
     "x-client-verify",
     "ssl-client-cert",
     "x-ssl-client-dn",
+    // Framework-internal headers: Next.js skips its middleware (and any auth check in it)
+    // for a request carrying this one (CVE-2025-29927).
+    "x-middleware-subrequest",
 ];
 
 /// Builds the header map sent upstream.
@@ -476,7 +479,7 @@ mod tests {
     /// The headers the security review requires dropped: path, method, scheme, server,
     /// client address and client certificate overrides that some backends (IIS, Symfony,
     /// Spring, Rack, Envoy, WebLogic, client-IP libraries) honor.
-    const SPEC: [&str; 54] = [
+    const SPEC: [&str; 55] = [
         "x-original-url",
         "x-rewrite-url",
         "x-forwarded-prefix",
@@ -531,6 +534,7 @@ mod tests {
         "x-client-verify",
         "ssl-client-cert",
         "x-ssl-client-dn",
+        "x-middleware-subrequest",
     ];
 
     /// Regression caught: an override header the review named was left off the list.
