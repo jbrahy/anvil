@@ -286,23 +286,71 @@ fn value_and_to_checked() {
 /// Regression caught: missing or wrongly typed authorization fields cause a panic or accidental acceptance.
 #[test]
 fn malformed_authorization_rejected() {
-    for value in [
-        json!({}),
-        json!({"authorization": {}}),
-        json!({"authorization": {
-            "validAfter": NOW_SECONDS.to_string(),
-            "validBefore": (NOW_SECONDS + 1).to_string(),
-            "value": 250000,
-            "to": PAY_TO
-        }}),
-    ] {
+    let edits: [fn(&mut serde_json::Value); 4] = [
+        |p| p["authorization"] = json!("not an object"),
+        |p| p["authorization"]["value"] = json!(250000),
+        |p| p["authorization"]["validAfter"] = json!(null),
+        |p| p["signature"] = json!(["0x02"]),
+    ];
+    for edit in edits {
         let mut payment = payment();
-        payment.payload = value;
+        edit(&mut payment.payload);
         assert_eq!(
             local_check(&payment, &requirements(), now(), WINDOW),
-            Err(LocalReject::MalformedAuthorization)
+            Err(LocalReject::MalformedAuthorization),
+            "{}",
+            payment.payload
         );
     }
+}
+
+/// Regression caught (round 2): a payload that is not exactly an EIP-3009 `signature` and
+/// `authorization` (a Permit2 `permit2Authorization` beside them, an extra authorization
+/// field, or a missing member) passes the local check and reaches the facilitator, though
+/// the replay key and the window are read from `authorization` alone. Members are matched
+/// by exact name: a different casing is a different member.
+#[test]
+fn payload_must_be_exactly_eip3009() {
+    let edits: [fn(&mut serde_json::Value); 9] = [
+        |p| p["permit2Authorization"] = json!({"from": "0x11"}),
+        |p| p["extra"] = json!("x"),
+        |p| p["authorization"]["spender"] = json!(PAY_TO),
+        |p| {
+            p.as_object_mut().unwrap().remove("signature");
+        },
+        |p| {
+            p.as_object_mut().unwrap().remove("authorization");
+        },
+        |p| {
+            p["authorization"].as_object_mut().unwrap().remove("nonce");
+        },
+        |p| {
+            let a = p["authorization"].as_object_mut().unwrap();
+            let v = a.remove("validBefore").unwrap();
+            a.insert("validbefore".to_owned(), v);
+        },
+        |p| *p = json!({}),
+        |p| *p = json!("0x02"),
+    ];
+    for edit in edits {
+        let mut payment = payment();
+        edit(&mut payment.payload);
+        assert_eq!(
+            local_check(&payment, &requirements(), now(), WINDOW),
+            Err(LocalReject::PayloadShape),
+            "{}",
+            payment.payload
+        );
+    }
+    assert_eq!(
+        LocalReject::PayloadShape.to_string(),
+        "payment payload is not an EIP-3009 authorization"
+    );
+    // The exact shape passes; members outside `payload` (x402 `extensions`) are not checked.
+    assert_eq!(
+        local_check(&payment(), &requirements(), now(), WINDOW),
+        Ok(())
+    );
 }
 
 /// Regression caught: a facilitator's forward-compatible response extension breaks deserialization.

@@ -257,6 +257,66 @@ async fn replayed_payment_refused_after_settle() {
     }
 }
 
+/// `sig` with `edit` applied to its decoded payment JSON.
+fn edited(sig: &str, edit: &dyn Fn(&mut Value)) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    edit(&mut p);
+    STANDARD.encode(p.to_string())
+}
+
+/// Regression (round 2): a payment payload with members beyond the EIP-3009 `signature` and
+/// `authorization` (a Permit2 `permit2Authorization` beside them, say) or missing one passing
+/// the local checks and reaching the facilitator, though the replay key and the validity
+/// window come from `authorization` alone. Each is refused with a 402 before any facilitator
+/// call (log `invalid`) and leaves no replay entry: the unedited signature then goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_must_be_exactly_eip3009() {
+    const SHAPE: &str = "payment payload is not an EIP-3009 authorization";
+    const MALFORMED: &str = "malformed payment authorization";
+    type Edit = (&'static str, &'static str, fn(&mut Value));
+    let cases: [Edit; 6] = [
+        ("extra outer member", SHAPE, |p| {
+            p["payload"]["permit2Authorization"] = json!({"from": PAYER});
+        }),
+        ("extra inner member", SHAPE, |p| {
+            p["payload"]["authorization"]["spender"] = json!(PAY_TO);
+        }),
+        ("missing outer member", SHAPE, |p| {
+            p["payload"].as_object_mut().unwrap().remove("signature");
+        }),
+        ("missing inner member", SHAPE, |p| {
+            let auth = p["payload"]["authorization"].as_object_mut().unwrap();
+            auth.remove("validAfter");
+        }),
+        ("signature not a string", MALFORMED, |p| {
+            p["payload"]["signature"] = json!(65);
+        }),
+        ("inner member not a string", MALFORMED, |p| {
+            p["payload"]["authorization"]["value"] = json!(250000);
+        }),
+    ];
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+        for (n, (what, error, edit)) in cases.iter().enumerate() {
+            let r = t.paid_get("/a", &edited(&sig, edit)).await;
+            assert_eq!(r.status, 402, "{proto:?} {what}: {r:?}");
+            assert_eq!(
+                r.decoded("payment-required")["error"],
+                *error,
+                "{proto:?} {what}"
+            );
+            let line = t.line(2 + n).await;
+            assert_eq!(line["x402"], "invalid", "{proto:?} {what}: {line}");
+        }
+        assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+        assert!(t.up.seen().is_empty(), "{proto:?}");
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+    }
+}
+
 /// `sig` with its authorization's `validBefore` set to now plus `secs`.
 fn valid_for(sig: &str, secs: u64) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
