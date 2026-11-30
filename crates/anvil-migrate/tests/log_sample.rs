@@ -581,6 +581,23 @@ fn no_request_body_field_exists_in_the_format() {
     }
 }
 
+/// Regression: the derived struct also reads a JSON array of the four values, a second
+/// form of the format that names no field.
+#[test]
+fn a_sample_line_must_be_an_object() {
+    for bad in [
+        r#"["GET","/","www.example.com",{}]"#,
+        r#"  ["GET","/s3cretmarker","www.example.com",{}]"#,
+        "\t\r[\"GET\",\"/\",\"www.example.com\",{}]",
+    ] {
+        let err = read_one(bad).unwrap_err();
+        assert!(err.contains("not a request object"), "{err}");
+        assert!(!err.contains("s3cretmarker"), "{err}");
+    }
+    let good = r#" {"method":"GET","path":"/","host":"www.example.com","headers":{}}"#;
+    assert!(read_one(good).is_ok());
+}
+
 /// Regression: skipping a check on read (refused headers, CR LF, duplicate keys) lets an
 /// edited sample inject or override headers.
 #[test]

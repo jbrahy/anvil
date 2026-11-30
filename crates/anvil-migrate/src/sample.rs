@@ -306,6 +306,10 @@ impl<R: BufRead> Iterator for SampleReader<R> {
 }
 
 fn parse(line: &[u8]) -> Result<Request, SampleErrorKind> {
+    // The derived struct would also read an array of the values.
+    if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(SampleErrorKind::Format);
+    }
     // The serde error is dropped: it can quote field names and values from the line.
     let request: Request = serde_json::from_slice(line).map_err(|_| SampleErrorKind::Format)?;
     request.validate().map_err(SampleErrorKind::Invalid)?;
