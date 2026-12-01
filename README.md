@@ -722,3 +722,7 @@ The design documents describe a broader roadmap. The following are **not impleme
 - HTTP/3, raw TCP proxying, and PROXY protocol support.
 
 Open work is tracked in [GitHub issues](https://github.com/jbrahy/anvil/issues). Operational details and additional runnable examples are in [`docs/running.md`](docs/running.md).
+
+## License
+
+Copyright 2026 John Brahy. Licensed under the [Apache License, Version 2.0](LICENSE). Redistributions must keep the [NOTICE](NOTICE) file. To report a vulnerability, see [SECURITY.md](SECURITY.md).
