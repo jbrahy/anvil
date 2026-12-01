@@ -109,7 +109,7 @@ pub(crate) async fn serve<IO>(
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
-        room: ConnRoom::default(),
+        room: ConnRoom::new(peer),
         shared,
         listener,
         peer,
@@ -793,6 +793,7 @@ struct Watch {
     open: Arc<Open>,
 }
 
+/// Whoever holds this lock must not enter h2: [`Watch::finish`] takes it inside h2's locks.
 struct Slot {
     inner: Inner,
     /// Taken (and so written) by whichever of the body or the watchdog finishes the stream.

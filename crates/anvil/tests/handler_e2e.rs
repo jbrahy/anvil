@@ -1367,6 +1367,11 @@ async fn h2_room_is_kept_for_the_resolved_client() {
             ));
         }
     }
+    // On the connection the first client filled, as a proxy that shares one sends it.
+    let on_the_same = held.last().unwrap().1.clone();
+    let shared = get(on_the_same, "192.0.2.3", "/s/small.bin");
+    let shared = tokio::time::timeout(Duration::from_secs(2), shared).await;
+    assert_eq!(shared.expect("not kept waiting").status(), 200);
     let (send, _conn) = h2_window(&s, 65_535).await;
     let other = get(send.clone(), "192.0.2.2", "/s/small.bin").await;
     assert_eq!(other.status(), 200);

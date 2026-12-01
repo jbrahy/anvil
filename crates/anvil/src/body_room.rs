@@ -61,8 +61,8 @@ impl Room {
     }
 
     /// Room on `conn` for an answer of up to `len` bytes (at most `MAX_RESPONSE_BODY`) to
-    /// `client`, the request's resolved client IP. Waits for the connection's own answers to
-    /// be taken; `None` once the client's share or the total has been short for `limit`. An
+    /// `client`, the request's resolved client IP. A client connected directly waits for its
+    /// connection's answers to be taken; `None` once the client's share or the total has been short for `limit`. An
     /// answer without a body needs no room and never waits. Narrowest first, so a client
     /// waiting for its own share holds none of what others wait for.
     pub async fn reserve(
@@ -80,12 +80,17 @@ impl Room {
             });
         }
         let n = u32::try_from(len).expect("1 MiB fits");
-        let own = conn.0.clone().acquire_many_owned(n).await.ok()?;
+        // A proxy's connection carries many clients: one must not keep the others waiting.
+        let own = if share(conn.peer) == share(client) {
+            Some(conn.own.clone().acquire_many_owned(n).await.ok()?)
+        } else {
+            None
+        };
         let client = self.client(client);
         let rest = async {
             let mine = client.clone().acquire_many_owned(n).await.ok()?;
             let total = self.total.clone().acquire_many_owned(n).await.ok()?;
-            Some([own, mine, total])
+            Some([own, Some(mine), Some(total)])
         };
         let permits = tokio::time::timeout(limit, rest).await.ok()??;
         Some(Held {
@@ -95,19 +100,25 @@ impl Room {
     }
 }
 
-/// One connection's share.
-pub(crate) struct ConnRoom(Arc<Semaphore>);
+/// One connection's share, for the client at its other end.
+pub(crate) struct ConnRoom {
+    peer: IpAddr,
+    own: Arc<Semaphore>,
+}
 
-impl Default for ConnRoom {
-    fn default() -> Self {
-        ConnRoom(Arc::new(Semaphore::new(PER_CONNECTION)))
+impl ConnRoom {
+    pub fn new(peer: IpAddr) -> Self {
+        ConnRoom {
+            peer,
+            own: Arc::new(Semaphore::new(PER_CONNECTION)),
+        }
     }
 }
 
 /// Reserved room, given back when dropped.
 pub(crate) struct Held {
     /// `None` for an answer without a body.
-    permits: Option<[OwnedSemaphorePermit; 3]>,
+    permits: Option<[Option<OwnedSemaphorePermit>; 3]>,
     /// Keeps the client's share known while any of it is held.
     _client: Option<Arc<Semaphore>>,
 }
@@ -115,7 +126,7 @@ pub(crate) struct Held {
 impl Held {
     /// Gives back what an answer of `len` bytes does not need.
     pub fn shrink(&mut self, len: usize) {
-        for p in self.permits.iter_mut().flatten() {
+        for p in self.permits.iter_mut().flatten().flatten() {
             drop(p.split(p.num_permits().saturating_sub(len)));
         }
     }
@@ -136,7 +147,7 @@ mod tests {
     async fn fill(room: &Room, client: IpAddr) -> Vec<Held> {
         let mut held = Vec::new();
         for _ in 0..PER_CLIENT / PER_CONNECTION {
-            let conn = ConnRoom::default();
+            let conn = ConnRoom::new(client);
             for _ in 0..PER_CONNECTION / MIB {
                 held.push(
                     room.reserve(&conn, client, MIB, SOON)
@@ -159,12 +170,12 @@ mod tests {
         ] {
             let room = Room::default();
             let held = fill(&room, ip(client)).await;
-            let conn = ConnRoom::default();
+            let conn = ConnRoom::new(ip(same));
             assert!(
                 room.reserve(&conn, ip(same), 1, SOON).await.is_none(),
                 "{same}"
             );
-            assert_eq!(conn.0.available_permits(), PER_CONNECTION);
+            assert_eq!(conn.own.available_permits(), PER_CONNECTION);
             assert!(
                 room.reserve(&conn, ip(other), MIB, SOON).await.is_some(),
                 "{other}"
@@ -183,7 +194,7 @@ mod tests {
         for i in 0..TOTAL / PER_CLIENT {
             held.extend(fill(&room, ip(&format!("192.0.2.{i}"))).await);
         }
-        let conn = ConnRoom::default();
+        let conn = ConnRoom::new(ip("198.51.100.1"));
         assert!(
             room.reserve(&conn, ip("198.51.100.1"), 1, SOON)
                 .await
@@ -207,11 +218,11 @@ mod tests {
     #[tokio::test]
     async fn shrink_gives_back_the_rest() {
         let room = Room::default();
-        let conn = ConnRoom::default();
         let client = ip("192.0.2.1");
+        let conn = ConnRoom::new(client);
         let mut held = room.reserve(&conn, client, usize::MAX, SOON).await.unwrap();
         held.shrink(10);
-        assert_eq!(conn.0.available_permits(), PER_CONNECTION - 10);
+        assert_eq!(conn.own.available_permits(), PER_CONNECTION - 10);
         assert_eq!(room.client(client).available_permits(), PER_CLIENT - 10);
         assert_eq!(room.total.available_permits(), TOTAL - 10);
         held.shrink(0);
