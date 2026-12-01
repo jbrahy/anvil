@@ -847,6 +847,31 @@ impl Watch {
         s.dropped && self.flow().pieces == 0
     }
 
+    /// Ends the stream once the body and its data are gone: undoes its cut and writes its
+    /// log line. Called by whichever goes last, so lines come in order; it may be inside h2,
+    /// which nothing here enters.
+    fn finish(&self) -> bool {
+        let log = {
+            let mut s = self.slot();
+            if !self.over(&s) {
+                return false;
+            }
+            if std::mem::take(&mut s.cut) {
+                self.open.uncut();
+            }
+            let mut log = s.log.take();
+            if let Some(log) = log.as_mut()
+                && log.term == Term::Ok
+                && self.flow().lost
+            {
+                log.fail(Term::ClientAbort);
+            }
+            log
+        };
+        drop(log);
+        true
+    }
+
     /// `data` as handed to hyper, watched until it is let go.
     fn piece(self: &Arc<Self>, data: Bytes, held: Option<Held>) -> Piece {
         let first = {
@@ -864,6 +889,7 @@ impl Watch {
         Piece {
             data,
             watch: self.clone(),
+            gone: false,
             _held: held,
         }
     }
@@ -875,6 +901,7 @@ impl Watch {
 struct Piece {
     data: Bytes,
     watch: Arc<Watch>,
+    gone: bool,
     _held: Option<Held>,
 }
 
@@ -889,17 +916,26 @@ impl Buf for Piece {
 
     fn advance(&mut self, n: usize) {
         self.data.advance(n);
-        let mut f = self.watch.flow();
         self.watch.open.took(n);
-        f.taken += n;
-        if f.taken >= PROGRESS {
-            f.mark();
+        {
+            let mut f = self.watch.flow();
+            f.taken += n;
+            if f.taken >= PROGRESS {
+                f.mark();
+            }
+        }
+        if self.data.is_empty() {
+            self.let_go();
         }
     }
 }
 
-impl Drop for Piece {
-    fn drop(&mut self) {
+impl Piece {
+    /// Written whole, or given up.
+    fn let_go(&mut self) {
+        if std::mem::replace(&mut self.gone, true) {
+            return;
+        }
         let last = {
             let mut f = self.watch.flow();
             f.pieces -= 1;
@@ -908,8 +944,15 @@ impl Drop for Piece {
             f.pieces == 0
         };
         if last {
+            self.watch.finish();
             self.watch.handed.notify_one();
         }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        self.let_go();
     }
 }
 
@@ -925,29 +968,17 @@ impl Drop for Piece {
 async fn watchdog(watch: Arc<Watch>, limit: Duration) {
     loop {
         let notified = watch.handed.notified();
+        if watch.finish() {
+            return;
+        }
         let (cut, due) = {
             let mut s = watch.slot();
-            if watch.over(&s) {
-                if s.cut {
-                    watch.open.uncut();
-                }
-                let mut log = s.log.take();
-                if let Some(log) = log.as_mut()
-                    && log.term == Term::Ok
-                    && watch.flow().lost
-                {
-                    log.fail(Term::ClientAbort);
-                }
-                drop(s);
-                drop(log);
-                return;
-            }
             let due = if s.cut {
                 None
             } else {
                 watch.flow().due(&watch.open, limit)
             };
-            if due.is_some_and(|d| Instant::now() >= d) {
+            if due.is_some_and(|d| Instant::now() >= d) && !watch.over(&s) {
                 s.cut = true;
                 watch.open.cut();
                 let inner = std::mem::replace(&mut s.inner, Inner::Empty);
@@ -1107,6 +1138,7 @@ impl Drop for RespBody {
             let inner = std::mem::replace(&mut s.inner, Inner::Empty);
             (log, inner, tarpit)
         };
+        self.watch.finish();
         self.watch.handed.notify_one();
         drop(inner);
         drop(log);
@@ -1385,6 +1417,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(w.open.cut.load(Ordering::SeqCst), cut, "{taken} taken");
             task.abort();
+        }
+    }
+
+    /// Regression caught: the stream's end (its log line, its cut undone) waits for the
+    /// watchdog's task, so lines come out of order under load; or it happens before both
+    /// the body and the last byte are gone, or twice. No watchdog runs here.
+    #[test]
+    fn the_last_byte_or_the_body_ends_the_stream() {
+        for body_first in [true, false] {
+            let w = watch(false);
+            w.slot().cut = true;
+            w.open.cut();
+            let mut piece = w.piece(Bytes::from_static(b"xy"), None);
+            let body = RespBody {
+                watch: w.clone(),
+                req: None,
+                done: true,
+            };
+            let cut = || w.open.cut.load(Ordering::SeqCst);
+            if body_first {
+                drop(body);
+                piece.advance(1);
+                assert_eq!(cut(), 1);
+                piece.advance(1);
+            } else {
+                piece.advance(2);
+                assert_eq!(cut(), 1);
+                drop(body);
+            }
+            assert_eq!(cut(), 0);
+            drop(piece);
+            assert_eq!(cut(), 0);
         }
     }
 }
