@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "anvil"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-acme",
  "anvil-config",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-acme"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-acme",
  "anvil-tls",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustix",
  "serde",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-h1"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-message",
  "bytes",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-handlers"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-config",
  "anvil-handlers",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-haproxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-config",
  "anvil-policy",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-message"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-policy",
  "http",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-migrate"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-policy",
  "bytes",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-policy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-config",
  "anvil-stick",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-proxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-config",
  "anvil-message",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-sandbox"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "caps",
  "landlock",
@@ -301,14 +301,14 @@ dependencies = [
 
 [[package]]
 name = "anvil-stick"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "anvil-tls"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anvil-policy",
  "arc-swap",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-x402"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
