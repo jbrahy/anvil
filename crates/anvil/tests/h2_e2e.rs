@@ -1368,3 +1368,46 @@ async fn h2_cookie_fields_count_as_one_header() {
         Some("a=1; b=2; c=3; d=4; e=5; f=6")
     );
 }
+
+/// Regression caught: a proxied body whose last frame is never taken is logged as complete
+/// and held for as long as the connection is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_proxied_body_closes_busy_connection() {
+    let body = "x".repeat(1000); // one frame
+    let up = upstream(move |_| ok(&body)).await;
+    let limits = "[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n";
+    let t = start_h2(up, limits, LOCAL_RULES).await;
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (sr, conn) = h2::client::Builder::new()
+        .initial_window_size(1)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    let mut conn = tokio::spawn(conn);
+    let req = Request::get("https://a.test/small").body(()).unwrap();
+    let (resp, _tx) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    let _stuck = resp.into_body();
+    let busy = tokio::spawn(async move {
+        while send(&sr, Send::get("/admin")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let closed = tokio::time::timeout(Duration::from_secs(8), &mut conn).await;
+    busy.abort();
+    assert!(
+        closed.is_ok(),
+        "busy connection with an untaken body stayed open"
+    );
+    let text = t.anvil.log.text();
+    let line = text.lines().find(|l| l.contains("/small")).unwrap();
+    assert!(line.contains("\"term\":\"timeout\""), "{line}");
+}

@@ -1010,3 +1010,156 @@ async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() 
         assert_eq!(s.get(proto, "/ok.txt/").await.status, 404, "{proto:?}");
     }
 }
+
+// ---- HTTP/2 response bodies a client does not take ----
+
+/// A server over a `static_files` root holding `/s/big.bin` (1 MiB) and `/s/small.bin`
+/// (10 KiB). `/admin` is a bodyless 403, so it completes whatever the window.
+async fn start_bodies(limits: &str) -> (Server, tempfile::TempDir) {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::create_dir(www.path().join("s")).unwrap();
+    std::fs::write(www.path().join("s/big.bin"), pattern(1 << 20)).unwrap();
+    std::fs::write(www.path().join("s/small.bin"), pattern(10 << 10)).unwrap();
+    let mut opts = Opts::new(Proto::H2);
+    opts.max_in_flight = 1024;
+    opts.top = format!(
+        "{limits}\n[handlers.static_files.files]\nroot = {:?}\n",
+        www.path().display().to_string()
+    );
+    opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/admin\" } }\nthen = [{ deny = 403 }]\n\
+                  [[listeners.rules]]\nmatch = { path = { prefix = \"/s/\" } }\nthen = [{ handler = \"files\" }]\n"
+        .into();
+    (start(opts).await, www)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+async fn h2_window(s: &Server, window: u32) -> (H2Send, tokio::task::JoinHandle<()>) {
+    let c = tls_connect(s.addr, s.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (send, conn) = h2::client::Builder::new()
+        .initial_window_size(window)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (send, task)
+}
+
+async fn h2_get(send: &H2Send, path: &str) -> Result<http::Response<h2::RecvStream>, h2::Error> {
+    let req = http::Request::get(format!("https://a.test{path}"))
+        .body(())
+        .unwrap();
+    let (resp, _) = send.clone().ready().await?.send_request(req, true)?;
+    resp.await
+}
+
+/// Takes `path` with `window` and never grants more, while a neighbour stream keeps the
+/// connection busy: the connection must be closed and the line must say `timeout`.
+async fn untaken_body_closes(path: &str, window: u32) {
+    let (s, _www) =
+        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    let (send, mut conn) = h2_window(&s, window).await;
+    let r = h2_get(&send, path).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let held = r.into_body();
+    let busy = tokio::spawn(async move {
+        while h2_get(&send, "/admin").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let closed = tokio::time::timeout(Duration::from_secs(8), &mut conn).await;
+    busy.abort();
+    drop(held);
+    assert!(closed.is_ok(), "{path} window {window}: still open");
+    let text = s.log.text();
+    let line = text.lines().find(|l| l.contains(path)).unwrap();
+    assert!(line.contains("\"term\":\"timeout\""), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_large_body_closes_the_connection() {
+    untaken_body_closes("/s/big.bin", 1).await;
+}
+
+/// One frame: hyper drops the body while h2 still holds all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_small_body_closes_the_connection() {
+    untaken_body_closes("/s/small.bin", 1).await;
+}
+
+/// The last frame of a body, after most of it was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_tail_closes_the_connection() {
+    untaken_body_closes("/s/small.bin", 9_000).await;
+}
+
+/// Handler answers wait for room once a connection holds 16 MiB of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_handler_bodies_are_bounded_per_connection() {
+    let (s, _www) = start_bodies("").await;
+    let (send, _conn) = h2_window(&s, 0).await;
+    let answered = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..40 {
+        let (send, answered) = (send.clone(), answered.clone());
+        tasks.push(tokio::spawn(async move {
+            let r = h2_get(&send, "/s/big.bin").await;
+            answered.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            drop(r);
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(answered.load(Ordering::SeqCst), 16);
+    tasks.iter().for_each(|t| t.abort());
+}
+
+/// The control: a client that takes its answers gets all of them, whole, however many wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_taken_handler_bodies_all_arrive() {
+    let (s, _www) = start_bodies("").await;
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    let want = pattern(1 << 20);
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let send = send.clone();
+        tasks.spawn(async move {
+            let mut body = h2_get(&send, "/s/big.bin").await.unwrap().into_body();
+            let mut got = Vec::new();
+            while let Some(d) = body.data().await {
+                let d = d.unwrap();
+                body.flow_control().release_capacity(d.len()).unwrap();
+                got.extend_from_slice(&d);
+            }
+            got
+        });
+    }
+    while let Some(got) = tasks.join_next().await {
+        assert!(got.unwrap() == want);
+    }
+}
+
+/// A client that keeps taking bytes is never cut, however long the whole body takes, and a
+/// paced client is sent full frames (handing hyper small pieces made it send 1-byte ones).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_slow_steady_reader_gets_the_whole_body_in_full_frames() {
+    let (s, _www) = start_bodies("[global.limits]\nbody_timeout = \"1s\"\n").await;
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    let mut body = h2_get(&send, "/s/big.bin").await.unwrap().into_body();
+    let (mut got, mut frames) = (Vec::new(), 0);
+    while let Some(d) = body.data().await {
+        let d = d.expect("the stream is not cut");
+        got.extend_from_slice(&d);
+        frames += 1;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        body.flow_control().release_capacity(d.len()).unwrap();
+    }
+    assert!(got == pattern(1 << 20));
+    assert!(frames <= 80, "{frames} frames for 64 full ones");
+}

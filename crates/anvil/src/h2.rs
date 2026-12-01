@@ -4,6 +4,7 @@
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
+use crate::body_room::{ConnRoom, Held};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
@@ -16,7 +17,7 @@ use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
 use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::header::{CONTENT_LENGTH, COOKIE};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
@@ -44,6 +45,9 @@ const MAX_SEND_BUF_SIZE: usize = 65_536;
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 1_048_576;
 const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2_097_152;
 const MAX_FRAME_SIZE: u32 = 16_384;
+/// Response data a client must take for the write watchdog to count it as progress, unless
+/// it took all there was.
+const PROGRESS: usize = MAX_FRAME_SIZE as usize;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -77,6 +81,8 @@ struct Ctx {
     /// The connection's group: the snapshot each stream evaluates with.
     group: Arc<ConnGroup>,
     open: Arc<Open>,
+    /// This connection's room for handler answers.
+    room: ConnRoom,
     /// The `conn_cur` keys this connection holds, shared by its streams: closed when the
     /// last stream handler and the connection are gone.
     conn_tables: ConnTables,
@@ -100,6 +106,7 @@ pub(crate) async fn serve<IO>(
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
+        room: shared.room.connection(),
         shared,
         listener,
         peer,
@@ -470,6 +477,13 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         // A reset stream or a closed connection makes hyper drop this future, which
         // cancels the handler.
         Outcome::Handler { name } => {
+            // Before the handler runs: its whole answer is in memory until it is taken.
+            let Some(mut held) = ctx.room.reserve(limit).await else {
+                log.fail(Term::HandlerLimit);
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                let parts = error_parts(status, Some(&decision), Some(&facts));
+                return Ok(local(parts, &method, log, limit));
+            };
             match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
@@ -479,7 +493,8 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                         p = settled;
                     }
                     log.outcome = p.outcome;
-                    Ok(local(p, &method, log, limit))
+                    held.shrink(p.body.len());
+                    Ok(local_held(p, &method, log, limit, Some(held)))
                 }
                 Err((status, term)) => {
                     log.fail(term);
@@ -534,6 +549,17 @@ fn join_cookies(headers: &mut HeaderMap) {
 /// A local or anvil-generated answer. Content-Length is always set (none on a 204); HEAD,
 /// 204 and 304 carry no body.
 fn local(p: LocalParts, method: &Method, log: StreamLog, limit: Duration) -> Response<RespBody> {
+    local_held(p, method, log, limit, None)
+}
+
+/// [`local`], keeping `held` until the body was taken or cut.
+fn local_held(
+    p: LocalParts,
+    method: &Method,
+    log: StreamLog,
+    limit: Duration,
+    held: Option<Held>,
+) -> Response<RespBody> {
     let LocalParts {
         status,
         mut headers,
@@ -548,7 +574,12 @@ fn local(p: LocalParts, method: &Method, log: StreamLog, limit: Duration) -> Res
     } else {
         body
     };
-    respond(status, headers, Inner::Full(Some(body)), log, None, limit)
+    let inner = if body.is_empty() {
+        Inner::Empty
+    } else {
+        Inner::Full(body, held)
+    };
+    respond(status, headers, inner, log, None, limit)
 }
 
 fn bodyless(method: &Method, status: StatusCode) -> bool {
@@ -577,21 +608,20 @@ fn respond(
         slot: Mutex::new(Slot {
             inner,
             log: Some(log),
-            handed_at: None,
             cut: false,
             dropped: false,
         }),
+        flow: Mutex::default(),
         handed: Notify::new(),
         open,
     });
-    let mut body = RespBody {
+    let body = RespBody {
         watch,
         req,
         done: false,
-        watchdog: None,
     };
     if !body.is_end_stream() {
-        body.watchdog = Some(tokio::spawn(watchdog(body.watch.clone(), limit)));
+        tokio::spawn(watchdog(body.watch.clone(), limit));
     }
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
@@ -710,23 +740,25 @@ async fn proxy(
     ))
 }
 
-/// The response body. Counts bytes for the log and writes the log line when dropped. A
-/// client request body that fails after the head went out makes the upstream client drop
-/// the exchange, so this body fails (hyper resets the stream) and the log keeps the
-/// client-side reason.
+/// The response body. Counts bytes for the log; the log line is written once the body is
+/// over and the connection has let go of all its data. A client request body that fails
+/// after the head went out makes the upstream client drop the exchange, so this body fails
+/// (hyper resets the stream) and the log keeps the client-side reason.
 struct RespBody {
     watch: Arc<Watch>,
     req: Option<Arc<BodyState>>,
     done: bool,
-    watchdog: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// What the response body and its write watchdog share.
+/// What the response body, the data it handed over and its write watchdog share.
 struct Watch {
     slot: Mutex<Slot>,
-    /// Signalled each time a frame is handed to hyper.
+    flow: Mutex<Flow>,
+    /// Signalled when data is handed over while none was held, when the last of it is let
+    /// go, and when the body is dropped.
     handed: Notify,
-    /// The connection's stream counts; a cut stream is counted until hyper drops it.
+    /// The connection's stream counts; a cut stream is counted until its body is dropped
+    /// and all its data let go.
     open: Arc<Open>,
 }
 
@@ -734,43 +766,140 @@ struct Slot {
     inner: Inner,
     /// Taken (and so written) by whichever of the body or the watchdog finishes the stream.
     log: Option<StreamLog>,
-    /// Set when a frame is handed to hyper, cleared when hyper polls again.
-    handed_at: Option<Instant>,
     /// The watchdog gave up on the client: the source and the log are gone.
     cut: bool,
-    /// The body was dropped; the watchdog must not cut (its count would never be undone).
+    /// The body was dropped.
     dropped: bool,
+}
+
+/// The data handed to hyper that it or h2 still holds. Its own lock, held for a few
+/// instructions only: data is written and let go inside h2, under h2's locks.
+#[derive(Default)]
+struct Flow {
+    pieces: usize,
+    /// When `pieces` last left zero, or [`PROGRESS`] more bytes or a whole piece were taken.
+    moved: Option<Instant>,
+    /// Taken since then.
+    taken: usize,
 }
 
 impl Watch {
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn flow(&self) -> std::sync::MutexGuard<'_, Flow> {
+        self.flow.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Nothing is left to wait for: the body is gone and so is all its data.
+    fn over(&self, s: &Slot) -> bool {
+        s.dropped && self.flow().pieces == 0
+    }
+
+    /// `data` as handed to hyper, watched until it is let go.
+    fn piece(self: &Arc<Self>, data: Bytes, held: Option<Held>) -> Piece {
+        let first = {
+            let mut f = self.flow();
+            f.pieces += 1;
+            let first = f.pieces == 1;
+            if first {
+                f.moved = Some(Instant::now());
+                f.taken = 0;
+            }
+            first
+        };
+        if first {
+            self.handed.notify_one();
+        }
+        Piece {
+            data,
+            watch: self.clone(),
+            _held: held,
+        }
+    }
 }
 
-/// Bounds each response write. hyper takes a frame and then waits for flow-control window
-/// without polling the body again, so a client that never grants window would hold the
-/// stream and its upstream connection forever; no body timer runs and PINGs are still
-/// answered. Once a frame has waited longer than `limit`, the watchdog drops the body's
-/// source (closing the upstream connection), writes the log line with term `timeout`, and
-/// releases the stream from the idle count. The cut stream is counted on the connection
-/// until hyper drops it; held for a whole `idle_timeout`, the connection is shut down (see
-/// `serve`). If hyper polls again, the stream is reset.
+/// Response data handed to hyper. It stays in h2 until it was written to the connection or
+/// given up, which can be long after hyper dropped the body, so it carries the body's room
+/// and tells the watch what was taken.
+struct Piece {
+    data: Bytes,
+    watch: Arc<Watch>,
+    _held: Option<Held>,
+}
+
+impl Buf for Piece {
+    fn remaining(&self) -> usize {
+        self.data.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.data.advance(n);
+        let mut f = self.watch.flow();
+        f.taken += n;
+        if f.taken >= PROGRESS {
+            f.taken = 0;
+            f.moved = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let last = {
+            let mut f = self.watch.flow();
+            f.pieces -= 1;
+            f.taken = 0;
+            f.moved = Some(Instant::now());
+            f.pieces == 0
+        };
+        if last {
+            self.watch.handed.notify_one();
+        }
+    }
+}
+
+/// Bounds each response write. A client that never grants window leaves response data in
+/// hyper and h2 for good, even after hyper dropped the body; no body timer runs and PINGs
+/// are still answered. Once data is held and the client took too little of it for `limit`,
+/// the watchdog drops the body's source (closing the upstream connection), writes
+/// the log line with term `timeout`, and releases the stream from the idle count. The cut
+/// stream is counted on the connection until its body and data are gone; held for a whole
+/// `idle_timeout`, the connection is shut down (see `serve`). If hyper polls again, the
+/// stream is reset. Ends once the body and its data are gone, writing the log line if no
+/// one has.
 async fn watchdog(watch: Arc<Watch>, limit: Duration) {
     loop {
         let notified = watch.handed.notified();
         let (cut, due) = {
             let mut s = watch.slot();
-            match s.handed_at {
-                _ if s.dropped => return,
-                None => (None, None),
-                Some(t) if Instant::now() >= t + limit => {
-                    s.cut = true;
-                    watch.open.cut();
-                    let inner = std::mem::replace(&mut s.inner, Inner::Empty);
-                    (Some((inner, s.log.take())), None)
+            if watch.over(&s) {
+                if s.cut {
+                    watch.open.uncut();
                 }
-                Some(t) => (None, Some(t + limit)),
+                let log = s.log.take();
+                drop(s);
+                drop(log);
+                return;
+            }
+            let due = {
+                let f = watch.flow();
+                f.moved
+                    .filter(|_| f.pieces > 0 && !s.cut)
+                    .map(|t| t + limit)
+            };
+            if due.is_some_and(|d| Instant::now() >= d) {
+                s.cut = true;
+                watch.open.cut();
+                let inner = std::mem::replace(&mut s.inner, Inner::Empty);
+                (Some((inner, s.log.take())), None)
+            } else {
+                (None, due)
             }
         };
         if let Some((inner, log)) = cut {
@@ -778,17 +907,20 @@ async fn watchdog(watch: Arc<Watch>, limit: Duration) {
             if let Some(mut log) = log {
                 log.fail(Term::Timeout);
             }
-            return;
+            continue;
         }
         match due {
-            Some(due) => tokio::time::sleep_until(due).await,
+            Some(due) => tokio::select! {
+                () = tokio::time::sleep_until(due) => {}
+                () = notified => {}
+            },
             None => notified.await,
         }
     }
 }
 
 enum Inner {
-    Full(Option<Bytes>),
+    Full(Bytes, Option<Held>),
     Upstream(FrameGap),
     Empty,
 }
@@ -796,7 +928,7 @@ enum Inner {
 impl Inner {
     fn is_end_stream(&self) -> bool {
         match self {
-            Inner::Full(b) => b.as_ref().is_none_or(Bytes::is_empty),
+            Inner::Full(..) => false,
             Inner::Upstream(g) => g.is_end_stream(),
             Inner::Empty => true,
         }
@@ -804,46 +936,47 @@ impl Inner {
 }
 
 impl Body for RespBody {
-    type Data = Bytes;
+    type Data = Piece;
     type Error = BoxError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+    ) -> Poll<Option<Result<Frame<Piece>, BoxError>>> {
         let this = self.get_mut();
         let mut s = this.watch.slot();
-        s.handed_at = None;
         if s.cut {
             return Poll::Ready(Some(Err("client did not take the response in time".into())));
         }
         loop {
             let frame = match &mut s.inner {
-                Inner::Full(b) => b
-                    .take()
-                    .filter(|b| !b.is_empty())
-                    .map(|b| Ok(Frame::data(b))),
+                Inner::Full(body, held) => {
+                    let body = std::mem::take(body);
+                    let held = held.take();
+                    s.inner = Inner::Empty;
+                    Some(Ok((body, held)))
+                }
                 Inner::Empty => None,
                 Inner::Upstream(g) => match Pin::new(g).poll_frame(cx) {
-                    Poll::Ready(f) => f,
+                    Poll::Ready(f) => f.map(|f| match f.map(Frame::into_data) {
+                        Ok(Ok(data)) => Ok((data, None)),
+                        // anvil does not forward trailers.
+                        Ok(Err(_)) => Ok((Bytes::new(), None)),
+                        Err(e) => Err(e),
+                    }),
                     Poll::Pending => return Poll::Pending,
                 },
             };
             match frame {
-                Some(Ok(f)) => match f.data_ref() {
-                    Some(data) => {
-                        let len = data.len() as u64;
-                        if let Some(log) = s.log.as_mut() {
-                            log.bytes += len;
-                        }
-                        s.handed_at = Some(Instant::now());
-                        drop(s);
-                        this.watch.handed.notify_one();
-                        return Poll::Ready(Some(Ok(f)));
+                Some(Ok((data, _))) if data.is_empty() => continue,
+                Some(Ok((data, held))) => {
+                    if let Some(log) = s.log.as_mut() {
+                        log.bytes += data.len() as u64;
                     }
-                    // anvil does not forward trailers.
-                    None => continue,
-                },
+                    drop(s);
+                    let piece = this.watch.piece(data, held);
+                    return Poll::Ready(Some(Ok(Frame::data(piece))));
+                }
                 Some(Err(e)) => {
                     // Read only now: the request body may have failed during this poll.
                     let req_failed = this.req.as_ref().and_then(|r| r.get());
@@ -870,7 +1003,7 @@ impl Body for RespBody {
 
     fn size_hint(&self) -> SizeHint {
         match &self.watch.slot().inner {
-            Inner::Full(b) => SizeHint::with_exact(b.as_ref().map_or(0, |b| b.len() as u64)),
+            Inner::Full(b, _) => SizeHint::with_exact(b.len() as u64),
             Inner::Upstream(g) => g.size_hint(),
             Inner::Empty => SizeHint::with_exact(0),
         }
@@ -878,32 +1011,30 @@ impl Body for RespBody {
 }
 
 impl Drop for RespBody {
-    /// hyper never polls a body that is already at its end; that is a complete answer.
-    /// Anything else dropped early was abandoned by the client (a reset). The log line is
-    /// written here unless the watchdog already wrote it.
+    /// hyper never polls a body that is already at its end; that is a complete answer, and
+    /// its log line waits until its data is let go (the watchdog writes it). Anything else
+    /// dropped early was abandoned by the client (a reset) and is logged now, unless the
+    /// watchdog already wrote it.
     fn drop(&mut self) {
-        if let Some(w) = self.watchdog.take() {
-            w.abort();
-        }
-        // `abort` does not stop a watchdog already running; marking the slot under its lock
-        // does. Either the watchdog cut first (counted, undone here) or it sees `dropped`
-        // and stops, so every `cut` has exactly one `uncut`.
         let (log, inner) = {
             let mut s = self.watch.slot();
             s.dropped = true;
-            if s.cut {
-                self.watch.open.uncut();
-            }
             let end = self.done || s.inner.is_end_stream();
-            let mut log = s.log.take();
-            if let Some(log) = log.as_mut()
+            if let Some(log) = s.log.as_mut()
                 && !end
                 && log.term == Term::Ok
             {
                 log.fail(Term::ClientAbort);
             }
-            (log, std::mem::replace(&mut s.inner, Inner::Empty))
+            let log = if end && !self.watch.over(&s) {
+                None
+            } else {
+                s.log.take()
+            };
+            let inner = std::mem::replace(&mut s.inner, Inner::Empty);
+            (log, inner)
         };
+        self.watch.handed.notify_one();
         drop(inner);
         drop(log);
     }
@@ -1100,35 +1231,83 @@ mod tests {
         assert_eq!(KEEP_ALIVE_TIMEOUT, Duration::from_secs(20));
     }
 
-    fn watch(handed_at: Instant, dropped: bool) -> Arc<Watch> {
+    fn watch(dropped: bool) -> Arc<Watch> {
         Arc::new(Watch {
             slot: Mutex::new(Slot {
                 inner: Inner::Empty,
                 log: None,
-                handed_at: Some(handed_at),
                 cut: false,
                 dropped,
             }),
+            flow: Mutex::default(),
             handed: Notify::new(),
             open: Arc::new(Open::default()),
         })
     }
 
-    /// The interleaving where the body's drop runs while the watchdog is past its last
-    /// await: drop marks the slot first, then the watchdog takes the lock with a frame
-    /// overdue. It must not cut, or the connection's cut count would never come back to
-    /// zero and the stuck rule would close a healthy connection. The control (not dropped)
-    /// shows the same overdue slot is cut.
+    fn overdue(w: &Arc<Watch>) -> Piece {
+        let held = w.piece(Bytes::from(vec![0; 3 * PROGRESS]), None);
+        w.flow().moved = Some(Instant::now() - Duration::from_secs(5));
+        held
+    }
+
+    async fn settled(w: &Arc<Watch>, cut: usize) {
+        for _ in 0..100 {
+            if w.open.cut.load(Ordering::SeqCst) == cut {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the cut count never became {cut}");
+    }
+
+    /// Once the body and its data are gone the watchdog must not cut, or the connection's
+    /// cut count would never come back to zero and the stuck rule would close a healthy
+    /// connection. It ends instead.
     #[tokio::test]
-    async fn watchdog_never_cuts_a_dropped_body() {
-        let overdue = Instant::now() - Duration::from_secs(5);
-        let dropped = watch(overdue, true);
-        watchdog(dropped.clone(), Duration::from_secs(1)).await;
-        assert!(!dropped.slot().cut);
-        assert_eq!(dropped.open.cut.load(Ordering::SeqCst), 0);
-        let live = watch(overdue, false);
-        watchdog(live.clone(), Duration::from_secs(1)).await;
-        assert!(live.slot().cut);
-        assert_eq!(live.open.cut.load(Ordering::SeqCst), 1);
+    async fn watchdog_never_cuts_a_finished_body() {
+        let w = watch(true);
+        drop(overdue(&w));
+        w.flow().moved = Some(Instant::now() - Duration::from_secs(5));
+        watchdog(w.clone(), Duration::from_secs(1)).await;
+        assert!(!w.slot().cut);
+        assert_eq!(w.open.cut.load(Ordering::SeqCst), 0);
+    }
+
+    /// Regression caught: data still held after hyper dropped the body is not watched, or a
+    /// cut is never undone. Every cut has exactly one uncut, when both are gone.
+    #[tokio::test]
+    async fn watchdog_cuts_held_data_until_it_is_let_go() {
+        for dropped_first in [true, false] {
+            let w = watch(dropped_first);
+            let held = overdue(&w);
+            let task = tokio::spawn(watchdog(w.clone(), Duration::from_secs(1)));
+            settled(&w, 1).await;
+            drop(held);
+            if !dropped_first {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(w.open.cut.load(Ordering::SeqCst), 1);
+                w.slot().dropped = true;
+                w.handed.notify_one();
+            }
+            settled(&w, 0).await;
+            task.await.unwrap();
+        }
+    }
+
+    /// Regression caught: taking data does not restart the clock, so a slow client that
+    /// keeps taking it is cut; or a trickle below `PROGRESS` does, so a client can hold a
+    /// body for as long as it likes.
+    #[tokio::test]
+    async fn only_real_progress_restarts_the_clock() {
+        for (taken, cut) in [(PROGRESS, 0), (PROGRESS - 1, 1)] {
+            let w = watch(false);
+            let mut held = overdue(&w);
+            held.advance(taken);
+            let task = tokio::spawn(watchdog(w.clone(), Duration::from_secs(1)));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(w.open.cut.load(Ordering::SeqCst), cut, "{taken} taken");
+            task.abort();
+        }
     }
 }

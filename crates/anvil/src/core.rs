@@ -40,6 +40,8 @@ pub(crate) struct Shared {
     pub tarpit: Arc<crate::tarpit::Tarpit>,
     /// The handlers' in-flight cap and time limit, kept across reloads.
     pub handlers: Arc<Runner>,
+    /// Room for handler answers held by HTTP/2 connections, kept across reloads.
+    pub room: crate::body_room::Room,
     /// Counts the connections, and cuts them when a drain's cap passes.
     pub drain: Arc<crate::drain::Drain>,
 }

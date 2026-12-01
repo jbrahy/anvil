@@ -7,6 +7,7 @@
 mod access_log;
 mod acme_challenges;
 mod admin;
+mod body_room;
 mod core;
 mod dispatch;
 mod drain;
