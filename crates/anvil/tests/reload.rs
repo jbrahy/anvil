@@ -27,6 +27,7 @@ struct Srv {
     certs: PathBuf,
     ca: Ca,
     tls: bool,
+    resolver: Option<Arc<anvil_tls::SniResolver>>,
     _dir: tempfile::TempDir,
 }
 
@@ -102,6 +103,7 @@ impl Srv {
             Arc::new(anvil_tls::SniResolver::new(&store))
         });
         let handle = ReloadHandle::new(&loaded, policy, resolver.clone()).unwrap();
+        let kept = resolver.clone();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let listeners = vec![ListenerSpec {
@@ -119,6 +121,7 @@ impl Srv {
             certs,
             ca,
             tls,
+            resolver: kept,
             _dir: dir,
         }
     }
@@ -385,6 +388,145 @@ async fn reload_swaps_certificates() {
     assert_eq!(r.body, b"one");
 }
 
+/// The leaf certificate the server would present for `sni`.
+fn served(s: &Srv, sni: &str) -> Option<Vec<u8>> {
+    let resolver = s.resolver.as_ref().expect("a TLS server");
+    resolver.select(Some(sni)).map(|k| k.cert[0].to_vec())
+}
+
+/// B12. Regression caught: a certificate directory that fails to load on reload (a
+/// certbot rotation half done, a key left group-readable) is dropped from the new store, so
+/// its names silently fall to the default certificate until the next good reload. Now the
+/// certificate loaded before stays, the reload says so as an error, and once the directory
+/// is fixed the next reload picks it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_keeps_a_broken_certificate_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Srv::start(&respond("", "one"), true).await;
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    s.reload(&respond("", "one")).await.unwrap();
+    let old_b = served(&s, "b.test").expect("b.test served");
+    let default_a = served(&s, "a.test").unwrap();
+    assert_ne!(old_b, default_a);
+
+    // The key goes group-readable: the directory no longer loads.
+    let key = s.certs.join("b/privkey.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    assert!(
+        served(&s, "b.test") == Some(old_b.clone()),
+        "b.test fell to the default"
+    );
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("error") && report.contains("/b") && report.contains("keeping"),
+        "{report}"
+    );
+    assert!(!report.contains("PRIVATE KEY"), "{report}");
+
+    // The certificate store reloaded by itself (an ACME write elsewhere, or after an
+    // upgrade) keeps it too.
+    let handle = s.handle.clone();
+    tokio::task::spawn_blocking(move || handle.certs_written("a"))
+        .await
+        .unwrap();
+    assert!(served(&s, "b.test") == Some(old_b.clone()));
+
+    // A new directory that does not load has nothing to keep: it stays out, reported.
+    std::fs::create_dir(s.certs.join("c")).unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("error") && report.contains("/c"),
+        "{report}"
+    );
+    assert!(served(&s, "c.test") == Some(default_a.clone()));
+    std::fs::remove_dir(s.certs.join("c")).unwrap();
+
+    // Fixed (a renewed certificate): the next reload serves the new one.
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    let outcome = s.handle.reload().await.unwrap();
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    let new_b = served(&s, "b.test").unwrap();
+    assert!(
+        new_b != old_b && new_b != default_a,
+        "the fixed b not served"
+    );
+}
+
+/// R9. Regression caught: removing a directory's key and chain (to stop serving a leaked
+/// key) keeps the old key served on every reload, while a restart drops it. With neither
+/// file there the reload drops the directory, its names get the default certificate, and
+/// the reload reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_drops_a_directory_without_key_and_chain() {
+    let s = Srv::start(&respond("", "one"), true).await;
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    s.reload(&respond("", "one")).await.unwrap();
+    let old_b = served(&s, "b.test").expect("b.test served");
+    let default_a = served(&s, "a.test").unwrap();
+
+    for f in ["privkey.pem", "fullchain.pem"] {
+        std::fs::remove_file(s.certs.join("b").join(f)).unwrap();
+    }
+    let outcome = s.handle.reload().await.unwrap();
+    assert!(
+        served(&s, "b.test") == Some(default_a),
+        "the removed key is still served"
+    );
+    assert!(served(&s, "b.test") != Some(old_b));
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("error") && report.contains("/b") && !report.contains("keeping"),
+        "{report}"
+    );
+}
+
+/// Regression caught: a reload that moves `cert_dir` keeps a failing directory's
+/// certificate loaded from the old directory, so the new directory's broken `b` is
+/// covered by a certificate it does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_cert_dir_keeps_nothing_from_the_old_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Srv::start(&respond("", "one"), true).await;
+    s.ca.write_leaf(&s.certs, "b", &["b.test"]);
+    s.reload(&respond("", "one")).await.unwrap();
+    let old_b = served(&s, "b.test").expect("b.test served");
+
+    let other = s.certs.with_file_name("other-certs");
+    s.ca.write_leaf(&other, "a", &["a.test"]);
+    s.ca.write_leaf(&other, "b", &["b.test"]);
+    let key = other.join("b/privkey.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(&s.path, tlsify(&respond("", "one"), &other)).unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    let new_a = served(&s, "a.test").unwrap();
+    assert!(
+        served(&s, "b.test") == Some(new_a),
+        "b.test is not the new directory's default"
+    );
+    assert!(served(&s, "b.test") != Some(old_b));
+    let report = outcome.diagnostics.join("\n");
+    assert!(
+        report.contains("other-certs/b") && !report.contains("keeping"),
+        "{report}"
+    );
+}
+
+/// Regression caught: a stray file in `cert_dir` (`.DS_Store`, a README) reported as an
+/// error on every reload, as if a certificate were broken. It is a warning, as at startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_file_in_cert_dir_is_a_warning() {
+    let s = Srv::start(&respond("", "one"), true).await;
+    std::fs::write(s.certs.join(".DS_Store"), "x").unwrap();
+    std::fs::write(s.certs.join("README"), "x").unwrap();
+    let outcome = s.handle.reload().await.unwrap();
+    assert_eq!(outcome.diagnostics.len(), 2, "{:?}", outcome.diagnostics);
+    for d in &outcome.diagnostics {
+        assert!(d.starts_with("warning: "), "{d}");
+    }
+}
+
 /// Probes `path` every 100ms against `up`.
 fn checked(up: SocketAddr, path: &str) -> String {
     format!(
@@ -461,4 +603,70 @@ async fn sighup_triggers_reload() {
         _ = reloads => panic!("the reload loop ended"),
         _ = test => {}
     }
+}
+
+/// Regression (B1): a reload that could not read `conf.d` (as under the Landlock sandbox)
+/// took it for no `conf.d` and applied the main file alone, dropping every rule in it (a
+/// catch-all deny included). It must fail and keep the running config.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_cannot_read_conf_d_keeps_the_old_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let main = r#"
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+"#;
+    let s = Srv::start(main, false).await;
+    let confd = s.path.with_file_name("conf.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let deny = confd.join("zz-default.toml");
+    std::fs::write(
+        &deny,
+        "[[listeners]]\nname = \"http\"\n[[listeners.rules]]\nthen = [{ deny = 403 }]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o644)).unwrap();
+    s.handle.reload().await.unwrap();
+    assert_eq!(s.get("/secret").await.status, 403);
+
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&confd).is_ok();
+    let result = s.handle.reload().await;
+    std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: the mode does not stop the read
+    }
+    let errs = result.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&confd.display().to_string())),
+        "{errs:?}"
+    );
+    assert_eq!(
+        s.get("/secret").await.status,
+        403,
+        "the catch-all still applies"
+    );
+}
+
+/// Regression (B4): a reload could point a static root at the config directory and serve
+/// the config. The reload is refused and the running config kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_serves_the_config_directory_is_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    let bad = respond("[handlers.static_files.w]\nroot = \".\"", "two");
+    let errs = s.reload(&bad).await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[handlers.static_files.w] root ")
+                && e.contains("the config file's directory")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "one");
 }

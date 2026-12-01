@@ -372,7 +372,8 @@ pub(crate) async fn handler_parts(
         facts.path.decoded().to_owned(),
         headers,
         decision.client_ip,
-    );
+    )
+    .with_query(facts.query.map(str::to_owned));
     let response = runner
         .run(handler, request)
         .await
@@ -469,6 +470,9 @@ pub(crate) fn log_entry<'a>(
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
     entry.limited = crate::stick::limited_label(decision);
+    if decision.ambiguous_path {
+        entry.term = Term::AmbiguousPath;
+    }
     match &decision.outcome {
         Outcome::Proxy { upstream, .. } => {
             entry.outcome = OutcomeKind::Proxy;
@@ -805,6 +809,7 @@ mod tests {
             response_ops: vec![],
             tracks: vec![],
             limited: None,
+            ambiguous_path: false,
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
             let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
@@ -823,6 +828,40 @@ mod tests {
         check(&decision, true, false);
     }
 
+    /// A rendered location that cannot be a header value (a CR or LF, which the request
+    /// target never carries) is a 500, never a split header.
+    #[test]
+    fn redirect_location_with_crlf_is_500() {
+        let decision = Decision {
+            outcome: Outcome::Redirect {
+                status: StatusCode::FOUND,
+                location: "/a\r\nSet-Cookie: x=1".into(),
+            },
+            payment: None,
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops: vec![],
+            response_ops: vec![],
+            tracks: vec![],
+            limited: None,
+            ambiguous_path: false,
+        };
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let headers = HeaderMap::new();
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        assert_eq!(
+            local_parts(&decision, &facts).err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+    }
+
     #[test]
     fn error_parts_applies_only_always_ops() {
         let set = |name: &'static str, value: &str, always| ResponseOp::Set {
@@ -839,6 +878,7 @@ mod tests {
             request_ops: vec![],
             tracks: vec![],
             limited: None,
+            ambiguous_path: false,
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),

@@ -1,0 +1,10 @@
+# The catch-all for every host none of the sites above claimed. Named to sort after
+# every site file, so this rule lands at the end of the "https" listener's rules list:
+# rules merge in file order, and a deny placed any earlier would make every rule added by
+# a later-sorted file unreachable.
+
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+then = [{ deny = 404 }]

@@ -6,17 +6,25 @@
 //! the driver calls `settle` once the response status is known and before the response head
 //! is written. Only a 2xx or 3xx is settled, and a failed settle replaces the response with
 //! a 402, so the resource is never sent unpaid. Payloads and signatures are never logged.
+//!
+//! Each authorization (payer and nonce) is recorded in the runtime's replay set before verify,
+//! so of two requests carrying it only one reaches the facilitator. The entry is released
+//! whenever nothing was charged (verify failed, the response was not settled, the
+//! facilitator answered that settle failed and named no transaction, or settle was never
+//! called) and kept until the authorization's `validBefore` plus the clock skew once it
+//! was, or may have been: settle succeeded, it failed naming a transaction, or its call
+//! failed or was cut short with the outcome unknown.
 
 use crate::access_log::{OutcomeKind, X402Log};
 use crate::core::{LocalParts, error_parts};
 use crate::runtime::Runtime;
 use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
 use anvil_x402::{
-    OfferSettings, PaymentRequirements, SettleResponse, decode_signature, encode_header,
-    local_check, offer,
+    Claim, FacError, OfferSettings, PaymentRequirements, ReplayRefusal, SettleResponse,
+    decode_signature, encode_header, local_check, offer, replay_key,
 };
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
+use http::header::{ALLOW, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::time::SystemTime;
@@ -27,19 +35,24 @@ pub(crate) const PAYMENT_SIGNATURE: HeaderName = HeaderName::from_static("paymen
 
 /// A payment the facilitator verified, waiting for the response status.
 pub(crate) struct Verified {
-    /// The client's decoded payment JSON, forwarded unchanged to settle.
+    /// The client's payment JSON as parsed (one value per key), sent to settle as verify
+    /// was sent it: its inner `payload` is exactly EIP-3009, its other top-level members
+    /// are forwarded unchecked.
     payload: Value,
     /// The terms anvil offered for this request (never the client's copy).
     offered: PaymentRequirements,
     /// The payer address verify reported.
     pub payer: Option<String>,
+    /// The authorization's entry in the replay set; dropped unsettled, it is released.
+    claim: Claim,
 }
 
 /// What the gate decided for one request.
 pub(crate) enum Gate {
     /// No payment requirement.
     Free,
-    /// A 402 with `PAYMENT-REQUIRED`, and the log value.
+    /// An answer instead of the resource (a 402 with `PAYMENT-REQUIRED`, a 405 for a method
+    /// that cannot be charged, or a 500), and the log value.
     Challenge(LocalParts, X402Log),
     Verified(Verified),
 }
@@ -112,8 +125,9 @@ pub(crate) fn strip_upstream(headers: &mut HeaderMap) {
 
 /// Checks the request's payment. `scheme` is the client-facing `http` or `https` and
 /// `host_header` the request's validated Host (or `:authority`); the offer is for
-/// `scheme://host[:port]/path`, with no query. Only GET and HEAD are ever charged, whatever
-/// the rule says. `Deny` never reaches here with a payment.
+/// `scheme://host[:port]/path`, with no query. Only GET and HEAD can be charged: any other
+/// method on a request the decision marked for payment gets 405 with `Allow: GET, HEAD`,
+/// never the resource. `Deny` never reaches here with a payment.
 pub(crate) async fn gate(
     rt: &Runtime,
     decision: &Decision,
@@ -125,11 +139,20 @@ pub(crate) async fn gate(
         return Gate::Free;
     };
     if facts.method != Method::GET && facts.method != Method::HEAD {
-        return Gate::Free;
+        let mut parts = error_parts(StatusCode::METHOD_NOT_ALLOWED, Some(decision), Some(facts));
+        parts
+            .headers
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        parts.outcome = decided(&decision.outcome);
+        return Gate::Challenge(parts, X402Log::MethodNotAllowed);
     }
-    let (Some(x), Some(facilitator)) = (rt.policy.x402(), rt.facilitator.as_ref()) else {
+    let (Some(x), Some(facilitator), Some(replay)) = (
+        rt.policy.x402(),
+        rt.facilitator.as_ref(),
+        rt.replay.as_ref(),
+    ) else {
         // A payment is only ever set with an `[x402]` section, which always builds a
-        // facilitator. Fail closed rather than serve the resource.
+        // facilitator and the replay set. Fail closed rather than serve the resource.
         let mut parts = error_parts(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some(decision),
@@ -155,13 +178,34 @@ pub(crate) async fn gate(
     let Some(header) = facts.headers.get(PAYMENT_SIGNATURE) else {
         return challenge(None, X402Log::Challenged);
     };
+    // Checked here: `x402Version`, the `accepted` terms against the offer, and the inner
+    // `payload` (exactly EIP-3009). Other top-level members are not checked; they reach the
+    // facilitator in `raw`, the parsed JSON.
     let (payload, raw) = match decode_signature(header) {
         Ok(p) => p,
         Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
     };
-    if let Err(r) = local_check(&payload, &offered, SystemTime::now()) {
+    let now = SystemTime::now();
+    let window = u64::from(x.max_authorization_seconds);
+    if let Err(r) = local_check(&payload, &offered, now, window) {
         return challenge(Some(r.to_string()), X402Log::Invalid);
     }
+    let (key, valid_before) = match replay_key(&payload) {
+        Ok(k) => k,
+        Err(r) => return challenge(Some(r.to_string()), X402Log::Invalid),
+    };
+    // Before verify, so a duplicate in flight is refused here and never reaches the
+    // facilitator. Every return below that is not `Verified` drops the claim: released.
+    let claim = match replay.claim(key, valid_before, now, x.replay_capacity) {
+        Ok(c) => c,
+        Err(r) => {
+            let log = match r {
+                ReplayRefusal::InUse => X402Log::Replayed,
+                ReplayRefusal::Full => X402Log::ReplayFull,
+            };
+            return challenge(Some(r.to_string()), log);
+        }
+    };
     match facilitator.verify(&raw, &offered).await {
         Err(e) => challenge(Some(e.to_string()), X402Log::FacilitatorError),
         Ok(v) if !v.is_valid => {
@@ -174,6 +218,7 @@ pub(crate) async fn gate(
             payload: raw,
             offered,
             payer: v.payer,
+            claim,
         }),
     }
 }
@@ -221,11 +266,18 @@ pub(crate) async fn settle(
     facts: &RequestFacts<'_>,
 ) -> Settled {
     if !(status.is_success() || status.is_redirection()) {
+        // Nothing charged: the same authorization may be tried again.
+        paid.claim.release();
         return Settled::Skipped;
     }
     let result = match rt.facilitator.as_ref() {
-        Some(f) => f.settle(&paid.payload, &paid.offered).await,
-        None => Err(anvil_x402::FacError::Transport),
+        Some(f) => {
+            // From here the authorization may be charged, even if this future is dropped
+            // during the call: its entry stays until it expires.
+            paid.claim.keep();
+            f.settle(&paid.payload, &paid.offered).await
+        }
+        None => Err(FacError::Transport),
     };
     let mut answer = match result {
         Ok(s) if s.success => {
@@ -235,8 +287,24 @@ pub(crate) async fn settle(
                 payer,
             };
         }
-        Ok(s) => s,
-        Err(e) => unanswered(e, &paid.offered.network),
+        Ok(s) => {
+            // The facilitator answered that it did not settle. Released only when it names no
+            // transaction: one it did send may still land on chain, so that entry is kept.
+            if s.transaction.is_empty() {
+                paid.claim.release();
+            }
+            s
+        }
+        Err(e) => {
+            // `Busy` made no call. Any other error may have settled on chain: kept. That
+            // includes a `Bad` from a local failure before any I/O (building the request or
+            // its auth header): nothing was sent then, but keeping the entry errs safe, since
+            // the cost is only that the payer signs a new authorization.
+            if e == FacError::Busy {
+                paid.claim.release();
+            }
+            unanswered(e, &paid.offered.network)
+        }
     };
     let reason = answer
         .error_reason
@@ -256,9 +324,9 @@ pub(crate) async fn settle(
 /// The failed settlement to report when the facilitator gave no answer. Only `Busy` is known
 /// not to have settled, because no call was made; for any other error the facilitator may
 /// have settled on chain before failing to answer.
-fn unanswered(error: anvil_x402::FacError, network: &str) -> SettleResponse {
+fn unanswered(error: FacError, network: &str) -> SettleResponse {
     let reason = match error {
-        anvil_x402::FacError::Busy => "facilitator_busy",
+        FacError::Busy => "facilitator_busy",
         _ => "settle_outcome_unknown",
     };
     SettleResponse {
@@ -294,7 +362,6 @@ pub(crate) async fn settle_local(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anvil_x402::FacError;
 
     /// Regression caught: a settle refused for the in-flight cap is reported as
     /// `settle_outcome_unknown`, telling the payer a payment may have gone through when no

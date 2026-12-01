@@ -34,25 +34,46 @@ pub struct EvalState {
     pub vars: BTreeMap<String, String>,
 }
 
+/// The compiled size limit of one config regex.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
 /// Compile a config regex, enforcing the length and size limits.
 pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
+    check_regex_len(pattern)?;
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| regex_error(pattern, &e))
+}
+
+/// As `build_regex`, for matching bytes that need not be UTF-8 (header values).
+/// The syntax and flags are the same, Unicode mode on by default: on valid UTF-8 it
+/// matches exactly what `build_regex` would.
+fn build_bytes_regex(pattern: &str) -> Result<regex::bytes::Regex, String> {
+    check_regex_len(pattern)?;
+    regex::bytes::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| regex_error(pattern, &e))
+}
+
+fn check_regex_len(pattern: &str) -> Result<(), String> {
     if pattern.chars().count() > MAX_REGEX_LEN {
         return Err(format!("regex is longer than {MAX_REGEX_LEN} characters"));
     }
-    RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .build()
-        // The regex error spans several lines; keep the diagnostic on one.
-        .map_err(|e| {
-            let detail: Vec<String> = e
-                .to_string()
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect();
-            format!("bad regex {pattern:?}: {}", detail.join(" "))
-        })
+    Ok(())
+}
+
+/// The regex error spans several lines; keep the diagnostic on one.
+fn regex_error(pattern: &str, e: &regex::Error) -> String {
+    let detail: Vec<String> = e
+        .to_string()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    format!("bad regex {pattern:?}: {}", detail.join(" "))
 }
 
 /// A regex compared by its pattern string.
@@ -65,14 +86,25 @@ impl PartialEq for Rx {
     }
 }
 
+/// A bytes regex compared by its pattern string.
+#[derive(Debug, Clone)]
+struct BytesRx(regex::bytes::Regex);
+
+impl PartialEq for BytesRx {
+    fn eq(&self, other: &BytesRx) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+/// Header values are matched as bytes, so a value that is not UTF-8 is still seen.
 #[derive(Debug, Clone, PartialEq)]
 enum HeaderTest {
     Exact(String),
-    /// Lowercased needle.
+    /// ASCII-lowercased needle.
     Contains(String),
-    /// Lowercased needles.
+    /// ASCII-lowercased needles.
     ContainsAny(Vec<String>),
-    Regex(Rx),
+    Regex(BytesRx),
     Present(bool),
 }
 
@@ -257,10 +289,11 @@ impl Ctx<'_> {
                 vs.iter().map(|v| v.to_ascii_lowercase()).collect(),
             ));
         }
-        if let Some(p) = &h.regex
-            && let Some(rx) = self.regex(p)
-        {
-            push(HeaderTest::Regex(rx));
+        if let Some(p) = &h.regex {
+            match build_bytes_regex(p) {
+                Ok(rx) => push(HeaderTest::Regex(BytesRx(rx))),
+                Err(e) => self.err(e),
+            }
         }
         if let Some(b) = h.present {
             push(HeaderTest::Present(b));
@@ -467,20 +500,61 @@ impl Matcher {
 
     /// Evaluate with no stick tables read: a `rate` matcher is false. The ASN cache is
     /// read, not written.
+    ///
+    /// Path matchers read only the path as received (`decoded`), never the
+    /// `;`-stripped view, so this is not an access decision for a path with `;`.
+    /// Policy evaluation does not call it: `Policy` evaluates each rule that reads the
+    /// path on both views and refuses the request when they disagree (ruling R6).
     pub fn matches(&self, req: &RequestFacts, state: &EvalState, data: &Data) -> bool {
-        eval(&self.0, req, state, data, &NoRate, true)
+        self.matches_view(req.path.decoded(), req, state, data)
     }
 
-    /// `read_only` leaves the ASN cache as it is (for `explain`).
+    /// As `matches`, with every path matcher reading `path`, one of `req.path.views()`.
+    /// The policy evaluates a rule on each view and refuses the request when they differ.
+    pub fn matches_view(
+        &self,
+        path: &str,
+        req: &RequestFacts,
+        state: &EvalState,
+        data: &Data,
+    ) -> bool {
+        let ctx = Eval {
+            req,
+            path,
+            state,
+            data,
+            env: &NoRate,
+            read_only: true,
+        };
+        eval(&self.0, &ctx)
+    }
+
+    /// `path` is the view path matchers read; `read_only` leaves the ASN cache as it is
+    /// (for `explain`).
     pub(crate) fn matches_with(
         &self,
+        path: &str,
         req: &RequestFacts,
         state: &EvalState,
         data: &Data,
         env: &dyn RateEnv,
         read_only: bool,
     ) -> bool {
-        eval(&self.0, req, state, data, env, read_only)
+        let ctx = Eval {
+            req,
+            path,
+            state,
+            data,
+            env,
+            read_only,
+        };
+        eval(&self.0, &ctx)
+    }
+
+    /// True when a path matcher appears anywhere in the matcher, so its result can
+    /// depend on which view of the path it reads.
+    pub(crate) fn reads_path(&self) -> bool {
+        reads_path(&self.0)
     }
 
     /// True when the matcher accepts every request (an empty `Match`).
@@ -518,19 +592,52 @@ fn reads_state(i: &Inner) -> bool {
     }
 }
 
+fn reads_path(i: &Inner) -> bool {
+    match i {
+        Inner::PathExact(_) | Inner::PathPrefix(_) | Inner::PathRegex(_) => true,
+        Inner::And(v) | Inner::Or(v) => v.iter().any(reads_path),
+        Inner::Not(c) => reads_path(c),
+        Inner::HostExact(_)
+        | Inner::HostList(_)
+        | Inner::HostSuffix(_)
+        | Inner::HostMap(_)
+        | Inner::Method(_)
+        | Inner::Header(..)
+        | Inner::Query(..)
+        | Inner::SrcList(_)
+        | Inner::SrcCidrs(_)
+        | Inner::Var(..)
+        | Inner::Bot(_)
+        | Inner::Rate(..)
+        | Inner::Asn(..) => false,
+    }
+}
+
 fn match_all(i: &Inner) -> bool {
     matches!(i, Inner::And(v) if v.iter().all(match_all))
 }
 
-fn eval(
-    i: &Inner,
-    req: &RequestFacts,
-    state: &EvalState,
-    data: &Data,
-    env: &dyn RateEnv,
+/// One evaluation of a matcher: the request, the one view of its path every path
+/// matcher reads, and the evaluation state.
+struct Eval<'a> {
+    req: &'a RequestFacts<'a>,
+    path: &'a str,
+    state: &'a EvalState,
+    data: &'a Data,
+    env: &'a dyn RateEnv,
     read_only: bool,
-) -> bool {
-    let eval = |c: &Inner| eval(c, req, state, data, env, read_only);
+}
+
+fn eval(i: &Inner, ctx: &Eval) -> bool {
+    let Eval {
+        req,
+        path,
+        state,
+        data,
+        env,
+        read_only,
+    } = *ctx;
+    let eval = |c: &Inner| eval(c, ctx);
     match i {
         Inner::HostExact(h) => req.host == h,
         Inner::HostList(n) => matches!(
@@ -542,9 +649,9 @@ fn eval(
             .maps
             .get(n)
             .is_some_and(|m| m.lookup(req.host).is_some()),
-        Inner::PathExact(p) => req.path.decoded() == p,
-        Inner::PathPrefix(p) => req.path.decoded().starts_with(p.as_str()),
-        Inner::PathRegex(r) => r.0.is_match(req.path.decoded()),
+        Inner::PathExact(p) => path == p,
+        Inner::PathPrefix(p) => path.starts_with(p.as_str()),
+        Inner::PathRegex(r) => r.0.is_match(path),
         Inner::Method(ms) => ms.iter().any(|m| m == req.method.as_str()),
         Inner::Header(name, test) => header_matches(req.headers, name, test),
         Inner::Query(param, test) => {
@@ -689,18 +796,32 @@ fn header_matches(headers: &http::HeaderMap, name: &HeaderName, test: &HeaderTes
     if let HeaderTest::Present(b) = test {
         return headers.contains_key(name) == *b;
     }
-    headers
-        .get_all(name)
-        .iter()
-        .filter_map(|v| std::str::from_utf8(v.as_bytes()).ok())
-        .any(|v| match test {
-            HeaderTest::Exact(e) => v == e,
-            HeaderTest::Contains(n) => v.to_ascii_lowercase().contains(n.as_str()),
+    // Every value is tested as bytes: skipping one that is not UTF-8 would let a
+    // single stray byte hide it from a deny rule.
+    headers.get_all(name).iter().any(|v| {
+        let v = v.as_bytes();
+        match test {
+            HeaderTest::Exact(e) => v == e.as_bytes(),
+            HeaderTest::Contains(n) => contains_bytes(&v.to_ascii_lowercase(), n.as_bytes()),
             HeaderTest::ContainsAny(ns) => {
                 let lower = v.to_ascii_lowercase();
-                ns.iter().any(|n| lower.contains(n.as_str()))
+                ns.iter().any(|n| contains_bytes(&lower, n.as_bytes()))
             }
-            HeaderTest::Regex(r) => r.0.is_match(v),
+            // Unicode-mode `.`, `[^...]`, `\S` and `\D` never match a lone invalid byte,
+            // so a value that is not UTF-8 is also tested with each invalid sequence
+            // as U+FFFD: one stray byte cannot break a `.*` a deny rule relies on.
+            HeaderTest::Regex(r) => {
+                r.0.is_match(v)
+                    || (std::str::from_utf8(v).is_err()
+                        && r.0.is_match(String::from_utf8_lossy(v).as_bytes()))
+            }
             HeaderTest::Present(_) => false,
-        })
+        }
+    })
+}
+
+/// True when `needle` occurs in `hay`, in time linear in both; the empty needle
+/// occurs everywhere.
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    memchr::memmem::find(hay, needle).is_some()
 }

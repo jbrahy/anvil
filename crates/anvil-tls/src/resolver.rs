@@ -35,6 +35,8 @@ struct Index {
     default: Option<Slot>,
     /// Every loaded certificate: directory name and expiry.
     loaded: Vec<(String, SystemTime)>,
+    /// The store's entries, for a reload to keep the ones that fail to load again.
+    entries: Vec<Arc<CertEntry>>,
 }
 
 /// The first slot of `slots` (latest first) that has not expired at `now`.
@@ -65,6 +67,7 @@ impl Index {
             .iter()
             .map(|e| (e.name.clone(), e.not_after))
             .collect();
+        ix.entries = store.entries().to_vec();
         ix
     }
 
@@ -137,6 +140,12 @@ impl SniResolver {
     /// (same lookup as the handshake, including the default).
     pub fn names_for(&self, sni: Option<&str>) -> Option<Arc<[String]>> {
         self.index.load().pick(sni).map(|s| s.names.clone())
+    }
+
+    /// The certificates being served, as loaded: what `CertStore::load_keeping` keeps for
+    /// a directory that fails on the next load.
+    pub fn entries(&self) -> Vec<Arc<CertEntry>> {
+        self.index.load().entries.clone()
     }
 
     /// The loaded certificates as `(directory name, expiry)`, by name.

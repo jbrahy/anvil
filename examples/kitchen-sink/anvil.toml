@@ -6,7 +6,7 @@
 # `validate` and `run` need these directories first. See README.md.
 #
 #   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin \
-#     /tmp/anvil-kitchen-sink/extra
+#     /tmp/anvil-kitchen-sink/extra /tmp/anvil-kitchen-sink/www
 #   anvil validate examples/kitchen-sink/anvil.toml
 #   anvil run examples/kitchen-sink/anvil.toml
 #
@@ -102,7 +102,9 @@ facilitator = "https://127.0.0.1:18209/facilitator"
 auth = "none"
 # auth = "cdp" needs credentials_file, an owner-only file that is never committed:
 # credentials_file = "/path/outside/the/repo/cdp.key"
-max_timeout_seconds = 90
+max_timeout_seconds = 90           # offered to clients: sign for this long
+max_authorization_seconds = 3600   # accepted, never offered: some clients sign for an hour
+replay_capacity = 131072           # charged payments remembered; paid req/s = this / (3600 + 120)
 bot_list = "bots.list"              # replaces the built-in bot list
 bot_list_extra = "bots-extra.list"  # adds to it
 
@@ -111,6 +113,12 @@ click_server_url = "http://127.0.0.1:18205/click"
 token_prefix = "/go/"
 blocked_domains = ["blocked.example.test", "tracker"]
 insecure_hosts = ["localhost"]      # the certificates of these hosts are NOT verified
+
+# A named static root; a rule's `handler = "docs"` action serves from it. Granted to the
+# sandbox read-only from this block.
+[handlers.static_files.docs]
+root = "/tmp/anvil-kitchen-sink/www"
+fallback = "index.html"             # answers a directory, or a GET/HEAD that found nothing
 
 # The SYNTHETIC test database of this repository (documentation networks, private-use AS
 # numbers; AS64500 is 192.0.2.0/24).
@@ -361,6 +369,8 @@ then = [{ x402 = {} }, { respond = { status = 200, body = "paid content\n" } }]
 match = { path = "/paid", bot = false }
 then = [{ respond = { status = 200, body = "free for people\n" } }]
 
+# No bot or method test: everyone's GET and HEAD are charged, and any other method gets 405
+# (only GET and HEAD can be paid for).
 [[listeners.rules]]
 match = { path = "/premium" }
 then = [{ x402 = { price = "0.10" } }, { respond = { status = 200, body = "premium content\n" } }]

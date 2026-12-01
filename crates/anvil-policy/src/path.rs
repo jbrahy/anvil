@@ -1,9 +1,12 @@
 /// A request path that passed strict validation. `raw` is what the client
 /// sent; `decoded` is percent-decoded exactly once, with runs of `/` collapsed.
+/// `unparamed` is `decoded` with every segment's `;` parameters removed, kept
+/// only when `decoded` holds a `;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedPath {
     raw: String,
     decoded: String,
+    unparamed: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -16,6 +19,10 @@ pub enum PathError {
     EncodedSlash,
     #[error("path contains an encoded backslash")]
     EncodedBackslash,
+    /// `%3B`: Tomcat, Spring and Jetty keep it in the segment name, while a `;` cut
+    /// after decoding would drop it, so the two could route the path differently.
+    #[error("path contains an encoded semicolon")]
+    EncodedSemicolon,
     #[error("path contains a backslash")]
     Backslash,
     #[error("path contains an encoded NUL")]
@@ -50,6 +57,7 @@ impl NormalizedPath {
                     let b = hi << 4 | lo;
                     match b {
                         b'/' => return Err(PathError::EncodedSlash),
+                        b';' => return Err(PathError::EncodedSemicolon),
                         b'\\' => return Err(PathError::EncodedBackslash),
                         0 => return Err(PathError::Nul),
                         b if is_control(b) => return Err(PathError::ControlChar),
@@ -72,16 +80,19 @@ impl NormalizedPath {
         }
         // Matching sees runs of '/' as one, so `//admin` cannot slip past a
         // rule for `/admin`. The raw form, forwarded upstream, is unchanged.
-        let mut collapsed = String::with_capacity(decoded.len());
-        for c in decoded.chars() {
-            if c == '/' && collapsed.ends_with('/') {
-                continue;
-            }
-            collapsed.push(c);
-        }
+        let collapsed = collapse_slashes(decoded.split('/'), decoded.len());
+        let unparamed = collapsed.contains(';').then(|| {
+            collapse_slashes(
+                collapsed
+                    .split('/')
+                    .map(|seg| seg.split_once(';').map_or(seg, |(name, _)| name)),
+                collapsed.len(),
+            )
+        });
         Ok(NormalizedPath {
             raw: raw.to_owned(),
             decoded: collapsed,
+            unparamed,
         })
     }
 
@@ -94,6 +105,34 @@ impl NormalizedPath {
     pub fn decoded(&self) -> &str {
         &self.decoded
     }
+
+    /// `decoded` with the `;` parameters of every segment removed and runs of `/`
+    /// collapsed again, as Tomcat, Spring and Jetty route it: `/a;x/b;y` is `/a/b`.
+    /// `None` when `decoded` has no `;`. Those servers cut the raw segments before
+    /// decoding; since a `%3B` is refused, cutting after decoding gives the same path.
+    pub fn unparamed(&self) -> Option<&str> {
+        self.unparamed.as_deref()
+    }
+
+    /// Every view of the path: `decoded`, then `unparamed` when there is one. The
+    /// policy evaluates a rule that reads the path on each and refuses the request
+    /// when the answers differ.
+    pub fn views(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.decoded.as_str()).chain(self.unparamed.as_deref())
+    }
+}
+
+/// Join segments with `/`, keeping one `/` where several meet.
+/// `len` is the length of the text the segments came from, an upper bound on the result.
+fn collapse_slashes<'a>(segments: impl Iterator<Item = &'a str>, len: usize) -> String {
+    let mut out = String::with_capacity(len);
+    for (i, seg) in segments.enumerate() {
+        if i > 0 && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 fn is_control(b: u8) -> bool {

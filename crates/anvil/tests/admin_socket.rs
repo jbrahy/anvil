@@ -1332,3 +1332,71 @@ fn admin_command_rejects_bad_arguments() {
             .contains("/run/anvil/admin.sock")
     );
 }
+
+/// Regression (fix round 1): with a relative config path (`anvil run conf/anvil.toml`) a
+/// relative static root was joined to the config directory twice by the B4 check (which
+/// then found nothing there and skipped it) and once by the handler, so a reload to
+/// `root = "."` served the config directory, credentials beside the config included.
+#[test]
+fn a_reload_to_a_static_root_over_a_relative_config_directory_is_refused() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    let www = dir.path().join("www");
+    let sock_dir = dir.path().join("s");
+    for d in [&conf, &www, &sock_dir] {
+        std::fs::create_dir(d).unwrap();
+    }
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(www.join("site.txt"), "site").unwrap();
+    std::fs::write(conf.join("creds.txt"), "secret").unwrap();
+    let socket = sock_dir.join("admin.sock");
+    let config = |root: &str| {
+        format!(
+            "[global]\nadmin_socket = \"{}\"\n\n[handlers.static_files.w]\nroot = \"{root}\"\n\n\
+             [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n\
+             [[listeners.rules]]\nthen = [{{ handler = \"w\" }}]\n",
+            socket.display()
+        )
+    };
+    std::fs::write(conf.join("anvil.toml"), config("../www")).unwrap();
+    let child = ports::spawn(
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .args(["run", "conf/anvil.toml"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
+    let mut anvil = {
+        let mut child = child;
+        let out = lines_of(child.stdout.take().unwrap());
+        let err = lines_of(child.stderr.take().unwrap());
+        Anvil {
+            child,
+            out,
+            err,
+            seen: Vec::new(),
+        }
+    };
+    anvil.wait_err("anvil: admin socket on");
+    let addr = anvil.listener();
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x.test\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(get("/site.txt").starts_with("HTTP/1.1 200"));
+    std::fs::write(conf.join("anvil.toml"), config(".")).unwrap();
+    let r = ask(&socket, json!({ "cmd": "reload" }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r.to_string().contains("the config file's directory"), "{r}");
+    let creds = get("/creds.txt");
+    assert!(!creds.contains("secret"), "{creds}");
+    assert!(get("/site.txt").starts_with("HTTP/1.1 200"));
+}

@@ -56,16 +56,6 @@ const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 /// present: systemd-resolved and systemd's user database (NSS modules), nscd.
 const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
 
-/// Directories too broad to grant for a file the config names that sits directly in one of
-/// them (with the home directory, `$HOME`): only the file itself is granted. `/` is never
-/// granted as a directory at all.
-const BROAD: &[&str] = &[
-    "/", "/etc", "/root", "/home", "/usr", "/var", "/tmp", "/run", "/opt", "/srv",
-];
-
-/// Most links followed in a `[tls] cert_dir` (its entries and theirs).
-const MAX_CERT_LINKS: usize = 4096;
-
 /// Directories never accepted as the admin socket's directory where the sandbox confines
 /// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
 /// renaming entries anywhere beneath it) would reach files that are not anvil's.
@@ -126,8 +116,15 @@ enum Use {
     /// A certificate directory read, and wherever the links in it (and in its entries)
     /// lead, as in certbot's `live/<name>/*.pem` into `archive/<name>/`.
     CertDir,
+    /// A file read again after startup, granted alone (never its directory): a `conf.d`
+    /// member that is a link to a file elsewhere. Replacing that file with a new one (a
+    /// rename over it) takes a restart.
+    ExactFile,
     /// A directory read and written.
     DirReadWrite,
+    /// A directory read, never written (a `[handlers.static_files]` root, `conf.d`); never
+    /// a broad directory.
+    DirRead,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
 }
@@ -142,7 +139,9 @@ struct Need {
 
 /// Every path a config makes anvil use after startup, and every port it binds, each path
 /// as anvil opens it: map, list, `[x402]` and `[asn]` files joined to the config file's
-/// directory (as `load` and `compile` do), the others as written (so a relative one is
+/// directory (as `load` and `compile` do), `[handlers.static_files]` roots as
+/// `anvil_config::parse_config` resolved them (so `config` must come from it: `load` or
+/// `parse_config`, never `parse_str`), the others as written (so a relative one is
 /// relative to the working directory, as the code that opens it sees it).
 fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String, u16)>) {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -153,6 +152,24 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
         config_path.to_path_buf(),
         Use::File,
     );
+    // `conf.d`, read again on every reload, when there is one (never beside a config in
+    // one of the fixed broad directories: see `anvil_config::confd::confd_dir`; beside a
+    // config directly in `$HOME` there is one, and only it is granted). The directory itself,
+    // read-only (the config file's own grant does not cover it when `conf.d` is a link
+    // elsewhere), which covers every member in it; and a member that is a link, its file
+    // alone, wherever it leads.
+    if let Some(confd) = anvil_config::confd::confd_dir(config_path)
+        && std::fs::metadata(&confd).is_ok_and(|m| m.is_dir())
+    {
+        if let Ok(files) = anvil_config::confd::member_files(config_path) {
+            for f in files.into_iter().skip(1) {
+                if std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_symlink()) {
+                    need("the linked conf.d file".to_string(), f, Use::ExactFile);
+                }
+            }
+        }
+        need("the conf.d directory".to_string(), confd, Use::DirRead);
+    }
     for (name, m) in &config.maps {
         need(format!("map {name:?} file"), base.join(&m.file), Use::File);
     }
@@ -203,6 +220,13 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
     {
         need("[tls] cert_dir".to_string(), dir, Use::CertDir);
     }
+    for (name, s) in &config.handlers.static_files {
+        need(
+            format!("[handlers.static_files.{name}] root"),
+            s.root.clone(),
+            Use::DirRead,
+        );
+    }
     for (name, u) in &config.upstreams {
         if let Some(p) = u.tls.as_ref().and_then(|t| t.ca_file.as_ref()) {
             need(
@@ -252,63 +276,8 @@ fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// `BROAD` and the home directory, resolved (those that exist), `/` always.
-fn broad_dirs() -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("/")];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for p in BROAD.iter().map(PathBuf::from).chain(home) {
-        if p.is_absolute()
-            && let Ok(r) = std::fs::canonicalize(&p)
-        {
-            out.push(r);
-        }
-    }
-    out
-}
-
 fn is_root(p: &Path) -> bool {
     p.has_root() && p.parent().is_none()
-}
-
-/// The links in `dir` and in its subdirectories (one level), resolved: what reading the
-/// certificates there opens. At most `MAX_CERT_LINKS`; a link that leads nowhere is left
-/// out (loading it fails on its own).
-fn link_targets(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = 0;
-    let mut visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
-        let Ok(entries) = std::fs::read_dir(d) else {
-            return;
-        };
-        for e in entries.flatten() {
-            seen += 1;
-            if seen > MAX_CERT_LINKS {
-                return;
-            }
-            let path = e.path();
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    if let Ok(t) = std::fs::canonicalize(&path) {
-                        // An entry that links to a directory (`a.test -> .../live/a.test`)
-                        // is read through: what is in it is visited like a subdirectory.
-                        if t.is_dir() {
-                            subdirs.push(t.clone());
-                        }
-                        out.push(t);
-                    }
-                }
-                Ok(m) if m.is_dir() => subdirs.push(path),
-                _ => {}
-            }
-        }
-    };
-    let mut subdirs = Vec::new();
-    visit(dir, &mut out, &mut subdirs);
-    let mut ignored = Vec::new();
-    for s in subdirs {
-        visit(&s, &mut out, &mut ignored);
-    }
-    out
 }
 
 /// What `confine` applies: the envelope, and a warning per file granted alone.
@@ -404,7 +373,7 @@ impl Grants<'_> {
             Use::File => self.file(&n.what, &n.path)?,
             Use::CertDir => {
                 let dir = self.dir(&n.what, &n.path)?;
-                for t in link_targets(&dir) {
+                for t in anvil_config::paths::link_targets(&dir) {
                     if t.is_dir() {
                         if is_root(&t) {
                             return Err(cannot(&n.what, &n.path, "a link in it leads to /"));
@@ -434,6 +403,16 @@ impl Grants<'_> {
                 }
                 self.read.push(dir);
             }
+            Use::ExactFile => {
+                let target = resolve(&n.path).map_err(|e| cannot(&n.what, &n.path, e))?;
+                if is_root(&target) {
+                    return Err(cannot(&n.what, &n.path, "/ is never granted"));
+                }
+                self.notes
+                    .entry(target.clone())
+                    .or_insert_with(|| format!("{} {} leads here", n.what, n.path.display()));
+                self.read.push(target);
+            }
             Use::DirReadWrite => {
                 let dir = if self.preview && is_missing(&n.path) {
                     let dir = resolve_missing(&n.path).map_err(|e| cannot(&n.what, &n.path, e))?;
@@ -446,6 +425,20 @@ impl Grants<'_> {
                     self.dir(&n.what, &n.path)?
                 };
                 self.write.push(dir);
+            }
+            Use::DirRead => {
+                let dir = self.dir(&n.what, &n.path)?;
+                if self.broad.contains(&dir) {
+                    return Err(cannot(
+                        &n.what,
+                        &n.path,
+                        format!(
+                            "it is {}, too broad to grant: give it a directory of its own",
+                            dir.display()
+                        ),
+                    ));
+                }
+                self.read.push(dir);
             }
             Use::SocketDir => {
                 let dir = self.dir(&n.what, &n.path)?;
@@ -472,7 +465,7 @@ impl Grants<'_> {
 /// absolute and resolved; `/` is never a directory in it; a missing system path is left
 /// out, a missing configured one is an error.
 pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
-    plan(loaded, &broad_dirs()).map(|p| p.envelope)
+    plan(loaded, &anvil_config::paths::broad_dirs()).map(|p| p.envelope)
 }
 
 fn plan(loaded: &LoadedConfig, broad: &[PathBuf]) -> io::Result<Plan> {
@@ -579,7 +572,7 @@ fn startup_plan(
     upgrade_socket: Option<&Path>,
     preview: bool,
 ) -> io::Result<Plan> {
-    let mut plan = plan_with(loaded, &broad_dirs(), preview)?;
+    let mut plan = plan_with(loaded, &anvil_config::paths::broad_dirs(), preview)?;
     // An upgrade connects to the old anvil's admin socket after confinement (D7). One
     // that is not there gets no grant: connecting fails with its own error.
     if let Some(old) = upgrade_socket.and_then(|p| resolve(p).ok()) {
@@ -1038,13 +1031,11 @@ impl Guard {
         out
     }
 
-    /// The config file at `path` read and parsed, then `check_config`. A file that does not
-    /// read or parse passes: loading it reports why.
+    /// The config file at `path` read and merged with its `conf.d` files (as loading it
+    /// does), then `check_config`. A config that does not read or parse passes: loading it
+    /// reports why.
     pub(crate) fn check_config_file(&self, path: &Path) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        match anvil_config::parse_str(&text, path) {
+        match anvil_config::parse_config(path) {
             Ok(config) => self.check_config(&config, path),
             Err(_) => Vec::new(),
         }
@@ -1083,7 +1074,7 @@ impl Guard {
             ));
         }
         match how {
-            Use::File => self.readable(&resolved).err().map(|why| match why {
+            Use::File | Use::ExactFile => self.readable(&resolved).err().map(|why| match why {
                 Denied::Outside => outside("reading", "extra_read"),
                 Denied::ReplacedFile => self.replaced(what, path, &resolved),
                 Denied::ReplacedDir(d) => replaced_dir(what, path, &d),
@@ -1094,13 +1085,15 @@ impl Guard {
                     Err(Denied::ReplacedDir(d)) => return Some(replaced_dir(what, path, &d)),
                     Err(_) => return Some(outside("reading", "extra_read")),
                 }
-                link_targets(&resolved).into_iter().find_map(|t| {
-                    let ok = if t.is_dir() {
-                        beneath(&self.read_dirs, &t).is_ok()
-                    } else {
-                        self.readable(&t).is_ok()
-                    };
-                    (!ok).then(|| {
+                anvil_config::paths::link_targets(&resolved)
+                    .into_iter()
+                    .find_map(|t| {
+                        let ok = if t.is_dir() {
+                            beneath(&self.read_dirs, &t).is_ok()
+                        } else {
+                            self.readable(&t).is_ok()
+                        };
+                        (!ok).then(|| {
                         format!(
                             "sandbox: {what} {}: a link in it leads to {}, which is outside the \
                              sandbox fixed at startup; reading it takes a restart",
@@ -1108,12 +1101,17 @@ impl Guard {
                             t.display()
                         )
                     })
-                })
+                    })
             }
             Use::DirReadWrite => match beneath(&self.write, &resolved) {
                 Ok(()) => None,
                 Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
                 Err(_) => Some(outside("writing", "extra_read_write")),
+            },
+            Use::DirRead => match beneath(&self.read_dirs, &resolved) {
+                Ok(()) => None,
+                Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
+                Err(_) => Some(outside("reading", "extra_read")),
             },
             Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
                 format!(
@@ -1169,8 +1167,9 @@ mod tests {
                              \"127.0.0.1:8080\"]\n[[listeners]]\nname = \"b\"\nbind = \
                              [\"[::1]:9443\"]\n";
 
+    /// Named without a leading `.`: a static root beneath a hidden directory is refused.
     fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
         (tmp, dir)
     }
@@ -1213,6 +1212,211 @@ mod tests {
                 .all(|p| p.is_absolute()),
             "{e:?}"
         );
+    }
+
+    /// Regression: a relative `[handlers.static_files]` root was granted relative to the
+    /// working directory, while the handler (and every other relative config path) uses the
+    /// config file's directory.
+    #[test]
+    fn a_relative_static_root_is_granted_from_the_config_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        let www = dir.join("www");
+        std::fs::create_dir(&www).unwrap();
+        let path = conf.join("anvil.toml");
+        std::fs::write(
+            &path,
+            format!("[handlers.static_files.w]\nroot = \"../www\"\n{LISTENERS}"),
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&www), "{e:?}");
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        // The guard judges the config as `parse_config` resolves it (the root once).
+        assert!(guard.check_config_file(&path).is_empty());
+        let parsed = anvil_config::parse_config(&path).unwrap();
+        let (needs, _) = needs(&parsed, &path);
+        assert!(needs.iter().any(|n| n.path == www), "{needs:?}");
+    }
+
+    /// Regression: the reload guard judged the main config file alone, so a list (or map,
+    /// or static root) a `conf.d` file added outside the sandbox was not named as outside
+    /// it; the load then failed on a bare permission error instead.
+    #[cfg(unix)]
+    #[test]
+    fn the_reload_guard_judges_the_config_merged_with_conf_d() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        let path = conf.join("anvil.toml");
+        std::fs::write(&path, LISTENERS).unwrap();
+        let e = build_envelope(&anvil_config::load(&path).unwrap()).unwrap();
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(guard.check_config_file(&path).is_empty());
+
+        let outside = tempfile::tempdir().unwrap();
+        let list = outside.path().join("x.list");
+        std::fs::write(&list, "a.test\n").unwrap();
+        let confd = conf.join("conf.d");
+        std::fs::create_dir(&confd).unwrap();
+        std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let member = confd.join("x.toml");
+        std::fs::write(
+            &member,
+            format!(
+                "[lists.x]\nfile = {:?}\nkind = \"host\"\n",
+                list.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = guard.check_config_file(&path);
+        assert!(
+            refused.iter().any(|r| r.contains("list \"x\" file")),
+            "{refused:?}"
+        );
+    }
+
+    /// A `conf.d` directory with mode 755 holding `files` (name, text), each mode 644.
+    #[cfg(unix)]
+    fn confd(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let confd = dir.join("conf.d");
+        std::fs::create_dir_all(&confd).unwrap();
+        std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, text) in files {
+            let f = confd.join(name);
+            std::fs::write(&f, text).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        confd
+    }
+
+    /// Regression (B1): with the config file's directory not granted (it was directly in a
+    /// broad directory), every reload found `conf.d` unreadable (and before B1 took it for
+    /// absent, dropping its rules). `conf.d` is granted read-only on its own. Since ruling
+    /// R7 a config file directly in a fixed broad directory has no `conf.d` at all, but one
+    /// directly in `$HOME` (broad for the sandbox only) does: that is this case, with the
+    /// `plan` broad list keeping the config file's directory out of the grant.
+    #[cfg(unix)]
+    #[test]
+    fn conf_d_beside_a_config_in_a_broad_directory_is_granted() {
+        let (_tmp, dir) = canonical_tempdir();
+        let confd = confd(
+            &dir,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let loaded = loaded_from(&dir, LISTENERS);
+        let p = plan(&loaded, std::slice::from_ref(&dir)).unwrap();
+        assert!(p.envelope.read_only.contains(&confd), "{:?}", p.envelope);
+        assert!(!p.envelope.read_only.contains(&dir), "{:?}", p.envelope);
+    }
+
+    /// Regression (B1): a `conf.d` that is a link to a directory elsewhere, or a member that
+    /// is a link to a file elsewhere, was not granted, so a reload could not read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_conf_d_and_a_linked_member_are_granted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = canonical_tempdir();
+        let (_real_tmp, real) = canonical_tempdir();
+        let real_confd = confd(
+            &real,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let (_m_tmp, elsewhere) = canonical_tempdir();
+        let target = elsewhere.join("b.toml");
+        std::fs::write(
+            &target,
+            "[[sites.b.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, real_confd.join("b.toml")).unwrap();
+        let conf = dir.join("conf");
+        std::fs::create_dir(&conf).unwrap();
+        std::os::unix::fs::symlink(&real_confd, conf.join("conf.d")).unwrap();
+        let loaded = loaded_from(&conf, LISTENERS);
+        assert_eq!(loaded.config.sites.len(), 2);
+        let e = build_envelope(&loaded).unwrap();
+        assert!(e.read_only.contains(&real_confd), "{e:?}");
+        // The linked member's file alone, never the directory it sits in.
+        assert!(e.read_only.contains(&target), "{e:?}");
+        assert!(!e.read_only.contains(&elsewhere), "{e:?}");
+        // And the reload guard passes the same config.
+        let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+        assert!(
+            guard.check_config_file(&conf.join("anvil.toml")).is_empty(),
+            "{:?}",
+            guard.check_config_file(&conf.join("anvil.toml"))
+        );
+    }
+
+    /// Regression (fix round 1): every `conf.d` member had its own grant, a member that is a
+    /// link granted the whole directory its target sits in, and a member directly in
+    /// `conf.d` (already covered by the `conf.d` grant) was granted again. Only a linked
+    /// member needs a grant, and only for its file.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_linked_conf_d_member_is_granted_and_only_its_file() {
+        let (_tmp, dir) = canonical_tempdir();
+        let confd = confd(
+            &dir,
+            &[(
+                "a.toml",
+                "[[sites.a.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+            )],
+        );
+        let (_m_tmp, elsewhere) = canonical_tempdir();
+        let target = elsewhere.join("b.toml");
+        std::fs::write(
+            &target,
+            "[[sites.b.rules]]\nthen = [{ respond = { status = 200 } }]\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, confd.join("b.toml")).unwrap();
+        let loaded = loaded_from(&dir, LISTENERS);
+        assert_eq!(loaded.config.sites.len(), 2);
+        let (needs, _) = needs(&loaded.config, &loaded.config_path);
+        let members: Vec<&PathBuf> = needs
+            .iter()
+            .filter(|n| n.what.contains("conf.d file"))
+            .map(|n| &n.path)
+            .collect();
+        assert_eq!(members, vec![&confd.join("b.toml")], "{needs:?}");
+        let p = plan(&loaded, &[]).unwrap();
+        assert!(p.envelope.read_only.contains(&target), "{:?}", p.envelope);
+        assert!(
+            !p.envelope.read_only.contains(&elsewhere),
+            "{:?}",
+            p.envelope
+        );
+    }
+
+    /// A `conf.d` link to a broad directory is refused, never granted whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_conf_d_link_to_a_broad_directory_is_refused() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (_b_tmp, broad) = canonical_tempdir();
+        std::os::unix::fs::symlink(&broad, dir.join("conf.d")).unwrap();
+        let loaded = loaded_from(&dir, LISTENERS);
+        let e = plan(&loaded, std::slice::from_ref(&broad)).err().unwrap();
+        assert!(e.to_string().contains("conf.d"), "{e}");
+        assert!(e.to_string().contains("too broad"), "{e}");
     }
 
     /// Regression: the admin socket's directory granted read-write, so a socket in

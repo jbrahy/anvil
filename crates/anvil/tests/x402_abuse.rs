@@ -103,7 +103,7 @@ async fn flood_bounded_and_browsers_served() {
     const FLOOD: usize = 200;
     for proto in PROTOS {
         let t = Arc::new(setup(proto).await);
-        let sig = signature(&t.challenge("/a").await);
+        let required = t.challenge("/a").await;
         t.fake.script(vec![Answer::Hang], vec![settled()]);
         let start = Instant::now();
         let mut tasks = Vec::new();
@@ -113,7 +113,8 @@ async fn flood_bounded_and_browsers_served() {
             if i % 16 == 15 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let (t, sig) = (t.clone(), sig.clone());
+            // One authorization each: a repeated one is refused before the facilitator.
+            let (t, sig) = (t.clone(), signature(&required));
             tasks.push(tokio::spawn(async move {
                 let r = t.paid_get("/a", &sig).await;
                 (r.status, error_of(&r), start.elapsed())
@@ -218,14 +219,19 @@ async fn no_secrets_in_logs() {
         .await;
         let required = t.challenge("/a").await;
         let marker = format!("0xSIGMARKER{}", "7f".repeat(30));
-        let sig = marked_signature(&required, &marker);
-        // Paid, invalid, and settle-failed, so every logging path runs with a token in hand.
-        assert_eq!(t.paid_get("/a", &sig).await.status, 200, "{proto:?}");
+        // A new authorization each time (a repeated one is refused before the facilitator).
+        let sigs: Vec<String> = (0..4)
+            .map(|_| marked_signature(&required, &marker))
+            .collect();
+        // Paid, invalid, settle-failed and replayed, so every logging path runs with a
+        // token in hand.
+        assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 200, "{proto:?}");
         t.fake.script(vec![invalid()], vec![settled()]);
-        assert_eq!(t.paid_get("/a", &sig).await.status, 402);
+        assert_eq!(t.paid_get("/a", &sigs[1]).await.status, 402);
         t.fake
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
-        assert_eq!(t.paid_get("/a", &sig).await.status, 402);
+        assert_eq!(t.paid_get("/a", &sigs[2]).await.status, 402);
+        assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 402);
         let tokens = t.fake.auth.lock().unwrap().clone();
         assert!(tokens.len() >= 3, "{proto:?}: no JWT sent: {tokens:?}");
         assert!(
@@ -233,14 +239,21 @@ async fn no_secrets_in_logs() {
             "{tokens:?}"
         );
 
-        let mut extra = vec![sig.clone(), marker.clone()];
+        let mut extra = sigs.clone();
+        extra.push(marker.clone());
+        // The authorization nonces (the replay record's keys) stay out of the log too.
+        for sig in &sigs {
+            let p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+            let nonce = p["payload"]["authorization"]["nonce"].as_str().unwrap();
+            extra.push(nonce.trim_start_matches("0x").to_owned());
+        }
         for token in &tokens {
             let jwt = token.strip_prefix("Bearer ").unwrap();
             extra.push(jwt.to_owned());
             extra.extend(jwt.split('.').map(str::to_owned));
         }
-        let lines = t.anvil.log.lines(4).await;
-        assert_eq!(lines.len(), 4, "{proto:?}");
+        let lines = t.anvil.log.lines(5).await;
+        assert_eq!(lines.len(), 5, "{proto:?}");
         let log = t.anvil.log.text();
         for needle in forbidden(&secret, &seed, &extra) {
             assert!(!needle.is_empty());
@@ -390,6 +403,15 @@ async fn oversized_and_garbage_signatures_402() {
         wrong_amount["accepted"]["amount"] = json!("1");
         let mut expired = valid_json.clone();
         expired["payload"]["authorization"]["validBefore"] = json!("1");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut ten_years = valid_json.clone();
+        ten_years["payload"]["authorization"]["validBefore"] =
+            json!((now + 10 * 365 * 24 * 3600).to_string());
+        let mut too_soon = valid_json.clone();
+        too_soon["payload"]["authorization"]["validBefore"] = json!((now + 3).to_string());
         let enc = |v: &Value| STANDARD.encode(v.to_string());
         let cases: Vec<(&str, String)> = vec![
             ("oversized valid payment", enc(&padded)),
@@ -403,6 +425,8 @@ async fn oversized_and_garbage_signatures_402() {
             ("version 1", enc(&v1)),
             ("wrong amount", enc(&wrong_amount)),
             ("expired authorization", enc(&expired)),
+            ("ten-year authorization", enc(&ten_years)),
+            ("authorization about to expire", enc(&too_soon)),
             ("single character", "x".to_owned()),
         ];
         // The challenge logged before the cases: a line is written after its response, so

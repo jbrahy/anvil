@@ -94,7 +94,7 @@ shows `acme account ... retrying`, Pebble was not up yet. Anvil retries by itsel
 The store now holds the certificate:
 
 ```sh
-ls -l "$scratch/store/certs"          # demo.test -> ../versions/demo.test/1
+ls -l "$scratch/store/certs"          # demo.test -> ../versions/demo.test/current
 cat "$scratch/store/certs/demo.test/meta.toml"
 ```
 

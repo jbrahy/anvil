@@ -85,6 +85,26 @@ impl Asn {
 #[serde(deny_unknown_fields)]
 pub struct Handlers {
     pub click_redirect: Option<ClickRedirect>,
+    /// `[handlers.static_files.<name>]`, one per named static root. A `handler` action
+    /// names one of these keys.
+    #[serde(default)]
+    pub static_files: BTreeMap<String, StaticFiles>,
+}
+
+/// `[handlers.static_files.<name>]`: serves files under `root`. Checked and bounded where
+/// the handler is built (`anvil-handlers`), at validate, startup and every reload; `root`
+/// is granted to the sandbox read-only from this config (no `extra_read` entry needed).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticFiles {
+    /// Directory files are served from; a relative one is relative to the config file's
+    /// directory (`load` joins it there). Every request path resolves to a file that
+    /// canonicalizes to somewhere beneath this directory; anything else is refused.
+    pub root: PathBuf,
+    /// Served for a path that resolves to a directory, or (for a GET/HEAD that found
+    /// nothing) in place of a missing file, when set: lets an SPA shell answer every
+    /// route. A name, not a path; resolved under `root` the same as any other request.
+    pub fallback: Option<String>,
 }
 
 /// `[handlers.click_redirect]`. Checked and bounded where the handler is built
@@ -154,8 +174,15 @@ pub struct X402 {
     pub auth: X402Auth,
     /// Required when `auth = "cdp"`: a mode 600 file with `key_id` and `key_secret` lines.
     pub credentials_file: Option<PathBuf>,
+    /// Offered to clients as `maxTimeoutSeconds`: how long they should sign for.
     #[serde(default = "default_x402_timeout")]
     pub max_timeout_seconds: u32,
+    /// The longest authorization accepted (its `validBefore` minus now, plus the clock skew
+    /// allowance), never offered. Unset: `max_timeout_seconds`.
+    pub max_authorization_seconds: Option<u32>,
+    /// Payment authorizations the replay record holds once charged (or possibly charged).
+    #[serde(default = "default_x402_replay_capacity")]
+    pub replay_capacity: usize,
     /// List file that replaces the built-in bot list.
     pub bot_list: Option<PathBuf>,
     /// List file whose tokens are added to the bot list.
@@ -196,6 +223,10 @@ fn default_x402_asset_version() -> String {
 
 fn default_x402_timeout() -> u32 {
     60
+}
+
+fn default_x402_replay_capacity() -> usize {
+    65_536
 }
 
 /// Certificate store for listeners with `tls = "auto"`.

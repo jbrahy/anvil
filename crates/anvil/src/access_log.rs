@@ -348,6 +348,8 @@ pub(crate) enum Term {
     HandlerLimit,
     /// The handler passed its time limit: 504.
     HandlerTimeout,
+    /// A rule gave different answers for the path with and without its `;` parameters: 400.
+    AmbiguousPath,
 }
 
 /// What the x402 payment gate did with a request (null in the log when it was not gated).
@@ -356,8 +358,15 @@ pub(crate) enum Term {
 pub(crate) enum X402Log {
     /// No payment header: 402 with the offer.
     Challenged,
+    /// Marked for payment, but the method is neither GET nor HEAD: 405, never the resource.
+    MethodNotAllowed,
     /// The payment failed the local checks or verify said it is invalid: 402.
     Invalid,
+    /// The payment's authorization is already being verified or settled, or may have been
+    /// charged: 402, no facilitator call.
+    Replayed,
+    /// The record of authorizations in use is full: 402, no facilitator call.
+    ReplayFull,
     /// The facilitator failed, timed out or was at its in-flight cap: 402.
     FacilitatorError,
     /// Verified, the response was 2xx or 3xx, and settle succeeded.

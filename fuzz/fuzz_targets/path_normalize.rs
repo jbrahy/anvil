@@ -12,5 +12,14 @@ fuzz_target!(|data: &str| {
         assert!(!d.ends_with("/.."));
         assert!(!d.ends_with("/."));
         assert_eq!(p.raw(), data);
+        // Every `%` of an accepted path starts an escape, and `%3B` is refused.
+        assert!(!data.to_ascii_lowercase().contains("%3b"));
+        assert_eq!(p.unparamed().is_some(), d.contains(';'));
+        if let Some(u) = p.unparamed() {
+            assert!(u.starts_with('/'));
+            assert!(!u.contains(';'));
+            assert!(!u.contains("//"));
+            assert!(!u.split('/').any(|seg| seg == "." || seg == ".."));
+        }
     }
 });

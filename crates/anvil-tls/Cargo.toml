@@ -8,14 +8,19 @@ publish = false
 [dependencies]
 anvil-policy = { path = "../anvil-policy" }
 arc-swap = "1.9.5"
+base64 = "0.23.1"
 rustls = "0.23.46"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 x509-parser = "0.18.1"
+zeroize = "1.9.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", features = ["aws_lc_rs"] }
 tempfile = "3.27.0"

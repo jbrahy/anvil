@@ -1162,6 +1162,81 @@ fn x402_section_fields_validated_and_collected() {
     assert!(compile(&x402_src(X402_OK, ""), FILES).is_ok());
 }
 
+/// The `[x402]` section with `line` added, compiled: its errors' messages, or the policy.
+fn x402_with(line: &str) -> Result<Policy, Vec<String>> {
+    compile(&x402_src(&format!("{X402_OK}{line}\n"), X402_RULE), FILES)
+        .map_err(|e| e.into_iter().map(|d| d.message).collect())
+}
+
+#[test]
+fn max_timeout_seconds_bounded() {
+    // Regression: a 0, 1 or years-long timeout compiling. Offered to clients, it sets how
+    // long they sign authorizations for, so it must leave time to verify and settle and
+    // must not keep authorizations (and their replay entries) alive for months.
+    for ok in [10, 60, 86_400] {
+        let p = x402_with(&format!("max_timeout_seconds = {ok}"))
+            .unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        assert_eq!(p.x402().unwrap().max_timeout_seconds, ok);
+    }
+    for bad in [0, 1, 9, 86_401, 4_000_000_000u32] {
+        let e = x402_with(&format!("max_timeout_seconds = {bad}")).unwrap_err();
+        assert_eq!(e.len(), 1, "{bad}: {e:?}");
+        assert!(
+            e[0].contains("max_timeout_seconds must be from 10 to 86400"),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn acceptance_window_and_replay_capacity() {
+    // Regression (R8): no way to accept clients that sign for longer than the offered
+    // timeout (the Go SDK signs for an hour) without offering that to everyone, no way to
+    // size the replay record, or either knob compiling out of range.
+    let x = |line: &str| {
+        let p = x402_with(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        let x = p.x402().unwrap().clone();
+        (
+            x.max_timeout_seconds,
+            x.max_authorization_seconds,
+            x.replay_capacity,
+        )
+    };
+    // Defaults: the window accepted is the one offered.
+    assert_eq!(x(""), (60, 60, 65_536));
+    assert_eq!(x("max_timeout_seconds = 90"), (90, 90, 65_536));
+    assert_eq!(x("max_authorization_seconds = 3600"), (60, 3600, 65_536));
+    assert_eq!(x("max_authorization_seconds = 86400"), (60, 86_400, 65_536));
+    assert_eq!(x("replay_capacity = 1024"), (60, 60, 1024));
+    assert_eq!(x("replay_capacity = 4194304"), (60, 60, 4_194_304));
+    for (line, want) in [
+        (
+            "max_authorization_seconds = 9",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 86401",
+            "max_authorization_seconds must be from 10 to 86400",
+        ),
+        (
+            "max_authorization_seconds = 30",
+            "max_authorization_seconds (30) must be at least max_timeout_seconds (60)",
+        ),
+        (
+            "replay_capacity = 1023",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+        (
+            "replay_capacity = 4194305",
+            "replay_capacity must be from 1024 to 4194304",
+        ),
+    ] {
+        let e = x402_with(line).unwrap_err();
+        assert_eq!(e.len(), 1, "{line}: {e:?}");
+        assert!(e[0].contains(want), "{line}: {e:?}");
+    }
+}
+
 #[test]
 fn cdp_needs_credentials_mode_600() {
     // Regression: accepting a group- or world-readable credentials file, a
@@ -1346,4 +1421,164 @@ fn admin_group_is_resolved() {
     }
     let e = global_error(&format!("admin_group = \"{mine}\""));
     assert!(e.contains("admin_socket"), "{e}");
+}
+
+/// Regression caught: `{query}` ahead of a `?` let the client choose the redirect's host
+/// (`https://other.example{query}` with `@evil.example/`) or scheme (a location that
+/// starts with `{query}` and the query `https:evil.example`).
+#[test]
+fn query_before_question_mark_refused_in_locations() {
+    let want = "uses {query} before a literal '?'";
+    for loc in [
+        "{query}",
+        "/{query}",
+        "https://other.example{query}",
+        "https://other.example/{query}",
+        "{path}{query}",
+    ] {
+        let redirect = listener(&format!(
+            "[[listeners.rules]]\nthen = [{{ redirect = {{ status = 302, location = {loc:?} }} }}]"
+        ));
+        one(&redirect, want);
+        one(&redirect, "location");
+        for name in ["Location", "content-location"] {
+            let response = listener(&format!(
+                "response = [{{ set_header = {{ name = {name:?}, value = {loc:?} }} }}]"
+            ));
+            one(&response, want);
+            one(&response, name);
+        }
+    }
+    for loc in [
+        "/x?{query}",
+        "{path}?{query}",
+        "https://other.example/?from={query}",
+        "/a?b=1&q={query}",
+    ] {
+        let redirect = listener(&format!(
+            "[[listeners.rules]]\nthen = [{{ redirect = {{ status = 302, location = {loc:?} }} }}]"
+        ));
+        assert!(compile(&redirect, FILES).is_ok(), "{loc}");
+        let response = listener(&format!(
+            "response = [{{ set_header = {{ name = \"Location\", value = {loc:?} }} }}]"
+        ));
+        assert!(compile(&response, FILES).is_ok(), "{loc}");
+    }
+    // Other headers may carry the query anywhere.
+    let other = listener("response = [{ set_header = { name = \"X-Q\", value = \"{query}\" } }]");
+    assert!(compile(&other, FILES).is_ok());
+}
+
+/// A `Refresh` header's URL is parsed loosely by browsers (`url=` optional, quotes,
+/// spaces), so a response `Refresh` may not hold placeholders at all.
+#[test]
+fn templated_refresh_response_header_refused() {
+    for v in ["0; url={path}", "5;url=/x?{query}", "{host}"] {
+        let src = listener(&format!(
+            "response = [{{ set_header = {{ name = \"Refresh\", value = {v:?} }} }}]"
+        ));
+        one(&src, "Refresh");
+        one(&src, "placeholder");
+    }
+    let literal =
+        listener("response = [{ set_header = { name = \"refresh\", value = \"5; url=/home\" } }]");
+    assert!(compile(&literal, FILES).is_ok());
+}
+
+/// `{path}` is the raw request path, so a `var` fed from it misses `/admin;x`,
+/// `/%61dmin` and `//admin`. Each rule that checks such a var and denies, tarpits,
+/// redirects, responds, answers with a handler or gates payment gets one warning, and
+/// so does each stick table keyed on such a var; other uses do not.
+#[test]
+fn path_var_warnings_name_access_control_checks_of_a_raw_path() {
+    let src = r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[sites.app]
+upstream = "up"
+[[sites.app.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ redirect = { status = 302, location = "/login" } }]
+
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+default_site = "app"
+[[listeners.rules]]
+then = [
+  { set_var = { name = "p", value = "{path}" } },
+  { set_var = { name = "h", value = "{host}" } },
+  { set_var = { name = "lit", value = "{{path}}" } },
+  { set_var = { name = "q", value = "{host}{path}" } },
+]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/admin" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { all = [{ method = "POST" }, { not = { var = { name = "q", equals = "a.test/pub" } } }] }
+then = [{ x402 = {} }, { site = "app" }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/slow" } }
+then = [{ tarpit = {} }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/x" } }
+then = [{ set_header = { name = "x-p", value = "1" } }]
+[[listeners.rules]]
+match = { var = { name = "h", equals = "a.test" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "lit", equals = "{path}" } }
+then = [{ deny = 403 }]
+[[listeners.rules]]
+match = { var = { name = "p", equals = "/private" } }
+then = [{ respond = { status = 403 } }]
+[[listeners.rules]]
+match = { any = [{ var = { name = "p", equals = "/h" } }] }
+then = [{ handler = "click_redirect" }]
+
+[stick_tables.by_path]
+key = { var = "p" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
+[stick_tables.by_host]
+key = { var = "h" }
+store = ["http_req_rate(10s)"]
+size = 100
+expire = "1m"
+"#;
+    let config = parse_str(src, Path::new("t.toml")).unwrap();
+    let w = anvil_policy::path_var_warnings(&config);
+    let tail = "is set from {path}, the raw request path (`/admin;x`, `/%61dmin` and \
+                `//admin` are not `/admin`); use a path matcher for access control";
+    assert_eq!(
+        w,
+        [
+            format!("listener \"http\" rule 2: var \"p\" {tail}"),
+            format!("listener \"http\" rule 3: var \"q\" {tail}"),
+            format!("listener \"http\" rule 4: var \"p\" {tail}"),
+            format!("listener \"http\" rule 8: var \"p\" {tail}"),
+            format!("listener \"http\" rule 9: var \"p\" {tail}"),
+            format!("site \"app\" rule 1: var \"p\" {tail}"),
+            "stick table \"by_path\": its key, var \"p\", is set from {path}, the raw request \
+             path, so each spelling of a path (`/admin;x`, `/%61dmin`, `//admin`) gets its own \
+             counter; key the table on src_ip or a header"
+                .to_string(),
+        ]
+    );
+}
+
+/// A path matcher value with an encoded `;` could never match, since such a request
+/// is refused: the config is refused, with the reason.
+#[test]
+fn a_path_value_with_an_encoded_semicolon_is_refused() {
+    let src = "[[listeners]]\nname = \"w\"\nbind = [\"0.0.0.0:80\"]\n\
+               [[listeners.rules]]\nmatch = { path = \"/a%3Bb\" }\nthen = [{ deny = 403 }]\n";
+    let errs = compile(src, &[]).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            .message
+            .contains("bad path \"/a%3Bb\": path contains an encoded semicolon")),
+        "{errs:?}"
+    );
 }

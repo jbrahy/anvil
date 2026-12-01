@@ -1,0 +1,19 @@
+# beta.example.com: same shape as 10-alpha.toml, a different upstream and host. Nothing
+# here references alpha, and nothing in 10-alpha.toml references this file: the two are
+# independent, and the merge only ever joins them through the shared "https" listener.
+
+[upstreams.beta_api]
+servers = ["127.0.0.1:8082"]
+
+[sites.beta_api]
+upstream = "beta_api"
+
+[[sites.beta_api.rules]]
+then = [{ proxy = "beta_api" }]
+
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+match = { host = "beta.example.com" }
+then = [{ site = "beta_api" }]

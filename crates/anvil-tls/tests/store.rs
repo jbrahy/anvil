@@ -446,3 +446,516 @@ fn trailing_dot_san_is_stripped() {
     assert_eq!(entry(&store, "dot").dns_names, ["dot.example"]);
     assert!(r.select(Some("dot.example")).is_some());
 }
+
+/// B12. Regression caught: a reload drops a directory that fails to load (a certbot rotation
+/// half done, a key left group-readable), so its names fall to the default certificate.
+/// `load_keeping` keeps the previous entry for it, reported with `kept`; a new directory
+/// that fails has nothing to keep; a directory that is gone is dropped; the default failing
+/// stays fatal; and a fixed directory loads its new certificate.
+#[cfg(unix)]
+#[test]
+fn load_keeping_keeps_the_previous_entry_of_a_failing_dir() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    write_cert(t.path(), "gone", &["gone.example"]);
+    let (first, errs) = CertStore::load(t.path(), Some("a")).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let r = SniResolver::new(&first);
+    let old_b = entry(&first, "b").key.clone();
+
+    // b's chain is half written, c is new and empty, gone is removed.
+    std::fs::write(
+        t.path().join("b/fullchain.pem"),
+        "-----BEGIN CERTIFICATE-----\n",
+    )
+    .unwrap();
+    std::fs::create_dir(t.path().join("c")).unwrap();
+    std::fs::remove_dir_all(t.path().join("gone")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), Some("a"), &r.entries()).unwrap();
+    let dirs: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(dirs, ["a", "b"]);
+    assert!(Arc::ptr_eq(&entry(&store, "b").key, &old_b));
+    assert_eq!(store.default_entry().unwrap().name, "a");
+    let kept: Vec<(&str, bool)> = errs
+        .iter()
+        .map(|e| (e.dir.file_name().unwrap().to_str().unwrap(), e.kept))
+        .collect();
+    assert_eq!(kept, [("b", true), ("c", false)]);
+    assert!(
+        errs[0]
+            .to_string()
+            .contains("keeping the certificate loaded"),
+        "{}",
+        errs[0]
+    );
+    assert!(!errs[1].to_string().contains("keeping"), "{}", errs[1]);
+    r.swap(store);
+    assert_eq!(
+        r.names_for(Some("b.example")).as_deref(),
+        Some(&names(&["b.example"])[..])
+    );
+
+    // The default failing stays fatal (the caller keeps everything), previous or not.
+    set_mode(&t.path().join("a/privkey.pem"), 0o640);
+    for previous in [r.entries(), Vec::new()] {
+        assert!(matches!(
+            CertStore::load_keeping(t.path(), Some("a"), &previous),
+            Err(StoreError::Default { .. })
+        ));
+    }
+    set_mode(&t.path().join("a/privkey.pem"), 0o600);
+
+    // Fixed: the next load serves the new certificate.
+    let new_b = write_cert(t.path(), "b", &["b.example"]);
+    let (store, errs) = CertStore::load_keeping(t.path(), Some("a"), &r.entries()).unwrap();
+    assert_eq!(errs.len(), 1, "only c: {errs:?}");
+    assert_eq!(entry(&store, "b").key.cert[0], new_b);
+}
+
+/// The directory names of a load, with whether each failure kept its previous entry.
+fn outcome(store: &CertStore, errs: &[anvil_tls::LoadError]) -> (Vec<String>, Vec<(String, bool)>) {
+    let dirs = store.entries().iter().map(|e| e.name.clone()).collect();
+    let errs = errs
+        .iter()
+        .map(|e| {
+            (
+                e.dir.file_name().unwrap().to_string_lossy().into_owned(),
+                e.kept,
+            )
+        })
+        .collect();
+    (dirs, errs)
+}
+
+/// R9. Regression caught: deleting a directory's key and chain (to stop serving a leaked
+/// key) keeps the old key served on every reload, forever, while a restart drops it; so
+/// does shredding the archive files the links of a certbot directory lead to. A directory
+/// where neither file is there any more (following links) is dropped like a removed
+/// directory (and reported); one where only one of them is missing or leads nowhere (a
+/// certbot rotation half done) keeps its certificate.
+#[cfg(unix)]
+#[test]
+fn a_directory_with_neither_file_is_dropped_on_reload() {
+    let t = tempfile::tempdir().unwrap();
+    for d in ["both", "nokey", "nochain", "dangling", "rotating"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    for f in ["fullchain.pem", "privkey.pem"] {
+        std::fs::remove_file(t.path().join("both").join(f)).unwrap();
+    }
+    std::fs::remove_file(t.path().join("nokey/privkey.pem")).unwrap();
+    std::fs::remove_file(t.path().join("nochain/fullchain.pem")).unwrap();
+    let dangling = t.path().join("dangling");
+    std::fs::remove_file(dangling.join("fullchain.pem")).unwrap();
+    std::fs::remove_file(dangling.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink("../../archive/privkey9.pem", dangling.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../archive/fullchain9.pem",
+        dangling.join("fullchain.pem"),
+    )
+    .unwrap();
+    let rotating = t.path().join("rotating");
+    std::fs::remove_file(rotating.join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink("../../archive/privkey9.pem", rotating.join("privkey.pem")).unwrap();
+
+    let (store, errs) = CertStore::load_keeping(t.path(), None, &previous).unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["nochain", "nokey", "rotating"]);
+    assert_eq!(
+        errs,
+        [
+            ("both".to_string(), false),
+            ("dangling".to_string(), false),
+            ("nochain".to_string(), true),
+            ("nokey".to_string(), true),
+            ("rotating".to_string(), true),
+        ]
+    );
+}
+
+/// R9. Regression caught: a loaded directory that cannot be searched (certbot or a package
+/// upgrade resetting `/etc/letsencrypt/live` to 0700 with anvil not its owner) counts as
+/// holding neither file, so a reload drops every certificate in it and its names fall to
+/// the default certificate: the B12 outage again. Only "not found" for both files drops a
+/// directory; any other error (permission denied, I/O) keeps its certificate.
+#[cfg(unix)]
+#[test]
+fn a_certificate_directory_that_cannot_be_read_keeps_its_certificate() {
+    let t = tempfile::tempdir().unwrap();
+    let probe = t.path().join("probe");
+    std::fs::write(&probe, "x").unwrap();
+    set_mode(&probe, 0o000);
+    let unreadable = std::fs::read(&probe).is_err();
+    std::fs::remove_file(&probe).unwrap();
+    if !unreadable {
+        eprintln!("skipped: this user (root) reads a file whatever its mode");
+        return;
+    }
+    let vault = tempfile::tempdir().unwrap();
+    for d in ["locked", "keyless", "chainless", "linked"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    // linked: its key is a link into a directory anvil cannot search, its chain is gone.
+    let linked = t.path().join("linked");
+    std::fs::rename(linked.join("privkey.pem"), vault.path().join("privkey.pem")).unwrap();
+    std::os::unix::fs::symlink(vault.path().join("privkey.pem"), linked.join("privkey.pem"))
+        .unwrap();
+    std::fs::remove_file(linked.join("fullchain.pem")).unwrap();
+    let locked = [
+        t.path().join("locked"),
+        t.path().join("keyless/privkey.pem"),
+        t.path().join("chainless/fullchain.pem"),
+        vault.path().to_path_buf(),
+    ];
+    for p in &locked {
+        set_mode(p, 0o000);
+    }
+    let result = CertStore::load_keeping(t.path(), None, &previous);
+    for (p, mode) in locked.iter().zip([0o700, 0o600, 0o644, 0o700]) {
+        set_mode(p, mode);
+    }
+
+    let (store, errs) = result.unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["chainless", "keyless", "linked", "locked"]);
+    assert_eq!(
+        errs,
+        [
+            ("chainless".to_string(), true),
+            ("keyless".to_string(), true),
+            ("linked".to_string(), true),
+            ("locked".to_string(), true),
+        ]
+    );
+}
+
+/// Audit M4 (R9). Regression caught: a loaded certificate directory replaced by a regular
+/// file (or a link to one) was reported as stray, a warning, and dropped: its names fell
+/// to the default certificate and `anvil reload` exited 0. A name loaded before is never
+/// stray. Something that is not a directory where one was is not how a certificate is
+/// removed (removing the entry is), so the previous entry is kept and reported as an
+/// error, until fresh entries cover its names.
+#[cfg(unix)]
+#[test]
+fn a_loaded_directory_now_a_file_keeps_its_certificate_and_is_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    for d in ["a", "file", "linked", "covered"] {
+        write_cert(t.path(), d, &[&format!("{d}.example")]);
+    }
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    let previous = first.entries().to_vec();
+
+    for d in ["file", "linked", "covered"] {
+        std::fs::remove_dir_all(t.path().join(d)).unwrap();
+    }
+    std::fs::write(t.path().join("file"), "x").unwrap();
+    std::fs::write(t.path().join("covered"), "x").unwrap();
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), t.path().join("linked")).unwrap();
+    // A fresh directory now serves covered.example: the kept entry gives way to it.
+    write_cert(t.path(), "covered2", &["covered.example"]);
+
+    let (store, errs) = CertStore::load_keeping(t.path(), None, &previous).unwrap();
+    let stray: Vec<bool> = errs.iter().map(|e| e.stray).collect();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["a", "covered2", "file", "linked"]);
+    assert_eq!(
+        errs,
+        [
+            ("covered".to_string(), false),
+            ("file".to_string(), true),
+            ("linked".to_string(), true),
+        ]
+    );
+    assert_eq!(
+        stray,
+        [false, false, false],
+        "a name loaded before is never stray"
+    );
+    let r = SniResolver::new(&store);
+    for n in ["file.example", "linked.example"] {
+        assert!(r.select(Some(n)).is_some(), "{n} still served");
+    }
+
+    // Removing the entry is what stops serving it.
+    std::fs::remove_file(t.path().join("file")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), None, store.entries()).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert!(!dirs.contains(&"file".to_string()), "{dirs:?}");
+}
+
+/// Regression caught: a stray file in the certificate directory (`.DS_Store`, a README)
+/// reported like a broken certificate, which a reload logs at error level every time; and
+/// a directory whose name starts with a dot, called stray, is loaded and served all the
+/// same (`.b.disabled/` serves b.example). An entry that is not a directory, or whose name
+/// starts with a dot, is marked stray (a warning), and a dot name is never loaded; a
+/// directory that holds no certificate is not stray.
+#[test]
+fn a_stray_entry_is_marked_stray() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), ".b.disabled", &["b.example"]);
+    std::fs::write(t.path().join(".DS_Store"), "x").unwrap();
+    std::fs::write(t.path().join("README"), "x").unwrap();
+    std::fs::create_dir(t.path().join(".git")).unwrap();
+    std::fs::create_dir(t.path().join("empty")).unwrap();
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    let dirs: Vec<&str> = store.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(dirs, ["a"]);
+    assert!(SniResolver::new(&store).select(Some("b.example")).is_none());
+    let stray: Vec<(String, bool)> = errs
+        .iter()
+        .map(|e| {
+            (
+                e.dir.file_name().unwrap().to_string_lossy().into_owned(),
+                e.stray,
+            )
+        })
+        .collect();
+    assert_eq!(
+        stray,
+        [
+            (".DS_Store".to_string(), true),
+            (".b.disabled".to_string(), true),
+            (".git".to_string(), true),
+            ("README".to_string(), true),
+            ("empty".to_string(), false),
+        ]
+    );
+}
+
+/// Renaming a certificate directory to a dot name and reloading stops serving it: the
+/// old name is gone, so its entry is dropped, and the dot name is skipped as stray.
+#[test]
+fn renaming_a_directory_to_a_dot_name_disables_it() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    std::fs::rename(t.path().join("b"), t.path().join(".b.disabled")).unwrap();
+    let (store, errs) = CertStore::load_keeping(t.path(), None, first.entries()).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert_eq!(dirs, ["a"]);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].dir.ends_with(".b.disabled") && errs[0].stray && !errs[0].kept);
+    // A default certificate under a dot name is refused like a missing one.
+    assert!(matches!(
+        CertStore::load(t.path(), Some(".b.disabled")),
+        Err(StoreError::Default { .. })
+    ));
+}
+
+/// Regression caught: a reload keeps the old entry of a broken directory, and that entry,
+/// having the latest expiry, goes on answering for its names although another directory
+/// now loads a good certificate for all of them. A kept entry whose names the freshly
+/// loaded entries all cover (an exact name, or one label under a wildcard) is dropped; one
+/// with a name nothing fresh covers is kept. A wildcard name is covered only by the same
+/// wildcard.
+#[cfg(unix)]
+#[test]
+fn a_kept_entry_covered_by_a_fresh_one_is_dropped() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert_until(
+        t.path(),
+        "old",
+        &["www.example.com", "w.wild.example"],
+        2040,
+    );
+    write_cert_until(t.path(), "new", &["www.example.com"], 2035);
+    write_cert_until(t.path(), "wild", &["*.wild.example"], 2035);
+    write_cert_until(
+        t.path(),
+        "partial",
+        &["x.example.com", "y.example.com"],
+        2040,
+    );
+    write_cert_until(t.path(), "x", &["x.example.com"], 2035);
+    write_cert_until(t.path(), "oldwild", &["*.z.example"], 2040);
+    write_cert_until(t.path(), "z", &["a.z.example"], 2035);
+    let (first, errs) = CertStore::load(t.path(), None).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    for d in ["old", "partial", "oldwild"] {
+        std::fs::write(
+            t.path().join(d).join("fullchain.pem"),
+            "-----BEGIN CERTIFICATE-----\n",
+        )
+        .unwrap();
+    }
+    let (store, errs) = CertStore::load_keeping(t.path(), None, first.entries()).unwrap();
+    let (dirs, errs) = outcome(&store, &errs);
+    assert_eq!(dirs, ["new", "oldwild", "partial", "wild", "x", "z"]);
+    assert_eq!(
+        errs,
+        [
+            ("old".to_string(), false),
+            ("oldwild".to_string(), true),
+            ("partial".to_string(), true),
+        ]
+    );
+    let r = SniResolver::new(&store);
+    assert!(Arc::ptr_eq(
+        &r.select(Some("www.example.com")).unwrap(),
+        &entry(&store, "new").key
+    ));
+}
+
+/// The value of the DER element at the start of `der` (tag, length, value), and the rest.
+fn der_element(der: &[u8]) -> (&[u8], &[u8]) {
+    let (len, at) = match der[1] {
+        n if n < 0x80 => (usize::from(n), 2),
+        n => {
+            let k = usize::from(n & 0x7f);
+            let len = der[2..2 + k]
+                .iter()
+                .fold(0, |acc, b| (acc << 8) | usize::from(*b));
+            (len, 2 + k)
+        }
+    };
+    (&der[at..at + len], &der[at + len..])
+}
+
+/// The privateKey of a PKCS#8 PrivateKeyInfo: PKCS#1 for RSA, SEC1 for EC.
+fn pkcs8_inner(pkcs8: &[u8]) -> Vec<u8> {
+    let (info, _) = der_element(pkcs8);
+    let (_, rest) = der_element(info); // version
+    let (_, rest) = der_element(rest); // algorithm
+    assert_eq!(rest[0], 0x04, "an OCTET STRING");
+    der_element(rest).0.to_vec()
+}
+
+fn pem_of(label: &str, der: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+/// anvil decodes the key's PEM itself (so it can wipe every copy): a key in each of the
+/// three PEM forms certbot, openssl and anvil write loads and serves, and one whose armor
+/// is broken is refused with a reason that names no key content.
+#[test]
+fn each_private_key_label_loads() {
+    let t = tempfile::tempdir().unwrap();
+    let rsa = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+    let ec = KeyPair::generate().unwrap();
+    let pairs = [
+        ("pkcs8", &ec, pem_of("PRIVATE KEY", &ec.serialize_der())),
+        (
+            "pkcs1",
+            &rsa,
+            pem_of("RSA PRIVATE KEY", &pkcs8_inner(&rsa.serialize_der())),
+        ),
+        (
+            "sec1",
+            &ec,
+            pem_of("EC PRIVATE KEY", &pkcs8_inner(&ec.serialize_der())),
+        ),
+        (
+            "broken",
+            &ec,
+            ec.serialize_pem().replace("-----END PRIVATE KEY-----", ""),
+        ),
+    ];
+    for (dir, key, pem) in &pairs {
+        let mut params = CertificateParams::new(vec![format!("{dir}.example")]).unwrap();
+        params.subject_alt_names = vec![SanType::DnsName(
+            format!("{dir}.example").try_into().unwrap(),
+        )];
+        let cert = params.self_signed(*key).unwrap();
+        let d = t.path().join(dir);
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("fullchain.pem"), cert.pem()).unwrap();
+        std::fs::write(d.join("privkey.pem"), pem).unwrap();
+        set_mode(&d.join("privkey.pem"), 0o600);
+    }
+    let (store, errs) = CertStore::load(t.path(), None).unwrap();
+    let (dirs, _) = outcome(&store, &errs);
+    assert_eq!(dirs, ["pkcs1", "pkcs8", "sec1"]);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].reason, "privkey.pem: the PEM armor is malformed");
+    let r = SniResolver::new(&store);
+    for d in ["pkcs1", "pkcs8", "sec1"] {
+        assert!(r.select(Some(&format!("{d}.example"))).is_some(), "{d}");
+    }
+}
+
+/// Runs `CertStore::load(dir)` on its own thread; panics when it has not returned in 10s.
+fn load_within(dir: &Path) -> Vec<anvil_tls::LoadError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(CertStore::load(&dir, None).map(|(_, errs)| errs));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the load blocked")
+        .unwrap()
+}
+
+/// Regression caught: a FIFO named `privkey.pem` (or a chain linked to a device) blocks
+/// the load forever, under the reload lock, so no reload or ACME write ever finishes. It
+/// is refused as not a regular file.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_a_certificate_directory_does_not_block_the_load() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    write_cert(t.path(), "b", &["b.example"]);
+    let key = t.path().join("a/privkey.pem");
+    std::fs::remove_file(&key).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(t.path().join("b/fullchain.pem")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", t.path().join("b/fullchain.pem")).unwrap();
+    let errs = load_within(t.path());
+    let reasons: Vec<&str> = errs.iter().map(|e| e.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "privkey.pem is not a regular file",
+            "fullchain.pem is not a regular file"
+        ]
+    );
+}
+
+/// Regression caught: a certificate file is read without a limit (a chain grown huge, or
+/// linked to an endless file), so one directory can take all the memory. Files over 1 MiB
+/// are refused.
+#[test]
+fn an_oversized_certificate_file_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    write_cert(t.path(), "a", &["a.example"]);
+    let chain = t.path().join("a/fullchain.pem");
+    let mut pem = std::fs::read(&chain).unwrap();
+    pem.resize(pem.len() + (1 << 20), b'\n');
+    std::fs::write(&chain, pem).unwrap();
+    let errs = load_within(t.path());
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].reason, "fullchain.pem is larger than 1 MiB");
+    // A file of exactly 1 MiB still loads.
+    write_cert(t.path(), "a", &["a.example"]);
+    let mut pem = std::fs::read(&chain).unwrap();
+    pem.resize(1 << 20, b'\n');
+    std::fs::write(&chain, pem).unwrap();
+    assert!(load_within(t.path()).is_empty());
+}

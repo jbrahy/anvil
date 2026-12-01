@@ -888,9 +888,9 @@ async fn upgrade_stops_the_old_acme_at_the_handoff_not_after_the_drain() {
 /// An `anvil run` child (the sandbox in enforce: Landlock on Linux) issues a certificate
 /// and then renews it on `renew-cert`, both written into the store after confinement and
 /// served. Regression caught: the store's rights missing what a write takes (a version
-/// directory, the symlink made in `versions/<dir>/` and renamed into `certs/`, which
-/// crosses directories and needs Landlock `Refer`), so issuance or renewal fails in the
-/// confined process.
+/// directory, the `current` symlink swapped, the `certs/<dir>` symlink made in
+/// `versions/<dir>/` and renamed into `certs/`, which crosses directories and needs
+/// Landlock `Refer`), so issuance or renewal fails in the confined process.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confined_child_issues_and_renews_into_the_store() {

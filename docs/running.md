@@ -6,18 +6,174 @@ anvil, see [Operations](#operations)) and serves until Ctrl-C or SIGTERM, then d
 [Draining](#draining)). A listener with
 `tls = "auto"` serves HTTPS (HTTP/2 and HTTP/1.1, negotiated by ALPN) with the
 certificates in the config's `[tls] cert_dir`, one directory per certificate holding
-`fullchain.pem` and `privkey.pem` (key mode 0600). A directory that fails to load, such as
-a stray `.DS_Store`, is a warning on stderr and is skipped; the `default_cert` failing to
-load stops startup. On TLS the TLS handshake must finish within `header_timeout`, and every
-request's Host must be a name the connection's certificate covers (exact, or one label
+`fullchain.pem` and `privkey.pem` (key mode 0600), each a regular file (or a link to one)
+of at most 1 MiB; a FIFO or a device is refused, not read. At startup a directory that fails to
+load, such as one whose key group can read, is reported on stderr and skipped (its names get the
+default certificate); the `default_cert` failing to load stops startup. On a reload a
+directory that fails keeps the certificate loaded from it before, unless neither
+`fullchain.pem` nor `privkey.pem` is found in it (see [Reloading (SIGHUP)](#reloading-sighup)).
+An entry whose name starts with a dot (`.DS_Store`, `.git`) is never loaded. To stop serving a
+certificate, remove its directory (or both files), or rename it to a dot name
+(`b` to `.b.disabled`), and reload. On TLS the TLS
+handshake must finish within `header_timeout`, and every request's Host must be a name the
+connection's certificate covers (exact, or one label
 under a wildcard), otherwise the answer is 421 and the connection stays open. With no SNI,
 the default certificate's names are used. The upstream gets `X-Forwarded-Proto: https`.
+
+`privkey.pem` holds exactly one private key, as `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY`
+(PKCS#1) or `EC PRIVATE KEY` (SEC1); a file with two keys, an encrypted key, a header line in
+the key block, broken armor, or bytes after the key's DER is refused. Other blocks
+(`EC PARAMETERS`) and text around the key are ignored. Anvil decodes the key itself and wipes
+every copy it makes (the file's bytes, the base64 text, the decoded DER) once the key is loaded.
+`anvil import certbot` and the OCI DNS provider (for its instance key) decode keys the same way.
+Outside its control: aws-lc holds the key in its own memory for as long as the certificate is
+served, and how aws-lc clears what it frees is up to aws-lc.
 
 On Linux, `anvil run` also confines itself before serving; see [Sandbox](#sandbox).
 
 The access log goes to stdout, one JSON object per request (plus one per state-changing
 admin command, see [Admin log lines](#admin-log-lines)). Startup and accept errors go to
 stderr. The log never contains a query string, a request header or a body.
+
+## Splitting config across files (`conf.d`)
+
+A single `anvil.toml` works fine for a handful of sites, but gets hard to review and to
+give to different owners once there are many. If a `conf.d` directory sits next to the
+config file passed to `anvil run`/`anvil validate`, every `*.toml` file in it is read too
+and merged in, sorted by filename. A file whose name starts with `.` (`.x.toml`, an
+editor's `.#x.toml`) is skipped. Nothing changes when there is no `conf.d` directory.
+
+`conf.d` is only looked for when the config file's directory is not one of the broad
+directories `/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt` and `/srv`
+(compared with links resolved). That list is fixed: no environment variable changes it, so
+the same files merge the same way whoever runs `anvil validate`. A `conf.d` in one of those
+directories belongs to something else (on Alpine and Gentoo, `/etc/conf.d` holds OpenRC's
+service settings), so `/etc/anvil.toml` never merges it, and it is neither read nor granted
+to the sandbox. When something is at `conf.d` there, `anvil validate` prints a `warning:`
+naming it and startup and reload log the same warning; it is not an error, since that
+`conf.d` is usually not anvil's. Keep a config that uses `conf.d` in a directory of its
+own, such as `/etc/anvil/anvil.toml`. A config directly in your home directory does merge
+the `conf.d` beside it; the [sandbox](#sandbox) then grants that `conf.d` read-only on its
+own, not the home directory.
+
+**conf.d is for sites, not for the server.** A `conf.d` file may hold only:
+
+- `[sites.*]`, `[upstreams.*]`, `[maps.*]`, `[lists.*]` and `[handlers.static_files.*]`;
+- `[[listeners]]` entries holding only `name` and `rules`, where `name` is a listener the
+  main file defines. Their rules are appended to that listener's.
+
+Anything else in a `conf.d` file is refused, naming the file and the key: `[global]` (the
+sandbox, the admin socket and group, limits), `[trusted_proxies]`, `[stick_tables]`,
+`[tls]`, `[acme]`, `[x402]`, `[asn]`, `[handlers.click_redirect]`, a new listener, and a
+listener's `bind`, `tls`, `default_site`, `upgrade_idle_timeout` or `response`. Those live
+in the main file only, so whoever may drop a site file into `conf.d` cannot turn the
+sandbox off, trust a new proxy header or open a port.
+
+A missing `conf.d` (nothing at all at that path) is the only "no conf.d". Any other error
+is fatal at `validate`, startup and reload (a reload keeps the running config): a `conf.d`
+symbolic link that does not resolve (dangling, a loop), a `conf.d` that cannot be listed
+(for example `Permission denied`), an entry or member file that cannot be read, more than
+1024 entries in `conf.d` (every entry counts, skipped ones too), a member file over 1 MiB,
+a member that is not a regular file (a FIFO, a device, a directory named `x.toml`; it is
+opened without blocking, so a FIFO is refused rather than waited on), and on unix a
+`conf.d` directory or member file that its group or everyone may write (`mode & 022`; fix
+it with `chmod go-w`) or that is owned by neither root nor the user anvil runs as (fix it
+with `chown`). The error names the path. A member that is a symbolic link is judged by the
+file it leads to, and `conf.d` itself, when a link, by the directory it leads to.
+
+The mode and owner checks apply to `conf.d` and its files only. The main config file gets
+no mode or owner check: it is read as it is, so protect it and its directory yourself (owned
+by root, not writable by the service user or anyone else). The owner check compares with the
+effective user id of the process reading the config, so `sudo anvil validate` (root)
+refuses a `conf.d` owned by the service user, which is then neither root nor the user
+running `validate`. Validate as the service user (`sudo -u anvil anvil validate ...`), or
+have root own `conf.d` and its files.
+
+Merging follows one rule, applied top to bottom: **a key may be set by exactly one file.**
+Each `[sites.x]`, `[upstreams.y]`, `[maps.z]`, `[lists.w]` and
+`[handlers.static_files.v]` entry belongs to the one file that defines it: naming it again
+in another file is a validate-time error naming both files, even when the second file only
+adds a field or rules the first left unset. So two files cannot collide by accident: nothing
+in one file can silently shadow or reorder an entry in another.
+
+The one exception is `[[listeners]]`, because every site's rules have to attach to the
+*same* listener. Declare the listener (`bind`, `tls`, `response` and the rest) in the main
+file, then let each `conf.d` file holding that `name` contribute only `rules`, which are
+appended **in file order** after the main file's own. Within the main file, two
+`[[listeners]]` of one name are refused, with or without `conf.d`.
+
+Because rules run in the order they end up in, and that order is file order, **a rule that
+must be evaluated last has to live in a file that sorts last.** A catch-all `deny` belongs
+in something like `conf.d/zz-default.toml`, not in the main file, or every rule a later
+`conf.d` file adds would never be reached. A numeric prefix (`10-example.toml`,
+`20-shop.toml`, `zz-default.toml`) makes that order visible at a glance, the same
+convention nginx and Apache's own `conf.d` directories use.
+
+**None of this isolates one file from another.** Every `conf.d` file is fully trusted for
+routing across the whole listener its rules join. Rules match by host, path and the rest,
+not by which file they came from, and anvil does not check that a file only routes hostnames
+"it owns". A file that sorts earlier can route another file's hostname to its own site: a
+`conf.d/05-evil.toml` with a rule matching `host = "beta.example"` that sends it to its own
+site takes beta's traffic from `conf.d/20-beta.toml`, and `validate` accepts it. Give write
+access to `conf.d` only to people you would trust with every site on those listeners, and
+review a `conf.d` change as you would a change to the main file.
+
+A minimal split, main file plus two site files:
+
+```toml
+# anvil.toml: everything that is genuinely shared.
+[tls]
+default_cert = "example.com"
+
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+tls = "auto"
+
+[[listeners.rules]]
+match = { path = "/healthz" }
+then = [{ respond = { status = 200, body = "ok" } }]
+```
+
+```toml
+# conf.d/10-example.toml: everything example.com needs, in one place.
+[upstreams.example_api]
+servers = ["127.0.0.1:8081"]
+
+[sites.example_api]
+upstream = "example_api"
+
+[[sites.example_api.rules]]
+then = [{ proxy = "example_api" }]
+
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+match = { host = "example.com" }
+then = [{ site = "example_api" }]
+```
+
+```toml
+# conf.d/zz-default.toml: the catch-all, kept last by filename so it runs last.
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+then = [{ deny = 404 }]
+```
+
+`anvil validate -v` reports on the merged config exactly as it would on one file; a merge
+conflict is printed the same way a duplicate key inside one file would be, just naming the
+two files involved instead of two lines in one. A `conf.d` file with a TOML syntax error or
+a schema error (an unknown field, a wrong type) gets its own file and line number, the same
+as the main file. An error that only the merged config has is reported against the main
+file and says it came from the config merged from it and its `conf.d` files.
+
+`examples/conf-d/` is a runnable version of the layout above (`anvil validate
+examples/conf-d/anvil.toml`), without TLS so it needs no certificate store; see
+[Automatic certificates](#automatic-certificates) for how `[acme]` fits into a split
+config the same way `[tls]`/`[[listeners]]` do here, as a section only the main file sets.
 
 ## Loopback demo
 
@@ -165,7 +321,10 @@ written `_wildcard.example.com`; a base name with its wildcard uses the base nam
   suffix is not in the Public Suffix List (`.internal`, `.lan`, `.local`, `.test` and the like):
   Let's Encrypt refuses such names;
 - with `-v`, for each managed certificate in the store holding a name anvil cannot renew
-  (see "Certificates anvil cannot renew" below). It only reads the store.
+  (see "Certificates anvil cannot renew" below). It only reads the store;
+- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects,
+  responds, answers with a handler or gates payment, and for each stick table keyed on such a
+  var (see [Variables set from `{path}`](#variables-set-from-path)).
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
 served from the store until it expires, and stays there after that: anvil never deletes it. An
@@ -274,17 +433,29 @@ the same account issued it.
 <store>/                       mode 700
   accounts/<sha256 of CA directory URL>.json    mode 600, one account per CA directory
   versions/<dir>/<n>/          mode 700: fullchain.pem, privkey.pem (600), meta.toml
-  certs/<dir>  ->  ../versions/<dir>/<n>        a relative symlink
+  versions/<dir>/current  ->  <n>               a relative symlink: the version served
+  certs/<dir>  ->  ../versions/<dir>/current    a relative symlink, made once
   scheduler-state.json         mode 600
 ```
 
 `certs/` is what the live resolver loads. A write puts key, chain and `meta.toml` into a new
-numbered version, fsyncs them, then swaps the `certs/<dir>` link with one rename, so a reader sees
-the old pair or the new pair. The previous version is kept; older ones are pruned. Anvil refuses
+numbered version, fsyncs them, then swaps the `versions/<dir>/current` link with one rename, so a
+reader sees the old pair or the new pair. `certs/<dir>` itself is never replaced by a write, so a
+reload listing `certs/` while a renewal lands always finds the name (some filesystems, btrfs and
+overlayfs among them, can leave an entry renamed over during a listing out of it). The previous
+version is kept; older ones are pruned. The loader opens key and chain from the one version the
+link led to; if a burst of writes pruned that version before both were open, it follows the link
+again, up to 10 times, so a renewal landing during a load does not make it fail. A store
+written by an older anvil has `certs/<dir> -> ../versions/<dir>/<n>`: it loads as it is, and the
+next renewal of that directory makes `current` and points `certs/<dir>` at it (the one time that
+entry is replaced). Once a directory has been migrated, going back to an anvil binary from
+before the `versions/<dir>/current` layout is not supported: keep a copy of the store from
+before the upgrade if a downgrade has to stay possible. Anvil refuses
 to start when the store or one of its directories is open to group or other, and does not repair
-the mode (`chmod 700`). A key group or other can read is not loaded: that directory is skipped
-with a warning on stderr and the rest load, except that the `default_cert` failing this way
-stops startup (and fails a reload).
+the mode (`chmod 700`). A key group or other can read is not loaded: at startup that directory is
+skipped with a warning on stderr and the rest load, except that the `default_cert` failing this
+way stops startup; on a reload it keeps the certificate loaded from it before (see
+[Reloading (SIGHUP)](#reloading-sighup)).
 
 When several certificates cover a name, the one served is an unexpired one with the latest
 expiry (an exact name before a wildcard), so a freshly issued certificate wins over an older
@@ -645,9 +816,8 @@ The approximations are:
 
 | Mapping | How anvil differs |
 |---|---|
-| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match (fewer under negation) |
+| `path`, `path_beg` | reads the percent-decoded path with repeated slashes merged, so encoded spellings also match, except an encoded `;` (`%3B`), which is refused with 400; a path with `;` parameters whose stripped form gives a rule another answer is refused with 400 (see [Paths with `;` parameters](#paths-with--parameters)) |
 | `hdr(host) -i`, and a backend looked up by Host in a map | ignores a port and trailing dot in Host |
-| header substring (`-m sub`) | a value that is not UTF-8 never matches |
 | `-m found` | whether HAProxy counts an empty header is not verified |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
 | a `429` after a rate match | anvil adds `Retry-After` |
@@ -681,6 +851,99 @@ Files and secrets:
   Files from an earlier run that this run does not write stay behind.
 - `unsupported.txt` and the printed report replace credentials with `<redacted>` (a best effort
   by name: authorization, cookie, key, token, secret, password and similar). Look before sharing.
+
+## Path and header matching
+
+A `path` matcher (exact, `prefix` or `regex`) compares the path percent-decoded once, with
+dot segments refused and runs of `/` merged. The path sent upstream is the one the client sent.
+
+### Paths with `;` parameters
+
+Tomcat and Spring drop the `;` parameters of every segment before routing: `/manager;x/html`
+reaches `/manager/html`. A rule that reads only the path as received would let
+`/manager/html;.css` slip past a deny on `/manager/` that excepts `.css` files, or
+`/;x/api/foo` slip past `not = { path = { prefix = "/api/" } }`.
+
+This handling targets Java servers (Tomcat, Jetty, Spring). Other path tricks are not stripped:
+ASP.NET's cookieless session segments such as `/(S(abc))/admin` reach `/admin` there, so in
+front of an ASP.NET backend add a rule that refuses them, for example
+`match = { path = { regex = '^/\([A-Z]\(' } }` with `then = [{ deny = 400 }]`.
+
+So when the decoded path holds a `;`, anvil builds a second view of it: every segment with its
+`;` parameters removed, then runs of `/` merged again. Each rule whose `match` contains a path
+matcher (at any depth, under `not`, `any` or `all`) is then evaluated twice, once on each view,
+with everything else the same:
+
+- The two answers agree: that answer is used, and the walk goes on as usual.
+- They differ: the request is refused with **400** before that rule's actions run. The access
+  log line has outcome `deny`, status 400 and term `ambiguous_path`, and `anvil explain`
+  names the rule ("ambiguous path parameters").
+
+Rules are evaluated in order, so only rules reached before the request's outcome is decided can
+refuse it. A path without `;`, and a rule without a path matcher, is evaluated once. A `rate`
+matcher in a rule evaluated twice counts the request once.
+
+| Request path | Views |
+|---|---|
+| `/manager;x/html` | `/manager;x/html`, `/manager/html` |
+| `/actuator/env;` | `/actuator/env;`, `/actuator/env` |
+| `/a;/b`, `/a;x;y/b` | as sent, then `/a/b` |
+| `/a/;x/b` | `/a/;x/b`, `/a/b` (the emptied segment is merged away) |
+| `/a%3Bx/b`, `/a%3bx/b` | none: refused with 400 before any rule runs (see below) |
+| `/a/b` | `/a/b` only |
+
+What that means in practice:
+
+- `/app/page;jsessionid=1` under `path = { prefix = "/app/" }` matches on both views and is
+  routed as usual. A `;` that comes after the end of a prefix never changes that rule's answer.
+- `/x;jsessionid=1` under an exact `path = "/x"` gets **400**: the path as received is not
+  `/x`, the stripped one is. The same goes for a prefix that ends at the parameter (`/api;x/`
+  under `prefix = "/api/"`) and for a regex anchored at the end (`\.css$` with
+  `/admin/a;.css` versus `/admin/a`). A site that puts session ids in the path should match
+  such paths with a prefix, or with a regex that allows `(;[^/]*)?` where the parameter goes.
+- The 400 applies whatever the backend, also one that does not strip parameters and so would
+  not have read the two paths differently. A refused request is never sent upstream.
+
+An encoded `;` (`%3B` or `%3b`) anywhere in the path is refused with 400 (log term
+`bad_request`) before any rule runs, as an encoded `/` (`%2F`) and an encoded `\` (`%5C`) are.
+Tomcat, Spring and Jetty cut the `;` parameters from the raw segments and decode afterwards, so
+`%3B` stays in the segment name there; were anvil to decode it first, the two would route a path
+that mixes both spellings differently (`/admin;a/public%3Bx/secret` is `/admin/public;x/secret`
+to Tomcat, but would be `/admin/public/secret` once cut after decoding). Refusing it keeps the
+stripped view exactly what those servers route. Spring Security's `StrictHttpFirewall` refuses it
+too. The cost: an application that puts an encoded `;` in a path segment gets 400. A `%3B` in the
+query string is not affected, and a path matcher value in the config cannot hold one either
+(`bad path ...: path contains an encoded semicolon`).
+
+### Variables set from `{path}`
+
+The `{path}` placeholder is the raw request path, exactly as the client sent it, not the path
+that `path` matchers read. A `var` set from it is compared as written: with
+`set_var = { name = "p", value = "{path}" }`, the check `var = { name = "p", equals = "/admin" }`
+misses `/admin;x`, `/%61dmin` and `//admin`, which a backend routes to `/admin`. Never feed an
+access-control `var` check from `{path}`; use a `path` matcher, which reads the decoded path with
+`/` runs merged and with `;` parameters handled as above. A stick table keyed on such a var
+counts each spelling of a path apart, so a limit on `/login` can be spread over `/login;a`,
+`/login;b` and so on; key it on `src_ip` or a header instead. `anvil validate` warns for each
+rule that checks such a var and denies, tarpits, redirects, responds, answers with a handler or
+gates payment, and for each stick table keyed on one.
+
+### Header values
+
+A `header` matcher tests every value of the header as bytes, so a value holding bytes that are
+not UTF-8 is still tested. `exact` compares every byte, with case. `contains` and
+`contains_any` ignore ASCII case only; other bytes compare as they are. `regex` runs on the
+bytes with the usual syntax and Unicode mode on, so on a UTF-8 value it matches exactly as on
+text. A value that is not UTF-8 is tested twice, and the regex holds when either matches: once
+as bytes, and once with each invalid byte replaced by U+FFFD. That way `.`, `[^}]`, `\S` and
+`\D` step over an invalid byte as they would over any other character, and
+`jndi:ldap://a\xff}` still matches `\$\{jndi:.*\}` (under `not`, the rule holds only when
+neither test matches). A regex can still name a raw byte with `(?-u:\xff)`.
+
+A response `replace_header` works on text only: a value from the upstream with any byte outside
+visible ASCII (a byte that is not UTF-8, but also UTF-8 text such as `é`) is kept unchanged,
+with a warning that names the header. A `header` matcher reads request headers only, so this
+does not affect matching.
 
 ## Upstreams
 
@@ -829,8 +1092,48 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   [ASN database](#asn-blocking) (read again, with an empty cache), upstreams (with fresh
   health state: the old health checks stop and new ones start, servers start up;
   `set-server` states and [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
-  listeners, and the certificate store with its default certificate. A certificate directory
-  other than the default that fails to load is skipped with a warning, as at startup.
+  listeners, and the certificate store with its default certificate.
+- **A broken certificate directory keeps its certificate.** A directory that loaded before
+  and now fails (a certbot renewal caught half way through its per-file links, a key left
+  group-readable, a chain half written, only one of the two files removed) keeps serving
+  the certificate loaded from it before, for the same names, until a reload finds it fixed
+  and loads the new one. Each such directory is logged at error level with the directory
+  and the reason (never key material) and listed in the reload's `diagnostics` as
+  `error: certificate directory <dir>: <reason>; keeping the certificate loaded from it
+  before`. A directory that never loaded (a new one) has nothing to keep: it is left out,
+  its names get the default certificate, and it is reported the same way without the
+  `keeping` part. The old certificate is not kept either when certificates loaded by the
+  same reload (unexpired ones, from other directories) cover all of its names: otherwise
+  its later expiry would win over them (see [The store](#the-store)), so the new home of a
+  name would stay hidden behind a broken directory.
+- **Removing a certificate stops serving it.** A directory that is removed is dropped, and
+  so is one where, following links, neither `fullchain.pem` nor `privkey.pem` is found any
+  more (both missing, or both links leading nowhere, as after shredding the archive files a
+  certbot directory links to); the second is reported as an error without the `keeping`
+  part. So to stop serving a certificate (a leaked key, say), remove its directory, or both
+  files, and reload: its names get the default certificate. Removing or breaking only one
+  of the two files keeps the old certificate served, as above. Only "not found" drops a
+  directory: one anvil cannot read (a directory reset to mode 700 under another owner,
+  permission denied, an I/O error) keeps its certificate, so a package upgrade that tightens
+  `/etc/letsencrypt/live` does not drop every certificate at the next reload.
+- **Stray entries are warnings.** A file in `cert_dir` (a README) or an entry whose name
+  starts with a dot (`.DS_Store`) is not a certificate: it is logged at warn level and
+  listed as `warning: ...`, as at startup. A name that loaded before is never stray: a
+  certificate directory replaced by a regular file (or a link to one) is a broken
+  certificate directory, so it keeps its certificate and is reported as an `error:` line
+  (`anvil reload` exits 3), as above. Remove the entry to stop serving it. A directory whose name starts with a dot is
+  skipped without being read, whatever it holds, so renaming a certificate directory to a
+  dot name (`b` to `.b.disabled`) and reloading disables it: the old name is gone, so its
+  certificate is dropped. Renaming it back and reloading serves it again.
+- **The default certificate has no fallback.** The `default_cert` failing to load (broken,
+  or holding neither file) fails the whole reload, whether or not it loaded before; the
+  running config and every certificate stay. Only a reload of the same `cert_dir` (or
+  `[acme] store`) keeps anything: a reload that moves `cert_dir` keeps nothing from the old
+  directory. Startup has nothing loaded before, so it skips a failing directory as
+  described in [Running anvil](#running-anvil), and so does a
+  [binary upgrade](#binary-upgrade): the new process loads the store as a startup does. When
+  the running anvil loads its store again by itself (after an ACME write), a failing
+  directory keeps its certificate as on a reload.
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
   `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
   listener when anvil started without one; and any reload once a
@@ -965,7 +1268,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
-| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings) and `listener_changes`. |
+| `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries`. |
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
@@ -1011,9 +1314,21 @@ neither does a SIGHUP reload (it reports on stderr).
 `kill -HUP <pid>`, `anvil reload [--socket <path>]` and `anvil admin reload` run the same
 reload; [Reloading (SIGHUP)](#reloading-sighup) says what it swaps and refuses. The difference
 is who hears the result. `anvil reload` prints `reloaded`, each warning and each listener
-change, and exits 0; or it prints `reload failed, keeping the running config` and each reason
-on stderr and exits 1. Reloads run one at a time. One sent during an upgrade handoff waits for
-it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
+change on stdout, and each `error:` line (a certificate directory that failed to load,
+whose certificate was kept or dropped; the reload still applied) on stderr; or it prints
+`reload failed, keeping the running config` and each reason on stderr. Its exit code:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Reloaded cleanly (warnings, such as a stray file in `cert_dir`, do not count). |
+| 1 | Nothing was applied: the reload failed, or the admin socket could not be reached. |
+| 3 | Reloaded, the new config is running, but at least one `error:` line was printed: a certificate is stale (kept from before) or no longer served. |
+
+Under systemd, `ExecReload=/usr/bin/anvil reload` exiting 3 makes `systemctl reload` fail and
+`systemctl status` list the reload process as failed (`status=3`), while the service stays
+active and keeps running with the new config. That is the honest signal: the config applied, a certificate needs attention, and
+the journal (or the command's stderr) names the directory. Reloads run one at a time. One sent
+during an upgrade handoff waits for it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
 
 **Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest
 alone, all or nothing. An address is identified by listener name, `bind` and TLS on or off, so
@@ -1185,7 +1500,10 @@ TimeoutStopSec=60
 - anvil sends `READY=1` once it accepts on every listener. It does not send `RELOADING=1`, so
   use `Type=notify`, not `notify-reload`.
 - `ExecReload` is a config and listener reload, **never a binary upgrade**. It needs
-  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`.
+  `admin_socket`; add `--socket <path>` if it is not `/run/anvil/admin.sock`. A reload that
+  applied but could not load a certificate directory exits 3, so `systemctl reload` reports
+  a failure although the new config runs (see
+  [Reload: SIGHUP and `anvil reload`](#reload-sighup-and-anvil-reload)).
 - `User=` makes the owner of the `RuntimeDirectory` the user anvil starts as. The capability
   is for binding ports below 1024 at startup; anvil [drops it](#capabilities-and-the-user) once
   bound, so adding such a port later takes `systemctl restart`.
@@ -1327,7 +1645,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 
 | Rights | What is in it |
 |---|---|
-| Read only | The directory of the config file, of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in one of the fixed broad directories `conf.d` skips; a config directly in `$HOME` does get its `conf.d` granted, alone), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
@@ -1370,10 +1688,10 @@ How paths are granted:
   by a rename, or on a host where that happens often, run `anvil reload` on a timer that follows
   it. If a config needs a system path beyond what is listed here, grant that path itself through
   `extra_read` rather than a directory above it.
-- Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files against the
-  config's directory, the others against the working directory.
-- Nothing grants executing a program. The config has no document roots or log files today: the
-  access log is stdout, opened before anvil starts.
+- Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files and
+  `static_files` roots against the config's directory, the others against the working directory.
+- Nothing grants executing a program. The only document roots are `static_files` roots, granted
+  read-only. The config has no log files: the access log is stdout, opened before anvil starts.
 
 Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
 arbitrary addresses.
@@ -1474,6 +1792,9 @@ envelope is refused as a whole, naming it, and the running config stays:
 | A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
 | Any change to `[global.sandbox]` (refused in every mode, with or without Landlock) | `[global.sandbox] changed` |
 
+The guard judges the config as loading it would: the main file merged with its
+[`conf.d`](#splitting-config-across-files-confd) files, so a map, list or static root a `conf.d` file adds is checked too.
+
 `reload-map` and the loading of a newly issued certificate follow the same limits. A link
 re-pointed to a target inside the envelope (a Kubernetes `..data` swap, `current -> releases/N`
 beside the old release) is accepted. The system files are not checked by this guard.
@@ -1517,9 +1838,9 @@ the failing path or port with the envelope `validate -v` prints; add the path to
 ### Limits
 
 - **x86_64 is verified. Not a blocker.** The seccomp filter and Landlock confinement have both
-  run anvil's Linux test suite on a real x86_64 kernel (AlmaLinux 9.8, 5.14.0-687.17.1.el9_8,
-  `testhost`, 2026-11-29), with glibc and with a musl cross-build matching the edge's static
-  artifact. Tested: aarch64, Linux 7.2, glibc 2.41 and musl; x86_64, Linux 5.14, glibc and musl.
+  run anvil's Linux test suite on a real x86_64 kernel (a dedicated x86_64 AlmaLinux 9 host:
+  AlmaLinux 9.8, 5.14.0-687.17.1.el9_8, 2026-11-29), with glibc and with a musl cross-build
+  matching the edge's static artifact. Tested: aarch64, Linux 7.2, glibc 2.41 and musl; x86_64, Linux 5.14, glibc and musl.
 - **System files replaced by a rename** stop being readable until a restart (see
   [the envelope](#the-envelope)). This is the accepted trade-off against granting `/etc` itself,
   which would make `/etc/shadow` readable to a root anvil; not a blocker before a trial.
@@ -1826,8 +2147,8 @@ listener and site rules. There is no plugin loading: anvil registers each built-
 by name when its `[handlers.<name>]` block is present. `validate`, `explain`, `run` and
 reload refuse a name that is not registered (`unknown handler`), and a bad block. Each
 reload builds the handlers again from the new config; `reload-map` keeps the running ones.
-`explain` prints `decision: handler <name>` and runs nothing. `click_redirect` is the only
-built-in handler.
+`explain` prints `decision: handler <name>` and runs nothing. The built-in handlers are
+`click_redirect` and [`static_files`](#static_files).
 
 A handler is given a read-only view of the request: the method, the path (percent-decoded
 once, repeated slashes collapsed, no query), the headers the client sent (without
@@ -1846,7 +2167,10 @@ Fixed limits, for all handlers together:
 | 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
 
 There is no per-client share of the 1024. A client that goes away cancels its call (on
-HTTP/1 a half-close after the request counts as gone), and nothing is written.
+HTTP/1 a half-close after the request counts as gone), and nothing is written. Blocking
+file work (a [`static_files`](#static_files) open and read) cannot be cancelled: a call
+given up on keeps its place in the 1024 until that work ends, so a hung filesystem fills
+the cap (503s) rather than piling up blocked threads past it.
 
 ### click_redirect
 
@@ -1940,7 +2264,8 @@ slots until the resolver gives up.
 before the handler and settles on any 2xx or 3xx, so **a paid request is charged for the
 302, a fallback 302 included**. A 502 is not charged. The click server has been called
 before settlement, and a failed settlement replaces the answer with 402. As on every paid
-route, methods other than `GET` and `HEAD` are not charged (here they get 405).
+route, a method other than `GET` and `HEAD` gets 405 from the payment gate, before the
+handler.
 
 **Logs.** The access log line of a request the policy gave to `click_redirect` has a
 `handler` key with the name and `upstream` null. Every answer the handler itself writes
@@ -1949,7 +2274,8 @@ on `term` do not see click failures; the stderr line below gives the reason. Whe
 answers in place of the handler (503 `handler_limit`, 504 `handler_timeout`, 500
 `internal`) the line has `outcome` `error`, and still the `handler` key. On a paid route
 the key and `outcome` `handler` are there even when the handler was never called: a 402
-from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`) never reached
+from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`), or its 405
+(`method_not_allowed`), never reached
 it, so check the `x402` field. Each call with a valid method and token that runs to its end
 also writes one `INFO` line to stderr:
 
@@ -1986,6 +2312,90 @@ on this edge or another anvil, gets 508, so two click routes cannot be chained.
 
 So also put a [rate](#rate-limits-and-tarpit) or `conn_cur` rule in front of handler
 routes, keyed on the client IP, to bound what any one source can start.
+
+### static_files
+
+Each `[handlers.static_files.<name>]` block registers a handler named `<name>` that answers
+GET and HEAD with a file under `root` (any other method is 405 with `Allow: GET, HEAD`):
+
+```toml
+[handlers.static_files.docs]
+root = "/srv/www/docs"
+fallback = "index.html"   # optional: answers a GET/HEAD that found nothing (an SPA shell)
+
+[[sites.docs.rules]]
+then = [{ handler = "docs" }]
+```
+
+- `root` must be a directory. A relative `root` is relative to the config file's directory
+  (as map, list and `[asn]` paths are), not to the directory anvil was started in. Since
+  `root` may not be inside the config file's directory (below), a relative `root` has to
+  lead out of it, as `../www` does.
+- `root` may not expose anvil's own files. `validate`, startup and every reload refuse a
+  `root` that is, sits inside, or holds any of: the config file's directory (so the config,
+  its `conf.d` and anything kept beside them); where the config file leads, when it is a
+  symbolic link; the `conf.d` directory and where each `conf.d` file that is a link leads;
+  the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
+  directory of a linked directory, the directory holding the target of a linked file, as
+  certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
+  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`.
+- `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
+  state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
+  `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
+  other broad directories the [sandbox](#sandbox) never grants whole (`/home`, `/usr`,
+  `/var`, `/tmp`, `/opt`, `/srv` and `$HOME`); a directory beneath one of those
+  (`/srv/www/docs`) is fine.
+- `root` may not be or sit beneath a hidden directory: a `root` whose resolved path has
+  any segment starting with `.` (`~/.ssh`, `/srv/site/.git`, `~/.local/share/www`) is refused.
+- Paths are compared with symbolic links resolved, and the error names the file that set
+  the root (a `conf.d` file, when one did), `[handlers.static_files.<name>] root`, the path
+  and what it collides with. A `root` that
+  does not exist or cannot be resolved is refused too. The root is resolved once, at load,
+  and the check, the sandbox and the handler all use that one resolved path.
+- Symbolic links inside `root` are never followed. The request path (percent-decoded
+  once) is opened beneath `root` one segment at a time, each segment relative to the
+  directory opened before it, and a segment that is a link is a 404, never the
+  `fallback`, even when the link leads to a file inside `root`. This is unlike nginx's
+  default, and matches nginx `disable_symlinks on`. Because what is checked is the handle
+  that is read, a file swapped for a link while a request is answered cannot be read
+  through either. Deploy by copying files into the tree, not by linking them.
+- `root` itself may be a link (a release `current -> releases/7` link, say): it is
+  resolved when the config is loaded, and the handler holds that directory open. After
+  pointing the link at another release, run `anvil reload`; until then the old release is
+  served. Where the [sandbox](#sandbox) applies Landlock, the new release must be inside
+  what was granted at startup (name the releases directory in `extra_read`), or the reload
+  is refused and it takes a restart.
+- Only a regular file or a directory is answered. A FIFO, socket or device in `root` is a
+  404 that never falls back, and opening one never waits (a FIFO cannot hold a worker). A
+  path that goes on beneath a regular file (`/a.txt/b`), or names one with a trailing `/`
+  (`/a.txt/`), is a 404 that never falls back.
+  A file or directory anvil cannot open (permission denied, `EACCES`) is a 404 that never
+  falls back, too.
+- A directory without a trailing `/` redirects (301) to add one: `Location` is the path
+  percent-encoded (`/sub dir` redirects to `/sub%20dir/`), always a path on the same site
+  starting with a single `/`, with the query string kept (`/docs?page=2` to
+  `/docs/?page=2`). With a trailing `/`, its own
+  `index.html` is served (opened the same way, so an `index.html` that is a link is a 404).
+  A path that names nothing is answered by `fallback` when one is set, and the `fallback`
+  file is opened the same way; a `fallback` that is missing, a directory or a link is a 404.
+- Hidden and backup files are never served: a request path with a segment that starts
+  with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
+  `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
+  case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
+  way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
+  long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
+  refused at load.
+- A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
+  a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
+  character and the like) is a 404 that never falls back, because a case-insensitive
+  filesystem (ext4 or f2fs casefolding on Linux) may ignore it when it compares names, so
+  `/a.ba%E2%80%8Ck` could otherwise open `a.bak`. A `fallback` holding one is refused at
+  load.
+- A file larger than 1 MiB is a 500, never read whole. The limit holds on the bytes read
+  too, so a file that grows while it is read is a 500 as well.
+- `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
+  entry is needed.
 
 ## ASN blocking
 
@@ -2081,10 +2491,10 @@ frames; when a gap runs out the client connection is closed and the log says
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
 | `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503) or `handler_timeout` (504). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
-| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
+| `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 
@@ -2127,7 +2537,19 @@ Nothing is charged unless a rule says so, and no test or demo here contacts a re
 - The `bot` matcher decides who is a bot: a case-insensitive User-Agent substring match against the
   built-in list (or `bot_list`, plus `bot_list_extra`). A request with no User-Agent is not a bot,
   and HTTP libraries such as curl are not on the built-in list.
-- Only `GET` and `HEAD` are ever charged, whatever the rule says. A bot's `POST` is served as usual.
+- Only `GET` and `HEAD` can be charged. Any other method (`POST`, `PUT`, `OPTIONS` and so on) on a
+  request a rule marked for payment gets `405 Method Not Allowed` with `Allow: GET, HEAD`, never the
+  resource, and no facilitator call (log `x402 = "method_not_allowed"`). To serve a bot's `POST`,
+  limit the marking rule to `method = ["GET", "HEAD"]`, as the usual rule below does; a request no
+  rule marks is served as usual.
+- The same goes for CORS. A marking rule with no method test also marks `OPTIONS`, so a CORS
+  preflight gets `405` and the browser never sends the real request. A browser x402 client always
+  triggers a preflight on a cross-origin paid request, because `PAYMENT-SIGNATURE` is not a
+  CORS-safelisted header. If browsers are to pay, use `method = ["GET", "HEAD"]` so that the
+  preflight is not marked and goes to the upstream (or a rule) that answers it.
+- Methods are case-sensitive, and anvil accepts only `GET`, `HEAD`, `POST`, `PUT`, `DELETE`,
+  `OPTIONS` and `PATCH`. Anything else (`get`, `Get`, `PURGE`, `PROPFIND`) gets `501` before any
+  rule runs, so a lowercase `get` cannot slip past a `method = ["GET", "HEAD"]` rule.
 - `deny` is never charged: a denied request is denied, and a later deny cancels the marker.
 - The usual rule, at the top of a listener's rules:
 
@@ -2154,7 +2576,9 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
-| `max_timeout_seconds` | `60` | Nonzero. Offered to the client. |
+| `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`: how long to sign the authorization for. |
+| `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, at least `max_timeout_seconds`. Never offered: the longest authorization accepted. One whose `validBefore - now` is more than this plus 60 seconds (clock skew) is refused. Some clients ignore the offer and always sign for an hour (the Go x402 SDK's exact EVM client does); set `3600` to accept them, at the cost of replay record entries that live that long. |
+| `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](#replay-record) holds. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
 
@@ -2179,12 +2603,27 @@ directory.
    JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is
    not contacted. Log `x402 = "challenged"`.
 2. With a `PAYMENT-SIGNATURE`, anvil first checks it locally and without any call: it decodes, is at
-   most 8192 bytes, is x402 version 2, `accepted` equals the offer field by field, and the authorization
-   window is current. A failure is a fresh `402` with `error` set. Log `invalid`.
-3. Verify: `POST /verify` at the facilitator (2s timeout). Invalid is a `402` with `error` (log
+   most 8192 bytes, and is x402 version 2. Its `accepted` has the offer's `scheme`, `network` and
+   `amount` exactly, and its `asset` and `payTo` ignoring ASCII letter case; its `maxTimeoutSeconds`
+   and `extra` are not compared, and neither is `resource`. Its `payload` is exactly an EIP-3009
+   `signature` and `authorization` (the latter with exactly `from`, `to`, `value`, `validAfter`,
+   `validBefore` and `nonce`, all strings; any other member, such as `permit2Authorization`, is
+   refused, since Permit2 is not supported). The authorization's `value` is the offered `amount`
+   exactly and its `to` is the offered `payTo` ignoring case. Its window is current: `validAfter` is
+   not after now, and `validBefore - now` is more than 6 seconds (the reference facilitator's floor;
+   it does not guarantee time to settle, since verify and settle may take up to 2 and 5 seconds) and
+   at most `max_authorization_seconds` plus 60 seconds of clock skew, so a client cannot sign one
+   authorization that stays usable for years. A failure is a fresh `402` with `error` set. Log
+   `invalid`.
+3. Replay check, still without any call: the authorization (its payer address and EIP-3009 nonce,
+   compared as bytes, so hex case does not matter) is recorded before verify. One that is already
+   recorded, because another request carrying it is being verified or settled or because it was or
+   may have been charged, gets a fresh `402` with `error` `payment authorization already used`
+   (log `replayed`). Sign a new authorization to pay again. See [Replay record](#replay-record).
+4. Verify: `POST /verify` at the facilitator (2s timeout). Invalid is a `402` with `error` (log
    `invalid`). A facilitator error, a timeout, a refused or stalled connection, or the in-flight cap
    below is a `402` with `error` (log `facilitator_error`). The upstream is not contacted in any of these.
-4. Verified: the request is routed and served as usual, then, before the response head is sent and only
+5. Verified: the request is routed and served as usual, then, before the response head is sent and only
    for a 2xx or 3xx, `POST /settle` (5s timeout).
    - Settle succeeds: the response goes out with `PAYMENT-RESPONSE` (log `paid`).
    - Settle fails: the response is discarded and the bot gets `402` with `PAYMENT-RESPONSE` holding
@@ -2195,14 +2634,17 @@ directory.
      with `invalid` if they hold anything that cannot sit in a header (control or non-ASCII characters),
      before they reach a header, a body or the log.
    - A 4xx or 5xx response is sent as is, with no settle and no charge (log `not_settled`).
-5. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
+6. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
    so the upstream never sees a bearer payment authorization.
 
 | Condition | Status | `x402` log |
 |---|---|---|
+| Marked for payment, method not `GET` or `HEAD` | 405, `Allow: GET, HEAD` | `method_not_allowed` |
 | Bot, no payment header | 402 | `challenged` |
 | Local check fails, or verify says invalid | 402 | `invalid` |
+| Authorization already in use or charged | 402 | `replayed` |
+| Replay record full | 402 | `replay_full` |
 | Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |
 | Verified, 2xx or 3xx, settle succeeded | the response | `paid` |
 | Verified, settle failed | 402 | `settle_failed` |
@@ -2219,7 +2661,75 @@ The access log never holds a payment header, a payload, a signature, a token or 
   payloads cannot fill every permit with verify calls and leave a paid request unable to settle. A
   settle may use all 64.
 - Facilitator response bodies are read up to 64 KiB.
+- The replay record holds at most `replay_capacity` charged authorizations plus 8,192 in flight
+  (about 19 MiB at the default); see below.
 - Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
+
+### Replay record
+
+Anvil keeps, in memory, the authorizations it is working on or has charged, so within one process
+a signed payment is verified and settled at most once at a time and is never served twice. That
+guarantee is the process's own, because the record belongs to the process:
+
+- Every reload keeps it, including a reload that removes `[x402]` and a later one that adds it
+  back. A new `replay_capacity` applies from the next payment; set below the entries already held,
+  it refuses new payments until enough of them expire.
+- A restart empties it, and so does a [binary upgrade](#binary-upgrade): the old and the new
+  process each have their own record, and the new one starts empty.
+- Each anvil instance has its own.
+
+Across a restart, a binary upgrade or several instances, anvil itself does not refuse a replay. An
+authorization charged by another process (or by this one before it restarted) passes the local
+checks, reaches the facilitator and the upstream again, and is refused only because the
+facilitator's settle fails for a nonce already used on chain: the chain never accepts one EIP-3009
+nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
+entirely on the facilitator reporting that failure. If your facilitator's settle might be
+idempotent (answering success again for a nonce it already settled), run a single instance, or
+put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header to route by payer (the
+authorization's `from` address), so the same payer always reaches the same instance; an ordinary
+load balancer cannot see that address. Even then a restart or upgrade empties the record, so a replay right after one could be
+served again.
+
+- An entry is made before verify and lives until 60 seconds after the authorization's
+  `validBefore`, which the local check holds to at most `max_authorization_seconds` plus 60 seconds
+  away. The extra 60 seconds cover a system clock stepped forward by up to a minute: an entry
+  dropped early could be replayed once the clock is set back.
+- It is removed at once when nothing was charged, so the same signature can be retried: verify said
+  invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator answered that
+  settle failed and named no transaction, settle was refused by the in-flight cap (no call), or the
+  request ended before settle.
+- It is kept until it expires when the payment was charged, or may have been: settle succeeded,
+  the facilitator answered that settle failed but named a transaction (it may still land on chain),
+  or the settle call errored, timed out or was cut short (`settle_outcome_unknown`). A client that gets
+  `settle_outcome_unknown` should check the chain before signing a new authorization, because the
+  first one may have been paid.
+- Two limits, and when either is reached, after dropping expired entries, new payments get a `402`
+  with `error` `too many payments in progress` (log `replay_full`): anvil refuses rather than skip
+  the check.
+  - Kept entries: at most `replay_capacity` (default 65,536). Each is a verified payment that was,
+    or may have been, charged, so filling it takes that many payments that reached settle within
+    one entry lifetime, at most `max_authorization_seconds + 120` seconds (the window, 60 seconds
+    of clock skew in `validBefore`, and the 60 seconds an entry outlives it). Sustained, that is
+    `replay_capacity / (max_authorization_seconds + 120)` paid requests a second: about 364 a
+    second at the defaults (65,536 over 180 seconds), but only about 18 a second with
+    `max_authorization_seconds = 3600`. Raise `replay_capacity` with the
+    window to keep the same rate. A request that may be charged is always given room, so the kept
+    entries can pass the capacity by the in-flight cap.
+  - In-flight entries (being verified, or verified and waiting for the response to settle): at
+    most 8,192, counted apart, so they never take room from kept ones. These cost nothing: the
+    entry is made before verify, and one released without a charge leaves nothing behind. Entries
+    waiting on verify are few, because at most 56 verify calls run at once (each at most 2
+    seconds) and a payment refused by that cap is released at once. Entries verified and waiting
+    for the response need a payment the facilitator accepts, but nothing is charged until settle,
+    and a request held open (a slow upstream, a slow HTTP/2 stream) holds its entry. Holding 8,192
+    at once refuses new payments until they end, as the facilitator in-flight cap does. Over
+    HTTP/1 the default `max_connections` (8000) binds first; over HTTP/2 each connection can carry
+    up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
+    payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
+    seconds) and costs about 2 MiB.
+- Memory: about 250 to 290 bytes per entry (hash table and expiry index, measured), so about 19 MiB
+  with the default capacity and the in-flight cap full (about 18 MiB for the 65,536 kept entries
+  alone), and about 1.1 GiB at the largest `replay_capacity`.
 
 ### Consequences of charging every bot
 

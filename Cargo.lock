@@ -149,6 +149,7 @@ dependencies = [
 name = "anvil-config"
 version = "0.3.0"
 dependencies = [
+ "rustix",
  "serde",
  "tempfile",
  "thiserror",
@@ -182,9 +183,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -246,6 +249,7 @@ dependencies = [
  "http",
  "ipnet",
  "maxminddb",
+ "memchr",
  "nix",
  "parking_lot",
  "proptest",
@@ -308,12 +312,15 @@ version = "0.3.0"
 dependencies = [
  "anvil-policy",
  "arc-swap",
+ "base64 0.23.1",
+ "libc",
  "rcgen",
  "rustls",
  "tempfile",
  "thiserror",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

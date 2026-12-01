@@ -845,8 +845,11 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         let line = t.line(2).await;
         assert_eq!(line["x402"], "paid", "{line}");
         assert_eq!(line["outcome"], "handler", "{line}");
-        // A failure is not charged, and keeps no forged receipt.
+        // A failure is not charged, and keeps no forged receipt. Each payment is a new
+        // authorization: one already charged is refused as a replay.
         for (path, status) in [("/h/404", 404), ("/h/panic", 500)] {
+            let signature = pay::signature(&required);
+            let paid = [bot, ("payment-signature", signature.as_str())];
             let r = t.send(proto, "GET", path, &paid).await;
             assert_eq!(r.status, status, "{proto:?} {path}: {r:?}");
             assert!(r.header("payment-response").is_none(), "{r:?}");
@@ -854,6 +857,8 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         assert_eq!(fake.settles(), 1);
         // A refused settle withholds the answer.
         fake.script(vec![pay::valid()], vec![pay::settle_refused("nope")]);
+        let signature = pay::signature(&required);
+        let paid = [bot, ("payment-signature", signature.as_str())];
         let r = t.send(proto, "GET", "/h/ok", &paid).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.body.contains("echo"), "{r:?}");
@@ -905,5 +910,103 @@ async fn click_redirect_refuses_the_loop_marker_on_both_protocols() {
         let line = s.line(4).await;
         assert_eq!(line["outcome"], "handler");
         assert_eq!(line["handler"], "click_redirect");
+    }
+}
+
+/// Regression (B3): `static_files` served dotfiles, a VCS directory and backup copies, and
+/// the percent-encoded spellings (`/%2eenv`, `/.%65nv`, `/%2Egit/config`) reach the handler
+/// decoded, so they must be refused the same way, on both protocols, with no SPA fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_files_never_serve_hidden_or_backup_files() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::write(p.join(".env"), "SECRET=1").unwrap();
+    std::fs::create_dir(p.join(".git")).unwrap();
+    std::fs::write(p.join(".git/config"), "[remote]").unwrap();
+    std::fs::write(p.join("app.php~"), "old").unwrap();
+    std::fs::write(p.join("app.php.bak"), "old").unwrap();
+    std::fs::write(p.join("index.html"), "shell").unwrap();
+    std::fs::write(p.join("ok.txt"), "fine").unwrap();
+    std::fs::create_dir(p.join(".well-known")).unwrap();
+    std::fs::write(p.join(".well-known/security.txt"), "Contact: x").unwrap();
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[handlers.static_files.files]\nroot = {:?}\nfallback = \"index.html\"\n",
+            p.display().to_string()
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                      then = [{ handler = \"files\" }]\n"
+            .into();
+        let s = start(opts).await;
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/%2Eenv",
+            "/.%65nv",
+            "/.git/config",
+            "/%2Egit/config",
+            "/%2egit%2fconfig",
+            "/app.php~",
+            "/app.php%7E",
+            "/app.php.bak",
+            "/app.php.%62ak",
+        ] {
+            let r = s.get(proto, path).await;
+            assert!(
+                r.status == 404 || r.status == 400,
+                "{proto:?} {path}: {}",
+                r.status
+            );
+            assert!(
+                !["SECRET=1", "[remote]", "old", "shell"].contains(&r.body.as_str()),
+                "{proto:?} {path}: served {:?}",
+                r.body
+            );
+        }
+        for path in ["/%2eenv", "/.%65nv", "/%2Egit/config", "/app.php%7E"] {
+            assert_eq!(s.get(proto, path).await.status, 404, "{proto:?} {path}");
+        }
+        let r = s.get(proto, "/ok.txt").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "fine"), "{proto:?}");
+        let r = s.get(proto, "/.well-known/security.txt").await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (200, "Contact: x"),
+            "{proto:?}"
+        );
+        let r = s.get(proto, "/some/spa/route").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "shell"), "{proto:?}");
+    }
+}
+
+/// Audit F3: a directory redirect from `static_files` dropped the query string and, for a
+/// name a header may not hold (a space, here sent as `%20`), had no `Location` at all.
+/// Through the server, on both protocols: the path percent-encoded, the query kept, and
+/// `/file/` a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::create_dir(p.join("sub dir")).unwrap();
+    std::fs::write(p.join("ok.txt"), "fine").unwrap();
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            "[handlers.static_files.files]\nroot = {:?}\n",
+            p.display().to_string()
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                      then = [{ handler = \"files\" }]\n"
+            .into();
+        let s = start(opts).await;
+        let r = s.get(proto, "/sub%20dir?page=2&q=a%20b").await;
+        assert_eq!(r.status, 301, "{proto:?}");
+        assert_eq!(
+            r.header("location"),
+            Some("/sub%20dir/?page=2&q=a%20b"),
+            "{proto:?}"
+        );
+        assert_eq!(s.get(proto, "/ok.txt/").await.status, 404, "{proto:?}");
     }
 }

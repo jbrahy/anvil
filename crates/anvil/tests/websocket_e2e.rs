@@ -231,6 +231,35 @@ store = ["http_req_rate(1m)"]
     assert_eq!(a.roundtrip(UPGRADE).await.status, 429);
 }
 
+/// Regression caught: an upgrade carries client headers some backends honor to override
+/// the path or client IP to the upstream as sent. A rule that sets one deliberately still
+/// reaches it.
+#[tokio::test]
+async fn upgrade_drops_client_override_headers_rule_set_kept() {
+    let up = Backend::new().await;
+    let extra = r#"
+[[listeners.rules]]
+then = [{ set_header = { name = "X-Forwarded-Prefix", value = "/app" } }]
+"#;
+    let a = start(&config(up.addr(), "5s", "", extra)).await;
+    let mut c = a.connect().await;
+    let req = UPGRADE.replace(
+        "\r\n\r\n",
+        "\r\nX-Original-URL: /admin\r\nClient-IP: 6.6.6.6\r\nX-Forwarded-Prefix: /evil\r\n\r\n",
+    );
+    send(&mut c, &req).await;
+    let (mut u, upgraded) = up.accept().await;
+    assert!(header(&upgraded, "upgrade").is_some(), "{upgraded}");
+    assert!(header(&upgraded, "x-original-url").is_none());
+    assert!(header(&upgraded, "client-ip").is_none());
+    assert_eq!(
+        header(&upgraded, "x-forwarded-prefix").as_deref(),
+        Some("/app")
+    );
+    send(&mut u, SWITCH).await;
+    assert!(head(&mut c).await.starts_with("HTTP/1.1 101 "));
+}
+
 /// Regression caught: an upstream that declines the upgrade ends the connection, or the
 /// next request on it is mistaken for tunnel data.
 #[tokio::test]

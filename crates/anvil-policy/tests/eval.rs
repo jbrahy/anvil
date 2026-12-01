@@ -47,6 +47,7 @@ fn policy(src: &str, files: &[(&str, &[&str])]) -> Policy {
 struct Req {
     host: Host,
     path: NormalizedPath,
+    query: Option<String>,
     headers: HeaderMap,
     peer: IpAddr,
 }
@@ -55,6 +56,7 @@ fn req(host: &str, path: &str) -> Req {
     Req {
         host: Host::parse(host).unwrap(),
         path: NormalizedPath::parse(path).unwrap(),
+        query: None,
         headers: HeaderMap::new(),
         peer: "9.9.9.9".parse().unwrap(),
     }
@@ -63,6 +65,10 @@ fn req(host: &str, path: &str) -> Req {
 impl Req {
     fn header(mut self, k: &'static str, v: &str) -> Self {
         self.headers.append(k, HeaderValue::from_str(v).unwrap());
+        self
+    }
+    fn query(mut self, q: &str) -> Self {
+        self.query = Some(q.to_owned());
         self
     }
     fn peer(mut self, ip: &str) -> Self {
@@ -74,7 +80,7 @@ impl Req {
             method,
             host: &self.host,
             path: &self.path,
-            query: None,
+            query: self.query.as_deref(),
             headers: &self.headers,
             peer_ip: self.peer,
         }
@@ -309,6 +315,153 @@ bind = ["0.0.0.0:443"]
             body: String::new()
         }
     );
+}
+
+/// A policy whose only rule redirects every request to `location`.
+fn redirect_to(location: &str) -> Policy {
+    let src = format!(
+        r#"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+then = [{{ redirect = {{ status = 302, location = "{location}" }} }}]
+"#
+    );
+    policy(&src, &[])
+}
+
+fn location_of(d: &Decision) -> &str {
+    match &d.outcome {
+        Outcome::Redirect { location, .. } => location,
+        other => panic!("unexpected {other}"),
+    }
+}
+
+/// Regression caught: `{path}/` with the raw path `//3232235777/x` rendered
+/// `//3232235777/x/`, a protocol-relative redirect to another host. A leading run of
+/// slashes that came from a placeholder collapses to one `/`.
+#[test]
+fn redirect_leading_slashes_from_path_collapse() {
+    for (tpl, path, want) in [
+        ("{path}/", "//3232235777/x", "/3232235777/x/"),
+        ("{path}", "//evil.example", "/evil.example"),
+        ("{path}", "///evil.example", "/evil.example"),
+        ("{path}/", "//evil.example", "/evil.example/"),
+        ("{path}?{query}", "//evil.example/a", "/evil.example/a?"),
+        // A literal slash followed by a path that starts with one.
+        ("/{path}", "/evil.example", "/evil.example"),
+        ("/{path}", "//evil.example", "/evil.example"),
+        // Nothing to collapse.
+        ("{path}", "/a//b", "/a//b"),
+        ("{path}/", "/a", "/a/"),
+    ] {
+        let p = redirect_to(tpl);
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(location_of(&d), want, "{tpl} with {path}");
+    }
+}
+
+/// Renders `tpl` as a location for a request to `path` with `query`, skipping the
+/// compiler (which refuses `{query}` before a `?` in a location).
+fn location(tpl: &str, path: &str, query: Option<&str>) -> String {
+    let r = match query {
+        Some(q) => req("a.example", path).query(q),
+        None => req("a.example", path),
+    };
+    let st = EvalState {
+        client_ip: r.peer,
+        vars: Default::default(),
+    };
+    Template::parse(tpl)
+        .unwrap()
+        .render_location(&r.facts(&Method::GET), &st)
+}
+
+/// A backslash next to a slash reads as `//` to browsers. The path never carries one
+/// (rejected raw or encoded), and the compiler keeps `{query}` after a `?`, so this checks
+/// the render step on its own.
+#[test]
+fn location_leading_slash_backslash_mix_collapses() {
+    for (tpl, query, want) in [
+        ("/{query}", "\\evil.example", "/evil.example"),
+        ("/{query}", "/evil.example", "/evil.example"),
+        ("{query}", "//evil.example", "/evil.example"),
+        ("{query}", "/\\evil.example", "/evil.example"),
+        ("{query}", "\\/evil.example", "/evil.example"),
+        ("/{query}", "\t/evil.example", "/evil.example"),
+        // An encoded slash stays encoded: a path segment, not an authority.
+        ("/{query}", "%2fevil.example", "/%2fevil.example"),
+        ("/x?{query}", "//evil.example", "/x?//evil.example"),
+    ] {
+        assert_eq!(
+            location(tpl, "/", Some(query)),
+            want,
+            "{tpl} with {query:?}"
+        );
+    }
+}
+
+/// Regression caught: `https:{path}` with the path `//evil.example/x` rendered
+/// `https://evil.example/x`. After a literal `scheme:`, slashes a placeholder helped make
+/// are never an authority: the scheme goes too, since `https:/evil.example/x` still names
+/// the host `evil.example` to a browser on a page of another scheme.
+#[test]
+fn location_slashes_after_literal_scheme_from_placeholder_dropped() {
+    for (tpl, path, want) in [
+        ("https:{path}", "//evil.example/x", "/evil.example/x"),
+        ("https:{path}", "/evil.example/x", "/evil.example/x"),
+        ("http:/{path}", "/evil.example/x", "/evil.example/x"),
+        ("https://{path}", "/evil.example/x", "/evil.example/x"),
+        ("HTTPS:{path}/", "///evil.example", "/evil.example/"),
+        // Literal authorities are kept.
+        (
+            "https://other.example{path}",
+            "//evil.example",
+            "https://other.example//evil.example",
+        ),
+        (
+            "https://{host}{path}",
+            "//evil.example",
+            "https://a.example//evil.example",
+        ),
+        ("https:{host}{path}", "/x", "https:a.example/x"),
+        ("https://other.example/", "/x", "https://other.example/"),
+    ] {
+        assert_eq!(location(tpl, path, None), want, "{tpl} with {path}");
+    }
+}
+
+/// What the operator wrote literally is kept: a protocol-relative or absolute target,
+/// and `{host}` after a literal `//` (the host is validated).
+#[test]
+fn redirect_literal_leading_slashes_kept() {
+    for (tpl, path, want) in [
+        ("//other.example/x", "/", "//other.example/x"),
+        ("//other.example{path}", "//evil", "//other.example//evil"),
+        (
+            "https://other.example{path}",
+            "//evil",
+            "https://other.example//evil",
+        ),
+        ("//{host}{path}", "/a", "//a.example/a"),
+        ("https://{host}{path}", "//evil", "https://a.example//evil"),
+    ] {
+        let p = redirect_to(tpl);
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(location_of(&d), want, "{tpl} with {path}");
+    }
+}
+
+/// The path never carries what would make a slash run: an encoded slash or backslash,
+/// a raw backslash, or a control character is refused before any rule runs.
+#[test]
+fn path_placeholder_inputs_refused_upstream_of_templates() {
+    for raw in [
+        "/%2fevil", "/%2Fevil", "/\\evil", "/%5cevil", "/\tevil", "/a\r\nb",
+    ] {
+        assert!(NormalizedPath::parse(raw).is_err(), "{raw:?}");
+    }
 }
 
 #[test]
@@ -727,4 +880,263 @@ fn deny_clears_payment() {
         }
     );
     assert!(d.payment.is_none());
+}
+
+// Ruling R6: a path with `;` is evaluated per rule on two views, as received and with
+// every segment's `;` parameters removed (as Tomcat and Spring route it). When the
+// views disagree on a rule, the request is refused with 400.
+
+fn bad_request() -> Outcome {
+    Outcome::Deny {
+        status: StatusCode::BAD_REQUEST,
+    }
+}
+
+fn forbidden() -> Outcome {
+    Outcome::Deny {
+        status: StatusCode::FORBIDDEN,
+    }
+}
+
+/// A deny with an exception for static files, the shape Shiro's CVE-2020-1957 bypassed.
+#[test]
+fn path_params_cannot_dodge_a_deny_exception() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ all = [{{ path = {{ prefix = "/manager/" }} }}, {{ not = {{ path = {{ regex = '\.(css|js|png)$' }} }} }}] }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    assert_eq!(
+        req("a.example", "/manager/html").eval(&p, "https").outcome,
+        forbidden()
+    );
+    assert_eq!(
+        req("a.example", "/manager/style.css")
+            .eval(&p, "https")
+            .outcome,
+        proxy("sms", "sms_up")
+    );
+    for path in [
+        "/manager/html;.css",
+        "/manager;x/html;.js",
+        "/manager/html;x=.png",
+    ] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+    }
+    // Both views agree: an exception that holds either way still applies.
+    assert_eq!(
+        req("a.example", "/manager/a;v=1/style.css")
+            .eval(&p, "https")
+            .outcome,
+        proxy("sms", "sms_up")
+    );
+}
+
+#[test]
+fn path_params_cannot_dodge_a_negated_prefix() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ not = {{ path = {{ prefix = "/api/" }} }} }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    assert_eq!(
+        req("a.example", "/x/api/foo").eval(&p, "https").outcome,
+        forbidden()
+    );
+    assert_eq!(
+        req("a.example", "/api/foo").eval(&p, "https").outcome,
+        proxy("sms", "sms_up")
+    );
+    for path in ["/;x/api/foo", "/api;x/foo"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+    }
+    let d = req("a.example", "/api/foo;jsessionid=1").eval(&p, "https");
+    assert_eq!(d.outcome, proxy("sms", "sms_up"));
+    assert!(!d.ambiguous_path);
+}
+
+#[test]
+fn jsessionid_on_a_prefix_agrees_and_on_an_exact_path_is_refused() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ path = "/admin" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+match = {{ path = "/login" }}
+then = [{{ site = "x402" }}]
+[[listeners.rules]]
+match = {{ path = {{ prefix = "/app/" }} }}
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in [
+        "/app/page;jsessionid=1",
+        "/app/a;jsessionid=1/b",
+        "/app/page;jsessionid=1;x=2",
+    ] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, proxy("sms", "sms_up"), "{path}");
+        assert!(!d.ambiguous_path, "{path}");
+    }
+    // An exact match differs between the views, deny or route alike.
+    for path in ["/login;jsessionid=1", "/admin;jsessionid=1", "/admin;"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, bad_request(), "{path}");
+        assert!(d.ambiguous_path, "{path}");
+        assert!(d.limited.is_none());
+        assert!(d.payment.is_none());
+    }
+    assert_eq!(
+        req("a.example", "/login").eval(&p, "https").outcome,
+        proxy("x402", "x_up")
+    );
+}
+
+/// The remedy running.md gives for an exact path that takes a session id: a regex that
+/// allows the parameter holds on both views, so the request is routed, not refused.
+#[test]
+fn a_regex_that_allows_the_parameter_agrees() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ path = {{ regex = "^/login(;[^/]*)?$" }} }}
+then = [{{ site = "x402" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in ["/login", "/login;jsessionid=1"] {
+        let d = req("a.example", path).eval(&p, "https");
+        assert_eq!(d.outcome, proxy("x402", "x_up"), "{path}");
+        assert!(!d.ambiguous_path, "{path}");
+    }
+}
+
+#[test]
+fn site_routing_with_path_params() {
+    let src = r#"
+[upstreams.a_up]
+servers = ["10.0.0.1:80"]
+[upstreams.b_up]
+servers = ["10.0.0.2:80"]
+[sites.a]
+upstream = "a_up"
+[[sites.a.rules]]
+match = { path = "/a/admin" }
+then = [{ deny = 403 }]
+[sites.b]
+upstream = "b_up"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = { path = { prefix = "/a/" } }
+then = [{ site = "a" }]
+[[listeners.rules]]
+then = [{ site = "b" }]
+"#;
+    let p = policy(src, &[]);
+    let go = |path: &str| req("a.example", path).eval(&p, "https");
+    assert_eq!(go("/a/x;v=1").outcome, proxy("a", "a_up"));
+    assert_eq!(go("/other;v=1/x").outcome, proxy("b", "b_up"));
+    // The listener's `site` rule disagrees: refused, not sent to either site.
+    let d = go("/a;v=1/x");
+    assert_eq!(d.outcome, bad_request());
+    assert!(d.ambiguous_path);
+    // The listener agrees, the site rule does not.
+    let d = go("/a/admin;x");
+    assert_eq!(d.outcome, bad_request());
+    assert!(d.ambiguous_path);
+    assert_eq!(go("/a/admin").outcome, forbidden());
+    assert!(!go("/a/x").ambiguous_path);
+}
+
+#[test]
+fn explain_names_the_ambiguous_rule() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+[[listeners.rules]]
+match = {{ header = {{ name = "X-Nope", present = true }} }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+match = {{ path = "/x" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ site = "sms" }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    let r = req("a.example", "/x;y");
+    let (d, trace) = p.explain("https", &r.facts(&Method::GET), &NoCounters);
+    assert_eq!(d.outcome, bad_request());
+    assert_eq!(
+        trace,
+        [
+            "listener https rule 1: no match",
+            "listener https rule 2: ambiguous path parameters (the path with and without `;` parameters disagree), refused",
+            "decision: deny 400",
+        ]
+    );
+}
+
+/// The rule running.md gives for an ASP.NET backend: cookieless session segments such as
+/// `/(S(abc))/admin` are not stripped by anvil, so the documented regex refuses them.
+#[test]
+fn the_documented_aspnet_cookieless_rule_refuses_session_segments() {
+    let src = format!(
+        r#"{BASE}
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+match = {{ path = {{ regex = '^/\([A-Z]\(' }} }}
+then = [{{ deny = 400 }}]
+"#
+    );
+    let p = policy(&src, &[]);
+    for path in ["/(S(abc))/admin", "/(A(x))(F(y))/a"] {
+        assert_eq!(
+            req("a.example", path).eval(&p, "https").outcome,
+            bad_request(),
+            "{path}"
+        );
+    }
+    for path in ["/admin", "/(x)/a", "/a/(S(abc))"] {
+        assert_eq!(
+            req("a.example", path).eval(&p, "https").outcome,
+            proxy("sms", "sms_up"),
+            "{path}"
+        );
+    }
 }

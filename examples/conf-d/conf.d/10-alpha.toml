@@ -1,0 +1,21 @@
+# alpha.example.com: a full proxy, nothing else. Everything this site needs (its
+# upstream, its site block, and the rule that routes to it) lives in this one file, so it
+# can be reviewed, handed to another owner, or deleted on its own.
+
+[upstreams.alpha_api]
+servers = ["127.0.0.1:8081"]
+
+[sites.alpha_api]
+upstream = "alpha_api"
+
+[[sites.alpha_api.rules]]
+then = [{ proxy = "alpha_api" }]
+
+# Merges onto the "https" listener anvil.toml declares: this file adds only `name` and
+# `rules`, never `bind`/`tls`, which already live there and may not be repeated here.
+[[listeners]]
+name = "https"
+
+[[listeners.rules]]
+match = { host = "alpha.example.com" }
+then = [{ site = "alpha_api" }]

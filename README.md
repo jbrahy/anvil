@@ -4,14 +4,14 @@ Anvil is a security-focused reverse proxy and edge router written in Rust. It te
 
 The workspace forbids unsafe Rust (except one reviewed system call probe in the `anvil-sandbox` crate) and includes its own strict HTTP/1 parser, shared HTTP/1 and HTTP/2 request validation, bounded request handling, structured access logs, and atomic configuration reloads.
 
-> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). WebSocket and HTTP/1.1 upgrade pass-through, `dns_ttl` re-resolution of hostname upstreams, the `click_redirect` handler (its click server protocol is [not yet verified](docs/running.md#click_redirect)) and ASN blocking are implemented (tested on loopback only). On Linux, `anvil run` drops its capabilities and confines itself with Landlock and seccomp (tested on aarch64 only; x86_64 is unverified, and it does not change user); see [Sandbox](docs/running.md#sandbox). Static files and other later-phase features are not. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
+> **Project status:** Anvil is under active development. This README describes the code in this checkout, not every feature in the design documents. The core proxy is implemented, and so is automatic certificate issuance and renewal over HTTP-01, TLS-ALPN-01 and DNS-01, including wildcards (tested against Pebble only; see [Automatic certificates](docs/running.md#automatic-certificates)). Per-client rate limits (stick tables) and a bounded tarpit are implemented; see [Rate limits and tarpit](docs/running.md#rate-limits-and-tarpit). A local admin socket, reload with listener changes, per-server and process drain, and binary upgrade by socket handoff are implemented (tested without a real systemd; a binary upgrade under systemd is not supported yet); see [Operations](docs/running.md#operations). WebSocket and HTTP/1.1 upgrade pass-through, `dns_ttl` re-resolution of hostname upstreams, the `click_redirect` handler (its click server protocol is [not yet verified](docs/running.md#click_redirect)) and ASN blocking are implemented (tested on loopback only). On Linux, `anvil run` drops its capabilities and confines itself with Landlock and seccomp (tested on aarch64 and on x86_64 with AlmaLinux 9; it does not change user); see [Sandbox](docs/running.md#sandbox). Static files are served by the built-in [`static_files` handler](docs/running.md#static_files), and site files can be split into a [`conf.d` directory](#splitting-the-config-confd). Other later-phase features are not implemented. x402 payment gating for bots is implemented on HTTP/1 and HTTP/2 but has not been run against a real facilitator; see [x402 payment gate](#x402-payment-gate) and [`docs/running.md`](docs/running.md#x402-payment-gate). See [Current limitations](#current-limitations).
 
 ## Features
 
 - HTTP/1.0 and HTTP/1.1 clients on cleartext listeners.
 - HTTPS with TLS 1.2 and 1.3, SNI certificate selection, and ALPN negotiation of HTTP/2 or HTTP/1.1.
 - A custom strict HTTP/1 codec that rejects ambiguous framing instead of normalizing it.
-- Typed TOML configuration with unknown-field rejection and aggregated diagnostics.
+- Typed TOML configuration with unknown-field rejection and aggregated diagnostics, optionally split into per-site files in a [`conf.d` directory](#splitting-the-config-confd).
 - Listener-level and site-level ordered rules for routing, local responses, redirects, denial, variables, and header changes.
 - Exact, suffix, map, list, regex, header, query, method, source-IP, variable, and bot matchers, composable with `all`, `any`, and `not`.
 - Exact and longest-suffix host maps loaded from external files.
@@ -21,7 +21,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
 - [WebSocket and HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) pass-through, and optional [`dns_ttl` re-resolution](docs/running.md#hostname-servers-and-dns_ttl) of hostname upstreams.
-- A built-in [`click_redirect` handler](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
+- Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
 - On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
@@ -98,7 +98,11 @@ anvil run <CONFIG> [--upgrade-from <ADMIN_SOCKET>]
 anvil reload [--socket <PATH>]
 anvil admin <CMD> [--field value ...] [--socket <PATH>]
 anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
+anvil import certbot <LETSENCRYPT_DIR> --store <DIR> [--dry-run]
+anvil import haproxy <HAPROXY_CFG> --out <DIR> [--dry-run]
 ```
+
+`import certbot` and `import haproxy` bring certificates or a configuration over from another tool; see [Importing from certbot](docs/running.md#importing-from-certbot) and [Importing from HAProxy](docs/running.md#importing-from-haproxy).
 
 ### `validate`
 
@@ -108,11 +112,11 @@ Loads TOML and every referenced map, list and ASN database, compiles the policy,
 ok: 1 listeners, 1 sites, 1 upstreams, 0 maps (0 entries), 0 lists (0 entries)
 ```
 
-Configuration errors exit with status 1. `run` performs the same validation before binding any socket. `-v` also prints table memory, certificate names and what `run` would [sandbox](docs/running.md#preview-with-validate--v) on this host.
+Configuration errors exit with status 1. A `conf.d` that is not read because the config file sits directly in a broad directory such as `/etc` is reported on stderr as a `warning:` line, which does not change the exit status. `run` performs the same validation before binding any socket. `-v` also prints table memory, certificate names and what `run` would [sandbox](docs/running.md#preview-with-validate--v) on this host.
 
 ### `run`, `reload` and `admin`
 
-`run --upgrade-from` takes the listening sockets over from the Anvil serving that admin socket (a binary upgrade). `reload` and `admin` talk to a running Anvil through its admin socket, by default `/run/anvil/admin.sock`. `reload` exits 0 when the reload succeeded and 1 when it did not. `admin` prints the JSON response and exits 0 when it says `ok`, 1 when it does not or the exchange fails, and 2 on bad field arguments. The commands are listed in [Operations](docs/running.md#commands).
+`run --upgrade-from` takes the listening sockets over from the Anvil serving that admin socket (a binary upgrade). `reload` and `admin` talk to a running Anvil through its admin socket, by default `/run/anvil/admin.sock`. `reload` exits 0 when the reload succeeded, 3 when it applied but a certificate directory failed to load, and 1 when nothing was applied. `admin` prints the JSON response and exits 0 when it says `ok`, 1 when it does not or the exchange fails, and 2 on bad field arguments. The commands are listed in [Operations](docs/running.md#commands).
 
 ### `explain`
 
@@ -193,9 +197,16 @@ The main sections are:
 | `[x402]` | x402 payment gate settings (price, wallet, facilitator, credentials) and bot-list customization. |
 | `[asn]` | Database and lookup cache of the `asn` matcher; see [ASN blocking](docs/running.md#asn-blocking). |
 | `[handlers.click_redirect]` | Enables and configures the [`click_redirect` handler](docs/running.md#click_redirect). |
+| `[handlers.static_files.<name>]` | Registers a [`static_files` handler](docs/running.md#static_files) named `<name>` serving the directory `root`, with an optional `fallback` file name. |
 | `[[listeners]]` | Named bind addresses, optional TLS, default site, ordered listener rules, and response operations. |
 
-Map, list, bot-list, x402 credential, and ASN database paths are resolved relative to the configuration file. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
+Map, list, bot-list, x402 credential, ASN database and `static_files` `root` paths are resolved relative to the configuration file's directory, and `conf.d` is looked for there. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
+
+### Splitting the config (`conf.d`)
+
+When a `conf.d` directory sits beside the config file, every `*.toml` file in it (except names starting with `.`) is merged in, in filename order. A `conf.d` file may hold only `[sites.*]`, `[upstreams.*]`, `[maps.*]`, `[lists.*]` and `[handlers.static_files.*]` entries, and `[[listeners]]` entries holding only `name` and `rules`, whose rules are appended to that listener from the main file. Anything else (`[global]`, `[tls]`, `[x402]`, a new listener, a `bind`, and the rest) is refused, naming the file and the key. Each entry may be defined by exactly one file. `conf.d` and its files must not be writable by group or others and must be owned by root or the user anvil runs as.
+
+`conf.d` is not read beside a config file directly in one of the fixed broad directories `/`, `/etc`, `/root`, `/home`, `/usr`, `/var`, `/tmp`, `/run`, `/opt` and `/srv`, so `/etc/anvil.toml` never merges `/etc/conf.d`. When something is at `conf.d` there, `validate` prints a warning and startup and reload log one, naming the path; keep a config that uses `conf.d` in a directory of its own, such as `/etc/anvil/anvil.toml`. Every `conf.d` file is fully trusted for routing on the listeners it joins. Details are in [`docs/running.md`](docs/running.md#splitting-config-across-files-confd).
 
 ## Routing and rules
 
@@ -210,12 +221,12 @@ A selected site then evaluates its own ordered rules. If no listener rule select
 | Matcher | TOML form and behavior |
 |---|---|
 | Host | `host = "www.example.com"`, `host = "@host_list"`, `host = { suffix = "example.com" }`, or `host = { map = "host_map" }`. Hosts are lowercased, trailing dots and ports removed. A leading-dot suffix matches subdomains only. |
-| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed. |
+| Path | `path = "/exact"`, `path = { prefix = "/api/" }`, or `path = { regex = "^/items/[0-9]+$" }`. Matching uses the once-decoded path with repeated slashes collapsed. When it holds a `;`, a rule with a path matcher is also evaluated on the path with each segment's `;` parameters removed, as Tomcat and Spring route it, and the request gets 400 if the two answers differ: `/x;jsessionid=1` under exact `/x` is refused, while `/app/x;jsessionid=1` under prefix `/app/` is not (see [Paths with `;` parameters](docs/running.md#paths-with--parameters)). |
 | Method | `method = "GET"` or `method = ["GET", "HEAD"]`. Methods must be uppercase. |
-| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Contains tests are case-insensitive; exact and regex tests are case-sensitive. `present = false` tests absence. |
+| Header | `header = { name = "User-Agent", contains = "bot" }`. Choose exactly one of `exact`, `contains`, `contains_any`, `regex`, or `present`. Every value is tested, including one with bytes that are not UTF-8: tests compare bytes, and a regex also tries such a value with each invalid byte read as U+FFFD (see [Header values](docs/running.md#header-values)). Contains tests ignore ASCII case; exact and regex tests are case-sensitive. `present = false` tests absence. |
 | Query | `query = { param = "preview", present = true }` or `query = { param = "mode", exact = "full" }`. Names and values are form-decoded once; every repeated value is tested. |
 | Source IP | `src_ip = ["192.0.2.0/24", "2001:db8::/32"]` or `src_ip = "@cidr_list"`. This uses the effective client IP, including an earlier `set_real_ip`. |
-| Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. |
+| Variable | `var = { name = "route", equals = "internal" }`, using values set by `set_var`. A var set from `{path}` holds the raw path, so use a `path` matcher for access control. |
 | Bot | `bot = true` or `bot = false`, using case-insensitive User-Agent substring matching. |
 | ASN | `asn = { in = [64500] }` or `asn = { not_in = [64500] }`, on the effective client IP; needs `[asn]`. `not_in` also matches [unknown addresses](docs/running.md#asn-blocking). |
 | Composition | `all = [{ ... }, { ... }]`, `any = [{ ... }, { ... }]`, and `not = { ... }`. |
@@ -235,7 +246,7 @@ Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 ch
 | Redirect | `{ redirect = { status = 301, location = "https://example.com{path}" } }`. Allowed statuses are 301, 302, 303, 307, and 308. |
 | Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
 | Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
-| Handler | `{ handler = "click_redirect" }`, answering with a [built-in handler](docs/running.md#handlers-and-click_redirect). Terminal. |
+| Handler | `{ handler = "click_redirect" }` or `{ handler = "<name>" }` for a `[handlers.static_files.<name>]` block, answering with a [built-in handler](docs/running.md#handlers-and-click_redirect). Terminal. |
 | Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 payment gate](#x402-payment-gate). |
 
 Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
@@ -247,12 +258,22 @@ Header values, redirect locations, and `set_var` values support these placeholde
 | Placeholder | Value |
 |---|---|
 | `{host}` | Normalized host, lowercase with no port or trailing dot. |
-| `{path}` | Original request path without the query string. |
+| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect, respond, handler or x402 rule checks a var set from `{path}`, and when a stick table is keyed on one. |
 | `{query}` | Raw query string without `?`, or empty when absent. |
 | `{src_ip}` | Effective client IP at the point the action runs. |
 | `{method}` | Request method. |
 
 Use `{{` and `}}` for literal braces. Templates expand exactly once and are never parsed again, and they cannot construct an upstream address. Response regex replacements are separate and use capture syntax such as `${1}`.
+
+A redirect location, and a `Location` or `Content-Location` set by a response `set_header`, never lets slashes a client made start an authority (a host):
+
+- When the rendered value begins with two or more `/` or `\` characters (in any mix, with any spaces or tabs among them) and a placeholder value supplied any of them, that run collapses to a single `/`. For example, `location = "{path}/"` with the request path `//evil.example/x` gives `/evil.example/x/`, not the host `evil.example`.
+- After a literal scheme such as `https:`, a run of one or more slashes that a placeholder helped make is replaced, scheme included, by a single `/`: `https:{path}` with `//evil.example/x` gives `/evil.example/x`. (A browser on a page of another scheme reads even `https:/evil.example/x` as the host `evil.example`.)
+- A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written.
+
+`{query}` may appear in these values only after a literal `?` (`"/new?{query}"`, `"{path}?{query}"`); anywhere else it could set the scheme or host (`https://other.example{query}` with the query `@evil.example/`), so `validate` refuses it. A response `Refresh` header may not hold placeholders at all, since browsers parse its `url=` part loosely. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is syntax-validated.
+
+`{host}` is only syntax-validated: it is not checked against the hosts a site serves. On a listener whose `default_site` answers any Host, `https://{host}{path}` reflects whatever syntactically valid Host the client sent (as nginx `$host` does), so a redirect there can point at a host you do not own. Write the literal host instead, for example `https://www.example.com{path}`.
 
 ## Maps, lists, and host-based site selection
 
@@ -314,7 +335,7 @@ replace_header = { name = "Location", regex = "^http://(.*)$", replace = "https:
 
 - `set_header` replaces all existing values. `always = false` is the default.
 - `del_header` removes all values.
-- `replace_header` applies a regular-expression replacement to every value of the named header.
+- `replace_header` applies a regular-expression replacement to every value of the named header. A value with any byte outside visible ASCII is kept unchanged, with a warning.
 - On proxied responses and [handler](docs/running.md#handlers-and-click_redirect) answers, all operations apply.
 - On local redirects, responses, denials, and Anvil-generated errors after policy evaluation, only `set_header` operations with `always = true` apply. Errors rejected before policy evaluation have no configured response operations.
 
@@ -340,7 +361,31 @@ then = [{ set_real_ip = "cloudflare" }]
 
 `set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address.
 
-Before proxying, Anvil removes client-supplied `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, and `CF-Connecting-IP`. It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward and can deliberately override them.
+Before proxying (HTTP/1, HTTP/2 and WebSocket or other upgrades alike), Anvil removes these client-supplied headers:
+
+- Forwarding: `Forwarded`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`.
+- Path overrides (honored by IIS, Symfony, Spring, Envoy and others): `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Prefix`, `X-Forwarded-Uri`, `X-Forwarded-Path`, `X-Original-URI`, `X-Envoy-Original-Path`, `X-Script-Name`.
+- Method overrides: `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`, `X-Forwarded-Method`, `X-Original-Method`. Otherwise the upstream could act on a method that no `method` matcher saw.
+- Scheme, host and server overrides: `X-Forwarded-Server`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`, `X-Forwarded-Protocol`, `X-Scheme`, `Front-End-Https`, `X-Arr-Ssl`, `CF-Visitor`, `X-Url-Scheme`, `X-Host`, `X-Original-Host`.
+- Client address overrides: `X-Cluster-Client-IP`, `Fastly-Client-IP`, `Client-IP`, `X-Originating-IP`, `X-Forwarded`, `Forwarded-For`, `Proxy-Client-IP`, `WL-Proxy-Client-IP`, `X-Original-Forwarded-For`, `X-ProxyUser-Ip`, `X-Remote-IP`, `X-Remote-Addr`, `X-Envoy-External-Address`, `X-Envoy-Internal`, `CF-Connecting-IPv6`, `CF-Pseudo-IPv4`, `DO-Connecting-IP`, `X-AppEngine-User-IP`, `Fly-Client-IP`, `X-Azure-ClientIP`, `X-Azure-SocketIP`.
+- Client certificate claims and verdicts (Anvil does not verify client certificates): `X-SSL-Client-Cert`, `X-Client-Cert`, `X-Forwarded-Client-Cert`, `X-Forwarded-Tls-Client-Cert`, `X-ARR-ClientCert`, `SSL-Client-Cert`, `X-SSL-Client-Verify`, `X-Client-Verify`, `X-SSL-Client-DN`. These are dropped even when a trusted front proxy that terminates mTLS (an ALB, Cloudflare) set them, and cannot be passed through: Anvil does not verify client certificates, and a rule cannot copy a request header's value.
+- Framework-internal headers: `X-Middleware-Subrequest` (Next.js skips its middleware, and any auth check in it, for a request that carries it; CVE-2025-29927).
+
+An application that relies on clients sending one of these (for example a JavaScript client that tunnels `DELETE` through `X-HTTP-Method-Override`) stops getting it. Either change the client to send the real method, or match the request in a rule and set the header there, so the decision is made where Anvil's rules can see it.
+
+Identity headers that an upstream may trust from a front-end auth layer (`Remote-User`, `X-Remote-User`, `X-Forwarded-User`, `X-Auth-Request-*`, `X-WEBAUTH-USER`) are passed through as the client sent them; remove each with `del_header` unless Anvil itself sets it, listing each `X-Auth-Request-*` header by name, since `del_header` takes exact names.
+
+It replaces `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` with trusted values. Request header operations run afterward, so a rule can deliberately send any of these headers; the upstream then sees the rule's value, never the client's. For example, a backend mounted under `/app` that reads `X-Forwarded-Prefix`, or one behind Fastly that reads `Fastly-Client-IP`:
+
+```toml
+[[listeners.rules]]
+then = [
+  { set_header = { name = "X-Forwarded-Prefix", value = "/app" } },
+  { set_header = { name = "Fastly-Client-IP", value = "{src_ip}" } },
+]
+```
+
+`set_real_ip` reads the client's headers before any of this, so a trusted proxy's `CF-Connecting-IP` or `Fastly-Client-IP` still sets the effective client IP.
 
 ## HTTPS listeners
 
@@ -377,7 +422,7 @@ Requirements and behavior:
 - Exact SNI names are selected first, then one-label wildcards such as `*.example.com`, then `default_cert`.
 - Unknown SNI without a usable default fails the TLS handshake.
 - Every request Host must be covered by the certificate selected for that connection. A mismatch returns 421 Misdirected Request; without SNI, the default certificate's names are used.
-- A broken non-default certificate directory is skipped with a warning. An unusable configured default prevents startup and aborts reload.
+- At startup, a broken non-default certificate directory, a stray file and a dot-named entry in the store are each skipped with a warning on stderr. On reload, a directory that loaded before and is now broken (including one replaced by a regular file) keeps its previous certificate, unless certificates loaded by the same reload cover all of its names; it is reported as an `error:` line and `anvil reload` exits 3. A new broken directory is left out and reported the same way. Removing a directory, or both of its files, stops serving its certificate. An unusable configured default prevents startup and aborts reload. See [Reloading (SIGHUP)](docs/running.md#reloading-sighup).
 - The TLS handshake is bounded by `header_timeout`.
 - ALPN offers HTTP/2 and HTTP/1.1. Cleartext listeners serve HTTP/1 only.
 - TLS uses rustls with TLS 1.2 and 1.3. Certificates are loaded from disk; `auto` means automatic ACME issuance only when an `[acme]` section is present (see [`docs/running.md`](docs/running.md#automatic-certificates)), and otherwise serves the certificates in `cert_dir`.
@@ -481,7 +526,8 @@ Anvil intentionally accepts a narrow HTTP subset and rebuilds proxied messages r
 - Allowed methods are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, and `PATCH`; other methods receive 501.
 - Request targets must be origin-form. HTTP/1 requires exactly one valid Host. HTTP/2 requires `:authority`, rejects a conflicting Host, and rejects connection-specific fields.
 - The HTTP/1 parser rejects Content-Length plus Transfer-Encoding, duplicate Content-Length or Transfer-Encoding, unsupported transfer codings, bare CR/LF, obs-fold, malformed headers, and invalid request lines.
-- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes or backslashes, literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. The original path and query are forwarded upstream.
+- Paths are percent-decoded exactly once for matching. Dot segments, encoded slashes, backslashes or semicolons (`%2F`, `%5C`, `%3B`), literal backslashes, NUL, controls, malformed escapes, and invalid UTF-8 are rejected. When the path holds `;` segment parameters, a rule that reads the path is evaluated on it with and without them, and a request on which the two disagree gets 400, so `/manager/html;.css` cannot slip past a rule for `/manager/` that excepts `.css`. The original path and query are forwarded upstream.
+- Header matchers test values as bytes, and a regex also reads an invalid byte as U+FFFD, so a byte that is not UTF-8 cannot hide a value from a rule.
 - Hop-by-hop headers and fields named by `Connection` are stripped in both directions, except for an [HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) such as WebSocket. Upstream informational responses are rejected, except the 101 that answers such an upgrade. HTTP trailers are not forwarded.
 - Header names containing underscores are dropped before proxying to avoid CGI-style name folding.
 - Query matching also checks repeated parameters, semicolon separators, and PHP-style parameter-name folding so an alternate spelling cannot bypass a rule.
@@ -516,10 +562,10 @@ Example:
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling; on an `upgrade` line this includes the tunnel. |
 | `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
-| `x402` | What the payment gate did: `challenged`, `invalid`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
+| `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, or `handler_timeout`.
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 
@@ -532,7 +578,7 @@ kill -HUP <anvil-pid>
 anvil reload            # needs [global] admin_socket
 ```
 
-A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller. A failed reload reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
+A successful SIGHUP reload prints `anvil: reloaded` to stderr; `anvil reload` prints `reloaded` to its caller and exits 0, or 3 when the reload applied but a certificate directory failed to load (its errors go to stderr). A failed reload (exit 1) reports every diagnostic and keeps the running policy, certificates and listeners unchanged.
 
 Reload can change:
 
@@ -607,7 +653,9 @@ Each bot-list file uses the one-token-per-line list format. Other `[x402]` optio
 | `asset_version` | `2` | EIP-712 domain metadata. |
 | `pay_to` | Required | Receiving address, `0x` plus 40 hex digits. |
 | `facilitator` | Required | HTTPS URL with a host; no query, no fragment and no user info. |
-| `max_timeout_seconds` | `60` | Must be nonzero. |
+| `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`. |
+| `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, and at least `max_timeout_seconds`. The longest authorization accepted: `validBefore - now` may be at most this plus 60 seconds of clock skew. |
+| `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](docs/running.md#replay-record) keeps; when it is full, new payments get a 402 (log `replay_full`). |
 | `auth` | `none` | `none` or `cdp`. |
 | `credentials_file` | None | Required for `auth = "cdp"`; no group or other permission bits on Unix (0600 or 0400), with whitespace-separated `key_id` and `key_secret` lines. |
 
@@ -650,7 +698,11 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 | `anvil-h1` | Strict HTTP/1 request codec, body streaming, and response framing. |
 | `anvil-proxy` | Upstream pools, round-robin selection, health checks, TLS connector, and header operations. |
 | `anvil-x402` | x402 payment types, local payment checks, the facilitator client, and CDP token signing. |
-| `anvil-handlers` | The handler trait and registry, `click_redirect`, and its guarded outbound client. |
+| `anvil-handlers` | The handler trait and registry, `click_redirect` and its guarded outbound client, and `static_files`. |
+| `anvil-acme` | ACME account, orders, challenges and the managed certificate store. |
+| `anvil-stick` | Bounded per-key sliding-window counter tables for rate limits. |
+| `anvil-haproxy` | haproxy.cfg parsing and conversion for `anvil import haproxy`. |
+| `anvil-migrate` | Migration tooling (log sampling and shadow-run comparison); not part of the server binary. |
 | `anvil-tls` | Static certificate store, SNI resolver, wildcard matching, and server TLS configuration. |
 | `anvil-sandbox` | Capability drop, Landlock and seccomp confinement, and its preview. |
 
@@ -659,11 +711,11 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
-- Static files, FastCGI, response caching, compression, and authentication subrequests.
+- FastCGI, response caching, compression, and authentication subrequests. Static files are served whole, without range or conditional requests, and only up to 1 MiB each.
 - Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
 - WebSocket over HTTP/2 (extended CONNECT). Upgrades over HTTP/1.1 are passed through.
 - Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.
-- Handlers other than `click_redirect`.
+- Handlers other than `click_redirect` and `static_files`, and handler plugins (handlers are compiled in).
 - Least-connections, weighted, or hash-based balancing.
 - Switching user (`[global] user`), an SELinux policy, and any sandbox outside Linux. Run Anvil as an unprivileged user.
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).

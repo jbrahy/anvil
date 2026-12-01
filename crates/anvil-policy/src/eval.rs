@@ -2,7 +2,9 @@
 
 use crate::compile::{CompiledList, Data};
 use crate::matcher::{EvalState, Matcher, RequestFacts, in_nets};
-use crate::stick::{Counters, LiveRate, RateCounter, StickSpec, Track, TrackKind, retry_after};
+use crate::stick::{
+    Counters, LiveRate, RateCounter, RateEnv, StickSpec, Track, TrackKind, retry_after,
+};
 use crate::template::Template;
 use anvil_stick::Key;
 use http::{HeaderName, StatusCode};
@@ -100,6 +102,10 @@ pub struct Decision {
     pub tracks: Vec<Track>,
     /// Set when the outcome is a deny or tarpit reached through a `rate` match.
     pub limited: Option<crate::stick::Limited>,
+    /// The request was refused (`Deny` 400) because a rule matched one view of the
+    /// path and not the other: the path as received and the path with every segment's
+    /// `;` parameters removed (see `NormalizedPath::unparamed`).
+    pub ambiguous_path: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +201,8 @@ struct Walk<'t> {
     tracked: BTreeMap<String, Key>,
     /// The last `rate` matcher that matched on the way to the current rule.
     limit: Option<(String, RateCounter)>,
+    /// A rule's two path views disagreed: the request is refused.
+    ambiguous: bool,
     trace: Option<&'t mut Vec<String>>,
 }
 
@@ -314,6 +322,7 @@ impl Policy {
             tracks: Vec::new(),
             tracked: BTreeMap::new(),
             limit: None,
+            ambiguous: false,
             trace,
         };
         let Some(l) = self.listeners.get(listener) else {
@@ -331,6 +340,7 @@ impl Policy {
                 response_ops: Vec::new(),
                 tracks: Vec::new(),
                 limited: None,
+                ambiguous_path: false,
             };
         };
 
@@ -383,6 +393,8 @@ impl Policy {
             _ => w.payment,
         };
         let limited = match (&outcome, &w.limit) {
+            // A refusal is not a limit, whatever rate matchers ran before it.
+            _ if w.ambiguous => None,
             (Outcome::Deny { .. } | Outcome::Tarpit { .. }, Some((table, counter))) => self
                 .data
                 .tables
@@ -402,6 +414,7 @@ impl Policy {
             response_ops,
             tracks: w.tracks,
             limited,
+            ambiguous_path: w.ambiguous,
         }
     }
 
@@ -426,9 +439,42 @@ impl Policy {
             };
             // `explain` reads the ASN cache without changing it.
             let read_only = w.trace.is_some();
-            let hit = rule
-                .matcher
-                .matches_with(req, &w.state, &self.data, &env, read_only);
+            let hit = rule.matcher.matches_with(
+                req.path.decoded(),
+                req,
+                &w.state,
+                &self.data,
+                &env,
+                read_only,
+            );
+            // Ruling R6: with `;` in the path, a rule that reads the path is also
+            // evaluated on the path with each segment's `;` parameters removed, as a Java
+            // backend routes it. If the views disagree, no answer is safe: refuse before
+            // the rule's actions run. The second evaluation's rate hits are dropped, so
+            // a limit counts once. Without `;`, or for a rule that never reads the path,
+            // the rule is evaluated once.
+            if let Some(unparamed) = req.path.unparamed()
+                && rule.matcher.reads_path()
+            {
+                let mark = env.mark();
+                let other = rule
+                    .matcher
+                    .matches_with(unparamed, req, &w.state, &self.data, &env, read_only);
+                env.reset(mark);
+                if other != hit {
+                    w.ambiguous = true;
+                    if let Some(t) = w.trace.as_deref_mut() {
+                        t.push(format!(
+                            "{label} rule {}: ambiguous path parameters (the path with and \
+                             without `;` parameters disagree), refused",
+                            i + 1
+                        ));
+                    }
+                    return Some(Terminal::Outcome(Outcome::Deny {
+                        status: StatusCode::BAD_REQUEST,
+                    }));
+                }
+            }
             let last_hit = env.hits.into_inner().pop();
             if !hit {
                 if let Some(t) = w.trace.as_deref_mut() {
@@ -560,7 +606,7 @@ impl Policy {
                 CompiledAction::Redirect(status, t) => {
                     return RuleResult::Done(Terminal::Outcome(Outcome::Redirect {
                         status: *status,
-                        location: t.render(req, state),
+                        location: t.render_location(req, state),
                     }));
                 }
                 CompiledAction::Respond(status, ct, body) => {

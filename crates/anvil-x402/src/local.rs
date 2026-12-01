@@ -8,6 +8,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_SIGNATURE_HEADER_BYTES: usize = 8192;
 
+/// How far an authorization's `validBefore` may lie beyond now plus the longest window
+/// accepted: room for a client clock running ahead of anvil's and for the time the request
+/// takes to arrive. A client that follows the spec signs `validBefore = now +
+/// maxTimeoutSeconds`.
+pub const CLOCK_SKEW_SECONDS: u64 = 60;
+
+/// The least time an authorization must have left (`validBefore` beyond now). This is the
+/// facilitator's floor, not enough time to settle in every case (verify and settle may take
+/// up to 2 and 5 seconds): the reference facilitator refuses one with less than 6 seconds
+/// left, so anything shorter would only cost a verify call.
+pub const MIN_REMAINING_SECONDS: u64 = 6;
+
+/// The members of the `payload` of an exact-scheme EIP-3009 payment, the only kind anvil
+/// accepts, and of its `authorization`, as the x402 exact EVM scheme names them.
+const PAYLOAD_MEMBERS: [&str; 2] = ["signature", "authorization"];
+const AUTHORIZATION_MEMBERS: [&str; 6] =
+    ["from", "to", "value", "validAfter", "validBefore", "nonce"];
+
 /// A fixed, non-sensitive reason for rejecting a payment locally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalReject {
@@ -20,12 +38,15 @@ pub enum LocalReject {
     AmountMismatch,
     AssetMismatch,
     PayToMismatch,
+    PayloadShape,
     MalformedAuthorization,
     ValueMismatch,
     ToMismatch,
     InvalidTime,
     NotYetValid,
     Expired,
+    ExpiresTooSoon,
+    WindowTooLong,
 }
 
 impl fmt::Display for LocalReject {
@@ -40,12 +61,15 @@ impl fmt::Display for LocalReject {
             Self::AmountMismatch => "payment amount differs from offer",
             Self::AssetMismatch => "payment asset differs from offer",
             Self::PayToMismatch => "payment recipient differs from offer",
+            Self::PayloadShape => "payment payload is not an EIP-3009 authorization",
             Self::MalformedAuthorization => "malformed payment authorization",
             Self::ValueMismatch => "authorization value differs from offer",
             Self::ToMismatch => "authorization recipient differs from offer",
             Self::InvalidTime => "local time is before the Unix epoch",
             Self::NotYetValid => "payment authorization is not yet valid",
             Self::Expired => "payment authorization has expired",
+            Self::ExpiresTooSoon => "payment authorization expires too soon",
+            Self::WindowTooLong => "payment authorization outlives the offered timeout",
         };
         f.write_str(reason)
     }
@@ -62,8 +86,10 @@ pub fn encode_header<T: Serialize>(value: &T) -> HeaderValue {
 
 /// Decodes a `PAYMENT-SIGNATURE` header with an 8 KiB encoded-size limit.
 ///
-/// Returns the typed payment and the client's original JSON, so the facilitator can be sent
-/// exactly what the client signed, including fields this crate does not model.
+/// Returns the typed payment and the parsed JSON (a `Value`, one value per key), which is
+/// what the facilitator is sent, re-serialized, never the client's bytes. Top-level members
+/// this crate does not model are kept in it and forwarded unchecked; only the inner
+/// `payload` is held to an exact shape, by [`local_check`].
 pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value), LocalReject> {
     if header.as_bytes().len() > MAX_SIGNATURE_HEADER_BYTES {
         return Err(LocalReject::HeaderTooLarge);
@@ -80,11 +106,20 @@ pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value),
     Ok((payment, raw))
 }
 
-/// Checks the signed authorization against the exact terms Anvil offered.
+/// Checks the payment against the offer, field by field: `x402Version` is 2; the
+/// client's `accepted` copy has the offer's `scheme`, `network` and `amount` exactly and
+/// its `asset` and `payTo` ignoring ASCII case (its `maxTimeoutSeconds` and `extra` are not
+/// compared, nor is `resource`). The `payload` must be exactly an EIP-3009 `signature` and
+/// `authorization` (see `eip3009_shape`), whose `value` is the offered amount exactly and
+/// whose `to` is the offered `payTo` ignoring ASCII case. Its `validAfter` must not be in
+/// the future, its `validBefore` must be more than `MIN_REMAINING_SECONDS` away, and
+/// `validBefore - now` at most `max_authorization_seconds` (the longest window accepted,
+/// by default the offered `maxTimeoutSeconds`) plus `CLOCK_SKEW_SECONDS`.
 pub fn local_check(
     payment: &PaymentPayload,
     offered: &PaymentRequirements,
     now: SystemTime,
+    max_authorization_seconds: u64,
 ) -> Result<(), LocalReject> {
     if payment.x402_version != 2 {
         return Err(LocalReject::WrongVersion);
@@ -106,6 +141,7 @@ pub fn local_check(
         return Err(LocalReject::PayToMismatch);
     }
 
+    eip3009_shape(&payment.payload)?;
     let authorization = Authorization::parse(&payment.payload)?;
     if authorization.value != offered.amount {
         return Err(LocalReject::ValueMismatch);
@@ -123,6 +159,38 @@ pub fn local_check(
     }
     if authorization.valid_before <= now {
         return Err(LocalReject::Expired);
+    }
+    if authorization.valid_before <= now.saturating_add(MIN_REMAINING_SECONDS) {
+        return Err(LocalReject::ExpiresTooSoon);
+    }
+    let longest = max_authorization_seconds.saturating_add(CLOCK_SKEW_SECONDS);
+    if authorization.valid_before - now > longest {
+        return Err(LocalReject::WindowTooLong);
+    }
+    Ok(())
+}
+
+/// `payload` is exactly an EIP-3009 `signature` and `authorization`, and `authorization`
+/// exactly its six fields, every one a string. Anything else (a Permit2
+/// `permit2Authorization`, an extra or missing member) is refused: the facilitator is sent
+/// the whole payload, while the replay key and the window are read from `authorization`
+/// alone, so no member may sit beside them unchecked.
+fn eip3009_shape(payload: &Value) -> Result<(), LocalReject> {
+    let exactly = |object: &Map<String, Value>, names: &[&str]| {
+        object.len() == names.len() && names.iter().all(|n| object.contains_key(*n))
+    };
+    let outer = payload.as_object().ok_or(LocalReject::PayloadShape)?;
+    if !exactly(outer, &PAYLOAD_MEMBERS) {
+        return Err(LocalReject::PayloadShape);
+    }
+    let Some(inner) = outer["authorization"].as_object() else {
+        return Err(LocalReject::MalformedAuthorization);
+    };
+    if !exactly(inner, &AUTHORIZATION_MEMBERS) {
+        return Err(LocalReject::PayloadShape);
+    }
+    if !outer["signature"].is_string() || !inner.values().all(Value::is_string) {
+        return Err(LocalReject::MalformedAuthorization);
     }
     Ok(())
 }

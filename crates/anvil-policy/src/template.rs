@@ -80,6 +80,11 @@ impl Template {
         }
     }
 
+    /// True when the template holds `{path}`, the raw request path.
+    pub(crate) fn reads_path(&self) -> bool {
+        self.parts.contains(&Part::Path)
+    }
+
     /// The template text as written in the config. For a value that was
     /// already rendered (request header ops), the rendered value itself.
     pub fn as_str(&self) -> &str {
@@ -95,17 +100,98 @@ impl Template {
     }
 
     pub fn render(&self, req: &RequestFacts, state: &EvalState) -> String {
-        let mut out = String::new();
+        self.render_marked(req, state).0
+    }
+
+    /// Renders a redirect `Location` (or `Content-Location`). Slashes a placeholder value
+    /// helped make never start an authority:
+    ///
+    /// - A leading run of two or more `/` and `\` (with any tabs or spaces among them)
+    ///   collapses to one `/`, so a client path like `//evil.example` never becomes a
+    ///   protocol-relative redirect to another host.
+    /// - After a literal `scheme:`, a run of one or more such slashes is replaced, scheme
+    ///   included, by one `/`: `https:/evil.example` still names the host `evil.example`
+    ///   to a browser on a page of another scheme.
+    ///
+    /// A run written wholly in the template's literal text, such as `//other.example/x`
+    /// or `https://other.example{path}`, is kept as written.
+    pub fn render_location(&self, req: &RequestFacts, state: &EvalState) -> String {
+        let (out, first_sub) = self.render_marked(req, state);
+        let Some(sub) = first_sub else {
+            return out;
+        };
+        let scheme = scheme_len(&out).filter(|&n| n <= sub);
+        let start = scheme.unwrap_or(0);
+        let rest = &out[start..];
+        let run = rest
+            .bytes()
+            .take_while(|b| matches!(b, b'/' | b'\\' | b'\t' | b' '))
+            .count();
+        let slashes = rest[..run]
+            .bytes()
+            .filter(|b| matches!(b, b'/' | b'\\'))
+            .count();
+        let min = if scheme.is_some() { 1 } else { 2 };
+        if slashes >= min && start + run > sub {
+            format!("/{}", &rest[run..])
+        } else {
+            out
+        }
+    }
+
+    /// Whether `{query}` comes before any literal `?`, where it could form a scheme,
+    /// host or path rather than a query.
+    pub(crate) fn query_before_question_mark(&self) -> bool {
         for p in &self.parts {
             match p {
-                Part::Lit(s) => out.push_str(s),
+                Part::Lit(s) if s.contains('?') => return false,
+                Part::Query => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the template has any placeholder.
+    pub(crate) fn has_placeholders(&self) -> bool {
+        self.parts.iter().any(|p| !matches!(p, Part::Lit(_)))
+    }
+
+    /// The rendered text and the byte offset where the first non-empty placeholder
+    /// value starts, if any.
+    fn render_marked(&self, req: &RequestFacts, state: &EvalState) -> (String, Option<usize>) {
+        let mut out = String::new();
+        let mut first_sub = None;
+        for p in &self.parts {
+            let start = out.len();
+            match p {
+                Part::Lit(s) => {
+                    out.push_str(s);
+                    continue;
+                }
                 Part::Host => out.push_str(req.host.as_str()),
                 Part::Path => out.push_str(req.path.raw()),
                 Part::Query => out.push_str(req.query.unwrap_or("")),
                 Part::SrcIp => out.push_str(&state.client_ip.to_string()),
                 Part::Method => out.push_str(req.method.as_str()),
             }
+            if first_sub.is_none() && out.len() > start {
+                first_sub = Some(start);
+            }
         }
-        out
+        (out, first_sub)
     }
+}
+
+/// The length of a leading URL scheme and its `:` (`https:` is 6), if `s` starts with one.
+fn scheme_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if !b.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let n = b
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        .count();
+    (b.get(n) == Some(&b':')).then_some(n + 1)
 }

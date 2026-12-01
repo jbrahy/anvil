@@ -43,7 +43,11 @@ pub struct PaymentRequired {
     pub accepts: Vec<PaymentRequirements>,
 }
 
-/// A client's signed payment authorization.
+/// A client's signed payment authorization (the decoded `PAYMENT-SIGNATURE`). Only the
+/// members modeled here are read; any other top-level member is ignored by this type, not
+/// refused, and stays in the parsed JSON forwarded to the facilitator (see
+/// `local::decode_signature`). Only the inner `payload` is held to an exact shape: the
+/// EIP-3009 `signature` and `authorization` (`local::local_check`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentPayload {
