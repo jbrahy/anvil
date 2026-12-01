@@ -186,6 +186,11 @@ impl ClickRedirectHandler {
 }
 
 impl Handler for ClickRedirectHandler {
+    /// Redirects and refusals: no file, nothing of the upstream answer.
+    fn largest_body(&self) -> usize {
+        1 << 10
+    }
+
     fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(self.run(request))
     }

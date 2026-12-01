@@ -1411,3 +1411,66 @@ async fn h2_untaken_proxied_body_closes_busy_connection() {
     let line = text.lines().find(|l| l.contains("/small")).unwrap();
     assert!(line.contains("\"term\":\"timeout\""), "{line}");
 }
+
+/// Regression caught: a stream cut while anvil waits for more of the upstream's body is
+/// neither reset nor ended, and its connection is closed for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_cut_while_upstream_is_quiet_resets_only_the_stream() {
+    let up = upstream(|_| {
+        vec![
+            Step::Write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n".to_vec()),
+            Step::Write([vec![b'x'; 100], b"\r\n".to_vec()].concat()),
+            Step::Sleep(Duration::from_secs(60)),
+        ]
+    })
+    .await;
+    let limits = "[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"3s\"\n";
+    let t = start_h2(up, limits, LOCAL_RULES).await;
+    let c = tls_connect(t.anvil.addr, t.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (sr, conn) = h2::client::Builder::new()
+        .initial_window_size(1)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    let mut conn = tokio::spawn(conn);
+    let req = Request::get("https://a.test/quiet").body(()).unwrap();
+    let (resp, _tx) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    let mut body = tokio::time::timeout(WAIT, resp)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_body();
+    let reset = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(d) = body.data().await {
+            if d.is_err() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(reset, Ok(true), "the stream was not reset");
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut conn => return,
+                () = tokio::time::sleep(Duration::from_millis(200)) => {
+                    let _ = send(&sr, Send::get("/admin")).await;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_err(),
+        "the connection was closed for one reset stream"
+    );
+}

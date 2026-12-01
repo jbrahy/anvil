@@ -51,6 +51,12 @@ pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>
 /// that work ends, even when the call has been given up on.
 pub trait Handler: Send + Sync {
     fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a>;
+
+    /// The largest body this handler answers with: HTTP/2 reserves room for it before the
+    /// call. Never over [`MAX_RESPONSE_BODY`].
+    fn largest_body(&self) -> usize {
+        MAX_RESPONSE_BODY
+    }
 }
 
 /// A read-only view of one request: its own copy, so nothing done with it reaches the

@@ -28,9 +28,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
@@ -48,6 +48,9 @@ const MAX_FRAME_SIZE: u32 = 16_384;
 /// Response data a client must take for the write watchdog to count it as progress, unless
 /// it took all there was.
 const PROGRESS: usize = MAX_FRAME_SIZE as usize;
+/// A stream's data waits its turn on the connection, so it is not cut while the connection
+/// makes progress, until this much went by: no turn takes that long.
+const TURN_BYTES: u64 = 32 << 20;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -81,8 +84,6 @@ struct Ctx {
     /// The connection's group: the snapshot each stream evaluates with.
     group: Arc<ConnGroup>,
     open: Arc<Open>,
-    /// This connection's room for handler answers.
-    room: ConnRoom,
     /// The `conn_cur` keys this connection holds, shared by its streams: closed when the
     /// last stream handler and the connection are gone.
     conn_tables: ConnTables,
@@ -102,11 +103,14 @@ pub(crate) async fn serve<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let open = Arc::new(Open::default());
+    let room = shared.room.connection();
+    let open = Arc::new(Open {
+        room: Some(room.clone()),
+        ..Open::default()
+    });
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
-        room: shared.room.connection(),
         shared,
         listener,
         peer,
@@ -136,6 +140,8 @@ pub(crate) async fn serve<IO>(
             // whole idle period; the timer is per connection, so any cut stream keeps it
             // running (hyper cannot be told to reset one, and busy neighbours keep the idle
             // rule off): GOAWAY, then drop the connection one period later.
+            // Others need the room this connection holds without taking any.
+            () = room.evicted() => return,
             () = open.idle_for(idle) => {
                 if going_away {
                     return;
@@ -161,6 +167,12 @@ struct Open {
     count: AtomicUsize,
     cut: AtomicUsize,
     changed: Notify,
+    /// Response data the client took, for the write watchdogs.
+    taken: AtomicU64,
+    /// When it last took [`PROGRESS`] more bytes, and what it took since.
+    moved: Mutex<(Option<Instant>, usize)>,
+    /// This connection's room for handler answers (`None` only in unit tests).
+    room: Option<Arc<ConnRoom>>,
 }
 
 impl Open {
@@ -168,6 +180,25 @@ impl Open {
         self.count.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
         OpenGuard(self.clone())
+    }
+
+    fn moved(&self) -> std::sync::MutexGuard<'_, (Option<Instant>, usize)> {
+        self.moved.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The client took `n` bytes of response data.
+    fn took(&self, n: usize) {
+        self.taken.fetch_add(n as u64, Ordering::Relaxed);
+        {
+            let mut m = self.moved();
+            m.1 += n;
+            if m.1 >= PROGRESS {
+                *m = (Some(Instant::now()), 0);
+            }
+        }
+        if let Some(room) = &self.room {
+            room.took(n);
+        }
     }
 
     /// A stream was cut by the write watchdog; `uncut` when hyper drops it.
@@ -478,7 +509,9 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         // cancels the handler.
         Outcome::Handler { name } => {
             // Before the handler runs: its whole answer is in memory until it is taken.
-            let Some(mut held) = ctx.room.reserve(limit).await else {
+            let largest = rt.handlers.get(name).map_or(0, |h| h.largest_body());
+            let room = ctx.open.room.as_ref().expect("set by `serve`");
+            let Some(mut held) = ctx.shared.room.reserve(room, largest, limit).await else {
                 log.fail(Term::HandlerLimit);
                 let status = StatusCode::SERVICE_UNAVAILABLE;
                 let parts = error_parts(status, Some(&decision), Some(&facts));
@@ -610,6 +643,7 @@ fn respond(
             log: Some(log),
             cut: false,
             dropped: false,
+            waker: None,
         }),
         flow: Mutex::default(),
         handed: Notify::new(),
@@ -770,6 +804,8 @@ struct Slot {
     cut: bool,
     /// The body was dropped.
     dropped: bool,
+    /// hyper's, while the body waits for its source.
+    waker: Option<Waker>,
 }
 
 /// The data handed to hyper that it or h2 still holds. Its own lock, held for a few
@@ -781,6 +817,30 @@ struct Flow {
     moved: Option<Instant>,
     /// Taken since then.
     taken: usize,
+    /// The connection's `taken` then.
+    conn_taken: u64,
+    /// A piece was given up with data in it.
+    lost: bool,
+}
+
+impl Flow {
+    fn mark(&mut self, open: &Open) {
+        self.moved = Some(Instant::now());
+        self.taken = 0;
+        self.conn_taken = open.taken.load(Ordering::Relaxed);
+    }
+
+    /// When held data that is not taken any further is cut: `limit` after it last moved, or
+    /// after its connection did.
+    fn due(&self, open: &Open, limit: Duration) -> Option<Instant> {
+        let moved = self.moved.filter(|_| self.pieces > 0)?;
+        let passed = open
+            .taken
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.conn_taken);
+        let conn = open.moved().0.filter(|_| passed < TURN_BYTES);
+        Some(conn.map_or(moved, |c| c.max(moved)) + limit)
+    }
 }
 
 impl Watch {
@@ -804,8 +864,7 @@ impl Watch {
             f.pieces += 1;
             let first = f.pieces == 1;
             if first {
-                f.moved = Some(Instant::now());
-                f.taken = 0;
+                f.mark(&self.open);
             }
             first
         };
@@ -841,10 +900,10 @@ impl Buf for Piece {
     fn advance(&mut self, n: usize) {
         self.data.advance(n);
         let mut f = self.watch.flow();
+        self.watch.open.took(n);
         f.taken += n;
         if f.taken >= PROGRESS {
-            f.taken = 0;
-            f.moved = Some(Instant::now());
+            f.mark(&self.watch.open);
         }
     }
 }
@@ -854,8 +913,8 @@ impl Drop for Piece {
         let last = {
             let mut f = self.watch.flow();
             f.pieces -= 1;
-            f.taken = 0;
-            f.moved = Some(Instant::now());
+            f.lost |= !self.data.is_empty();
+            f.mark(&self.watch.open);
             f.pieces == 0
         };
         if last {
@@ -882,30 +941,42 @@ async fn watchdog(watch: Arc<Watch>, limit: Duration) {
                 if s.cut {
                     watch.open.uncut();
                 }
-                let log = s.log.take();
+                let mut log = s.log.take();
+                if let Some(log) = log.as_mut()
+                    && log.term == Term::Ok
+                    && watch.flow().lost
+                {
+                    log.fail(Term::ClientAbort);
+                }
                 drop(s);
                 drop(log);
                 return;
             }
-            let due = {
-                let f = watch.flow();
-                f.moved
-                    .filter(|_| f.pieces > 0 && !s.cut)
-                    .map(|t| t + limit)
+            let due = if s.cut {
+                None
+            } else {
+                watch.flow().due(&watch.open, limit)
             };
             if due.is_some_and(|d| Instant::now() >= d) {
                 s.cut = true;
                 watch.open.cut();
                 let inner = std::mem::replace(&mut s.inner, Inner::Empty);
-                (Some((inner, s.log.take())), None)
+                (Some((inner, s.log.take(), s.waker.take())), None)
             } else {
                 (None, due)
             }
         };
-        if let Some((inner, log)) = cut {
+        if let Some((inner, log, waker)) = cut {
             drop(inner);
-            if let Some(mut log) = log {
+            // An error answer keeps its cause.
+            if let Some(mut log) = log
+                && log.term == Term::Ok
+            {
                 log.fail(Term::Timeout);
+            }
+            // hyper may be waiting for the source, not for window: it must poll to reset.
+            if let Some(waker) = waker {
+                waker.wake();
             }
             continue;
         }
@@ -964,7 +1035,10 @@ impl Body for RespBody {
                         Ok(Err(_)) => Ok((Bytes::new(), None)),
                         Err(e) => Err(e),
                     }),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        s.waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
                 },
             };
             match frame {
@@ -1016,7 +1090,7 @@ impl Drop for RespBody {
     /// dropped early was abandoned by the client (a reset) and is logged now, unless the
     /// watchdog already wrote it.
     fn drop(&mut self) {
-        let (log, inner) = {
+        let (log, inner, tarpit) = {
             let mut s = self.watch.slot();
             s.dropped = true;
             let end = self.done || s.inner.is_end_stream();
@@ -1026,17 +1100,27 @@ impl Drop for RespBody {
             {
                 log.fail(Term::ClientAbort);
             }
+            let lost = self.watch.flow().lost;
+            if let Some(log) = s.log.as_mut()
+                && lost
+                && log.term == Term::Ok
+            {
+                log.fail(Term::ClientAbort);
+            }
+            // The answer is over: what is left is the client's to take, not the tarpit's.
+            let tarpit = s.log.as_mut().and_then(|l| l.tarpit.take());
             let log = if end && !self.watch.over(&s) {
                 None
             } else {
                 s.log.take()
             };
             let inner = std::mem::replace(&mut s.inner, Inner::Empty);
-            (log, inner)
+            (log, inner, tarpit)
         };
         self.watch.handed.notify_one();
         drop(inner);
         drop(log);
+        drop(tarpit);
     }
 }
 
@@ -1238,6 +1322,7 @@ mod tests {
                 log: None,
                 cut: false,
                 dropped,
+                waker: None,
             }),
             flow: Mutex::default(),
             handed: Notify::new(),

@@ -87,6 +87,10 @@ impl Drop for Ended {
 }
 
 impl Handler for Echo {
+    fn largest_body(&self) -> usize {
+        1 << 10
+    }
+
     fn handle<'a>(&'a self, req: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async move {
             let _ended = Ended(self.probe.clone());
@@ -1020,6 +1024,7 @@ async fn start_bodies(limits: &str) -> (Server, tempfile::TempDir) {
     std::fs::create_dir(www.path().join("s")).unwrap();
     std::fs::write(www.path().join("s/big.bin"), pattern(1 << 20)).unwrap();
     std::fs::write(www.path().join("s/small.bin"), pattern(10 << 10)).unwrap();
+    std::fs::write(www.path().join("s/mid.bin"), pattern(100_000)).unwrap();
     let mut opts = Opts::new(Proto::H2);
     opts.max_in_flight = 1024;
     opts.top = format!(
@@ -1103,7 +1108,8 @@ async fn h2_untaken_tail_closes_the_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h2_untaken_handler_bodies_are_bounded_per_connection() {
     let (s, _www) = start_bodies("").await;
-    let (send, _conn) = h2_window(&s, 0).await;
+    // Window 1: hyper lets go of each body, and h2 holds it.
+    let (send, _conn) = h2_window(&s, 1).await;
     let answered = Arc::new(AtomicUsize::new(0));
     let mut tasks = Vec::new();
     for _ in 0..40 {
@@ -1162,4 +1168,127 @@ async fn h2_slow_steady_reader_gets_the_whole_body_in_full_frames() {
     }
     assert!(got == pattern(1 << 20));
     assert!(frames <= 80, "{frames} frames for 64 full ones");
+}
+
+/// Connections that take nothing must not keep others from being answered, whether they sit
+/// still or reset and ask again: under pressure the one holding most is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_untaken_bodies_do_not_starve_other_connections() {
+    let (s, _www) = start_bodies("").await;
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        let (send, task) = h2_window(&s, 1).await;
+        for _ in 0..16 {
+            held.push(h2_get(&send, "/s/big.bin").await.unwrap());
+        }
+        held.last_mut()
+            .unwrap()
+            .extensions_mut()
+            .insert(Arc::new((send, task)));
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    let r = tokio::time::timeout(Duration::from_secs(5), h2_get(&send, "/s/small.bin")).await;
+    assert_eq!(r.expect("answered soon").unwrap().status(), 200);
+}
+
+/// The room is for answers: handlers whose answers are small all run at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_small_handlers_run_together() {
+    let mut opts = Opts::new(Proto::H2);
+    opts.max_in_flight = 1024;
+    let s = start(opts).await;
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    let mut tasks = Vec::new();
+    for _ in 0..60 {
+        let send = send.clone();
+        tasks.push(tokio::spawn(async move { h2_get(&send, "/h/wait").await }));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let started = s.probe.started();
+    tasks.iter().for_each(|t| t.abort());
+    assert_eq!(started, 60);
+}
+
+/// A slow link shared by many streams: each waits its turn longer than `body_timeout`, but
+/// the client takes data all the time, so none is cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2_slow_link_with_many_streams_is_not_cut() {
+    let (s, _www) =
+        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    let link = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, to) = (link.local_addr().unwrap(), s.addr);
+    tokio::spawn(async move {
+        let (client, _) = link.accept().await.unwrap();
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(16 << 10).unwrap();
+        let server = sock.connect(to).await.unwrap();
+        let (mut cr, mut cw) = client.into_split();
+        let (mut sr, mut sw) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut cr, &mut sw).await });
+        let mut buf = vec![0; 10_000];
+        // About 1 MB/s.
+        while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut sr, &mut buf).await {
+            if cw.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_micros(n as u64)).await;
+        }
+    });
+    let c = tls_connect(at, s.ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (send, conn) = h2::client::Builder::new()
+        .initial_window_size(8 << 20)
+        .initial_connection_window_size(64 << 20)
+        .handshake::<_, Bytes>(c.stream)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..90 {
+        let send = send.clone();
+        tasks.spawn(async move {
+            let mut body = h2_get(&send, "/s/mid.bin").await.unwrap().into_body();
+            let mut n = 0;
+            while let Some(d) = body.data().await {
+                n += d.expect("not cut").len();
+            }
+            n
+        });
+    }
+    while let Some(n) = tasks.join_next().await {
+        assert_eq!(n.unwrap(), 100_000);
+    }
+    assert!(!s.log.text().contains("\"term\":\"timeout\""));
+}
+
+/// A reset with data untaken is the client's doing, and there is one line for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_reset_with_untaken_data_is_logged_as_abort() {
+    for window in [0, 1] {
+        let (s, _www) = start_bodies("").await;
+        let (send, _conn) = h2_window(&s, window).await;
+        let req = http::Request::get("https://a.test/s/big.bin")
+            .body(())
+            .unwrap();
+        let (resp, mut tx) = send
+            .clone()
+            .ready()
+            .await
+            .unwrap()
+            .send_request(req, true)
+            .unwrap();
+        let body = resp.await.unwrap();
+        tx.send_reset(h2::Reason::CANCEL);
+        drop(body);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let text = s.log.text();
+        let lines: Vec<_> = text.lines().filter(|l| l.contains("big.bin")).collect();
+        assert_eq!(lines.len(), 1, "window {window}: {lines:?}");
+        assert!(
+            lines[0].contains("\"term\":\"client_abort\""),
+            "window {window}: {lines:?}"
+        );
+    }
 }
