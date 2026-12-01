@@ -162,6 +162,8 @@ struct Opts {
     top: String,
     /// Appended to the config.
     extra: String,
+    /// The listener's send buffer, inherited by its connections.
+    send_buffer: Option<u32>,
 }
 
 impl Opts {
@@ -172,6 +174,7 @@ impl Opts {
             time_limit: Duration::from_secs(5),
             top: String::new(),
             extra: String::new(),
+            send_buffer: None,
         }
     }
 }
@@ -253,7 +256,12 @@ async fn start_files(
         time_limit: opts.time_limit,
     };
     let reload = ReloadHandle::with_handlers(&loaded, policy, None, roots, setup).unwrap();
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if let Some(size) = opts.send_buffer {
+        socket.set_send_buffer_size(size).unwrap();
+    }
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let socket = socket.listen(1024).unwrap();
     let addr = socket.local_addr().unwrap();
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
@@ -1031,6 +1039,9 @@ async fn start_bodies_with(limits: &str, first: &str) -> (Server, tempfile::Temp
     std::fs::write(www.path().join("s/small.bin"), pattern(10 << 10)).unwrap();
     std::fs::write(www.path().join("s/mid.bin"), pattern(100_000)).unwrap();
     let mut opts = Opts::new(Proto::H2);
+    // A fixed size: on loopback Linux grows it to megabytes, which a real slow link never has,
+    // and then writes nothing for seconds until a third of it is free.
+    opts.send_buffer = Some(64 << 10);
     opts.max_in_flight = 1024;
     opts.top = format!(
         "{limits}\n[handlers.static_files.files]\nroot = {:?}\n",
