@@ -1170,26 +1170,51 @@ async fn h2_slow_steady_reader_gets_the_whole_body_in_full_frames() {
     assert!(frames <= 80, "{frames} frames for 64 full ones");
 }
 
-/// Connections that take nothing must not keep others from being answered, whether they sit
-/// still or reset and ask again: under pressure the one holding most is closed.
+/// A client address past its share gets 503 after `body_timeout`, and keeps its connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_untaken_bodies_do_not_starve_other_connections() {
-    let (s, _www) = start_bodies("").await;
+async fn h2_untaken_bodies_are_bounded_per_client() {
+    let (s, _www) = start_bodies("[global.limits]\nbody_timeout = \"3s\"\n").await;
     let mut held = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..2 {
         let (send, task) = h2_window(&s, 1).await;
         for _ in 0..16 {
-            held.push(h2_get(&send, "/s/big.bin").await.unwrap());
+            held.push((h2_get(&send, "/s/big.bin").await.unwrap(), send.clone()));
         }
-        held.last_mut()
-            .unwrap()
-            .extensions_mut()
-            .insert(Arc::new((send, task)));
+        assert!(!task.is_finished());
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     let (send, _conn) = h2_window(&s, 65_535).await;
-    let r = tokio::time::timeout(Duration::from_secs(5), h2_get(&send, "/s/small.bin")).await;
-    assert_eq!(r.expect("answered soon").unwrap().status(), 200);
+    let r = h2_get(&send, "/s/small.bin").await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(h2_get(&send, "/admin").await.unwrap().status(), 403);
+    let text = s.log.text();
+    let line = text.lines().find(|l| l.contains("small.bin")).unwrap();
+    assert!(line.contains("\"term\":\"handler_limit\""), "{line}");
+}
+
+/// A neighbour that keeps taking a little does not shield a stream that takes nothing for
+/// longer than a few `body_timeout`s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_trickling_neighbour_does_not_shield_an_untaken_body() {
+    let (s, _www) =
+        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    let (send, mut conn) = h2_window(&s, 16_384).await;
+    let stuck = h2_get(&send, "/s/big.bin").await.unwrap();
+    let busy = tokio::spawn(async move {
+        loop {
+            let Ok(r) = h2_get(&send, "/s/big.bin").await else {
+                return;
+            };
+            let mut body = r.into_body();
+            while let Some(Ok(d)) = body.data().await {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = body.flow_control().release_capacity(d.len());
+            }
+        }
+    });
+    let closed = tokio::time::timeout(Duration::from_secs(12), &mut conn).await;
+    busy.abort();
+    drop(stuck);
+    assert!(closed.is_ok(), "shielded by its neighbour");
 }
 
 /// The room is for answers: handlers whose answers are small all run at once.

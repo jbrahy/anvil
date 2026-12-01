@@ -28,7 +28,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -49,8 +49,8 @@ const MAX_FRAME_SIZE: u32 = 16_384;
 /// it took all there was.
 const PROGRESS: usize = MAX_FRAME_SIZE as usize;
 /// A stream's data waits its turn on the connection, so it is not cut while the connection
-/// makes progress, until this much went by: no turn takes that long.
-const TURN_BYTES: u64 = 32 << 20;
+/// makes progress, for at most this many times the limit.
+const TURN_LIMITS: u32 = 4;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -84,6 +84,8 @@ struct Ctx {
     /// The connection's group: the snapshot each stream evaluates with.
     group: Arc<ConnGroup>,
     open: Arc<Open>,
+    /// This connection's room for handler answers.
+    room: ConnRoom,
     /// The `conn_cur` keys this connection holds, shared by its streams: closed when the
     /// last stream handler and the connection are gone.
     conn_tables: ConnTables,
@@ -103,14 +105,11 @@ pub(crate) async fn serve<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let room = shared.room.connection();
-    let open = Arc::new(Open {
-        room: Some(room.clone()),
-        ..Open::default()
-    });
+    let open = Arc::new(Open::default());
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
+        room: shared.room.connection(peer),
         shared,
         listener,
         peer,
@@ -140,8 +139,6 @@ pub(crate) async fn serve<IO>(
             // whole idle period; the timer is per connection, so any cut stream keeps it
             // running (hyper cannot be told to reset one, and busy neighbours keep the idle
             // rule off): GOAWAY, then drop the connection one period later.
-            // Others need the room this connection holds without taking any.
-            () = room.evicted() => return,
             () = open.idle_for(idle) => {
                 if going_away {
                     return;
@@ -167,12 +164,8 @@ struct Open {
     count: AtomicUsize,
     cut: AtomicUsize,
     changed: Notify,
-    /// Response data the client took, for the write watchdogs.
-    taken: AtomicU64,
     /// When it last took [`PROGRESS`] more bytes, and what it took since.
     moved: Mutex<(Option<Instant>, usize)>,
-    /// This connection's room for handler answers (`None` only in unit tests).
-    room: Option<Arc<ConnRoom>>,
 }
 
 impl Open {
@@ -188,16 +181,10 @@ impl Open {
 
     /// The client took `n` bytes of response data.
     fn took(&self, n: usize) {
-        self.taken.fetch_add(n as u64, Ordering::Relaxed);
-        {
-            let mut m = self.moved();
-            m.1 += n;
-            if m.1 >= PROGRESS {
-                *m = (Some(Instant::now()), 0);
-            }
-        }
-        if let Some(room) = &self.room {
-            room.took(n);
+        let mut m = self.moved();
+        m.1 += n;
+        if m.1 >= PROGRESS {
+            *m = (Some(Instant::now()), 0);
         }
     }
 
@@ -465,6 +452,19 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         }
         _ => {}
     }
+    // Room for a handler's answer, which is whole in memory until it is taken. Before the
+    // payment gate: no verified payment waits for it.
+    let mut held = None;
+    if let Outcome::Handler { name } = &decision.outcome {
+        let largest = rt.handlers.get(name).map_or(0, |h| h.largest_body());
+        held = ctx.room.reserve(largest, limit).await;
+        if held.is_none() {
+            log.fail(Term::HandlerLimit);
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            let parts = error_parts(status, Some(&decision), Some(&facts));
+            return Ok(local(parts, &method, log, limit));
+        }
+    }
     // The payment gate, before anything is sent upstream.
     let paid = match payment::gate(&rt, &decision, &facts, "https", &valid.host_header).await {
         Gate::Free => None,
@@ -508,15 +508,6 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         // A reset stream or a closed connection makes hyper drop this future, which
         // cancels the handler.
         Outcome::Handler { name } => {
-            // Before the handler runs: its whole answer is in memory until it is taken.
-            let largest = rt.handlers.get(name).map_or(0, |h| h.largest_body());
-            let room = ctx.open.room.as_ref().expect("set by `serve`");
-            let Some(mut held) = ctx.shared.room.reserve(room, largest, limit).await else {
-                log.fail(Term::HandlerLimit);
-                let status = StatusCode::SERVICE_UNAVAILABLE;
-                let parts = error_parts(status, Some(&decision), Some(&facts));
-                return Ok(local(parts, &method, log, limit));
-            };
             match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
@@ -526,8 +517,10 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                         p = settled;
                     }
                     log.outcome = p.outcome;
-                    held.shrink(p.body.len());
-                    Ok(local_held(p, &method, log, limit, Some(held)))
+                    if let Some(held) = &mut held {
+                        held.shrink(p.body.len());
+                    }
+                    Ok(local_held(p, &method, log, limit, held))
                 }
                 Err((status, term)) => {
                     log.fail(term);
@@ -817,29 +810,22 @@ struct Flow {
     moved: Option<Instant>,
     /// Taken since then.
     taken: usize,
-    /// The connection's `taken` then.
-    conn_taken: u64,
     /// A piece was given up with data in it.
     lost: bool,
 }
 
 impl Flow {
-    fn mark(&mut self, open: &Open) {
+    fn mark(&mut self) {
         self.moved = Some(Instant::now());
         self.taken = 0;
-        self.conn_taken = open.taken.load(Ordering::Relaxed);
     }
 
     /// When held data that is not taken any further is cut: `limit` after it last moved, or
-    /// after its connection did.
+    /// after its connection did, up to [`TURN_LIMITS`].
     fn due(&self, open: &Open, limit: Duration) -> Option<Instant> {
         let moved = self.moved.filter(|_| self.pieces > 0)?;
-        let passed = open
-            .taken
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.conn_taken);
-        let conn = open.moved().0.filter(|_| passed < TURN_BYTES);
-        Some(conn.map_or(moved, |c| c.max(moved)) + limit)
+        let last = open.moved().0.map_or(moved, |conn| conn.max(moved));
+        Some((last + limit).min(moved + limit * TURN_LIMITS))
     }
 }
 
@@ -864,7 +850,7 @@ impl Watch {
             f.pieces += 1;
             let first = f.pieces == 1;
             if first {
-                f.mark(&self.open);
+                f.mark();
             }
             first
         };
@@ -903,7 +889,7 @@ impl Buf for Piece {
         self.watch.open.took(n);
         f.taken += n;
         if f.taken >= PROGRESS {
-            f.mark(&self.watch.open);
+            f.mark();
         }
     }
 }
@@ -914,7 +900,7 @@ impl Drop for Piece {
             let mut f = self.watch.flow();
             f.pieces -= 1;
             f.lost |= !self.data.is_empty();
-            f.mark(&self.watch.open);
+            f.mark();
             f.pieces == 0
         };
         if last {
@@ -1389,6 +1375,8 @@ mod tests {
             let w = watch(false);
             let mut held = overdue(&w);
             held.advance(taken);
+            // Alone: not its connection's progress.
+            *w.open.moved() = (None, 0);
             let task = tokio::spawn(watchdog(w.clone(), Duration::from_secs(1)));
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(w.open.cut.load(Ordering::SeqCst), cut, "{taken} taken");

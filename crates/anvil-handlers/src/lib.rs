@@ -53,7 +53,7 @@ pub trait Handler: Send + Sync {
     fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a>;
 
     /// The largest body this handler answers with: HTTP/2 reserves room for it before the
-    /// call. Never over [`MAX_RESPONSE_BODY`].
+    /// call, and an answer over it is refused.
     fn largest_body(&self) -> usize {
         MAX_RESPONSE_BODY
     }
@@ -260,11 +260,13 @@ impl Runner {
             .try_acquire_owned()
             .map_err(|_| Failure::Busy)?;
         request.slot = Slot(Some(Arc::new(permit)));
+        let largest = handler.largest_body();
         let mut task = Task(tokio::spawn(async move { handler.handle(&request).await }));
         match tokio::time::timeout(self.limit, &mut task.0).await {
             Err(_) => Err(Failure::Timeout),
             // Only a panic: nothing else aborts the task while it is awaited.
             Ok(Err(_)) => Err(Failure::Panic),
+            Ok(Ok(response)) if response.body().len() > largest => Err(Failure::BadResponse),
             Ok(Ok(response)) => checked(response),
         }
     }

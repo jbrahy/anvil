@@ -1,153 +1,108 @@
-//! How much handler response data HTTP/2 connections may hold. A handler's answer is whole
-//! in memory until the client takes it, and one connection carries many streams, so room
-//! for the handler's largest answer is reserved before it runs and cut down to the answer's
-//! size after. A connection over its share waits for its own streams. When the process
-//! total is short, the connection holding the most without taking any is closed.
+//! How much handler response data HTTP/2 clients may hold. A handler's answer is whole in
+//! memory until the client takes it, and one connection carries many streams, so room for
+//! the handler's largest answer is reserved before it runs and cut down to the answer's
+//! size after. A connection over its share waits for its own streams. A client address over
+//! its share, or any client once the total is gone, waits up to a limit and is refused.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Handler response bytes one connection may hold.
 const PER_CONNECTION: usize = 16 << 20;
+/// Handler response bytes all connections of one client address may hold.
+const PER_CLIENT: usize = 32 << 20;
 /// Handler response bytes all HTTP/2 connections together may hold.
 const TOTAL: usize = 256 << 20;
-/// A connection that took less than [`TAKING`] bytes in this time may be closed for room.
-const STALE: Duration = Duration::from_secs(1);
-const TAKING: usize = 16 << 10;
-/// How often a stream waiting for the process total asks for another to be closed.
-const RETRY: Duration = Duration::from_millis(100);
 
 /// The process-wide room.
 pub(crate) struct Room {
     total: Arc<Semaphore>,
-    conns: Mutex<Vec<Weak<ConnRoom>>>,
+    /// The shares of the clients with a connection.
+    clients: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 
 impl Default for Room {
     fn default() -> Self {
         Room {
             total: Arc::new(Semaphore::new(TOTAL)),
-            conns: Mutex::default(),
+            clients: Mutex::default(),
         }
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+/// The address a client's share is kept for: an IPv6 host has a whole /64.
+fn client(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+        }
+        v4 => v4,
+    }
 }
 
 impl Room {
-    /// A new connection's share.
-    pub fn connection(&self) -> Arc<ConnRoom> {
-        let conn = Arc::new(ConnRoom {
-            own: Arc::new(Semaphore::new(PER_CONNECTION)),
-            held: AtomicUsize::new(0),
-            taking: Mutex::new((Instant::now(), 0)),
-            evicted: Notify::new(),
+    /// The room of a new connection from `peer`.
+    pub fn connection(&self, peer: IpAddr) -> ConnRoom {
+        let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        // Amortized: the gone are swept when the map would grow.
+        if clients.len() == clients.capacity() {
+            clients.retain(|_, c| c.strong_count() > 0);
+        }
+        let slot = clients.entry(client(peer)).or_default();
+        let client = slot.upgrade().unwrap_or_else(|| {
+            let new = Arc::new(Semaphore::new(PER_CLIENT));
+            *slot = Arc::downgrade(&new);
+            new
         });
-        let mut conns = lock(&self.conns);
-        // Amortized: the dead are swept when the list would grow.
-        if conns.len() == conns.capacity() {
-            conns.retain(|c| c.strong_count() > 0);
-        }
-        conns.push(Arc::downgrade(&conn));
-        conn
-    }
-
-    /// Room for an answer of up to `len` bytes on `conn`. Waits for that connection's own
-    /// answers to be taken; `None` once the process total has been short for `limit`.
-    pub async fn reserve(&self, conn: &Arc<ConnRoom>, len: usize, limit: Duration) -> Option<Held> {
-        let n = u32::try_from(len.min(PER_CONNECTION)).expect("a share fits");
-        let own = conn.own.clone().acquire_many_owned(n).await.ok()?;
-        let wait = self.total.clone().acquire_many_owned(n);
-        tokio::pin!(wait);
-        let until = Instant::now() + limit;
-        let total = loop {
-            tokio::select! {
-                biased;
-                got = &mut wait => break got.ok()?,
-                () = tokio::time::sleep_until(until) => return None,
-                () = tokio::time::sleep(RETRY) => self.evict(),
-            }
-        };
-        if conn.held.fetch_add(len, Ordering::SeqCst) == 0 {
-            *lock(&conn.taking) = (Instant::now(), 0);
-        }
-        Some(Held {
-            own,
-            total,
-            conn: conn.clone(),
-            len,
-        })
-    }
-
-    /// Closes the connection that holds the most, of those taking nothing.
-    fn evict(&self) {
-        let conns: Vec<_> = lock(&self.conns).iter().filter_map(Weak::upgrade).collect();
-        let stale = conns
-            .iter()
-            .filter(|c| c.held() > 0 && lock(&c.taking).0.elapsed() >= STALE);
-        if let Some(most) = stale.max_by_key(|c| c.held()) {
-            most.evicted.notify_one();
+        ConnRoom {
+            own: Arc::new(Semaphore::new(PER_CONNECTION)),
+            client,
+            total: self.total.clone(),
         }
     }
 }
 
-/// One connection's share.
+/// One connection's share, its client's and the total.
 pub(crate) struct ConnRoom {
     own: Arc<Semaphore>,
-    held: AtomicUsize,
-    /// When the client last took [`TAKING`] bytes, or began to hold any, and what it took
-    /// since.
-    taking: Mutex<(Instant, usize)>,
-    evicted: Notify,
+    client: Arc<Semaphore>,
+    total: Arc<Semaphore>,
 }
 
 impl ConnRoom {
-    fn held(&self) -> usize {
-        self.held.load(Ordering::SeqCst)
-    }
-
-    /// The client took `n` bytes of response data.
-    pub fn took(&self, n: usize) {
-        let mut t = lock(&self.taking);
-        t.1 += n;
-        if t.1 >= TAKING {
-            *t = (Instant::now(), 0);
-        }
-    }
-
-    /// Returns once the connection is to be closed for the room it holds.
-    pub async fn evicted(&self) {
-        self.evicted.notified().await;
+    /// Room for an answer of up to `len` bytes (at most `MAX_RESPONSE_BODY`). Waits for this
+    /// connection's own answers to be taken; `None` once the client's share or the total has
+    /// been short for `limit`. Narrowest first, so a client waiting for its own share holds
+    /// none of what others wait for.
+    pub async fn reserve(&self, len: usize, limit: Duration) -> Option<Held> {
+        let len = len.min(anvil_handlers::MAX_RESPONSE_BODY);
+        let n = u32::try_from(len).expect("1 MiB fits");
+        let own = self.own.clone().acquire_many_owned(n).await.ok()?;
+        let rest = async {
+            let client = self.client.clone().acquire_many_owned(n).await.ok()?;
+            let total = self.total.clone().acquire_many_owned(n).await.ok()?;
+            Some([own, client, total])
+        };
+        let permits = tokio::time::timeout(limit, rest).await.ok()??;
+        Some(Held { permits })
     }
 }
 
 /// Reserved room, given back when dropped.
 pub(crate) struct Held {
-    own: OwnedSemaphorePermit,
-    total: OwnedSemaphorePermit,
-    conn: Arc<ConnRoom>,
-    len: usize,
+    permits: [OwnedSemaphorePermit; 3],
 }
 
 impl Held {
     /// Gives back what an answer of `len` bytes does not need.
     pub fn shrink(&mut self, len: usize) {
-        let extra = self.len.saturating_sub(len);
-        drop(self.own.split(extra));
-        drop(self.total.split(extra));
-        self.conn.held.fetch_sub(extra, Ordering::SeqCst);
-        self.len -= extra;
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.conn.held.fetch_sub(self.len, Ordering::SeqCst);
+        for p in &mut self.permits {
+            drop(p.split(p.num_permits().saturating_sub(len)));
+        }
     }
 }
 
@@ -155,90 +110,82 @@ impl Drop for Held {
 mod tests {
     use super::*;
 
-    const SOON: Duration = Duration::from_millis(250);
+    const SOON: Duration = Duration::from_millis(50);
     const MIB: usize = 1 << 20;
 
-    async fn fill(room: &Room) -> (Vec<Arc<ConnRoom>>, Vec<Held>) {
-        let conns: Vec<_> = (0..TOTAL / PER_CONNECTION)
-            .map(|_| room.connection())
-            .collect();
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// Takes all the room `peer` may have.
+    async fn fill(room: &Room, peer: IpAddr) -> Vec<Held> {
         let mut held = Vec::new();
-        for c in &conns {
+        for _ in 0..PER_CLIENT / PER_CONNECTION {
+            let conn = room.connection(peer);
             for _ in 0..PER_CONNECTION / MIB {
-                held.push(room.reserve(c, MIB, SOON).await.expect("within both"));
+                held.push(conn.reserve(MIB, SOON).await.expect("within its share"));
             }
         }
-        (conns, held)
+        held
     }
 
-    /// Regression caught: connections together hold more than the process total, a refused
-    /// answer keeps its connection's share, or a connection that takes data is closed.
+    /// Regression caught: one client takes the room of others, by opening connections or by
+    /// using more of its /64; or a refusal keeps the connection's share.
     #[tokio::test]
-    async fn total_is_shared_and_refuses_when_full() {
-        let room = Room::default();
-        let (conns, mut held) = fill(&room).await;
-        let late = room.connection();
-        assert!(room.reserve(&late, MIB, SOON).await.is_none());
-        assert_eq!(late.own.available_permits(), PER_CONNECTION);
-        assert_eq!(late.held(), 0);
-        for c in &conns {
-            assert!(
-                tokio::time::timeout(Duration::ZERO, c.evicted())
-                    .await
-                    .is_err()
-            );
+    async fn a_client_exhausts_only_its_own_share() {
+        for (peer, same, other) in [
+            ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"),
+            ("2001:db8::1", "2001:db8::ffff:1", "2001:db8:0:1::1"),
+        ] {
+            let room = Room::default();
+            let held = fill(&room, ip(peer)).await;
+            let late = room.connection(ip(same));
+            assert!(late.reserve(1, SOON).await.is_none(), "{same}");
+            assert_eq!(late.own.available_permits(), PER_CONNECTION);
+            let others = room.connection(ip(other));
+            assert!(others.reserve(MIB, SOON).await.is_some(), "{other}");
+            drop(held);
+            assert!(late.reserve(1, SOON).await.is_some());
         }
+    }
+
+    /// Regression caught: clients together hold more than the process total.
+    #[tokio::test]
+    async fn total_is_shared() {
+        let room = Room::default();
+        let mut held = Vec::new();
+        for i in 0..TOTAL / PER_CLIENT {
+            held.extend(fill(&room, ip(&format!("192.0.2.{i}"))).await);
+        }
+        let late = room.connection(ip("198.51.100.1"));
+        assert!(late.reserve(1, SOON).await.is_none());
+        assert_eq!(late.client.available_permits(), PER_CLIENT);
         held.pop();
-        assert!(room.reserve(&late, MIB, SOON).await.is_some());
-    }
-
-    /// Regression caught: under pressure nothing is closed, or one that takes data is, or a
-    /// trickle counts as taking.
-    #[tokio::test]
-    async fn the_stale_connection_holding_most_is_closed() {
-        let room = Room::default();
-        let (conns, mut held) = fill(&room).await;
-        held[0].shrink(MIB / 2);
-        let late = room.connection();
-        // Fills the half given back, so the total is short again.
-        let _rest = room.reserve(&late, MIB / 2, SOON).await.unwrap();
-        tokio::time::sleep(STALE).await;
-        conns[2].took(TAKING - 1);
-        for c in conns
-            .iter()
-            .filter(|c| !Arc::ptr_eq(c, &conns[0]) && !Arc::ptr_eq(c, &conns[2]))
-        {
-            c.took(TAKING);
-        }
-        late.took(TAKING);
-        assert!(room.reserve(&late, MIB, SOON).await.is_none());
-        assert!(
-            tokio::time::timeout(Duration::ZERO, conns[2].evicted())
-                .await
-                .is_ok()
-        );
-        for c in conns.iter().filter(|c| !Arc::ptr_eq(c, &conns[2])) {
-            assert!(
-                tokio::time::timeout(Duration::ZERO, c.evicted())
-                    .await
-                    .is_err()
-            );
-        }
+        assert!(late.reserve(MIB, SOON).await.is_some());
     }
 
     /// Regression caught: a small answer keeps room for the largest one, an empty one keeps
-    /// any, or a connection's count drifts.
+    /// any, or a handler declaring too much breaks the count.
     #[tokio::test]
     async fn shrink_gives_back_the_rest() {
         let room = Room::default();
-        let conn = room.connection();
-        let mut held = room.reserve(&conn, MIB, SOON).await.unwrap();
+        let conn = room.connection(ip("192.0.2.1"));
+        let mut held = conn.reserve(usize::MAX, SOON).await.unwrap();
         held.shrink(10);
         assert_eq!(conn.own.available_permits(), PER_CONNECTION - 10);
+        assert_eq!(conn.client.available_permits(), PER_CLIENT - 10);
         assert_eq!(room.total.available_permits(), TOTAL - 10);
-        assert_eq!(conn.held(), 10);
-        drop(held);
+        held.shrink(0);
         assert_eq!(room.total.available_permits(), TOTAL);
-        assert_eq!(conn.held(), 0);
+    }
+
+    /// Regression caught: clients that came and went stay in the map.
+    #[test]
+    fn gone_clients_are_forgotten() {
+        let room = Room::default();
+        for i in 0..100_000u32 {
+            room.connection(IpAddr::V4(i.into()));
+        }
+        assert!(room.clients.lock().unwrap().len() < 100);
     }
 }

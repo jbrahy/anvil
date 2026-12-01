@@ -248,3 +248,37 @@ async fn until(done: impl Fn() -> bool) {
     .await
     .expect("within 2s");
 }
+
+struct Declares(usize);
+
+impl Handler for Declares {
+    fn handle<'a>(&'a self, _: &'a HandlerRequest) -> HandlerFuture<'a> {
+        Box::pin(async { http::Response::new(Bytes::from(vec![0; 11])) })
+    }
+
+    fn largest_body(&self) -> usize {
+        self.0
+    }
+}
+
+/// Regression caught: room is reserved for what a handler declares, and it answers more.
+#[tokio::test]
+async fn an_answer_over_the_declared_size_is_refused() {
+    let runner = anvil_handlers::Runner::new(1, std::time::Duration::from_secs(5));
+    let request = || {
+        HandlerRequest::new(
+            http::Method::GET,
+            "/".to_owned(),
+            http::HeaderMap::new(),
+            "127.0.0.1".parse().unwrap(),
+        )
+    };
+    let fits = runner
+        .run(std::sync::Arc::new(Declares(11)), request())
+        .await;
+    assert!(fits.is_ok());
+    let over = runner
+        .run(std::sync::Arc::new(Declares(10)), request())
+        .await;
+    assert!(matches!(over, Err(Failure::BadResponse)));
+}
