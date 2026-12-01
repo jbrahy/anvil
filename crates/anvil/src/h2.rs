@@ -109,7 +109,7 @@ pub(crate) async fn serve<IO>(
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
-        room: shared.room.connection(peer),
+        room: ConnRoom::default(),
         shared,
         listener,
         peer,
@@ -457,7 +457,11 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     let mut held = None;
     if let Outcome::Handler { name } = &decision.outcome {
         let largest = rt.handlers.get(name).map_or(0, |h| h.largest_body());
-        held = ctx.room.reserve(largest, limit).await;
+        held = ctx
+            .shared
+            .room
+            .reserve(&ctx.room, decision.client_ip, largest, limit)
+            .await;
         if held.is_none() {
             log.fail(Term::HandlerLimit);
             let status = StatusCode::SERVICE_UNAVAILABLE;

@@ -506,7 +506,7 @@ Configure process-wide limits under `[global.limits]`. A reload refuses changes;
 |---|---|---|
 | `header_timeout` | `5s` | Time to receive a complete request head; also bounds the client TLS handshake. |
 | `idle_timeout` | `15s` | Idle keep-alive timeout. |
-| `body_timeout` | `30s` | Maximum gap while reading a client body; also bounds HTTP/2 responses a client stops taking (neither the stream nor its connection moved 16 KiB or a whole frame in that time, or the stream did not in four times that). HTTP/2 handler answers not yet taken are limited to 16 MiB per connection (more streams wait), 32 MiB per client address (IPv6: per /64) and 256 MiB in all; a stream that gets no room from the last two in this time is answered 503 `handler_limit`. |
+| `body_timeout` | `30s` | Maximum gap while reading a client body; also bounds HTTP/2 responses a client stops taking (neither the stream nor its connection moved 16 KiB or a whole frame in that time, or the stream did not in four times that). HTTP/2 handler answers not yet taken are limited to 16 MiB per connection (more streams wait), 32 MiB per client and 256 MiB in all (a client is the effective client IP, for IPv6 its /64: behind a CDN or balancer set `set_real_ip`, or all its users share one 32 MiB; eight or more addresses can use up the total, which refuses file answers but never proxied ones or `click_redirect`); a stream that gets no room from the last two in this time is answered 503 `handler_limit`. |
 | `body_min_rate` | `1024` | Minimum average client-body rate in bytes/second; `0` disables this check. |
 | `body_rate_grace` | `10s` | Grace period before minimum body rate is enforced. |
 | `max_body` | `10485760` | Maximum request-body bytes; excess declared or streamed bodies receive 413. |

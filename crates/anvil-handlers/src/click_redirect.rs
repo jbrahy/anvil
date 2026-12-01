@@ -185,10 +185,13 @@ impl ClickRedirectHandler {
     }
 }
 
+/// Every answer is a status and headers.
+const LARGEST_BODY: usize = 0;
+
 impl Handler for ClickRedirectHandler {
     /// Redirects and refusals: no file, nothing of the upstream answer.
     fn largest_body(&self) -> usize {
-        1 << 10
+        LARGEST_BODY
     }
 
     fn handle<'a>(&'a self, request: &'a HandlerRequest) -> HandlerFuture<'a> {
@@ -526,5 +529,13 @@ mod tests {
         assert!(!c.is_blocked(&Url::parse("http://x.notads.example.test../").unwrap()));
         assert_eq!(host_key("bad.test.."), "bad.test");
         assert_eq!(host_key("bad.test"), "bad.test");
+    }
+
+    /// Regression caught: click links wait for, and are refused, room that file downloads
+    /// hold. No answer has a body, so none is reserved.
+    #[test]
+    fn answers_reserve_no_room() {
+        assert!(status(StatusCode::FOUND).body().is_empty());
+        assert_eq!(LARGEST_BODY, 0);
     }
 }

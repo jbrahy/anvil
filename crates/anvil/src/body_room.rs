@@ -20,7 +20,7 @@ const TOTAL: usize = 256 << 20;
 /// The process-wide room.
 pub(crate) struct Room {
     total: Arc<Semaphore>,
-    /// The shares of the clients with a connection.
+    /// The shares of the clients that hold or wait for room.
     clients: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 
@@ -34,8 +34,8 @@ impl Default for Room {
 }
 
 /// The address a client's share is kept for: an IPv6 host has a whole /64.
-fn client(peer: IpAddr) -> IpAddr {
-    match peer.to_canonical() {
+fn share(client: IpAddr) -> IpAddr {
+    match client.to_canonical() {
         IpAddr::V6(a) => {
             let s = a.segments();
             Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
@@ -45,62 +45,77 @@ fn client(peer: IpAddr) -> IpAddr {
 }
 
 impl Room {
-    /// The room of a new connection from `peer`.
-    pub fn connection(&self, peer: IpAddr) -> ConnRoom {
+    fn client(&self, client: IpAddr) -> Arc<Semaphore> {
+        let client = share(client);
         let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = clients.get(&client).and_then(Weak::upgrade) {
+            return live;
+        }
         // Amortized: the gone are swept when the map would grow.
         if clients.len() == clients.capacity() {
             clients.retain(|_, c| c.strong_count() > 0);
         }
-        let slot = clients.entry(client(peer)).or_default();
-        let client = slot.upgrade().unwrap_or_else(|| {
-            let new = Arc::new(Semaphore::new(PER_CLIENT));
-            *slot = Arc::downgrade(&new);
-            new
-        });
-        ConnRoom {
-            own: Arc::new(Semaphore::new(PER_CONNECTION)),
-            client,
-            total: self.total.clone(),
+        let new = Arc::new(Semaphore::new(PER_CLIENT));
+        clients.insert(client, Arc::downgrade(&new));
+        new
+    }
+
+    /// Room on `conn` for an answer of up to `len` bytes (at most `MAX_RESPONSE_BODY`) to
+    /// `client`, the request's resolved client IP. Waits for the connection's own answers to
+    /// be taken; `None` once the client's share or the total has been short for `limit`. An
+    /// answer without a body needs no room and never waits. Narrowest first, so a client
+    /// waiting for its own share holds none of what others wait for.
+    pub async fn reserve(
+        &self,
+        conn: &ConnRoom,
+        client: IpAddr,
+        len: usize,
+        limit: Duration,
+    ) -> Option<Held> {
+        let len = len.min(anvil_handlers::MAX_RESPONSE_BODY);
+        if len == 0 {
+            return Some(Held {
+                permits: None,
+                _client: None,
+            });
         }
+        let n = u32::try_from(len).expect("1 MiB fits");
+        let own = conn.0.clone().acquire_many_owned(n).await.ok()?;
+        let client = self.client(client);
+        let rest = async {
+            let mine = client.clone().acquire_many_owned(n).await.ok()?;
+            let total = self.total.clone().acquire_many_owned(n).await.ok()?;
+            Some([own, mine, total])
+        };
+        let permits = tokio::time::timeout(limit, rest).await.ok()??;
+        Some(Held {
+            permits: Some(permits),
+            _client: Some(client),
+        })
     }
 }
 
-/// One connection's share, its client's and the total.
-pub(crate) struct ConnRoom {
-    own: Arc<Semaphore>,
-    client: Arc<Semaphore>,
-    total: Arc<Semaphore>,
-}
+/// One connection's share.
+pub(crate) struct ConnRoom(Arc<Semaphore>);
 
-impl ConnRoom {
-    /// Room for an answer of up to `len` bytes (at most `MAX_RESPONSE_BODY`). Waits for this
-    /// connection's own answers to be taken; `None` once the client's share or the total has
-    /// been short for `limit`. Narrowest first, so a client waiting for its own share holds
-    /// none of what others wait for.
-    pub async fn reserve(&self, len: usize, limit: Duration) -> Option<Held> {
-        let len = len.min(anvil_handlers::MAX_RESPONSE_BODY);
-        let n = u32::try_from(len).expect("1 MiB fits");
-        let own = self.own.clone().acquire_many_owned(n).await.ok()?;
-        let rest = async {
-            let client = self.client.clone().acquire_many_owned(n).await.ok()?;
-            let total = self.total.clone().acquire_many_owned(n).await.ok()?;
-            Some([own, client, total])
-        };
-        let permits = tokio::time::timeout(limit, rest).await.ok()??;
-        Some(Held { permits })
+impl Default for ConnRoom {
+    fn default() -> Self {
+        ConnRoom(Arc::new(Semaphore::new(PER_CONNECTION)))
     }
 }
 
 /// Reserved room, given back when dropped.
 pub(crate) struct Held {
-    permits: [OwnedSemaphorePermit; 3],
+    /// `None` for an answer without a body.
+    permits: Option<[OwnedSemaphorePermit; 3]>,
+    /// Keeps the client's share known while any of it is held.
+    _client: Option<Arc<Semaphore>>,
 }
 
 impl Held {
     /// Gives back what an answer of `len` bytes does not need.
     pub fn shrink(&mut self, len: usize) {
-        for p in &mut self.permits {
+        for p in self.permits.iter_mut().flatten() {
             drop(p.split(p.num_permits().saturating_sub(len)));
         }
     }
@@ -117,39 +132,50 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// Takes all the room `peer` may have.
-    async fn fill(room: &Room, peer: IpAddr) -> Vec<Held> {
+    /// Takes all the room `client` may have.
+    async fn fill(room: &Room, client: IpAddr) -> Vec<Held> {
         let mut held = Vec::new();
         for _ in 0..PER_CLIENT / PER_CONNECTION {
-            let conn = room.connection(peer);
+            let conn = ConnRoom::default();
             for _ in 0..PER_CONNECTION / MIB {
-                held.push(conn.reserve(MIB, SOON).await.expect("within its share"));
+                held.push(
+                    room.reserve(&conn, client, MIB, SOON)
+                        .await
+                        .expect("its share"),
+                );
             }
         }
         held
     }
 
     /// Regression caught: one client takes the room of others, by opening connections or by
-    /// using more of its /64; or a refusal keeps the connection's share.
+    /// using more of its /64; a refusal keeps the connection's share; or a connection many
+    /// clients share is refused for one of them.
     #[tokio::test]
     async fn a_client_exhausts_only_its_own_share() {
-        for (peer, same, other) in [
+        for (client, same, other) in [
             ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"),
             ("2001:db8::1", "2001:db8::ffff:1", "2001:db8:0:1::1"),
         ] {
             let room = Room::default();
-            let held = fill(&room, ip(peer)).await;
-            let late = room.connection(ip(same));
-            assert!(late.reserve(1, SOON).await.is_none(), "{same}");
-            assert_eq!(late.own.available_permits(), PER_CONNECTION);
-            let others = room.connection(ip(other));
-            assert!(others.reserve(MIB, SOON).await.is_some(), "{other}");
+            let held = fill(&room, ip(client)).await;
+            let conn = ConnRoom::default();
+            assert!(
+                room.reserve(&conn, ip(same), 1, SOON).await.is_none(),
+                "{same}"
+            );
+            assert_eq!(conn.0.available_permits(), PER_CONNECTION);
+            assert!(
+                room.reserve(&conn, ip(other), MIB, SOON).await.is_some(),
+                "{other}"
+            );
             drop(held);
-            assert!(late.reserve(1, SOON).await.is_some());
+            assert!(room.reserve(&conn, ip(same), 1, SOON).await.is_some());
         }
     }
 
-    /// Regression caught: clients together hold more than the process total.
+    /// Regression caught: clients together hold more than the process total, or an answer
+    /// without a body waits for room it does not need.
     #[tokio::test]
     async fn total_is_shared() {
         let room = Room::default();
@@ -157,11 +183,23 @@ mod tests {
         for i in 0..TOTAL / PER_CLIENT {
             held.extend(fill(&room, ip(&format!("192.0.2.{i}"))).await);
         }
-        let late = room.connection(ip("198.51.100.1"));
-        assert!(late.reserve(1, SOON).await.is_none());
-        assert_eq!(late.client.available_permits(), PER_CLIENT);
+        let conn = ConnRoom::default();
+        assert!(
+            room.reserve(&conn, ip("198.51.100.1"), 1, SOON)
+                .await
+                .is_none()
+        );
+        assert!(
+            room.reserve(&conn, ip("192.0.2.1"), 0, SOON)
+                .await
+                .is_some()
+        );
         held.pop();
-        assert!(late.reserve(MIB, SOON).await.is_some());
+        assert!(
+            room.reserve(&conn, ip("198.51.100.1"), MIB, SOON)
+                .await
+                .is_some()
+        );
     }
 
     /// Regression caught: a small answer keeps room for the largest one, an empty one keeps
@@ -169,11 +207,12 @@ mod tests {
     #[tokio::test]
     async fn shrink_gives_back_the_rest() {
         let room = Room::default();
-        let conn = room.connection(ip("192.0.2.1"));
-        let mut held = conn.reserve(usize::MAX, SOON).await.unwrap();
+        let conn = ConnRoom::default();
+        let client = ip("192.0.2.1");
+        let mut held = room.reserve(&conn, client, usize::MAX, SOON).await.unwrap();
         held.shrink(10);
-        assert_eq!(conn.own.available_permits(), PER_CONNECTION - 10);
-        assert_eq!(conn.client.available_permits(), PER_CLIENT - 10);
+        assert_eq!(conn.0.available_permits(), PER_CONNECTION - 10);
+        assert_eq!(room.client(client).available_permits(), PER_CLIENT - 10);
         assert_eq!(room.total.available_permits(), TOTAL - 10);
         held.shrink(0);
         assert_eq!(room.total.available_permits(), TOTAL);
@@ -184,7 +223,7 @@ mod tests {
     fn gone_clients_are_forgotten() {
         let room = Room::default();
         for i in 0..100_000u32 {
-            room.connection(IpAddr::V4(i.into()));
+            room.client(IpAddr::V4(i.into()));
         }
         assert!(room.clients.lock().unwrap().len() < 100);
     }

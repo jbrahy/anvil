@@ -88,7 +88,7 @@ impl Drop for Ended {
 
 impl Handler for Echo {
     fn largest_body(&self) -> usize {
-        1 << 10
+        32
     }
 
     fn handle<'a>(&'a self, req: &'a HandlerRequest) -> HandlerFuture<'a> {
@@ -1020,6 +1020,11 @@ async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() 
 /// A server over a `static_files` root holding `/s/big.bin` (1 MiB) and `/s/small.bin`
 /// (10 KiB). `/admin` is a bodyless 403, so it completes whatever the window.
 async fn start_bodies(limits: &str) -> (Server, tempfile::TempDir) {
+    start_bodies_with(limits, "").await
+}
+
+/// `start_bodies` with `first` rules before its own.
+async fn start_bodies_with(limits: &str, first: &str) -> (Server, tempfile::TempDir) {
     let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     std::fs::create_dir(www.path().join("s")).unwrap();
     std::fs::write(www.path().join("s/big.bin"), pattern(1 << 20)).unwrap();
@@ -1031,10 +1036,13 @@ async fn start_bodies(limits: &str) -> (Server, tempfile::TempDir) {
         "{limits}\n[handlers.static_files.files]\nroot = {:?}\n",
         www.path().display().to_string()
     );
-    opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/admin\" } }\nthen = [{ deny = 403 }]\n\
-                  [[listeners.rules]]\nmatch = { path = { prefix = \"/s/\" } }\nthen = [{ handler = \"files\" }]\n"
-        .into();
-    (start(opts).await, www)
+    opts.extra = first.to_owned()
+        + "[[listeners.rules]]\nmatch = { path = { prefix = \"/admin\" } }\nthen = [{ deny = 403 }]\n\
+                  [[listeners.rules]]\nmatch = { path = { prefix = \"/s/\" } }\nthen = [{ handler = \"files\" }]\n";
+    (
+        start_files(opts, None, &[("local.list", "127.0.0.0/8\n")]).await,
+        www,
+    )
 }
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -1316,4 +1324,41 @@ async fn h2_reset_with_untaken_data_is_logged_as_abort() {
             "window {window}: {lines:?}"
         );
     }
+}
+
+/// Behind a trusted proxy the share belongs to the client it names, not to the proxy: one
+/// client that takes nothing does not get the proxy's others refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_room_is_kept_for_the_resolved_client() {
+    let limits = "[global.limits]\nbody_timeout = \"3s\"\n\
+                  [trusted_proxies.local]\nheader = \"x-real-ip\"\nlist = \"local\"\n\
+                  [lists.local]\nfile = \"local.list\"\nkind = \"cidr\"\n";
+    let (s, _www) = start_bodies_with(
+        limits,
+        "[[listeners.rules]]\nthen = [{ set_real_ip = \"local\" }]\n",
+    )
+    .await;
+    let get = |send: H2Send, ip: &'static str, path: &'static str| async move {
+        let req = http::Request::get(format!("https://a.test{path}"))
+            .header("x-real-ip", ip)
+            .body(())
+            .unwrap();
+        let (resp, _) = send.ready().await.unwrap().send_request(req, true).unwrap();
+        resp.await.unwrap()
+    };
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (send, _task) = h2_window(&s, 1).await;
+        for _ in 0..16 {
+            held.push((
+                get(send.clone(), "192.0.2.1", "/s/big.bin").await,
+                send.clone(),
+            ));
+        }
+    }
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    let other = get(send.clone(), "192.0.2.2", "/s/small.bin").await;
+    assert_eq!(other.status(), 200);
+    let same = get(send, "192.0.2.1", "/s/small.bin").await;
+    assert_eq!(same.status(), 503);
 }
