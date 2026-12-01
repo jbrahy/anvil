@@ -127,9 +127,17 @@ fn resolve_lenient(path: &Path) -> Option<PathBuf> {
 /// error listing the `conf.d` files is returned, never dropped: without that list the
 /// linked members cannot be guarded.
 fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
-    let base = config_path.parent().unwrap_or_else(|| Path::new(""));
+    let base = crate::confd::config_dir(config_path);
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut add = |what: String, dir: Option<&Path>| {
+        // The parent of a bare filename is the empty path: the working directory.
+        let dir = dir.map(|d| {
+            if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            }
+        });
         if let Some(p) = dir.and_then(resolve_lenient) {
             out.push((what, p));
         }

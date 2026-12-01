@@ -1173,3 +1173,64 @@ fn validate_refuses_duplicate_main_listeners_with_a_conf_d_member() {
         .code(1)
         .stderr(predicates::str::contains("used more than once"));
 }
+
+/// `anvil validate anvil.toml`, run from the config's own directory, with `config` in it.
+fn validate_bare(config: &str, files: &[&str]) -> assert_cmd::assert::Assert {
+    // Not hidden (a default temp name starts with `.`, which is refused for another reason).
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::write(dir.path().join("anvil.toml"), config).unwrap();
+    for f in files {
+        std::fs::create_dir_all(dir.path().join(f)).unwrap();
+    }
+    Command::cargo_bin("anvil")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["validate", "anvil.toml"])
+        .assert()
+}
+
+const BARE_LISTENER: &str = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n";
+
+/// Regression: with a bare config filename its parent is the empty path, which did not
+/// resolve, so the config directory was not guarded.
+#[test]
+fn bare_config_filename_still_guards_the_config_directory() {
+    for root in [".", "www"] {
+        validate_bare(
+            &format!("[handlers.static_files.w]\nroot = {root:?}\n{BARE_LISTENER}"),
+            &["www"],
+        )
+        .failure()
+        .stderr(predicates::str::contains("the config file's directory"));
+    }
+}
+
+/// The same for a credentials file named without a directory. The store is elsewhere, so
+/// only the credentials file's own directory is asserted.
+#[test]
+fn bare_credentials_filename_still_guards_its_directory() {
+    let acme = "[acme]\nemail = \"a@example.test\"\nstore = \"/nonexistent/anvil-store\"\n\
+                [acme.dns.x]\nprovider = \"cloudflare\"\ncredentials_file = \"cf.cred\"\n";
+    validate_bare(
+        &format!("{acme}[handlers.static_files.w]\nroot = \"www\"\n{BARE_LISTENER}"),
+        &["www"],
+    )
+    .failure()
+    .stderr(predicates::str::contains(
+        "the directory of [acme.dns.x] credentials_file",
+    ));
+}
+
+/// The control: a bare filename with a root elsewhere is accepted.
+#[test]
+fn bare_config_filename_accepts_a_root_elsewhere() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    validate_bare(
+        &format!(
+            "[handlers.static_files.w]\nroot = {:?}\n{BARE_LISTENER}",
+            www.path().display().to_string()
+        ),
+        &[],
+    )
+    .success();
+}

@@ -103,7 +103,7 @@ pub fn confd_dir(config_path: &Path) -> Option<PathBuf> {
 }
 
 /// The config file's directory, `.` for a bare file name.
-fn config_dir(config_path: &Path) -> &Path {
+pub(crate) fn config_dir(config_path: &Path) -> &Path {
     match config_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
