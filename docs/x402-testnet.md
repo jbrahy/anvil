@@ -76,7 +76,7 @@ It is a test, not a deployment.
 
 - Delete `/tmp/payer.key` and `examples/x402-testnet/cdp.key`, or keep them outside the repo.
 - Record the date, the commit, both stages' results and the settle transaction hashes in the
-  follow-ups doc, and tick "test run against a real facilitator".
+  issue that tracks the real-facilitator test run.
 
 If CDP does not support Base Sepolia, the only way to test stage 2 is on Base mainnet with real USDC.
 Do that with `price = "0.01"` and a payer wallet holding a dollar or two, and only after stage 1 passes.

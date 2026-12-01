@@ -33,7 +33,7 @@ All of these, before choosing a date:
 - [ ] Every shadow-run mismatch is fixed or accepted in writing, and every `SECURITY:` entry
       in `unsupported.txt` is resolved.
 - [ ] You have read the
-      [follow-ups](superpowers/plans/2026-11-23-anvil-1a-followups.md), every
+      [open issues](https://github.com/jbrahy/anvil/issues), every
       "BLOCKER" and "Decide before an edge trial" item included. Among them:
   - Two Linux bugs from review, **open** as of this writing:
     `anvil-acme` `store::live_load_never_sees_a_mismatched_pair` (a live certificate store

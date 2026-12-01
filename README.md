@@ -665,7 +665,7 @@ An `x402` action requires a valid `[x402]` section. A later deny cancels its pay
 payment: x402 0.25 USD
 ```
 
-> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. The flow, statuses and the new `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). It has been tested only against a fake facilitator; run it against a real facilitator on a test network before any real use. The approved exchange design is in [`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](docs/superpowers/specs/2026-11-24-anvil-x402-design.md).
+> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. The flow, statuses and the new `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). It has been tested only against a fake facilitator; run it against a real facilitator on a test network before any real use.
 
 ## Development and verification
 
@@ -721,4 +721,4 @@ The design documents describe a broader roadmap. The following are **not impleme
 - Binary upgrade of an Anvil run by systemd; see [`docs/running.md`](docs/running.md#systemd).
 - HTTP/3, raw TCP proxying, and PROXY protocol support.
 
-The long-term design and phased roadmap live in [`docs/superpowers/specs/2026-11-23-anvil-design.md`](docs/superpowers/specs/2026-11-23-anvil-design.md). Operational details and additional runnable examples are in [`docs/running.md`](docs/running.md).
+Open work is tracked in [GitHub issues](https://github.com/jbrahy/anvil/issues). Operational details and additional runnable examples are in [`docs/running.md`](docs/running.md).

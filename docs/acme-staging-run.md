@@ -244,7 +244,7 @@ records for the test names, and the credentials files you made for the run.
 
 ## What to record
 
-For the follow-ups doc, write down what differed from the expectations above:
+Write down, and file as an issue, what differed from the expectations above:
 
 - the CA's problem types and any `Retry-After` it sent (a failed line's `next_attempt`);
 - how long each wildcard took from start to `issued`, and which nameservers lagged;

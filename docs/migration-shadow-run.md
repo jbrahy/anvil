@@ -18,7 +18,7 @@ Details of every anvil setting are in [`running.md`](running.md). `shop.example.
 - A shadow run is **not free of effects**. Every replayed request reaches your real backends
   twice (once through each proxy), and the shadow anvil runs its own health checks.
 - Open items that matter before anvil faces real traffic are in the
-  [follow-ups](superpowers/plans/2026-11-23-anvil-1a-followups.md), including two Linux bugs
+  [open issues](https://github.com/jbrahy/anvil/issues), including two Linux bugs
   that are open as of this writing (see [cutover](migration-cutover.md#preconditions)).
 - Work in a new directory that only you can read, outside the HAProxy and certbot
   directories. Every command below runs from it:

@@ -737,7 +737,7 @@ within the minute is not recorded and runs again on the next tick.
 A first manual run against the staging CA, one name per challenge type and one wildcard per
 provider, is in [`acme-staging-run.md`](acme-staging-run.md). Until it has been done, treat issuance
 as tested only against Pebble and a fake DNS server on loopback. On-demand TLS, External Account
-Binding and API-key auth for OCI are not built (see the follow-ups doc).
+Binding and API-key auth for OCI are not built (see [open issues](https://github.com/jbrahy/anvil/issues)).
 
 ## Importing from HAProxy
 
@@ -1864,8 +1864,7 @@ Anvil counts requests per client in named, fixed-size in-memory tables and lets 
 A rule with `track` counts a request; a rule with a `rate` matcher compares a count with a threshold; the
 terminal action (`deny` or `tarpit`) does the limiting. A runnable loopback config with every shape below is
 [`examples/rate-limits/anvil.toml`](../examples/rate-limits/anvil.toml) (validate it; do not run it against
-real traffic as is). The design is in
-[`docs/superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md`](superpowers/specs/2026-11-26-anvil-3a-rate-limits-design.md).
+real traffic as is).
 Counts live in one process: they are not shared between nodes (that is phase 5). The admin command
 `show-stick` shows each table's counts, never a key (see [Commands](#commands)); no command clears a table,
 by design.
@@ -2523,8 +2522,7 @@ Idle keep-alive connections that close without a request are not logged.
 ## x402 payment gate
 
 Anvil can answer a detected bot with `402 Payment Required` and serve it only after an
-[x402](https://www.x402.org) payment, checked with a facilitator. The design is in
-[`docs/superpowers/specs/2026-11-24-anvil-x402-design.md`](superpowers/specs/2026-11-24-anvil-x402-design.md).
+[x402](https://www.x402.org) payment, checked with a facilitator.
 Before any real use, run the one manual check against a real facilitator on a test network:
 [`docs/x402-testnet.md`](x402-testnet.md).
 Nothing is charged unless a rule says so, and no test or demo here contacts a real facilitator.
