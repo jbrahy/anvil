@@ -108,7 +108,7 @@ fn limits_default_values() {
     assert_eq!(l.max_body, 10_485_760);
     assert_eq!(l.max_header_bytes, 16_384);
     assert_eq!(l.max_headers, 100);
-    assert_eq!(l.max_connections, 8000);
+    assert_eq!(l.max_connections, None);
     assert_eq!(l.max_connections_per_ip, None);
 }
 

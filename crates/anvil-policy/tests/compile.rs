@@ -782,6 +782,21 @@ fn limits_upper_bounds_rejected() {
 }
 
 #[test]
+fn per_ip_cap_above_256_is_fine_when_max_connections_is_unset() {
+    let src = |limits: &str| {
+        format!(
+            "[global.limits]\n{limits}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        )
+    };
+    let ok = compile(&src("max_connections_per_ip = 300"), &[]).unwrap();
+    assert_eq!(ok.max_connections_per_peer(), 300);
+    one(
+        &src("max_connections = 200\nmax_connections_per_ip = 300"),
+        "max_connections_per_ip must not exceed max_connections",
+    );
+}
+
+#[test]
 fn per_ip_cap_defaults_to_256_but_never_above_max_connections() {
     let cap = |limits: &str| {
         let src = format!(

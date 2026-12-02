@@ -93,7 +93,7 @@ pub(crate) fn start_serving(
         body_rate_grace: limits.body_rate_grace.0,
     };
     let gate = Gate {
-        permits: Arc::new(Semaphore::new(limits.max_connections)),
+        permits: limits.max_connections.map(|n| Arc::new(Semaphore::new(n))),
         per_ip: (
             reload.runtime().load().policy.max_connections_per_peer(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -527,7 +527,8 @@ type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 #[derive(Clone)]
 struct Gate {
-    permits: Arc<Semaphore>,
+    /// The `max_connections` ceiling; `None` when unset, and then no permit is taken.
+    permits: Option<Arc<Semaphore>>,
     per_ip: (usize, IpCounts),
 }
 
@@ -611,8 +612,12 @@ async fn accept_loop(
         };
         // Over max_connections: close at once, no response. The permit is taken only now,
         // so idle listeners hold none.
-        let Ok(permit) = gate.permits.clone().try_acquire_owned() else {
-            continue;
+        let permit = match &gate.permits {
+            Some(permits) => match permits.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => continue,
+            },
+            None => None,
         };
         // Over the per-IP limit: close without a response.
         let exempt = shared.runtime.load().policy.is_trusted_peer(peer.ip());
