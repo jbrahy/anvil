@@ -635,6 +635,44 @@ fn reload_map_swaps_only_that_file() {
     assert!(lines.iter().all(|l| l["outcome"] == "ok"));
 }
 
+/// Regression that fails it: `reload-map` widens a `[trusted_proxies]` list to the whole
+/// Internet without the warning `validate`, startup and `reload` give for it.
+#[test]
+fn reload_map_warns_on_a_broad_trusted_list() {
+    let rig = Rig::new(
+        "",
+        &format!(
+            "[lists.proxies]\nfile = \"proxies.lst\"\nkind = \"cidr\"\n\
+             [trusted_proxies.edge]\nlist = \"proxies\"\nheader = \"X-Real\"\n{LISTENER}"
+        ),
+    );
+    let list = rig.dir.path().join("proxies.lst");
+    std::fs::write(&list, "192.0.2.0/24\n").unwrap();
+    let (_anvil, _) = rig.start();
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "reload-map", "list": "proxies" }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["diagnostics"], json!([]), "{r}");
+    std::fs::write(&list, "0.0.0.0/0\n").unwrap();
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "reload-map", "list": "proxies" }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["entries"], 1, "{r}");
+    assert_eq!(
+        r["diagnostics"],
+        json!([
+            "warning: trusted_proxies list \"proxies\" contains 0.0.0.0/0: every address in it \
+             may set its own client address, and is exempt from max_connections_per_ip and \
+             max_requests_per_client"
+        ]),
+        "{r}"
+    );
+}
+
 /// Regression that fails it: a `reload-map` whose file does not load or compile swaps in
 /// part of it (or an empty map), or says nothing about why.
 #[test]

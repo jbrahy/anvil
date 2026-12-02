@@ -211,6 +211,7 @@ fn cfg(
             timeout: Some(Duration(Std::from_secs(5))),
             tls,
             max_connections: None,
+            max_requests_per_client: None,
         },
     );
     m

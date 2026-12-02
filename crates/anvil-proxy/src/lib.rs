@@ -1,6 +1,7 @@
 //! HTTP/1.1 upstream client (cleartext or TLS) and header rewriting, shared by the
 //! HTTP/1 and (later) HTTP/2 front ends. It does not depend on `anvil-h1`.
 
+mod client_share;
 mod connector;
 mod dns;
 mod headers;
@@ -9,6 +10,7 @@ mod outbound;
 pub mod tunnel;
 mod upstream;
 
+pub use client_share::{ClientSlot, client_share};
 pub use connector::Stream;
 pub use dns::{Lookup, Resolve, SystemResolver};
 pub use headers::{

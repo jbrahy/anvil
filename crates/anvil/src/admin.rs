@@ -508,7 +508,9 @@ async fn reload_map(context: &Context, request: &AdminRequest) -> AdminResponse 
     let response = match target {
         None => AdminResponse::failure("reload-map takes one field, map or list, naming one"),
         Some((kind, name)) => match context.handle.reload_map(kind, name.to_owned()).await {
-            Ok(entries) => AdminResponse::success(&serde_json::json!({ "entries": entries })),
+            Ok((entries, diagnostics)) => AdminResponse::success(
+                &serde_json::json!({ "entries": entries, "diagnostics": diagnostics }),
+            ),
             Err(MapError::Unknown) if kind == DataKind::Map => {
                 AdminResponse::failure("unknown map")
             }

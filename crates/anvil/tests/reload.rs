@@ -694,3 +694,72 @@ async fn a_reload_that_serves_the_config_directory_is_refused() {
     );
     assert_eq!(s.body().await, "one");
 }
+
+/// Regression caught: a reload starts the per-client counts from zero (so a client
+/// holding requests gets a fresh share), or keeps the old share, or cuts requests in
+/// flight when the share is lowered. The share starts at 3 so the refusal below needs
+/// both the new share and the kept counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_share_change_applies_on_reload_and_keeps_counts() {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let up = upstream(move |req| {
+        if req.request_line().starts_with("GET /hold ") {
+            let mut s = vec![Step::Until(gate.clone())];
+            s.extend(ok("held"));
+            s
+        } else {
+            ok("now")
+        }
+    })
+    .await;
+    let cfg = |share: u32| {
+        proxied(up.addr, "30s", "x").replace(
+            "timeout = \"30s\"",
+            &format!("timeout = \"30s\"\nmax_connections = 8\nmax_requests_per_client = {share}"),
+        )
+    };
+    let s = Srv::start(&cfg(3), false).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = Reader::new(tokio::net::TcpStream::connect(s.addr).await.unwrap());
+        c.stream
+            .write_all(b"GET /hold HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .unwrap();
+        held.push(c);
+    }
+    let deadline = std::time::Instant::now() + WAIT;
+    while up.seen().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held requests never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    s.reload(&cfg(2)).await.unwrap();
+    assert_eq!(
+        s.get("/").await.status,
+        503,
+        "the lowered share did not apply"
+    );
+    open.send(true).unwrap();
+    for c in &mut held {
+        let r = read_response(c, false)
+            .await
+            .expect("the held request was cut");
+        assert_eq!((r.status, r.body.as_slice()), (200, b"held".as_slice()));
+    }
+    // Back under the share: served again.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        match s.get("/").await.status {
+            200 => break,
+            status => assert_eq!(status, 503),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the share never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

@@ -941,6 +941,52 @@ fn upstream_max_connections_range_rejected() {
     assert!(compile(ok, &[]).is_ok());
 }
 
+fn up_src(extra: &str) -> String {
+    format!(
+        "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\n{extra}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+    )
+}
+
+fn share_of(extra: &str) -> usize {
+    let cfg = parse_str(&up_src(extra), Path::new("t.toml")).unwrap();
+    anvil_policy::upstream_client_share(&cfg.upstreams["up"])
+}
+
+#[test]
+fn upstream_client_share_default_is_an_eighth_of_max_connections() {
+    assert_eq!(share_of(""), 128);
+    assert_eq!(share_of("max_connections = 4"), 1);
+    assert_eq!(share_of("max_connections = 800"), 100);
+}
+
+#[test]
+fn upstream_client_share_explicit_value_is_returned_as_written() {
+    assert_eq!(share_of("max_requests_per_client = 7"), 7);
+    assert_eq!(
+        share_of("max_connections = 64\nmax_requests_per_client = 64"),
+        64
+    );
+}
+
+#[test]
+fn upstream_max_requests_per_client_range_rejected() {
+    let msg = "max_requests_per_client must be from 1 to max_connections";
+    one(&up_src("max_requests_per_client = 0"), msg);
+    one(&up_src("max_requests_per_client = 1025"), msg);
+    one(
+        &up_src("max_connections = 10\nmax_requests_per_client = 11"),
+        msg,
+    );
+    assert!(compile(&up_src("max_requests_per_client = 1024"), &[]).is_ok());
+    assert!(
+        compile(
+            &up_src("max_connections = 10\nmax_requests_per_client = 10"),
+            &[]
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn ca_file_with_verify_false_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -1656,4 +1702,71 @@ fn a_path_value_with_an_encoded_semicolon_is_refused() {
             .contains("bad path \"/a%3Bb\": path contains an encoded semicolon")),
         "{errs:?}"
     );
+}
+
+/// A trusted list with a network shorter than /8 (IPv4) or /16 (IPv6) lets a very wide
+/// range set its own client address and skip the per-client caps, so each such network
+/// draws one warning naming the list and the prefix. /8, /16 and longer draw none.
+#[test]
+fn trusted_proxy_warnings_name_a_list_with_a_very_broad_network() {
+    let src = r#"
+[lists.wide]
+file = "wide.txt"
+kind = "cidr"
+[lists.narrow]
+file = "narrow.txt"
+kind = "cidr"
+[trusted_proxies.a]
+list = "wide"
+header = "X-Real"
+[trusted_proxies.b]
+list = "wide"
+header = "X-Other"
+[trusted_proxies.c]
+list = "narrow"
+header = "X-Real"
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+"#;
+    let p = compile(
+        src,
+        &[
+            (
+                "wide",
+                &["0.0.0.0/0", "10.0.0.0/7", "2001:db8::/15", "192.0.2.0/24"],
+            ),
+            (
+                "narrow",
+                &[
+                    "10.0.0.0/8",
+                    "2001:db8::/16",
+                    "192.0.2.0/24",
+                    "2001:db8::/32",
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let tail = ": every address in it may set its own client address, and is exempt from \
+                max_connections_per_ip and max_requests_per_client";
+    assert_eq!(
+        p.trusted_proxy_warnings(),
+        [
+            format!("trusted_proxies list \"wide\" contains 0.0.0.0/0{tail}"),
+            format!("trusted_proxies list \"wide\" contains 10.0.0.0/7{tail}"),
+            format!("trusted_proxies list \"wide\" contains 2001:db8::/15{tail}"),
+        ]
+    );
+}
+
+#[test]
+fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
+    let p = compile(
+        "[lists.wide]\nfile = \"wide.txt\"\nkind = \"cidr\"\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"0.0.0.0:80\"]\n",
+        &[("wide", &["0.0.0.0/0"])],
+    )
+    .unwrap();
+    assert!(p.trusted_proxy_warnings().is_empty());
 }

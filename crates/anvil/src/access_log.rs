@@ -341,6 +341,9 @@ pub(crate) enum Term {
     ClientAbort,
     UpstreamConnect,
     UpstreamLimit,
+    /// The client already holds its share of the upstream's requests
+    /// (`max_requests_per_client`): 503, nothing dialed.
+    UpstreamClientLimit,
     UpstreamTimeout,
     UpstreamAbort,
     NoServer,

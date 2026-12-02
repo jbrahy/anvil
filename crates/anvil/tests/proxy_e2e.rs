@@ -403,7 +403,9 @@ async fn upstream_cap_logs_upstream_limit() {
         s
     })
     .await;
-    let cfg = config(up.addr, "5s", "", "")
+    // Loopback is a trusted proxy, so the per-client share does not refuse first.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(up.addr, "5s", &trusted_loopback(&dir), "")
         .replace("timeout = \"5s\"", "timeout = \"5s\"\nmax_connections = 1");
     let anvil = start(&cfg).await;
     let mut a = anvil.connect().await;
@@ -1352,4 +1354,482 @@ default_site = "app"
     assert_eq!(line["outcome"], "error");
     assert_eq!(line["term"], "no_server");
     assert_eq!(line["status"], 503);
+}
+
+// One client's share of an upstream (`max_requests_per_client`).
+
+/// The client addresses the share tests name in `X-Real`.
+const A: &str = "198.51.100.1";
+const B: &str = "198.51.100.2";
+
+/// What holds the share upstream's answers back: each opens one kind of stalled request.
+struct Gates {
+    /// `/hold`: a small 200 once open.
+    hold: tokio::sync::watch::Sender<bool>,
+    /// `/big`: a 200 with an 8 MiB body once open.
+    big: tokio::sync::watch::Sender<bool>,
+    /// `/ws1`: a 101, then the upstream closes the tunnel once open.
+    ws: tokio::sync::watch::Sender<bool>,
+    /// `/ws2`: a 101 that the upstream keeps open while this lives.
+    _ws2: tokio::sync::watch::Sender<bool>,
+}
+
+const BIG: usize = 8 << 20;
+
+/// An upstream whose `/hold`, `/big` and `/ws*` requests stall on `Gates`; anything else
+/// is answered at once.
+async fn share_upstream() -> (Upstream, Gates) {
+    let (hold, hold_rx) = tokio::sync::watch::channel(false);
+    let (big, big_rx) = tokio::sync::watch::channel(false);
+    let (ws, ws_rx) = tokio::sync::watch::channel(false);
+    let (ws2, ws2_rx) = tokio::sync::watch::channel(false);
+    let switch = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\n\r\n";
+    let up = upstream(move |req| {
+        let line = req.request_line();
+        if line.starts_with("GET /hold ") {
+            let mut s = vec![Step::Until(hold_rx.clone())];
+            s.extend(ok("held"));
+            s
+        } else if line.starts_with("GET /big ") {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BIG}\r\n\r\n");
+            vec![
+                Step::Until(big_rx.clone()),
+                Step::Write(head.into_bytes()),
+                Step::Write(vec![b'x'; BIG]),
+            ]
+        } else if line.starts_with("GET /ws1 ") {
+            vec![
+                Step::Write(switch.to_vec()),
+                Step::Until(ws_rx.clone()),
+                Step::Close,
+            ]
+        } else if line.starts_with("GET /ws2 ") {
+            vec![Step::Write(switch.to_vec()), Step::Until(ws2_rx.clone())]
+        } else {
+            ok("hello")
+        }
+    })
+    .await;
+    (
+        up,
+        Gates {
+            hold,
+            big,
+            ws,
+            _ws2: ws2,
+        },
+    )
+}
+
+/// `[lists]`, `[trusted_proxies]` and the rule that make `X-Real` name the client when
+/// the peer is loopback, and upstream `app` with 8 connections and a share of 2.
+fn share_config(up: std::net::SocketAddr, dir: &tempfile::TempDir) -> String {
+    let global = trusted_loopback(dir);
+    let rule = "[[listeners.rules]]\nmatch = { src_ip = \"@proxies\" }\n\
+                then = [{ set_real_ip = \"proxies\" }]\n";
+    config(up, "30s", &global, rule).replace(
+        "timeout = \"30s\"",
+        "timeout = \"30s\"\nmax_connections = 8\nmax_requests_per_client = 2",
+    )
+}
+
+/// A GET of `path` from `client` (no `X-Real` when `client` is empty).
+fn get_as(path: &str, client: &str) -> String {
+    let real = if client.is_empty() {
+        String::new()
+    } else {
+        format!("X-Real: {client}\r\n")
+    };
+    format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n{real}\r\n")
+}
+
+/// Sends `req` on a new connection and leaves the answer unread.
+async fn send_held(anvil: &Anvil, req: &str) -> Reader {
+    let mut c = anvil.connect().await;
+    c.stream.write_all(req.as_bytes()).await.unwrap();
+    c
+}
+
+/// Waits (at most `WAIT`) until the upstream has seen `n` requests.
+async fn wait_seen(up: &Upstream, n: usize) {
+    let deadline = Instant::now() + WAIT;
+    while up.seen().len() < n {
+        assert!(
+            Instant::now() < deadline,
+            "the upstream saw {} requests, not {n}",
+            up.seen().len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The first access log line with `term`, waiting at most `WAIT` for it.
+async fn line_with_term(anvil: &Anvil, term: &str) -> serde_json::Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found = anvil
+            .log
+            .text()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|l| l["term"] == term);
+        if let Some(l) = found {
+            return l;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no `{term}` line: {}",
+            anvil.log.text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Sends `req` until it is answered 200, refused (503) meanwhile, for at most `WAIT`.
+async fn served_within_wait(anvil: &Anvil, req: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = anvil.roundtrip(req).await.status;
+        if status == 200 {
+            return;
+        }
+        assert_eq!(status, 503);
+        assert!(Instant::now() < deadline, "the share never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Regression caught: one client's slow requests take every connection of an upstream and
+/// everyone else gets 502. Proved by removing the slot from `send_upstream`: the third
+/// request is sent upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h1_client_over_its_upstream_share_is_refused() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    let mut a1 = send_held(&anvil, &get_as("/hold", A)).await;
+    let mut a2 = send_held(&anvil, &get_as("/hold", A)).await;
+    wait_seen(&up, 2).await;
+    let refused = anvil.roundtrip(&get_as("/hold", A)).await;
+    assert_eq!(refused.status, 503);
+    assert!(refused.header("retry-after").is_none(), "{}", refused.head);
+    let line = line_with_term(&anvil, "upstream_client_limit").await;
+    assert_eq!(line["status"], 503);
+    assert_eq!(line["outcome"], "error");
+    assert_eq!(line["client_ip"], A);
+    assert_eq!(anvil.roundtrip(&get_as("/", B)).await.status, 200);
+    assert_eq!(up.seen().len(), 3, "the refused request was sent upstream");
+    gates.hold.send(true).unwrap();
+    for c in [&mut a1, &mut a2] {
+        let r = read_response(c, false).await.unwrap();
+        assert_eq!((r.status, r.body.as_slice()), (200, b"held".as_slice()));
+    }
+}
+
+/// An HTTPS listener with h2 in front of `cfg`'s upstream; the client config to reach it.
+async fn start_h2_share(cfg: &str, dir: &tempfile::TempDir) -> (Anvil, Ca) {
+    let ca = Ca::new();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let cfg = format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
+        certs.display(),
+        cfg.replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+    );
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let tls = server_tls(&certs, Some("a"));
+    (start_with_tls(&cfg, access, log, Some(tls)).await, ca)
+}
+
+/// Sends an h2 GET of `path` from `client`; the response future.
+async fn h2_send(
+    send: &h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+    client: &str,
+) -> h2::client::ResponseFuture {
+    let req = http::Request::get(format!("https://a.test{path}"))
+        .header("x-real", client)
+        .body(())
+        .unwrap();
+    let mut send = send.clone().ready().await.unwrap();
+    send.send_request(req, true).unwrap().0
+}
+
+/// Status and body of an h2 response.
+async fn h2_read(resp: h2::client::ResponseFuture) -> (u16, Vec<u8>) {
+    let resp = tokio::time::timeout(WAIT, resp).await.unwrap().unwrap();
+    let (parts, mut body) = resp.into_parts();
+    let mut data = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.unwrap() {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    (parts.status.as_u16(), data)
+}
+
+/// Regression caught: the share counts connections rather than requests, so one HTTP/2
+/// connection with many streams holds the whole upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_streams_count_against_the_upstream_share() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (anvil, ca) = start_h2_share(&share_config(up.addr, &dir), &dir).await;
+    let c = tls_connect(anvil.addr, ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+    tokio::spawn(conn);
+    let s1 = h2_send(&send, "/hold", A).await;
+    let s2 = h2_send(&send, "/hold", A).await;
+    wait_seen(&up, 2).await;
+    let (status, _) = h2_read(h2_send(&send, "/hold", A).await).await;
+    assert_eq!(status, 503);
+    let line = line_with_term(&anvil, "upstream_client_limit").await;
+    assert_eq!(line["status"], 503);
+    assert_eq!(
+        h2_read(h2_send(&send, "/", B).await).await,
+        (200, b"hello".to_vec())
+    );
+    assert_eq!(up.seen().len(), 3, "the refused stream was sent upstream");
+    gates.hold.send(true).unwrap();
+    assert_eq!(h2_read(s1).await, (200, b"held".to_vec()));
+    assert_eq!(h2_read(s2).await, (200, b"held".to_vec()));
+}
+
+/// Holds one `/hold` from `A`: sends it, and while the share refuses it (a slot is still
+/// on its way back) sends it again, for at most `WAIT`. The connection is left unread.
+async fn hold_one(anvil: &Anvil, up: &Upstream) -> Reader {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let seen = up.seen().len();
+        let mut c = send_held(anvil, &get_as("/hold", A)).await;
+        let held = tokio::select! {
+            _ = wait_seen(up, seen + 1) => true,
+            head = c.read_head() => {
+                let head = head.expect("anvil closed the connection");
+                assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+                false
+            }
+        };
+        if held {
+            return c;
+        }
+        assert!(Instant::now() < deadline, "the share never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Proves both of `A`'s slots are back: two held requests are accepted at once and a
+/// third is refused. `/hold` must have no request waiting on it; it is closed for the
+/// check, then opened and the two answers read.
+async fn both_slots_back(anvil: &Anvil, up: &Upstream, hold: &tokio::sync::watch::Sender<bool>) {
+    hold.send_replace(false);
+    let mut h1 = hold_one(anvil, up).await;
+    let mut h2 = hold_one(anvil, up).await;
+    assert_eq!(anvil.roundtrip(&get_as("/", A)).await.status, 503);
+    hold.send_replace(true);
+    for c in [&mut h1, &mut h2] {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+}
+
+/// Regression caught: a slot is given back only on some paths, so a client that was ever
+/// at its share stays refused (or has fewer slots than its share). Covers answers read in
+/// full and a client that leaves in the middle of a body, while the slot is in the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_share_returns_when_the_response_ends() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    // The answers end.
+    let mut a1 = send_held(&anvil, &get_as("/hold", A)).await;
+    let mut a2 = send_held(&anvil, &get_as("/hold", A)).await;
+    wait_seen(&up, 2).await;
+    assert_eq!(anvil.roundtrip(&get_as("/", A)).await.status, 503);
+    gates.hold.send(true).unwrap();
+    for c in [&mut a1, &mut a2] {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+    both_slots_back(&anvil, &up, &gates.hold).await;
+
+    // The client leaves in the middle of the body.
+    let seen = up.seen().len();
+    let mut b1 = send_held(&anvil, &get_as("/big", A)).await;
+    let mut b2 = send_held(&anvil, &get_as("/big", A)).await;
+    wait_seen(&up, seen + 2).await;
+    gates.big.send(true).unwrap();
+    for b in [&mut b1, &mut b2] {
+        let head = tokio::time::timeout(WAIT, b.read_head())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(b.read_exact(64 << 10).await.is_some());
+    }
+    // Part way through the bodies, both slots are still held.
+    assert_eq!(anvil.roundtrip(&get_as("/", A)).await.status, 503);
+    drop((b1, b2));
+    both_slots_back(&anvil, &up, &gates.hold).await;
+}
+
+/// Sends an h2 GET of `/hold` from `A` and holds it, sending it again while the share
+/// refuses it, for at most `WAIT`. The response future and the stream's send half.
+async fn h2_hold_one(
+    send: &h2::client::SendRequest<bytes::Bytes>,
+    up: &Upstream,
+) -> (h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let seen = up.seen().len();
+        let req = http::Request::get("https://a.test/hold")
+            .header("x-real", A)
+            .body(())
+            .unwrap();
+        let mut ready = send.clone().ready().await.unwrap();
+        let (mut resp, stream) = ready.send_request(req, true).unwrap();
+        let held = tokio::select! {
+            _ = wait_seen(up, seen + 1) => true,
+            r = &mut resp => {
+                assert_eq!(r.unwrap().status(), 503);
+                false
+            }
+        };
+        if held {
+            return (resp, stream);
+        }
+        assert!(Instant::now() < deadline, "the share never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Regression caught: an HTTP/2 stream reset by the client keeps its slot, so a client
+/// that cancels requests loses its share for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_reset_stream_returns_its_upstream_share() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (anvil, ca) = start_h2_share(&share_config(up.addr, &dir), &dir).await;
+    let c = tls_connect(anvil.addr, ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+    tokio::spawn(conn);
+    let (r1, mut t1) = h2_hold_one(&send, &up).await;
+    let (r2, mut t2) = h2_hold_one(&send, &up).await;
+    let (status, _) = h2_read(h2_send(&send, "/", A).await).await;
+    assert_eq!(status, 503);
+    // The client cancels both; `/hold` stays closed, so only the resets can free them.
+    t1.send_reset(h2::Reason::CANCEL);
+    t2.send_reset(h2::Reason::CANCEL);
+    drop((r1, r2, t1, t2));
+    let (r1, _t1) = h2_hold_one(&send, &up).await;
+    let (r2, _t2) = h2_hold_one(&send, &up).await;
+    let (status, _) = h2_read(h2_send(&send, "/", A).await).await;
+    assert_eq!(status, 503);
+    gates.hold.send(true).unwrap();
+    assert_eq!(h2_read(r1).await, (200, b"held".to_vec()));
+    assert_eq!(h2_read(r2).await, (200, b"held".to_vec()));
+}
+
+/// Regression caught: a tunnel gives its slot back when the 101 is relayed, so a client
+/// can hold every upstream connection with WebSockets. Proved by leaving the slot in the
+/// response body, which is dropped when the tunnel starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_holds_its_upstream_share() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    let upgrade = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: example.test\r\nX-Real: {A}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+    };
+    let mut t1 = send_held(&anvil, &upgrade("/ws1")).await;
+    let mut t2 = send_held(&anvil, &upgrade("/ws2")).await;
+    for t in [&mut t1, &mut t2] {
+        let head = tokio::time::timeout(WAIT, t.read_head())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    }
+    // Both tunnels are open: the share is held.
+    assert_eq!(anvil.roundtrip(&get_as("/", A)).await.status, 503);
+    assert_eq!(anvil.roundtrip(&get_as("/", B)).await.status, 200);
+    // The upstream closes the first tunnel; its client closes too.
+    gates.ws.send(true).unwrap();
+    assert!(t1.closed().await, "the first tunnel did not close");
+    drop(t1);
+    served_within_wait(&anvil, &get_as("/", A)).await;
+    drop(t2);
+}
+
+/// Regression caught: a balancer in `[trusted_proxies]` that sends no real address has
+/// every client behind it counted as one, so it is refused at the share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_peer_without_a_real_address_takes_no_slot() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(send_held(&anvil, &get_as("/hold", "")).await);
+    }
+    wait_seen(&up, 3).await;
+    gates.hold.send(true).unwrap();
+    for c in &mut held {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+}
+
+/// Regression caught: a client behind a trusted proxy that passes the client's own header
+/// through sends a list (or garbage), `set_real_ip` keeps the peer address, and the request
+/// was exempt as one from a proxy that named no client: it took no slot at all. Such
+/// requests share the peer's slots; a trusted peer's request with no header takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_peer_with_an_unusable_real_address_takes_a_slot() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    let list = format!("{A}, {B}");
+    let mut m1 = send_held(&anvil, &get_as("/hold", &list)).await;
+    let mut m2 = send_held(&anvil, &get_as("/hold", &list)).await;
+    wait_seen(&up, 2).await;
+    let refused = anvil.roundtrip(&get_as("/", &list)).await;
+    assert_eq!(refused.status, 503);
+    let line = line_with_term(&anvil, "upstream_client_limit").await;
+    assert_eq!(line["client_ip"], "127.0.0.1");
+    let mut none = send_held(&anvil, &get_as("/hold", "")).await;
+    wait_seen(&up, 3).await;
+    gates.hold.send(true).unwrap();
+    for c in [&mut m1, &mut m2, &mut none] {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+}
+
+/// Regression caught: each IPv6 address is its own client, so a host with a /64 has
+/// billions of shares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_clients_in_one_64_share_a_slot_pool() {
+    let (up, gates) = share_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&share_config(up.addr, &dir)).await;
+    let mut a1 = send_held(&anvil, &get_as("/hold", "2001:db8:0:1::1")).await;
+    let mut a2 = send_held(&anvil, &get_as("/hold", "2001:db8:0:1::1")).await;
+    wait_seen(&up, 2).await;
+    let same_64 = anvil.roundtrip(&get_as("/", "2001:db8:0:1::2")).await;
+    assert_eq!(same_64.status, 503);
+    let other_64 = anvil.roundtrip(&get_as("/", "2001:db8:0:2::1")).await;
+    assert_eq!(other_64.status, 200);
+    gates.hold.send(true).unwrap();
+    for c in [&mut a1, &mut a2] {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
 }

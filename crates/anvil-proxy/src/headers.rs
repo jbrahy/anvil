@@ -367,6 +367,7 @@ mod tests {
             tracks: vec![],
             limited: None,
             ambiguous_path: false,
+            real_ip_header: false,
         }
     }
 

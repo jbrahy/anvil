@@ -163,6 +163,7 @@ fn upstream(servers: Vec<ServerSpec>) -> Upstream {
         timeout: Some(Duration(Std::from_secs(5))),
         tls: None,
         max_connections: None,
+        max_requests_per_client: None,
     }
 }
 

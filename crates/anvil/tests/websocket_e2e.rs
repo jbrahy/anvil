@@ -437,8 +437,11 @@ async fn tunnel_holds_upstream_and_per_ip_limits_until_it_ends() {
     .replace("[sites.app]", "max_connections = 1\n\n[sites.app]");
     let a = start(&cfg).await;
     let (mut c, mut u) = tunnel(&a, &up).await;
-    // The upstream's one connection is the tunnel's.
-    assert_eq!(a.roundtrip(GET).await.status, 502);
+    // The client's one slot of the upstream (its share of `max_connections = 1`) is the
+    // tunnel's: 503. The connection cap itself held by a tunnel (502) is
+    // `tunnel_counts_against_the_upstream_limit_across_reloads`; loopback cannot be made a
+    // trusted proxy here, as that would also exempt it from the per-IP limit below.
+    assert_eq!(a.roundtrip(GET).await.status, 503);
     // With the tunnel and one idle connection, a third is over the per-IP limit.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut second = a.connect().await;
@@ -467,8 +470,11 @@ async fn tunnel_holds_upstream_and_per_ip_limits_until_it_ends() {
 #[tokio::test]
 async fn tunnel_counts_against_the_upstream_limit_across_reloads() {
     let up = Backend::new().await;
+    // Loopback is a trusted proxy, so the per-client share does not refuse first.
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = trusted_loopback(&dir);
     let cfg = |max: u32, timeout: &str| {
-        config(up.addr(), timeout, "", "").replace(
+        config(up.addr(), timeout, &trusted, "").replace(
             "[sites.app]",
             &format!("max_connections = {max}\n\n[sites.app]"),
         )

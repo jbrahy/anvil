@@ -168,6 +168,7 @@ fn cfg(servers: Vec<String>, tls: Option<UpstreamTls>) -> BTreeMap<String, Upstr
             timeout: Some(Duration(StdDuration::from_secs(5))),
             tls,
             max_connections: None,
+            max_requests_per_client: None,
         },
     );
     m

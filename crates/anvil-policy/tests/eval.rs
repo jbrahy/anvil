@@ -200,6 +200,50 @@ then = [{{ set_real_ip = "cloudflare" }}]
     assert_eq!(d.client_ip, ip("173.245.48.5"));
 }
 
+/// Regression caught: a request whose trusted header is present but unusable (repeated,
+/// a list, garbage) looks the same as one with no header, so the upstream client share
+/// exempts it as "a proxy that named no client".
+#[test]
+fn real_ip_header_records_presence_from_a_trusted_peer() {
+    let src = format!(
+        r#"{BASE}
+[lists.cf]
+file = "cf"
+kind = "cidr"
+[trusted_proxies.cloudflare]
+list = "cf"
+header = "CF-Connecting-IP"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+then = [{{ set_real_ip = "cloudflare" }}]
+"#
+    );
+    let p = policy(&src, &[("cf", &["173.245.48.0/20"])]);
+    let trusted = || req("a.example", "/").peer("173.245.48.5");
+    assert!(!trusted().eval(&p, "https").real_ip_header);
+    for d in [
+        trusted().header("cf-connecting-ip", "1.2.3.4"),
+        trusted().header("cf-connecting-ip", "garbage"),
+        trusted().header("cf-connecting-ip", "1.2.3.4, 5.6.7.8"),
+        trusted()
+            .header("cf-connecting-ip", "1.2.3.4")
+            .header("cf-connecting-ip", "5.6.7.8"),
+    ]
+    .iter()
+    .map(|r| r.eval(&p, "https"))
+    {
+        assert!(d.real_ip_header, "{:?}", d.client_ip);
+    }
+    let untrusted = req("a.example", "/")
+        .peer("9.9.9.9")
+        .header("cf-connecting-ip", "garbage")
+        .eval(&p, "https");
+    assert!(!untrusted.real_ip_header);
+}
+
 #[test]
 fn parked_root_redirect_template() {
     let src = r#"
@@ -646,6 +690,10 @@ then = [{{ set_header = {{ name = "X-Ip", value = "{{src_ip}}" }} }}, {{ deny = 
         }
     );
     assert_eq!(d.client_ip, "173.245.48.5".parse::<IpAddr>().unwrap());
+    assert!(
+        !d.real_ip_header,
+        "the rolled-back set_real_ip left its header mark"
+    );
     match &d.request_ops[0] {
         HeaderOp::Set(_, t) => {
             let r = req("b.example", "/");

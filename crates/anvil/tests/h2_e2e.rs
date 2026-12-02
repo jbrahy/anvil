@@ -1004,7 +1004,9 @@ async fn h2_upstream_cap_logs_upstream_limit() {
         s
     })
     .await;
-    let t = start_h2_with(up, "", "", "max_connections = 1").await;
+    // Loopback is a trusted proxy, so the per-client share does not refuse first.
+    let dir = tempfile::tempdir().unwrap();
+    let t = start_h2_with(up, &trusted_loopback(&dir), "", "max_connections = 1").await;
     let (sr, _conn) = connect(&t).await;
     let (a, b) = tokio::join!(get(&sr, "/p"), async {
         tokio::time::sleep(Duration::from_millis(200)).await;

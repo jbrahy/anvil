@@ -3,8 +3,9 @@
 use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
-    ConnHandle, LocalParts, Shared, UpstreamReq, acme_parts, decide, error_parts, fail,
-    handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream, tarpit_delay,
+    ConnHandle, LocalParts, Shared, UpstreamReq, UpstreamUpgrade, acme_parts, decide, error_parts,
+    fail, handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream,
+    tarpit_delay,
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
@@ -15,7 +16,7 @@ use anvil_h1::{
 };
 use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::tunnel::{self, Meter, TunnelEnd};
-use anvil_proxy::{PendingUpgrade, ProxyBody};
+use anvil_proxy::{ClientSlot, PendingUpgrade, ProxyBody};
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode, Version};
 use http_body::{Body, Frame, SizeHint};
@@ -277,18 +278,26 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             // A tunnel may run for hours: it holds no snapshot (a reloaded-away one would
             // keep checking its upstreams' health).
             drop(rt);
-            match switch.pending.io().await {
+            let Switch {
+                headers,
+                pending,
+                slot,
+            } = *switch;
+            // The client's slot of the upstream's share is held until the tunnel ends, or
+            // given back when the handover fails. It holds no snapshot.
+            match pending.io().await {
                 Ok(upstream) => {
                     // A 101 counts as no error: the tunnel owes the tables nothing.
                     applied.answered(StatusCode::SWITCHING_PROTOCOLS.as_u16());
                     // No request follows on this connection: a retired listener's snapshot
                     // is not kept for it.
                     member.tunnel();
-                    let headers = &switch.headers;
-                    relay(shared, conn, headers, upstream, idle, entry, start).await;
+                    relay(shared, conn, &headers, upstream, idle, entry, start).await;
+                    drop(slot);
                     return true;
                 }
                 Err(e) => {
+                    drop(slot);
                     fail(&mut entry, proxy_term(e));
                     error_response(conn, e.status(), &decision, &facts, &mut entry).await
                 }
@@ -311,6 +320,8 @@ enum After {
 struct Switch {
     headers: HeaderMap,
     pending: PendingUpgrade,
+    /// The client's slot of the upstream's share: the tunnel holds it.
+    slot: Option<ClientSlot>,
 }
 
 /// Writes the log line of a tunnel when dropped: when the tunnel ends, or when a drain
@@ -691,10 +702,11 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         Some(Ok(resp)) => resp,
     };
     let mut resp = resp;
-    if let Some(pending) = resp.upgrade.take() {
+    if let Some(UpstreamUpgrade { pending, slot }) = resp.upgrade.take() {
         return After::Switch(Box::new(Switch {
             headers: resp.headers,
             pending,
+            slot,
         }));
     }
     if let Some(v) = paid {
