@@ -1537,8 +1537,8 @@ connection that fails the check is closed at once, with no response.
   `max(64, fd_limit / 10)`. The 2 is the client socket and the upstream socket it may open. Not
   counted: ACME, the admin socket, listeners, files, logs, and a socket while it is still
   connecting. They fall in the reserve, which is why it exists. A few concurrent accepts can pass
-  the check together, so the count can pass the threshold by about the number of worker threads
-  accepting at once, and the reserve absorbs that.
+  the check together, so the count can pass the threshold by about the number of accept loops
+  running at once on separate workers, and the reserve absorbs that.
 - **The open-file limit.** At startup anvil raises its soft open-file limit to the hard limit
   (on macOS an unlimited hard limit is capped at `kern.maxfilesperproc`). If that fails it warns
   and uses the limit in force. The limit is read once, so a later change needs a restart. The hard
@@ -2613,29 +2613,34 @@ Idle keep-alive connections that close without a request are not logged.
   has no support for it), so a client that waits for the 100 before sending its body waits
   out its own timeout. Clients that send the body anyway are served normally.
 - Request data buffered for HTTP/2 is at most the number of open connections times
-  `h2_connection_window`: with `max_connections` set to 8000 and the default 2 MiB window, 16 GiB. Per client address it is at most
-  `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of 256 (a peer
-  in `[trusted_proxies]` is not held to that, only to the connection limits). Lower either to fit
-  the host's memory; `h2_connection_window` ranges from 65535 to 16777216, and a stream's
+  `h2_connection_window`: with `max_connections` set to 8000 and the default 2 MiB window,
+  16 GiB. Per client address it is at most `max_connections_per_ip` times
+  `h2_connection_window`, 512 MiB at the default of 256 (a peer in `[trusted_proxies]` is not
+  held to that, only to the connection limits). Lower either to fit the host's memory; `h2_connection_window` ranges from 65535 to 16777216, and a stream's
   window is that or 1 MiB, whichever is less.
 
 ## Upgrading
 
 Changes an operator can notice after an upgrade, newest first.
 
-- **Connections are admitted by live headroom (0.6.0).** `max_connections` no longer defaults to
-  8000: unset means no fixed cap. A value you set is now a ceiling, and it still takes a restart.
-  Each accepted connection is checked against the descriptors and memory the host has left, and
-  refused (closed with no response) when short, for one of three reasons: `ceiling`,
-  `descriptors` or `memory`. Each reason logs at most one line a second,
-  `connections refused: <n> since the last report (<reason>)`, and `anvil admin show-capacity`
-  shows the counters. anvil now raises its soft open-file limit to the hard limit at startup, so
-  the hard limit your service manager sets (`LimitNOFILE=` under systemd) is what counts. A connection is admitted only when
-  `held + 2 <= fd_limit - reserve` (reserve `max(64, fd_limit / 10)`), and on Linux when
-  available memory is at least `max(5% of the limit, 64 MiB)`. Memory is read from the cgroup v2
-  level with the least headroom (anvil's own or an ancestor's), else from `/proc/meminfo`;
-  macOS has no memory check. A `max_connections` the open-file limit cannot reach is warned about
-  at startup and by `anvil validate`. See [Connection admission](#connection-admission).
+- **Connections are admitted by live headroom (0.6.0).** Two groups of deployments can notice
+  this.
+  - **A config that relied on the default of 8000.** `max_connections` no longer has a default:
+    unset now means no fixed cap. Set `max_connections = 8000` (or your own number) to keep a
+    ceiling. A value you set still works as before and still takes a restart.
+  - **A host with a low hard open-file limit, or a tight cgroup or container memory limit.**
+    anvil now refuses (closes with no response) a connection when descriptors or memory run
+    short, and logs `connections refused: <n> since the last report (descriptors)` or
+    `(memory)`. Memory is read on Linux only. anvil raises its soft open-file limit to the hard
+    one at startup, so the hard limit your service manager sets is what counts.
+  - **To fix it,** raise `LimitNOFILE=` in the unit, or the memory limit (`MemoryMax=` or the
+    container's). Check with `anvil admin show-capacity` (add `--socket <path>` if the admin
+    socket is not `/run/anvil/admin.sock`): `fd_limit`, `sockets_held` and the `refused_*`
+    counters show which limit is short. A startup warning, `max_connections <N> cannot be
+    reached: the open-file limit <L> leaves room for about <M> connections`, says a set ceiling
+    is beyond the file limit; `anvil validate` gives the same warning for its own shell's limit.
+
+  See [Connection admission](#connection-admission) for the rules and thresholds.
 
 - **One client address can no longer hold a whole upstream (0.5.0).** Each upstream now has
   `max_requests_per_client`, default `max(1, max_connections / 8)` (128 at the default
@@ -2896,7 +2901,8 @@ served again.
     for the response need a payment the facilitator accepts, but nothing is charged until settle,
     and a request held open (a slow upstream, a slow HTTP/2 stream) holds its entry. Holding 8,192
     at once refuses new payments until they end, as the facilitator in-flight cap does. Over
-    HTTP/1 the connection limits (a set `max_connections`, or the live [admission](#connection-admission) check) bind first; over HTTP/2 each connection can carry
+    HTTP/1 the connection limits (a set `max_connections`, or the live
+    [admission](#connection-admission) check) bind first; over HTTP/2 each connection can carry
     up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
     payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
     seconds) and costs about 2 MiB.
