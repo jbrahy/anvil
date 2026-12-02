@@ -24,6 +24,22 @@ use std::path::{Path, PathBuf};
 /// The per-address connection cap when `max_connections_per_ip` is unset.
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
 
+/// An upstream's `max_connections` when the config sets none.
+pub const DEFAULT_UPSTREAM_MAX_CONNECTIONS: u32 = 1024;
+
+/// An unset `max_requests_per_client` is this fraction (one over it) of `max_connections`.
+pub const UPSTREAM_CLIENT_SHARE_DIVISOR: u32 = 8;
+
+/// The most connections one client address may hold to `u`: its `max_requests_per_client`,
+/// or `max(1, max_connections / UPSTREAM_CLIENT_SHARE_DIVISOR)` when unset.
+pub fn upstream_client_share(u: &anvil_config::schema::Upstream) -> usize {
+    let max = u
+        .max_connections
+        .unwrap_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS);
+    u.max_requests_per_client
+        .unwrap_or_else(|| (max / UPSTREAM_CLIENT_SHARE_DIVISOR).max(1)) as usize
+}
+
 /// A listener's `upgrade_idle_timeout` when the config sets none.
 const DEFAULT_UPGRADE_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -819,6 +835,17 @@ impl Compiler<'_> {
                 self.err(
                     &owner,
                     "max_connections must be from 1 to 100000".to_string(),
+                );
+            }
+            if let Some(n) = u.max_requests_per_client
+                && !(1..=u
+                    .max_connections
+                    .unwrap_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS))
+                    .contains(&n)
+            {
+                self.err(
+                    &owner,
+                    "max_requests_per_client must be from 1 to max_connections".to_string(),
                 );
             }
             if let Some(h) = &u.health {

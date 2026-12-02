@@ -183,6 +183,9 @@ servers = ["127.0.0.1:18201"]
 connect_timeout = "1s"
 timeout = "10s"
 max_connections = 64
+# Most connections one client address may hold to this upstream (default: an eighth of
+# max_connections, at least 1). Equal to max_connections turns the share off.
+max_requests_per_client = 16
 
 [upstreams.app.health]
 path = "/"

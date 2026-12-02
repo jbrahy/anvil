@@ -79,6 +79,7 @@ fn cfg(servers: Vec<String>, connect_ms: u64, timeout_ms: u64) -> BTreeMap<Strin
             timeout: Some(Duration(StdDuration::from_millis(timeout_ms))),
             tls: None,
             max_connections: None,
+            max_requests_per_client: None,
         },
     );
     m

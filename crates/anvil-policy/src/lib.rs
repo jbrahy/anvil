@@ -18,7 +18,10 @@ pub use admin::{DataFile, group_id};
 pub use asn_cache::{AsnCache, AsnLookup, AsnSource};
 pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
-pub use compile::{CompiledList, CompiledX402, Data, HostMap, X402Auth, compile_data};
+pub use compile::{
+    CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap,
+    UPSTREAM_CLIENT_SHARE_DIVISOR, X402Auth, compile_data, upstream_client_share,
+};
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use host::{Host, HostError};
 pub use lint::path_var_warnings;

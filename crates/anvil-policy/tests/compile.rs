@@ -941,6 +941,52 @@ fn upstream_max_connections_range_rejected() {
     assert!(compile(ok, &[]).is_ok());
 }
 
+fn up_src(extra: &str) -> String {
+    format!(
+        "[upstreams.up]\nservers = [\"10.0.0.1:80\"]\n{extra}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+    )
+}
+
+fn share_of(extra: &str) -> usize {
+    let cfg = parse_str(&up_src(extra), Path::new("t.toml")).unwrap();
+    anvil_policy::upstream_client_share(&cfg.upstreams["up"])
+}
+
+#[test]
+fn upstream_client_share_default_is_an_eighth_of_max_connections() {
+    assert_eq!(share_of(""), 128);
+    assert_eq!(share_of("max_connections = 4"), 1);
+    assert_eq!(share_of("max_connections = 800"), 100);
+}
+
+#[test]
+fn upstream_client_share_explicit_value_is_returned_as_written() {
+    assert_eq!(share_of("max_requests_per_client = 7"), 7);
+    assert_eq!(
+        share_of("max_connections = 64\nmax_requests_per_client = 64"),
+        64
+    );
+}
+
+#[test]
+fn upstream_max_requests_per_client_range_rejected() {
+    let msg = "max_requests_per_client must be from 1 to max_connections";
+    one(&up_src("max_requests_per_client = 0"), msg);
+    one(&up_src("max_requests_per_client = 1025"), msg);
+    one(
+        &up_src("max_connections = 10\nmax_requests_per_client = 11"),
+        msg,
+    );
+    assert!(compile(&up_src("max_requests_per_client = 1024"), &[]).is_ok());
+    assert!(
+        compile(
+            &up_src("max_connections = 10\nmax_requests_per_client = 10"),
+            &[]
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn ca_file_with_verify_false_rejected() {
     let dir = tempfile::tempdir().unwrap();

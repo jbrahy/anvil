@@ -712,6 +712,10 @@ pub struct Upstream {
     /// Most live connections (idle pooled ones included) anvil holds to this upstream.
     /// Default 1024. Past it a new connection fails at once (502) instead of queueing.
     pub max_connections: Option<u32>,
+    /// Most connections one client address may hold to this upstream at once. Unset means
+    /// an eighth of `max_connections` (at least 1). From 1 to `max_connections`; equal to
+    /// `max_connections` turns the share off.
+    pub max_requests_per_client: Option<u32>,
 }
 
 /// One entry of `servers`: `"host:port"`, or `{ addr = "host:port", dns_ttl = "30s" }`.
