@@ -146,6 +146,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-capacity"
+version = "0.5.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "anvil-config"
 version = "0.5.0"
 dependencies = [
