@@ -245,6 +245,34 @@ impl Policy {
         })
     }
 
+    /// One warning for each network of a `[trusted_proxies]` list that is shorter than /8
+    /// (IPv4) or /16 (IPv6). Every address in it may set its own client address and is
+    /// exempt from the per-client connection caps, so a range that wide switches those
+    /// protections off for most of the Internet. Only a warning: the config still loads.
+    pub fn trusted_proxy_warnings(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for name in &self.trusted_lists {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(CompiledList::Cidrs(nets)) = self.data.lists.get(name) else {
+                continue;
+            };
+            for net in nets {
+                let floor = if net.addr().is_ipv4() { 8 } else { 16 };
+                if net.prefix_len() < floor {
+                    out.push(format!(
+                        "trusted_proxies list \"{name}\" contains {net}: every address in it \
+                         may set its own client address, and is exempt from \
+                         max_connections_per_ip and max_requests_per_client"
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub fn upstreams(&self) -> &BTreeMap<String, anvil_config::schema::Upstream> {
         &self.upstreams
     }

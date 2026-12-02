@@ -1503,6 +1503,10 @@ impl Inner {
                 return Err(errors);
             }
         };
+        for w in policy.trusted_proxy_warnings() {
+            tracing::warn!("{w}");
+            diagnostics.push(format!("warning: {w}"));
+        }
         if errors.is_empty() {
             let next = Next {
                 loaded,

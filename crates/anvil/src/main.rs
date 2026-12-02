@@ -193,6 +193,9 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     if let Some(w) = &skipped_confd {
         tracing::warn!("{w}");
     }
+    for w in policy.trusted_proxy_warnings() {
+        tracing::warn!("{w}");
+    }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
     let workers = worker_threads();
     let result = anvil::open(&loaded, &policy, listeners)
@@ -541,6 +544,9 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 cert_warnings(acme, &policy, verbose);
             }
             for w in anvil_policy::path_var_warnings(&loaded.config) {
+                eprintln!("warning: {w}");
+            }
+            for w in policy.trusted_proxy_warnings() {
                 eprintln!("warning: {w}");
             }
             if verbose {

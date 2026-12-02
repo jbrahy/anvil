@@ -1234,3 +1234,30 @@ fn bare_config_filename_accepts_a_root_elsewhere() {
     )
     .success();
 }
+
+/// A trusted proxy list holding `0.0.0.0/0` draws a warning on stderr; the config is
+/// still valid and `validate` exits 0.
+#[test]
+fn validate_warns_about_a_very_broad_trusted_proxy_list_and_exits_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(dir.path().join("proxies.txt"), "0.0.0.0/0\n").unwrap();
+    std::fs::write(
+        &path,
+        "[upstreams.up]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"up\"\n\
+         [lists.proxies]\nfile = \"proxies.txt\"\nkind = \"cidr\"\n\
+         [trusted_proxies.edge]\nlist = \"proxies\"\nheader = \"X-Real\"\n\
+         [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n",
+    )
+    .unwrap();
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"))
+        .stderr(
+            "warning: trusted_proxies list \"proxies\" contains 0.0.0.0/0: every address in it \
+             may set its own client address, and is exempt from max_connections_per_ip and \
+             max_requests_per_client\n",
+        );
+}

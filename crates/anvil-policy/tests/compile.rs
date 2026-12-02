@@ -1703,3 +1703,70 @@ fn a_path_value_with_an_encoded_semicolon_is_refused() {
         "{errs:?}"
     );
 }
+
+/// A trusted list with a network shorter than /8 (IPv4) or /16 (IPv6) lets a very wide
+/// range set its own client address and skip the per-client caps, so each such network
+/// draws one warning naming the list and the prefix. /8, /16 and longer draw none.
+#[test]
+fn trusted_proxy_warnings_name_a_list_with_a_very_broad_network() {
+    let src = r#"
+[lists.wide]
+file = "wide.txt"
+kind = "cidr"
+[lists.narrow]
+file = "narrow.txt"
+kind = "cidr"
+[trusted_proxies.a]
+list = "wide"
+header = "X-Real"
+[trusted_proxies.b]
+list = "wide"
+header = "X-Other"
+[trusted_proxies.c]
+list = "narrow"
+header = "X-Real"
+[[listeners]]
+name = "http"
+bind = ["0.0.0.0:80"]
+"#;
+    let p = compile(
+        src,
+        &[
+            (
+                "wide",
+                &["0.0.0.0/0", "10.0.0.0/7", "2001:db8::/15", "192.0.2.0/24"],
+            ),
+            (
+                "narrow",
+                &[
+                    "10.0.0.0/8",
+                    "2001:db8::/16",
+                    "192.0.2.0/24",
+                    "2001:db8::/32",
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let tail = ": every address in it may set its own client address, and is exempt from \
+                max_connections_per_ip and max_requests_per_client";
+    assert_eq!(
+        p.trusted_proxy_warnings(),
+        [
+            format!("trusted_proxies list \"wide\" contains 0.0.0.0/0{tail}"),
+            format!("trusted_proxies list \"wide\" contains 10.0.0.0/7{tail}"),
+            format!("trusted_proxies list \"wide\" contains 2001:db8::/15{tail}"),
+        ]
+    );
+}
+
+#[test]
+fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
+    let p = compile(
+        "[lists.wide]\nfile = \"wide.txt\"\nkind = \"cidr\"\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"0.0.0.0:80\"]\n",
+        &[("wide", &["0.0.0.0/0"])],
+    )
+    .unwrap();
+    assert!(p.trusted_proxy_warnings().is_empty());
+}
