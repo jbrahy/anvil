@@ -559,6 +559,7 @@ async fn streaming_upstream(sent: std::sync::Arc<std::sync::atomic::AtomicUsize>
         addr,
         seen: Default::default(),
         aborted: Default::default(),
+        live: Default::default(),
     }
 }
 

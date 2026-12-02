@@ -192,7 +192,13 @@ async fn held_count_returns_after_h2_and_tunnel() {
             chunk.unwrap();
         }
     }
-    assert!(sockets_held() > start, "an HTTP/2 connection holds nothing");
+    // The pooled upstream connection and the HTTP/2 client's.
+    assert_eq!(up.live(), 1, "the upstream connection is not pooled");
+    assert!(
+        sockets_held() >= start + 2,
+        "an HTTP/2 connection is not counted: {} held, {start} before",
+        sockets_held()
+    );
     drop(send);
     driver.abort();
     let _ = driver.await;
@@ -239,7 +245,12 @@ async fn held_count_returns_after_h2_and_tunnel() {
         .unwrap()
         .unwrap();
     assert_eq!(got, b"ping");
-    assert!(sockets_held() > start, "a tunnel holds nothing");
+    // The tunnel's client and upstream sockets, besides the pooled connection.
+    assert!(
+        sockets_held() >= pooled + 2,
+        "a tunnel is not counted: {} held, {pooled} pooled",
+        sockets_held()
+    );
     drop(c);
     drop(u);
     assert!(

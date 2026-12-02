@@ -234,8 +234,8 @@ impl Drop for Permit {
     }
 }
 
-/// The permit, the server's open count and the process's socket count are held for the life of the connection and
-/// released when it drops.
+/// The permit, the server's open count and the process's socket count are held for the life
+/// of the connection and released when it drops.
 pub(crate) struct Conn(
     TokioIo<Stream>,
     #[allow(dead_code)] Permit,
