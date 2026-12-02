@@ -292,6 +292,29 @@ async fn limits_change_refused() {
     assert_eq!(s.body().await, "two");
 }
 
+/// Regression caught: the handler room is built once per process, so a change to it that
+/// a reload applied silently (or not at all) instead of being refused with the restart
+/// line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_room_change_refused() {
+    let s = Srv::start(&respond("", "one"), false).await;
+    for limit in [
+        "h2_handler_room = 134217728",
+        "h2_handler_room_per_client = 16777216",
+    ] {
+        let errs = s
+            .reload(&respond(&format!("[global.limits]\n{limit}"), "two"))
+            .await
+            .unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("limits") && e.contains("restart")),
+            "{limit}: {errs:?}"
+        );
+    }
+    assert_eq!(s.body().await, "one");
+}
+
 /// A slow upstream: the head after 400ms, half the body, then the rest after 700ms.
 async fn slow_upstream() -> Upstream {
     upstream(|_| {

@@ -506,7 +506,7 @@ Configure process-wide limits under `[global.limits]`. A reload refuses changes;
 |---|---|---|
 | `header_timeout` | `5s` | Time to receive a complete request head; also bounds the client TLS handshake. |
 | `idle_timeout` | `15s` | Idle keep-alive timeout. |
-| `body_timeout` | `30s` | Maximum gap while reading a client body; also bounds HTTP/2 responses a client stops taking (neither the stream nor its connection moved 16 KiB or a whole frame in that time, or the stream did not in four times that). HTTP/2 handler answers not yet taken are limited to 16 MiB per direct connection (more streams wait), 32 MiB per client and 256 MiB in all (a client is the effective client IP, for IPv6 its /64: behind a CDN or balancer set `set_real_ip`, or all its users share one 32 MiB; eight or more addresses can use up the total, which refuses file answers but never proxied ones or `click_redirect`); a stream that gets no room from the last two in this time is answered 503 `handler_limit`. |
+| `body_timeout` | `30s` | Maximum gap while reading a client body; also bounds HTTP/2 responses a client stops taking (neither the stream nor its connection moved 16 KiB or a whole frame in that time, or the stream did not in four times that). A stream the client stops taking is cut after this time, but its data stays with the connection, which gets GOAWAY after holding a cut stream for `idle_timeout` and is dropped one `idle_timeout` later; the room it held (see `h2_handler_room`) returns at that drop, about 60 s at the defaults. |
 | `body_min_rate` | `1024` | Minimum average client-body rate in bytes/second; `0` disables this check. |
 | `body_rate_grace` | `10s` | Grace period before minimum body rate is enforced. |
 | `max_body` | `10485760` | Maximum request-body bytes; excess declared or streamed bodies receive 413. |
@@ -514,6 +514,8 @@ Configure process-wide limits under `[global.limits]`. A reload refuses changes;
 | `max_headers` | `100` | Maximum header fields, range 1 to 1000. |
 | `max_connections` | `8000` | Global accepted-connection cap, maximum 1000000. Excess connections are closed without a response. |
 | `max_connections_per_ip` | Unlimited | Optional per-peer cap, no greater than the global cap. Excess connections are closed without a response. |
+| `h2_handler_room` | `268435456` (256 MiB) | Bytes of handler answers all HTTP/2 connections together may hold until clients take them. Maximum 536870911. Enough client addresses (`h2_handler_room / h2_handler_room_per_client`, 8 at the defaults) can use up the total, which refuses file answers but never proxied ones or `click_redirect`. A stream that gets no room from this or the per-client share within `body_timeout` is answered 503 `handler_limit`. Room held for a stream the client stopped taking returns when its connection is dropped (see `body_timeout`). |
+| `h2_handler_room_per_client` | `33554432` (32 MiB) | Bytes of handler answers one client may hold; a client is the effective client IP, for IPv6 its /64, so behind a CDN or balancer set `set_real_ip` or all its users share one share. Range 1048576 (one largest answer) to `h2_handler_room`. One direct connection holds at most 16 MiB or this, whichever is less; more streams wait for its own. |
 | `drain_cap` | `30s` | Longest a process drain waits for requests in flight before cutting them. Range 1s to 10m. |
 | `upgrade_timeout` | `30s` | Bounds a binary upgrade handoff. Range 1s to 10m. |
 

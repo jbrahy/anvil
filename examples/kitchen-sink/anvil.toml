@@ -35,6 +35,8 @@ max_headers = 80
 max_connections = 512
 max_connections_per_ip = 128
 max_tarpit = 32
+h2_handler_room = 134_217_728
+h2_handler_room_per_client = 16_777_216
 drain_cap = "10s"
 upgrade_timeout = "20s"
 

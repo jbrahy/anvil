@@ -452,6 +452,12 @@ pub struct Limits {
     pub max_connections_per_ip: Option<usize>,
     /// Most requests the `tarpit` action holds at once; 0 answers at once.
     pub max_tarpit: usize,
+    /// Bytes of handler answers all HTTP/2 connections together may hold until the clients
+    /// take them: at most `u32::MAX >> 3`.
+    pub h2_handler_room: usize,
+    /// Bytes of those one client address (an IPv6 /64) may hold: 1 MiB up to
+    /// `h2_handler_room`. A connection holds at most 16 MiB or this, whichever is less.
+    pub h2_handler_room_per_client: usize,
     /// Longest a graceful drain waits for in-flight requests: 1s to 10m.
     pub drain_cap: Duration,
     /// Longest a binary upgrade handoff may take, from the request to the new process's
@@ -474,6 +480,8 @@ impl Default for Limits {
             max_connections: 8000,
             max_connections_per_ip: None,
             max_tarpit: 1024,
+            h2_handler_room: 268_435_456,
+            h2_handler_room_per_client: 33_554_432,
             drain_cap: secs(30),
             upgrade_timeout: secs(30),
         }

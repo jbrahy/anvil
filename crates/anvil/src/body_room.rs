@@ -10,26 +10,32 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Handler response bytes one connection may hold.
+/// Handler response bytes one connection may hold, or its client's share if that is less.
 const PER_CONNECTION: usize = 16 << 20;
-/// Handler response bytes all connections of one client address may hold.
-const PER_CLIENT: usize = 32 << 20;
-/// Handler response bytes all HTTP/2 connections together may hold.
-const TOTAL: usize = 256 << 20;
 
 /// The process-wide room.
 pub(crate) struct Room {
     total: Arc<Semaphore>,
+    /// Handler response bytes all connections of one client address may hold.
+    per_client: usize,
     /// The shares of the clients that hold or wait for room.
     clients: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 
-impl Default for Room {
-    fn default() -> Self {
+impl Room {
+    /// A room of `total` handler response bytes for all HTTP/2 connections together, of
+    /// which one client address may hold `per_client`.
+    pub fn new(total: usize, per_client: usize) -> Self {
         Room {
-            total: Arc::new(Semaphore::new(TOTAL)),
+            total: Arc::new(Semaphore::new(total)),
+            per_client,
             clients: Mutex::default(),
         }
+    }
+
+    /// A new connection's share of the room, for the client at `peer`.
+    pub fn conn_room(&self, peer: IpAddr) -> ConnRoom {
+        ConnRoom::new(peer, self.per_client.min(PER_CONNECTION))
     }
 }
 
@@ -55,7 +61,7 @@ impl Room {
         if clients.len() == clients.capacity() {
             clients.retain(|_, c| c.strong_count() > 0);
         }
-        let new = Arc::new(Semaphore::new(PER_CLIENT));
+        let new = Arc::new(Semaphore::new(self.per_client));
         clients.insert(client, Arc::downgrade(&new));
         new
     }
@@ -107,10 +113,10 @@ pub(crate) struct ConnRoom {
 }
 
 impl ConnRoom {
-    pub fn new(peer: IpAddr) -> Self {
+    pub fn new(peer: IpAddr, share: usize) -> Self {
         ConnRoom {
             peer,
-            own: Arc::new(Semaphore::new(PER_CONNECTION)),
+            own: Arc::new(Semaphore::new(share)),
         }
     }
 }
@@ -138,6 +144,13 @@ mod tests {
 
     const SOON: Duration = Duration::from_millis(50);
     const MIB: usize = 1 << 20;
+    /// The defaults of `[global.limits]`.
+    const PER_CLIENT: usize = 32 << 20;
+    const TOTAL: usize = 256 << 20;
+
+    fn default_room() -> Room {
+        Room::new(TOTAL, PER_CLIENT)
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -147,7 +160,7 @@ mod tests {
     async fn fill(room: &Room, client: IpAddr) -> Vec<Held> {
         let mut held = Vec::new();
         for _ in 0..PER_CLIENT / PER_CONNECTION {
-            let conn = ConnRoom::new(client);
+            let conn = ConnRoom::new(client, PER_CONNECTION);
             for _ in 0..PER_CONNECTION / MIB {
                 held.push(
                     room.reserve(&conn, client, MIB, SOON)
@@ -168,9 +181,9 @@ mod tests {
             ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"),
             ("2001:db8::1", "2001:db8::ffff:1", "2001:db8:0:1::1"),
         ] {
-            let room = Room::default();
+            let room = default_room();
             let held = fill(&room, ip(client)).await;
-            let conn = ConnRoom::new(ip(same));
+            let conn = ConnRoom::new(ip(same), PER_CONNECTION);
             assert!(
                 room.reserve(&conn, ip(same), 1, SOON).await.is_none(),
                 "{same}"
@@ -189,12 +202,12 @@ mod tests {
     /// without a body waits for room it does not need.
     #[tokio::test]
     async fn total_is_shared() {
-        let room = Room::default();
+        let room = default_room();
         let mut held = Vec::new();
         for i in 0..TOTAL / PER_CLIENT {
             held.extend(fill(&room, ip(&format!("192.0.2.{i}"))).await);
         }
-        let conn = ConnRoom::new(ip("198.51.100.1"));
+        let conn = ConnRoom::new(ip("198.51.100.1"), PER_CONNECTION);
         assert!(
             room.reserve(&conn, ip("198.51.100.1"), 1, SOON)
                 .await
@@ -213,13 +226,43 @@ mod tests {
         );
     }
 
+    /// Regression caught: the configured sizes are not the ones enforced: a client over its
+    /// share, or all clients over the total, are let in, or the connection share exceeds
+    /// the client's.
+    #[tokio::test]
+    async fn sizes_are_configurable() {
+        let room = Room::new(4 * MIB, 2 * MIB);
+        let a = ip("192.0.2.1");
+        let conn = ConnRoom::new(a, 2 * MIB);
+        let _one = room.reserve(&conn, a, MIB, SOON).await.unwrap();
+        let _two = room.reserve(&conn, a, MIB, SOON).await.unwrap();
+        // Another connection of the same client: its own share is free, the client's is not.
+        let again = room.conn_room(a);
+        assert!(room.reserve(&again, a, MIB, SOON).await.is_none());
+        let b = ip("192.0.2.2");
+        let conn_b = ConnRoom::new(b, 2 * MIB);
+        let _three = room.reserve(&conn_b, b, MIB, SOON).await.unwrap();
+        let _four = room.reserve(&conn_b, b, MIB, SOON).await.unwrap();
+        let c = ip("192.0.2.3");
+        let conn_c = ConnRoom::new(c, 2 * MIB);
+        assert!(room.reserve(&conn_c, c, MIB, SOON).await.is_none());
+        // A connection never holds more than its client may, nor more than 16 MiB.
+        assert_eq!(room.conn_room(a).own.available_permits(), 2 * MIB);
+        assert_eq!(
+            default_room().conn_room(a).own.available_permits(),
+            PER_CONNECTION
+        );
+        let big = Room::new(512 * MIB, 64 * MIB);
+        assert_eq!(big.conn_room(a).own.available_permits(), PER_CONNECTION);
+    }
+
     /// Regression caught: a small answer keeps room for the largest one, an empty one keeps
     /// any, or a handler declaring too much breaks the count.
     #[tokio::test]
     async fn shrink_gives_back_the_rest() {
-        let room = Room::default();
+        let room = default_room();
         let client = ip("192.0.2.1");
-        let conn = ConnRoom::new(client);
+        let conn = ConnRoom::new(client, PER_CONNECTION);
         let mut held = room.reserve(&conn, client, usize::MAX, SOON).await.unwrap();
         held.shrink(10);
         assert_eq!(conn.own.available_permits(), PER_CONNECTION - 10);
@@ -232,7 +275,7 @@ mod tests {
     /// Regression caught: clients that came and went stay in the map.
     #[test]
     fn gone_clients_are_forgotten() {
-        let room = Room::default();
+        let room = default_room();
         for i in 0..100_000u32 {
             room.client(IpAddr::V4(i.into()));
         }

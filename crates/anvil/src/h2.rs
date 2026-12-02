@@ -109,7 +109,7 @@ pub(crate) async fn serve<IO>(
     let idle = shared.limits.idle_timeout;
     let builder = builder(&shared.limits);
     let ctx = Arc::new(Ctx {
-        room: ConnRoom::new(peer),
+        room: shared.room.conn_room(peer),
         shared,
         listener,
         peer,

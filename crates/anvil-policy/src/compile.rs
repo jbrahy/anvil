@@ -780,6 +780,15 @@ impl Compiler<'_> {
         if !(1000..=600_000).contains(&l.upgrade_timeout.0.as_millis()) {
             msgs.push("upgrade_timeout must be from 1s to 10m".to_string());
         }
+        if l.h2_handler_room > (u32::MAX >> 3) as usize {
+            msgs.push(format!("h2_handler_room must be at most {}", u32::MAX >> 3));
+        }
+        if l.h2_handler_room_per_client < 1_048_576 {
+            msgs.push("h2_handler_room_per_client must be at least 1048576".to_string());
+        }
+        if l.h2_handler_room_per_client > l.h2_handler_room {
+            msgs.push("h2_handler_room_per_client must not exceed h2_handler_room".to_string());
+        }
         if l.max_connections > 1_000_000 {
             msgs.push("max_connections must be at most 1000000".to_string());
         }

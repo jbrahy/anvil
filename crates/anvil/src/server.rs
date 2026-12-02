@@ -99,7 +99,10 @@ pub(crate) fn start_serving(
             .map(|max| (max, Arc::new(Mutex::new(HashMap::new())))),
     };
     let shared = Arc::new(Shared {
-        room: Default::default(),
+        room: crate::body_room::Room::new(
+            limits.h2_handler_room,
+            limits.h2_handler_room_per_client,
+        ),
         runtime: reload.runtime(),
         log,
         limits: conn_limits,

@@ -781,6 +781,31 @@ fn limits_upper_bounds_rejected() {
     assert!(compile(ok, &[]).is_ok());
 }
 
+#[test]
+fn h2_handler_room_bounds_rejected() {
+    for (limit, msg) in [
+        (
+            "h2_handler_room_per_client = 1048575",
+            "h2_handler_room_per_client must be at least 1048576",
+        ),
+        (
+            "h2_handler_room = 4194304\nh2_handler_room_per_client = 4194305",
+            "h2_handler_room_per_client must not exceed h2_handler_room",
+        ),
+        (
+            "h2_handler_room = 536870912",
+            "h2_handler_room must be at most 536870911",
+        ),
+    ] {
+        let src = format!(
+            "[global.limits]\n{limit}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, msg);
+    }
+    let ok = "[global.limits]\nh2_handler_room = 536870911\nh2_handler_room_per_client = 536870911\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    assert!(compile(ok, &[]).is_ok());
+}
+
 /// The config parser already refuses `"0s"`; compile refuses a zero grace that reaches it
 /// some other way. `body_min_rate = 0` (disabled) is valid.
 #[test]
