@@ -627,7 +627,11 @@ async fn accept_loop(
             },
             None => None,
         };
-        // Too little descriptor or memory headroom left: close at once, no response.
+        // Too little descriptor or memory headroom left: close at once, no response. The
+        // check and `Held::new` below are synchronous with no await between, so concurrent
+        // accepts can pass the check together: the threshold is exceeded by at most the
+        // number of accept loops running at once on separate workers, which the reserve
+        // absorbs.
         if let Err(why) = capacity.check() {
             capacity.refused(why);
             continue;
