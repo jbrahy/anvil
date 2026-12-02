@@ -107,9 +107,20 @@ async fn lookups_are_shared_per_name_bounded_process_wide_and_reserved_for_the_c
             &format!("{{\"destination_url\": \"http://n{i}.hang.test/\"}}"),
         );
     }
+    // In bursts the click server's accept queue can hold. macOS caps a listen backlog at
+    // `kern.ipc.somaxconn` (128) whatever `listen` asks for, and a connect it has no room
+    // for looks open to the client but is never accepted: that chain then waits for an
+    // answer and never reaches its lookup (seen as 128 of 300 accepted on a busy machine).
+    let taken = w.click.accepted();
     for i in 0..300 {
         let h = h.clone();
         tokio::spawn(async move { h.handle(&get(&format!("/At{i}"))).await });
+        if i % 64 == 63 {
+            until("the click server took the burst", || {
+                w.click.accepted() > taken + i
+            })
+            .await;
+        }
     }
     let distinct = |n: &str| n.ends_with(".hang.test") && n != "same.hang.test";
     until("the slots filled", || dns.calls(distinct) >= 255).await;
