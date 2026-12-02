@@ -141,7 +141,12 @@ async fn memory_floor_refuses_then_recovers() {
     fixed.set_available(64 << 20);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(a.roundtrip(GET).await.status, 200);
-    assert!(held_becomes(base, WAIT).await, "{} held", sockets_held());
+    // The upstream connection of the requests stays pooled, and counted.
+    assert!(
+        held_becomes(base + 1, WAIT).await,
+        "{} held",
+        sockets_held()
+    );
 }
 
 /// Regression caught: the count is not raised for an HTTP/2 connection or a tunnel, or
@@ -191,8 +196,10 @@ async fn held_count_returns_after_h2_and_tunnel() {
     drop(send);
     driver.abort();
     let _ = driver.await;
+    // The connection to the upstream stays pooled, and counted, while `h2` lives.
+    let pooled = start + 1;
     assert!(
-        held_becomes(start, Duration::from_secs(2)).await,
+        held_becomes(pooled, Duration::from_secs(2)).await,
         "after HTTP/2: {} held, {start} before",
         sockets_held()
     );
@@ -236,8 +243,8 @@ async fn held_count_returns_after_h2_and_tunnel() {
     drop(c);
     drop(u);
     assert!(
-        held_becomes(start, Duration::from_secs(2)).await,
-        "after the tunnel: {} held, {start} before",
+        held_becomes(pooled, Duration::from_secs(2)).await,
+        "after the tunnel: {} held, {pooled} before",
         sockets_held()
     );
 }

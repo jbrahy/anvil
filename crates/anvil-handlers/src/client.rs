@@ -6,6 +6,7 @@
 //!
 //! The one unguarded call is to an [`Endpoint`], which only operator config makes.
 
+use anvil_capacity::Held;
 use anvil_proxy::{OutboundTls, Resolve, Stream, SystemResolver};
 use bytes::Bytes;
 use http::header::{CONNECTION, HOST};
@@ -403,6 +404,9 @@ impl GuardedClient {
             .await
             .map_err(|_| HopError::Unreached(Why::Timeout))?
             .map_err(|_| unreached)?;
+        // Counted from the connect. The connection task owns it below; before that, a
+        // failed handshake or request drops it with the socket.
+        let held = Held::new();
         let host = url.host_str().ok_or(unreached)?;
         let stream = if url.scheme() == "https" {
             let name = server_name(url).ok_or(unreached)?;
@@ -428,6 +432,7 @@ impl GuardedClient {
             .await
             .map_err(|_| unreached)?;
         let driver = Driver(tokio::spawn(async move {
+            let _held = held;
             let _ = conn.await;
         }));
         let authority = match url.port() {

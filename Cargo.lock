@@ -184,6 +184,7 @@ dependencies = [
 name = "anvil-handlers"
 version = "0.5.0"
 dependencies = [
+ "anvil-capacity",
  "anvil-config",
  "anvil-handlers",
  "anvil-message",
@@ -276,6 +277,7 @@ dependencies = [
 name = "anvil-proxy"
 version = "0.5.0"
 dependencies = [
+ "anvil-capacity",
  "anvil-config",
  "anvil-message",
  "anvil-policy",
@@ -338,6 +340,7 @@ dependencies = [
 name = "anvil-x402"
 version = "0.5.0"
 dependencies = [
+ "anvil-capacity",
  "base64 0.22.1",
  "bytes",
  "ed25519-dalek",

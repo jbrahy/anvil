@@ -6,6 +6,7 @@
 use crate::connector::{Sni, server_name};
 use crate::dns::DnsHost;
 use crate::upstream::BoxError;
+use anvil_capacity::Held;
 use anvil_config::schema::{ExpectStatus, HealthCheck};
 use rustls::pki_types::ServerName;
 use std::io;
@@ -304,6 +305,7 @@ async fn probe(
     tls: Option<&(TlsConnector, Sni)>,
 ) -> Result<u16, BoxError> {
     let tcp = state.dial().await?;
+    let _held = Held::new();
     // Names come from the configured address, never from the one dialed.
     let server = state.addr.as_str();
     let host = check.host.as_deref().unwrap_or(server);
