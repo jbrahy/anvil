@@ -10,7 +10,7 @@ use anvil_handlers::{Failure, HandlerRequest, Runner};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
-    PendingUpgrade, ProxyBody, ProxyError, accept_upgrade, apply_response_ops,
+    ClientSlot, PendingUpgrade, ProxyBody, ProxyError, accept_upgrade, apply_response_ops,
     check_upstream_response, is_upgrade_request, upstream_request_headers,
 };
 use arc_swap::ArcSwap;
@@ -504,8 +504,7 @@ pub(crate) fn proxy_term(e: ProxyError) -> Term {
         ProxyError::Protocol => Term::UpstreamAbort,
         ProxyError::NoServer => Term::NoServer,
         ProxyError::Limit => Term::UpstreamLimit,
-        // Task 3 gives this its own term.
-        ProxyError::ClientLimit => Term::UpstreamLimit,
+        ProxyError::ClientLimit => Term::UpstreamClientLimit,
     }
 }
 
@@ -617,7 +616,14 @@ pub(crate) struct UpstreamResp {
     pub progress: Arc<Progress>,
     /// Set for a 101 that answers an upgrade candidate: `headers` are then the 101
     /// head's, and the body is empty.
-    pub upgrade: Option<PendingUpgrade>,
+    pub upgrade: Option<UpstreamUpgrade>,
+}
+
+/// The upstream connection of a 101, and the client's slot of the upstream's share. The
+/// tunnel holds the slot until it ends; the empty response body does not have it.
+pub(crate) struct UpstreamUpgrade {
+    pub pending: PendingUpgrade,
+    pub slot: Option<ClientSlot>,
 }
 
 /// Sends the request upstream and prepares the answer for the client. The response body
@@ -637,6 +643,19 @@ pub(crate) async fn send_upstream(
         host,
         upgrade,
     } = req;
+    // One client may hold only its share of the upstream's requests. A trusted proxy
+    // that named no client is many clients, so it takes no slot. The slot is a guard:
+    // every return below gives it back, and so does a cancelled exchange.
+    let peer = facts.peer_ip;
+    let slot = if decision.client_ip == peer && rt.policy.is_trusted_peer(peer) {
+        None
+    } else {
+        Some(
+            rt.upstreams
+                .client_slot(upstream, decision.client_ip)
+                .map_err(UpstreamError::Proxy)?,
+        )
+    };
     let mut request = Request::new(body);
     *request.method_mut() = method.clone();
     *request.uri_mut() = uri;
@@ -680,6 +699,11 @@ pub(crate) async fn send_upstream(
     if let Some(up) = &upgrade {
         up.set_switch_headers(&mut headers);
     }
+    // The slot lives as long as what the client is sent: the tunnel, or the body.
+    let (upgrade, body_slot) = match upgrade {
+        Some(pending) => (Some(UpstreamUpgrade { pending, slot }), None),
+        None => (None, slot),
+    };
     let gap = rt
         .body_gap
         .get(upstream)
@@ -691,6 +715,7 @@ pub(crate) async fn send_upstream(
         gap,
         Arc::clone(&progress),
         Arc::clone(rt),
+        body_slot,
     );
     Ok(UpstreamResp {
         status,
@@ -715,10 +740,18 @@ pub(crate) struct FrameGap {
     /// The request's snapshot: its upstreams (and their health checks) stay alive until
     /// the body is done, also on HTTP/2 where the body outlives the stream handler.
     _runtime: Arc<Runtime>,
+    /// The client's slot of the upstream's share, given back when the body is dropped.
+    _slot: Option<ClientSlot>,
 }
 
 impl FrameGap {
-    fn new(inner: ProxyBody, gap: Duration, progress: Arc<Progress>, rt: Arc<Runtime>) -> Self {
+    fn new(
+        inner: ProxyBody,
+        gap: Duration,
+        progress: Arc<Progress>,
+        rt: Arc<Runtime>,
+        slot: Option<ClientSlot>,
+    ) -> Self {
         Self {
             inner,
             gap,
@@ -726,6 +759,7 @@ impl FrameGap {
             waiting: false,
             progress,
             _runtime: rt,
+            _slot: slot,
         }
     }
 }

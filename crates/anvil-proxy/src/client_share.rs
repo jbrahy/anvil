@@ -57,6 +57,20 @@ pub struct ClientSlot {
     key: IpAddr,
 }
 
+// A slot is held across awaits and moved into response bodies and tunnels.
+const _: () = {
+    const fn assert<T: Send + Sync + 'static>() {}
+    assert::<ClientSlot>();
+};
+
+impl std::fmt::Debug for ClientSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientSlot")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
 impl Drop for ClientSlot {
     fn drop(&mut self) {
         let mut map = self.counts.lock().unwrap_or_else(|p| p.into_inner());

@@ -441,6 +441,19 @@ default_site = "app"
     )
 }
 
+/// `[lists.proxies]` and `[trusted_proxies.proxies]` (header `X-Real`) making loopback a
+/// trusted proxy, for `global`. A request that names no client then takes no slot of an
+/// upstream's per-client share, so a test of the `max_connections` cap is not refused by
+/// the share first. The list file is written in `dir`.
+pub fn trusted_loopback(dir: &tempfile::TempDir) -> String {
+    let list = dir.path().join("proxies.txt");
+    std::fs::write(&list, "127.0.0.0/8\n").unwrap();
+    format!(
+        "[lists.proxies]\nfile = {list:?}\nkind = \"cidr\"\n\
+         [trusted_proxies.proxies]\nlist = \"proxies\"\nheader = \"X-Real\"\n"
+    )
+}
+
 /// A throwaway certificate authority and the leaf certificates it signs. Keys exist only in
 /// memory and in mode-0600 files inside test temp directories; nothing is committed.
 pub struct Ca {
