@@ -1061,15 +1061,28 @@ default of 1024. A value equal to `max_connections` turns the share off.
   unchanged.
 - The client is the address after `set_real_ip`. An IPv6 client is its /64, and an IPv4-mapped
   address counts as its IPv4 form.
-- A request from a peer inside a `[trusted_proxies]` list that set no client address takes no
-  slot. A request from such a peer that did set one (through `set_real_ip`) is counted as that
-  client.
+- A request from a peer inside a `[trusted_proxies]` list takes no slot only when the list's
+  header is absent: that proxy named no client. When `set_real_ip` used the header, the request
+  is counted as that client. When the header is present but unusable (repeated, a
+  comma-separated list, or not an address), `set_real_ip` keeps the peer's address and the
+  request takes a slot of the peer's address, so all such requests from one proxy share one
+  pool.
+- The header must be one the proxy overwrites with the address it saw. A proxy that passes a
+  client-supplied value through lets a client choose its own key: it can rotate the value to
+  dodge the share, or name another address to fill that address's share.
 - Over HTTP/2, the per-address request concurrency is otherwise `max_connections_per_ip` times
   100 streams, so without this share one address could hold an upstream's whole `max_connections`.
 - On HTTP/1, a refused request that sent `Expect: 100-continue` receives the 100 before the 503,
   so it may start sending its body first.
 - A reload keeps the live counts (by upstream name). A lowered value refuses new requests until
-  the client is back under it; nothing in flight is cut.
+  the client is back under it; nothing in flight is cut. The counts pass from one running
+  config to the next only: an upstream removed by one reload and added back by a later one
+  starts at 0.
+- Browsers: the share counts requests in flight, and one browser is one address. Over HTTP/2 a
+  page load can send dozens of requests at once, over HTTP/1 about 6 connections per host. An
+  upstream with `max_connections` below about 128 (a default share below 16) can return 503 on
+  ordinary page loads. On a small upstream that serves browsers, set `max_requests_per_client`
+  explicitly, for example 32 or more.
 - Small upstreams: with a small `max_connections`, one caller that is not a trusted proxy (a
   health checker or a single internal service) is refused above `max(1, max_connections / 8)`
   requests in flight. Raise `max_requests_per_client` for that upstream, or list the caller
@@ -1301,7 +1314,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
 | `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
-| `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries`. |
+| `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries` and `diagnostics` (warnings, such as a `[trusted_proxies]` list made too broad). |
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
 | `drain` | none | Starts the [process drain](#process-drain). The process does not exit. |
@@ -2569,12 +2582,19 @@ Changes an operator can notice after an upgrade, newest first.
   new 503s if more than that many requests are in flight to one upstream from one address that
   is not a trusted proxy: a balancer or CDN that is not under `[trusted_proxies]`, a NAT
   gateway, a health checker, or one internal service calling an upstream with a small
-  `max_connections`. There are two fixes. List the balancer under `[trusted_proxies]` with
-  `set_real_ip`, so each user counts as their own address. Or raise `max_requests_per_client`
-  for that upstream (equal to `max_connections` turns the share off). A peer in
-  `[trusted_proxies]` that sets no client address takes no slot. `anvil validate`, `anvil run`
-  and a reload also warn when a `[trusted_proxies]` list holds a prefix shorter than /8 (IPv4)
-  or /16 (IPv6); the config still loads. On HTTP/1, a refused request that sent
+  `max_connections`. Browsers can hit it too: one browser is one address, and over HTTP/2 a
+  page load can send dozens of requests at once (over HTTP/1 about 6 connections per host), so
+  an upstream with `max_connections` below about 128 (a default share below 16) can return 503
+  on ordinary page loads. On a small upstream that serves browsers, set
+  `max_requests_per_client` explicitly, for example 32 or more. There are two fixes for a
+  shared address. List the balancer under `[trusted_proxies]` with `set_real_ip`, so each user
+  counts as their own address. Or raise `max_requests_per_client` for that upstream (equal to
+  `max_connections` turns the share off). A request from a peer in `[trusted_proxies]` takes no
+  slot only when the list's header is absent; with the header present but unusable it takes a
+  slot of the peer's address. Use a header the proxy overwrites, never one it passes through
+  from the client. `anvil validate`, `anvil run`, a reload and a `reload-map` also warn when a
+  `[trusted_proxies]` list holds a prefix shorter than /8 (IPv4) or /16 (IPv6); the config
+  still loads. On HTTP/1, a refused request that sent
   `Expect: 100-continue` gets the 100 before the 503.
 
 - **The static root check now guards the config directory when the config is named without a

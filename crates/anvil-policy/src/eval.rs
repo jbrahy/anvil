@@ -106,6 +106,10 @@ pub struct Decision {
     /// path and not the other: the path as received and the path with every segment's
     /// `;` parameters removed (see `NormalizedPath::unparamed`).
     pub ambiguous_path: bool,
+    /// A `set_real_ip` that ran found its header on a request from a peer in its list,
+    /// whether or not the value was usable. False when the header was absent: the peer
+    /// (a trusted proxy) named no client.
+    pub real_ip_header: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +212,8 @@ struct Walk<'t> {
     limit: Option<(String, RateCounter)>,
     /// A rule's two path views disagreed: the request is refused.
     ambiguous: bool,
+    /// See `Decision::real_ip_header`.
+    real_ip_header: bool,
     trace: Option<&'t mut Vec<String>>,
 }
 
@@ -370,6 +376,7 @@ impl Policy {
             tracked: BTreeMap::new(),
             limit: None,
             ambiguous: false,
+            real_ip_header: false,
             trace,
         };
         let Some(l) = self.listeners.get(listener) else {
@@ -388,6 +395,7 @@ impl Policy {
                 tracks: Vec::new(),
                 limited: None,
                 ambiguous_path: false,
+                real_ip_header: false,
             };
         };
 
@@ -462,6 +470,7 @@ impl Policy {
             tracks: w.tracks,
             limited,
             ambiguous_path: w.ambiguous,
+            real_ip_header: w.real_ip_header,
         }
     }
 
@@ -538,6 +547,7 @@ impl Policy {
                 w.tracks.len(),
                 w.tracked.clone(),
                 w.limit.clone(),
+                w.real_ip_header,
             );
             if last_hit.is_some() {
                 w.limit = last_hit;
@@ -561,6 +571,7 @@ impl Policy {
                     w.tracks.truncate(saved.4);
                     w.tracked = saved.5;
                     w.limit = saved.6;
+                    w.real_ip_header = saved.7;
                 }
             }
         }
@@ -626,7 +637,9 @@ impl Policy {
                     }));
                 }
                 CompiledAction::SetRealIp { list, header } => {
-                    self.real_ip(list, header, req, state)
+                    if self.real_ip(list, header, req, state) {
+                        w.real_ip_header = true;
+                    }
                 }
                 CompiledAction::Site(s) if listener_phase => {
                     return RuleResult::Done(Terminal::Site(s.clone()));
@@ -681,16 +694,24 @@ impl Policy {
         RuleResult::Continue
     }
 
-    fn real_ip(&self, list: &str, header: &HeaderName, req: &RequestFacts, state: &mut EvalState) {
+    /// Sets the client address from `header` when the peer is in `list`. Returns true when
+    /// the peer is in `list` and the header is present, usable or not.
+    fn real_ip(
+        &self,
+        list: &str,
+        header: &HeaderName,
+        req: &RequestFacts,
+        state: &mut EvalState,
+    ) -> bool {
         let Some(CompiledList::Cidrs(nets)) = self.data.lists.get(list) else {
-            return;
+            return false;
         };
         if !in_nets(nets, state.client_ip) {
-            return;
+            return false;
         }
         let mut values = req.headers.get_all(header).iter();
         let (Some(v), None) = (values.next(), values.next()) else {
-            return;
+            return req.headers.contains_key(header);
         };
         if let Some(ip) = v
             .to_str()
@@ -699,6 +720,7 @@ impl Policy {
         {
             state.client_ip = ip;
         }
+        true
     }
 }
 

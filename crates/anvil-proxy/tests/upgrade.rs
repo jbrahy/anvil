@@ -114,6 +114,7 @@ fn upgrade_headers_forwarded_unchanged_when_flagged() {
         tracks: vec![],
         limited: None,
         ambiguous_path: false,
+        real_ip_header: false,
     };
     let h = upstream_request_headers(&client, &valid, &decision, "http", true).unwrap();
     assert_eq!(h["connection"], "keep-alive, Upgrade");

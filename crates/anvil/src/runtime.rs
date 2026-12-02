@@ -990,16 +990,24 @@ impl ReloadHandle {
     /// the reload lock. Every other part of the running config, the other files' data as
     /// last read included, is compiled again unchanged; stick tables, upstream health and
     /// connection pools and the facilitator client carry over. A file that does not load or
-    /// compile keeps the running data and returns why. Returns the new entry count. Runs in
-    /// its own task, like `reload`.
-    pub(crate) async fn reload_map(&self, kind: DataKind, name: String) -> Result<usize, MapError> {
+    /// compile keeps the running data and returns why. Returns the new entry count and the
+    /// warnings (each `warning: ...`, also logged). Runs in its own task, like `reload`.
+    pub(crate) async fn reload_map(
+        &self,
+        kind: DataKind,
+        name: String,
+    ) -> Result<(usize, Vec<String>), MapError> {
         let me = self.clone();
         tokio::spawn(async move { me.reload_map_now(kind, name).await })
             .await
             .unwrap_or_else(|e| Err(MapError::Failed(vec![format!("reload-map failed: {e}")])))
     }
 
-    async fn reload_map_now(&self, kind: DataKind, name: String) -> Result<usize, MapError> {
+    async fn reload_map_now(
+        &self,
+        kind: DataKind,
+        name: String,
+    ) -> Result<(usize, Vec<String>), MapError> {
         let _one = self.inner.lock.lock().await;
         let loaded = self
             .inner
@@ -1051,6 +1059,12 @@ impl ReloadHandle {
         })
         .await
         .map_err(|e| MapError::Failed(vec![format!("reload-map failed: {e}")]))??;
+        // A list file can widen a `[trusted_proxies]` list: the same warnings as `reload`.
+        let mut diagnostics = Vec::new();
+        for w in policy.trusted_proxy_warnings() {
+            tracing::warn!("{w}");
+            diagnostics.push(format!("warning: {w}"));
+        }
         // Nothing fallible from here. The config is the running one, so the stick tables
         // (kept by identity) and the upstreams stay as they are.
         let old = self.inner.runtime.load_full();
@@ -1069,7 +1083,7 @@ impl ReloadHandle {
         }
         self.inner.runtime.store(Arc::new(runtime));
         *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
-        Ok(entries)
+        Ok((entries, diagnostics))
     }
 
     pub(crate) fn limits(&self) -> &Limits {
@@ -1862,7 +1876,8 @@ then = [{ site = "a" }]
             handle
                 .reload_map(DataKind::Map, "hosts".into())
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             2
         );
         let after = handle.runtime().load_full();
@@ -1923,7 +1938,7 @@ then = [{ site = "a" }]
         let before = handle.runtime().load_full();
         std::fs::write(&map, "a.test s\nb.test s\n").unwrap();
         let reloaded = handle.reload_map(DataKind::Map, "hosts".into()).await;
-        assert!(matches!(reloaded, Ok(2)));
+        assert!(matches!(reloaded, Ok((2, _))));
         let after = handle.runtime().load_full();
         assert!(Arc::ptr_eq(&before.handlers, &after.handlers));
     }
@@ -1975,7 +1990,7 @@ then = [{ site = "a" }]
         std::fs::remove_file(&db).unwrap();
         std::fs::write(&list, "127.0.0.0/8\n10.0.0.0/8\n").unwrap();
         let reloaded = handle.reload_map(DataKind::List, "lo".into()).await;
-        assert!(matches!(reloaded, Ok(2)), "{reloaded:?}");
+        assert!(matches!(reloaded, Ok((2, _))), "{reloaded:?}");
         assert_eq!(status(&handle.runtime().load_full().policy), 418);
     }
 

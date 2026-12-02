@@ -644,10 +644,15 @@ pub(crate) async fn send_upstream(
         upgrade,
     } = req;
     // One client may hold only its share of the upstream's requests. A trusted proxy
-    // that named no client is many clients, so it takes no slot. The slot is a guard:
-    // every return below gives it back, and so does a cancelled exchange.
-    let peer = facts.peer_ip;
-    let slot = if decision.client_ip == peer && rt.policy.is_trusted_peer(peer) {
+    // that named no client (its header absent) is many clients, so it takes no slot. A
+    // header that is present but unusable leaves the peer as the client address, so
+    // those requests share the peer's slots. The slot is a guard: every return below
+    // gives it back, and so does a cancelled exchange.
+    let peer = facts.peer_ip.to_canonical();
+    let slot = if !decision.real_ip_header
+        && decision.client_ip.to_canonical() == peer
+        && rt.policy.is_trusted_peer(peer)
+    {
         None
     } else {
         Some(
@@ -850,6 +855,7 @@ mod tests {
             tracks: vec![],
             limited: None,
             ambiguous_path: false,
+            real_ip_header: false,
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
             let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
@@ -884,6 +890,7 @@ mod tests {
             tracks: vec![],
             limited: None,
             ambiguous_path: false,
+            real_ip_header: false,
         };
         let host = Host::parse("a.test").unwrap();
         let path = NormalizedPath::parse("/").unwrap();
@@ -919,6 +926,7 @@ mod tests {
             tracks: vec![],
             limited: None,
             ambiguous_path: false,
+            real_ip_header: false,
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),
