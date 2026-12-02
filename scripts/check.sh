@@ -14,6 +14,10 @@ for tool in pebble pebble-challtestsrv; do
     echo "$tool: $(installed "$tool")"
 done
 
+# Two e2e tests hold about 260 connections each; raise a low soft file descriptor limit
+# (macOS defaults to 256), and carry on when the hard limit does not allow it.
+[ "$(ulimit -n)" = unlimited ] || [ "$(ulimit -n)" -ge 4096 ] || ulimit -n 4096 2>/dev/null || true
+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
