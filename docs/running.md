@@ -1047,6 +1047,38 @@ by a later one starts at 0. Past it a new connection fails at once with 502
 (`upstream_limit`) instead of queueing. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
+### max_requests_per_client
+
+The most requests one client address may have in flight to one upstream. From 1 to that
+upstream's `max_connections`; unset means `max(1, max_connections / 8)`, which is 128 at the
+default of 1024. A value equal to `max_connections` turns the share off.
+
+- Every proxied request, over HTTP/1 and HTTP/2, takes a slot for its client before anything is
+  dialed. The slot is held until the response body ends. For an upgrade (WebSocket) it is held
+  for the life of the tunnel.
+- A request over the share gets 503 with log term `upstream_client_limit`, no `Retry-After`, and
+  nothing is dialed. `upstream_limit` (502, the upstream's whole `max_connections` reached) is
+  unchanged.
+- The client is the address after `set_real_ip`. An IPv6 client is its /64, and an IPv4-mapped
+  address counts as its IPv4 form.
+- A request from a peer inside a `[trusted_proxies]` list that set no client address takes no
+  slot. A request from such a peer that did set one (through `set_real_ip`) is counted as that
+  client.
+- Over HTTP/2, the per-address request concurrency is otherwise `max_connections_per_ip` times
+  100 streams, so without this share one address could hold an upstream's whole `max_connections`.
+- On HTTP/1, a refused request that sent `Expect: 100-continue` receives the 100 before the 503,
+  so it may start sending its body first.
+- A reload keeps the live counts (by upstream name). A lowered value refuses new requests until
+  the client is back under it; nothing in flight is cut.
+- Small upstreams: with a small `max_connections`, one caller that is not a trusted proxy (a
+  health checker or a single internal service) is refused above `max(1, max_connections / 8)`
+  requests in flight. Raise `max_requests_per_client` for that upstream, or list the caller
+  under `[trusted_proxies]`.
+
+What remains: about eight client addresses (`max_connections / max_requests_per_client`) can
+still fill an upstream between them. A `conn_cur` or rate rule narrows that. There is no
+minimum read rate for responses, so a few clients reading slowly can still hold their slots.
+
 ### Health checks
 
 An upstream with a `health` table is checked actively, per server. Options:
@@ -2530,6 +2562,20 @@ Idle keep-alive connections that close without a request are not logged.
 ## Upgrading
 
 Changes an operator can notice after an upgrade, newest first.
+
+- **One client address can no longer hold a whole upstream (0.5.0).** Each upstream now has
+  `max_requests_per_client`, default `max(1, max_connections / 8)` (128 at the default
+  `max_connections`). A request past it gets 503 with log term `upstream_client_limit`. You see
+  new 503s if more than that many requests are in flight to one upstream from one address that
+  is not a trusted proxy: a balancer or CDN that is not under `[trusted_proxies]`, a NAT
+  gateway, a health checker, or one internal service calling an upstream with a small
+  `max_connections`. There are two fixes. List the balancer under `[trusted_proxies]` with
+  `set_real_ip`, so each user counts as their own address. Or raise `max_requests_per_client`
+  for that upstream (equal to `max_connections` turns the share off). A peer in
+  `[trusted_proxies]` that sets no client address takes no slot. `anvil validate`, `anvil run`
+  and a reload also warn when a `[trusted_proxies]` list holds a prefix shorter than /8 (IPv4)
+  or /16 (IPv6); the config still loads. On HTTP/1, a refused request that sent
+  `Expect: 100-continue` gets the 100 before the 503.
 
 - **The static root check now guards the config directory when the config is named without a
   directory.** Run as `anvil run anvil.toml` from the config's own directory, the check used to

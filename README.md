@@ -359,7 +359,7 @@ match = { src_ip = "@cloudflare_ips" }
 then = [{ set_real_ip = "cloudflare" }]
 ```
 
-`set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address.
+`set_real_ip` changes the effective client IP only when the current effective address belongs to the named CIDR list and exactly one header value contains a valid IP address. Otherwise it leaves the IP unchanged. Later `src_ip` matchers, templates, access logs, and upstream forwarding use the effective address. Listing a network under `[trusted_proxies]` also lifts both per-address limits (`max_connections_per_ip` and `max_requests_per_client`) for peers in it that set no client address, so keep the lists to the proxies themselves: `anvil validate`, `anvil run` and a reload warn about a prefix shorter than /8 (IPv4) or /16 (IPv6).
 
 Before proxying (HTTP/1, HTTP/2 and WebSocket or other upgrades alike), Anvil removes these client-supplied headers:
 
@@ -462,6 +462,7 @@ fall = 3
 | `connect_timeout` | `3s` | Bounds TCP connection and upstream TLS handshake. |
 | `timeout` | `60s` | Bounds the exchange through receipt of response headers, then each gap between response body frames. Maximum 3600 seconds. |
 | `max_connections` | `1024` | Live connections per upstream, including idle pooled connections. Range 1 to 100000. |
+| `max_requests_per_client` | `max(1, max_connections / 8)`: 128 at the default | Most requests one client address may have in flight to this upstream, from 1 to this upstream's `max_connections`. A request past it gets a 503 (`upstream_client_limit`) before anything is dialed. The client is the address after `set_real_ip`; an IPv6 client is its /64. A request from a peer inside a `[trusted_proxies]` list that set no client address takes no slot. To turn the share off, set it equal to `max_connections`. See [`max_requests_per_client`](docs/running.md#max_requests_per_client). |
 | `tls` | Absent | Absence means cleartext HTTP; presence enables TLS 1.2 or 1.3. |
 | `tls.verify` | `true` | Verifies certificate chain and server name. `false` still uses TLS but accepts any certificate. |
 | `tls.sni` | `"host"` | Uses the original request Host for SNI and pooling, or a fixed valid DNS name. |
@@ -477,6 +478,7 @@ Servers start healthy and are selected round-robin per request, skipping servers
 |---|---|---|
 | Connect or TLS failure | 502 | `upstream_connect` |
 | Connection cap reached | 502 | `upstream_limit` |
+| Client over its share of the upstream | 503 | `upstream_client_limit` |
 | Exchange timeout before response headers | 504 | `upstream_timeout` |
 | Upstream protocol error or stalled response body | 502 before headers; aborted response afterward | `upstream_abort` |
 | No server is eligible (all down, drained, or with an unresolved or stale `dns_ttl` host) | 503 | `no_server` |
@@ -568,7 +570,7 @@ Example:
 | `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 
