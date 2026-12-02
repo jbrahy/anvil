@@ -118,6 +118,55 @@ fn detect_at_prefers_the_cgroup() {
 }
 
 #[test]
+fn a_changed_memory_max_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slice = root.join("system.slice");
+    let service = slice.join("anvil.service");
+    tree(root, &(2u64 << 30).to_string(), &(4u64 << 30).to_string());
+    files(&slice, 1 << 30, 0);
+    files(&service, 1 << 30, 0);
+    let (src, warning) = MemorySource::detect_at(SERVICE, root, &root.join("meminfo"));
+    assert_eq!(warning, None);
+    let cap = Capacity::new(None, src);
+    assert_eq!(cap.report().memory_limit, Some(2 << 30));
+
+    // Lowered at runtime, rewritten in place: seen after 100 ms.
+    fs::write(slice.join("memory.max"), (3u64 << 29).to_string()).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let _ = cap.check();
+    let r = cap.report();
+    assert_eq!(r.memory_limit, Some(3 << 29));
+    assert_eq!(r.memory_available, Some((3u64 << 29) - (1 << 30)));
+
+    // `max` read later: that level no longer limits, the service does.
+    fs::write(slice.join("memory.max"), "max\n").unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let _ = cap.check();
+    let r = cap.report();
+    assert_eq!(r.memory_limit, Some(4 << 30));
+    assert_eq!(r.memory_available, Some(3 << 30));
+}
+
+#[test]
+fn the_level_with_the_least_headroom_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slice = root.join("system.slice");
+    let service = slice.join("anvil.service");
+    // The child has the smaller max but plenty of room; the parent is nearly full.
+    tree(root, &(4u64 << 30).to_string(), &(2u64 << 30).to_string());
+    files(&slice, (7u64 << 29) + (64 << 20), 64 << 20);
+    files(&service, 1 << 29, 0);
+    let (src, warning) = MemorySource::detect_at(SERVICE, root, &root.join("meminfo"));
+    assert_eq!(warning, None);
+    let r = Capacity::new(None, src).report();
+    assert_eq!(r.memory_source, "cgroup");
+    assert_eq!(r.memory_limit, Some(4 << 30));
+    assert_eq!(r.memory_available, Some(1 << 29));
+}
+
+#[test]
 fn detect_at_falls_back_to_the_host() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

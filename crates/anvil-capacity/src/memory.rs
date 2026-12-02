@@ -46,17 +46,48 @@ impl FixedMemory {
     }
 }
 
+/// One limited cgroup level and its held files.
+#[derive(Debug)]
+struct Level {
+    max: File,
+    current: File,
+    stat: File,
+}
+
+impl Level {
+    fn open(dir: &Path) -> Result<Level, String> {
+        Ok(Level {
+            max: open(&dir.join("memory.max"))?,
+            current: open(&dir.join("memory.current"))?,
+            stat: open(&dir.join("memory.stat"))?,
+        })
+    }
+
+    /// `Some(None)` when this level no longer limits (`max`); `None` on a failed read.
+    fn read(&self) -> Option<Option<MemoryReading>> {
+        let max = read_all(&self.max)?;
+        let max = max.trim();
+        if max == "max" {
+            return Some(None);
+        }
+        let max: u64 = max.parse().ok()?;
+        let current: u64 = read_all(&self.current)?.trim().parse().ok()?;
+        let inactive = parse_inactive_file(&read_all(&self.stat)?)?;
+        let used = current.saturating_sub(inactive);
+        Some(Some(MemoryReading {
+            limit: max,
+            available: max.saturating_sub(used),
+        }))
+    }
+}
+
 #[derive(Debug)]
 enum Kind {
     None,
     Fixed(Arc<FixedMemory>),
-    /// The tightest cgroup v2 limit, with `memory.current` and `memory.stat`
-    /// of the directory that sets it.
-    Cgroup {
-        max: u64,
-        current: File,
-        stat: File,
-    },
+    /// Every cgroup v2 level, anvil's own or an ancestor, that set a limit at
+    /// detect time.
+    Cgroup(Vec<Level>),
     /// `/proc/meminfo`.
     Host {
         meminfo: File,
@@ -147,14 +178,18 @@ impl MemorySource {
         cgroup_root: &Path,
         meminfo: &Path,
     ) -> (MemorySource, Option<String>) {
-        if let Some((dir, max)) = tightest_cgroup(proc_self_cgroup, cgroup_root) {
-            let current = dir.join("memory.current");
-            let stat = dir.join("memory.stat");
-            return match (open(&current), open(&stat)) {
-                (Ok(current), Ok(stat)) => checked(Kind::Cgroup { max, current, stat }, || {
-                    format!("cannot parse {}", dir.display())
+        let limited = limited_cgroups(proc_self_cgroup, cgroup_root);
+        if !limited.is_empty() {
+            let levels: Result<Vec<Level>, String> =
+                limited.iter().map(|(dir, _)| Level::open(dir)).collect();
+            return match levels {
+                Ok(levels) => checked(Kind::Cgroup(levels), || {
+                    format!(
+                        "cannot parse the cgroup memory files of {}",
+                        limited[0].0.display()
+                    )
                 }),
-                (Err(e), _) | (_, Err(e)) => off(e),
+                Err(e) => off(e),
             };
         }
         match open(meminfo) {
@@ -169,7 +204,7 @@ impl MemorySource {
         match self.kind {
             Kind::None => "none",
             Kind::Fixed(_) => "fixed",
-            Kind::Cgroup { .. } => "cgroup",
+            Kind::Cgroup(_) => "cgroup",
             Kind::Host { .. } => "host",
         }
     }
@@ -178,14 +213,17 @@ impl MemorySource {
         match &self.kind {
             Kind::None => None,
             Kind::Fixed(f) => f.read(),
-            Kind::Cgroup { max, current, stat } => {
-                let current: u64 = read_all(current)?.trim().parse().ok()?;
-                let inactive = parse_inactive_file(&read_all(stat)?)?;
-                let used = current.saturating_sub(inactive);
-                Some(MemoryReading {
-                    limit: *max,
-                    available: max.saturating_sub(used),
-                })
+            // The level with the least headroom; a failed level fails the read.
+            Kind::Cgroup(levels) => {
+                let mut tightest: Option<MemoryReading> = None;
+                for level in levels {
+                    if let Some(r) = level.read()?
+                        && tightest.is_none_or(|t| r.available < t.available)
+                    {
+                        tightest = Some(r);
+                    }
+                }
+                tightest
             }
             Kind::Host { meminfo } => {
                 let (limit, available) = parse_meminfo(&read_all(meminfo)?)?;
@@ -298,7 +336,7 @@ fn checked(kind: Kind, reason: impl FnOnce() -> String) -> (MemorySource, Option
 /// Read a held file from offset 0.
 fn read_all(f: &File) -> Option<String> {
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut chunk = [0u8; 16 * 1024];
     loop {
         match f.read_at(&mut chunk, buf.len() as u64) {
             Ok(0) => break,
@@ -336,15 +374,26 @@ pub fn parse_inactive_file(memory_stat: &str) -> Option<u64> {
 /// process's cgroup (the `0::` line of `/proc/self/cgroup`) or any ancestor.
 /// `None` when no limit is set or there is no v2 line.
 pub fn tightest_cgroup(proc_self_cgroup: &str, cgroup_root: &Path) -> Option<(PathBuf, u64)> {
-    let path = proc_self_cgroup
+    limited_cgroups(proc_self_cgroup, cgroup_root)
+        .into_iter()
+        .min_by_key(|(_, max)| *max)
+}
+
+/// Every level from the process's cgroup up to the root whose `memory.max`
+/// is a number, innermost first, with that number.
+fn limited_cgroups(proc_self_cgroup: &str, cgroup_root: &Path) -> Vec<(PathBuf, u64)> {
+    let Some(path) = proc_self_cgroup
         .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
+        .find_map(|line| line.strip_prefix("0::"))
+    else {
+        return Vec::new();
+    };
     // The path is absolute; joining it as is would replace the root.
     let rel = Path::new(path.trim().trim_start_matches('/'));
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return None;
+        return Vec::new();
     }
-    let mut best: Option<(PathBuf, u64)> = None;
+    let mut limited = Vec::new();
     for dir in rel.ancestors() {
         let dir = if dir.as_os_str().is_empty() {
             cgroup_root.to_path_buf()
@@ -357,9 +406,7 @@ pub fn tightest_cgroup(proc_self_cgroup: &str, cgroup_root: &Path) -> Option<(Pa
         let Ok(max) = text.trim().parse::<u64>() else {
             continue;
         };
-        if best.as_ref().is_none_or(|(_, b)| max < *b) {
-            best = Some((dir, max));
-        }
+        limited.push((dir, max));
     }
-    best
+    limited
 }
