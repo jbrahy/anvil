@@ -732,6 +732,44 @@ async fn max_connections_per_ip_refuses_extra() {
     assert_eq!(anvil.roundtrip(GET).await.status, 200);
 }
 
+/// Opens `n` keep-alive connections that each got a response, so the server has accepted
+/// them all, then returns them.
+async fn open_held(anvil: &Anvil, n: usize) -> Vec<Reader> {
+    let mut held = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut c = anvil.connect().await;
+        c.stream.write_all(GET.as_bytes()).await.unwrap();
+        assert_eq!(read_response(&mut c, false).await.unwrap().status, 200);
+        held.push(c);
+    }
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_ip_cap_defaults_to_256() {
+    let (_up, anvil) = simple().await;
+    let held = open_held(&anvil, 256).await;
+    let mut extra = anvil.connect().await;
+    let _ = extra.stream.write_all(GET.as_bytes()).await;
+    assert!(extra.closed().await, "the 257th connection must be closed");
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_proxy_peer_is_not_counted_against_the_per_ip_cap() {
+    let up = upstream(|_| ok("hello")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("proxies.txt");
+    std::fs::write(&list, "127.0.0.0/8\n").unwrap();
+    let global = format!(
+        "[lists.proxies]\nfile = {list:?}\nkind = \"cidr\"\n\
+         [trusted_proxies.front]\nlist = \"proxies\"\nheader = \"x-forwarded-for\"\n"
+    );
+    let anvil = start(&config(up.addr, "5s", &global, "")).await;
+    let held = open_held(&anvil, 257).await;
+    assert_eq!(held.len(), 257);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn panic_in_one_connection_task_does_not_stop_server() {
     let (_up, anvil) = simple().await;

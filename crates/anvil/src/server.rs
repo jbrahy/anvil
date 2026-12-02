@@ -94,9 +94,10 @@ pub(crate) fn start_serving(
     };
     let gate = Gate {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
-        per_ip: limits
-            .max_connections_per_ip
-            .map(|max| (max, Arc::new(Mutex::new(HashMap::new())))),
+        per_ip: (
+            reload.runtime().load().policy.max_connections_per_peer(),
+            Arc::new(Mutex::new(HashMap::new())),
+        ),
     };
     let shared = Arc::new(Shared {
         room: crate::body_room::Room::new(
@@ -527,7 +528,7 @@ type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 #[derive(Clone)]
 struct Gate {
     permits: Arc<Semaphore>,
-    per_ip: Option<(usize, IpCounts)>,
+    per_ip: (usize, IpCounts),
 }
 
 /// Holds one slot of a peer IP's connection count until dropped.
@@ -549,11 +550,13 @@ impl Drop for IpSlot {
 }
 
 impl Gate {
-    /// `Err(())` when the peer is at its limit; `Ok(None)` when there is no per-IP limit.
-    fn ip_slot(&self, ip: IpAddr) -> Result<Option<IpSlot>, ()> {
-        let Some((max, counts)) = &self.per_ip else {
+    /// `Err(())` when the peer is at its limit; `Ok(None)` when `exempt` (a trusted proxy)
+    /// is not counted.
+    fn ip_slot(&self, ip: IpAddr, exempt: bool) -> Result<Option<IpSlot>, ()> {
+        if exempt {
             return Ok(None);
-        };
+        }
+        let (max, counts) = &self.per_ip;
         let mut map = counts.lock().unwrap_or_else(|p| p.into_inner());
         let n = map.entry(ip).or_insert(0);
         if *n >= *max {
@@ -612,7 +615,8 @@ async fn accept_loop(
             continue;
         };
         // Over the per-IP limit: close without a response.
-        let Ok(slot) = gate.ip_slot(peer.ip()) else {
+        let exempt = shared.runtime.load().policy.is_trusted_peer(peer.ip());
+        let Ok(slot) = gate.ip_slot(peer.ip(), exempt) else {
             continue;
         };
         let _ = stream.set_nodelay(true);

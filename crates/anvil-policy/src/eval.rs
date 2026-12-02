@@ -180,6 +180,11 @@ pub struct Policy {
     pub(crate) data: Data,
     pub(crate) summary: Summary,
     pub(crate) limits: anvil_config::schema::Limits,
+    /// The most connections one peer address may hold: `max_connections_per_ip`, or
+    /// `DEFAULT_MAX_CONNECTIONS_PER_IP` (never above `max_connections`) when unset.
+    pub(crate) max_connections_per_peer: usize,
+    /// The cidr lists of the declared `[trusted_proxies]`.
+    pub(crate) trusted_lists: Vec<String>,
     pub(crate) upstreams: BTreeMap<String, anvil_config::schema::Upstream>,
     pub(crate) x402: Option<crate::compile::CompiledX402>,
     pub(crate) acme: Option<anvil_config::schema::Acme>,
@@ -224,6 +229,20 @@ enum Terminal {
 impl Policy {
     pub fn limits(&self) -> &anvil_config::schema::Limits {
         &self.limits
+    }
+
+    /// The most connections one peer address may hold at once.
+    pub fn max_connections_per_peer(&self) -> usize {
+        self.max_connections_per_peer
+    }
+
+    /// True when `ip` is inside a network of any declared `[trusted_proxies]` list. Such a
+    /// peer is a balancer or CDN with many clients behind it, so the per-address
+    /// connection cap does not count it.
+    pub fn is_trusted_peer(&self, ip: IpAddr) -> bool {
+        self.trusted_lists.iter().any(|name| {
+            matches!(self.data.lists.get(name), Some(CompiledList::Cidrs(nets)) if in_nets(nets, ip))
+        })
     }
 
     pub fn upstreams(&self) -> &BTreeMap<String, anvil_config::schema::Upstream> {

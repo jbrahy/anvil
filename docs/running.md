@@ -2134,7 +2134,8 @@ The access log writes one line when the tunnel ends, with `outcome` `upgrade`, `
 Before enabling WebSocket routes:
 
 - A tunnel holds its connection slots for as long as it lives, and traffic keeps it alive.
-  `max_connections_per_ip` is unlimited by default, so set it (or a `conn_cur` rule), and
+  `max_connections_per_ip` defaults to 256 (peers in `[trusted_proxies]` are not counted),
+  so lower it or add a `conn_cur` rule if that is too many, and
   size the upstream's [`max_connections`](#max_connections) for the tunnels you expect.
 - A candidate sent with `Expect: 100-continue` is answered `100 Continue` and then the 101.
 
@@ -2518,12 +2519,26 @@ Idle keep-alive connections that close without a request are not logged.
 - `Expect: 100-continue` is accepted but no `100 Continue` is sent (hyper's HTTP/2 server
   has no support for it), so a client that waits for the 100 before sending its body waits
   out its own timeout. Clients that send the body anyway are served normally.
-
 - Request data buffered for HTTP/2 is at most `max_connections` times `h2_connection_window`:
   16 GiB at the defaults of 8000 and 2 MiB. Per client address it is at most
-  `max_connections_per_ip` times `h2_connection_window` (`max_connections_per_ip` is unlimited
-  unless set). Lower either to fit the host's memory; `h2_connection_window` ranges from 65535
-  to 16777216, and a stream's window is that or 1 MiB, whichever is less.
+  `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of 256 (a peer
+  in `[trusted_proxies]` is not held to that, only to `max_connections`). Lower either to fit
+  the host's memory; `h2_connection_window` ranges from 65535 to 16777216, and a stream's
+  window is that or 1 MiB, whichever is less.
+
+## Upgrading
+
+Changes an operator can notice after an upgrade, newest first.
+
+- **`max_connections_per_ip` now has a default.** Unset used to mean no per-address cap; it now
+  means 256, or `max_connections` when that is lower. A peer address inside any
+  `[trusted_proxies]` list is not counted against it, so a CDN or balancer in front is not
+  throttled (the global `max_connections` still applies). A deployment whose clients share a
+  few addresses without being listed under `[trusted_proxies]`, such as a NAT gateway or an
+  unlisted balancer, will see connections beyond 256 per address closed without a response. List
+  the proxy under `[trusted_proxies]`, or set `max_connections_per_ip` explicitly. Setting it
+  equal to `max_connections` removes the cap. Like all `[global.limits]` values it takes a
+  restart; which peers are trusted follows a reload.
 
 ## x402 payment gate
 

@@ -513,14 +513,14 @@ Configure process-wide limits under `[global.limits]`. A reload refuses changes;
 | `max_header_bytes` | `16384` | Maximum request-head bytes, and HTTP/2 header-list limit. Range 1024 to 1048576. |
 | `max_headers` | `100` | Maximum header fields, range 1 to 1000. |
 | `max_connections` | `8000` | Global accepted-connection cap, maximum 1000000. Excess connections are closed without a response. |
-| `max_connections_per_ip` | Unlimited | Optional per-peer cap, no greater than the global cap. Excess connections are closed without a response. |
+| `max_connections_per_ip` | `256`, or `max_connections` if that is lower | Per-peer-address cap, no greater than the global cap. Excess connections are closed without a response. A peer inside any `[trusted_proxies]` list is not counted, so a CDN or balancer is not throttled; the global cap still applies to it. To turn the cap off for other peers, set it equal to `max_connections`. |
 | `h2_handler_room` | `268435456` (256 MiB) | Bytes of handler answers all HTTP/2 connections together may hold until clients take them. Maximum 536870911. Enough client addresses (`h2_handler_room / h2_handler_room_per_client`, 8 at the defaults) can use up the total, which refuses file answers but never proxied ones or `click_redirect`. A stream that gets no room from this or the per-client share within `body_timeout` is answered 503 `handler_limit`. Room held for a stream the client stopped taking returns when its connection is dropped (see `body_timeout`). |
 | `h2_handler_room_per_client` | `33554432` (32 MiB) | Bytes of handler answers one client may hold; a client is the effective client IP, for IPv6 its /64, so behind a CDN or balancer set `set_real_ip` or all its users share one share. Range 1048576 (one largest answer) to `h2_handler_room`. One direct connection holds at most 16 MiB or this, whichever is less; more streams wait for its own. |
 | `h2_connection_window` | `2097152` (2 MiB) | HTTP/2 receive window per connection, in bytes; range 65535 to 16777216. A stream's window is this or 1 MiB, whichever is less. Request data buffered for HTTP/2 is at most `max_connections` times this, and per address `max_connections_per_ip` times this; lower it to fit the host's memory. |
 | `drain_cap` | `30s` | Longest a process drain waits for requests in flight before cutting them. Range 1s to 10m. |
 | `upgrade_timeout` | `30s` | Bounds a binary upgrade handoff. Range 1s to 10m. |
 
-HTTP/2 also has fixed limits, including 100 concurrent streams per connection, a 4096-byte HPACK table, reset-stream budgets, a 16 KiB maximum frame size, fixed flow-control windows, and 20-second keep-alive intervals and timeouts. The implementation explicitly configures these rather than relying on library defaults.
+HTTP/2 also has fixed limits, including 100 concurrent streams per connection, a 4096-byte HPACK table, reset-stream budgets, a 16 KiB maximum frame size, a stream window capped at 1 MiB (the connection window is `h2_connection_window`), and 20-second keep-alive intervals and timeouts. The implementation explicitly configures these rather than relying on library defaults.
 
 ## HTTP validation and proxy safety
 

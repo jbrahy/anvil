@@ -782,6 +782,37 @@ fn limits_upper_bounds_rejected() {
 }
 
 #[test]
+fn per_ip_cap_defaults_to_256_but_never_above_max_connections() {
+    let cap = |limits: &str| {
+        let src = format!(
+            "[global.limits]\n{limits}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        compile(&src, &[]).unwrap().max_connections_per_peer()
+    };
+    assert_eq!(cap(""), 256);
+    assert_eq!(cap("max_connections = 100"), 100);
+    assert_eq!(cap("max_connections = 1000\nmax_connections_per_ip = 7"), 7);
+    assert_eq!(
+        cap("max_connections = 1000\nmax_connections_per_ip = 1000"),
+        1000
+    );
+}
+
+#[test]
+fn trusted_proxy_peers_are_exempt_from_the_per_ip_cap() {
+    let p = compile(&listener(""), FILES).unwrap();
+    assert!(p.is_trusted_peer("10.1.2.3".parse().unwrap()));
+    assert!(p.is_trusted_peer("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!p.is_trusted_peer("192.0.2.1".parse().unwrap()));
+    let none = "[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n";
+    assert!(
+        !compile(none, &[])
+            .unwrap()
+            .is_trusted_peer("10.1.2.3".parse().unwrap())
+    );
+}
+
+#[test]
 fn h2_handler_room_bounds_rejected() {
     for (limit, msg) in [
         (

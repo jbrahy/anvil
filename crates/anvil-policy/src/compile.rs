@@ -22,6 +22,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 /// A listener's `upgrade_idle_timeout` when the config sets none.
+/// The per-address connection cap when `max_connections_per_ip` is unset.
+const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
+
 const DEFAULT_UPGRADE_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Host to site-name map. Values are site names.
@@ -1547,6 +1550,12 @@ impl Policy {
                 })
             })
             .collect();
+        let trusted_lists: Vec<String> = c
+            .proxies
+            .values()
+            .flatten()
+            .map(|(list, _)| list.clone())
+            .collect();
         Ok(Policy {
             maps,
             lists,
@@ -1556,6 +1565,10 @@ impl Policy {
             data,
             summary,
             limits: cfg.global.limits.clone(),
+            max_connections_per_peer: cfg.global.limits.max_connections_per_ip.unwrap_or_else(
+                || DEFAULT_MAX_CONNECTIONS_PER_IP.min(cfg.global.limits.max_connections),
+            ),
+            trusted_lists,
             upstreams: cfg.upstreams.clone(),
             x402,
             acme: cfg.acme.clone(),
