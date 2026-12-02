@@ -2163,6 +2163,7 @@ Fixed limits, for all handlers together:
 | Limit | Answer past it | Access-log `term` |
 |---|---|---|
 | 1024 calls in flight in the process | 503 | `handler_limit` |
+| (HTTP/2) no room for the answer from `h2_handler_room_per_client` or `h2_handler_room` within `body_timeout` | 503 | `handler_limit` |
 | 10s per call | 504 | `handler_timeout` |
 | 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
 
@@ -2530,6 +2531,32 @@ Idle keep-alive connections that close without a request are not logged.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **The static root check now guards the config directory when the config is named without a
+  directory.** Run as `anvil run anvil.toml` from the config's own directory, the check used to
+  compare roots against an empty path that did not resolve, so the config's directory was not
+  guarded; the same held for a bare `credentials_file` name. It is resolved now (to the working
+  directory), and a `[handlers.static_files]` `root` that is, sits inside, or holds that
+  directory is refused by `validate`, at startup and on reload. A config that started with
+  `root = "www"` or `root = "."` beside `anvil.toml` is refused after the upgrade, with a
+  message naming "the config file's directory". Move the site's files to a directory outside
+  the config's directory and point `root` there (`../www`). A `root` elsewhere is unaffected.
+- **HTTP/2 handler answers reserve memory before the handler runs.** Room for the handler's
+  largest answer (up to 1 MiB; `click_redirect` needs none) is taken first, from three limits: 16 MiB
+  per direct connection (more streams on it wait their turn), `h2_handler_room_per_client` per
+  client address (default 32 MiB; an IPv6 client is its /64) and `h2_handler_room` in all
+  (default 256 MiB). A stream that gets no room from the last two within `body_timeout` is
+  answered 503 with log term `handler_limit`. Behind a CDN or balancer without `set_real_ip`,
+  every user arrives as the balancer's address and all of them share one client share, so file
+  answers can start to see 503 under load: set `set_real_ip` for the proxy, or raise
+  `h2_handler_room_per_client` (up to `h2_handler_room`). Proxied answers and `click_redirect`
+  need no room.
+- **An HTTP/2 response the client stops taking is cut.** A stream is cut when neither it nor
+  its connection moved 16 KiB (or a whole frame) in `body_timeout`, or the stream did not in four
+  times that; it is logged then, with term `timeout`. Its data stays with the connection, which
+  gets GOAWAY after holding a cut stream for `idle_timeout` and is dropped one `idle_timeout`
+  later, and only then does the room it held return. The access log line of a stream whose
+  answer the client does take is written when its data has been taken, not when the body is
+  dropped.
 - **`max_connections_per_ip` now has a default.** Unset used to mean no per-address cap; it now
   means 256, or `max_connections` when that is lower. A peer address inside any
   `[trusted_proxies]` list is not counted against it, so a CDN or balancer in front is not
