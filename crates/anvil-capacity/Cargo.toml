@@ -9,10 +9,18 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+libc = "0.2.191"
 tracing = "0.1.44"
 
 [dev-dependencies]
+tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 
-[lints]
-workspace = true
+# The workspace lints, except that `unsafe_code` is deny instead of forbid: the file limit
+# calls in `limit.rs` (getrlimit, setrlimit, sysctlbyname) have no safe std wrapper and
+# allow it on those functions alone.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

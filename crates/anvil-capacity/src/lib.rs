@@ -1,12 +1,14 @@
 //! Live connection admission: count held sockets and refuse a new client
 //! connection when the host lacks descriptor or memory headroom.
 
+mod limit;
 mod memory;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-pub use memory::{FixedMemory, MemorySource};
+pub use limit::{hard_fd_limit, raise_fd_limit, soft_fd_limit};
+pub use memory::{FixedMemory, MemorySource, parse_inactive_file, parse_meminfo, tightest_cgroup};
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
@@ -16,6 +18,7 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 pub struct Held;
 
 impl Held {
+    #[must_use]
     pub fn new() -> Held {
         HELD.fetch_add(1, Relaxed);
         Held
@@ -176,7 +179,7 @@ impl Capacity {
         {
             let n = gate.pending.swap(0, Relaxed);
             tracing::warn!(
-                "connections refused: {n} in the last second ({})",
+                "connections refused: {n} since the last report ({})",
                 why.as_str()
             );
         }

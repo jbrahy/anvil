@@ -110,7 +110,7 @@ fn refused_logs_at_most_once_per_second() {
     let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(
-        text.contains("connections refused: 1 in the last second (memory)"),
+        text.contains("connections refused: 1 since the last report (memory)"),
         "{text}"
     );
     let r = cap.report();

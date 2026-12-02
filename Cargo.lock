@@ -149,6 +149,8 @@ dependencies = [
 name = "anvil-capacity"
 version = "0.5.0"
 dependencies = [
+ "libc",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
