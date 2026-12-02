@@ -1210,6 +1210,33 @@ async fn h2_untaken_bodies_are_bounded_per_client() {
     assert!(line.contains("\"term\":\"handler_limit\""), "{line}");
 }
 
+/// The room is not held for good: a cut answer stays queued in h2 with its room until the
+/// stuck connection is dropped (cut, then GOAWAY after `idle_timeout`, then the drop after
+/// another). The responses and senders stay held, so that drop, not a client drop, frees the
+/// room and a refused client address gets answers again. Catches a room that never returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_room_returns_after_untaken_bodies_are_cut() {
+    let (s, _www) =
+        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (send, task) = h2_window(&s, 1).await;
+        for _ in 0..16 {
+            held.push((h2_get(&send, "/s/big.bin").await.unwrap(), send.clone()));
+        }
+        assert!(!task.is_finished());
+    }
+    let (send, _conn) = h2_window(&s, 65_535).await;
+    // Refused while the room is held.
+    assert_eq!(h2_get(&send, "/s/big.bin").await.unwrap().status(), 503);
+    // The stuck rule cuts both connections' streams within 4 x body_timeout.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (fresh, _c) = h2_window(&s, 65_535).await;
+    let r = h2_get(&fresh, "/s/big.bin").await.unwrap();
+    assert_eq!(r.status(), 200);
+    drop(held);
+}
+
 /// A neighbour that keeps taking a little does not shield a stream that takes nothing for
 /// longer than a few `body_timeout`s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
