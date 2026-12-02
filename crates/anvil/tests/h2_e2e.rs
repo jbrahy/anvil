@@ -459,6 +459,38 @@ async fn h2_settings_are_pinned() {
     assert_eq!(conn_window, Some(2_097_152 - 65_535));
 }
 
+/// Regression caught: the HTTP/2 receive windows fixed in code instead of following
+/// `h2_connection_window`. At the smallest value the server advertises a 65 535 stream
+/// window, and the connection window stays at the protocol's 65 535 (no WINDOW_UPDATE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_connection_window_is_a_setting() {
+    let t = start_h2(
+        hello().await,
+        "[global.limits]\nh2_connection_window = 65535",
+        "",
+    )
+    .await;
+    let mut raw = Raw::open(&t).await;
+    let mut settings = None;
+    let mut updates = Vec::new();
+    while settings.is_none() {
+        match raw.next(WAIT).await {
+            Ev::Settings(s) => settings = Some(s),
+            Ev::WindowUpdate(0, inc) => updates.push(inc),
+            Ev::Closed => panic!("closed"),
+            _ => {}
+        }
+    }
+    assert!(settings.unwrap().contains(&(4, 65_535)));
+    // Anything the server sends right after its SETTINGS is also read before judging.
+    while let Ok(ev) = tokio::time::timeout(Duration::from_millis(300), raw.next(WAIT)).await {
+        if let Ev::WindowUpdate(0, inc) = ev {
+            updates.push(inc);
+        }
+    }
+    assert!(updates.is_empty(), "{updates:?}");
+}
+
 /// Regression caught: a Host header that names a different site than `:authority` is
 /// accepted, so routing and the upstream could disagree about the site. 400 with an empty
 /// body on that stream only; the connection stays usable.

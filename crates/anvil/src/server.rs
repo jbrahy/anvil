@@ -106,6 +106,7 @@ pub(crate) fn start_serving(
         runtime: reload.runtime(),
         log,
         limits: conn_limits,
+        h2_connection_window: limits.h2_connection_window,
         tables: reload.tables(),
         tarpit: reload.tarpit(),
         handlers: reload.handler_runner(),

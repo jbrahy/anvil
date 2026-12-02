@@ -789,6 +789,9 @@ impl Compiler<'_> {
         if l.h2_handler_room_per_client > l.h2_handler_room {
             msgs.push("h2_handler_room_per_client must not exceed h2_handler_room".to_string());
         }
+        if !(65_535..=16_777_216).contains(&l.h2_connection_window) {
+            msgs.push("h2_connection_window must be from 65535 to 16777216".to_string());
+        }
         if l.max_connections > 1_000_000 {
             msgs.push("max_connections must be at most 1000000".to_string());
         }

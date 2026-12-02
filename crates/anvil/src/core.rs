@@ -34,6 +34,8 @@ pub(crate) struct Shared {
     pub runtime: Arc<ArcSwap<Runtime>>,
     pub log: AccessLog,
     pub limits: ConnLimits,
+    /// The HTTP/2 connection receive window, from `h2_connection_window`.
+    pub h2_connection_window: u32,
     /// The live stick tables, kept across reloads.
     pub tables: LiveTables,
     /// The tarpit's cap and shutdown release.

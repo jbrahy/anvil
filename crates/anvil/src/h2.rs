@@ -42,8 +42,8 @@ const HEADER_TABLE_SIZE: u32 = 4096;
 const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 100;
 const MAX_SEND_BUF_SIZE: usize = 65_536;
-const INITIAL_STREAM_WINDOW_SIZE: u32 = 1_048_576;
-const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2_097_152;
+/// A stream's receive window is the connection's, up to this.
+const MAX_STREAM_WINDOW_SIZE: u32 = 1_048_576;
 const MAX_FRAME_SIZE: u32 = 16_384;
 /// Response data a client must take for the write watchdog to count it as progress, unless
 /// it took all there was.
@@ -54,8 +54,9 @@ const TURN_LIMITS: u32 = 4;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The HTTP/2 server with every value set. `max_header_list_size` is `max_header_bytes`.
-fn builder(limits: &ConnLimits) -> http2::Builder<TokioExecutor> {
+/// The HTTP/2 server with every value set. `max_header_list_size` is `max_header_bytes`;
+/// the connection window is `h2_connection_window`.
+fn builder(limits: &ConnLimits, connection_window: u32) -> http2::Builder<TokioExecutor> {
     let mut b = http2::Builder::new(TokioExecutor::new());
     b.timer(TokioTimer::new())
         .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
@@ -66,8 +67,8 @@ fn builder(limits: &ConnLimits) -> http2::Builder<TokioExecutor> {
         .max_send_buf_size(MAX_SEND_BUF_SIZE)
         // Adaptive windows would replace the fixed sizes below.
         .adaptive_window(false)
-        .initial_stream_window_size(INITIAL_STREAM_WINDOW_SIZE)
-        .initial_connection_window_size(INITIAL_CONNECTION_WINDOW_SIZE)
+        .initial_stream_window_size(connection_window.min(MAX_STREAM_WINDOW_SIZE))
+        .initial_connection_window_size(connection_window)
         .max_frame_size(MAX_FRAME_SIZE)
         .keep_alive_interval(KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
@@ -107,7 +108,7 @@ pub(crate) async fn serve<IO>(
 {
     let open = Arc::new(Open::default());
     let idle = shared.limits.idle_timeout;
-    let builder = builder(&shared.limits);
+    let builder = builder(&shared.limits, shared.h2_connection_window);
     let ctx = Arc::new(Ctx {
         room: shared.room.conn_room(peer),
         shared,
@@ -1331,8 +1332,11 @@ mod tests {
         assert_eq!(MAX_PENDING_ACCEPT_RESET_STREAMS, 20);
         assert_eq!(MAX_LOCAL_ERROR_RESET_STREAMS, 100);
         assert_eq!(MAX_SEND_BUF_SIZE, 65_536);
-        assert_eq!(INITIAL_STREAM_WINDOW_SIZE, 1_048_576);
-        assert_eq!(INITIAL_CONNECTION_WINDOW_SIZE, 2_097_152);
+        assert_eq!(MAX_STREAM_WINDOW_SIZE, 1_048_576);
+        assert_eq!(
+            anvil_config::schema::Limits::default().h2_connection_window,
+            2_097_152
+        );
         assert_eq!(MAX_FRAME_SIZE, 16_384);
         assert_eq!(KEEP_ALIVE_INTERVAL, Duration::from_secs(20));
         assert_eq!(KEEP_ALIVE_TIMEOUT, Duration::from_secs(20));

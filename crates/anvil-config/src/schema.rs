@@ -458,6 +458,10 @@ pub struct Limits {
     /// Bytes of those one client address (an IPv6 /64) may hold: 1 MiB up to
     /// `h2_handler_room`. A connection holds at most 16 MiB or this, whichever is less.
     pub h2_handler_room_per_client: usize,
+    /// HTTP/2 connection receive window in bytes: 65535 to 16777216. The stream window is
+    /// this or 1 MiB, whichever is less. Request data buffered for HTTP/2 is at most
+    /// `max_connections` times this.
+    pub h2_connection_window: u32,
     /// Longest a graceful drain waits for in-flight requests: 1s to 10m.
     pub drain_cap: Duration,
     /// Longest a binary upgrade handoff may take, from the request to the new process's
@@ -482,6 +486,7 @@ impl Default for Limits {
             max_tarpit: 1024,
             h2_handler_room: 268_435_456,
             h2_handler_room_per_client: 33_554_432,
+            h2_connection_window: 2_097_152,
             drain_cap: secs(30),
             upgrade_timeout: secs(30),
         }

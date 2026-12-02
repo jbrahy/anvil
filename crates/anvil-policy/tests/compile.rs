@@ -806,6 +806,25 @@ fn h2_handler_room_bounds_rejected() {
     assert!(compile(ok, &[]).is_ok());
 }
 
+#[test]
+fn h2_connection_window_bounds_rejected() {
+    for limit in [
+        "h2_connection_window = 65534",
+        "h2_connection_window = 16777217",
+    ] {
+        let src = format!(
+            "[global.limits]\n{limit}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        one(&src, "h2_connection_window must be from 65535 to 16777216");
+    }
+    for ok in ["65535", "16777216"] {
+        let src = format!(
+            "[global.limits]\nh2_connection_window = {ok}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        );
+        assert!(compile(&src, &[]).is_ok(), "{ok}");
+    }
+}
+
 /// The config parser already refuses `"0s"`; compile refuses a zero grace that reaches it
 /// some other way. `body_min_rate = 0` (disabled) is valid.
 #[test]

@@ -28,7 +28,7 @@ const EXPECTED: &str = "
     limits.header_timeout limits.idle_timeout limits.body_timeout limits.body_min_rate
     limits.body_rate_grace limits.max_body limits.max_header_bytes limits.max_headers
     limits.max_connections limits.max_connections_per_ip limits.max_tarpit limits.h2_handler_room
-    limits.h2_handler_room_per_client limits.drain_cap
+    limits.h2_handler_room_per_client limits.h2_connection_window limits.drain_cap
     limits.upgrade_timeout
     sandbox.mode sandbox.extra_read sandbox.extra_read_write
     tls.default_cert
@@ -270,6 +270,7 @@ impl Walk {
             max_tarpit: _,
             h2_handler_room: _,
             h2_handler_room_per_client: _,
+            h2_connection_window: _,
             drain_cap: _,
             upgrade_timeout: _,
         } = limits;
@@ -287,6 +288,7 @@ impl Walk {
             "max_tarpit",
             "h2_handler_room",
             "h2_handler_room_per_client",
+            "h2_connection_window",
             "drain_cap",
             "upgrade_timeout",
         ] {

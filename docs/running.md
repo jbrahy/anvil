@@ -2519,6 +2519,12 @@ Idle keep-alive connections that close without a request are not logged.
   has no support for it), so a client that waits for the 100 before sending its body waits
   out its own timeout. Clients that send the body anyway are served normally.
 
+- Request data buffered for HTTP/2 is at most `max_connections` times `h2_connection_window`:
+  16 GiB at the defaults of 8000 and 2 MiB. Per client address it is at most
+  `max_connections_per_ip` times `h2_connection_window` (`max_connections_per_ip` is unlimited
+  unless set). Lower either to fit the host's memory; `h2_connection_window` ranges from 65535
+  to 16777216, and a stream's window is that or 1 MiB, whichever is less.
+
 ## x402 payment gate
 
 Anvil can answer a detected bot with `402 Payment Required` and serve it only after an

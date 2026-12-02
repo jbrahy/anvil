@@ -301,6 +301,7 @@ async fn handler_room_change_refused() {
     for limit in [
         "h2_handler_room = 134217728",
         "h2_handler_room_per_client = 16777216",
+        "h2_connection_window = 1048576",
     ] {
         let errs = s
             .reload(&respond(&format!("[global.limits]\n{limit}"), "two"))
