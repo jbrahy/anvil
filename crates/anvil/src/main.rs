@@ -518,6 +518,20 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
     }
 }
 
+/// A `max_connections` this shell's hard open-file limit cannot reach. `anvil run` makes
+/// the same check against its own limit at startup; a service's limit may differ.
+fn ceiling_warning(max_connections: Option<usize>) -> Option<String> {
+    let n = max_connections?;
+    let limit = anvil_capacity::hard_fd_limit().ok()?;
+    let room = anvil_capacity::room_for(limit);
+    (n > room).then(|| {
+        format!(
+            "max_connections {n} cannot be reached: the open-file limit {limit} of this shell \
+             leaves room for about {room} connections"
+        )
+    })
+}
+
 /// `anvil validate`: the summary on stdout and warnings on stderr, exit 0; or each
 /// diagnostic on stderr, exit 1.
 fn validate(config: &Path, verbose: bool) -> ExitCode {
@@ -547,6 +561,9 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 eprintln!("warning: {w}");
             }
             for w in policy.trusted_proxy_warnings() {
+                eprintln!("warning: {w}");
+            }
+            if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
                 eprintln!("warning: {w}");
             }
             if verbose {
