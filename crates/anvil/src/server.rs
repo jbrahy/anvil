@@ -833,7 +833,10 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         }
         None => None,
     };
-    let capacity = Arc::new(host_capacity(global.limits.max_connections));
+    let capacity = Arc::new(host_capacity(
+        global.limits.max_connections,
+        global.limits.h2_connection_window,
+    ));
     Ok(Opened {
         sockets,
         certs,
@@ -845,9 +848,10 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
 }
 
 /// The host's admission check, logging what limits it: the open-file limit raised to the
-/// hard limit, the memory source, and a `max_connections` the limit cannot reach. Before
-/// `confine`: afterwards neither the limit nor the memory files can be read.
-fn host_capacity(max_connections: Option<usize>) -> Capacity {
+/// hard limit, the memory source, a `max_connections` the limit cannot reach, and, with
+/// `max_connections` unset, HTTP/2 windows that could buffer more than the memory limit.
+/// Before `confine`: afterwards neither the limit nor the memory files can be read.
+fn host_capacity(max_connections: Option<usize>, h2_connection_window: u32) -> Capacity {
     let fd_limit = match anvil_capacity::raise_fd_limit() {
         Ok(limit) => Some(limit),
         Err(e) => {
@@ -867,6 +871,13 @@ fn host_capacity(max_connections: Option<usize>) -> Capacity {
     }
     let capacity = Capacity::new(fd_limit, memory);
     if let Some(w) = max_connections.and_then(|n| capacity.ceiling_warning(n)) {
+        tracing::warn!("{w}");
+    }
+    if max_connections.is_none()
+        && let (Some(fd), Some(memory)) = (fd_limit, capacity.report().memory_limit)
+        && let Some(w) =
+            anvil_capacity::h2_window_warning(fd, u64::from(h2_connection_window), memory)
+    {
         tracing::warn!("{w}");
     }
     capacity

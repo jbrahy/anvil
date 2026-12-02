@@ -89,6 +89,21 @@ pub fn room_for(fd_limit: usize) -> usize {
     fd_limit.saturating_sub(fd_reserve(fd_limit)) / 2
 }
 
+/// Startup text when `max_connections` is unset and the HTTP/2 windows of every connection
+/// the descriptor limit leaves room for could buffer more than the memory limit. The memory
+/// check gates admission only, not what an admitted connection buffers later.
+pub fn h2_window_warning(fd_limit: usize, window: u64, memory_limit: u64) -> Option<String> {
+    let room = room_for(fd_limit);
+    let buffered = room as u128 * u128::from(window);
+    (buffered > u128::from(memory_limit)).then(|| {
+        format!(
+            "max_connections is unset: about {room} connections fit the open-file limit, and their HTTP/2 windows could buffer {} GiB, more than the {} GiB memory limit; set max_connections or lower h2_connection_window",
+            buffered >> 30,
+            memory_limit >> 30
+        )
+    })
+}
+
 /// Whether one more connection fits. Descriptors are checked before memory.
 pub fn admit(
     held: usize,

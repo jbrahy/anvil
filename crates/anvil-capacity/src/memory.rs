@@ -21,6 +21,21 @@ use crate::MemoryReading;
 /// A sample older than this is refreshed by the next reader.
 const MAX_AGE_MS: u64 = 100;
 
+/// While reads fail, a warning is logged at most this often.
+const FAILED_READ_LOG_MS: u64 = 60_000;
+
+/// Whether a line gated by `last` (milliseconds of the last line, plus one; 0 means never)
+/// may be logged at `now`, claiming the turn if so. Only the caller that wins the exchange
+/// logs.
+fn take_turn(last: &AtomicU64, now: u64, interval_ms: u64) -> bool {
+    let prev = last.load(Relaxed);
+    if prev != 0 && now.saturating_sub(prev - 1) < interval_ms {
+        return false;
+    }
+    last.compare_exchange(prev, now.saturating_add(1), Relaxed, Relaxed)
+        .is_ok()
+}
+
 /// A test source whose reading can be changed while running.
 #[derive(Debug)]
 pub struct FixedMemory {
@@ -117,6 +132,8 @@ pub struct MemorySource {
     /// Read attempts, failed ones included.
     samples: AtomicU64,
     refresh: Mutex<()>,
+    /// Milliseconds since `origin` of the last failed-read warning, plus one; 0 means never.
+    failed_log: AtomicU64,
 }
 
 impl MemorySource {
@@ -132,6 +149,7 @@ impl MemorySource {
             available: AtomicU64::new(0),
             samples: AtomicU64::new(0),
             refresh: Mutex::new(()),
+            failed_log: AtomicU64::new(0),
         };
         if !matches!(src.kind, Kind::None) {
             src.refresh();
@@ -295,7 +313,12 @@ impl MemorySource {
         if self.fresh() {
             return self.cached();
         }
-        self.refresh()
+        let reading = self.refresh();
+        // Not in `refresh`: the constructor's failed first read is the startup warning.
+        if reading.is_none() && take_turn(&self.failed_log, self.now_ms(), FAILED_READ_LOG_MS) {
+            tracing::warn!("memory check: reading failed, admitting without a memory check");
+        }
+        reading
     }
 
     /// Age of the cached sample in milliseconds, if one exists.
@@ -409,4 +432,21 @@ fn limited_cgroups(proc_self_cgroup: &str, cgroup_root: &Path) -> Vec<(PathBuf, 
         limited.push((dir, max));
     }
     limited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_failed_read_warning_is_due_once_per_minute() {
+        let last = AtomicU64::new(0);
+        // The first failure warns at once, even at time 0.
+        assert!(take_turn(&last, 0, FAILED_READ_LOG_MS));
+        assert!(!take_turn(&last, 100, FAILED_READ_LOG_MS));
+        assert!(!take_turn(&last, 59_999, FAILED_READ_LOG_MS));
+        assert!(take_turn(&last, 60_000, FAILED_READ_LOG_MS));
+        assert!(!take_turn(&last, 60_001, FAILED_READ_LOG_MS));
+        assert!(take_turn(&last, 200_000, FAILED_READ_LOG_MS));
+    }
 }

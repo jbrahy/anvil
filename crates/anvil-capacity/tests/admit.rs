@@ -2,7 +2,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use anvil_capacity::{
-    Capacity, MemoryReading, MemorySource, Refusal, admit, fd_reserve, memory_floor, room_for,
+    Capacity, MemoryReading, MemorySource, Refusal, admit, fd_reserve, h2_window_warning,
+    memory_floor, room_for,
 };
 
 #[test]
@@ -72,6 +73,72 @@ fn ceiling_warning_text() {
     );
     assert_eq!(cap.ceiling_warning(461), None);
     assert_eq!(Capacity::unchecked().ceiling_warning(8000), None);
+}
+
+#[test]
+fn h2_window_warning_text() {
+    let window = 2u64 << 20;
+    assert_eq!(room_for(524_288), 235_930);
+    assert_eq!(
+        h2_window_warning(524_288, window, 8 << 30),
+        Some(
+            "max_connections is unset: about 235930 connections fit the open-file limit, and their HTTP/2 windows could buffer 460 GiB, more than the 8 GiB memory limit; set max_connections or lower h2_connection_window"
+                .into()
+        )
+    );
+    // 461 connections of 2 MiB, about 922 MiB, fit in 8 GiB.
+    assert_eq!(h2_window_warning(1024, window, 8 << 30), None);
+    // Exactly the memory limit is no warning; one byte less is.
+    let total = room_for(1024) as u64 * window;
+    assert_eq!(h2_window_warning(1024, window, total), None);
+    assert!(h2_window_warning(1024, window, total - 1).is_some());
+    // A huge limit does not overflow.
+    assert!(h2_window_warning(usize::MAX, 16 << 20, u64::MAX).is_some());
+}
+
+fn sink_subscriber(sink: &Sink) -> impl tracing::Subscriber + use<> {
+    tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .finish()
+}
+
+const READ_FAILED: &str = "memory check: reading failed, admitting without a memory check";
+
+#[test]
+fn a_failed_memory_read_warns_once_per_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let meminfo = dir.path().join("meminfo");
+    std::fs::write(&meminfo, "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n").unwrap();
+    let sink = Sink::default();
+    tracing::subscriber::with_default(sink_subscriber(&sink), || {
+        let (src, warning) = MemorySource::detect_at("", dir.path(), &meminfo);
+        assert_eq!(warning, None);
+        let cap = Capacity::new(None, src);
+        std::fs::write(&meminfo, "garbage\n").unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert_eq!(cap.check(), Ok(()), "a failed read admits");
+        }
+        assert!(cap.report().memory_samples >= 4);
+    });
+    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains(READ_FAILED), "{text}");
+}
+
+#[test]
+fn a_memory_source_failing_at_startup_does_not_warn_as_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let meminfo = dir.path().join("meminfo");
+    std::fs::write(&meminfo, "garbage\n").unwrap();
+    let sink = Sink::default();
+    tracing::subscriber::with_default(sink_subscriber(&sink), || {
+        let (_, warning) = MemorySource::detect_at("", dir.path(), &meminfo);
+        assert!(warning.is_some_and(|w| w.starts_with("memory check off")));
+    });
+    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains(READ_FAILED), "{text}");
 }
 
 #[derive(Clone, Default)]

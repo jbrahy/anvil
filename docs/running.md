@@ -1546,18 +1546,28 @@ connection that fails the check is closed at once, with no response.
 - **Memory (Linux).** A connection is admitted only while available memory is at least
   `max(5% of the limit, 64 MiB)`. Available memory comes from the cgroup v2 level, anvil's own or
   any ancestor's, that has the least headroom among those with a `memory.max` other than `max`:
-  `memory.max - (memory.current - inactive_file)`. Page cache the kernel can drop does not count
-  as used. With no limited cgroup, it is `MemAvailable` of `MemTotal` from `/proc/meminfo`. macOS
-  has no memory check. The reading is at most 100 ms old, and `memory.max` is read again each
-  time, so a `MemoryMax=` changed while anvil runs is seen. A level limited only after anvil
-  started is not seen until a restart. If memory cannot be read, anvil logs one warning at
-  startup and the memory check stays off; the descriptor check still runs.
+  `memory.max - (memory.current - inactive_file)`. Only inactive page cache is subtracted, so
+  under a cgroup limit active page cache counts as used, although the kernel can reclaim some of
+  it. With no limited cgroup, it is `MemAvailable` of `MemTotal` from `/proc/meminfo`. macOS has
+  no memory check. An admission decision uses a reading at most 100 ms old, and `memory.max` is
+  read again each time, so a `MemoryMax=` changed while anvil runs is seen. A reading is taken
+  only when a connection is checked, so the last one, which `show-capacity` shows, can be older
+  than 100 ms on an idle host (see `memory_sample_age_ms`). A level limited only after anvil
+  started is not seen until a restart. If memory cannot be read at startup, anvil logs one
+  warning and the memory check stays off; the descriptor check still runs. If a read fails
+  later, the connection is admitted without a memory check, and while reads fail anvil logs
+  `memory check: reading failed, admitting without a memory check` at most once a minute. The
+  memory check gates admission only: it does not limit what a connection buffers once admitted
+  (see [HTTP/2 notes](#http2-notes)).
 - **`max_connections`.** Optional. Unset means no fixed cap. Set, it is a hard ceiling on open
   client connections, and the live check can still refuse below it. It takes a restart to change.
   When the open-file limit cannot reach it anvil warns at startup:
   `max_connections <N> cannot be reached: the open-file limit <L> leaves room for about <M> connections`,
   where `M = (L - reserve) / 2`. `anvil validate` says the same about its own shell's limit,
-  which may differ from the service's: startup is the authoritative check.
+  which may differ from the service's: startup is the authoritative check. Unset, anvil warns at
+  startup (Linux) when the HTTP/2 windows of all `M` connections could buffer more than the
+  memory limit (see [HTTP/2 notes](#http2-notes)):
+  `max_connections is unset: about <M> connections fit the open-file limit, and their HTTP/2 windows could buffer <X> GiB, more than the <Y> GiB memory limit; set max_connections or lower h2_connection_window`.
 - **Refusals** are counted by reason: `ceiling` (`max_connections`), `descriptors` and `memory`.
   Each reason logs at most one line a second:
   `connections refused: <n> since the last report (<reason>)`. `show-capacity` reports the
@@ -1607,7 +1617,9 @@ cannot hand `MAINPID` over: expect systemd to see the main process exit and trea
 stopped, and to apply its kill mode, restart policy and runtime directory cleanup. Making it
 work takes `NotifyAccess=all` **and** the new process being started inside the unit's cgroup,
 and anvil ships nothing that does that. Under systemd, change the binary with
-`systemctl restart`, which is not gapless.
+`systemctl restart`, which is not gapless. A binary upgrade started from a shell also takes that
+shell's limits: the new process raises its soft open-file limit to the shell's hard limit, which
+may be lower than the unit's `LimitNOFILE=`, so it can admit fewer connections.
 
 **Socket activation.** With a `.socket` unit anvil serves the sockets systemd passes instead of
 binding. `anvil run` takes its sockets from `--upgrade-from` if given, else from systemd, else
@@ -2614,10 +2626,17 @@ Idle keep-alive connections that close without a request are not logged.
   out its own timeout. Clients that send the body anyway are served normally.
 - Request data buffered for HTTP/2 is at most the number of open connections times
   `h2_connection_window`: with `max_connections` set to 8000 and the default 2 MiB window,
-  16 GiB. Per client address it is at most `max_connections_per_ip` times
-  `h2_connection_window`, 512 MiB at the default of 256 (a peer in `[trusted_proxies]` is not
-  held to that, only to the connection limits). Lower either to fit the host's memory; `h2_connection_window` ranges from 65535 to 16777216, and a stream's
-  window is that or 1 MiB, whichever is less.
+  16 GiB. With `max_connections` unset, only the [admission](#connection-admission) check
+  limits open connections, so the worst case is every connection the open-file limit leaves
+  room for, `(fd_limit - reserve) / 2`, times `h2_connection_window`: at an open-file limit of
+  524288, about 235930 connections and 460 GiB. The memory check does not bound this: it gates
+  admission only, and idle connections are admitted cheaply and can fill their windows later.
+  A set `max_connections` or a smaller `h2_connection_window` is the real bound; anvil warns at
+  startup (Linux) when the unset worst case is above the memory limit. Per client address it
+  is at most `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of
+  256 (a peer in `[trusted_proxies]` is not held to that, only to a set `max_connections` and
+  the admission check). Lower either to fit the host's memory; `h2_connection_window` ranges
+  from 65535 to 16777216, and a stream's window is that or 1 MiB, whichever is less.
 
 ## Upgrading
 
@@ -2626,19 +2645,23 @@ Changes an operator can notice after an upgrade, newest first.
 - **Connections are admitted by live headroom (0.6.0).** Two groups of deployments can notice
   this.
   - **A config that relied on the default of 8000.** `max_connections` no longer has a default:
-    unset now means no fixed cap. Set `max_connections = 8000` (or your own number) to keep a
-    ceiling. A value you set still works as before and still takes a restart.
+    unset now means no fixed cap. Set `max_connections = 8000` (or your own number): it is what
+    bounds the memory HTTP/2 request buffering can take. The memory check gates admission only,
+    so unset, every connection the open-file limit leaves room for can fill its
+    `h2_connection_window` once admitted, about 460 GiB at a limit of 524288 and the default
+    window (see [HTTP/2 notes](#http2-notes)); anvil warns at startup (Linux) when that is above
+    the memory limit. A value you set still works as before and still takes a restart.
   - **A host with a low hard open-file limit, or a tight cgroup or container memory limit.**
     anvil now refuses (closes with no response) a connection when descriptors or memory run
     short, and logs `connections refused: <n> since the last report (descriptors)` or
     `(memory)`. Memory is read on Linux only. anvil raises its soft open-file limit to the hard
-    one at startup, so the hard limit your service manager sets is what counts.
-  - **To fix it,** raise `LimitNOFILE=` in the unit, or the memory limit (`MemoryMax=` or the
-    container's). Check with `anvil admin show-capacity` (add `--socket <path>` if the admin
-    socket is not `/run/anvil/admin.sock`): `fd_limit`, `sockets_held` and the `refused_*`
-    counters show which limit is short. A startup warning, `max_connections <N> cannot be
-    reached: the open-file limit <L> leaves room for about <M> connections`, says a set ceiling
-    is beyond the file limit; `anvil validate` gives the same warning for its own shell's limit.
+    one at startup, so the hard limit your service manager sets is what counts. To fix it,
+    raise `LimitNOFILE=` in the unit, or the memory limit (`MemoryMax=` or the container's).
+    Check with `anvil admin show-capacity` (add `--socket <path>` if the admin socket is not
+    `/run/anvil/admin.sock`): `fd_limit`, `sockets_held` and the `refused_*` counters show
+    which limit is short. A startup warning, `max_connections <N> cannot be reached: the
+    open-file limit <L> leaves room for about <M> connections`, says a set ceiling is beyond
+    the file limit; `anvil validate` gives the same warning for its own shell's limit.
 
   See [Connection admission](#connection-admission) for the rules and thresholds.
 
@@ -2901,11 +2924,12 @@ served again.
     for the response need a payment the facilitator accepts, but nothing is charged until settle,
     and a request held open (a slow upstream, a slow HTTP/2 stream) holds its entry. Holding 8,192
     at once refuses new payments until they end, as the facilitator in-flight cap does. Over
-    HTTP/1 the connection limits (a set `max_connections`, or the live
-    [admission](#connection-admission) check) bind first; over HTTP/2 each connection can carry
-    up to 100 streams. The cap is several times what the verify cap lets through (about 280 new
-    payments a second with a facilitator answering in 200 ms, each free to stay in flight for 29
-    seconds) and costs about 2 MiB.
+    HTTP/1 each entry in flight needs a connection of its own, so only a host that admits more
+    than 8,192 connections (a `max_connections` above that, or unset with the
+    [admission](#connection-admission) check allowing that many) can reach it; over HTTP/2 each
+    connection can carry up to 100 streams. The cap is several times what the verify cap lets
+    through (about 280 new payments a second with a facilitator answering in 200 ms, each free to
+    stay in flight for 29 seconds) and costs about 2 MiB.
 - Memory: about 250 to 290 bytes per entry (hash table and expiry index, measured), so about 19 MiB
   with the default capacity and the in-flight cap full (about 18 MiB for the 65,536 kept entries
   alone), and about 1.1 GiB at the largest `replay_capacity`.
