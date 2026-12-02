@@ -310,3 +310,70 @@ async fn response_hop_by_hop_stripped() {
     }
     assert_eq!(resp.headers()["x-keep"], "yes");
 }
+
+fn share_cfg(share: u32) -> BTreeMap<String, Upstream> {
+    let mut c = cfg(vec!["127.0.0.1:1".into()], 100, 1000);
+    c.get_mut("u").unwrap().max_requests_per_client = Some(share);
+    c
+}
+
+#[test]
+fn client_slots_are_per_client_and_unknown_upstream_is_connect() {
+    let ups = Upstreams::from_config(&share_cfg(1));
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let _held = ups.client_slot("u", a).unwrap();
+    assert!(matches!(
+        ups.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    assert!(ups.client_slot("u", "192.0.2.2".parse().unwrap()).is_ok());
+    assert!(matches!(
+        ups.client_slot("nope", a),
+        Err(ProxyError::Connect)
+    ));
+    assert_eq!(
+        ProxyError::ClientLimit.to_string(),
+        "upstream client share reached"
+    );
+    assert_eq!(
+        ProxyError::ClientLimit.status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[test]
+fn replacing_keeps_client_counts() {
+    let first = Upstreams::from_config(&share_cfg(2));
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let held = first.client_slot("u", a).unwrap();
+    let second = Upstreams::replacing(&share_cfg(2), Some(&first));
+    // Still at 1 of 2: exactly one more fits.
+    let _second_slot = second.client_slot("u", a).unwrap();
+    assert!(matches!(
+        second.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    drop(held);
+    assert!(second.client_slot("u", a).is_ok());
+}
+
+#[test]
+fn a_lowered_share_refuses_until_the_client_is_under_it() {
+    let first = Upstreams::from_config(&share_cfg(3));
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let s1 = first.client_slot("u", a).unwrap();
+    let s2 = first.client_slot("u", a).unwrap();
+    let second = Upstreams::replacing(&share_cfg(1), Some(&first));
+    // Nothing in flight is cut, and a new request is refused while 2 are held.
+    assert!(matches!(
+        second.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    drop(s1);
+    assert!(matches!(
+        second.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    drop(s2);
+    assert!(second.client_slot("u", a).is_ok());
+}

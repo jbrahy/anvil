@@ -5,7 +5,7 @@
 //! its share, or any client once the total is gone, waits up to a limit and is refused.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -39,20 +39,9 @@ impl Room {
     }
 }
 
-/// The address a client's share is kept for: an IPv6 host has a whole /64.
-fn share(client: IpAddr) -> IpAddr {
-    match client.to_canonical() {
-        IpAddr::V6(a) => {
-            let s = a.segments();
-            Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
-        }
-        v4 => v4,
-    }
-}
-
 impl Room {
     fn client(&self, client: IpAddr) -> Arc<Semaphore> {
-        let client = share(client);
+        let client = anvil_proxy::client_share(client);
         let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(live) = clients.get(&client).and_then(Weak::upgrade) {
             return live;
@@ -87,7 +76,7 @@ impl Room {
         }
         let n = u32::try_from(len).expect("1 MiB fits");
         // A proxy's connection carries many clients: one must not keep the others waiting.
-        let own = if share(conn.peer) == share(client) {
+        let own = if anvil_proxy::client_share(conn.peer) == anvil_proxy::client_share(client) {
             Some(conn.own.clone().acquire_many_owned(n).await.ok()?)
         } else {
             None

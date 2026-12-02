@@ -504,6 +504,8 @@ pub(crate) fn proxy_term(e: ProxyError) -> Term {
         ProxyError::Protocol => Term::UpstreamAbort,
         ProxyError::NoServer => Term::NoServer,
         ProxyError::Limit => Term::UpstreamLimit,
+        // Task 3 gives this its own term.
+        ProxyError::ClientLimit => Term::UpstreamLimit,
     }
 }
 

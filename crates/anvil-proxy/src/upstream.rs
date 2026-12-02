@@ -3,11 +3,12 @@
 //! only as pool keys. A server resolved through `dns.rs` has a client of its own, which
 //! is replaced when its address changes.
 
+use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
-use anvil_policy::Host;
+use anvil_policy::{DEFAULT_UPSTREAM_MAX_CONNECTIONS, Host, upstream_client_share};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -31,7 +32,6 @@ pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
 const DEFAULT_CONNECT: Duration = Duration::from_secs(3);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Pool key authority for cleartext upstreams. Never dialed, never sent.
@@ -47,6 +47,8 @@ pub enum ProxyError {
     NoServer,
     /// The upstream's `max_connections` cap is reached. Nothing was dialed.
     Limit,
+    /// The client address already holds the upstream's per-client share of requests.
+    ClientLimit,
 }
 
 impl std::fmt::Display for ProxyError {
@@ -57,6 +59,7 @@ impl std::fmt::Display for ProxyError {
             ProxyError::Protocol => "upstream protocol error",
             ProxyError::NoServer => "no upstream server is up",
             ProxyError::Limit => "upstream connection limit reached",
+            ProxyError::ClientLimit => "upstream client share reached",
         })
     }
 }
@@ -70,7 +73,7 @@ impl ProxyError {
                 StatusCode::BAD_GATEWAY
             }
             ProxyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            ProxyError::NoServer => StatusCode::SERVICE_UNAVAILABLE,
+            ProxyError::NoServer | ProxyError::ClientLimit => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -84,6 +87,10 @@ struct Pool {
     servers: Vec<Arc<ServerState>>,
     /// Connections open to the upstream, for `max_connections` (see the connector).
     live: Arc<AtomicUsize>,
+    /// Requests each client holds of the upstream, shared across reloads.
+    clients: ClientCounts,
+    /// Requests one client may hold at once, from the config that built this pool.
+    client_share: usize,
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
@@ -283,11 +290,15 @@ impl Upstreams {
                     .and_then(|p| p.pools.get(name))
                     .map(|p| p.live.clone())
                     .unwrap_or_default();
+                let clients = previous
+                    .and_then(|p| p.pools.get(name))
+                    .map(|p| p.clients.clone())
+                    .unwrap_or_default();
                 let conn = UpstreamConnector::new(
                     servers.clone(),
                     connect_timeout,
                     u.max_connections
-                        .map_or(DEFAULT_MAX_CONNECTIONS, |n| n as usize),
+                        .map_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS as usize, |n| n as usize),
                     live.clone(),
                     tls,
                 );
@@ -309,6 +320,8 @@ impl Upstreams {
                     tls: u.tls.is_some(),
                     servers,
                     live,
+                    clients,
+                    client_share: upstream_client_share(u),
                     next: AtomicUsize::new(0),
                     client,
                     moving,
@@ -335,6 +348,20 @@ impl Upstreams {
                 open_connections: s.operator.open(),
             })
         })
+    }
+
+    /// A slot of `client`'s share of requests to upstream `upstream`, held until dropped.
+    /// `Err(ClientLimit)` when the client already holds the share; an unknown upstream is
+    /// `Err(Connect)`, as in `send`. The key is the canonical address, IPv6 as its /64.
+    pub fn client_slot(
+        &self,
+        upstream: &str,
+        client: std::net::IpAddr,
+    ) -> Result<ClientSlot, ProxyError> {
+        let pool = self.pools.get(upstream).ok_or(ProxyError::Connect)?;
+        pool.clients
+            .take(client, pool.client_share)
+            .ok_or(ProxyError::ClientLimit)
     }
 
     /// Sets the admin state of server `address` (as written in the config) of
