@@ -74,7 +74,7 @@ pub(crate) const BEHAVIOR: [&str; 8] = [
     "toward upstreams anvil waits 3s to connect and 60s for a response, never retries, and \
      marks a server down for a while after 3 failed connects",
     "answers anvil generates (deny, redirect, 503) have empty bodies; error files are not used",
-    "over [global.limits] max_connections (8000 unless set) anvil closes new connections; \
+    "over [global.limits] max_connections (when set) anvil closes new connections; \
      HAProxy queues them",
     "on a TLS listener a Host the certificate does not cover gets 421",
     "compare both servers with real traffic before any cutover",

@@ -176,9 +176,15 @@ pub struct Upstream {
     pub seen: Arc<Mutex<Vec<Recorded>>>,
     /// Requests whose head arrived but whose body was cut off before it completed.
     pub aborted: Arc<Mutex<usize>>,
+    /// Connections accepted and not yet closed.
+    pub live: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Upstream {
+    pub fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Waits briefly so a late upstream log cannot slip past a following assertion.
     pub async fn settle(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -213,6 +219,8 @@ where
     let rec = seen.clone();
     let aborted = Arc::new(Mutex::new(0usize));
     let ab = aborted.clone();
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let live_all = live.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -221,7 +229,10 @@ where
             let reply = reply.clone();
             let rec = rec.clone();
             let ab = ab.clone();
+            let live = live_all.clone();
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
+                let _live = LiveGuard(live);
                 let mut r = Reader::new(stream);
                 'conn: while let Some(head) = r.read_head().await {
                     let body = if read_body {
@@ -259,6 +270,16 @@ where
         addr,
         seen,
         aborted,
+        live,
+    }
+}
+
+/// Counts one accepted connection down when its task ends.
+struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

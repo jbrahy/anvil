@@ -33,10 +33,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Every claim that lasts needs a facilitator verify, and at most 56 verify calls
 /// (`MAX_IN_FLIGHT - SETTLE_RESERVE`) run at once: with a facilitator answering in 200 ms
 /// that admits about 280 payments a second, and 8192 lets each stay in flight about 29
-/// seconds at that rate, more than a paid response should take to start. 8192 is also above
-/// the default `max_connections` (8000), so over HTTP/1 the connection limit binds first; only
-/// HTTP/2 streams (100 per connection) can reach it. Full, it refuses new payments until
-/// requests finish, as the facilitator cap does. It costs at most about 2 MiB.
+/// seconds at that rate, more than a paid response should take to start. Over HTTP/1 each
+/// claim in flight needs a connection of its own, so only a host that admits more than 8192
+/// connections, or HTTP/2 streams (100 per connection), can reach it. Full, it refuses new
+/// payments until requests finish, as the facilitator cap does. It costs at most about
+/// 2 MiB.
 pub const MAX_IN_FLIGHT_CLAIMS: usize = 8192;
 
 /// One authorization: the payer address and the EIP-3009 nonce. `Debug` shows neither.

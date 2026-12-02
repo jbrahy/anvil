@@ -18,6 +18,7 @@ workspace = true
 test-seam = ["anvil-proxy/test-seam"]
 
 [dependencies]
+anvil-capacity = { path = "../anvil-capacity" }
 anvil-config = { path = "../anvil-config" }
 anvil-message = { path = "../anvil-message" }
 anvil-proxy = { path = "../anvil-proxy" }

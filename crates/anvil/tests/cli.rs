@@ -1261,3 +1261,34 @@ fn validate_warns_about_a_very_broad_trusted_proxy_list_and_exits_zero() {
              max_requests_per_client\n",
         );
 }
+
+/// A `max_connections` the open-file limit of this shell cannot reach draws a warning
+/// naming both numbers on stderr; the config is still valid.
+#[test]
+fn validate_warns_when_max_connections_cannot_be_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        "[global.limits]\nmax_connections = 1000000\n\
+         [upstreams.up]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"up\"\n\
+         [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n",
+    )
+    .unwrap();
+    // The child inherits this process's hard limit.
+    let limit = anvil_capacity::hard_fd_limit().unwrap();
+    let room = anvil_capacity::room_for(limit);
+    if room >= 1_000_000 {
+        eprintln!("skipped: this host's hard limit {limit} allows 1000000 connections");
+        return;
+    }
+    anvil()
+        .args(["validate", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"))
+        .stderr(format!(
+            "warning: max_connections 1000000 cannot be reached: the open-file limit {limit} \
+             of this shell leaves room for about {room} connections\n"
+        ));
+}

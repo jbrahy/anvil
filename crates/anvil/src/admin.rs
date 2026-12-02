@@ -385,7 +385,9 @@ async fn accept(listener: UnixListener, context: Arc<Context>) -> io::Result<()>
                 continue;
             }
         };
-        // Over the cap: close at once.
+        // Over the cap: close at once. Admin connections are not admitted through the
+        // capacity check and not counted as held sockets: their descriptors, at most
+        // MAX_CONNECTIONS of them, fall in the descriptor reserve.
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -452,6 +454,7 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "show-maps" => show(request, "show-maps", || show_maps(handle)),
         "show-stick" => show(request, "show-stick", || show_stick(handle)),
         "show-server" => show(request, "show-server", || show_server(handle)),
+        "show-capacity" => show(request, "show-capacity", || show_capacity(handle)),
         "reload" => reload(context, request).await,
         "reload-map" => reload_map(context, request).await,
         "renew-cert" => renew_cert(context, request).await,
@@ -725,6 +728,41 @@ fn show_server(handle: &ReloadHandle) -> AdminResponse {
         })
         .collect();
     AdminResponse::success(&ServersReport { servers })
+}
+
+/// The admission state: `CapacityReport` under the same names, and the configured ceiling.
+#[derive(Serialize)]
+struct CapacityJson {
+    fd_limit: Option<usize>,
+    fd_reserve: Option<usize>,
+    sockets_held: usize,
+    memory_source: &'static str,
+    memory_limit: Option<u64>,
+    memory_available: Option<u64>,
+    memory_sample_age_ms: Option<u64>,
+    memory_samples: u64,
+    refused_ceiling: u64,
+    refused_descriptors: u64,
+    refused_memory: u64,
+    max_connections: Option<usize>,
+}
+
+fn show_capacity(handle: &ReloadHandle) -> AdminResponse {
+    let r = handle.capacity().report();
+    AdminResponse::success(&CapacityJson {
+        fd_limit: r.fd_limit,
+        fd_reserve: r.fd_reserve,
+        sockets_held: r.sockets_held,
+        memory_source: r.memory_source,
+        memory_limit: r.memory_limit,
+        memory_available: r.memory_available,
+        memory_sample_age_ms: r.memory_sample_age_ms,
+        memory_samples: r.memory_samples,
+        refused_ceiling: r.refused_ceiling,
+        refused_descriptors: r.refused_descriptors,
+        refused_memory: r.refused_memory,
+        max_connections: handle.limits().max_connections,
+    })
 }
 
 /// One stick table: its configured name and numbers. No field can hold a key.

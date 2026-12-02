@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 anvil-acme = { path = "../anvil-acme" }
+anvil-capacity = { path = "../anvil-capacity" }
 anvil-config = { path = "../anvil-config" }
 anvil-h1 = { path = "../anvil-h1" }
 anvil-handlers = { path = "../anvil-handlers" }

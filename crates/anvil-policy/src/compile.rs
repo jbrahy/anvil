@@ -772,7 +772,7 @@ impl Compiler<'_> {
             zero("body_rate_grace", l.body_rate_grace.0.is_zero()),
             zero("max_body", l.max_body == 0),
             zero("max_headers", l.max_headers == 0),
-            zero("max_connections", l.max_connections == 0),
+            zero("max_connections", l.max_connections == Some(0)),
             zero(
                 "max_connections_per_ip",
                 l.max_connections_per_ip == Some(0),
@@ -811,11 +811,12 @@ impl Compiler<'_> {
         if !(65_535..=16_777_216).contains(&l.h2_connection_window) {
             msgs.push("h2_connection_window must be from 65535 to 16777216".to_string());
         }
-        if l.max_connections > 1_000_000 {
+        if l.max_connections.is_some_and(|n| n > 1_000_000) {
             msgs.push("max_connections must be at most 1000000".to_string());
         }
         if l.max_connections_per_ip
-            .is_some_and(|n| n > l.max_connections)
+            .zip(l.max_connections)
+            .is_some_and(|(per_ip, max)| per_ip > max)
         {
             msgs.push("max_connections_per_ip must not exceed max_connections".to_string());
         }
@@ -1593,7 +1594,10 @@ impl Policy {
             summary,
             limits: cfg.global.limits.clone(),
             max_connections_per_peer: cfg.global.limits.max_connections_per_ip.unwrap_or_else(
-                || DEFAULT_MAX_CONNECTIONS_PER_IP.min(cfg.global.limits.max_connections),
+                || match cfg.global.limits.max_connections {
+                    Some(n) => DEFAULT_MAX_CONNECTIONS_PER_IP.min(n),
+                    None => DEFAULT_MAX_CONNECTIONS_PER_IP,
+                },
             ),
             trusted_lists,
             upstreams: cfg.upstreams.clone(),

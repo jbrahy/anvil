@@ -6,6 +6,7 @@
 use crate::drain::{Drain, note};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
+use anvil_capacity::Capacity;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
 use anvil_handlers::{Builder, HandlerRegistry, Runner};
@@ -503,6 +504,9 @@ struct Inner {
     sandbox: anvil_config::schema::Sandbox,
     /// Set when `anvil run` confined the process: what reloads may still read and bind.
     guard: OnceLock<crate::sandbox::Guard>,
+    /// The live admission check, read by every accept. Built from the host at startup,
+    /// not from the config: a reload keeps it.
+    capacity: Arc<ArcSwap<Capacity>>,
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -700,8 +704,25 @@ impl ReloadHandle {
                 instance: new_instance(),
                 sandbox: loaded.config.global.sandbox.clone(),
                 guard: OnceLock::new(),
+                capacity: Arc::new(ArcSwap::from_pointee(Capacity::unchecked())),
             }),
         })
+    }
+
+    /// The live admission check in force.
+    pub fn capacity(&self) -> Arc<Capacity> {
+        self.inner.capacity.load_full()
+    }
+
+    /// Replaces the live admission check; the next accept uses it. `anvil run` installs
+    /// the host's before serving; a new handle starts with `Capacity::unchecked()`.
+    pub fn set_capacity(&self, capacity: Arc<Capacity>) {
+        self.inner.capacity.store(capacity);
+    }
+
+    /// The slot the accept loops read the admission check from.
+    pub(crate) fn capacity_slot(&self) -> Arc<ArcSwap<Capacity>> {
+        self.inner.capacity.clone()
     }
 
     pub(crate) fn runtime(&self) -> Arc<ArcSwap<Runtime>> {

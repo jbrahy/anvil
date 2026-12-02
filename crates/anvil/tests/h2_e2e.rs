@@ -980,6 +980,7 @@ async fn h2_upstream_down_502() {
         addr: closed_port().await,
         seen: Default::default(),
         aborted: Default::default(),
+        live: Default::default(),
     };
     let t = start_h2(dead, "", "").await;
     let (sr, _conn) = connect(&t).await;
@@ -1235,6 +1236,7 @@ async fn big_upstream() -> (Upstream, std::sync::Arc<std::sync::atomic::AtomicBo
         addr,
         seen: Default::default(),
         aborted: Default::default(),
+        live: Default::default(),
     };
     (up, closed)
 }

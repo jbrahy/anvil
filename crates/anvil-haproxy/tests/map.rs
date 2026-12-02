@@ -1972,7 +1972,7 @@ fn global_user_is_mapped_and_flagged_as_not_applied() {
     );
     let r = run(&text);
     assert_eq!(r.config.global.user.as_deref(), Some("example"));
-    assert_eq!(r.config.global.limits.max_connections, 5);
+    assert_eq!(r.config.global.limits.max_connections, Some(5));
     assert!(reported(&r, &text, "user example").is_security());
     reported(&r, &text, "group example");
 }

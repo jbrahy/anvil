@@ -185,7 +185,7 @@ pub struct Policy {
     pub(crate) summary: Summary,
     pub(crate) limits: anvil_config::schema::Limits,
     /// The most connections one peer address may hold: `max_connections_per_ip`, or
-    /// `DEFAULT_MAX_CONNECTIONS_PER_IP` (never above `max_connections`) when unset.
+    /// `DEFAULT_MAX_CONNECTIONS_PER_IP` (never above `max_connections`, when that is set) when unset.
     pub(crate) max_connections_per_peer: usize,
     /// The cidr lists of the declared `[trusted_proxies]`.
     pub(crate) trusted_lists: Vec<String>,

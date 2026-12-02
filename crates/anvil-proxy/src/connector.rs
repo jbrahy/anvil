@@ -11,6 +11,7 @@
 
 use crate::health::{Open, ServerState};
 use crate::upstream::{BoxError, ProxyError};
+use anvil_capacity::Held;
 use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -149,6 +150,8 @@ impl Service<Uri> for UpstreamConnector {
                     return Err(timed_out().into());
                 }
             };
+            // Counted from the connect, so a failed handshake below gives it back.
+            let held = Held::new();
             let stream = match (&this.tls, name) {
                 (Some((c, _)), Some(name)) => {
                     let left = this.connect_timeout.saturating_sub(started.elapsed());
@@ -160,7 +163,7 @@ impl Service<Uri> for UpstreamConnector {
                 _ => Stream::Plain(tcp),
             };
             let open = Open::new(&server.operator);
-            Ok(Conn(TokioIo::new(stream), permit, open))
+            Ok(Conn(TokioIo::new(stream), permit, open, held))
         })
     }
 }
@@ -231,12 +234,13 @@ impl Drop for Permit {
     }
 }
 
-/// The permit and the server's open count are held for the life of the connection and
-/// released when it drops.
+/// The permit, the server's open count and the process's socket count are held for the life
+/// of the connection and released when it drops.
 pub(crate) struct Conn(
     TokioIo<Stream>,
     #[allow(dead_code)] Permit,
     #[allow(dead_code)] Open,
+    #[allow(dead_code)] Held,
 );
 
 impl Read for Conn {

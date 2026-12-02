@@ -1438,3 +1438,61 @@ fn a_reload_to_a_static_root_over_a_relative_config_directory_is_refused() {
     assert!(!creds.contains("secret"), "{creds}");
     assert!(get("/site.txt").starts_with("HTTP/1.1 200"));
 }
+
+/// `show-capacity` answers the live admission state under `CapacityReport`'s names, plus
+/// the configured ceiling. Production startup installs the host's capacity: the child here
+/// is a real `anvil run`, so a non-null `fd_limit` shows the unchecked default is not in use.
+#[test]
+fn show_capacity_reports_the_live_state() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, addr) = rig.start();
+    let r = ok(&rig.socket, "show-capacity");
+    for field in [
+        "fd_limit",
+        "fd_reserve",
+        "sockets_held",
+        "memory_source",
+        "memory_limit",
+        "memory_available",
+        "memory_sample_age_ms",
+        "memory_samples",
+        "refused_ceiling",
+        "refused_descriptors",
+        "refused_memory",
+        "max_connections",
+    ] {
+        assert!(r.get(field).is_some(), "show-capacity has no {field}");
+    }
+    assert!(r["max_connections"].is_null());
+    assert!(
+        r["fd_limit"].as_u64().is_some_and(|n| n > 0),
+        "startup did not install the host capacity: {r}"
+    );
+    assert!(r["fd_reserve"].as_u64().is_some_and(|n| n >= 64));
+    for reason in ["refused_ceiling", "refused_descriptors", "refused_memory"] {
+        assert_eq!(r[reason], 0, "{reason}");
+    }
+    // An open client connection is a held socket.
+    let mut client = TcpStream::connect(&addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    let mut seen = [0u8; 1];
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    client.read_exact(&mut seen).unwrap();
+    let r = ok(&rig.socket, "show-capacity");
+    assert!(r["sockets_held"].as_u64().is_some_and(|n| n >= 1), "{r}");
+    drop(client);
+    // The command takes no fields.
+    let r = ask(&rig.socket, json!({ "cmd": "show-capacity", "x": "y" }));
+    assert_refused(&r);
+    assert_eq!(r["error"], "show-capacity takes no fields");
+}
+
+#[test]
+fn show_capacity_reports_a_set_ceiling() {
+    let rig = Rig::new("[global.limits]\nmax_connections = 321\n", LISTENER);
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-capacity");
+    assert_eq!(r["max_connections"], 321);
+}

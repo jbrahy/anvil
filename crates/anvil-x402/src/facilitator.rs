@@ -5,6 +5,7 @@
 
 use crate::cdp::Jwt;
 use crate::types::{PaymentRequirements, SettleResponse, VerifyResponse};
+use anvil_capacity::Held;
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Uri, header::AUTHORIZATION};
 use http_body_util::{BodyExt, Full};
@@ -348,17 +349,20 @@ impl tower_service::Service<Uri> for Connector {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
             let connect = async {
                 let tcp = TcpStream::connect((host.as_str(), port)).await?;
-                tls.connect(name, tcp).await
+                // Counted from the connect, so a failed or timed-out handshake gives it
+                // back with the socket.
+                let held = Held::new();
+                Ok::<_, io::Error>((tls.connect(name, tcp).await?, held))
             };
-            let stream = tokio::time::timeout(timeout, connect)
+            let (stream, held) = tokio::time::timeout(timeout, connect)
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-            Ok(Conn(TokioIo::new(stream)))
+            Ok(Conn(TokioIo::new(stream), held))
         })
     }
 }
 
-struct Conn(TokioIo<TlsStream<TcpStream>>);
+struct Conn(TokioIo<TlsStream<TcpStream>>, #[allow(dead_code)] Held);
 
 impl Read for Conn {
     fn poll_read(

@@ -7,6 +7,7 @@ use crate::dispatch::{Transport, handle_conn};
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
+use anvil_capacity::{Capacity, Held, MemorySource, Refusal};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
@@ -93,11 +94,12 @@ pub(crate) fn start_serving(
         body_rate_grace: limits.body_rate_grace.0,
     };
     let gate = Gate {
-        permits: Arc::new(Semaphore::new(limits.max_connections)),
+        permits: limits.max_connections.map(|n| Arc::new(Semaphore::new(n))),
         per_ip: (
             reload.runtime().load().policy.max_connections_per_peer(),
             Arc::new(Mutex::new(HashMap::new())),
         ),
+        capacity: reload.capacity_slot(),
     };
     let shared = Arc::new(Shared {
         room: crate::body_room::Room::new(
@@ -527,8 +529,11 @@ type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 #[derive(Clone)]
 struct Gate {
-    permits: Arc<Semaphore>,
+    /// The `max_connections` ceiling; `None` when unset, and then no permit is taken.
+    permits: Option<Arc<Semaphore>>,
     per_ip: (usize, IpCounts),
+    /// The live admission check, read anew on every accept.
+    capacity: Arc<arc_swap::ArcSwap<Capacity>>,
 }
 
 /// Holds one slot of a peer IP's connection count until dropped.
@@ -609,11 +614,32 @@ async fn accept_loop(
                 continue;
             }
         };
+        let capacity = gate.capacity.load();
         // Over max_connections: close at once, no response. The permit is taken only now,
         // so idle listeners hold none.
-        let Ok(permit) = gate.permits.clone().try_acquire_owned() else {
-            continue;
+        let permit = match &gate.permits {
+            Some(permits) => match permits.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    capacity.refused(Refusal::Ceiling);
+                    continue;
+                }
+            },
+            None => None,
         };
+        // Too little descriptor or memory headroom left: close at once, no response. The
+        // check and `Held::new` below are synchronous with no await between, so concurrent
+        // accepts can pass the check together: the threshold is exceeded by at most the
+        // number of accept loops running at once on separate workers, which the reserve
+        // absorbs.
+        if let Err(why) = capacity.check() {
+            capacity.refused(why);
+            continue;
+        }
+        // The client socket, counted for as long as the connection task holds it. Its
+        // stream never leaves that task: TLS, HTTP/1, HTTP/2 and an upgrade tunnel all
+        // run inside it.
+        let held = Held::new();
         // Over the per-IP limit: close without a response.
         let exempt = shared.runtime.load().policy.is_trusted_peer(peer.ip());
         let Ok(slot) = gate.ip_slot(peer.ip(), exempt) else {
@@ -629,6 +655,7 @@ async fn accept_loop(
         spawn_conn(async move {
             let _permit = permit;
             let _slot = slot;
+            let _held = held;
             let ip = peer.ip();
             let served = async move {
                 let Some(config) = tls else {
@@ -747,6 +774,9 @@ pub struct Opened {
     pub(crate) guard: Option<crate::sandbox::Guard>,
     /// Set by `confine`: the capabilities are gone.
     pub(crate) confined: bool,
+    /// The host's admission check: the open-file limit and memory source, read before
+    /// `confine`.
+    capacity: Arc<Capacity>,
 }
 
 impl Opened {
@@ -803,13 +833,54 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         }
         None => None,
     };
+    let capacity = Arc::new(host_capacity(
+        global.limits.max_connections,
+        global.limits.h2_connection_window,
+    ));
     Ok(Opened {
         sockets,
         certs,
         admin,
         guard: None,
         confined: false,
+        capacity,
     })
+}
+
+/// The host's admission check, logging what limits it: the open-file limit raised to the
+/// hard limit, the memory source, a `max_connections` the limit cannot reach, and, with
+/// `max_connections` unset, HTTP/2 windows that could buffer more than the memory limit.
+/// Before `confine`: afterwards neither the limit nor the memory files can be read.
+fn host_capacity(max_connections: Option<usize>, h2_connection_window: u32) -> Capacity {
+    let fd_limit = match anvil_capacity::raise_fd_limit() {
+        Ok(limit) => Some(limit),
+        Err(e) => {
+            tracing::warn!("cannot raise the open-file limit: {e}");
+            match anvil_capacity::soft_fd_limit() {
+                Ok(limit) => Some(limit),
+                Err(e) => {
+                    tracing::warn!("descriptor check off: cannot read the open-file limit: {e}");
+                    None
+                }
+            }
+        }
+    };
+    let (memory, warning) = MemorySource::detect();
+    if let Some(w) = warning {
+        tracing::warn!("{w}");
+    }
+    let capacity = Capacity::new(fd_limit, memory);
+    if let Some(w) = max_connections.and_then(|n| capacity.ceiling_warning(n)) {
+        tracing::warn!("{w}");
+    }
+    if max_connections.is_none()
+        && let (Some(fd), Some(memory)) = (fd_limit, capacity.report().memory_limit)
+        && let Some(w) =
+            anvil_capacity::h2_window_warning(fd, u64::from(h2_connection_window), memory)
+    {
+        tracing::warn!("{w}");
+    }
+    capacity
 }
 
 fn admin_error(path: &Path, e: io::Error) -> io::Error {
@@ -830,6 +901,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         admin,
         guard,
         confined,
+        capacity,
     } = opened;
     let limits = &loaded.config.global.limits;
     let mut handoff = None;
@@ -866,6 +938,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         None => (None, None),
     };
     let Prepared { reload, listeners } = prepare_with(loaded, policy, certs, sockets, acme_gate)?;
+    reload.set_capacity(capacity);
     if let Some(guard) = guard {
         reload.set_guard(guard);
     }
