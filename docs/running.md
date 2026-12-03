@@ -2646,7 +2646,7 @@ Idle keep-alive connections that close without a request are not logged.
 
 Changes an operator can notice after an upgrade, newest first.
 
-- **`click_redirect` refuses a token parameter already in `click_server_url` (unreleased).**
+- **`click_redirect` refuses a token parameter already in `click_server_url` (0.7.0).**
   The new `token_params` setting (default `["token"]`) names the query parameters the token
   is sent under. Only a deployment whose `click_server_url` already carries one of those
   names in its query can notice this: with the default, a URL such as
