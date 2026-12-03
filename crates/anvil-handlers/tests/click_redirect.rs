@@ -1160,8 +1160,13 @@ fn token_params_are_validated() {
     assert!(errors.iter().all(|e| e.len() < 200), "{errors:?}");
     let huge_twice = format!("[\"{0}\", \"{0}\"]", "a".repeat(10_000));
     let errors = refused(&huge_twice, url);
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors.iter().all(|e| e.len() < 200), "{errors:?}");
+    assert_eq!(
+        errors,
+        [
+            "token_params entry is longer than 64 bytes",
+            "token_params entry longer than 64 bytes is listed twice",
+        ]
+    );
     // A name the URL's own query already has: the click server would get it twice, the
     // first time empty. A click server may split on `;` as well as `&`, decode the name,
     // or ignore its case, so each of those counts.

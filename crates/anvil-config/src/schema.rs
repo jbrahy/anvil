@@ -119,8 +119,8 @@ pub struct ClickRedirect {
     #[serde(default = "default_token_prefix")]
     pub token_prefix: String,
     /// The query parameter names the token is sent under, in this order. 1 to 8 names, each
-    /// 1 to 64 of `A-Z a-z 0-9 - _ .`, none repeated and none already in
-    /// `click_server_url`'s query.
+    /// 1 to 64 of `A-Z a-z 0-9 - _ .`, none repeated (case ignored) and none already in
+    /// `click_server_url`'s query (however a server splits or decodes it).
     #[serde(default = "default_token_params")]
     pub token_params: Vec<String>,
     /// A name without a dot matches any label of a host; with a dot, that host and its

@@ -2655,7 +2655,8 @@ Changes an operator can notice after an upgrade, newest first.
   `anvil validate`, at startup and on reload (a refused reload keeps the running config).
   The comparison ignores case, decodes each name and splits the query on `;` as well as `&`.
   To fix it, remove that parameter from `click_server_url`, or set `token_params` to other
-  names. A config without it sends the same request as before. See
+  names. A config whose `click_server_url` has no such parameter sends the same request as
+  before. See
   [click_redirect](#click_redirect).
 
 - **Connections are admitted by live headroom (0.6.0).** Two groups of deployments can notice
