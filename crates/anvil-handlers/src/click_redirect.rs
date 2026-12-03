@@ -96,11 +96,33 @@ impl ClickRedirectConfig {
                 "token_params has more than {MAX_TOKEN_PARAMS} entries"
             ));
         }
-        let mut params = BTreeSet::new();
+        // Lowercased: a click server may read names without regard to case.
+        let mut seen = BTreeSet::new();
         let mut repeated = BTreeSet::new();
         for name in s.token_params.iter().take(MAX_TOKEN_PARAMS) {
+            let long = name.len() > MAX_TOKEN_PARAM_LEN;
+            let key = name.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                if repeated.insert(key) {
+                    errors.push(if long {
+                        format!(
+                            "token_params entry longer than {MAX_TOKEN_PARAM_LEN} bytes is \
+                             listed twice"
+                        )
+                    } else {
+                        format!("token_params entry {name:?} is listed twice (case is ignored)")
+                    });
+                }
+                continue;
+            }
+            if long {
+                // Not echoed: it can be any length.
+                errors.push(format!(
+                    "token_params entry is longer than {MAX_TOKEN_PARAM_LEN} bytes"
+                ));
+                continue;
+            }
             let name_ok = !name.is_empty()
-                && name.len() <= MAX_TOKEN_PARAM_LEN
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
@@ -109,10 +131,6 @@ impl ClickRedirectConfig {
                     "token_params entry {name:?} must be 1 to {MAX_TOKEN_PARAM_LEN} of \
                      A-Z a-z 0-9 - _ ."
                 ));
-            } else if !params.insert(name.as_str()) {
-                if repeated.insert(name.as_str()) {
-                    errors.push(format!("token_params entry {name:?} is listed twice"));
-                }
             } else if endpoint.as_ref().is_some_and(|e| e.has_param(name)) {
                 // The click server would get it twice, the URL's copy first.
                 errors.push(format!(

@@ -2279,12 +2279,13 @@ the cap (503s) rather than piling up blocked threads past it.
 
 ### click_redirect
 
-> **Confirm the click server protocol before any real use.** anvil sends
-> `GET <click_server_url>` with the token in the query parameters named by `token_params`
-> (default `token`), the client IP in
+> **Replacing an HAProxy Lua click redirect.** anvil sends `GET <click_server_url>` with the
+> token in the query parameters named by `token_params` (default `token`), the client IP in
 > `X-Forwarded-For` and the client's `User-Agent`, and reads `destination_url` from a JSON
-> object. The request shape is an assumption: it has not been verified against the production
-> Lua (`follow_redirects.lua`), which is not in this repository.
+> object. The HAProxy Lua click redirect this handler was checked against (reviewed
+> 2026-12-02) sends `?click_id=<token>`, so replacing it needs `token_params = ["click_id"]`
+> and no `click_id` in `click_server_url`. Check the rest of the request against your own
+> click server before real use.
 
 It takes a token from the path, asks the click server where that visitor should go, follows
 that URL's redirects itself, and answers a 302 to where the chain ended. A worked example,
@@ -2315,7 +2316,7 @@ For `GET /Aabc12345` from `203.0.113.9`:
 |---|---|---|
 | `click_server_url` | required | The endpoint, `http` or `https`, with a host, no userinfo and no fragment, at most 2048 bytes. The token is added to its query (see `token_params`); a query it already has is kept, before the token. |
 | `token_prefix` | `"/A"` | What the path starts with. It begins with `/`, has at most 64 characters of `A-Z a-z 0-9 / - _ .` |
-| `token_params` | `["token"]` | The query parameter names the click server reads the token from. The token is added once under each name, in list order, after `click_server_url`'s own query. 1 to 8 names, each 1 to 64 characters of `A-Z a-z 0-9 - _ .`, none listed twice. A name already in `click_server_url`'s query is refused (remove it from the URL): a URL copied with an empty `?click_id=` would otherwise send `click_id=&click_id=<token>`. This holds for the default too, so a `click_server_url` with its own `token` parameter needs `token_params` set to other names. |
+| `token_params` | `["token"]` | The query parameter names the click server reads the token from. The token is added once under each name, in list order, after `click_server_url`'s own query. 1 to 8 names, each 1 to 64 characters of `A-Z a-z 0-9 - _ .`, none listed twice (case is ignored: `Token` and `token` are the same name). A name already in `click_server_url`'s query is refused (remove it from the URL): a URL copied with an empty `?click_id=` would otherwise send `click_id=&click_id=<token>`. Since a click server may read the query either way, that check ignores case, decodes each name (`tok%65n` is `token`) and splits the query on `;` as well as `&` (`?a=1;click_id=` has `click_id`). It holds for the default too, so a `click_server_url` with its own `token` parameter needs `token_params` set to other names. |
 | `blocked_domains` | `["google", "bing", "yahoo"]` | Hosts never fetched or redirected to. An entry without a dot matches any label (`google` matches `www.google.co.uk`); one with a dot matches that host and its subdomains. Setting the list replaces the defaults. IP addresses are refused here. |
 | `insecure_hosts` | `[]` | Hosts, matched exactly, whose TLS certificates are not verified, the click server included. Each such connection logs a warning naming the host. |
 
@@ -2644,6 +2645,18 @@ Idle keep-alive connections that close without a request are not logged.
 ## Upgrading
 
 Changes an operator can notice after an upgrade, newest first.
+
+- **`click_redirect` refuses a token parameter already in `click_server_url` (unreleased).**
+  The new `token_params` setting (default `["token"]`) names the query parameters the token
+  is sent under. Only a deployment whose `click_server_url` already carries one of those
+  names in its query can notice this: with the default, a URL such as
+  `http://click.internal/click?token=` or `...?Token=1`. Before, anvil sent the parameter
+  twice (the URL's copy first, then `token=<token>`); now the config is refused by
+  `anvil validate`, at startup and on reload (a refused reload keeps the running config).
+  The comparison ignores case, decodes each name and splits the query on `;` as well as `&`.
+  To fix it, remove that parameter from `click_server_url`, or set `token_params` to other
+  names. A config without it sends the same request as before. See
+  [click_redirect](#click_redirect).
 
 - **Connections are admitted by live headroom (0.6.0).** Two groups of deployments can notice
   this.

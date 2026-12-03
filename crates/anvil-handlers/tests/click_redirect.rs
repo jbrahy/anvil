@@ -1068,6 +1068,17 @@ async fn token_params_follow_the_urls_own_query() {
     assert_eq!(click_query(&w), "src=sms&click_id=tok42");
 }
 
+/// Regression caught: a click server URL ending in an empty query (`?`) sends anything but
+/// exactly `token=<token>` (a stray `&`, or the `?` doubled).
+#[tokio::test]
+async fn token_params_after_an_empty_query() {
+    let (w, _a) = token_world().await;
+    let h = handler_at(&w, "?", "");
+    let r = h.handle(&get("/Atok42")).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(click_query(&w), "token=tok42");
+}
+
 /// Regression caught: a `token_params` list that would send a malformed, repeated or
 /// shadowed parameter is accepted, or a refusal repeats `click_server_url` (which may
 /// carry a key).
@@ -1104,10 +1115,7 @@ fn token_params_are_validated() {
         ),
         (
             long.as_str(),
-            format!(
-                "token_params entry \"{}\" must be 1 to 64 of A-Z a-z 0-9 - _ .",
-                "a".repeat(65)
-            ),
+            "token_params entry is longer than 64 bytes".to_owned(),
         ),
         (
             "[\"cl\u{ef}ck\"]",
@@ -1127,38 +1135,64 @@ fn token_params_are_validated() {
         ),
         (
             "[\"click_id\", \"token\", \"click_id\"]",
-            "token_params entry \"click_id\" is listed twice".to_owned(),
+            "token_params entry \"click_id\" is listed twice (case is ignored)".to_owned(),
+        ),
+        (
+            "[\"Token\", \"token\"]",
+            "token_params entry \"token\" is listed twice (case is ignored)".to_owned(),
         ),
     ];
     for (list, message) in &cases {
         assert_eq!(refused(list, url), std::slice::from_ref(message), "{list}");
     }
-    // A name the URL's own query already has: the click server would get it twice, the
-    // first time empty.
-    let shadowed = "http://c.test/x?key=SEKRET123&click_id=";
+    // A repeated bad name: one syntax error and one repeat, not the same error twice.
     assert_eq!(
-        refused("[\"click_id\"]", shadowed),
+        refused("[\"a b\", \"a b\"]", url),
         [
-            "token_params entry \"click_id\" is already a parameter in click_server_url's \
-          query: remove it from click_server_url"
+            "token_params entry \"a b\" must be 1 to 64 of A-Z a-z 0-9 - _ .",
+            "token_params entry \"a b\" is listed twice (case is ignored)",
         ]
     );
-    // The default name counts too, and the comparison is of the decoded name.
-    assert_eq!(
-        refused("[\"token\"]", "http://c.test/x?key=SEKRET123&tok%65n=1").len(),
-        1
-    );
+    // A long name is never echoed, however long.
+    let huge = format!("[\"{}\"]", "a".repeat(10_000));
+    let errors = refused(&huge, url);
+    assert_eq!(errors, ["token_params entry is longer than 64 bytes"]);
+    assert!(errors.iter().all(|e| e.len() < 200), "{errors:?}");
+    let huge_twice = format!("[\"{0}\", \"{0}\"]", "a".repeat(10_000));
+    let errors = refused(&huge_twice, url);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().all(|e| e.len() < 200), "{errors:?}");
+    // A name the URL's own query already has: the click server would get it twice, the
+    // first time empty. A click server may split on `;` as well as `&`, decode the name,
+    // or ignore its case, so each of those counts.
+    let shadowed = |name: &str| {
+        format!(
+            "token_params entry \"{name}\" is already a parameter in click_server_url's \
+             query: remove it from click_server_url"
+        )
+    };
+    for (query, list, name) in [
+        ("key=SEKRET123&click_id=", "[\"click_id\"]", "click_id"),
+        ("key=SEKRET123&click_id", "[\"click_id\"]", "click_id"),
+        ("a=1;click_id=&key=SEKRET123", "[\"click_id\"]", "click_id"),
+        ("Click_ID=&key=SEKRET123", "[\"click_id\"]", "click_id"),
+        ("key=SEKRET123&tok%65n=1", "[\"token\"]", "token"),
+        ("key=SEKRET123", "[\"Key\"]", "Key"),
+    ] {
+        assert_eq!(
+            refused(list, &format!("http://c.test/x?{query}")),
+            [shadowed(name)],
+            "{query}"
+        );
+    }
+    // The default name counts too.
     let errors = config("click_server_url = \"http://c.test/x?token=1&key=SEKRET123\"")
         .expect_err("the default name in the URL's query");
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("\"token\""), "{errors:?}");
-    assert!(!errors[0].contains("SEKRET123"), "{errors:?}");
-    // Names differing only in case are different parameters.
+    assert_eq!(errors, [shadowed("token")]);
+    // A name that only contains another is not it.
     assert!(
-        config(&format!(
-            "click_server_url = \"{url}\"\ntoken_params = [\"Key\"]"
-        ))
-        .is_ok()
+        config("click_server_url = \"http://c.test/x?my_click_id=1;click_idx=2\"\ntoken_params = [\"click_id\"]")
+            .is_ok()
     );
 }
 

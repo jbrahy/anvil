@@ -255,9 +255,15 @@ impl Endpoint {
         url
     }
 
-    /// Whether the endpoint's own query has a parameter named `name` (compared decoded).
+    /// Whether the endpoint's own query has a parameter a server could read as `name`:
+    /// pairs split on `&` and on `;`, each name form-decoded, compared ignoring ASCII case.
     pub(crate) fn has_param(&self, name: &str) -> bool {
-        self.0.query_pairs().any(|(n, _)| n == name)
+        let Some(query) = self.0.query() else {
+            return false;
+        };
+        query.split(['&', ';']).any(|pair| {
+            url::form_urlencoded::parse(pair.as_bytes()).any(|(n, _)| n.eq_ignore_ascii_case(name))
+        })
     }
 }
 
