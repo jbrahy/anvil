@@ -2280,7 +2280,8 @@ the cap (503s) rather than piling up blocked threads past it.
 ### click_redirect
 
 > **Confirm the click server protocol before any real use.** anvil sends
-> `GET <click_server_url>` with the query parameter `token`, the client IP in
+> `GET <click_server_url>` with the token in the query parameters named by `token_params`
+> (default `token`), the client IP in
 > `X-Forwarded-For` and the client's `User-Agent`, and reads `destination_url` from a JSON
 > object. The request shape is an assumption: it has not been verified against the production
 > Lua (`follow_redirects.lua`), which is not in this repository.
@@ -2301,7 +2302,8 @@ then = [{ handler = "click_redirect" }]
 For `GET /Aabc12345` from `203.0.113.9`:
 
 1. The token is `abc12345`: the path after `token_prefix`.
-2. anvil calls `GET http://click.internal:8080/click?token=abc12345` with
+2. anvil calls `GET http://click.internal:8080/click?token=abc12345` (the default
+   `token_params`; with `token_params = ["click_id"]` it is `?click_id=abc12345`) with
    `X-Forwarded-For: 203.0.113.9`, the visitor's `User-Agent`, `Accept: application/json`,
    `Host` and `Connection: close`.
 3. The click server answers, say, `{"destination_url": "https://offer.example/start"}`.
@@ -2311,14 +2313,15 @@ For `GET /Aabc12345` from `203.0.113.9`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `click_server_url` | required | The endpoint, `http` or `https`, with a host, no userinfo and no fragment, at most 2048 bytes. `token` is added to its query. |
+| `click_server_url` | required | The endpoint, `http` or `https`, with a host, no userinfo and no fragment, at most 2048 bytes. The token is added to its query (see `token_params`); a query it already has is kept, before the token. |
 | `token_prefix` | `"/A"` | What the path starts with. It begins with `/`, has at most 64 characters of `A-Z a-z 0-9 / - _ .` |
+| `token_params` | `["token"]` | The query parameter names the click server reads the token from. The token is added once under each name, in list order, after `click_server_url`'s own query. 1 to 8 names, each 1 to 64 characters of `A-Z a-z 0-9 - _ .`, none listed twice. A name already in `click_server_url`'s query is refused (remove it from the URL): a URL copied with an empty `?click_id=` would otherwise send `click_id=&click_id=<token>`. This holds for the default too, so a `click_server_url` with its own `token` parameter needs `token_params` set to other names. |
 | `blocked_domains` | `["google", "bing", "yahoo"]` | Hosts never fetched or redirected to. An entry without a dot matches any label (`google` matches `www.google.co.uk`); one with a dot matches that host and its subdomains. Setting the list replaces the defaults. IP addresses are refused here. |
 | `insecure_hosts` | `[]` | Hosts, matched exactly, whose TLS certificates are not verified, the click server included. Each such connection logs a warning naming the host. |
 
-Each list holds at most 1024 entries. Certificates are verified for every other host,
-against the system roots (which the `SSL_CERT_FILE` and `SSL_CERT_DIR` environment
-variables can change). No proxy environment variable is read.
+`blocked_domains` and `insecure_hosts` each hold at most 1024 entries. Certificates are
+verified for every other host, against the system roots (which the `SSL_CERT_FILE` and
+`SSL_CERT_DIR` environment variables can change). No proxy environment variable is read.
 
 **Requests.**
 

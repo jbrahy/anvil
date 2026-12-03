@@ -114,6 +114,7 @@ bot_list_extra = "bots-extra.list"  # adds to it
 [handlers.click_redirect]
 click_server_url = "http://127.0.0.1:18205/click"
 token_prefix = "/go/"
+token_params = ["click_id", "token"] # the token is sent as ?click_id=<token>&token=<token>
 blocked_domains = ["blocked.example.test", "tracker"]
 insecure_hosts = ["localhost"]      # the certificates of these hosts are NOT verified
 

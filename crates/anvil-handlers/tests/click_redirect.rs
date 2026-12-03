@@ -990,6 +990,199 @@ fn debug_hides_the_click_server_url() {
     assert!(!format!("{parsed:?}").contains("k3y"));
 }
 
+// ---------------------------------------------------------------- token_params
+
+/// The query string of the one request the click server got.
+fn click_query(w: &World) -> String {
+    let seen = w.click.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the click server was not called exactly once"
+    );
+    let (path, query) = seen[0].target.split_once('?').expect("no query");
+    assert_eq!(path, "/click");
+    query.to_owned()
+}
+
+/// A handler whose click server URL is the fixture's plus `suffix`, with `extra` config.
+fn handler_at(w: &World, suffix: &str, extra: &str) -> ClickRedirectHandler {
+    let cfg = config(&format!(
+        "click_server_url = \"{}{suffix}\"\n{extra}",
+        w.click_url()
+    ))
+    .unwrap();
+    ClickRedirectHandler::new(cfg, w.client())
+}
+
+/// A World whose click server sends every token to a destination that answers 200.
+async fn token_world() -> (World, Fake) {
+    let w = World::new().await;
+    let a = Fake::start().await;
+    a.ok("/");
+    w.site("a.test", PUB1, 80, &a);
+    w.destination("http://a.test/");
+    (w, a)
+}
+
+/// Regression caught: without `token_params` the click server gets anything but exactly
+/// `token=<token>` (the request every existing config sends).
+#[tokio::test]
+async fn token_params_default_sends_exactly_token() {
+    let (w, _a) = token_world().await;
+    let r = w.handler().handle(&get("/Atok42")).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(click_query(&w), "token=tok42");
+}
+
+/// Regression caught: `token_params = ["click_id"]` still sends `token`, or not
+/// `click_id`.
+#[tokio::test]
+async fn token_params_click_id_replaces_token() {
+    let (w, _a) = token_world().await;
+    let h = w.handler_with("token_params = [\"click_id\"]");
+    let r = h.handle(&get("/Atok42")).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(click_query(&w), "click_id=tok42");
+}
+
+/// Regression caught: with several names the token is sent under only one, or out of
+/// the listed order.
+#[tokio::test]
+async fn token_params_each_name_in_list_order() {
+    let (w, _a) = token_world().await;
+    let h = w.handler_with("token_params = [\"click_id\", \"token\"]");
+    let r = h.handle(&get("/Atok42")).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(click_query(&w), "click_id=tok42&token=tok42");
+}
+
+/// Regression caught: the click server URL's own query is dropped or reordered when the
+/// token is added.
+#[tokio::test]
+async fn token_params_follow_the_urls_own_query() {
+    let (w, _a) = token_world().await;
+    let h = handler_at(&w, "?src=sms", "token_params = [\"click_id\"]");
+    let r = h.handle(&get("/Atok42")).await;
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(click_query(&w), "src=sms&click_id=tok42");
+}
+
+/// Regression caught: a `token_params` list that would send a malformed, repeated or
+/// shadowed parameter is accepted, or a refusal repeats `click_server_url` (which may
+/// carry a key).
+#[test]
+fn token_params_are_validated() {
+    let url = "http://c.test/x?key=SEKRET123";
+    let refused = |list: &str, url: &str| -> Vec<String> {
+        let errors = config(&format!(
+            "click_server_url = \"{url}\"\ntoken_params = {list}"
+        ))
+        .expect_err(list);
+        for e in &errors {
+            assert!(!e.contains("SEKRET123"), "{list}: {e}");
+            assert!(!e.contains("c.test"), "{list}: {e}");
+        }
+        errors
+    };
+    let nine: Vec<String> = (0..9).map(|i| format!("\"p{i}\"")).collect();
+    let nine = format!("[{}]", nine.join(", "));
+    let long = format!("[\"{}\"]", "a".repeat(65));
+    let cases: Vec<(&str, String)> = vec![
+        ("[]", "token_params is empty".to_owned()),
+        (
+            nine.as_str(),
+            "token_params has more than 8 entries".to_owned(),
+        ),
+        (
+            "[\"a=b\"]",
+            "token_params entry \"a=b\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            "[\"a b\"]",
+            "token_params entry \"a b\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            long.as_str(),
+            format!(
+                "token_params entry \"{}\" must be 1 to 64 of A-Z a-z 0-9 - _ .",
+                "a".repeat(65)
+            ),
+        ),
+        (
+            "[\"cl\u{ef}ck\"]",
+            "token_params entry \"cl\u{ef}ck\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            "[\"\"]",
+            "token_params entry \"\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            "[\"a&b\"]",
+            "token_params entry \"a&b\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            "[\"a%62\"]",
+            "token_params entry \"a%62\" must be 1 to 64 of A-Z a-z 0-9 - _ .".to_owned(),
+        ),
+        (
+            "[\"click_id\", \"token\", \"click_id\"]",
+            "token_params entry \"click_id\" is listed twice".to_owned(),
+        ),
+    ];
+    for (list, message) in &cases {
+        assert_eq!(refused(list, url), std::slice::from_ref(message), "{list}");
+    }
+    // A name the URL's own query already has: the click server would get it twice, the
+    // first time empty.
+    let shadowed = "http://c.test/x?key=SEKRET123&click_id=";
+    assert_eq!(
+        refused("[\"click_id\"]", shadowed),
+        [
+            "token_params entry \"click_id\" is already a parameter in click_server_url's \
+          query: remove it from click_server_url"
+        ]
+    );
+    // The default name counts too, and the comparison is of the decoded name.
+    assert_eq!(
+        refused("[\"token\"]", "http://c.test/x?key=SEKRET123&tok%65n=1").len(),
+        1
+    );
+    let errors = config("click_server_url = \"http://c.test/x?token=1&key=SEKRET123\"")
+        .expect_err("the default name in the URL's query");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("\"token\""), "{errors:?}");
+    assert!(!errors[0].contains("SEKRET123"), "{errors:?}");
+    // Names differing only in case are different parameters.
+    assert!(
+        config(&format!(
+            "click_server_url = \"{url}\"\ntoken_params = [\"Key\"]"
+        ))
+        .is_ok()
+    );
+}
+
+/// Regression caught: the limits are off by one, so 8 names or a 64-byte name is refused.
+#[test]
+fn token_params_at_the_limits_accepted() {
+    let url = "click_server_url = \"http://c.test/x?key=SEKRET123\"";
+    let eight: Vec<String> = (0..8).map(|i| format!("\"p{i}\"")).collect();
+    let eight = format!("[{}]", eight.join(", "));
+    assert!(config(&format!("{url}\ntoken_params = {eight}")).is_ok());
+    let long = format!("[\"{}\"]", "a".repeat(64));
+    assert!(config(&format!("{url}\ntoken_params = {long}")).is_ok());
+    let every = "[\"AZaz09-_.\"]";
+    let cfg = config(&format!("{url}\ntoken_params = {every}")).unwrap();
+    let debug = format!("{cfg:?}");
+    assert!(debug.contains("AZaz09-_."), "{debug}");
+    assert!(!debug.contains("SEKRET123"), "{debug}");
+    let src = format!("listeners = []\n[handlers.click_redirect]\n{url}\ntoken_params = {every}\n");
+    let parsed = anvil_config::parse_str(&src, std::path::Path::new("t.toml")).unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(debug.contains("token_params"), "{debug}");
+    assert!(!debug.contains("SEKRET123"), "{debug}");
+}
+
 /// Regression caught: a request that already went through a click_redirect (it carries
 /// the loop marker) calls the click server again, in any spelling of the marker: one of
 /// several `Via` fields, one element of a comma-joined value, another case, the protocol

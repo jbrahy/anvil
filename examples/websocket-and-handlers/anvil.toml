@@ -26,6 +26,7 @@ asn_cache_ttl = "10m"               # default 10m; 1s to 24h
 [handlers.click_redirect]
 click_server_url = "http://127.0.0.1:9113/click"    # the full endpoint URL
 token_prefix = "/A"                 # default
+token_params = ["token"]            # default: the query parameter names the token is sent under
 blocked_domains = ["google", "bing", "yahoo"]       # default
 insecure_hosts = []                 # default: every certificate is verified
 

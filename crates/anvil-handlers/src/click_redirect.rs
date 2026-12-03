@@ -2,8 +2,9 @@
 //! URL's redirects through the guarded client, and answers a 302 to where the chain ended.
 //!
 //! What each request carries, exactly:
-//! - to the click server: `GET <click_server_url>` plus the query parameter `token`, with
-//!   `Host`, `Accept: application/json`, `X-Forwarded-For: <client IP>`, the client's
+//! - to the click server: `GET <click_server_url>` with the token added to its query once
+//!   under each name in `token_params` (default `token`), in order, with `Host`,
+//!   `Accept: application/json`, `X-Forwarded-For: <client IP>`, the client's
 //!   `User-Agent` (cleaned, at most 512 bytes) and `Connection: close`;
 //! - to every destination hop: `GET` with `Host`, the same `User-Agent`,
 //!   `Via: 1.1 anvil-click` and `Connection: close`. No cookie, authorization, forwarding
@@ -43,6 +44,10 @@ const MAX_PREFIX_LEN: usize = 64;
 const MAX_USER_AGENT: usize = 512;
 /// Entries in `blocked_domains` and in `insecure_hosts`, each at most.
 const MAX_LIST: usize = 1024;
+/// Names in `token_params`, at most.
+const MAX_TOKEN_PARAMS: usize = 8;
+/// The longest `token_params` name.
+const MAX_TOKEN_PARAM_LEN: usize = 64;
 
 const _: () = assert!(BUDGET.as_secs() < crate::TIME_LIMIT.as_secs());
 
@@ -50,6 +55,8 @@ const _: () = assert!(BUDGET.as_secs() < crate::TIME_LIMIT.as_secs());
 pub struct ClickRedirectConfig {
     endpoint: Endpoint,
     prefix: String,
+    /// The query parameter names the token is sent under, in order.
+    params: Vec<String>,
     blocked: Vec<Blocked>,
     insecure: BTreeSet<String>,
 }
@@ -80,6 +87,39 @@ impl ClickRedirectConfig {
                 "token_prefix must start with / and have at most {MAX_PREFIX_LEN} of \
                  A-Z a-z 0-9 / - _ ."
             ));
+        }
+        if s.token_params.is_empty() {
+            errors.push("token_params is empty".to_owned());
+        }
+        if s.token_params.len() > MAX_TOKEN_PARAMS {
+            errors.push(format!(
+                "token_params has more than {MAX_TOKEN_PARAMS} entries"
+            ));
+        }
+        let mut params = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        for name in s.token_params.iter().take(MAX_TOKEN_PARAMS) {
+            let name_ok = !name.is_empty()
+                && name.len() <= MAX_TOKEN_PARAM_LEN
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+            if !name_ok {
+                errors.push(format!(
+                    "token_params entry {name:?} must be 1 to {MAX_TOKEN_PARAM_LEN} of \
+                     A-Z a-z 0-9 - _ ."
+                ));
+            } else if !params.insert(name.as_str()) {
+                if repeated.insert(name.as_str()) {
+                    errors.push(format!("token_params entry {name:?} is listed twice"));
+                }
+            } else if endpoint.as_ref().is_some_and(|e| e.has_param(name)) {
+                // The click server would get it twice, the URL's copy first.
+                errors.push(format!(
+                    "token_params entry {name:?} is already a parameter in \
+                     click_server_url's query: remove it from click_server_url"
+                ));
+            }
         }
         if s.blocked_domains.len() > MAX_LIST {
             errors.push(format!("blocked_domains has more than {MAX_LIST} entries"));
@@ -113,6 +153,7 @@ impl ClickRedirectConfig {
             Some(endpoint) if errors.is_empty() => Ok(ClickRedirectConfig {
                 endpoint,
                 prefix: s.token_prefix.clone(),
+                params: s.token_params.clone(),
                 blocked,
                 insecure,
             }),
@@ -167,6 +208,7 @@ impl fmt::Debug for ClickRedirectConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClickRedirectConfig")
             .field("prefix", &self.prefix)
+            .field("params", &self.params)
             .field("blocked", &self.blocked.len())
             .field("insecure", &self.insecure)
             .finish_non_exhaustive()
@@ -339,7 +381,7 @@ impl ClickRedirectHandler {
             .client
             .call_endpoint(
                 &self.config.endpoint,
-                ("token", token),
+                (&self.config.params, token),
                 headers,
                 &self.config.insecure,
                 deadline,
@@ -504,6 +546,7 @@ mod tests {
         let schema = ClickRedirect {
             click_server_url: "http://click.test/c".to_owned(),
             token_prefix: "/A".to_owned(),
+            token_params: vec!["token".to_owned()],
             blocked_domains: blocked.iter().map(|s| (*s).to_owned()).collect(),
             insecure_hosts: Vec::new(),
         };

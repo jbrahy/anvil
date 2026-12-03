@@ -113,11 +113,16 @@ pub struct StaticFiles {
 #[serde(deny_unknown_fields)]
 pub struct ClickRedirect {
     /// http or https URL of the click server, without userinfo or fragment. The token is
-    /// added as the query parameter `token`.
+    /// added to its query once under each name in `token_params`.
     pub click_server_url: String,
     /// What the request path starts with; the rest is the token.
     #[serde(default = "default_token_prefix")]
     pub token_prefix: String,
+    /// The query parameter names the token is sent under, in this order. 1 to 8 names, each
+    /// 1 to 64 of `A-Z a-z 0-9 - _ .`, none repeated and none already in
+    /// `click_server_url`'s query.
+    #[serde(default = "default_token_params")]
+    pub token_params: Vec<String>,
     /// A name without a dot matches any label of a host; with a dot, that host and its
     /// subdomains.
     #[serde(default = "default_blocked_domains")]
@@ -132,6 +137,7 @@ impl std::fmt::Debug for ClickRedirect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClickRedirect")
             .field("token_prefix", &self.token_prefix)
+            .field("token_params", &self.token_params)
             .field("blocked_domains", &self.blocked_domains)
             .field("insecure_hosts", &self.insecure_hosts)
             .finish_non_exhaustive()
@@ -140,6 +146,10 @@ impl std::fmt::Debug for ClickRedirect {
 
 fn default_token_prefix() -> String {
     "/A".to_string()
+}
+
+fn default_token_params() -> Vec<String> {
+    vec!["token".to_string()]
 }
 
 fn default_blocked_domains() -> Vec<String> {

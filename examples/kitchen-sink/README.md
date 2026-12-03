@@ -114,8 +114,8 @@ address, where nothing listens. `bot_list` replaces the built-in bot list (so on
 plus `sinkspider` from `bot_list_extra`, are bots here). `auth = "cdp"` needs `credentials_file`
 and is a comment.
 
-**`[handlers.click_redirect]`**: paths `/go/<token>` ask a click server for the destination. With
-none running the answer is 502. If you run one, note that anvil really fetches a public
+**`[handlers.click_redirect]`**: paths `/go/<token>` ask a click server for the destination,
+sending the token as both `click_id` and `token` (`token_params`). With none running the answer is 502. If you run one, note that anvil really fetches a public
 destination it returns, and refuses loopback and private ones.
 
 **`[asn]`**: the `asn` matcher against the repository's synthetic database (AS64500 is

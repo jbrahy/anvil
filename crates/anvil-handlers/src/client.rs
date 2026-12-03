@@ -243,11 +243,21 @@ impl Endpoint {
         Ok(Endpoint(url))
     }
 
-    /// The endpoint with `name=value` added to its query.
-    fn with_param(&self, name: &str, value: &str) -> Url {
+    /// The endpoint with `name=value` added to its query for each of `names`, in order.
+    fn with_params(&self, names: &[String], value: &str) -> Url {
         let mut url = self.0.clone();
-        url.query_pairs_mut().append_pair(name, value);
+        {
+            let mut query = url.query_pairs_mut();
+            for name in names {
+                query.append_pair(name, value);
+            }
+        }
         url
+    }
+
+    /// Whether the endpoint's own query has a parameter named `name` (compared decoded).
+    pub(crate) fn has_param(&self, name: &str) -> bool {
+        self.0.query_pairs().any(|(n, _)| n == name)
     }
 }
 
@@ -301,19 +311,20 @@ impl GuardedClient {
         })
     }
 
-    /// `GET endpoint?param=value` with `headers`, without the address guard (the operator
-    /// chose the endpoint). The status, and for a 2xx the body up to `cap` bytes; a longer
-    /// body is a failure.
+    /// `GET endpoint?name=value` (one pair per name of `params.0`, in order, each with the
+    /// value `params.1`) with `headers`, without the address guard (the operator chose the
+    /// endpoint). The status, and for a 2xx the body up to `cap` bytes; a longer body is a
+    /// failure.
     pub(crate) async fn call_endpoint(
         &self,
         endpoint: &Endpoint,
-        param: (&str, &str),
+        params: (&[String], &str),
         headers: HeaderMap,
         insecure: &BTreeSet<String>,
         deadline: Instant,
         cap: usize,
     ) -> Result<(StatusCode, Bytes), HopError> {
-        let url = endpoint.with_param(param.0, param.1);
+        let url = endpoint.with_params(params.0, params.1);
         let port = url.port_or_known_default().ok_or(HopError::Unresolved)?;
         let ip = match url.host().ok_or(HopError::Unresolved)? {
             Host::Ipv4(a) => IpAddr::V4(a),

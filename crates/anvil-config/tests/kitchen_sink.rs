@@ -39,7 +39,8 @@ const EXPECTED: &str = "
     x402.price x402.network x402.asset x402.asset_decimals x402.asset_name x402.asset_version
     x402.pay_to x402.facilitator x402.auth=none x402.max_timeout_seconds
     x402.max_authorization_seconds x402.replay_capacity x402.bot_list x402.bot_list_extra
-    click.click_server_url click.token_prefix click.blocked_domains click.insecure_hosts
+    click.click_server_url click.token_prefix click.token_params click.blocked_domains
+    click.insecure_hosts
     static.root static.fallback
     asn.database asn.asn_cache_size asn.asn_cache_ttl
     map.file map.match=exact map.match=suffix
@@ -193,12 +194,13 @@ impl Walk {
         if let Some(ClickRedirect {
             click_server_url,
             token_prefix: _,
+            token_params: _,
             blocked_domains: _,
             insecure_hosts,
         }) = click_redirect
         {
             self.see("click.click_server_url", !click_server_url.is_empty());
-            for key in ["token_prefix", "blocked_domains"] {
+            for key in ["token_prefix", "token_params", "blocked_domains"] {
                 self.written(
                     &format!("click.{key}"),
                     &["handlers", "click_redirect", key],
