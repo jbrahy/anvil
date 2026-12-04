@@ -2009,8 +2009,25 @@ fn copied_map_and_list_files_match_anvil_format() {
     );
     assert_eq!(data("parked.lst"), ["parked.example.test"]);
     assert_eq!(read("unsupported.txt"), r.report_text());
-    // The written tree loads exactly as `anvil validate` loads it.
-    let loaded = anvil_config::load(&dir.path().join("anvil.toml")).unwrap();
+    // The written tree is marked INCOMPLETE (an APPROXIMATE entry), so loading refuses
+    // it until the operator deletes that line; then it loads exactly as `anvil validate`
+    // loads it.
+    assert!(!r.unsupported.is_empty());
+    let path = dir.path().join("anvil.toml");
+    let errs = anvil_config::load(&path).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(
+        (errs[0].file.as_path(), errs[0].line),
+        (path.as_path(), Some(2))
+    );
+    assert!(errs[0].message.contains("not fully translated"), "{errs:?}");
+    let reviewed: String = read("anvil.toml")
+        .lines()
+        .filter(|l| !l.starts_with("# INCOMPLETE:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&path, reviewed).unwrap();
+    let loaded = anvil_config::load(&path).unwrap();
     assert_eq!(loaded.config, r.config);
     Policy::compile(&loaded).unwrap();
     let rules = &out(&r)["listeners"][0]["rules"];
@@ -2358,10 +2375,21 @@ fn report_text_escapes_control_characters() {
 #[test]
 fn incomplete_output_says_so_first() {
     let (_, r) = fixture("unsupported.cfg");
-    let head: String = r.toml.lines().take(3).collect();
-    assert!(head.contains("INCOMPLETE"), "{head}");
-    assert!(head.contains("unsupported.txt"), "{head}");
-    assert!(head.contains(&r.unsupported.len().to_string()), "{head}");
+    // Line 2, right under the generated-by line: well inside the 10 lines loading checks
+    // for the marker, whatever the notes below it say.
+    let second = r.toml.lines().nth(1).unwrap();
+    assert!(second.starts_with("# INCOMPLETE: "), "{}", r.toml);
+    assert!(second.contains("unsupported.txt"), "{second}");
+    assert!(
+        second.contains(&format!("{} items", r.unsupported.len())),
+        "{second}"
+    );
+    assert_eq!(
+        r.toml.lines().filter(|l| l.contains("INCOMPLETE")).count(),
+        1,
+        "{}",
+        r.toml
+    );
     let (_, r) = fixture("chain.cfg");
     assert!(!r.toml.contains("INCOMPLETE"));
 }
