@@ -206,53 +206,101 @@ pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
 
 /// A regex HAProxy's PCRE and anvil's engine read alike: plain characters, `.`, classes,
 /// groups, anchors and repetition, with the escapes `\.`, `\d`, `\w` and `\s`, and
-/// `(?i)` or `(?:` as the only group flags. A possessive quantifier (`a++`) and a
-/// character outside ASCII are refused: Rust reads the first as a repetition and may
-/// class the second otherwise than PCRE.
+/// `(?i)`, `(?i:` or `(?:` as the only group flags. Refused besides:
+///
+/// - a character outside ASCII, which the engines may class otherwise;
+/// - a possessive quantifier (`a++`), which Rust reads as a repetition;
+/// - a quantifier on a quantifier (`a**`, `a{2}{3}`, `a???`), or one with nothing to
+///   repeat (at the start, or after `^`, `$`, `(`, `|` or a flag group), which PCRE2
+///   refuses, so HAProxy would not load the config.
 fn same_regex(pattern: &str) -> bool {
+    /// What the last token outside a class was.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Last {
+        /// Nothing a quantifier may follow.
+        Edge,
+        Atom,
+        Quantifier,
+        /// A quantifier made lazy by `?`.
+        Lazy,
+    }
     if !pattern.is_ascii() {
         return false;
     }
-    let flags = pattern.match_indices("(?").all(|(at, _)| {
-        let after = &pattern[at + 2..];
-        after.starts_with(':') || after.starts_with("i)") || after.starts_with("i:")
-    });
-    if !flags || pattern.contains("{,") {
-        return false;
-    }
-    let mut class = false;
-    // Whether the character before, outside a class, ends a quantifier.
-    let mut quantified = false;
+    let mut last = Last::Edge;
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
-        let was = std::mem::replace(
-            &mut quantified,
-            !class && matches!(c, '*' | '+' | '?' | '}'),
-        );
-        if c == '+' && was {
-            return false;
-        }
-        match c {
+        last = match c {
+            '*' | '+' | '?' | '{' => match (last, c) {
+                (Last::Atom, '{') => {
+                    // `{n}`, `{n,}` or `{n,m}`: anything else is literal in PCRE.
+                    let digits = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+                        let mut n = 0;
+                        while chars.next_if(char::is_ascii_digit).is_some() {
+                            n += 1;
+                        }
+                        n
+                    };
+                    if digits(&mut chars) == 0 {
+                        return false;
+                    }
+                    if chars.next_if_eq(&',').is_some() {
+                        digits(&mut chars);
+                    }
+                    if chars.next() != Some('}') {
+                        return false;
+                    }
+                    Last::Quantifier
+                }
+                (Last::Atom, _) => Last::Quantifier,
+                (Last::Quantifier, '?') => Last::Lazy,
+                _ => return false,
+            },
             '\\' => {
                 if !matches!(chars.next(), Some('.' | 'd' | 'w' | 's')) {
                     return false;
                 }
+                Last::Atom
             }
-            '[' if class => return false,
             '[' => {
-                class = true;
                 // A leading `]` (after an optional `^`) is a literal in both engines.
-                if chars.peek() == Some(&'^') {
-                    chars.next();
+                chars.next_if_eq(&'^');
+                chars.next_if_eq(&']');
+                loop {
+                    match chars.next() {
+                        None | Some('[') => return false,
+                        Some(']') => break,
+                        Some('\\') => {
+                            if !matches!(chars.next(), Some('.' | 'd' | 'w' | 's')) {
+                                return false;
+                            }
+                        }
+                        Some(c @ ('&' | '-' | '~')) if chars.peek() == Some(&c) => {
+                            return false;
+                        }
+                        Some(_) => {}
+                    }
                 }
-                if chars.peek() == Some(&']') {
-                    chars.next();
-                }
+                Last::Atom
             }
-            ']' if class => class = false,
-            '&' | '-' | '~' if class && chars.peek() == Some(&c) => return false,
-            _ => {}
-        }
+            '(' => {
+                if chars.next_if_eq(&'?').is_some() {
+                    match (chars.next(), chars.peek()) {
+                        (Some(':'), _) => {}
+                        (Some('i'), Some(':')) => {
+                            chars.next();
+                        }
+                        (Some('i'), Some(')')) => {
+                            chars.next();
+                        }
+                        _ => return false,
+                    }
+                }
+                Last::Edge
+            }
+            '^' | '$' | '|' => Last::Edge,
+            _ => Last::Atom,
+        };
     }
     true
 }

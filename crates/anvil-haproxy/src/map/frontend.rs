@@ -321,6 +321,8 @@ impl<'a> Mapper<'a> {
 
     /// What HAProxy does with a backend name a dynamic `use_backend` produces.
     fn resolve(&self, name: &str) -> Resolved {
+        // HAProxy writes `-` for an empty sample.
+        let name = if name.is_empty() { "-" } else { name };
         match self.site_for(name, "") {
             Ok(()) => Resolved::Site,
             Err(why) => {
@@ -373,8 +375,10 @@ impl<'a> Mapper<'a> {
         let map = map_lines(&text)?;
         let (default, default_lost) = miss;
         // Every key read so far: a repeat, or for map_end an earlier key ending this one,
-        // means HAProxy never uses the line.
+        // means HAProxy never uses the line. Only keys a host name can match are kept,
+        // with their lengths, so a key's suffixes are looked up in linear time.
         let mut seen: HashSet<&str> = HashSet::new();
+        let mut lengths = [false; MAX_KEY_BYTES + 1];
         // Keys HAProxy uses, by where they send the Host.
         let mut used: Vec<&str> = Vec::new();
         let mut entries = BTreeMap::new();
@@ -393,13 +397,36 @@ impl<'a> Mapper<'a> {
             plain_host(bare) && !key.bytes().any(|b| b.is_ascii_uppercase())
         };
         for MapLine { at, key, value } in &map {
-            let (key, value) = (*key, *value);
-            let ending = suffix
+            // HAProxy writes `-` for an empty sample.
+            let value = if value.is_empty() { "-" } else { *value };
+            let key = *key;
+            let short = key.len() <= MAX_KEY_BYTES;
+            let ending = short
+                && suffix
                 && key
                     .char_indices()
                     .skip(1)
-                    .any(|(i, _)| seen.contains(&key[i..]));
-            let first = seen.insert(key);
+                    .any(|(i, _)| lengths[key.len() - i] && seen.contains(&key[i..]));
+            let first = !short || seen.insert(key);
+            if short {
+                lengths[key.len()] = true;
+            }
+            let wrong = if !short {
+                Some(format!(
+                    "its key is longer than {MAX_KEY_BYTES} bytes, which no host anvil reads \
+                     can match"
+                ))
+            } else if fetch.portless && key == "[" {
+                Some(
+                    "field(1,:) cuts every IPv6 Host to [, so HAProxy sends each to this key, \
+                     and anvil cannot"
+                        .to_string(),
+                )
+            } else if !well_formed(key) {
+                Some("its key is not a lower-case host without a port".to_string())
+            } else {
+                None
+            };
             let (why, then) = if !first {
                 ("its key repeats an earlier one (the first is used)", "")
             } else if ending {
@@ -408,16 +435,13 @@ impl<'a> Mapper<'a> {
                     "an earlier key is a suffix of it, so HAProxy never uses it",
                     "",
                 )
-            } else if fetch.portless && key.starts_with('[') {
+            } else if fetch.portless && key.starts_with('[') && key.contains(':') {
                 (
                     "field(1,:) cuts an IPv6 Host at its first colon, so HAProxy never uses it",
                     "",
                 )
-            } else if !well_formed(key) {
-                let why = format!(
-                    "map file line {at} is left out: its key is not a lower-case host without \
-                     a port"
-                );
+            } else if let Some(wrong) = wrong {
+                let why = format!("map file line {at} is left out: {wrong}");
                 malformed.push(why.clone());
                 omitted.push((why, "; its host goes to the default backend"));
                 continue;
@@ -612,6 +636,10 @@ impl<'a> Mapper<'a> {
         Ok(())
     }
 }
+
+/// The longest map key compared: a host name is at most 253 bytes, 254 with a leading
+/// dot.
+const MAX_KEY_BYTES: usize = 254;
 
 /// Where HAProxy sends a request for a backend name.
 enum Resolved {

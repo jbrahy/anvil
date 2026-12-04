@@ -116,7 +116,13 @@ impl Files {
         let (source, text) = self.read(written)?;
         let mut entries = Vec::new();
         let (mut upper, mut bracketed) = (false, false);
-        for (line, entry) in data_lines(&text) {
+        for (line, entry) in list_lines(&text)? {
+            if entry.ends_with([' ', '\t']) {
+                return Err(format!(
+                    "list file line {line} ends in a space or tab, which HAProxy keeps in the \
+                     pattern"
+                ));
+            }
             match kind {
                 CopiedKind::CidrList => entries.extend(source_nets(entry).ok_or_else(|| {
                     format!("list file line {line} is not one address or CIDR anvil can hold")
@@ -210,13 +216,69 @@ pub(crate) fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
     candidate
 }
 
-/// The numbered, trimmed lines holding data: HAProxy and anvil both skip empty lines
-/// and lines starting with `#`.
+/// The numbered, trimmed lines holding data in a file anvil wrote: anvil skips empty
+/// lines and lines starting with `#`.
 pub(crate) fn data_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.lines()
         .enumerate()
         .map(|(i, l)| (i + 1, l.trim()))
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// The longest line HAProxy reads whole with its default `tune.bufsize` (16384): it
+/// reads a longer one as several lines.
+const MAX_LINE_BYTES: usize = 16383;
+
+/// The numbered data lines of a map or list file (`what`), as HAProxy reads them: a
+/// line starting with `#` in its first column is a comment, leading spaces and tabs are
+/// skipped, and an empty line is ignored. A line HAProxy reads otherwise than anvil
+/// refuses the file: one longer than HAProxy's buffer, or one holding a control
+/// character that is not a space (HAProxy stops a key or value at a NUL). Callers
+/// refuse spaces other than space and tab.
+fn file_lines<'a>(
+    what: &'static str,
+    text: &'a str,
+) -> impl Iterator<Item = Result<(usize, &'a str), String>> {
+    text.lines().enumerate().filter_map(move |(i, line)| {
+        let at = i + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.len() > MAX_LINE_BYTES {
+            return Some(Err(format!(
+                "{what} file line {at} is longer than {MAX_LINE_BYTES} bytes, which HAProxy \
+                 (with its default tune.bufsize) reads as more than one line"
+            )));
+        }
+        if line.starts_with('#') {
+            return None;
+        }
+        if line.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+            return Some(Err(format!(
+                "{what} file line {at} holds a control character, where HAProxy may end the \
+                 key or value"
+            )));
+        }
+        let line = line.trim_start_matches([' ', '\t']);
+        (!line.is_empty()).then_some(Ok((at, line)))
+    })
+}
+
+/// The numbered entries of a list file. HAProxy keeps trailing spaces in an entry.
+fn list_lines(text: &str) -> Result<Vec<(usize, &str)>, String> {
+    file_lines("list", text)
+        .map(|line| {
+            let (at, entry) = line?;
+            if entry
+                .chars()
+                .any(|c| c.is_whitespace() && c != ' ' && c != '\t')
+            {
+                return Err(format!(
+                    "list file line {at} holds a space other than space or tab, which \
+                     HAProxy and anvil may read otherwise"
+                ));
+            }
+            Ok((at, entry))
+        })
+        .collect()
 }
 
 /// A data line of a map file, split as HAProxy splits it.
@@ -230,19 +292,15 @@ pub(crate) struct MapLine<'a> {
     pub value: &'a str,
 }
 
-/// The data lines of the map file `text`. HAProxy skips empty lines and lines starting
-/// with `#`, and splits the others at the first space or tab; a line holding any other
-/// space (a vertical tab, a form feed, a Unicode space) refuses the file, as HAProxy
-/// and anvil may split it otherwise.
+/// The data lines of the map file `text`, read as [`file_lines`] says, and split at the
+/// first space or tab; a line holding any other space (a Unicode space) refuses the
+/// file, as HAProxy and anvil may split it otherwise.
 pub(crate) fn map_lines(text: &str) -> Result<Vec<MapLine<'_>>, String> {
     let blank = |c: char| c == ' ' || c == '\t';
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let at = i + 1;
-        let line = line.strip_suffix('\r').unwrap_or(line).trim_matches(blank);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in file_lines("map", text) {
+        let (at, line) = line?;
+        let line = line.trim_end_matches(blank);
         if line.chars().any(|c| c.is_whitespace() && !blank(c)) {
             return Err(format!(
                 "map file line {at} holds a space other than space or tab, which HAProxy \
