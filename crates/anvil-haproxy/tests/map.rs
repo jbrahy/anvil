@@ -2552,6 +2552,216 @@ fn an_exact_host_map_lookup_found_routes_by_host() {
 }
 
 #[test]
+fn a_dynamic_exact_map_routes_by_host() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    for chain in [
+        "req.hdr(host),lower",
+        "hdr(host),lower",
+        "req.hdr(host),field(1,:),lower",
+        "req.hdr(host),lower,field(1,:)",
+        "req.hdr(host),field(1,:)",
+    ] {
+        for map in ["map", "map_str"] {
+            let body = format!(" use_backend %[{chain},{map}(m.map)]");
+            let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+            let p = compiled(&r);
+            let case = format!("{chain},{map}");
+            assert_eq!(
+                get(&p, "a.example.com", "/"),
+                proxy("third"),
+                "{case}: {}",
+                r.toml
+            );
+            assert_eq!(get(&p, "A.Example.com:443", "/"), proxy("third"), "{case}");
+            assert_eq!(get(&p, "b.example.com", "/"), proxy("other"), "{case}");
+            assert_eq!(get(&p, "c.example.com", "/"), proxy("app"), "{case}");
+            reported(&r, &text, "use_backend");
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_map_host_note_says_what_haproxy_keeps() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    for (chain, port, case) in [
+        ("req.hdr(host),lower", true, false),
+        ("req.hdr(host),lower,field(1,:)", false, false),
+        ("req.hdr(host),field(1,:)", false, true),
+    ] {
+        let body = format!(" use_backend %[{chain},map(m.map)]");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        let notes: Vec<_> = at(&r, line_of(&text, "use_backend"))
+            .into_iter()
+            .map(|u| u.reason.clone())
+            .collect();
+        let all = notes.join("\n");
+        assert!(
+            notes
+                .iter()
+                .all(|n| n.starts_with("SECURITY: APPROXIMATE: ")),
+            "{all}"
+        );
+        let ported = "looked up with the Host without its port or trailing dot, which \
+                      HAProxy keeps";
+        let dotted = "looked up with the Host without its trailing dot, which HAProxy keeps";
+        assert_eq!(all.contains(ported), port, "{chain}: {all}");
+        assert_eq!(all.contains(dotted), !port, "{chain}: {all}");
+        assert_eq!(all.contains(CASE_NOTE), case, "{chain}: {all}");
+    }
+}
+
+/// Suffix map: keys with a leading dot, as HAProxy's byte suffix reads them.
+const SUFFIX_MAP: &str = ".example.net third\n.other.example.com other\n";
+
+#[test]
+fn a_suffix_map_with_dotted_keys_routes_exactly_like_haproxy() {
+    let dir = files(&[("s.map", SUFFIX_MAP)]);
+    let dynamic = " use_backend %[req.hdr(host),lower,map_end(s.map)]";
+    let found =
+        " acl known req.hdr(host),lower,map_end(s.map) -m found\n use_backend third if known";
+    for body in [dynamic, found] {
+        let (text, r) = routed(dir.path(), body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(
+            get(&p, "x.y.example.net", "/"),
+            proxy("third"),
+            "{body}: {}",
+            r.toml
+        );
+        assert_eq!(get(&p, "X.Example.NET:443", "/"), proxy("third"), "{body}");
+        // HAProxy's ".example.net" is not a byte suffix of "example.net"; anvil's
+        // subdomain-only key does not match it either.
+        assert_eq!(get(&p, "example.net", "/"), proxy("app"), "{body}");
+        assert_eq!(get(&p, "badexample.net", "/"), proxy("app"), "{body}");
+        let u = approximate(&r, &text, "use_backend");
+        assert!(!u.reason.contains("byte suffix"), "{body}: {}", u.reason);
+    }
+    let (_, r) = routed(dir.path(), dynamic, Some("default_backend app"));
+    let p = compiled(&r);
+    assert_eq!(get(&p, "a.other.example.com", "/"), proxy("other"));
+    assert_eq!(get(&p, "other.example.com", "/"), proxy("app"));
+}
+
+#[test]
+fn suffix_map_keys_without_a_dot_are_approximate_and_named() {
+    let keys = [
+        "k1.example.com",
+        "k2.example.com",
+        "k3.example.com",
+        "k4.example.com",
+        "k5.example.com",
+        "k6.example.com",
+        "k7.example.com",
+    ];
+    let map: String = keys.iter().map(|k| format!("{k} third\n")).collect();
+    let dir = files(&[("s.map", &map), ("one.map", "example.com third\n")]);
+    for body in [
+        " use_backend %[req.hdr(host),lower,map_end(s.map)]",
+        " acl known req.hdr(host),lower,map_end(s.map) -m found\n use_backend third if known",
+    ] {
+        let (text, r) = routed(dir.path(), body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(get(&p, "k1.example.com", "/"), proxy("third"), "{body}");
+        assert_eq!(get(&p, "a.k7.example.com", "/"), proxy("third"), "{body}");
+        // HAProxy also matches "xk1.example.com"; anvil's suffix is whole labels.
+        assert_eq!(get(&p, "xk1.example.com", "/"), proxy("app"), "{body}");
+        let notes: Vec<_> = at(&r, line_of(&text, "use_backend"))
+            .into_iter()
+            .filter(|u| u.reason.contains("byte suffix"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{body}: {:#?}", r.unsupported);
+        let how = &notes[0].reason;
+        assert!(how.starts_with("SECURITY: APPROXIMATE: "), "{how}");
+        for k in &keys[..5] {
+            assert!(how.contains(k), "{how}");
+        }
+        assert!(!how.contains(keys[5]) && !how.contains(keys[6]), "{how}");
+        assert!(how.contains("and 2 more"), "{how}");
+    }
+    // One key: named, with nothing more.
+    let (text, r) = routed(
+        dir.path(),
+        " acl known req.hdr(host),lower,map_end(one.map) -m found\n http-request deny if !known",
+        Some("default_backend app"),
+    );
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(
+        u.reason.contains("byte suffix") && u.reason.contains("example.com"),
+        "{}",
+        u.reason
+    );
+    assert!(!u.reason.contains("more"), "{}", u.reason);
+    // Under a negation the deny refuses more in anvil (it matches fewer hosts): no
+    // SECURITY for that, but the Host note under `!` is.
+    assert!(u.is_security(), "{}", u.reason);
+}
+
+#[test]
+fn a_suffix_key_after_one_it_ends_with_is_left_out() {
+    // HAProxy's map_end takes the first key in file order; anvil's the longest.
+    let dir = files(&[("s.map", ".example.net third\n.a.example.net other\n")]);
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(s.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(
+        get(&p, "x.a.example.net", "/"),
+        proxy("third"),
+        "{}",
+        r.toml
+    );
+    let line = line_of(&text, "use_backend");
+    assert!(
+        at(&r, line)
+            .iter()
+            .any(|u| u.reason.contains("map file line 2")
+                && u.reason
+                    .contains("an earlier key is a suffix of it, so HAProxy never uses it")),
+        "{:#?}",
+        r.unsupported
+    );
+    // The other order keeps both, and the longer key wins in both servers.
+    let dir = files(&[("s.map", ".a.example.net other\n.example.net third\n")]);
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(s.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "x.a.example.net", "/"), proxy("other"));
+    assert_eq!(get(&p, "x.example.net", "/"), proxy("third"));
+    assert!(
+        !at(&r, line_of(&text, "use_backend"))
+            .iter()
+            .any(|u| u.reason.contains("map file"))
+    );
+}
+
+#[test]
+fn a_lost_suffix_key_answers_503_only_where_haproxy_uses_it() {
+    // HAProxy sends x.a.example.net to the first key, which anvil keeps; only the rest
+    // of example.net reaches the lost backend.
+    let dir = files(&[("s.map", ".a.example.net third\n.example.net gone\n")]);
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(s.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(
+        get(&p, "x.a.example.net", "/"),
+        proxy("third"),
+        "{}",
+        r.toml
+    );
+    assert!(is_503(get(&p, "x.example.net", "/")), "{}", r.toml);
+    assert_eq!(get(&p, "example.com", "/"), proxy("app"));
+    answers_503(&r, &text, "use_backend");
+}
+
+#[test]
 fn a_found_suffix_lookup_is_bounded() {
     let map = |n: usize| -> String {
         (0..n)
@@ -2569,6 +2779,73 @@ fn a_found_suffix_lookup_is_bounded() {
     let u = reported(&r, &text, "acl known");
     assert!(u.reason.contains("1024"), "{}", u.reason);
     assert!(!rules_text(&r).contains("third"), "{}", r.toml);
+}
+
+#[test]
+fn a_dynamic_use_backend_that_is_not_last_sends_a_miss_to_the_default() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    let later = "\n use_backend other if { path_beg /x }";
+    // default_backend, then the map's own default.
+    for (map, miss) in [("m.map", "app"), ("m.map,third", "third")] {
+        let body = format!(" use_backend %[req.hdr(host),lower,map({map})]{later}");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(
+            get(&p, "a.example.com", "/x"),
+            proxy("third"),
+            "{map}: {}",
+            r.toml
+        );
+        assert_eq!(
+            get(&p, "c.example.com", "/x"),
+            proxy(miss),
+            "{map}: {}",
+            r.toml
+        );
+        assert_eq!(get(&p, "c.example.com", "/"), proxy(miss), "{map}");
+        // The later line can never be reached, here or in HAProxy.
+        let later = line_of(&text, "use_backend other");
+        assert!(r.notes.iter().any(|n| n.line == later), "{:?}", r.notes);
+    }
+    // No default backend at all: HAProxy answers 503, and so does anvil.
+    let body = format!(" use_backend %[req.hdr(host),lower,map(m.map)]{later}");
+    let (text, r) = routed(dir.path(), &body, None);
+    let p = compiled(&r);
+    assert!(is_503(get(&p, "c.example.com", "/x")), "{}", r.toml);
+    assert_eq!(get(&p, "b.example.com", "/x"), proxy("other"));
+    let line = line_of(&text, "use_backend %");
+    assert!(
+        at(&r, line).iter().all(|u| u.is_approximate()),
+        "{:#?}",
+        r.unsupported
+    );
+    // A default backend that is lost: the miss is answered 503, and that is reported.
+    let (text, r) = routed(dir.path(), &body, Some("default_backend gone"));
+    let p = compiled(&r);
+    assert!(is_503(get(&p, "c.example.com", "/x")), "{}", r.toml);
+    answers_503(&r, &text, "use_backend %");
+    let line = line_of(&text, "use_backend %");
+    let missed = "a lookup that finds no backend goes to the default backend, which is not \
+                  translated; those requests are answered 503";
+    assert!(
+        at(&r, line).iter().any(|u| u.reason.contains(missed)),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn a_guarded_dynamic_use_backend_routes_like_haproxy() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    let body = " acl is_app hdr(host),lower,map(m.map) -m found\n \
+                use_backend %[hdr(host),lower,map(m.map)] if is_app\n \
+                use_backend other if { path_beg /x }";
+    let (_, r) = routed(dir.path(), body, Some("default_backend app"));
+    let p = compiled(&r);
+    // Hit; miss; miss on /x.
+    assert_eq!(get(&p, "a.example.com", "/x"), proxy("third"), "{}", r.toml);
+    assert_eq!(get(&p, "c.example.com", "/"), proxy("app"));
+    assert_eq!(get(&p, "c.example.com", "/x"), proxy("other"));
 }
 
 #[test]
