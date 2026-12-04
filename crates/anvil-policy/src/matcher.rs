@@ -57,6 +57,12 @@ fn build_bytes_regex(pattern: &str) -> Result<regex::bytes::Regex, String> {
         .map_err(|e| regex_error(pattern, &e))
 }
 
+/// Whether `pattern` is a header regex a config may hold: within the length and
+/// compiled-size limits, in the syntax `header = { regex = ... }` compiles.
+pub fn check_header_regex(pattern: &str) -> Result<(), String> {
+    build_bytes_regex(pattern).map(|_| ())
+}
+
 fn check_regex_len(pattern: &str) -> Result<(), String> {
     if pattern.chars().count() > MAX_REGEX_LEN {
         return Err(format!("regex is longer than {MAX_REGEX_LEN} characters"));

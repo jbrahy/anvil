@@ -106,12 +106,16 @@ impl Files {
     }
 
     /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does,
-    /// and whether an entry holds an upper-case letter. One bad entry rejects the file:
-    /// a partial list matches something else.
-    pub fn list(&mut self, written: &str, kind: CopiedKind) -> Result<(String, bool), String> {
+    /// whether an entry holds an upper-case letter, and whether one is a bracketed IPv6
+    /// address. One bad entry rejects the file: a partial list matches something else.
+    pub fn list(
+        &mut self,
+        written: &str,
+        kind: CopiedKind,
+    ) -> Result<(String, bool, bool), String> {
         let (source, text) = self.read(written)?;
         let mut entries = Vec::new();
-        let mut upper = false;
+        let (mut upper, mut bracketed) = (false, false);
         for (line, entry) in data_lines(&text) {
             match kind {
                 CopiedKind::CidrList => entries.extend(source_nets(entry).ok_or_else(|| {
@@ -119,6 +123,7 @@ impl Files {
                 })?),
                 _ if plain_host(entry) => {
                     upper |= entry.bytes().any(|b| b.is_ascii_uppercase());
+                    bracketed |= entry.starts_with('[');
                     entries.push(entry.to_string());
                 }
                 _ => {
@@ -128,15 +133,16 @@ impl Files {
                 }
             }
         }
-        Ok((self.add(source, kind, &entries), upper))
+        Ok((self.add(source, kind, &entries), upper, bracketed))
     }
 
-    /// The canonical path of the map file `written` names and the first field of each
-    /// of its data lines, numbered.
+    /// The canonical path of the map file `written` names and the key of each of its
+    /// data lines, numbered.
     pub fn map_keys(&self, written: &str) -> Result<(PathBuf, Vec<(usize, String)>), String> {
         let (source, text) = self.read(written)?;
-        let keys = data_lines(&text)
-            .filter_map(|(at, l)| Some((at, l.split_whitespace().next()?.to_string())))
+        let keys = map_lines(&text)?
+            .into_iter()
+            .map(|l| (l.at, l.key.to_string()))
             .collect();
         Ok((source, keys))
     }
@@ -211,6 +217,46 @@ pub(crate) fn data_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .enumerate()
         .map(|(i, l)| (i + 1, l.trim()))
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// A data line of a map file, split as HAProxy splits it.
+pub(crate) struct MapLine<'a> {
+    /// Its line number.
+    pub at: usize,
+    /// Up to the first space or tab.
+    pub key: &'a str,
+    /// The rest, without the spaces and tabs around it: possibly empty, possibly with
+    /// spaces inside.
+    pub value: &'a str,
+}
+
+/// The data lines of the map file `text`. HAProxy skips empty lines and lines starting
+/// with `#`, and splits the others at the first space or tab; a line holding any other
+/// space (a vertical tab, a form feed, a Unicode space) refuses the file, as HAProxy
+/// and anvil may split it otherwise.
+pub(crate) fn map_lines(text: &str) -> Result<Vec<MapLine<'_>>, String> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let at = i + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line).trim_matches(blank);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.chars().any(|c| c.is_whitespace() && !blank(c)) {
+            return Err(format!(
+                "map file line {at} holds a space other than space or tab, which HAProxy \
+                 and anvil may split otherwise"
+            ));
+        }
+        let (key, value) = line.split_once(blank).unwrap_or((line, ""));
+        out.push(MapLine {
+            at,
+            key,
+            value: value.trim_matches(blank),
+        });
+    }
+    Ok(out)
 }
 
 /// The CIDRs that make anvil match the clients HAProxy matches with the pattern

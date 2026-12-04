@@ -215,7 +215,6 @@ dependencies = [
  "anvil-policy",
  "http",
  "ipnet",
- "regex",
  "tempfile",
  "thiserror",
  "toml",

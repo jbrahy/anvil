@@ -47,7 +47,8 @@ impl Approximation {
             Approximation::HostHeader => {
                 "anvil reads the Host header as sent, and an HTTP/2 request carrying only \
                  :authority has none; HAProxy builds one from :authority, so anvil matches \
-                 fewer HTTP/2 requests"
+                 fewer HTTP/2 requests; the regex is read as PCRE, so this assumes HAProxy \
+                 built with PCRE or PCRE2"
             }
             Approximation::ByteSuffix(names) => {
                 return Cow::Owned(format!(
@@ -145,6 +146,9 @@ fn split_top(text: &str) -> Option<Vec<&str>> {
 
 /// The Host fetch `expression` (a criterion or the inside of `%[...]`), when it has at
 /// least one converter and each is one anvil stands for.
+///
+/// `field(1,:)` cuts the Host at its first colon, so `[::1]:8080` becomes `[`: a value
+/// or key that is a bracketed IPv6 address never matches, where anvil would match it.
 pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
     let parts = split_top(expression)?;
     let (fetch, mut converters) = parts.split_first()?;
@@ -189,6 +193,8 @@ pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
         ["lower"] => (true, false),
         [PORT] => (false, true),
         ["lower", PORT] | [PORT, "lower"] => (true, true),
+        // A lookup alone compares the Host as sent.
+        [] if lookup.is_some() => (false, false),
         _ => return None,
     };
     Some(HostFetch {
@@ -200,19 +206,32 @@ pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
 
 /// A regex HAProxy's PCRE and anvil's engine read alike: plain characters, `.`, classes,
 /// groups, anchors and repetition, with the escapes `\.`, `\d`, `\w` and `\s`, and
-/// `(?i)` or `(?:` as the only group flags.
+/// `(?i)` or `(?:` as the only group flags. A possessive quantifier (`a++`) and a
+/// character outside ASCII are refused: Rust reads the first as a repetition and may
+/// class the second otherwise than PCRE.
 fn same_regex(pattern: &str) -> bool {
-    const MAX_LEN: usize = 1024;
+    if !pattern.is_ascii() {
+        return false;
+    }
     let flags = pattern.match_indices("(?").all(|(at, _)| {
         let after = &pattern[at + 2..];
         after.starts_with(':') || after.starts_with("i)") || after.starts_with("i:")
     });
-    if !flags || pattern.contains("{,") || pattern.chars().count() > MAX_LEN {
+    if !flags || pattern.contains("{,") {
         return false;
     }
     let mut class = false;
+    // Whether the character before, outside a class, ends a quantifier.
+    let mut quantified = false;
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
+        let was = std::mem::replace(
+            &mut quantified,
+            !class && matches!(c, '*' | '+' | '?' | '}'),
+        );
+        if c == '+' && was {
+            return false;
+        }
         match c {
             '\\' => {
                 if !matches!(chars.next(), Some('.' | 'd' | 'w' | 's')) {
@@ -235,10 +254,7 @@ fn same_regex(pattern: &str) -> bool {
             _ => {}
         }
     }
-    regex::RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .build()
-        .is_ok()
+    true
 }
 
 /// ACL names HAProxy predefines.
@@ -717,7 +733,7 @@ impl Conditions<'_, '_> {
         }
         let mut out = Vec::new();
         for f in &acl.files {
-            let (name, _) = self.files.list(f, CopiedKind::CidrList)?;
+            let (name, _, _) = self.files.list(f, CopiedKind::CidrList)?;
             out.push(one("src_ip", string(format!("@{name}"))));
         }
         if !inline.is_empty() {
@@ -824,6 +840,12 @@ impl Conditions<'_, '_> {
         }
         const PLAIN: &str = "a host value with a port, trailing dot or other character anvil \
                              would not compare as written";
+        let ipv6 = |what: &str| {
+            format!(
+                "field(1,:) cuts an IPv6 Host at its first colon, so HAProxy never matches \
+                 {what}, and anvil would"
+            )
+        };
         let mut out = Vec::new();
         // An upper-case letter in a pattern or key.
         let mut upper = false;
@@ -846,6 +868,9 @@ impl Conditions<'_, '_> {
             }
             let mut hosts = Vec::new();
             for (at, key) in keys {
+                if fetch.portless && key.starts_with('[') {
+                    return Err(ipv6(&format!("map file line {at}")));
+                }
                 let bare = match key.strip_prefix('.') {
                     Some(rest) if lookup.suffix => rest,
                     _ => &key,
@@ -874,11 +899,18 @@ impl Conditions<'_, '_> {
             match kind {
                 "str" => {
                     for f in &acl.files {
-                        let (list, capital) = self.files.list(f, CopiedKind::HostList)?;
+                        let (list, capital, bracketed) =
+                            self.files.list(f, CopiedKind::HostList)?;
+                        if fetch.portless && bracketed {
+                            return Err(ipv6("an entry of the list"));
+                        }
                         upper |= capital;
                         out.push(one("host", string(format!("@{list}"))));
                     }
                     for v in acl.values {
+                        if fetch.portless && v.starts_with('[') {
+                            return Err(ipv6(v));
+                        }
                         if !plain_host(v) {
                             return Err(PLAIN.to_string());
                         }
@@ -891,6 +923,9 @@ impl Conditions<'_, '_> {
                         return Err("anvil holds no list of host suffixes".to_string());
                     }
                     for v in acl.values {
+                        if fetch.portless && v.starts_with('[') {
+                            return Err(ipv6(v));
+                        }
                         let bare = v.strip_prefix('.').unwrap_or(v);
                         if !plain_host(bare) {
                             return Err(PLAIN.to_string());
@@ -942,7 +977,7 @@ impl Conditions<'_, '_> {
                 return Err(
                     "a regex anvil may read otherwise than HAProxy: only characters, classes, \
                      groups, anchors, repetition and the escapes \\. \\d \\w \\s are \
-                     translated"
+                     translated, in ASCII, without possessive quantifiers such as a++"
                         .to_string(),
                 );
             }
@@ -951,6 +986,7 @@ impl Conditions<'_, '_> {
             } else {
                 v.clone()
             };
+            anvil_policy::check_header_regex(&pattern)?;
             let test = table([("name", string("host")), ("regex", string(pattern))]);
             out.push(one("header", Value::Table(test)));
         }

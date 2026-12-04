@@ -983,15 +983,11 @@ fn a_map_entry_that_loses_its_backend_answers_503() {
         ));
         let r = run_in(dir.path(), &text);
         let p = compiled(&r);
-        for host in [
-            "lost.test",
-            "LOST.test:80",
-            "gone.test",
-            "ruled.test",
-            "twice.test",
-        ] {
+        for host in ["lost.test", "LOST.test:80", "ruled.test", "twice.test"] {
             assert!(is_503(at_host(&p, host)), "{host}: {}", r.toml);
         }
+        // `nowhere` is no backend: HAProxy then uses the default backend.
+        assert_eq!(at_host(&p, "gone.test"), proxy("admin"), "{}", r.toml);
         assert_eq!(at_host(&p, "fine.test"), proxy("ok"), "{}", r.toml);
         assert_eq!(at_host(&p, "other.test"), proxy("admin"));
         // The condition still bounds the 503.
@@ -1012,9 +1008,14 @@ fn a_map_entry_that_loses_its_backend_answers_503() {
             assert!(found[0].is_security(), "{}", found[0].reason);
             found[0].reason.clone()
         };
-        for n in [1, 3, 4, 5] {
+        for n in [1, 4, 5] {
             assert!(entry(n).contains("answered 503"), "{}", entry(n));
         }
+        assert!(
+            at(&r, line)
+                .iter()
+                .all(|u| !u.reason.contains("map file line 3 "))
+        );
         assert!(entry(6).contains("repeats"), "{}", entry(6));
         // A key anvil cannot hold leaves nothing to match.
         assert!(entry(7).contains("default backend"), "{}", entry(7));
@@ -2055,11 +2056,9 @@ fn map_lookups_that_differ_are_reported() {
         (text, r)
     };
     for rule in [
-        " use_backend %[req.hdr(host),map(m.map)]",
         " use_backend %[req.hdr(host),lower,map_beg(m.map)]",
         " use_backend %[req.hdr(host),lower,map_dom(m.map)]",
         " use_backend %[req.hdr(x-a),lower,map(m.map)]",
-        " use_backend %[req.hdr(host),lower,map(m.map,gone)]",
         " use_backend be_%[req.hdr(host)]",
         // An entry left out would reach the map's default instead of default_backend.
         " use_backend %[req.hdr(host),lower,map(bad.map,other)]",
@@ -2076,7 +2075,16 @@ fn map_lookups_that_differ_are_reported() {
         .into_iter()
         .filter(|u| u.reason.contains("map file line"))
         .collect();
-    assert_eq!(found.len(), 5, "{found:#?}");
+    // Lines 4 and 5 name no backend: HAProxy and anvil both use the default.
+    assert_eq!(found.len(), 3, "{found:#?}");
+    for n in [4, 5] {
+        let wanted = format!("map file line {n} ");
+        assert!(
+            r.notes.iter().any(|x| x.text.contains(&wanted)),
+            "{:?}",
+            r.notes
+        );
+    }
 }
 
 /// Regression: an untrusted config makes the converter copy files from outside its
@@ -2744,11 +2752,14 @@ fn a_lost_suffix_key_answers_503_only_where_haproxy_uses_it() {
     // HAProxy sends x.a.example.net to the first key, which anvil keeps; only the rest
     // of example.net reaches the lost backend.
     let dir = files(&[("s.map", ".a.example.net third\n.example.net gone\n")]);
-    let (text, r) = routed(
+    let (text, _) = routed(
         dir.path(),
         " use_backend %[req.hdr(host),lower,map_end(s.map)]",
         Some("default_backend app"),
     );
+    // `gone` is a backend HAProxy has and the output lacks.
+    let text = format!("{text}backend gone\n server g 127.0.0.1:19004 weight 10\n");
+    let r = run_in(dir.path(), &text);
     let p = compiled(&r);
     assert_eq!(
         get(&p, "x.a.example.net", "/"),
@@ -2938,4 +2949,308 @@ fn a_host_regex_reads_the_host_header() {
         assert_eq!(rule_count(&r), 0, "{re}: {}", r.toml);
         reported(&r, &text, "acl h");
     }
+}
+
+// Review fixes, round 1.
+
+#[test]
+fn possessive_and_non_ascii_regexes_are_refused() {
+    // PCRE reads `++` as possessive: `[a-z.]++` eats the whole host and never matches.
+    // Rust reads it as a repetition of a repetition, which matches.
+    let text = "defaults\n mode http\nfrontend fe\n bind 127.0.0.1:18080\n \
+                http-request deny unless { hdr(host) -m reg ^[a-z.]++\\.ok\\.com$ }\n \
+                default_backend web\nbackend web\n server s1 127.0.0.1:19001\n";
+    let r = run(text);
+    assert_eq!(rule_count(&r), 0, "{}", r.toml);
+    let u = reported(&r, text, "http-request deny");
+    assert!(u.is_security(), "{}", u.reason);
+    for re in ["a++", "a*+", "a?+", "a{2}+", "^(a)++$", "caf\u{e9}"] {
+        let text = front(&format!(
+            " acl h hdr(host) -m reg {re}\n http-request deny if h"
+        ));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{re}: {}", r.toml);
+        reported(&r, &text, "acl h");
+    }
+    // A lazy quantifier is read alike.
+    let text = front(" acl h hdr(host) -m reg ^a+?\\.example\\.com$\n http-request deny if h");
+    assert_eq!(rule_count(&run(&text)), 1);
+}
+
+#[test]
+fn the_host_regex_note_assumes_pcre() {
+    let body = " acl h hdr(host) -m reg ^a\\.example\\.com$\n use_backend other if h";
+    let (text, r) = routed(Path::new("."), body, Some("default_backend app"));
+    let u = approximate(&r, &text, "use_backend other");
+    assert!(
+        u.reason
+            .contains("assumes HAProxy built with PCRE or PCRE2"),
+        "{}",
+        u.reason
+    );
+}
+
+#[test]
+fn a_folded_regex_is_held_to_anvils_length_limit() {
+    for (fold, len, ok) in [
+        ("-i ", 1020, true),
+        ("-i ", 1021, false),
+        ("", 1024, true),
+        ("", 1025, false),
+    ] {
+        let re = format!("^{}", "a".repeat(len - 1));
+        let text = front(&format!(
+            " acl h hdr(host) -m reg {fold}{re}\n http-request deny if h"
+        ));
+        let r = run(&text);
+        compiled(&r);
+        assert_eq!(rule_count(&r), usize::from(ok), "{fold}{len}");
+        if !ok {
+            reported(&r, &text, "acl h");
+        }
+    }
+}
+
+#[test]
+fn a_map_end_line_without_one_backend_still_shadows_later_keys() {
+    // HAProxy matches line 1 first; its value names no backend, so the default is used.
+    for first in [".example.com", ".example.com other extra"] {
+        let dir = files(&[("hosts.map", &format!("{first}\n.a.example.com other\n"))]);
+        let (text, r) = routed(
+            dir.path(),
+            " use_backend %[req.hdr(host),lower,map_end(hosts.map)]",
+            Some("default_backend app"),
+        );
+        let p = compiled(&r);
+        assert_eq!(
+            get(&p, "x.a.example.com", "/"),
+            proxy("app"),
+            "{first}: {}",
+            r.toml
+        );
+        assert_eq!(get(&p, "y.example.com", "/"), proxy("app"), "{first}");
+        let line = line_of(&text, "use_backend");
+        let all: Vec<_> = at(&r, line).into_iter().map(|u| u.reason.clone()).collect();
+        assert!(
+            all.iter()
+                .any(|u| u.contains("map file line 2") && u.contains("suffix of it")),
+            "{first}: {all:#?}"
+        );
+        assert!(
+            !all.iter().any(|u| u.contains("map file line 1")),
+            "{first}: {all:#?}"
+        );
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.line == line && n.text.contains("map file line 1")),
+            "{first}: {:?}",
+            r.notes
+        );
+    }
+}
+
+#[test]
+fn field_cut_ipv6_hosts_are_refused() {
+    let dir = files(&[
+        ("v6.lst", "[::1]\n"),
+        ("v6.map", "[::1] other\nb.example.com third\n"),
+    ]);
+    for acl in [
+        "hdr(host),field(1,:),lower -i [::1]",
+        "hdr(host),field(1,:) -f v6.lst",
+        "hdr(host),lower,field(1,:),map(v6.map) -m found",
+    ] {
+        let text = front(&format!(" acl v6 {acl}\n http-request deny if !v6"));
+        let r = run_in(dir.path(), &text);
+        assert_eq!(rule_count(&r), 0, "{acl}: {}", r.toml);
+        let u = reported(&r, &text, "acl v6");
+        assert!(u.reason.contains("IPv6"), "{acl}: {}", u.reason);
+    }
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),field(1,:),lower,map(v6.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "[::1]:8080", "/"), proxy("app"), "{}", r.toml);
+    assert_eq!(get(&p, "b.example.com", "/"), proxy("third"));
+    let line = line_of(&text, "use_backend");
+    assert!(
+        at(&r, line)
+            .iter()
+            .any(|u| u.reason.contains("map file line 1") && u.reason.contains("IPv6")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn a_dynamic_byte_suffix_note_says_another_backend() {
+    let dir = files(&[("s.map", "a.example.com other\n.example.com third\n")]);
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(s.map)]",
+        Some("default_backend app"),
+    );
+    let notes: Vec<_> = at(&r, line_of(&text, "use_backend"))
+        .into_iter()
+        .filter(|u| u.reason.contains("byte suffix"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{:#?}", r.unsupported);
+    let how = &notes[0].reason;
+    assert!(how.starts_with("SECURITY: APPROXIMATE: "), "{how}");
+    assert!(
+        how.contains("anvil may send such a host to the backend of another key, or to the default"),
+        "{how}"
+    );
+    assert!(how.contains("a.example.com"), "{how}");
+}
+
+#[test]
+fn a_map_value_naming_no_backend_goes_to_the_default() {
+    let dir = files(&[(
+        "m.map",
+        "a.example.com nowhere\nb.example.com public\nc.example.com ok\n",
+    )]);
+    let text = losing(" use_backend %[req.hdr(host),lower,map(m.map)]");
+    let r = run_in(dir.path(), &text);
+    let p = compiled(&r);
+    // As in HAProxy: a name that is no backend sends the request to default_backend.
+    assert_eq!(at_host(&p, "a.example.com"), proxy("admin"), "{}", r.toml);
+    assert_eq!(at_host(&p, "c.example.com"), proxy("ok"));
+    // A backend HAProxy has and the output lacks: 503, naming where HAProxy sends it.
+    assert!(is_503(at_host(&p, "b.example.com")), "{}", r.toml);
+    let line = line_of(&text, "use_backend");
+    let lost: Vec<_> = at(&r, line)
+        .into_iter()
+        .filter(|u| !u.is_approximate())
+        .collect();
+    assert_eq!(lost.len(), 1, "{:#?}", r.unsupported);
+    assert!(
+        lost[0].reason.contains("map file line 2"),
+        "{}",
+        lost[0].reason
+    );
+    assert!(
+        lost[0].reason.contains("HAProxy sends these to public"),
+        "{}",
+        lost[0].reason
+    );
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.line == line && n.text.contains("map file line 1"))
+    );
+    // The map's own default: no backend, then a lost one.
+    let text = losing(" use_backend %[req.hdr(host),lower,map(m.map,nowhere)]");
+    let r = run_in(dir.path(), &text);
+    let p = compiled(&r);
+    assert_eq!(at_host(&p, "d.example.com"), proxy("admin"), "{}", r.toml);
+    assert_eq!(at_host(&p, "c.example.com"), proxy("ok"));
+    let text = losing(" use_backend %[req.hdr(host),lower,map(m.map,public)]");
+    let r = run_in(dir.path(), &text);
+    let p = compiled(&r);
+    assert!(is_503(at_host(&p, "d.example.com")), "{}", r.toml);
+    assert_eq!(at_host(&p, "c.example.com"), proxy("ok"));
+    assert_eq!(at_host(&p, "a.example.com"), proxy("admin"));
+    let line = line_of(&text, "use_backend");
+    assert!(
+        at(&r, line).iter().any(|u| !u.is_approximate()
+            && u.reason.contains("default")
+            && u.reason.contains("HAProxy sends these to public")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn a_map_default_ignores_entries_haproxy_never_uses() {
+    let dir = files(&[
+        ("m.map", "a.example.com other\na.example.com app\n"),
+        ("s.map", ".example.com other\n.a.example.com app\n"),
+    ]);
+    for (lookup, hit) in [
+        ("map(m.map,third)", "a.example.com"),
+        ("map_end(s.map,third)", "x.a.example.com"),
+    ] {
+        let body = format!(" use_backend %[req.hdr(host),lower,{lookup}]");
+        let (_, r) = routed(dir.path(), &body, Some("default_backend app"));
+        assert!(r.toml.contains("from_map"), "{lookup}: {}", r.toml);
+        let p = compiled(&r);
+        assert_eq!(get(&p, hit, "/"), proxy("other"), "{lookup}: {}", r.toml);
+        assert_eq!(get(&p, "c.example.net", "/"), proxy("third"), "{lookup}");
+    }
+}
+
+#[test]
+fn a_large_suffix_map_is_read() {
+    let map: String = (0..60_000)
+        .map(|i| format!(".h{i}.example.com third\n"))
+        .collect();
+    let dir = files(&[("big.map", &map)]);
+    let (_, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(big.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "x.h59999.example.com", "/"), proxy("third"));
+    assert_eq!(get(&p, "x.example.com", "/"), proxy("app"));
+}
+
+#[test]
+fn map_lines_split_on_space_and_tab_only() {
+    let dir = files(&[
+        ("tab.map", "b.example.com\tthird\n"),
+        ("vt.map", "a.example.com\u{b}other\nb.example.com third\n"),
+        ("nb.map", "a.example.com\u{a0}other\n"),
+        ("ff.map", "a.example.com third\u{c}\n"),
+    ]);
+    let (_, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map(tab.map)]",
+        Some("default_backend app"),
+    );
+    assert_eq!(
+        get(&compiled(&r), "b.example.com", "/"),
+        proxy("third"),
+        "{}",
+        r.toml
+    );
+    for file in ["vt.map", "nb.map", "ff.map"] {
+        let body = format!(" use_backend %[req.hdr(host),lower,map({file})]");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        assert!(!r.toml.contains("from_map"), "{file}: {}", r.toml);
+        let u = reported(&r, &text, "use_backend");
+        assert!(u.reason.contains("space or tab"), "{file}: {}", u.reason);
+        let body =
+            format!(" acl k req.hdr(host),lower,map({file}) -m found\n use_backend third if k");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        let u = reported(&r, &text, "acl k");
+        assert!(u.reason.contains("space or tab"), "{file}: {}", u.reason);
+    }
+}
+
+#[test]
+fn a_host_map_without_lower_is_case_noted() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    let (text, r) = routed(
+        dir.path(),
+        " acl k hdr(host),map(m.map) -m found\n use_backend third if k",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "b.example.com", "/"), proxy("third"), "{}", r.toml);
+    let u = approximate(&r, &text, "use_backend third");
+    assert!(u.reason.contains(CASE_NOTE), "{}", u.reason);
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),map(m.map)]",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "b.example.com", "/"), proxy("other"), "{}", r.toml);
+    let u = approximate(&r, &text, "use_backend");
+    assert!(u.reason.contains(CASE_NOTE), "{}", u.reason);
 }

@@ -1,13 +1,13 @@
 //! Frontends and the frontend side of `listen`: binds, rules and backend choice.
 
 use super::cond::{Approximation, Condition, Conditions, State, acls, combine, host_fetch, named};
-use super::files::{CopiedKind, data_lines, plain_host, unique};
+use super::files::{CopiedKind, MapLine, map_lines, plain_host, unique};
 use super::rules::{Kind, RuleList, respond_503};
 use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
 use super::{Mapper, Proxy};
 use crate::SectionKind;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use toml::{Table, Value};
 
@@ -319,9 +319,31 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// What HAProxy does with a backend name a dynamic `use_backend` produces.
+    fn resolve(&self, name: &str) -> Resolved {
+        match self.site_for(name, "") {
+            Ok(()) => Resolved::Site,
+            Err(why) => {
+                let known = self.cfg.sections.iter().any(|s| {
+                    matches!(s.kind, SectionKind::Backend | SectionKind::Listen)
+                        && s.name.as_deref() == Some(name)
+                });
+                if known {
+                    Resolved::Lost(why)
+                } else {
+                    Resolved::Absent
+                }
+            }
+        }
+    }
+
     /// `%[req.hdr(host),lower,map(<file>[,<default>])]` as `site = { from_map }`, with
     /// `field(1,:)` for `lower` or beside it, and `map_end` for `map`. `miss` is the
     /// default backend, and whether HAProxy has one the output lacks.
+    ///
+    /// HAProxy uses the first key in file order that is the Host (`map`) or ends it
+    /// (`map_end`), else the map's default. A name that is no backend sends the request
+    /// to the default backend, never to a later `use_backend` nor to the map's default.
     #[allow(clippy::too_many_arguments)]
     fn dynamic(
         &mut self,
@@ -342,24 +364,27 @@ impl<'a> Mapper<'a> {
             .and_then(host_fetch)
             .ok_or(ONLY)?;
         let lookup = fetch.lookup.as_ref().ok_or(ONLY)?;
-        let (suffix, fallback) = (lookup.suffix, lookup.default);
+        let suffix = lookup.suffix;
         if state.taint.all || state.taint.headers.contains("host") {
             return Err("an earlier rule changes the Host the map reads".to_string());
         }
-        if let Some(f) = fallback {
-            self.site_for(f, "")
-                .map_err(|why| format!("the map's default cannot be used: {why}"))?;
-        }
+        let fallback = lookup.default.map(|f| (f, self.resolve(f)));
         let (source, text) = self.files.read(lookup.file)?;
+        let map = map_lines(&text)?;
+        let (default, default_lost) = miss;
+        // Every key read so far: a repeat, or for map_end an earlier key ending this one,
+        // means HAProxy never uses the line.
+        let mut seen: HashSet<&str> = HashSet::new();
+        // Keys HAProxy uses, by where they send the Host.
+        let mut used: Vec<&str> = Vec::new();
         let mut entries = BTreeMap::new();
         let mut order = Vec::new();
-        let mut keys = BTreeSet::new();
-        // Well-formed keys, in file order, and the ones without a leading dot.
-        let mut earlier: Vec<String> = Vec::new();
+        let mut lost: Vec<&str> = Vec::new();
+        let mut absent: Vec<&str> = Vec::new();
         let mut bytes = Vec::new();
-        let mut omitted = Vec::new();
-        // Keys HAProxy sends to a backend the output lacks.
-        let mut lost = Vec::new();
+        let mut omitted: Vec<(String, &str)> = Vec::new();
+        // Keys anvil cannot hold, which HAProxy may use.
+        let mut malformed = Vec::new();
         let well_formed = |key: &str| {
             let bare = match key.strip_prefix('.') {
                 Some(rest) if suffix => rest,
@@ -367,53 +392,78 @@ impl<'a> Mapper<'a> {
             };
             plain_host(bare) && !key.bytes().any(|b| b.is_ascii_uppercase())
         };
-        for (at, entry) in data_lines(&text) {
-            let fields: Vec<&str> = entry.split_whitespace().collect();
-            let (why, then) = match fields.as_slice() {
-                [key, _] if !well_formed(key) => (
-                    "its key is not a lower-case host without a port",
-                    "; its host goes to the default backend",
-                ),
-                [key, _] if !keys.insert(key.to_string()) => {
-                    ("its key repeats an earlier one (the first is used)", "")
-                }
+        for MapLine { at, key, value } in &map {
+            let (key, value) = (*key, *value);
+            let ending = suffix
+                && key
+                    .char_indices()
+                    .skip(1)
+                    .any(|(i, _)| seen.contains(&key[i..]));
+            let first = seen.insert(key);
+            let (why, then) = if !first {
+                ("its key repeats an earlier one (the first is used)", "")
+            } else if ending {
                 // HAProxy takes the first key that ends the Host, anvil the longest.
-                [key, _] if suffix && earlier.iter().any(|e| key.ends_with(e.as_str())) => (
+                (
                     "an earlier key is a suffix of it, so HAProxy never uses it",
                     "",
-                ),
-                [key, value] => {
-                    earlier.push(key.to_string());
-                    if suffix && !key.starts_with('.') {
-                        bytes.push(key.to_string());
-                    }
-                    if self.site_for(value, "").is_err() {
-                        lost.push(key.to_string());
-                        (
-                            "its backend does not exist or is not translated",
-                            "; requests for its host are answered 503",
-                        )
-                    } else {
+                )
+            } else if fetch.portless && key.starts_with('[') {
+                (
+                    "field(1,:) cuts an IPv6 Host at its first colon, so HAProxy never uses it",
+                    "",
+                )
+            } else if !well_formed(key) {
+                let why = format!(
+                    "map file line {at} is left out: its key is not a lower-case host without \
+                     a port"
+                );
+                malformed.push(why.clone());
+                omitted.push((why, "; its host goes to the default backend"));
+                continue;
+            } else {
+                used.push(key);
+                if suffix && !key.starts_with('.') {
+                    bytes.push(key.to_string());
+                }
+                match self.resolve(value) {
+                    Resolved::Site => {
                         entries.insert(key.to_string(), value.to_string());
                         order.push(format!("{key} {value}"));
-                        continue;
+                    }
+                    Resolved::Lost(why) => {
+                        lost.push(key);
+                        omitted.push((
+                            format!(
+                                "map file line {at} is left out: {why}; HAProxy sends these \
+                                 to {value}"
+                            ),
+                            "; requests for its host are answered 503",
+                        ));
+                    }
+                    Resolved::Absent => {
+                        absent.push(key);
+                        self.report.note(
+                            line.d.line,
+                            format!(
+                                "map file line {at} names no backend: HAProxy sends its host \
+                                 to the default backend, and so does anvil"
+                            ),
+                        );
                     }
                 }
-                _ => (
-                    "it is not a key and one backend name",
-                    "; its host goes to the default backend",
-                ),
+                continue;
             };
             omitted.push((format!("map file line {at} is left out: {why}"), then));
         }
-        if fallback.is_some() && !omitted.is_empty() {
-            for (why, _) in &omitted {
+        if fallback.is_some() && !malformed.is_empty() {
+            for why in &malformed {
                 let then = "so every request the rule matches is answered 503";
                 self.report.lost_backend(line, &format!("{why}, {then}"));
             }
             return Err(
-                "entries of the map are untranslatable, and anvil would give them the map's \
-                 default"
+                "keys of the map are untranslatable, and anvil would give their hosts the \
+                 map's default"
                     .to_string(),
             );
         }
@@ -422,31 +472,65 @@ impl<'a> Mapper<'a> {
             self.unreachable(line, by);
             return Ok(());
         }
-        if !lost.is_empty() {
-            let suffix_of = |k: &str| one("host", Value::Table(one("suffix", string(k))));
-            let lost = lost.iter().map(|k| {
-                if !suffix {
-                    return one("host", string(k));
+        // The keys longer than each key left out that end with it: HAProxy uses those
+        // first, as anvil does.
+        let mut longer: HashMap<&str, Vec<&str>> = lost
+            .iter()
+            .chain(&absent)
+            .map(|k| (*k, Vec::new()))
+            .collect();
+        if suffix && !longer.is_empty() {
+            for key in &used {
+                for (i, _) in key.char_indices().skip(1) {
+                    if let Some(found) = longer.get_mut(&key[i..]) {
+                        found.push(key);
+                    }
                 }
-                // A longer key the map keeps wins over this one, in both servers.
-                let longer: Vec<Table> = entries
-                    .keys()
-                    .filter(|e| e.len() > k.len() && e.ends_with(k.as_str()))
-                    .map(|e| suffix_of(e))
-                    .collect();
-                if longer.is_empty() {
-                    suffix_of(k)
-                } else {
-                    let not = one("not", Value::Table(combine("any", longer)));
-                    combine("all", vec![suffix_of(k), not])
-                }
-            });
-            let mut hosts = combine("any", lost.collect());
-            if !matcher.is_empty() {
-                hosts = combine("all", vec![matcher.clone(), hosts]);
             }
+        }
+        let host = |k: &str| {
+            if suffix {
+                one("host", Value::Table(one("suffix", string(k))))
+            } else {
+                one("host", string(k))
+            }
+        };
+        let hosts = |keys: &[&str]| {
+            let each = keys.iter().map(|k| match longer.get(k) {
+                Some(l) if !l.is_empty() => {
+                    let l = l.iter().map(|e| host(e)).collect();
+                    let not = one("not", Value::Table(combine("any", l)));
+                    combine("all", vec![host(k), not])
+                }
+                _ => host(k),
+            });
+            let hosts = combine("any", each.collect());
+            if matcher.is_empty() {
+                hosts
+            } else {
+                combine("all", vec![matcher.clone(), hosts])
+            }
+        };
+        let to_default = || match default {
+            Some(d) => one("site", string(d)),
+            None => respond_503(),
+        };
+        let default_answers = "goes to the default backend, which is not translated; those \
+                               requests are answered 503";
+        if !lost.is_empty() {
             // Refused only if an earlier rule has this very matcher, and so answers.
-            let _ = rules.push(line.d.line, hosts, respond_503(), Kind::Terminal);
+            let _ = rules.push(line.d.line, hosts(&lost), respond_503(), Kind::Terminal);
+        }
+        // An exact key naming no backend needs no rule when a miss also reaches the
+        // default backend; a suffix key also keeps a shorter key from taking its host.
+        let miss_is_default = matches!(fallback, None | Some((_, Resolved::Absent)));
+        if !absent.is_empty() && (suffix || !miss_is_default) {
+            targets.extend(default.map(str::to_string));
+            let _ = rules.push(line.d.line, hosts(&absent), to_default(), Kind::Terminal);
+        }
+        if !absent.is_empty() && default_lost {
+            let how = format!("a key that names no backend {default_answers}");
+            self.report.lost_backend(line, &how);
         }
         for (why, then) in omitted {
             let how = format!("{why}{then}");
@@ -468,28 +552,41 @@ impl<'a> Mapper<'a> {
         // Not covered, as checked above.
         let _ = rules.push(line.d.line, matcher.clone(), site, Kind::FromMap);
         self.approximations(line, condition, false);
-        if let Some(f) = fallback {
-            targets.insert(f.to_string());
-            let site = one("site", string(f));
-            // Shadowed only if the map rule was.
-            let _ = rules.push(line.d.line, matcher.clone(), site, Kind::Terminal);
-        } else if !last {
-            // HAProxy sends a miss to the default backend, skipping later use_backend.
-            let (default, default_lost) = miss;
-            let then = match default {
-                Some(d) => {
-                    targets.insert(d.to_string());
-                    one("site", string(d))
-                }
-                None => respond_503(),
-            };
-            let _ = rules.push(line.d.line, matcher.clone(), then, Kind::Terminal);
-            if default_lost {
+        match fallback {
+            Some((f, Resolved::Site)) => {
+                targets.insert(f.to_string());
+                let site = one("site", string(f));
+                // Shadowed only if the map rule was.
+                let _ = rules.push(line.d.line, matcher.clone(), site, Kind::Terminal);
+            }
+            Some((f, Resolved::Lost(why))) => {
+                let _ = rules.push(line.d.line, matcher.clone(), respond_503(), Kind::Terminal);
                 self.report.lost_backend(
                     line,
-                    "a lookup that finds no backend goes to the default backend, which is not \
-                     translated; those requests are answered 503",
+                    &format!(
+                        "the map's default is left out: {why}; HAProxy sends these to {f}; \
+                         a lookup that finds no key is answered 503"
+                    ),
                 );
+            }
+            _ => {
+                if let Some((_, Resolved::Absent)) = fallback {
+                    self.report.note(
+                        line.d.line,
+                        "the map's default names no backend: HAProxy sends a lookup that \
+                         finds no key to the default backend, and so does anvil",
+                    );
+                }
+                if !last {
+                    // HAProxy sends a miss to the default backend, skipping later
+                    // use_backend.
+                    targets.extend(default.map(str::to_string));
+                    let _ = rules.push(line.d.line, matcher.clone(), to_default(), Kind::Terminal);
+                }
+                if !last && default_lost {
+                    let how = format!("a lookup that finds no backend {default_answers}");
+                    self.report.lost_backend(line, &how);
+                }
             }
         }
         let mut how = vec![if fetch.portless {
@@ -504,11 +601,26 @@ impl<'a> Mapper<'a> {
             how.push(Approximation::HostCase.how().into_owned());
         }
         if !bytes.is_empty() {
-            how.push(Approximation::ByteSuffix(named(&bytes)).how().into_owned());
+            how.push(format!(
+                "HAProxy matches a byte suffix and anvil whole labels, so for a host that only \
+                 ends in the same letters as {}, anvil may send such a host to the backend of \
+                 another key, or to the default",
+                named(&bytes)
+            ));
         }
         self.report.approximate(line, true, &how.join("; "));
         Ok(())
     }
+}
+
+/// Where HAProxy sends a request for a backend name.
+enum Resolved {
+    /// A backend the output has.
+    Site,
+    /// A backend the output lacks, and why.
+    Lost(String),
+    /// No backend: HAProxy uses the default backend.
+    Absent,
 }
 
 /// The addresses of a `bind` line, whether they serve TLS, and whether certificates are
