@@ -15,6 +15,8 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopiedKind {
     Map,
+    /// A map whose keys are host suffixes (`match = "suffix"`).
+    SuffixMap,
     HostList,
     CidrList,
 }
@@ -103,17 +105,22 @@ impl Files {
         Ok((path, text))
     }
 
-    /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does.
-    /// One bad entry rejects the file: a partial list matches something else.
-    pub fn list(&mut self, written: &str, kind: CopiedKind) -> Result<String, String> {
+    /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does,
+    /// and whether an entry holds an upper-case letter. One bad entry rejects the file:
+    /// a partial list matches something else.
+    pub fn list(&mut self, written: &str, kind: CopiedKind) -> Result<(String, bool), String> {
         let (source, text) = self.read(written)?;
         let mut entries = Vec::new();
+        let mut upper = false;
         for (line, entry) in data_lines(&text) {
             match kind {
                 CopiedKind::CidrList => entries.extend(source_nets(entry).ok_or_else(|| {
                     format!("list file line {line} is not one address or CIDR anvil can hold")
                 })?),
-                _ if plain_host(entry) => entries.push(entry.to_string()),
+                _ if plain_host(entry) => {
+                    upper |= entry.bytes().any(|b| b.is_ascii_uppercase());
+                    entries.push(entry.to_string());
+                }
                 _ => {
                     return Err(format!(
                         "list file line {line} is not one host name without port anvil can hold"
@@ -121,7 +128,17 @@ impl Files {
                 }
             }
         }
-        Ok(self.add(source, kind, &entries))
+        Ok((self.add(source, kind, &entries), upper))
+    }
+
+    /// The canonical path of the map file `written` names and the first field of each
+    /// of its data lines, numbered.
+    pub fn map_keys(&self, written: &str) -> Result<(PathBuf, Vec<(usize, String)>), String> {
+        let (source, text) = self.read(written)?;
+        let keys = data_lines(&text)
+            .filter_map(|(at, l)| Some((at, l.split_whitespace().next()?.to_string())))
+            .collect();
+        Ok((source, keys))
     }
 
     /// Record a rewritten file and return its config name. The same source read the same

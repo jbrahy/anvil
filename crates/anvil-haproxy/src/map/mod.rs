@@ -88,7 +88,7 @@ impl MapResult {
                 entries,
             };
             match f.kind {
-                CopiedKind::Map => data.maps.insert(f.name.clone(), raw),
+                CopiedKind::Map | CopiedKind::SuffixMap => data.maps.insert(f.name.clone(), raw),
                 _ => data.lists.insert(f.name.clone(), raw),
             };
         }
@@ -533,6 +533,10 @@ impl<'a> Mapper<'a> {
             let mut def = table([("file", string(&f.target))]);
             let kind = match f.kind {
                 CopiedKind::Map => None,
+                CopiedKind::SuffixMap => {
+                    def.insert("match".to_string(), string("suffix"));
+                    None
+                }
                 CopiedKind::HostList => Some("host"),
                 CopiedKind::CidrList => Some("cidr"),
             };

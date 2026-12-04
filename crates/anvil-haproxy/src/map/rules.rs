@@ -276,8 +276,9 @@ impl<'a> Mapper<'a> {
             security |= !refuses
                 || *approximation == Approximation::Rate
                 || approximation.holds_less(*negated);
-            if !how.contains(&approximation.how()) {
-                how.push(approximation.how());
+            let text = approximation.how();
+            if !how.contains(&text) {
+                how.push(text);
             }
         }
         if !how.is_empty() {

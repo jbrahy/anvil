@@ -611,8 +611,8 @@ fn a_partly_unmappable_condition_drops_the_whole_rule() {
         "if known or unknown",
         "if known !unknown",
         "unless unknown known",
-        "if { path /x }",
-        "if known !{ path /x }",
+        "if { path_end /x }",
+        "if known !{ path_end /x }",
         "if known TRUE",
         "if missing",
         "if",
@@ -647,11 +647,13 @@ fn unsupported_matcher_forms_are_reported() {
         "path_beg -f internal.lst",
         "url_param(id) 1",
         "urlp(id) -m str 1",
-        "hdr(host) example.test",
         "hdr(host) -i example.test:443",
         "hdr(host) -i example.test.",
         "hdr(host) -i @list",
-        "hdr_end(host) -i .example.test",
+        "hdr_end(host) -i -f parked.lst",
+        "hdr_end(host) -i example.com:443",
+        "hdr(host) -m reg -f parked.lst",
+        "req.hdr(host),lower -m reg ^a",
         "hdr_dom(host) -i example.test",
         "hdr_sub(host) -i example",
         "hdr(x-a) -m str v",
@@ -787,7 +789,7 @@ fn an_acl_nothing_reads_is_noted() {
 #[test]
 fn unmappable_backend_reference_is_reported() {
     let (text, r) = fixture("unsupported.cfg");
-    // An anonymous ACL cannot be compiled, so there is nothing to answer 503 to.
+    // An ACL that cannot be compiled leaves nothing to answer 503 to.
     let u = reported(&r, &text, "use_backend nowhere");
     assert!(u.is_security(), "{}", u.reason);
     assert!(
@@ -867,11 +869,10 @@ fn a_use_backend_that_loses_its_target_answers_503() {
         " use_backend public if public",
         " use_backend gone if public",
         " use_backend ruled if public",
-        // Dynamic: not a map, an unreadable map, a lost default, and not the last rule.
+        // Dynamic: not a map, an unreadable map, and a lost default.
         " use_backend be_%[req.hdr(host)] if public",
         " use_backend %[req.hdr(host),lower,map(missing.map)] if public",
         " use_backend %[req.hdr(host),lower,map(hosts.map,public)] if public",
-        " use_backend %[req.hdr(host),lower,map(hosts.map)] if public\n use_backend ok if { x }",
     ] {
         let text = losing(rule);
         let r = run(&text);
@@ -918,8 +919,8 @@ fn an_approximate_condition_on_a_503_is_still_reported() {
 #[test]
 fn a_use_backend_with_an_unusable_condition_says_where_its_requests_go() {
     for rule in [
-        " use_backend ok if { path /x }",
-        " use_backend public if { path /x }",
+        " use_backend ok if { path_end /x }",
+        " use_backend public if { path_end /x }",
         " .if defined(A)\n use_backend public if public\n .endif",
         // The condition, or the number of words, depends on the environment.
         " use_backend \"$BE\" if { path \"$P\" }",
@@ -2060,8 +2061,6 @@ fn map_lookups_that_differ_are_reported() {
         " use_backend %[req.hdr(x-a),lower,map(m.map)]",
         " use_backend %[req.hdr(host),lower,map(m.map,gone)]",
         " use_backend be_%[req.hdr(host)]",
-        // HAProxy stops at a dynamic rule that names no backend; anvil would go on.
-        " use_backend %[req.hdr(host),lower,map(m.map)]\n use_backend other if { x }",
         // An entry left out would reach the map's default instead of default_backend.
         " use_backend %[req.hdr(host),lower,map(bad.map,other)]",
     ] {
@@ -2392,4 +2391,241 @@ fn incomplete_output_says_so_first() {
     );
     let (_, r) = fixture("chain.cfg");
     assert!(!r.toml.contains("INCOMPLETE"));
+}
+
+// Host fetch chains, host maps and lists, anonymous ACLs (importer idioms, Task 4).
+
+/// A frontend with the default backend `app` (or `default`) and the backends `app`,
+/// `other` and `third`; map and list files come from `dir`.
+fn routed(dir: &Path, body: &str, default: Option<&str>) -> (String, MapResult) {
+    let default = default.map_or(String::new(), |d| format!(" {d}\n"));
+    let text = format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n{body}\n{default}\
+         backend app\n server a 127.0.0.1:19001\nbackend other\n server b 127.0.0.1:19002\n\
+         backend third\n server c 127.0.0.1:19003\n"
+    );
+    let r = run_in(dir, &text);
+    (text, r)
+}
+
+fn files(entries: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in entries {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    dir
+}
+
+fn denied(o: Outcome) -> bool {
+    matches!(o, Outcome::Deny { status } if status == 403)
+}
+
+fn get(p: &Policy, host: &str, path: &str) -> Outcome {
+    decide(p, "GET", host, path, "192.0.2.1")
+}
+
+const HOST_NOTE: &str = "ignore a port and a trailing dot";
+const CASE_NOTE: &str = "HAProxy compares this Host with letter case";
+const CONVERTERS: &str = "anvil has no converters or occurrence numbers on a criterion";
+
+#[test]
+fn host_converter_chains_match_with_the_host_note() {
+    for fetch in ["hdr(host)", "req.hdr(host)", "req.hdr(Host)"] {
+        for chain in [
+            ",lower",
+            ",field(1,:)",
+            ",lower,field(1,:)",
+            ",field(1,:),lower",
+        ] {
+            for flag in ["", "-i "] {
+                let body =
+                    format!(" acl h {fetch}{chain} {flag}a.example.com\n use_backend other if h");
+                let (text, r) = routed(Path::new("."), &body, Some("default_backend app"));
+                let p = compiled(&r);
+                let case = format!("{fetch}{chain} {flag}");
+                assert_eq!(get(&p, "a.example.com", "/"), proxy("other"), "{case}");
+                assert_eq!(get(&p, "A.Example.com:443", "/"), proxy("other"), "{case}");
+                assert_eq!(get(&p, "b.example.com", "/"), proxy("app"), "{case}");
+                let u = approximate(&r, &text, "use_backend other");
+                assert!(u.reason.contains(HOST_NOTE), "{case}: {}", u.reason);
+                // Without lower or -i HAProxy compares with case; anvil does not.
+                let folds = chain.contains("lower") || !flag.is_empty();
+                assert_eq!(u.reason.contains(CASE_NOTE), !folds, "{case}: {}", u.reason);
+                assert!(at(&r, line_of(&text, "acl h")).is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn other_converters_stay_refused_with_the_same_reason() {
+    for acl in [
+        "req.hdr(host),upper -i a.example.com",
+        "req.hdr(host),lower,lower a.example.com",
+        "req.hdr(host),field(2,:) a.example.com",
+        "req.hdr(host),field(1,.) a.example.com",
+        "req.hdr(x-a),lower a.example.com",
+        "req.hdr(host,1),lower a.example.com",
+        "path,lower /a",
+    ] {
+        let text = front(&format!(" acl a {acl}\n http-request deny if a"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{acl}: {}", r.toml);
+        let u = reported(&r, &text, "acl a ");
+        assert!(u.reason.contains(CONVERTERS), "{acl}: {}", u.reason);
+        reported(&r, &text, "http-request deny");
+    }
+}
+
+#[test]
+fn a_host_list_without_case_folding_is_translated_with_the_host_note() {
+    let dir = files(&[("hosts.lst", "a.example.com\nb.example.com\n")]);
+    for acl in [
+        "hdr(host) -f hosts.lst",
+        "hdr(host) -i -f hosts.lst",
+        "req.hdr(host),lower -f hosts.lst",
+    ] {
+        let body = format!(" acl h {acl}\n use_backend other if h");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(get(&p, "a.example.com", "/"), proxy("other"), "{acl}");
+        assert_eq!(get(&p, "B.example.com:8080", "/"), proxy("other"), "{acl}");
+        assert_eq!(get(&p, "c.example.com", "/"), proxy("app"), "{acl}");
+        assert!(rules_text(&r).contains("@hosts"), "{acl}: {}", r.toml);
+        let u = approximate(&r, &text, "use_backend other");
+        assert!(u.reason.contains(HOST_NOTE), "{acl}: {}", u.reason);
+        let folds = acl.contains("-i") || acl.contains("lower");
+        assert_eq!(u.reason.contains(CASE_NOTE), !folds, "{acl}: {}", u.reason);
+    }
+    // A plain value without -i: HAProxy compares with case, so this is noted.
+    let (text, r) = routed(
+        dir.path(),
+        " acl h hdr(host) a.example.com\n http-request deny if h",
+        Some("default_backend app"),
+    );
+    let p = compiled(&r);
+    assert!(denied(get(&p, "A.example.com", "/")));
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(u.reason.contains(CASE_NOTE), "{}", u.reason);
+    // anvil denies more, which is not a security difference for a deny.
+    assert!(!u.is_security(), "{}", u.reason);
+    // An upper-case pattern behind `lower` never matches in HAProxy; anvil matches it.
+    let (text, r) = routed(
+        dir.path(),
+        " acl h hdr(host),lower A.example.com\n use_backend other if h",
+        Some("default_backend app"),
+    );
+    let u = approximate(&r, &text, "use_backend other");
+    assert!(u.reason.contains(CASE_NOTE), "{}", u.reason);
+}
+
+/// The map of the exact-map tests: values are backends.
+const EXACT_MAP: &str = "a.example.com third\nb.example.com other\n";
+
+#[test]
+fn an_exact_host_map_lookup_found_routes_by_host() {
+    let dir = files(&[("m.map", EXACT_MAP)]);
+    for chain in ["req.hdr(host),lower", "hdr(host),lower,field(1,:)"] {
+        let body = format!(" acl known {chain},map(m.map) -m found\n use_backend third if known");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(get(&p, "a.example.com", "/"), proxy("third"), "{chain}");
+        assert_eq!(get(&p, "A.Example.com:443", "/"), proxy("third"), "{chain}");
+        assert_eq!(get(&p, "b.example.com", "/"), proxy("third"), "{chain}");
+        assert_eq!(get(&p, "c.example.com", "/"), proxy("app"), "{chain}");
+        let u = approximate(&r, &text, "use_backend third");
+        assert!(u.reason.contains(HOST_NOTE), "{chain}: {}", u.reason);
+        assert!(at(&r, line_of(&text, "acl known")).is_empty(), "{chain}");
+    }
+    // Only `-m found`, without a default, is a matcher anvil has.
+    for acl in [
+        "req.hdr(host),lower,map(m.map) third",
+        "req.hdr(host),lower,map(m.map) -m str third",
+        "req.hdr(host),lower,map(m.map,app) -m found",
+        "req.hdr(host),lower,map_beg(m.map) -m found",
+    ] {
+        let body = format!(" acl known {acl}\n use_backend third if known");
+        let (text, r) = routed(dir.path(), &body, Some("default_backend app"));
+        reported(&r, &text, "acl known");
+        assert!(!rules_text(&r).contains("third"), "{acl}: {}", r.toml);
+    }
+}
+
+#[test]
+fn a_found_suffix_lookup_is_bounded() {
+    let map = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!(".h{i}.example.com third\n"))
+            .collect()
+    };
+    let dir = files(&[("at.map", &map(1024)), ("over.map", &map(1025))]);
+    let acl = |f: &str| {
+        format!(" acl known req.hdr(host),lower,map_end({f}) -m found\n use_backend third if known")
+    };
+    let (_, r) = routed(dir.path(), &acl("at.map"), Some("default_backend app"));
+    let p = compiled(&r);
+    assert_eq!(get(&p, "x.h1023.example.com", "/"), proxy("third"));
+    let (text, r) = routed(dir.path(), &acl("over.map"), Some("default_backend app"));
+    let u = reported(&r, &text, "acl known");
+    assert!(u.reason.contains("1024"), "{}", u.reason);
+    assert!(!rules_text(&r).contains("third"), "{}", r.toml);
+}
+
+#[test]
+fn hdr_end_host_is_a_label_suffix_noted() {
+    for (value, byte) in [("example.com", true), (".example.com", false)] {
+        let body = format!(" acl h hdr_end(host) -i {value}\n use_backend other if h");
+        let (text, r) = routed(Path::new("."), &body, Some("default_backend app"));
+        let p = compiled(&r);
+        assert_eq!(
+            get(&p, "a.example.com", "/"),
+            proxy("other"),
+            "{value}: {}",
+            r.toml
+        );
+        assert_eq!(get(&p, "badexample.com", "/"), proxy("app"), "{value}");
+        assert_eq!(
+            get(&p, "example.com", "/"),
+            proxy(if byte { "other" } else { "app" })
+        );
+        let u = approximate(&r, &text, "use_backend other");
+        assert!(u.reason.contains(HOST_NOTE), "{}", u.reason);
+        let named = "HAProxy matches a byte suffix and anvil whole labels, so anvil does not \
+                     match a host that only ends in the same letters as example.com";
+        assert_eq!(u.reason.contains(named), byte, "{value}: {}", u.reason);
+    }
+    // anvil holds no suffix list.
+    let text = front(" acl h hdr_end(host) -i -f hosts.lst\n http-request deny if h");
+    reported(&run(&text), &text, "acl h");
+}
+
+const H2_NOTE: &str = "anvil reads the Host header as sent";
+
+#[test]
+fn a_host_regex_reads_the_host_header() {
+    let body = " acl h hdr(host) -m reg -i ^a\\.example\\.com(:\\d+)?$\n use_backend other if h";
+    let (text, r) = routed(Path::new("."), body, Some("default_backend app"));
+    assert!(
+        rules_text(&r).contains("(?i)^a\\\\.example\\\\.com"),
+        "{}",
+        r.toml
+    );
+    let p = compiled(&r);
+    let go = |host: &'static str| decide_with(&p, "GET", host, "/", "192.0.2.1", &[("host", host)]);
+    assert_eq!(go("A.Example.com:443"), proxy("other"));
+    assert_eq!(go("a.example.com"), proxy("other"));
+    assert_eq!(go("b.example.com"), proxy("app"));
+    let u = approximate(&r, &text, "use_backend other");
+    assert!(u.reason.contains(H2_NOTE), "{}", u.reason);
+    // Only what Rust's engine reads as PCRE does, with simple escapes, for now.
+    for re in [
+        "^a\\bb", "(?=a)", "a(", "\\Qa\\E", "a\\1", "[a&&b]", "(?R)", "x{,3}",
+    ] {
+        let text = front(&format!(
+            " acl h hdr(host) -m reg {re}\n http-request deny if h"
+        ));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{re}: {}", r.toml);
+        reported(&r, &text, "acl h");
+    }
 }

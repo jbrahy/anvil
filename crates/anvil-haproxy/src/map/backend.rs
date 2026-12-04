@@ -67,7 +67,7 @@ impl<'a> Mapper<'a> {
                     self.tables.insert(name.to_string(), info);
                     self.report.done(&line);
                     self.report
-                        .approximate(&line, true, Approximation::Rate.how());
+                        .approximate(&line, true, &Approximation::Rate.how());
                     if left_out {
                         self.report.approximate(
                             &line,
