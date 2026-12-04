@@ -953,29 +953,58 @@ fn default_sni() -> String {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
-    /// Origin-form path, for example `/healthz`.
-    pub path: String,
+    /// `"http"` (the default) sends a request and reads the status; `"tcp"` passes on a
+    /// connect, plus the TLS handshake when the upstream has `tls`.
+    #[serde(default)]
+    pub kind: HealthKind,
+    /// Origin-form path, for example `/healthz`. Required for `kind = "http"`, refused
+    /// for `"tcp"`.
+    pub path: Option<String>,
     /// Time between checks of one server. Default 5s.
     #[serde(default = "default_interval")]
     pub interval: Duration,
     /// Bound on one check, connect to status line. Default 2s; less than `interval`.
     #[serde(default = "default_check_timeout")]
     pub timeout: Duration,
-    #[serde(default = "default_method")]
-    pub method: String,
-    /// Host header (and TLS SNI) of the check. Default: the server address.
+    /// Default `"GET"`: see [`HealthCheck::method`]. HTTP only.
+    pub method: Option<String>,
+    /// Host header (and TLS SNI) of the check. Default: the server address. HTTP only.
     pub host: Option<String>,
     /// Extra request headers, sent after anvil's own in name order. Values may be secrets.
+    /// HTTP only.
     pub headers: Option<HealthHeaders>,
-    /// Comma list of codes or `Nxx` classes. Default `"2xx"`.
-    #[serde(default = "default_expect")]
-    pub expect_status: String,
+    /// Comma list of codes or `Nxx` classes. Default `"2xx"`: see
+    /// [`HealthCheck::expect_status`]. HTTP only.
+    pub expect_status: Option<String>,
     /// Consecutive successes that bring a down server up. Default 2.
     #[serde(default = "default_rise")]
     pub rise: u32,
     /// Consecutive failures that take an up server down. Default 3.
     #[serde(default = "default_fall")]
     pub fall: u32,
+}
+
+impl HealthCheck {
+    /// The request method, `"GET"` unless set.
+    pub fn method(&self) -> &str {
+        self.method.as_deref().unwrap_or("GET")
+    }
+
+    /// The accepted statuses, `"2xx"` unless set.
+    pub fn expect_status(&self) -> &str {
+        self.expect_status.as_deref().unwrap_or("2xx")
+    }
+}
+
+/// What a health check probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthKind {
+    /// An HTTP request whose status must match `expect_status`.
+    #[default]
+    Http,
+    /// A TCP connect, plus the TLS handshake on a `tls` upstream.
+    Tcp,
 }
 
 /// Most `health.headers` entries.
@@ -1107,14 +1136,6 @@ fn default_interval() -> Duration {
 
 fn default_check_timeout() -> Duration {
     Duration(std::time::Duration::from_secs(2))
-}
-
-fn default_method() -> String {
-    "GET".to_string()
-}
-
-fn default_expect() -> String {
-    "2xx".to_string()
 }
 
 fn default_rise() -> u32 {

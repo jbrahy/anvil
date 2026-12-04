@@ -7,7 +7,7 @@ use crate::connector::{Sni, server_name};
 use crate::dns::DnsHost;
 use crate::upstream::BoxError;
 use anvil_capacity::Held;
-use anvil_config::schema::{ExpectStatus, HealthCheck};
+use anvil_config::schema::{ExpectStatus, HealthCheck, HealthKind};
 use rustls::pki_types::ServerName;
 use std::io;
 use std::sync::Arc;
@@ -201,6 +201,9 @@ impl ServerState {
 
 /// The settings of an active check, resolved from config.
 struct Check {
+    /// With `Tcp` only the connect and the TLS handshake are made, and the request
+    /// settings below are unused.
+    kind: HealthKind,
     path: String,
     method: String,
     host: Option<String>,
@@ -235,12 +238,13 @@ pub(crate) fn spawn_checks(
 ) -> Checks {
     // Compile already validated `expect_status`; a hand-built config that is wrong
     // falls back to the default.
-    let expect = ExpectStatus::parse(&hc.expect_status)
+    let expect = ExpectStatus::parse(hc.expect_status())
         .or_else(|_| ExpectStatus::parse("2xx"))
         .expect("2xx parses");
     let check = Arc::new(Check {
-        path: hc.path.clone(),
-        method: hc.method.clone(),
+        kind: hc.kind,
+        path: hc.path.clone().unwrap_or_default(),
+        method: hc.method().to_string(),
         host: hc.host.clone(),
         extra: hc
             .headers
@@ -280,9 +284,8 @@ async fn run(state: Arc<ServerState>, check: Arc<Check>, tls: Arc<Option<(TlsCon
             continue;
         }
         let pass = matches!(
-            tokio::time::timeout(check.timeout, probe(&state, &check, tls.as_ref().as_ref()))
-                .await,
-            Ok(Ok(code)) if check.expect.matches(code)
+            tokio::time::timeout(check.timeout, probe(&state, &check, tls.as_ref().as_ref())).await,
+            Ok(Ok(true))
         );
         if pass {
             (ok, bad) = (ok.saturating_add(1), 0);
@@ -306,35 +309,46 @@ fn strip_port(authority: &str) -> &str {
     }
 }
 
-/// One check: connect, optional TLS, send the request, read the status code. The caller
-/// bounds it with the check timeout.
+/// One check: connect, optional TLS, then for an HTTP check send the request and match
+/// the status code. The caller bounds it with the check timeout.
 async fn probe(
     state: &ServerState,
     check: &Check,
     tls: Option<&(TlsConnector, Sni)>,
-) -> Result<u16, BoxError> {
+) -> Result<bool, BoxError> {
     let tcp = state.dial().await?;
     let _held = Held::new();
+    let tcp_only = check.kind == HealthKind::Tcp;
     // Names come from the configured address, never from the one dialed.
     let server = state.addr.as_str();
     let host = check.host.as_deref().unwrap_or(server);
-    let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n{}\r\n",
-        check.method, check.path, check.extra
-    );
-    match tls {
-        None => Ok(exchange(tcp, &req).await?),
+    let req = || {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n{}\r\n",
+            check.method, check.path, check.extra
+        )
+    };
+    let code = match tls {
+        None if tcp_only => return Ok(true),
+        None => exchange(tcp, &req()).await?,
         Some((connector, sni)) => {
             // SNI as traffic sends it: a fixed `tls.sni` is used as is; with `sni = "host"`
-            // it is health.host, else the server address.
+            // it is health.host, else the server address. A TCP check has no
+            // health.host, and compile refuses one that would verify by the address.
             let name: ServerName<'static> = match sni {
                 Sni::Fixed(n) => n.clone(),
-                Sni::FromUri => server_name(strip_port(check.host.as_deref().unwrap_or(server)))?,
+                Sni::FromUri => server_name(strip_port(host))?,
             };
+            // With the connector traffic uses, so the same verification: the handshake
+            // completes only once the certificate is accepted.
             let stream = connector.connect(name, tcp).await?;
-            Ok(exchange(stream, &req).await?)
+            if tcp_only {
+                return Ok(true);
+            }
+            exchange(stream, &req()).await?
         }
-    }
+    };
+    Ok(check.expect.matches(code))
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &str) -> io::Result<u16> {

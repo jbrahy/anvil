@@ -10,7 +10,9 @@ mod fake_resolver;
 mod fakedns;
 
 use anvil_config::Duration;
-use anvil_config::schema::{HealthCheck, ServerAddr, ServerSpec, Upstream, UpstreamTls};
+use anvil_config::schema::{
+    HealthCheck, HealthKind, ServerAddr, ServerSpec, Upstream, UpstreamTls,
+};
 use anvil_policy::Host;
 use anvil_proxy::{AdminState, ProxyBody, ProxyError, Resolve, SystemResolver, Upstreams};
 use bytes::Bytes;
@@ -169,13 +171,14 @@ fn upstream(servers: Vec<ServerSpec>) -> Upstream {
 
 fn health(interval: Std) -> HealthCheck {
     HealthCheck {
-        path: CHECK.to_string(),
+        kind: HealthKind::Http,
+        path: Some(CHECK.to_string()),
         interval: Duration(interval),
         timeout: Duration(ms(500)),
-        method: "GET".to_string(),
+        method: None,
         host: None,
         headers: None,
-        expect_status: "2xx".to_string(),
+        expect_status: None,
         rise: 2,
         fall: 1,
     }

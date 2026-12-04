@@ -509,22 +509,7 @@ impl Compiler<'_> {
         h: &anvil_config::schema::HealthCheck,
         tls: Option<&anvil_config::schema::UpstreamTls>,
     ) {
-        if !valid_check_path(&h.path) {
-            self.err(
-                owner,
-                format!(
-                    "health.path {:?} must be an origin-form path: start with \"/\", no \"//\" start, spaces, control characters or \"#\"",
-                    h.path
-                ),
-            );
-        }
-        if let Err(m) = anvil_config::schema::ExpectStatus::parse(&h.expect_status) {
-            self.err(owner, format!("health.{m}"));
-        }
-        // Each message names the header and never its value, which may be a secret.
-        for m in h.headers.iter().flat_map(|hs| hs.problems()) {
-            self.err(owner, m);
-        }
+        use anvil_config::schema::HealthKind;
         for (name, n) in [("rise", h.rise), ("fall", h.fall)] {
             if !(1..=100).contains(&n) {
                 self.err(owner, format!("health.{name} must be from 1 to 100"));
@@ -536,31 +521,86 @@ impl Compiler<'_> {
         if h.timeout.0.is_zero() {
             self.err(owner, "health.timeout must be above zero".to_string());
         }
-        // The probe names the server by its address unless told otherwise, and a
-        // certificate rarely has an IP SAN: it would fail and take every server down.
-        if h.host.is_none()
-            && let Some(t) = tls
-            && t.verify
-            && t.sni == "host"
-        {
-            self.err(
-                owner,
-                "health.host is required when tls verifies certificates and sni = \"host\": the check has no request Host to name the server by, so set health.host to a name on the certificate".to_string(),
-            );
-        }
         if h.timeout.0 >= h.interval.0 {
             self.err(
                 owner,
                 "health.timeout must be less than health.interval".to_string(),
             );
         }
-        if h.method.is_empty() || !h.method.bytes().all(|b| b.is_ascii_uppercase()) {
-            self.err(
+        let verifies_by_host = tls.is_some_and(|t| t.verify && t.sni == "host");
+        match h.kind {
+            HealthKind::Http => self.check_http_health(owner, h, verifies_by_host),
+            HealthKind::Tcp => {
+                // A TCP check sends no request: a setting it would ignore is refused, so
+                // nobody believes a path or a status is being checked.
+                for (key, set) in [
+                    ("path", h.path.is_some()),
+                    ("method", h.method.is_some()),
+                    ("host", h.host.is_some()),
+                    ("headers", h.headers.is_some()),
+                    ("expect_status", h.expect_status.is_some()),
+                ] {
+                    if set {
+                        self.err(
+                            owner,
+                            format!(
+                                "health.{key} is not allowed with kind = \"tcp\": a TCP check sends no request"
+                            ),
+                        );
+                    }
+                }
+                // The handshake would be named by the server address, which a certificate
+                // rarely holds: it would fail and take every server down.
+                if verifies_by_host {
+                    self.err(
+                        owner,
+                        "health kind = \"tcp\" on a tls upstream that verifies certificates with sni = \"host\" has no name to check the certificate against: set tls.sni to a name on the certificate".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The settings only an HTTP check has.
+    fn check_http_health(
+        &mut self,
+        owner: &str,
+        h: &anvil_config::schema::HealthCheck,
+        verifies_by_host: bool,
+    ) {
+        match &h.path {
+            None => self.err(
+                owner,
+                "health.path is required unless kind = \"tcp\"".to_string(),
+            ),
+            Some(path) if !valid_check_path(path) => self.err(
                 owner,
                 format!(
-                    "health.method {:?} must be upper-case letters, for example \"GET\"",
-                    h.method
+                    "health.path {path:?} must be an origin-form path: start with \"/\", no \"//\" start, spaces, control characters or \"#\""
                 ),
+            ),
+            Some(_) => {}
+        }
+        if let Err(m) = anvil_config::schema::ExpectStatus::parse(h.expect_status()) {
+            self.err(owner, format!("health.{m}"));
+        }
+        // Each message names the header and never its value, which may be a secret.
+        for m in h.headers.iter().flat_map(|hs| hs.problems()) {
+            self.err(owner, m);
+        }
+        // The probe names the server by its address unless told otherwise, and a
+        // certificate rarely has an IP SAN: it would fail and take every server down.
+        if h.host.is_none() && verifies_by_host {
+            self.err(
+                owner,
+                "health.host is required when tls verifies certificates and sni = \"host\": the check has no request Host to name the server by, so set health.host to a name on the certificate".to_string(),
+            );
+        }
+        let method = h.method();
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+            self.err(
+                owner,
+                format!("health.method {method:?} must be upper-case letters, for example \"GET\""),
             );
         }
         if let Some(host) = &h.host

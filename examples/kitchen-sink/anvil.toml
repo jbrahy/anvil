@@ -189,6 +189,7 @@ max_connections = 64
 max_requests_per_client = 16
 
 [upstreams.app.health]
+kind = "http"                        # the default: a request whose status must match
 path = "/"
 interval = "2s"
 timeout = "1s"
@@ -204,6 +205,13 @@ fall = 4
 # resolver gives for localhost is dialed, so listen on both 127.0.0.1 and ::1.
 [upstreams.named]
 servers = [{ addr = "localhost:18202", dns_ttl = "30s" }]
+
+# A TCP check: a connect within timeout passes (plus the TLS handshake on a tls upstream).
+# path, method, host, headers and expect_status are refused with it.
+[upstreams.named.health]
+kind = "tcp"
+interval = "5s"
+timeout = "1s"
 
 # TLS with verification, a fixed SNI name and an extra CA.
 [upstreams.secure]

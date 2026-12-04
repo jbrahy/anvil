@@ -140,11 +140,9 @@ fn health_defaults() {
     let h = cfg.upstreams["a"].health.clone().unwrap();
     let s = std::time::Duration::from_secs;
     assert_eq!((h.interval.0, h.timeout.0), (s(5), s(2)));
-    assert_eq!(
-        (h.method.as_str(), h.expect_status.as_str()),
-        ("GET", "2xx")
-    );
+    assert_eq!((h.method(), h.expect_status()), ("GET", "2xx"));
     assert_eq!((h.rise, h.fall, h.host), (2, 3, None));
+    assert_eq!(h.kind, anvil_config::schema::HealthKind::Http);
 }
 
 /// Regression caught: a health header value (often a token) shows in Debug output, which

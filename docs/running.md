@@ -967,7 +967,7 @@ sni = "host"                         # default "host"; or a fixed DNS name
 ca_file = "/etc/anvil/internal-ca.pem"
 
 [upstreams.api.health]
-path = "/healthz"                    # required when [health] is set
+path = "/healthz"                    # required unless kind = "tcp"
 host = "api.internal"
 ```
 
@@ -1034,8 +1034,10 @@ and health check, and every address of the answer is tried. With `dns_ttl`:
 - `ca_file` is a PEM bundle added to the operating system's roots. It has no effect, and
   is an error, with `verify = false`.
 - With `verify = true` and `sni = "host"`, `health.host` is required whenever the upstream
-  has a `health` table: a check has no request Host to name the server by, so set
-  `health.host` to a name on the certificate. The config is refused without it.
+  has an HTTP `health` check: a check has no request Host to name the server by, so set
+  `health.host` to a name on the certificate. The config is refused without it. A
+  `kind = "tcp"` check cannot have `host`, so on such an upstream it is refused; set
+  `tls.sni` to a name on the certificate instead.
 - The SNI is the client's original Host, not a Host rewritten by a request op.
 - `ca_file` and `[tls] cert_dir` paths resolve against the working directory, while map
   and list files resolve against the config file's directory.
@@ -1107,7 +1109,8 @@ An upstream with a `health` table is checked actively, per server. Options:
 
 | Option | Default |
 |---|---|
-| `path` | required, origin-form such as `/healthz` |
+| `kind` | `"http"`: send a request and match its status. `"tcp"`: a connect within `timeout` passes, plus the TLS handshake (verified as traffic is) when the upstream has `tls`; no request is sent |
+| `path` | required for `kind = "http"`, origin-form such as `/healthz` |
 | `interval` | `5s` |
 | `timeout` | `2s` (one check, connect to status line; less than `interval`) |
 | `method` | `"GET"` |
@@ -1138,7 +1141,17 @@ most 1024 bytes; at most 1000 servers per upstream; `max_connections` from 1 to 
 path = "/status"
 host = "api.internal"
 headers = { "X-Health-Token" = "example-token", "Accept-Language" = "en" }
+
+[upstreams.db_proxy.health]
+kind = "tcp"                         # a service that does not speak HTTP
+interval = "5s"
+timeout = "1s"
 ```
+
+`kind = "tcp"` takes only `interval`, `timeout`, `rise` and `fall`: `path`, `method`, `host`,
+`headers` and `expect_status` are refused with it. On a `tls` upstream with `verify = true`
+and `sni = "host"` it is refused too, because the handshake would have no name to check the
+certificate against; set `tls.sni` to a name on the certificate.
 
 ### Round-robin
 

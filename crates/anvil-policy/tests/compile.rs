@@ -1293,6 +1293,77 @@ fn health_header_names_differing_only_in_case_refused() {
     );
 }
 
+/// Regression caught: a TCP check is refused, or its timing is not validated as an HTTP
+/// check's is.
+#[test]
+fn health_tcp_kind_compiles() {
+    for ok in [
+        r#"kind = "tcp""#,
+        r#"kind = "tcp", interval = "10s", timeout = "9s", rise = 1, fall = 100"#,
+        r#"kind = "http", path = "/h""#,
+    ] {
+        assert!(compile(&health_src(ok), &[]).is_ok(), "{ok}");
+    }
+    // TLS: a fixed sni or no verification gives the handshake a name to use.
+    for tls in ["sni = \"origin.test\"", "verify = false"] {
+        assert!(
+            compile(&health_tls_src(tls, r#"kind = "tcp""#), &[]).is_ok(),
+            "{tls}"
+        );
+    }
+    one(
+        &health_src(r#"kind = "tcp", rise = 0"#),
+        "health.rise must be from 1 to 100",
+    );
+    one(
+        &health_src(r#"kind = "tcp", interval = "1s""#),
+        "health.timeout must be less than health.interval",
+    );
+    assert!(parse_str(&health_src(r#"kind = "udp""#), Path::new("t.toml")).is_err());
+}
+
+/// Regression caught: a TCP check accepts HTTP settings it never uses, so the operator
+/// believes a path or status is being checked.
+#[test]
+fn health_tcp_refuses_http_settings() {
+    for (key, value) in [
+        ("path", r#""/h""#),
+        ("method", r#""GET""#),
+        ("host", r#""app.test""#),
+        ("headers", r#"{ "X-A" = "b" }"#),
+        ("expect_status", r#""2xx""#),
+    ] {
+        let e = errs(&health_src(&format!("kind = \"tcp\", {key} = {value}")));
+        assert_eq!(e.len(), 1, "{key}: {e:?}");
+        let m = &e[0].message;
+        assert!(m.contains("upstream \"up\""), "{m}");
+        assert!(
+            m.contains(&format!("health.{key} is not allowed with kind = \"tcp\"")),
+            "{m}"
+        );
+    }
+}
+
+/// Regression caught: `path` became optional for HTTP checks too.
+#[test]
+fn health_path_required_for_http_kind() {
+    for src in ["", r#"kind = "http""#, r#"kind = "http", method = "GET""#] {
+        one(&health_src(src), "health.path is required");
+    }
+}
+
+/// Regression caught: a TCP check on a verifying TLS upstream with sni = "host" has no
+/// name to check the certificate against, so it would fail on every server.
+#[test]
+fn health_tcp_on_verifying_host_sni_tls_refused() {
+    for tls in ["", "verify = true\nsni = \"host\""] {
+        one(
+            &health_tls_src(tls, r#"kind = "tcp""#),
+            "set tls.sni to a name on the certificate",
+        );
+    }
+}
+
 /// Regression caught: a tiny interval turns the check into a flood against the origin.
 #[test]
 fn health_interval_lower_bound() {

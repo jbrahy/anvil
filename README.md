@@ -486,15 +486,17 @@ Servers start healthy and are selected round-robin per request, skipping servers
 
 ### Health checks
 
-An optional `[upstreams.<name>.health]` table starts one active HTTP check per server, immediately and then at each interval:
+An optional `[upstreams.<name>.health]` table starts one active check per server, immediately and then at each interval:
 
 | Setting | Default | Validation and behavior |
 |---|---|---|
-| `path` | Required | Origin-form path such as `/healthz`. |
+| `kind` | `http` | `http` sends a request and matches its status. `tcp` passes on a connect within `timeout`, plus the TLS handshake (verified as traffic is) on a `tls` upstream, and refuses `path`, `method`, `host`, `headers` and `expect_status`. |
+| `path` | Required for `http` | Origin-form path such as `/healthz`. |
 | `interval` | `5s` | At least 100ms. |
 | `timeout` | `2s` | Greater than zero and less than `interval`; covers connect through the status line. |
 | `method` | `GET` | Uppercase letters only. |
-| `host` | Server address | Probe Host header and, with `sni = "host"`, its TLS server name. Required for verified TLS with `sni = "host"`. |
+| `host` | Server address | Probe Host header and, with `sni = "host"`, its TLS server name. Required for verified TLS with `sni = "host"` (where `kind = "tcp"` is refused; set a fixed `tls.sni`). |
+| `headers` | None | Extra probe headers, sent after anvil's own in name order. At most 16; a name is an HTTP token, not `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Upgrade`, `TE` or `User-Agent`; a value is visible ASCII or spaces, at most 1024 bytes. Values are never logged or printed. |
 | `expect_status` | `2xx` | Comma-separated status codes or classes, for example `200,204` or `2xx,3xx`. |
 | `rise` | `2` | Consecutive successes needed to recover a server downed by active checks; range 1 to 100. |
 | `fall` | `3` | Consecutive failures that mark a server down; range 1 to 100. |
