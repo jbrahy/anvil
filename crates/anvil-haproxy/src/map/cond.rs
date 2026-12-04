@@ -451,7 +451,8 @@ impl Conditions<'_, '_> {
         let mut groups: Vec<Vec<Table>> = vec![Vec::new()];
         let mut negated = false;
         let mut failure = None;
-        for word in words {
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
             if word == "or" || word == "||" {
                 if negated || groups.last().is_none_or(Vec::is_empty) {
                     return Err("the condition has an empty alternative".to_string());
@@ -466,10 +467,29 @@ impl Conditions<'_, '_> {
             }
             // Every term is looked at, so each untranslatable ACL is reported.
             let first = out.approximations.len();
-            if name.starts_with('{') {
-                return Err("anonymous { } ACLs are not translated; name the ACL".to_string());
-            }
-            let found = self.named(name, &mut out);
+            let found = if name == "{" {
+                let mut inner = Vec::new();
+                let mut closed = false;
+                for w in words.by_ref() {
+                    if w == "}" {
+                        closed = true;
+                        break;
+                    }
+                    inner.push(w.clone());
+                }
+                if !closed {
+                    return Err("the condition misses the } closing an anonymous ACL".to_string());
+                }
+                self.anonymous(&inner, &mut out)
+            } else if name.starts_with('{') {
+                return Err(
+                    "HAProxy reads { and } only as separate words, so it refuses this \
+                     condition"
+                        .to_string(),
+                );
+            } else {
+                self.named(name, &mut out)
+            };
             for (_, under) in &mut out.approximations[first..] {
                 *under = negated ^ (keyword == "unless");
             }
@@ -503,6 +523,14 @@ impl Conditions<'_, '_> {
             matcher
         };
         Ok(out)
+    }
+
+    /// The criterion, flags and values between `{` and `}`.
+    fn anonymous(&mut self, words: &[String], out: &mut Condition) -> Result<Table, String> {
+        let (matchers, approximations) = self.criterion(words)?;
+        out.approximations
+            .extend(approximations.into_iter().map(|a| (a, false)));
+        Ok(combine("any", matchers))
     }
 
     /// The OR of every line declaring `name`.

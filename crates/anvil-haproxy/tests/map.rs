@@ -2572,6 +2572,39 @@ fn a_found_suffix_lookup_is_bounded() {
 }
 
 #[test]
+fn anonymous_acls_compile_like_named_ones() {
+    let body = " http-request deny if !{ path_beg /m/ }";
+    let (_, r) = routed(Path::new("."), body, Some("default_backend app"));
+    let p = compiled(&r);
+    assert!(denied(get(&p, "a.example.com", "/x")));
+    assert_eq!(get(&p, "a.example.com", "/m/a"), proxy("app"));
+    // In a use_backend, with a named ACL, ORed.
+    let body =
+        " acl api path_beg /api/\n use_backend other if api || { hdr(host) -i b.example.com }";
+    let (_, r) = routed(Path::new("."), body, Some("default_backend app"));
+    let p = compiled(&r);
+    assert_eq!(get(&p, "a.example.com", "/api/1"), proxy("other"));
+    assert_eq!(get(&p, "b.example.com", "/"), proxy("other"));
+    assert_eq!(get(&p, "a.example.com", "/"), proxy("app"));
+    // What a named ACL line cannot translate, an anonymous one cannot either, and the
+    // rule says why. (`path_beg -i` comes with the path work.)
+    for (cond, why) in [
+        ("{ path_beg -i /m/ }", "-i has no equivalent"),
+        ("{ req.hdr(host),upper -i a }", CONVERTERS),
+        ("{ path_beg /m/", "}"),
+        ("{path_beg /m/ }", "separate words"),
+        ("!{path_beg /m/ }", "separate words"),
+    ] {
+        let text = front(&format!(" http-request deny if {cond}"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{cond}: {}", r.toml);
+        let u = reported(&r, &text, "http-request deny");
+        assert!(u.reason.contains(why), "{cond}: {}", u.reason);
+        assert!(u.is_security(), "{cond}");
+    }
+}
+
+#[test]
 fn hdr_end_host_is_a_label_suffix_noted() {
     for (value, byte) in [("example.com", true), (".example.com", false)] {
         let body = format!(" acl h hdr_end(host) -i {value}\n use_backend other if h");
