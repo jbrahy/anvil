@@ -1328,7 +1328,7 @@ impl Compiler<'_> {
 /// holds the template.
 fn query_before_question_mark(key: &str, src: &str) -> String {
     format!(
-        "{key} {src:?} uses {{query}} before a literal '?', so the client's query could set the scheme or host; put it after a '?' (for example \"/new?{{query}}\" or \"{{path}}?{{query}}\")"
+        "{key} {src:?} uses {{query}} before a literal '?', so the client's query could set the scheme or host; put it after a '?' (for example \"/new?{{query}}\" or \"{{path}}?{{query}}\"), or {{uri}}, which already carries the query"
     )
 }
 

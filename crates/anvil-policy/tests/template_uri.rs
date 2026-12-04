@@ -146,14 +146,12 @@ fn https_redirect_with_host_and_uri() {
     );
 }
 
-/// Open redirect: the request path is the only source of `{uri}`'s leading text, and a
-/// path that starts with anything but `/` cannot be a `RequestFacts` path. The HTTP/1
-/// and HTTP/2 front ends refuse a target that is not origin-form with a 400 before any
-/// rule runs (`anvil-message` and `crates/anvil/tests/proxy_e2e.rs` prove that end to
-/// end), so an absolute-form `http://evil.example/p?q` or an authority-form
-/// `evil.example:443` never reaches a template.
+/// `NormalizedPath::parse`, the only way to build a `RequestFacts` path, refuses a path
+/// that does not start with `/`, so `{uri}` always starts with the path's own `/`. That
+/// the front ends refuse absolute-form and authority-form targets with a 400 is proved
+/// elsewhere (`anvil-message` and `crates/anvil/tests/proxy_e2e.rs`), not here.
 #[test]
-fn absolute_and_authority_form_targets_cannot_reach_uri() {
+fn normalized_path_refuses_a_path_without_a_leading_slash() {
     for target in [
         "http://evil.example/p",
         "https://evil.example",
@@ -212,10 +210,11 @@ fn uri_at_the_start_of_a_location_never_names_a_host() {
 #[test]
 fn uri_in_a_location_passes_the_query_check_as_path_does() {
     let want = "uses {query} before a literal '?'";
+    let hint = "or {uri}, which already carries the query";
     for loc in ["{uri}{query}", "{query}{uri}", "https://{host}{uri}{query}"] {
-        refused(&redirect_src(loc), &[want, "location"]);
+        refused(&redirect_src(loc), &[want, hint, "location"]);
         for name in ["Location", "content-location"] {
-            refused(&response_src(name, loc), &[want, name]);
+            refused(&response_src(name, loc), &[want, hint, name]);
         }
     }
     for loc in [
@@ -282,10 +281,58 @@ expire = "1m"
     );
 }
 
+/// True when a browser could read `loc` as naming an authority: two or more `/` or `\`
+/// (with tabs or spaces among them) at the start, or one or more right after a `scheme:`
+/// (a browser on a page of another scheme reads even `https:/x` as the host `x`).
+fn names_an_authority(loc: &str) -> bool {
+    let slashes = |s: &str| {
+        s.chars()
+            .take_while(|c| matches!(c, '/' | '\\' | '\t' | ' '))
+            .filter(|c| matches!(c, '/' | '\\'))
+            .count()
+    };
+    let scheme = loc.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    match scheme {
+        Some((_, rest)) => slashes(rest) >= 1,
+        None => slashes(loc) >= 2,
+    }
+}
+
+/// The proptest's oracle is not vacuous: it flags what a browser reads as a host.
+#[test]
+fn names_an_authority_flags_hosts_and_passes_paths() {
+    for loc in [
+        "//evil.example/x",
+        "/\\evil.example",
+        "\\\\evil.example",
+        "/ /evil.example",
+        "https://evil.example",
+        "https:/evil.example",
+        "HTTP:\\evil.example",
+    ] {
+        assert!(names_an_authority(loc), "{loc}");
+    }
+    for loc in [
+        "/evil.example/x",
+        "/a//b",
+        "/a:b//c",
+        "/?//x",
+        "https:evil",
+        "/",
+    ] {
+        assert!(!names_an_authority(loc), "{loc}");
+    }
+}
+
 proptest! {
-    /// For any path a request can carry and any query, a Location that starts with
-    /// `{uri}` is a path (one leading `/`, never two), and one after a literal authority
-    /// keeps that authority.
+    /// For any path a request can carry and any query, `{uri}` is the target exactly; a
+    /// Location that starts with it, or follows a literal `/` or a literal scheme, never
+    /// names an authority; and one after a literal authority keeps that authority.
     #[test]
     fn uri_location_is_always_a_path_or_under_the_literal_host(
         path in "/[/a-zA-Z0-9.:@%;=_~-]{0,24}",
@@ -296,9 +343,14 @@ proptest! {
             Some(q) => format!("{path}?{q}"),
             None => path.clone(),
         };
-        let (_, loc) = render("{uri}", "a.example", &target);
+        let (plain, loc) = render("{uri}", "a.example", &target);
+        prop_assert_eq!(&plain, &target);
         prop_assert!(loc.starts_with('/'), "{loc}");
         prop_assert!(!loc.starts_with("//"), "{loc}");
+        for tpl in ["{uri}", "/{uri}", "https:{uri}", "https://{uri}"] {
+            let (_, loc) = render(tpl, "a.example", &target);
+            prop_assert!(!names_an_authority(&loc), "{tpl} with {target}: {loc}");
+        }
         let (_, loc) = render("https://{host}{uri}", "a.example", &target);
         prop_assert!(loc.starts_with("https://a.example/"), "{loc}");
     }

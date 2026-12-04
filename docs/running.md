@@ -852,6 +852,14 @@ Files and secrets:
 - `unsupported.txt` and the printed report replace credentials with `<redacted>` (a best effort
   by name: authorization, cookie, key, token, secret, password and similar). Look before sharing.
 
+## Templates
+
+Templates (header values, redirect locations, `set_var` values) take these placeholders:
+`{host}`, `{path}`, `{query}`, `{uri}`, `{src_ip}` and `{method}`; the README's Templates
+section describes each. `{uri}` is the raw path, then `?` and the raw query when the request
+target had a `?` (`/a?` stays `/a?`), so `https://{host}{uri}` is the usual stand-in for
+HAProxy's `redirect scheme https`; unlike HAProxy, `{host}` is lowercased and drops the port.
+
 ## Path and header matching
 
 A `path` matcher (exact, `prefix` or `regex`) compares the path percent-decoded once, with
@@ -916,12 +924,6 @@ query string is not affected, and a path matcher value in the config cannot hold
 (`bad path ...: path contains an encoded semicolon`).
 
 ### Variables set from `{path}`
-
-Templates (header values, redirect locations, `set_var` values) take these placeholders:
-`{host}`, `{path}`, `{query}`, `{uri}`, `{src_ip}` and `{method}`; the README's Templates
-section describes each. `{uri}` is the raw path, then `?` and the raw query when the request
-target had a `?` (`/a?` stays `/a?`), so `https://{host}{uri}` is HAProxy's
-`redirect scheme https`.
 
 The `{path}` placeholder is the raw request path, exactly as the client sent it, not the path
 that `path` matchers read. `{uri}` starts with that same raw path, so all of this applies to
