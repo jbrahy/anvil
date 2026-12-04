@@ -127,9 +127,9 @@ impl<'a> Mapper<'a> {
         if !listen {
             self.report.done(&proxy.header());
             self.requests(proxy.name, lines, &mut state, &mut site.rules);
-            for (name, op, line) in self.responses(lines) {
-                self.report.done(&line);
-                site.response.push((name, op));
+            for op in self.responses(lines) {
+                op.done(&mut self.report);
+                site.response.push((op.name, op.op));
             }
             for l in lines
                 .iter()

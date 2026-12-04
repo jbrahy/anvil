@@ -63,6 +63,12 @@ pub fn check_header_regex(pattern: &str) -> Result<(), String> {
     build_bytes_regex(pattern).map(|_| ())
 }
 
+/// Whether `pattern` is a path regex a config may hold: within the length and
+/// compiled-size limits, in the syntax `path = { regex = ... }` compiles.
+pub fn check_path_regex(pattern: &str) -> Result<(), String> {
+    build_regex(pattern).map(|_| ())
+}
+
 fn check_regex_len(pattern: &str) -> Result<(), String> {
     if pattern.chars().count() > MAX_REGEX_LEN {
         return Err(format!("regex is longer than {MAX_REGEX_LEN} characters"));

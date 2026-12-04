@@ -19,5 +19,6 @@ thiserror = "2.0.21"
 toml = "1.2.2"
 
 [dev-dependencies]
+anvil-proxy = { path = "../anvil-proxy" }
 http = "1.5.0"
 tempfile = "3.27.0"

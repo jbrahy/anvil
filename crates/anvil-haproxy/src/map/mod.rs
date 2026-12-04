@@ -8,6 +8,7 @@ mod backend;
 mod cond;
 mod files;
 mod frontend;
+mod regex;
 mod report;
 mod rules;
 mod section;

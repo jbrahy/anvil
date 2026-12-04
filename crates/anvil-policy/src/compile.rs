@@ -1376,6 +1376,16 @@ fn query_before_question_mark(key: &str, src: &str) -> String {
     )
 }
 
+/// Whether `regex` and `replace` make a response `replace_header` a config may hold:
+/// the checks `anvil validate` applies to them, the header name aside.
+pub fn check_replace_header(regex: &str, replace: &str) -> Result<(), String> {
+    let r = build_regex(regex)?;
+    match replacement_errors(&r, replace).into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// Check a `replace_header` replacement against the regex crate's syntax:
 /// `$$` is a literal `$`, `${name}` and `$name` (greedy over `[0-9A-Za-z_]`)
 /// refer to a group by number or name. `\N` is not a backreference there.

@@ -3,6 +3,7 @@
 //! nothing before it touched what it reads.
 
 use super::files::{CopiedKind, Files, plain_host, source_nets};
+use super::regex;
 use super::report::Report;
 use super::section::Line;
 use super::values::{header_name, int, one, string, strings, table};
@@ -15,6 +16,8 @@ use toml::{Table, Value};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Approximation {
     Path,
+    /// A regex on the path, which anvil runs on the decoded path.
+    PathRegex,
     Host,
     /// HAProxy compares the Host with letter case, anvil without.
     HostCase,
@@ -34,6 +37,15 @@ impl Approximation {
                  so anvil also matches encoded spellings; anvil refuses an encoded \";\" \
                  (%3B) with 400, and refuses with 400 a path whose \";\" parameters, once \
                  removed, change a rule's answer; HAProxy reads the path as received"
+            }
+            Approximation::PathRegex => {
+                "anvil runs the regex on the percent-decoded path with repeated slashes \
+                 merged, HAProxy on the path as received, so anvil can match more requests \
+                 or fewer: \"%41\" is one character to anvil and three to HAProxy, and \
+                 \"//\" is one slash; anvil refuses an encoded \";\" (%3B) with 400, and \
+                 refuses with 400 a path whose \";\" parameters, once removed, change a \
+                 rule's answer; the regex is read as PCRE, so this assumes HAProxy built \
+                 with PCRE or PCRE2"
             }
             Approximation::Host => {
                 "host matchers ignore a port and a trailing dot in the Host header, so anvil \
@@ -75,7 +87,8 @@ impl Approximation {
             Approximation::Path | Approximation::Host | Approximation::HostCase => negated,
             // anvil matches fewer.
             Approximation::HostHeader | Approximation::ByteSuffix(_) => !negated,
-            Approximation::HeaderPresence | Approximation::Rate => true,
+            // anvil matches more or fewer.
+            Approximation::PathRegex | Approximation::HeaderPresence | Approximation::Rate => true,
         }
     }
 }
@@ -202,107 +215,6 @@ pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
         portless,
         lookup,
     })
-}
-
-/// A regex HAProxy's PCRE and anvil's engine read alike: plain characters, `.`, classes,
-/// groups, anchors and repetition, with the escapes `\.`, `\d`, `\w` and `\s`, and
-/// `(?i)`, `(?i:` or `(?:` as the only group flags. Refused besides:
-///
-/// - a character outside ASCII, which the engines may class otherwise;
-/// - a possessive quantifier (`a++`), which Rust reads as a repetition;
-/// - a quantifier on a quantifier (`a**`, `a{2}{3}`, `a???`), or one with nothing to
-///   repeat (at the start, or after `^`, `$`, `(`, `|` or a flag group), which PCRE2
-///   refuses, so HAProxy would not load the config.
-fn same_regex(pattern: &str) -> bool {
-    /// What the last token outside a class was.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Last {
-        /// Nothing a quantifier may follow.
-        Edge,
-        Atom,
-        Quantifier,
-        /// A quantifier made lazy by `?`.
-        Lazy,
-    }
-    if !pattern.is_ascii() {
-        return false;
-    }
-    let mut last = Last::Edge;
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
-        last = match c {
-            '*' | '+' | '?' | '{' => match (last, c) {
-                (Last::Atom, '{') => {
-                    // `{n}`, `{n,}` or `{n,m}`: anything else is literal in PCRE.
-                    let digits = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-                        let mut n = 0;
-                        while chars.next_if(char::is_ascii_digit).is_some() {
-                            n += 1;
-                        }
-                        n
-                    };
-                    if digits(&mut chars) == 0 {
-                        return false;
-                    }
-                    if chars.next_if_eq(&',').is_some() {
-                        digits(&mut chars);
-                    }
-                    if chars.next() != Some('}') {
-                        return false;
-                    }
-                    Last::Quantifier
-                }
-                (Last::Atom, _) => Last::Quantifier,
-                (Last::Quantifier, '?') => Last::Lazy,
-                _ => return false,
-            },
-            '\\' => {
-                if !matches!(chars.next(), Some('.' | 'd' | 'w' | 's')) {
-                    return false;
-                }
-                Last::Atom
-            }
-            '[' => {
-                // A leading `]` (after an optional `^`) is a literal in both engines.
-                chars.next_if_eq(&'^');
-                chars.next_if_eq(&']');
-                loop {
-                    match chars.next() {
-                        None | Some('[') => return false,
-                        Some(']') => break,
-                        Some('\\') => {
-                            if !matches!(chars.next(), Some('.' | 'd' | 'w' | 's')) {
-                                return false;
-                            }
-                        }
-                        Some(c @ ('&' | '-' | '~')) if chars.peek() == Some(&c) => {
-                            return false;
-                        }
-                        Some(_) => {}
-                    }
-                }
-                Last::Atom
-            }
-            '(' => {
-                if chars.next_if_eq(&'?').is_some() {
-                    match (chars.next(), chars.peek()) {
-                        (Some(':'), _) => {}
-                        (Some('i'), Some(':')) => {
-                            chars.next();
-                        }
-                        (Some('i'), Some(')')) => {
-                            chars.next();
-                        }
-                        _ => return false,
-                    }
-                }
-                Last::Edge
-            }
-            '^' | '$' | '|' => Last::Edge,
-            _ => Last::Atom,
-        };
-    }
-    true
 }
 
 /// ACL names HAProxy predefines.
@@ -699,7 +611,7 @@ impl Conditions<'_, '_> {
             return self.host(&acl, &fetch, acl.method.unwrap_or("str"));
         }
         match (base, arg) {
-            ("path" | "path_beg", None) => self.path(&acl),
+            ("path" | "path_beg" | "path_reg", None) => self.path(&acl),
             ("method", None) => self.method(&acl),
             ("src", None) => self.src(&acl),
             ("var", Some(name)) => self.var(&acl, name),
@@ -722,13 +634,38 @@ impl Conditions<'_, '_> {
         if self.state.taint.path {
             return Err(changed("path"));
         }
-        let prefix = match (acl.base, acl.method) {
-            ("path", None | Some("str")) => false,
-            ("path", Some("beg")) | ("path_beg", None) => true,
-            _ => return Err("anvil matches a path exactly or by prefix only".to_string()),
+        #[derive(PartialEq)]
+        enum Kind {
+            Exact,
+            Prefix,
+            Regex,
+        }
+        let kind = match (acl.base, acl.method) {
+            ("path", None | Some("str")) => Kind::Exact,
+            ("path", Some("beg")) | ("path_beg", None) => Kind::Prefix,
+            ("path", Some("reg")) | ("path_reg", None) => Kind::Regex,
+            ("path_beg" | "path_reg", Some(_)) => {
+                return Err(format!(
+                    "{} with -m is not translated; anvil matches a path exactly, by prefix \
+                     or by regex",
+                    acl.base
+                ));
+            }
+            _ => {
+                return Err("anvil matches a path exactly, by prefix or by regex only".to_string());
+            }
         };
-        acl.plain()?;
+        if !acl.files.is_empty() {
+            return Err("anvil has no list file for this criterion".to_string());
+        }
         let mut out = Vec::new();
+        if kind == Kind::Regex {
+            for v in acl.values {
+                let pattern = regex::path(v, acl.fold)?;
+                out.push(one("path", Value::Table(one("regex", string(pattern)))));
+            }
+            return non_empty(out).map(|out| (out, vec![Approximation::PathRegex]));
+        }
         for v in acl.values {
             let same = v
                 .bytes()
@@ -742,13 +679,17 @@ impl Conditions<'_, '_> {
                         .to_string(),
                 );
             }
-            out.push(if prefix {
+            let prefix = kind == Kind::Prefix;
+            out.push(if acl.fold {
+                let pattern = regex::path_folded(v, prefix)?;
+                one("path", Value::Table(one("regex", string(pattern))))
+            } else if prefix {
                 one("path", Value::Table(one("prefix", string(v))))
             } else {
                 one("path", string(v))
             });
         }
-        Ok((out, vec![Approximation::Path]))
+        non_empty(out).map(|out| (out, vec![Approximation::Path]))
     }
 
     fn method(&mut self, acl: &Acl) -> Matched {
@@ -1021,20 +962,7 @@ impl Conditions<'_, '_> {
         }
         let mut out = Vec::new();
         for v in acl.values {
-            if !same_regex(v) {
-                return Err(
-                    "a regex anvil may read otherwise than HAProxy: only characters, classes, \
-                     groups, anchors, repetition and the escapes \\. \\d \\w \\s are \
-                     translated, in ASCII, without possessive quantifiers such as a++"
-                        .to_string(),
-                );
-            }
-            let pattern = if acl.fold {
-                format!("(?i){v}")
-            } else {
-                v.clone()
-            };
-            anvil_policy::check_header_regex(&pattern)?;
+            let pattern = regex::header(v, acl.fold)?;
             let test = table([("name", string("host")), ("regex", string(pattern))]);
             out.push(one("header", Value::Table(test)));
         }

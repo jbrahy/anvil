@@ -213,6 +213,7 @@ version = "0.7.0"
 dependencies = [
  "anvil-config",
  "anvil-policy",
+ "anvil-proxy",
  "http",
  "ipnet",
  "tempfile",

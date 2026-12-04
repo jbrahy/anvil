@@ -2,14 +2,14 @@
 
 use super::cond::{Approximation, Condition, Conditions, State, acls, combine, host_fetch, named};
 use super::files::{CopiedKind, MapLine, map_lines, plain_host, unique};
-use super::rules::{Kind, RuleList, respond_503};
+use super::rules::{Kind, ResponseOp, RuleList, respond_503};
 use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
 use super::{Mapper, Proxy};
 use crate::SectionKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use toml::{Table, Value};
+use toml::Value;
 
 const CERTIFICATES: &str = "certificates are handled separately by `anvil import certbot`";
 
@@ -20,7 +20,7 @@ pub(crate) struct Front<'a> {
     binds: [Vec<String>; 2],
     rules: RuleList,
     state: State,
-    response: Vec<(String, Table, Line<'a>)>,
+    response: Vec<ResponseOp<'a>>,
 }
 
 impl<'a> Front<'a> {
@@ -235,16 +235,16 @@ impl<'a> Mapper<'a> {
             .flat_map(|s| s.response.iter().map(|(name, _)| name.as_str()))
             .collect();
         let mut response = Vec::new();
-        for (name, op, line) in &front.response {
-            if backend_headers.contains(name.as_str()) {
+        for op in &front.response {
+            if backend_headers.contains(op.name.as_str()) {
                 self.report.reject(
-                    line,
+                    &op.line,
                     "a backend it routes to changes the same header, and anvil would apply \
                      the two in the other order",
                 );
             } else {
-                self.report.done(line);
-                response.push(Value::Table(op.clone()));
+                op.done(&mut self.report);
+                response.push(Value::Table(op.op.clone()));
             }
         }
         let [plain, tls] = front.binds;

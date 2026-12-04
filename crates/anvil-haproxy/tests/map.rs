@@ -629,7 +629,7 @@ fn a_partly_unmappable_condition_drops_the_whole_rule() {
         );
     }
     // One bad line of a repeated ACL spoils the name: the lines are ORed.
-    let text = front(" acl a path /a\n acl a path_reg ^/b\n http-request deny if a");
+    let text = front(" acl a path /a\n acl a path_end /b\n http-request deny if a");
     let r = run(&text);
     assert_eq!(rule_count(&r), 0, "{}", r.toml);
 }
@@ -637,9 +637,7 @@ fn a_partly_unmappable_condition_drops_the_whole_rule() {
 #[test]
 fn unsupported_matcher_forms_are_reported() {
     for acl in [
-        "path_reg ^/a",
         "path_end .php",
-        "path -i /a",
         "path /a%20b",
         "path //a",
         "path a",
@@ -1738,7 +1736,7 @@ fn unsupported_actions_and_values_are_reported() {
         "set-header x-a b if { x }",
         "set-header x-a %[status]",
         "add-header x-a b",
-        "replace-header location a b",
+        "replace-value location a b",
         "deny",
     ] {
         let text = front(&format!(" http-response {line}"));
@@ -2875,9 +2873,9 @@ fn anonymous_acls_compile_like_named_ones() {
     assert_eq!(get(&p, "b.example.com", "/"), proxy("other"));
     assert_eq!(get(&p, "a.example.com", "/"), proxy("app"));
     // What a named ACL line cannot translate, an anonymous one cannot either, and the
-    // rule says why. (`path_beg -i` comes with the path work.)
+    // rule says why.
     for (cond, why) in [
-        ("{ path_beg -i /m/ }", "-i has no equivalent"),
+        ("{ path_beg -i /m//x }", "would not compare as written"),
         ("{ req.hdr(host),upper -i a }", CONVERTERS),
         ("{ path_beg /m/", "}"),
         ("{path_beg /m/ }", "separate words"),
@@ -3591,4 +3589,540 @@ fn a_long_key_haproxy_never_uses_does_not_refuse_a_map_default() {
             .any(|u| u.contains("map file line 2") && u.contains("repeats")),
         "{all:#?}"
     );
+}
+
+// Paths, regexes and replace-header (importer idioms, Task 5).
+
+const PATH_NOTE: &str = "HAProxy reads the path as received";
+const PATH_REGEX_NOTE: &str = "so anvil can match more requests or fewer";
+
+/// The one rule's matcher.
+fn first_match(r: &MapResult) -> toml::Value {
+    out(r)["listeners"][0]["rules"][0]["match"].clone()
+}
+
+fn matcher(src: &str) -> toml::Value {
+    table(&format!("m = {src}"))["m"].clone()
+}
+
+#[test]
+fn a_folded_path_matches_every_case_of_it() {
+    let (text, r) = routed(
+        Path::new("."),
+        " acl f path -i /favicon.ico\n use_backend other if f",
+        Some("default_backend app"),
+    );
+    nothing_lost(&r);
+    assert_eq!(
+        first_match(&r),
+        matcher(r#"{ path = { regex = '(?i)^/favicon\.ico$' } }"#),
+        "{}",
+        r.toml
+    );
+    let p = compiled(&r);
+    for (path, site) in [
+        ("/favicon.ico", "other"),
+        ("/FAVICON.ICO", "other"),
+        ("/Favicon.Ico", "other"),
+        ("/favicon.icox", "app"),
+        ("/favicon.ico/", "app"),
+        ("/favicon-ico", "app"),
+        ("/x/favicon.ico", "app"),
+    ] {
+        assert_eq!(get(&p, "a.example.com", path), proxy(site), "{path}");
+    }
+    let u = approximate(&r, &text, "use_backend other");
+    assert!(u.reason.contains(PATH_NOTE), "{}", u.reason);
+    assert!(!u.reason.contains(PATH_REGEX_NOTE), "{}", u.reason);
+}
+
+#[test]
+fn a_folded_path_prefix_matches_every_case_of_it() {
+    for acl in ["path_beg -i /Members/", "path -m beg -i /Members/"] {
+        let (text, r) = routed(
+            Path::new("."),
+            &format!(" acl m {acl}\n use_backend other if m"),
+            Some("default_backend app"),
+        );
+        nothing_lost(&r);
+        assert_eq!(
+            first_match(&r),
+            matcher(r#"{ path = { regex = '(?i)^/Members/' } }"#),
+            "{acl}: {}",
+            r.toml
+        );
+        let p = compiled(&r);
+        for (path, site) in [
+            ("/members/x", "other"),
+            ("/MEMBERS/", "other"),
+            ("/Members/a/b", "other"),
+            ("/member/x", "app"),
+            ("/membersx", "app"),
+            ("/x/members/", "app"),
+        ] {
+            assert_eq!(get(&p, "a.example.com", path), proxy(site), "{acl} {path}");
+        }
+        let u = approximate(&r, &text, "use_backend other");
+        assert!(u.reason.contains(PATH_NOTE), "{}", u.reason);
+    }
+}
+
+/// anvil matches more than HAProxy with a folded literal path, so a deny refuses more
+/// and is not SECURITY, unless negated.
+#[test]
+fn a_folded_path_in_a_deny_is_security_only_when_negated() {
+    for (cond, security) in [
+        ("if { path_beg -i /m/ }", false),
+        ("if !{ path_beg -i /m/ }", true),
+        ("unless { path -i /m }", true),
+    ] {
+        let text = front(&format!(" http-request deny {cond}"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 1, "{cond}: {:#?}", r.unsupported);
+        let u = approximate(&r, &text, "http-request deny");
+        assert_eq!(u.is_security(), security, "{cond}: {}", u.reason);
+    }
+}
+
+#[test]
+fn a_path_regex_is_passed_as_written() {
+    for acl in [
+        "path_reg ^/A[a-zA-Z0-9]{5,10}$",
+        "path -m reg ^/A[a-zA-Z0-9]{5,10}$",
+    ] {
+        let (text, r) = routed(
+            Path::new("."),
+            &format!(" acl a {acl}\n use_backend other if a"),
+            Some("default_backend app"),
+        );
+        nothing_lost(&r);
+        assert_eq!(
+            first_match(&r),
+            matcher(r#"{ path = { regex = '^/A[a-zA-Z0-9]{5,10}$' } }"#),
+            "{acl}: {}",
+            r.toml
+        );
+        let p = compiled(&r);
+        for (path, site) in [
+            ("/Aabc12", "other"),
+            ("/Aabcdefghij", "other"),
+            ("/Aabc", "app"),
+            ("/aabc12", "app"),
+            ("/Aabcdefghijk", "app"),
+            ("/Aabc12/", "app"),
+        ] {
+            assert_eq!(get(&p, "a.example.com", path), proxy(site), "{acl} {path}");
+        }
+        let u = approximate(&r, &text, "use_backend other");
+        assert!(u.reason.contains(PATH_REGEX_NOTE), "{}", u.reason);
+        assert!(
+            u.reason
+                .contains("assumes HAProxy built with PCRE or PCRE2"),
+            "{}",
+            u.reason
+        );
+    }
+}
+
+#[test]
+fn a_folded_path_regex_and_several_values() {
+    let (_, r) = routed(
+        Path::new("."),
+        " acl a path_reg -i ^/a$ ^/b/\n use_backend other if a",
+        Some("default_backend app"),
+    );
+    nothing_lost(&r);
+    assert_eq!(
+        first_match(&r),
+        matcher(
+            r#"{ any = [{ path = { regex = '(?i)^/a$' } }, { path = { regex = '(?i)^/b/' } }] }"#
+        ),
+        "{}",
+        r.toml
+    );
+    let p = compiled(&r);
+    assert_eq!(get(&p, "a.example.com", "/A"), proxy("other"));
+    assert_eq!(get(&p, "a.example.com", "/B/x"), proxy("other"));
+    assert_eq!(get(&p, "a.example.com", "/c"), proxy("app"));
+}
+
+/// anvil runs a path regex on the decoded path and HAProxy on the raw one, so anvil
+/// can match fewer requests: `^/a/.{3}$` matches the raw `/a/%41`, and anvil reads
+/// `/a/A`. A deny on it is SECURITY even when not negated.
+#[test]
+fn a_path_regex_is_security_in_a_deny() {
+    let text = front(" acl a path_reg ^/a/.{3}$\n http-request deny if a");
+    let r = run(&text);
+    assert_eq!(rule_count(&r), 1, "{:#?}", r.unsupported);
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains(PATH_REGEX_NOTE), "{}", u.reason);
+    // The difference itself: HAProxy denies the raw `/a/%41`, anvil does not.
+    let p = compiled(&r);
+    assert!(!denied(get(&p, "a.example.com", "/a/%41")));
+    assert!(denied(get(&p, "a.example.com", "/a/abc")));
+}
+
+/// PCRE and Rust both read a backslash before ASCII punctuation as the character itself
+/// (Rust reserves `\<` and `\>` for word boundaries).
+#[test]
+fn escaped_punctuation_reads_alike() {
+    let (_, r) = routed(
+        Path::new("."),
+        " acl a path_reg ^/api\\/v1\\-x[\\]\\-]$\n use_backend other if a",
+        Some("default_backend app"),
+    );
+    nothing_lost(&r);
+    let p = compiled(&r);
+    assert_eq!(
+        get(&p, "a.example.com", "/api/v1-x]"),
+        proxy("other"),
+        "{}",
+        r.toml
+    );
+    assert_eq!(get(&p, "a.example.com", "/api/v1-x-"), proxy("other"));
+    assert_eq!(get(&p, "a.example.com", "/api/v1x-"), proxy("app"));
+    for re in ["^/a\\<", "^/a\\>"] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains("word boundary"), "{re}: {why}");
+    }
+}
+
+/// The reason `acl a <criterion> <re>`, read by a deny, is refused.
+fn regex_refusal(criterion: &str, re: &str) -> String {
+    let text = front(&format!(" acl a {criterion} {re}\n http-request deny if a"));
+    let r = run(&text);
+    assert_eq!(rule_count(&r), 0, "{criterion} {re}: {}", r.toml);
+    compiled(&r);
+    assert!(reported(&r, &text, "http-request deny").is_security());
+    reported(&r, &text, "acl a ").reason
+}
+
+#[test]
+fn path_forms_anvil_cannot_hold_are_refused() {
+    for (acl, why) in [
+        ("path_reg ^/a%20b", "%"),
+        ("path_reg -f paths.lst", "list"),
+        ("path -i /a%20b", "would not compare as written"),
+        ("path_beg -i //a", "would not compare as written"),
+        ("path_beg -i /a/../b", "would not compare as written"),
+        ("path_beg -i a", "would not compare as written"),
+        ("path_beg -m reg ^/a", "-m"),
+        ("path_end -i /a", "no matcher"),
+    ] {
+        let text = front(&format!(" acl a {acl}\n http-request deny if a"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{acl}: {}", r.toml);
+        let u = reported(&r, &text, "acl a ");
+        assert!(u.reason.contains(why), "{acl}: {}", u.reason);
+    }
+}
+
+/// A folded literal becomes a longer regex: anvil's length limit is checked on it.
+#[test]
+fn a_folded_path_is_held_to_anvils_regex_limit() {
+    // `(?i)^` and `$` add 6 characters, each `.` one more.
+    for (len, ok) in [(1018, true), (1019, false)] {
+        let value = format!("/{}", "a".repeat(len - 1));
+        let text = front(&format!(" acl a path -i {value}\n http-request deny if a"));
+        let r = run(&text);
+        compiled(&r);
+        assert_eq!(rule_count(&r), usize::from(ok), "{len}");
+    }
+}
+
+#[test]
+fn backreferences_are_refused_by_name() {
+    for (re, named) in [
+        ("^/(a)\\1$", "\\1"),
+        ("^/(a)\\9$", "\\9"),
+        ("^/(a)\\g1$", "\\g"),
+        ("^/(a)\\g{1}$", "\\g"),
+        ("^/(?:a)\\k<n>$", "\\k"),
+    ] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains("backreference"), "{re}: {why}");
+        assert!(why.contains(named), "{re}: {why}");
+    }
+}
+
+#[test]
+fn lookaround_is_refused_by_name() {
+    for (re, named) in [
+        ("^/(?=a)", "lookahead (?="),
+        ("^/(?!a)", "lookahead (?!"),
+        ("^/a(?<=a)", "lookbehind (?<="),
+        ("^/a(?<!b)", "lookbehind (?<!"),
+    ] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains(named), "{re}: {why}");
+    }
+}
+
+#[test]
+fn atomic_groups_are_refused_by_name() {
+    let why = regex_refusal("path_reg", "^/(?>a+)b");
+    assert!(why.contains("atomic group (?>"), "{why}");
+}
+
+#[test]
+fn possessive_quantifiers_are_refused_by_name() {
+    for re in ["^/a*+", "^/a++", "^/a?+", "^/a{2}+"] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains("possessive quantifier"), "{re}: {why}");
+    }
+}
+
+#[test]
+fn pcre_only_escapes_are_refused_by_name() {
+    for (re, named) in [
+        ("^/a\\Kb", "\\K"),
+        ("^/a\\R", "\\R"),
+        ("^/a\\h", "\\h"),
+        ("^/a\\H", "\\H"),
+        ("^/a\\V", "\\V"),
+        ("^/a\\v", "\\v"),
+        ("^/a\\Z", "\\Z"),
+        ("^/a\\z", "\\z"),
+        ("\\A/a", "\\A"),
+        ("\\G/a", "\\G"),
+        ("^/\\Qa.b\\E", "\\Q"),
+        ("^/a\\E", "\\E"),
+        ("^/a\\b", "\\b"),
+        ("^/\\\\x41", "\\x"),
+        ("^/\\p{L}", "\\p"),
+        ("^/\\012", "\\0"),
+    ] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains(named), "{re}: {why}");
+    }
+}
+
+#[test]
+fn inline_flags_other_than_i_are_refused_by_name() {
+    for (re, named) in [
+        ("(?s)^/a.b", "(?s)"),
+        ("(?m)^/a$", "(?m)"),
+        ("(?x)^/a", "(?x)"),
+        ("(?i)(?-i)^/a", "(?-i)"),
+        ("(?U)^/a+", "(?U)"),
+        ("(?is)^/a", "(?is)"),
+        ("^/(?s:a.b)", "(?s:"),
+    ] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains("inline flag"), "{re}: {why}");
+        assert!(why.contains(named), "{re}: {why}");
+    }
+    // Only `i` is read alike.
+    for re in ["(?i)^/a", "^/(?i:a)b", "^/(?:a)"] {
+        let text = front(&format!(" acl a path_reg {re}\n http-request deny if a"));
+        assert_eq!(rule_count(&run(&text)), 1, "{re}");
+    }
+}
+
+/// Task 4's host regex refusals hold through the shared vetting, each now named, and the
+/// new ones apply to the Host too.
+#[test]
+fn host_regex_refusals_hold_through_the_shared_vetting() {
+    for (re, named) in [
+        ("^[a-z.]++\\.example\\.com$", "possessive quantifier"),
+        ("caf\u{e9}", "outside ASCII"),
+        ("^\\Qa.b\\E$", "\\Q"),
+        ("^\\\\x{61}$", "\\x"),
+        ("^\\p{L}+$", "\\p"),
+        ("(?s)^a", "(?s)"),
+        ("^[[:alpha:]]+$", "POSIX"),
+        ("^[a&&b]$", "&&"),
+        ("^[a--b]$", "--"),
+        ("^a\\z", "\\z"),
+        ("\\Aa", "\\A"),
+        ("^\\012", "\\0"),
+        ("^x{,3}$", "repetition"),
+        ("^a**$", "quantifier on a quantifier"),
+        ("*a", "nothing to repeat"),
+        ("(?R)", "recursion"),
+        ("(*UTF)a", "(*"),
+        ("^(?=a)", "lookahead (?="),
+        ("^(a)\\1$", "backreference"),
+        ("^(?>a)$", "atomic group"),
+        ("^a\\K", "\\K"),
+        ("^a(?<n>b)$", "named group"),
+    ] {
+        let why = regex_refusal("hdr(host) -m reg", re);
+        assert!(why.contains(named), "{re}: {why}");
+    }
+    // What Task 4 read alike still is, and escaped punctuation besides.
+    for re in [
+        "^a+?\\.example\\.com$",
+        "^(?:ab)+\\.example\\.com$",
+        "^[^.]+\\.example\\.com(:\\d+)?$",
+        "^a\\-b\\.example\\.com$",
+    ] {
+        let text = front(&format!(
+            " acl h hdr(host) -m reg {re}\n http-request deny if h"
+        ));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 1, "{re}: {:#?}", r.unsupported);
+        compiled(&r);
+    }
+}
+
+/// The response headers anvil sends for `GET /` on the listener `web`, given what the
+/// upstream sent: the policy's response ops applied by anvil-proxy itself.
+fn responded(p: &Policy, sent: &[(&'static str, &[u8])]) -> http::HeaderMap {
+    let method = http::Method::GET;
+    let host = Host::parse("a.example.com").unwrap();
+    let path = NormalizedPath::parse("/").unwrap();
+    let request = http::HeaderMap::new();
+    let facts = RequestFacts {
+        method: &method,
+        host: &host,
+        path: &path,
+        query: None,
+        headers: &request,
+        peer_ip: "192.0.2.1".parse().unwrap(),
+    };
+    let decision = p.evaluate("web", &facts, &NoCounters);
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in sent {
+        headers.append(*name, http::HeaderValue::from_bytes(value).unwrap());
+    }
+    anvil_proxy::apply_response_ops(&mut headers, &decision.response_ops, &facts, facts.peer_ip);
+    headers
+}
+
+fn values(h: &http::HeaderMap, name: &str) -> Vec<String> {
+    h.get_all(name)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .collect()
+}
+
+#[test]
+fn replace_header_rewrites_a_location_like_haproxy() {
+    let text = front(" http-response replace-header Location ^http://(.*)$ https://\\1");
+    let r = run(&text);
+    let p = compiled(&r);
+    let h = responded(&p, &[("location", b"http://a.example.com/x")]);
+    assert_eq!(
+        values(&h, "location"),
+        ["https://a.example.com/x"],
+        "{}",
+        r.toml
+    );
+    let h = responded(&p, &[("location", b"https://a.example.com/x")]);
+    assert_eq!(values(&h, "location"), ["https://a.example.com/x"]);
+    // Every occurrence is rewritten.
+    let h = responded(
+        &p,
+        &[
+            ("location", b"http://a.example.com/1"),
+            ("location", b"http://b.example.com/2"),
+        ],
+    );
+    assert_eq!(
+        values(&h, "location"),
+        ["https://a.example.com/1", "https://b.example.com/2"]
+    );
+}
+
+/// HAProxy searches the value for the regex and replaces the whole value with the
+/// expanded replacement, not only the part that matched.
+#[test]
+fn replace_header_replaces_the_whole_value() {
+    let text = front(" http-response replace-header X-A b(.) <\\1>");
+    let r = run(&text);
+    let p = compiled(&r);
+    for (sent, want) in [
+        (&b"abcd"[..], "<c>"),
+        (b"bxbybz", "<x>"),
+        (b"zzz", "zzz"),
+        (b"ab", "ab"),
+    ] {
+        let h = responded(&p, &[("x-a", sent)]);
+        assert_eq!(values(&h, "x-a"), [want], "{sent:?}: {}", r.toml);
+    }
+    // A regex that matches the empty string replaces once.
+    let text = front(" http-response replace-header X-A x* y");
+    let p = compiled(&run(&text));
+    assert_eq!(values(&responded(&p, &[("x-a", b"abc")]), "x-a"), ["y"]);
+    // An unmatched group is empty, as in HAProxy.
+    let text = front(" http-response replace-header X-A ^a(b)?(c)$ [\\1][\\2]");
+    let p = compiled(&run(&text));
+    assert_eq!(values(&responded(&p, &[("x-a", b"ac")]), "x-a"), ["[][c]"]);
+}
+
+#[test]
+fn a_dollar_in_the_replacement_stays_literal() {
+    let text = front(" http-response replace-header X-Price ^(\\d+)$ $\\1.00/$1/${1}/$$");
+    let r = run(&text);
+    nothing_lost(&r);
+    let p = compiled(&r);
+    let h = responded(&p, &[("x-price", b"42")]);
+    assert_eq!(values(&h, "x-price"), ["$42.00/$1/${1}/$$"], "{}", r.toml);
+    // A digit after a group reference stays a digit: HAProxy reads one digit.
+    let text = front(" http-response replace-header X-A ^(a)$ \\12");
+    let p = compiled(&run(&text));
+    assert_eq!(values(&responded(&p, &[("x-a", b"a")]), "x-a"), ["a2"]);
+}
+
+/// anvil leaves a value that is not printable ASCII as it is; HAProxy rewrites it.
+#[test]
+fn replace_header_notes_values_anvil_leaves() {
+    let text = front(" http-response replace-header Set-Cookie ^(.*)$ \\1;\\ Secure");
+    let r = run(&text);
+    let u = approximate(&r, &text, "replace-header");
+    assert!(u.reason.contains("printable ASCII"), "{}", u.reason);
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains("PCRE"), "{}", u.reason);
+    let p = compiled(&r);
+    let h = responded(&p, &[("set-cookie", b"a=b"), ("set-cookie", b"c=\xc3\xa9")]);
+    assert_eq!(values(&h, "set-cookie"), ["a=b; Secure", "c=\u{e9}"]);
+}
+
+#[test]
+fn replace_header_in_a_backend_is_a_site_response_op() {
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n default_backend app\n\
+                backend app\n http-response replace-header Location ^http://(.*)$ https://\\1\n \
+                server a 127.0.0.1:19001\n";
+    let r = run(text);
+    let p = compiled(&r);
+    let h = responded(&p, &[("location", b"http://a.example.com/")]);
+    assert_eq!(
+        values(&h, "location"),
+        ["https://a.example.com/"],
+        "{}",
+        r.toml
+    );
+    approximate(&r, text, "replace-header");
+}
+
+#[test]
+fn replace_header_forms_anvil_cannot_hold_are_refused() {
+    for (line, why) in [
+        ("replace-header X-A ^(a)$ \\0", "\\0"),
+        ("replace-header X-A ^(a)$ \\2", "group 2"),
+        ("replace-header X-A ^a$ %[src]", "log-format"),
+        ("replace-header X-A ^a$ \\\\x41", "\\x"),
+        ("replace-header X-A ^a$ \\q", "\\q"),
+        ("replace-header X-A ^a$ \"b\\\\\"", "backslash"),
+        ("replace-header X-A ^a$ caf\u{e9}", "printable ASCII"),
+        ("replace-header X-A (?=a) b", "lookahead (?="),
+        ("replace-header X-A a) b", "regex"),
+        ("replace-header X-A a)|(?:b b", "regex"),
+        ("replace-header Content-Length a b", "manages this header"),
+        ("replace-header X-A a b if { x }", ""),
+        ("replace-value X-A a b", ""),
+    ] {
+        let text = front(&format!(" http-response {line}"));
+        let r = run(&text);
+        assert!(
+            r.config.listeners[0].response.is_empty(),
+            "{line}: {}",
+            r.toml
+        );
+        let u = reported(&r, &text, "http-response ");
+        assert!(u.reason.contains(why), "{line}: {}", u.reason);
+        compiled(&r);
+    }
 }

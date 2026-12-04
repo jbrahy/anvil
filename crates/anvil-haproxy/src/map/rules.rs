@@ -2,6 +2,8 @@
 
 use super::Mapper;
 use super::cond::{Approximation, Condition, Conditions, State, Track, acls, scoped};
+use super::regex;
+use super::report::Report;
 use super::section::{Line, Setting, setting};
 use super::values::{PROXY_OWNED, duration, header_name, int, literal, millis, one, string, table};
 use toml::{Table, Value};
@@ -438,7 +440,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// The `http-response` lines of a proxy: unconditional literal header changes.
-    pub(crate) fn responses(&mut self, lines: &[Line<'a>]) -> Vec<(String, Table, Line<'a>)> {
+    pub(crate) fn responses(&mut self, lines: &[Line<'a>]) -> Vec<ResponseOp<'a>> {
         let mut out = Vec::new();
         let mut stopped = false;
         for line in lines.iter().filter(|l| l.name() == "http-response") {
@@ -455,19 +457,37 @@ impl<'a> Mapper<'a> {
                 (None, ["set-header", name, value]) => rewritable(name).and_then(|name| {
                     let value = literal(value)?;
                     let set = table([("name", string(&name)), ("value", string(value))]);
-                    Ok((name, one("set_header", Value::Table(set))))
+                    Ok((name, one("set_header", Value::Table(set)), None))
                 }),
-                (None, ["del-header", name]) => {
-                    rewritable(name).map(|name| (name.clone(), one("del_header", string(name))))
-                }
+                (None, ["del-header", name]) => rewritable(name)
+                    .map(|name| (name.clone(), one("del_header", string(name)), None)),
+                (None, ["replace-header", name, pattern, replacement]) => rewritable(name)
+                    .and_then(|name| {
+                        let (pattern, replace) = regex::replace_header(pattern, replacement)?;
+                        let op = table([
+                            ("name", string(&name)),
+                            ("regex", string(pattern)),
+                            ("replace", string(replace)),
+                        ]);
+                        Ok((
+                            name,
+                            one("replace_header", Value::Table(op)),
+                            Some(REPLACE_HEADER),
+                        ))
+                    }),
                 _ => Err(
-                    "anvil's response ops are unconditional set-header and del-header with \
-                     literal values"
+                    "anvil's response ops are unconditional set-header, del-header and \
+                     replace-header, with literal values"
                         .to_string(),
                 ),
             };
             match translated {
-                Ok((name, op)) => out.push((name, op, *line)),
+                Ok((name, op, note)) => out.push(ResponseOp {
+                    name,
+                    op,
+                    note,
+                    line: *line,
+                }),
                 Err(why) => {
                     self.report.reject(line, why);
                     stopped = !matches!(
@@ -483,6 +503,32 @@ impl<'a> Mapper<'a> {
             }
         }
         out
+    }
+}
+
+/// How a translated `http-response replace-header` differs from HAProxy's.
+const REPLACE_HEADER: &str = "anvil leaves a header value holding a character outside \
+     printable ASCII as it is, where HAProxy rewrites it; the regex is read as PCRE, so \
+     this assumes HAProxy built with PCRE or PCRE2";
+
+/// A translated `http-response` rule: the header it changes, anvil's op, how it differs
+/// from HAProxy's, if it does, and the line.
+pub(crate) struct ResponseOp<'a> {
+    pub name: String,
+    pub op: Table,
+    pub note: Option<&'static str>,
+    pub line: Line<'a>,
+}
+
+impl ResponseOp<'_> {
+    /// Records the rule as translated, with its approximation if it has one.
+    pub(crate) fn done(&self, report: &mut Report) {
+        report.done(&self.line);
+        if let Some(how) = self.note {
+            // Which values anvil leaves can decide what a client is sent, as for a
+            // cookie flag: count it as security.
+            report.approximate(&self.line, true, how);
+        }
     }
 }
 
