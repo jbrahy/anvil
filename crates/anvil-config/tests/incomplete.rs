@@ -94,15 +94,30 @@ fn near_misses_are_not_refused() {
         "#INCOMPLETE: x",
         "# incomplete: x",
         "# Incomplete: x",
+        "#  INCOMPLETE: x",
+        "#\tINCOMPLETE: x",
+        "# INCOMPLETE : x",
         "# was INCOMPLETE: x",
         "# INCOMPLETE x",
         "# INCOMPLETE",
-        // Leading whitespace: the importer never writes it, so it is a hand comment.
-        " # INCOMPLETE: x",
-        "\t# INCOMPLETE: x",
     ] {
         let (_dir, _path, result) = load_main(&with_marker_at(2, marker, "\n"));
         assert!(result.is_ok(), "{marker:?}: {result:?}");
+    }
+}
+
+/// TOML reads an indented comment as the same comment, so indenting the marker (with
+/// spaces or tabs, as an editor reindenting the file might) does not hide it.
+#[test]
+fn an_indented_marker_is_refused() {
+    for indent in [" ", "    ", "\t", " \t "] {
+        let marker = format!("{indent}{MARKER}");
+        let (_dir, path, result) = load_main(&with_marker_at(2, &marker, "\n"));
+        assert_refused(result, &path, 2);
+        let (_dir, path, result) = load_main(&with_marker_at(3, &marker, "\r\n"));
+        assert_refused(result, &path, 3);
+        let (_dir, path, result) = load_main(&format!("\u{feff}{marker}\n{MAIN}"));
+        assert_refused(result, &path, 1);
     }
 }
 
@@ -137,9 +152,8 @@ fn a_lone_cr_does_not_hide_the_marker() {
     assert_refused(result, &path, 1);
 }
 
-/// A `conf.d` file is refused by its own name and line.
-#[test]
-fn a_conf_d_file_marked_incomplete_is_refused() {
+/// A main config file with a `conf.d` directory beside it: (dir, main, conf.d).
+fn confd_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let main = write(dir.path(), "anvil.toml", MAIN);
     let confd = dir.path().join("conf.d");
@@ -149,6 +163,32 @@ fn a_conf_d_file_marked_incomplete_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&confd, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    (dir, main, confd)
+}
+
+/// The 10-line window holds for a `conf.d` file too: line 10 refused, line 11 loads.
+#[test]
+fn a_conf_d_file_has_the_same_window() {
+    let (_dir, main, confd) = confd_layout();
+    let member = |line: usize| {
+        let mut src = String::new();
+        for n in 1..line {
+            src.push_str(&format!("# comment {n}\n"));
+        }
+        src.push_str(MARKER);
+        src.push_str("\n[sites.a]\n");
+        write(&confd, "10-a.toml", &src)
+    };
+    let path = member(10);
+    assert_refused(anvil_config::load(&main).map(drop), &path, 10);
+    member(11);
+    anvil_config::load(&main).unwrap();
+}
+
+/// A `conf.d` file is refused by its own name and line.
+#[test]
+fn a_conf_d_file_marked_incomplete_is_refused() {
+    let (dir, main, confd) = confd_layout();
     let member = write(
         &confd,
         "10-a.toml",

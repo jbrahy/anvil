@@ -19,30 +19,33 @@ pub use duration::{Duration, LongDuration};
 pub use schema::Config;
 
 /// The start of the line `anvil import` writes near the top of a config it could not
-/// translate exactly (see [`refuse_incomplete`]).
+/// translate exactly. [`load`] and [`parse_config`] refuse a config file with it in its
+/// first 10 lines.
 pub const INCOMPLETE_MARKER: &str = "# INCOMPLETE:";
 
 /// How many lines at the top of each config file [`refuse_incomplete`] reads.
-pub const INCOMPLETE_LINES: usize = 10;
+pub(crate) const INCOMPLETE_LINES: usize = 10;
 
 /// Refuses the text `src` of the config file `file` (the main file or a `conf.d` file)
 /// when one of its first [`INCOMPLETE_LINES`] lines starts with [`INCOMPLETE_MARKER`]:
 /// `anvil import` wrote it and could not translate everything, and the operator has not
 /// yet reviewed `unsupported.txt` and deleted the line.
 ///
-/// Only a line whose first bytes are the marker counts (case, spacing and leading
-/// whitespace exact), so a hand comment that mentions the word never trips it. What an
-/// editor may add cannot hide the marker: a UTF-8 byte order mark before line 1 is
-/// skipped (TOML accepts one), a CRLF line ending leaves the line's start alone, and a
-/// lone CR is read as a line break too (TOML rejects it in a comment anyway). Lines are
-/// counted by LF, as TOML error lines are.
-pub fn refuse_incomplete(src: &str, file: &Path) -> Result<(), Diagnostic> {
+/// The check is line-based and does not parse TOML: a line of a multi-line string that
+/// starts with the marker is refused too. Only a line that starts with the marker after
+/// any spaces and tabs counts (TOML reads an indented comment as the same comment); case
+/// and the spacing inside the marker are exact, so a hand comment that mentions the word
+/// never trips it. What an editor may add cannot hide the marker: a UTF-8 byte order
+/// mark before line 1 is skipped (TOML accepts one), a CRLF line ending leaves the
+/// line's start alone, and a lone CR is read as a line break too (TOML rejects it in a
+/// comment anyway). Lines are counted by LF, as TOML error lines are.
+pub(crate) fn refuse_incomplete(src: &str, file: &Path) -> Result<(), Diagnostic> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     for (n, line) in src.split('\n').take(INCOMPLETE_LINES).enumerate() {
-        if line
-            .split('\r')
-            .any(|part| part.starts_with(INCOMPLETE_MARKER))
-        {
+        if line.split('\r').any(|part| {
+            part.trim_start_matches([' ', '\t'])
+                .starts_with(INCOMPLETE_MARKER)
+        }) {
             return Err(Diagnostic {
                 file: file.to_path_buf(),
                 line: Some(n + 1),
@@ -57,7 +60,8 @@ pub fn refuse_incomplete(src: &str, file: &Path) -> Result<(), Diagnostic> {
 }
 
 /// Parse a TOML config. On a syntax or schema error the diagnostic carries the
-/// 1-based line of the error span when one is available.
+/// 1-based line of the error span when one is available. Does not apply the INCOMPLETE
+/// refusal; anything that loads an operator's config must use `load` or `parse_config`.
 pub fn parse_str(src: &str, file: &Path) -> Result<Config, Diagnostic> {
     toml::from_str(src).map_err(|e| {
         let line = e

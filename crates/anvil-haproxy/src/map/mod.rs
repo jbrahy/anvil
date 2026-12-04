@@ -598,7 +598,7 @@ impl<'a> Mapper<'a> {
         report.notes.sort_by_key(|n| n.line);
 
         // The INCOMPLETE line goes on line 2, right under the generated-by line, where
-        // loading looks for it (`anvil_config::refuse_incomplete`): such a config is
+        // loading looks for it (`anvil_config::load`): such a config is
         // refused until the operator deletes it.
         let mut text = MARKER.to_string();
         if !report.unsupported.is_empty() {
