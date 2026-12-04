@@ -408,6 +408,49 @@ async fn health_invalid_extra_headers_are_never_sent() {
     );
 }
 
+/// Regression caught: a configured `Accept` is sent next to anvil's own `Accept: */*`,
+/// so the origin sees two.
+#[tokio::test]
+async fn health_configured_accept_replaces_the_default() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[("accept", "application/json"), ("X-A", "1")]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert_eq!(
+        head,
+        format!(
+            "GET {CHECK} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: anvil-health\r\nConnection: close\r\nX-A: 1\r\naccept: application/json\r\n\r\n"
+        )
+    );
+}
+
+/// Regression caught: a config built without validation (compile refuses these) puts CR
+/// or LF into the request line or the Host header, injecting headers or a second request.
+/// A bad value fails the check instead; nothing is sent.
+#[tokio::test]
+async fn health_invalid_request_line_or_host_is_never_sent() {
+    let bad: [fn(&mut HealthCheck); 4] = [
+        |h| h.method = Some("GET /x HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET".to_string()),
+        |h| h.path = Some("/h\r\nX-Injected: 1".to_string()),
+        |h| h.path = Some("/h HTTP/1.1\r\nX-Injected: 1".to_string()),
+        |h| h.host = Some("a.test\r\nX-Injected: 1".to_string()),
+    ];
+    for set in bad {
+        let (addr, heads) = head_recorder().await;
+        let mut h = health(ms(60));
+        h.fall = 1;
+        set(&mut h);
+        let ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+        until(|| !healthy(&ups)).await;
+        tokio::time::sleep(Std::from_millis(150)).await;
+        let heads = heads.lock().unwrap();
+        assert!(heads.iter().all(|h| !h.contains("Injected")), "{heads:?}");
+        assert!(heads.is_empty(), "a request was sent: {heads:?}");
+    }
+}
+
 fn tls_cfg(verify: bool, sni: &str) -> UpstreamTls {
     UpstreamTls {
         verify,

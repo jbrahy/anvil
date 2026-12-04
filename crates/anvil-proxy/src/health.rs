@@ -207,9 +207,12 @@ struct Check {
     path: String,
     method: String,
     host: Option<String>,
-    /// `health.headers` as request lines, each ending in CRLF. Never logged: values may be
-    /// secrets.
+    /// The header lines after `Host`, each ending in CRLF: anvil's own, then
+    /// `health.headers` in byte order of the names. Never logged: values may be secrets.
     extra: String,
+    /// Method, path and `health.host` can go on the wire as they are. Compile refuses a
+    /// config where they cannot; one built without it fails its checks instead.
+    request_ok: bool,
     expect: ExpectStatus,
     interval: Duration,
     timeout: Duration,
@@ -246,12 +249,8 @@ pub(crate) fn spawn_checks(
         path: hc.path.clone().unwrap_or_default(),
         method: hc.method().to_string(),
         host: hc.host.clone(),
-        extra: hc
-            .headers
-            .iter()
-            .flat_map(|h| h.sendable())
-            .map(|(n, v)| format!("{n}: {v}\r\n"))
-            .collect(),
+        extra: header_lines(hc),
+        request_ok: request_ok(hc),
         expect,
         interval: hc.interval.0,
         timeout: hc.timeout.0,
@@ -301,6 +300,42 @@ async fn run(state: Arc<ServerState>, check: Arc<Check>, tls: Arc<Option<(TlsCon
     }
 }
 
+/// The header lines after `Host`: anvil's own, then `health.headers` in byte order of the names. A
+/// configured `Accept` replaces anvil's `Accept: */*`.
+fn header_lines(hc: &HealthCheck) -> String {
+    let configured: Vec<(&str, &str)> = hc.headers.iter().flat_map(|h| h.sendable()).collect();
+    let mut out = String::from("User-Agent: anvil-health\r\n");
+    if !configured
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("accept"))
+    {
+        out.push_str("Accept: */*\r\n");
+    }
+    out.push_str("Connection: close\r\n");
+    for (n, v) in configured {
+        out.push_str(&format!("{n}: {v}\r\n"));
+    }
+    out
+}
+
+/// Whether the check's method, path and host can go on the wire without changing the
+/// request's shape: no space, control or non-ASCII byte. Looser than compile's checks,
+/// which come first; this only keeps an unvalidated config from injecting a line.
+fn request_ok(hc: &HealthCheck) -> bool {
+    let method = hc.method();
+    let path = hc.path.as_deref().unwrap_or_default();
+    !method.is_empty()
+        && method.bytes().all(|b| b.is_ascii_uppercase())
+        && path.starts_with('/')
+        && path.bytes().all(|b| b.is_ascii_graphic())
+        && hc.host.as_deref().is_none_or(on_the_wire)
+}
+
+/// No space, control or non-ASCII byte, and not empty.
+fn on_the_wire(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The host part of a `host[:port]` or `[v6]:port` authority.
 fn strip_port(authority: &str) -> &str {
     match authority.rsplit_once(':') {
@@ -316,15 +351,18 @@ async fn probe(
     check: &Check,
     tls: Option<&(TlsConnector, Sni)>,
 ) -> Result<bool, BoxError> {
-    let tcp = state.dial().await?;
-    let _held = Held::new();
     let tcp_only = check.kind == HealthKind::Tcp;
     // Names come from the configured address, never from the one dialed.
     let server = state.addr.as_str();
     let host = check.host.as_deref().unwrap_or(server);
+    if !tcp_only && !(check.request_ok && on_the_wire(host)) {
+        return Err("the check request is not valid HTTP".into());
+    }
+    let tcp = state.dial().await?;
+    let _held = Held::new();
     let req = || {
         format!(
-            "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n{}\r\n",
+            "{} {} HTTP/1.1\r\nHost: {host}\r\n{}\r\n",
             check.method, check.path, check.extra
         )
     };
@@ -341,8 +379,10 @@ async fn probe(
             };
             // With the connector traffic uses, so the same verification: the handshake
             // completes only once the certificate is accepted.
-            let stream = connector.connect(name, tcp).await?;
+            let mut stream = connector.connect(name, tcp).await?;
             if tcp_only {
+                // Close cleanly (close_notify); the caller's timeout still bounds it.
+                let _ = stream.shutdown().await;
                 return Ok(true);
             }
             exchange(stream, &req()).await?

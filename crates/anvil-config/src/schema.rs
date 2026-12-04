@@ -963,15 +963,16 @@ pub struct HealthCheck {
     /// Time between checks of one server. Default 5s.
     #[serde(default = "default_interval")]
     pub interval: Duration,
-    /// Bound on one check, connect to status line. Default 2s; less than `interval`.
+    /// Bound on one check: connect to status line, or for `tcp` connect plus TLS handshake.
+    /// Default 2s; less than `interval`.
     #[serde(default = "default_check_timeout")]
     pub timeout: Duration,
     /// Default `"GET"`: see [`HealthCheck::method`]. HTTP only.
     pub method: Option<String>,
     /// Host header (and TLS SNI) of the check. Default: the server address. HTTP only.
     pub host: Option<String>,
-    /// Extra request headers, sent after anvil's own in name order. Values may be secrets.
-    /// HTTP only.
+    /// Extra request headers, sent after anvil's own in byte order of the names (upper
+    /// case before lower case). Values may be secrets. HTTP only.
     pub headers: Option<HealthHeaders>,
     /// Comma list of codes or `Nxx` classes. Default `"2xx"`: see
     /// [`HealthCheck::expect_status`]. HTTP only.
@@ -1014,8 +1015,10 @@ pub const MAX_HEALTH_HEADER_VALUE: usize = 1024;
 /// Longest `health.headers` name, in bytes.
 pub const MAX_HEALTH_HEADER_NAME: usize = 256;
 
-/// Names a health header may not have: anvil sends them itself, or they frame the request.
-const FORBIDDEN_HEALTH_HEADERS: [&str; 7] = [
+/// Names a health header may not have: anvil sends them itself, they frame the request,
+/// or (`expect`) they would make the origin answer `100 Continue`, which the status-line
+/// reader takes as a failed check.
+const FORBIDDEN_HEALTH_HEADERS: [&str; 8] = [
     "host",
     "connection",
     "content-length",
@@ -1023,10 +1026,11 @@ const FORBIDDEN_HEALTH_HEADERS: [&str; 7] = [
     "upgrade",
     "te",
     "user-agent",
+    "expect",
 ];
 
-/// `health.headers`: extra request headers of the check, sent in name order. Values may be
-/// secrets, so `Debug` shows names only and no message ever holds a value.
+/// `health.headers`: extra request headers of the check, sent in byte order of the names.
+/// Values may be secrets, so `Debug` shows names only and no message ever holds a value.
 #[derive(Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(transparent)]
 pub struct HealthHeaders(std::collections::BTreeMap<String, String>);

@@ -1246,6 +1246,8 @@ fn health_header_forbidden_names_refused() {
         "TE",
         "user-agent",
         "User-Agent",
+        "expect",
+        "Expect",
     ] {
         header_refused(
             &health_headers_src(&format!("{name:?} = {SECRET:?}")),
