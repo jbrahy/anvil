@@ -324,6 +324,66 @@ fn broken_config_exits_1_with_all_errors() {
     assert!(lines.iter().all(|l| l.starts_with("error: ")), "{stderr}");
 }
 
+/// Regression caught: `validate` (plain or `-v`), `explain`, or a refusal prints a
+/// health header value, which is often a token.
+#[test]
+fn health_header_values_are_never_printed() {
+    const SECRET: &str = "s3cr3t-health-token";
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let src = std::fs::read_to_string(&cfg).unwrap();
+    let with = |value: &str| {
+        src.replace(
+            "[upstreams.sms_proxy]\nservers = [\"127.0.0.1:8080\"]\n",
+            &format!(
+                "[upstreams.sms_proxy]\nservers = [\"127.0.0.1:8080\"]\nhealth = {{ path = \"/h\", headers = {{ \"X-Check-Token\" = {value:?} }} }}\n"
+            ),
+        )
+    };
+    assert_ne!(with(SECRET), src, "the upstream was not found");
+    std::fs::write(&cfg, with(SECRET)).unwrap();
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    for args in [vec!["validate"], vec!["validate", "-v"]] {
+        let out = anvil().args(&args).arg(&cfg).assert().success();
+        let out = text(out.get_output());
+        assert!(!out.contains(SECRET), "{args:?}: {out}");
+    }
+    let out = anvil()
+        .arg("explain")
+        .arg(&cfg)
+        .args(["--listener", "https", "--host", "a.example", "--path", "/"])
+        .assert()
+        .success();
+    let out = text(out.get_output());
+    assert!(!out.contains(SECRET), "{out}");
+
+    // Refused values: too long, and a control character.
+    for bad in [
+        format!("{SECRET}{}", "a".repeat(1024)),
+        format!("{SECRET}\t"),
+    ] {
+        std::fs::write(&cfg, with(&bad)).unwrap();
+        for cmd in ["validate", "explain"] {
+            let mut c = anvil();
+            c.arg(cmd).arg(&cfg);
+            if cmd == "explain" {
+                c.args(["--listener", "https", "--host", "a.example", "--path", "/"]);
+            }
+            let out = c.assert().code(1);
+            let out = text(out.get_output());
+            assert!(out.contains("X-Check-Token"), "{cmd}: {out}");
+            assert!(!out.contains(SECRET), "{cmd}: {out}");
+        }
+    }
+}
+
 #[test]
 fn explain_with_broken_config_exits_1() {
     let tmp = tempfile::tempdir().unwrap();

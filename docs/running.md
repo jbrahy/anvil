@@ -1112,6 +1112,7 @@ An upstream with a `health` table is checked actively, per server. Options:
 | `timeout` | `2s` (one check, connect to status line; less than `interval`) |
 | `method` | `"GET"` |
 | `host` | the server address. Always the probe's Host header. The probe's SNI is `host` only when `tls.sni = "host"`; with a fixed `tls.sni` the probe sends that name, as traffic does |
+| `headers` | none; a table of extra request headers, sent after anvil's own (`Host`, `User-Agent`, `Accept`, `Connection`) in name order. Values are never logged, printed or shown in an error |
 | `expect_status` | `"2xx"`; a comma list of codes or `Nxx` classes, for example `"200,204"` or `"2xx,3xx"` |
 | `rise` | `2` consecutive successes bring a down server up |
 | `fall` | `3` consecutive failures take an up server down |
@@ -1126,8 +1127,18 @@ down, the client gets an immediate 503 and the log term is `no_server`.
 
 Validation limits (the config is refused outside them): `rise` and `fall` from 1 to 100;
 `interval` at least 100ms; `timeout` above 0 and below `interval`; `method` upper-case
-letters only; `host` a host name or IP address with an optional port; at most 1000
-servers per upstream; `max_connections` from 1 to 100000.
+letters only; `host` a host name or IP address with an optional port; at most 16
+`headers`, each name an HTTP token of at most 256 bytes and not `Host` (use `host`),
+`Connection`, `Content-Length`, `Transfer-Encoding`, `Upgrade`, `TE` or `User-Agent` (case
+ignored, and no name twice), each value visible ASCII or spaces (no CR, LF, NUL or tab) of at
+most 1024 bytes; at most 1000 servers per upstream; `max_connections` from 1 to 100000.
+
+```toml
+[upstreams.api.health]
+path = "/status"
+host = "api.internal"
+headers = { "X-Health-Token" = "example-token", "Accept-Language" = "en" }
+```
 
 ### Round-robin
 

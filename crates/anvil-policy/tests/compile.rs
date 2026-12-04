@@ -1132,6 +1132,167 @@ fn health_host_required_for_verifying_host_sni_tls() {
     assert!(compile(&health_src(r#"path = "/h""#), &[]).is_ok());
 }
 
+/// `health = { path = "/h", headers = { ... } }` with the given inline-table entries.
+fn health_headers_src(entries: &str) -> String {
+    health_src(&format!("path = \"/h\", headers = {{ {entries} }}"))
+}
+
+/// `s` as a TOML basic string; control characters as `\uXXXX`.
+fn toml_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A secret-looking value that must never appear in a refusal.
+const SECRET: &str = "s3cr3t-token";
+
+/// Asserts exactly one error, that it names the upstream, the header and `needle`, and
+/// that it holds no part of the value.
+fn header_refused(src: &str, header: &str, needle: &str) {
+    let e = errs(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    let m = &e[0].message;
+    assert!(m.contains("upstream \"up\""), "{m}");
+    assert!(m.contains(&format!("health.headers {header:?}")), "{m}");
+    assert!(m.contains(needle), "{m} lacks {needle:?}");
+    assert!(!m.contains(SECRET), "a refusal echoed the value: {m}");
+}
+
+/// Regression caught: probe headers are unbounded in number or size.
+#[test]
+fn health_headers_bounds() {
+    let n = |count: usize| {
+        (0..count)
+            .map(|i| format!("\"X-H{i:02}\" = \"v\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    assert!(compile(&health_headers_src(&n(16)), &[]).is_ok());
+    let e = errs(&health_headers_src(&n(17)));
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(
+        e[0].message
+            .contains("health.headers has 17 entries, at most 16 are allowed"),
+        "{e:?}"
+    );
+
+    let at = format!("{SECRET}{}", "a".repeat(1024 - SECRET.len()));
+    assert!(compile(&health_headers_src(&format!("\"X-Key\" = {at:?}")), &[]).is_ok());
+    let over = format!("{at}a");
+    header_refused(
+        &health_headers_src(&format!("\"X-Key\" = {over:?}")),
+        "X-Key",
+        "at most 1024 bytes",
+    );
+    // Every visible ASCII byte and the space are accepted, and an empty value.
+    let visible: String = (0x20u8..=0x7e).map(char::from).collect();
+    assert!(
+        compile(
+            &health_headers_src(&format!("\"X-A\" = {visible:?}, \"X-B\" = \"\"")),
+            &[]
+        )
+        .is_ok()
+    );
+}
+
+/// Regression caught: a header value carries CR, LF or NUL into the hand-written probe
+/// request (header injection), or a refusal echoes the value.
+#[test]
+fn health_header_value_control_characters_refused() {
+    for bad in [
+        "\r",
+        "\n",
+        "\r\nX-Injected: 1",
+        "\0",
+        "\t",
+        "\u{7f}",
+        "\u{e9}",
+    ] {
+        let value = toml_str(&format!("{SECRET}{bad}"));
+        header_refused(
+            &health_headers_src(&format!("\"X-Key\" = {value}")),
+            "X-Key",
+            "visible ASCII or spaces",
+        );
+    }
+}
+
+/// Regression caught: a health header replaces a header anvil sends itself or one that
+/// frames the request.
+#[test]
+fn health_header_forbidden_names_refused() {
+    for name in [
+        "host",
+        "Host",
+        "HOST",
+        "connection",
+        "Connection",
+        "content-length",
+        "Content-Length",
+        "transfer-encoding",
+        "Transfer-Encoding",
+        "upgrade",
+        "UPGRADE",
+        "te",
+        "TE",
+        "user-agent",
+        "User-Agent",
+    ] {
+        header_refused(
+            &health_headers_src(&format!("{name:?} = {SECRET:?}")),
+            name,
+            "is not allowed",
+        );
+    }
+}
+
+/// Regression caught: a header name that is not an HTTP token reaches the probe request.
+#[test]
+fn health_header_name_must_be_a_token() {
+    for name in ["", "X Key", "X:Key", "X\r\nKey", "X(Key)", "X\u{e9}"] {
+        header_refused(
+            &health_headers_src(&format!("{name:?} = {SECRET:?}")),
+            name,
+            "is not a valid header name",
+        );
+    }
+    let long = "X".repeat(257);
+    header_refused(
+        &health_headers_src(&format!("{long:?} = {SECRET:?}")),
+        &long,
+        "is not a valid header name",
+    );
+    assert!(
+        compile(
+            &health_headers_src(&format!(
+                "{:?} = \"v\", \"x-a!#$%&'*+-.^_`|~9\" = \"v\"",
+                "X".repeat(256)
+            )),
+            &[]
+        )
+        .is_ok()
+    );
+}
+
+/// Regression caught: the same header given twice under different case is sent twice.
+#[test]
+fn health_header_names_differing_only_in_case_refused() {
+    header_refused(
+        &health_headers_src(&format!("\"X-Key\" = {SECRET:?}, \"x-key\" = {SECRET:?}")),
+        "x-key",
+        "given twice",
+    );
+}
+
 /// Regression caught: a tiny interval turns the check into a flood against the origin.
 #[test]
 fn health_interval_lower_bound() {

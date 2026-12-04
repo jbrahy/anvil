@@ -174,6 +174,7 @@ fn health(interval: Std) -> HealthCheck {
         timeout: Duration(ms(500)),
         method: "GET".to_string(),
         host: None,
+        headers: None,
         expect_status: "2xx".to_string(),
         rise: 2,
         fall: 1,

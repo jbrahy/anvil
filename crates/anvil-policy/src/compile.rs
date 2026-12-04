@@ -521,6 +521,10 @@ impl Compiler<'_> {
         if let Err(m) = anvil_config::schema::ExpectStatus::parse(&h.expect_status) {
             self.err(owner, format!("health.{m}"));
         }
+        // Each message names the header and never its value, which may be a secret.
+        for m in h.headers.iter().flat_map(|hs| hs.problems()) {
+            self.err(owner, m);
+        }
         for (name, n) in [("rise", h.rise), ("fall", h.fall)] {
             if !(1..=100).contains(&n) {
                 self.err(owner, format!("health.{name} must be from 1 to 100"));

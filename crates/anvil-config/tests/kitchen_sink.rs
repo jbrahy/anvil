@@ -52,8 +52,8 @@ const EXPECTED: &str = "
     upstream.servers upstream.health upstream.connect_timeout upstream.timeout upstream.tls
     upstream.max_connections upstream.max_requests_per_client server.literal server.hostname server.dns_ttl
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
-    health.path health.interval health.timeout health.method health.host health.expect_status
-    health.rise health.fall
+    health.path health.interval health.timeout health.method health.host health.headers
+    health.expect_status health.rise health.fall
     site.upstream site.rules site.response
     listener.name listener.bind listener.tls listener.cleartext listener.default_site
     listener.upgrade_idle_timeout listener.rules listener.response
@@ -481,6 +481,7 @@ impl Walk {
             timeout: _,
             method: _,
             host,
+            headers,
             expect_status: _,
             rise: _,
             fall: _,
@@ -488,6 +489,10 @@ impl Walk {
         {
             self.see("health.path", !path.is_empty());
             self.see("health.host", host.is_some());
+            self.see(
+                "health.headers",
+                headers.as_ref().is_some_and(|h| !h.is_empty()),
+            );
             // These have defaults.
             for key in [
                 "interval",

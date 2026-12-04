@@ -965,6 +965,8 @@ pub struct HealthCheck {
     pub method: String,
     /// Host header (and TLS SNI) of the check. Default: the server address.
     pub host: Option<String>,
+    /// Extra request headers, sent after anvil's own in name order. Values may be secrets.
+    pub headers: Option<HealthHeaders>,
     /// Comma list of codes or `Nxx` classes. Default `"2xx"`.
     #[serde(default = "default_expect")]
     pub expect_status: String,
@@ -974,6 +976,129 @@ pub struct HealthCheck {
     /// Consecutive failures that take an up server down. Default 3.
     #[serde(default = "default_fall")]
     pub fall: u32,
+}
+
+/// Most `health.headers` entries.
+pub const MAX_HEALTH_HEADERS: usize = 16;
+/// Longest `health.headers` value, in bytes.
+pub const MAX_HEALTH_HEADER_VALUE: usize = 1024;
+/// Longest `health.headers` name, in bytes.
+pub const MAX_HEALTH_HEADER_NAME: usize = 256;
+
+/// Names a health header may not have: anvil sends them itself, or they frame the request.
+const FORBIDDEN_HEALTH_HEADERS: [&str; 7] = [
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "user-agent",
+];
+
+/// `health.headers`: extra request headers of the check, sent in name order. Values may be
+/// secrets, so `Debug` shows names only and no message ever holds a value.
+#[derive(Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(transparent)]
+pub struct HealthHeaders(std::collections::BTreeMap<String, String>);
+
+impl std::fmt::Debug for HealthHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Hidden;
+        impl std::fmt::Debug for Hidden {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("<hidden>")
+            }
+        }
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, Hidden)))
+            .finish()
+    }
+}
+
+impl HealthHeaders {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every entry, in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
+    /// The entries that may go on the wire, in name order: what the probe sends. Validation
+    /// refuses a config with any other, so this only matters for one built without it.
+    pub fn sendable(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.iter()
+            .filter(|(n, v)| health_header_problem(n, v).is_none())
+            .take(MAX_HEALTH_HEADERS)
+    }
+
+    /// Every problem, each naming the header and never its value.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.0.len() > MAX_HEALTH_HEADERS {
+            out.push(format!(
+                "health.headers has {} entries, at most {MAX_HEALTH_HEADERS} are allowed",
+                self.0.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in self.iter() {
+            if let Some(m) = health_header_problem(name, value) {
+                out.push(m);
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                out.push(format!(
+                    "health.headers {name:?} is given twice (header names ignore case)"
+                ));
+            }
+        }
+        out
+    }
+}
+
+impl FromIterator<(String, String)> for HealthHeaders {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        HealthHeaders(iter.into_iter().collect())
+    }
+}
+
+/// What is wrong with one health header, naming it and never its value.
+fn health_header_problem(name: &str, value: &str) -> Option<String> {
+    // RFC 9110 token characters.
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || name.len() > MAX_HEALTH_HEADER_NAME || !name.bytes().all(tchar) {
+        return Some(format!(
+            "health.headers {name:?} is not a valid header name: 1 to {MAX_HEALTH_HEADER_NAME} letters, digits or !#$%&'*+-.^_`|~"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "host" {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: set health.host instead"
+        ));
+    }
+    if FORBIDDEN_HEALTH_HEADERS.contains(&lower.as_str()) {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: anvil sets it itself or it frames the request"
+        ));
+    }
+    if value.len() > MAX_HEALTH_HEADER_VALUE {
+        return Some(format!(
+            "health.headers {name:?} value must be at most {MAX_HEALTH_HEADER_VALUE} bytes"
+        ));
+    }
+    if !value.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Some(format!(
+            "health.headers {name:?} value must be visible ASCII or spaces: no CR, LF, NUL, tab, other control or non-ASCII characters"
+        ));
+    }
+    None
 }
 
 fn default_interval() -> Duration {

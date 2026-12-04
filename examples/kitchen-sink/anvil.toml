@@ -194,6 +194,8 @@ interval = "2s"
 timeout = "1s"
 method = "HEAD"
 host = "app.localhost"
+# Extra probe headers, sent after anvil's own in name order. Values are never logged or shown.
+headers = { "X-Health-Check" = "kitchen-sink" }
 expect_status = "2xx,3xx"
 rise = 1
 fall = 4

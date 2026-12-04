@@ -3,7 +3,7 @@
 //! run on real time with short intervals; the passive timer test uses paused time.
 
 use anvil_config::Duration;
-use anvil_config::schema::{HealthCheck, Upstream, UpstreamTls};
+use anvil_config::schema::{HealthCheck, HealthHeaders, Upstream, UpstreamTls};
 use anvil_policy::Host;
 use anvil_proxy::{ProxyBody, ProxyError, Upstreams};
 use bytes::Bytes;
@@ -190,6 +190,7 @@ fn health(interval: Duration) -> HealthCheck {
         timeout: ms(40),
         method: "GET".to_string(),
         host: None,
+        headers: None,
         expect_status: "2xx".to_string(),
         rise: 2,
         fall: 3,
@@ -340,6 +341,89 @@ async fn health_host_header_sent() {
     until(|| !o.checks().is_empty()).await;
     assert_eq!(o.checks()[0].0, format!("GET {CHECK} HTTP/1.1"));
     assert_eq!(o.checks()[0].1, o.addr.to_string());
+}
+
+/// A loopback server that keeps the head of every request it gets and answers 200.
+async fn head_recorder() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = heads.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let h = h.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                h.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (addr, heads)
+}
+
+fn headers(pairs: &[(&str, &str)]) -> HealthHeaders {
+    HealthHeaders::from_iter(pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())))
+}
+
+/// Regression caught: `health.headers` are not sent, are sent before anvil's own headers
+/// or out of name order.
+#[tokio::test]
+async fn health_extra_headers_sent_after_own_in_name_order() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[
+        ("X-Zed", "last"),
+        ("Authorization", "Bearer abc"),
+        ("x-mid", "a b"),
+    ]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert_eq!(
+        head,
+        format!(
+            "GET {CHECK} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\nAuthorization: Bearer abc\r\nX-Zed: last\r\nx-mid: a b\r\n\r\n"
+        )
+    );
+}
+
+/// Regression caught: a config built without validation (compile refuses these) injects
+/// a header or a second request through a value or name with CR or LF, or replaces Host.
+#[tokio::test]
+async fn health_invalid_extra_headers_are_never_sent() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[
+        ("X-Bad", "a\r\nX-Injected: 1"),
+        ("X-Bad2\r\nX-Injected", "1"),
+        ("Host", "evil.example"),
+        ("X-Good", "yes"),
+    ]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert!(!head.contains("Injected"), "{head:?}");
+    assert!(!head.contains("evil.example"), "{head:?}");
+    assert!(!head.contains("X-Bad"), "{head:?}");
+    assert!(
+        head.ends_with("Connection: close\r\nX-Good: yes\r\n\r\n"),
+        "{head:?}"
+    );
 }
 
 fn tls_cfg(verify: bool, sni: &str) -> UpstreamTls {

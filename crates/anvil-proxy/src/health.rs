@@ -204,6 +204,9 @@ struct Check {
     path: String,
     method: String,
     host: Option<String>,
+    /// `health.headers` as request lines, each ending in CRLF. Never logged: values may be
+    /// secrets.
+    extra: String,
     expect: ExpectStatus,
     interval: Duration,
     timeout: Duration,
@@ -239,6 +242,12 @@ pub(crate) fn spawn_checks(
         path: hc.path.clone(),
         method: hc.method.clone(),
         host: hc.host.clone(),
+        extra: hc
+            .headers
+            .iter()
+            .flat_map(|h| h.sendable())
+            .map(|(n, v)| format!("{n}: {v}\r\n"))
+            .collect(),
         expect,
         interval: hc.interval.0,
         timeout: hc.timeout.0,
@@ -310,8 +319,8 @@ async fn probe(
     let server = state.addr.as_str();
     let host = check.host.as_deref().unwrap_or(server);
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        check.method, check.path
+        "{} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\n{}\r\n",
+        check.method, check.path, check.extra
     );
     match tls {
         None => Ok(exchange(tcp, &req).await?),
