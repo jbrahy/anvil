@@ -370,14 +370,20 @@ impl<'a> Mapper<'a> {
         if state.taint.all || state.taint.headers.contains("host") {
             return Err("an earlier rule changes the Host the map reads".to_string());
         }
-        let fallback = lookup.default.map(|f| (f, self.resolve(f)));
+        let fallback = lookup.default.map(|f| {
+            // HAProxy writes `-` for an empty sample.
+            let f = if f.is_empty() { "-" } else { f };
+            (f, self.resolve(f))
+        });
         let (source, text) = self.files.read(lookup.file)?;
         let map = map_lines(&text)?;
         let (default, default_lost) = miss;
         // Every key read so far: a repeat, or for map_end an earlier key ending this one,
-        // means HAProxy never uses the line. Only keys a host name can match are kept,
-        // with their lengths, so a key's suffixes are looked up in linear time.
+        // means HAProxy never uses the line. Keys a host name can match are kept with
+        // their lengths, so only suffixes of those lengths are looked up; longer keys are
+        // kept apart, for repeats only.
         let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen_long: HashSet<&str> = HashSet::new();
         let mut lengths = [false; MAX_KEY_BYTES + 1];
         // Keys HAProxy uses, by where they send the Host.
         let mut used: Vec<&str> = Vec::new();
@@ -401,13 +407,16 @@ impl<'a> Mapper<'a> {
             let value = if value.is_empty() { "-" } else { *value };
             let key = *key;
             let short = key.len() <= MAX_KEY_BYTES;
-            let ending = short
-                && suffix
-                && key
-                    .char_indices()
-                    .skip(1)
-                    .any(|(i, _)| lengths[key.len() - i] && seen.contains(&key[i..]));
-            let first = !short || seen.insert(key);
+            let ending = suffix
+                && (1..key.len().min(MAX_KEY_BYTES + 1)).any(|n| {
+                    let at = key.len() - n;
+                    lengths[n] && key.is_char_boundary(at) && seen.contains(&key[at..])
+                });
+            let first = if short {
+                seen.insert(key)
+            } else {
+                seen_long.insert(key)
+            };
             if short {
                 lengths[key.len()] = true;
             }

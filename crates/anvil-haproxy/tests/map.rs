@@ -3326,6 +3326,11 @@ fn map_and_list_lines_longer_than_haproxys_buffer_are_refused() {
     );
     let u = reported(&r, &text, "use_backend");
     assert!(u.reason.contains("16383"), "{}", u.reason);
+    assert!(
+        u.reason.contains("default tune.bufsize (16384)"),
+        "{}",
+        u.reason
+    );
     let text = front(" acl k hdr(host),lower -f at.lst\n http-request deny unless k");
     assert_eq!(rule_count(&run_in(dir.path(), &text)), 1);
     let text = front(" acl k hdr(host),lower -f over.lst\n http-request deny unless k");
@@ -3508,5 +3513,82 @@ fn a_map_key_without_a_value_looks_up_the_backend_named_dash() {
         !r.notes.iter().any(|n| n.text.contains("names no backend")),
         "{:?}",
         r.notes
+    );
+}
+
+// Review fixes, round 3.
+
+#[test]
+fn an_empty_map_default_looks_up_the_backend_named_dash() {
+    let dir = files(&[("m.map", "a.example.com other\n")]);
+    let body = " use_backend %[req.hdr(host),lower,map(m.map,)]";
+    let (text, _) = routed(dir.path(), body, Some("default_backend app"));
+    // A backend `-` the output has: a miss goes there.
+    let kept = format!("{text}backend -\n server d 127.0.0.1:19005\n");
+    let r = run_in(dir.path(), &kept);
+    let p = compiled(&r);
+    assert_eq!(get(&p, "a.example.com", "/"), proxy("other"), "{}", r.toml);
+    assert_eq!(get(&p, "d.example.com", "/"), proxy("-"), "{}", r.toml);
+    // A backend `-` the output lacks: a miss is answered 503, and the report names it.
+    let lost = format!("{text}backend -\n server d 127.0.0.1:19005 weight 10\n");
+    let r = run_in(dir.path(), &lost);
+    let p = compiled(&r);
+    assert!(is_503(get(&p, "d.example.com", "/")), "{}", r.toml);
+    assert_eq!(get(&p, "a.example.com", "/"), proxy("other"), "{}", r.toml);
+    let line = line_of(&lost, "use_backend");
+    assert!(
+        at(&r, line)
+            .iter()
+            .any(|u| u.reason.contains("HAProxy sends these to -;")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn a_long_key_haproxy_never_uses_does_not_refuse_a_map_default() {
+    let long = format!(".{}.example.com", "a".repeat(300));
+    let dir = files(&[
+        (
+            "s.map",
+            format!(".example.com other\n{long} app\n").as_str(),
+        ),
+        ("twice.map", format!("{long} other\n{long} app\n").as_str()),
+    ]);
+    // Shadowed by the earlier `.example.com`.
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(s.map,third)]",
+        Some("default_backend app"),
+    );
+    assert!(r.toml.contains("from_map"), "{:#?}", r.unsupported);
+    let p = compiled(&r);
+    assert_eq!(get(&p, "x.example.com", "/"), proxy("other"), "{}", r.toml);
+    assert_eq!(get(&p, "x.example.net", "/"), proxy("third"), "{}", r.toml);
+    let line = line_of(&text, "use_backend");
+    assert!(
+        at(&r, line)
+            .iter()
+            .any(|u| u.reason.contains("map file line 2") && u.reason.contains("suffix of it")),
+        "{:#?}",
+        r.unsupported
+    );
+    // A repeat of a long key is a repeat; the first stays one anvil cannot hold.
+    let (text, r) = routed(
+        dir.path(),
+        " use_backend %[req.hdr(host),lower,map_end(twice.map)]",
+        Some("default_backend app"),
+    );
+    let line = line_of(&text, "use_backend");
+    let all: Vec<_> = at(&r, line).into_iter().map(|u| u.reason.clone()).collect();
+    assert!(
+        all.iter()
+            .any(|u| u.contains("map file line 1") && u.contains("254")),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter()
+            .any(|u| u.contains("map file line 2") && u.contains("repeats")),
+        "{all:#?}"
     );
 }

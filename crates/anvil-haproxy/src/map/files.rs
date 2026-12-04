@@ -245,7 +245,7 @@ fn file_lines<'a>(
         if line.len() > MAX_LINE_BYTES {
             return Some(Err(format!(
                 "{what} file line {at} is longer than {MAX_LINE_BYTES} bytes, which HAProxy \
-                 (with its default tune.bufsize) reads as more than one line"
+                 reads as more than one line (assuming its default tune.bufsize (16384))"
             )));
         }
         if line.starts_with('#') {
