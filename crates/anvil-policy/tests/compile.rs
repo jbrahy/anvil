@@ -1257,6 +1257,16 @@ fn health_header_forbidden_names_refused() {
     }
 }
 
+/// `Expect` is refused for its own reason, not the framing one.
+#[test]
+fn health_header_expect_refusal_names_the_reason() {
+    header_refused(
+        &health_headers_src(&format!("\"Expect\" = {SECRET:?}")),
+        "Expect",
+        "100 Continue would fail it",
+    );
+}
+
 /// Regression caught: a header name that is not an HTTP token reaches the probe request.
 #[test]
 fn health_header_name_must_be_a_token() {

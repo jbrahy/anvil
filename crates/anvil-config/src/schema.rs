@@ -1116,6 +1116,11 @@ fn health_header_problem(name: &str, value: &str) -> Option<String> {
             "health.headers {name:?} is not allowed: set health.host instead"
         ));
     }
+    if lower == "expect" {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: the check reads only the first status line, so a 100 Continue would fail it"
+        ));
+    }
     if FORBIDDEN_HEALTH_HEADERS.contains(&lower.as_str()) {
         return Some(format!(
             "health.headers {name:?} is not allowed: anvil sets it itself or it frames the request"
