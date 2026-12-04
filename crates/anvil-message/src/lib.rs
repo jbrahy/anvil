@@ -281,6 +281,32 @@ mod tests {
         assert_eq!(h2_status(Some("user@a.example"), "/", &[]), 400);
     }
 
+    /// The `{uri}` placeholder's inputs. Only an origin-form target reaches a rule, so the
+    /// path always starts with `/` and never carries a scheme or host: an absolute-form or
+    /// authority-form target is a 400 on HTTP/1 and as an HTTP/2 `:path`. "No `?`" and "an
+    /// empty query" stay apart on both, including after HTTP/2's own `:path` parse.
+    #[test]
+    fn uri_inputs_are_origin_form_and_keep_an_empty_query() {
+        let h = hdrs("a.example");
+        for t in [
+            "http://evil.example/p?q",
+            "https://evil.example",
+            "HTTP://evil.example/p",
+            "evil.example:443",
+            "evil.example/p",
+        ] {
+            assert_eq!(status(&Method::GET, t, &h), 400, "{t:?}");
+            assert_eq!(h2_status(Some("a.example"), t, &[]), 400, "h2 {t:?}");
+        }
+        for (target, query) in [("/a?", Some("")), ("/a", None), ("/a?x=1", Some("x=1"))] {
+            let v = validate_request(&Method::GET, target, &h).unwrap();
+            assert_eq!(v.query.as_deref(), query, "{target}");
+            let pq = http::uri::PathAndQuery::try_from(target).unwrap();
+            let v = validate_h2_request(&Method::GET, Some("a.example"), pq.as_str(), &h).unwrap();
+            assert_eq!(v.query.as_deref(), query, "h2 {target}");
+        }
+    }
+
     /// Regression caught: a Host header naming another site than `:authority` is accepted,
     /// so routing and the upstream could disagree about the site.
     #[test]

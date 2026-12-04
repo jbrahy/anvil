@@ -322,9 +322,9 @@ written `_wildcard.example.com`; a base name with its wildcard uses the base nam
   Let's Encrypt refuses such names;
 - with `-v`, for each managed certificate in the store holding a name anvil cannot renew
   (see "Certificates anvil cannot renew" below). It only reads the store;
-- for each rule that checks a `var` set from `{path}` and then denies, tarpits, redirects,
-  responds, answers with a handler or gates payment, and for each stick table keyed on such a
-  var (see [Variables set from `{path}`](#variables-set-from-path)).
+- for each rule that checks a `var` set from `{path}` or `{uri}` and then denies, tarpits,
+  redirects, responds, answers with a handler or gates payment, and for each stick table keyed
+  on such a var (see [Variables set from `{path}`](#variables-set-from-path)).
 
 Reload recomputes the set. A name that leaves it is no longer renewed; its certificate is still
 served from the store until it expires, and stays there after that: anvil never deletes it. An
@@ -917,8 +917,15 @@ query string is not affected, and a path matcher value in the config cannot hold
 
 ### Variables set from `{path}`
 
+Templates (header values, redirect locations, `set_var` values) take these placeholders:
+`{host}`, `{path}`, `{query}`, `{uri}`, `{src_ip}` and `{method}`; the README's Templates
+section describes each. `{uri}` is the raw path, then `?` and the raw query when the request
+target had a `?` (`/a?` stays `/a?`), so `https://{host}{uri}` is HAProxy's
+`redirect scheme https`.
+
 The `{path}` placeholder is the raw request path, exactly as the client sent it, not the path
-that `path` matchers read. A `var` set from it is compared as written: with
+that `path` matchers read. `{uri}` starts with that same raw path, so all of this applies to
+it too. A `var` set from it is compared as written: with
 `set_var = { name = "p", value = "{path}" }`, the check `var = { name = "p", equals = "/admin" }`
 misses `/admin;x`, `/%61dmin` and `//admin`, which a backend routes to `/admin`. Never feed an
 access-control `var` check from `{path}`; use a `path` matcher, which reads the decoded path with
