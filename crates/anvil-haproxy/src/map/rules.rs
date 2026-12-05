@@ -110,6 +110,8 @@ struct Action {
     /// Sets X-Forwarded-For to the client address.
     forwards_src: bool,
     notes: Vec<&'static str>,
+    /// Behaviour notes for the whole config, given once.
+    config_notes: Vec<&'static str>,
     /// The variable this rule sets from the Host.
     host_var: Option<String>,
 }
@@ -133,6 +135,7 @@ impl Action {
             conditional: None,
             forwards_src: false,
             notes: Vec::new(),
+            config_notes: Vec::new(),
             host_var: None,
         }
     }
@@ -252,7 +255,8 @@ const SLASHES: &str = "a path starting with \"//\" is sent back starting with on
      HAProxy sends it as received, a Location naming another host (\"//evil.example/x\"), or, \
      in versions with its fix of November 2026, \"/.//evil.example/x\"";
 
-/// What a 302, 303 or 307 from HAProxy carries that anvil's does not.
+/// What a 302, 303 or 307 from HAProxy carries that anvil's does not: a behaviour
+/// note for the config, since it changes nothing about who is let through.
 const CACHE_CONTROL: &str = "HAProxy adds Cache-Control: no-cache to a 302, 303 or 307 \
      redirect, anvil adds no Cache-Control";
 
@@ -416,6 +420,9 @@ impl<'a> Mapper<'a> {
                             }
                             for note in action.notes {
                                 self.report.note(line.d.line, note);
+                            }
+                            for note in action.config_notes {
+                                self.report.note(0, note);
                             }
                             state.rated |= condition
                                 .approximations
@@ -771,12 +778,12 @@ impl<'a> Mapper<'a> {
             }
             _ => return Err("not a redirect anvil has".to_string()),
         };
-        if matches!(code, 302 | 303 | 307) {
-            approximations.push((false, CACHE_CONTROL));
-        }
         let redirect = table([("status", int(code)), ("location", string(location))]);
         let mut action = Action::new(one("redirect", Value::Table(redirect)), Kind::Terminal);
         action.approximations = approximations;
+        if matches!(code, 302 | 303 | 307) {
+            action.config_notes.push(CACHE_CONTROL);
+        }
         Ok(action)
     }
 

@@ -4497,17 +4497,17 @@ fn redirect_scheme_keeps_the_path_and_query_on_the_normalized_host() {
 
 #[test]
 fn redirect_prefix_keeps_path_and_query() {
-    let text = front(" http-request redirect prefix https://x.example.net code 301");
+    let text = front(" http-request redirect prefix https://x.example.net");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     let p = compiled(&r);
     assert_eq!(
         redirected(&p, "example.com", "/p?q=1"),
-        (301, "https://x.example.net/p?q=1".to_string())
+        (302, "https://x.example.net/p?q=1".to_string())
     );
     assert_eq!(
         redirected(&p, "example.com", "/a/b"),
-        (301, "https://x.example.net/a/b".to_string())
+        (302, "https://x.example.net/a/b".to_string())
     );
     let r = run(&front(
         " http-request redirect prefix https://x.example.net drop-query",
@@ -4549,24 +4549,24 @@ fn redirect_prefix_slash_redirects_to_the_same_uri() {
 fn redirect_location_puts_the_host_in_place_of_its_fetch() {
     for fetch in ["req.hdr(Host)", "hdr(host)", "req.hdr(host),lower"] {
         let text = front(&format!(
-            " http-request redirect location https://p.example.net/?domain=%[{fetch}] code 301"
+            " http-request redirect location https://p.example.net/?domain=%[{fetch}]"
         ));
         let r = run(&text);
         nothing_lost(&r);
         assert!(!approximate(&r, &text, "redirect location").is_security());
         assert_eq!(
             redirected(&compiled(&r), "Example.com", "/x?y"),
-            (301, "https://p.example.net/?domain=example.com".to_string()),
+            (302, "https://p.example.net/?domain=example.com".to_string()),
             "{fetch}"
         );
     }
     // Braces are literal to HAProxy, so they are escaped for anvil.
-    let text = front(" http-request redirect location /a{b}c drop-query code 308");
+    let text = front(" http-request redirect location /a{b}c drop-query");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     assert_eq!(
         redirected(&compiled(&r), "example.com", "/x"),
-        (308, "/a{b}c".to_string())
+        (302, "/a{b}c".to_string())
     );
 }
 
@@ -5023,24 +5023,41 @@ fn header_values_may_hold_bytes_above_ascii_but_no_control() {
     assert!(u.reason.contains("control"), "{}", u.reason);
 }
 
-/// HAProxy adds `Cache-Control: no-cache` to a 302, 303 or 307; anvil does not.
+/// HAProxy adds `Cache-Control: no-cache` to a 302, 303 or 307; anvil does not. That is
+/// a behaviour note once for the config, never an entry that marks it INCOMPLETE.
 #[test]
-fn redirect_codes_haproxy_marks_uncacheable_are_approximate() {
+fn redirect_cache_control_is_one_note() {
+    let cache_note = |r: &MapResult| {
+        r.notes
+            .iter()
+            .filter(|n| n.line == 0 && n.text.contains("Cache-Control"))
+            .count()
+    };
     for code in ["", " code 302", " code 303", " code 307"] {
         let text = front(&format!(
-            " http-request redirect prefix https://x.example.net{code}"
+            " http-request redirect prefix https://x.example.net{code}\n \
+             http-request redirect location /moved{code} if {{ path /old }}"
         ));
         let r = run(&text);
-        let u = approximate(&r, &text, "redirect prefix");
-        assert!(!u.is_security(), "{}", u.reason);
-        assert!(u.reason.contains("Cache-Control"), "{code}: {}", u.reason);
+        assert!(r.unsupported.is_empty(), "{code}: {:#?}", r.unsupported);
+        assert!(!r.toml.contains("INCOMPLETE"), "{}", r.toml);
+        assert_eq!(cache_note(&r), 1, "{code}: {:?}", r.notes);
+        assert!(r.toml.contains("Cache-Control"), "{}", r.toml);
     }
     for code in [" code 301", " code 308"] {
         let text = front(&format!(
             " http-request redirect prefix https://x.example.net{code}"
         ));
-        assert!(run(&text).unsupported.is_empty(), "{code}");
+        let r = run(&text);
+        assert!(r.unsupported.is_empty(), "{code}");
+        assert_eq!(cache_note(&r), 0, "{code}: {:?}", r.notes);
     }
+    // `redirect scheme https` carries the note, and its only entry is the Host's.
+    let text = front(" http-request redirect scheme https");
+    let r = run(&text);
+    assert_eq!(cache_note(&r), 1, "{:?}", r.notes);
+    let u = approximate(&r, &text, "redirect scheme");
+    assert!(u.reason.contains("{host}"), "{}", u.reason);
 }
 
 #[test]
