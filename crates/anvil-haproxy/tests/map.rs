@@ -7272,3 +7272,384 @@ fn an_unreadable_line_keeps_lua_load_and_resolvers_reported() {
         }
     }
 }
+
+/// The decision on `listener` of the edge fixture for a GET of `target` (a path, then
+/// any query) to `host`, from `peer`, carrying `fields`.
+fn edge_decision(
+    p: &Policy,
+    listener: &str,
+    host: &str,
+    target: &str,
+    peer: &str,
+    fields: &[(&str, &str)],
+) -> anvil_policy::Decision {
+    let method = http::Method::GET;
+    let host = Host::parse(host).unwrap();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    let path = NormalizedPath::parse(path).unwrap();
+    let headers = header_map(fields);
+    let facts = RequestFacts {
+        method: &method,
+        host: &host,
+        path: &path,
+        query,
+        headers: &headers,
+        peer_ip: peer.parse().unwrap(),
+    };
+    p.evaluate(listener, &facts, &NoCounters)
+}
+
+/// A client of the edge fixture that is not the CDN.
+const EDGE_CLIENT: &str = "203.0.113.10";
+/// An address in `edge-cdn.lst`, the CDN in front.
+const EDGE_CDN: &str = "198.51.100.20";
+
+/// Spec 7: an edge-shaped config holding every idiom at once. Its output loads once the
+/// INCOMPLETE line is deleted and the `--service` stub filled, routes, redirects and
+/// answers as HAProxy does, and reports exactly the lines that differ.
+#[test]
+fn an_edge_shaped_config_imports_whole() {
+    let text = std::fs::read_to_string(fixtures().join("edge.cfg")).unwrap();
+    let r = run_services(&text, &["follow=click_redirect"]);
+
+    // Every line is translated, noted or reported.
+    let parsed = parse(&text).unwrap();
+    for line in parsed
+        .sections
+        .iter()
+        .flat_map(|s| std::iter::once(s.line).chain(s.directives.iter().map(|d| d.line)))
+    {
+        assert!(
+            r.translated.contains(&line)
+                || r.unsupported.iter().any(|u| u.line == line)
+                || r.notes.iter().any(|n| n.line == line),
+            "edge.cfg:{line} is unaccounted for"
+        );
+    }
+
+    // unsupported.txt: exactly these entries, each once. (line, SECURITY, APPROXIMATE,
+    // what the reason says).
+    const PATH: &str = "path matchers read the percent-decoded path";
+    const HOST: &str = "host matchers ignore a port and a trailing dot";
+    const HOST_VALUE: &str = "anvil's {host} is the Host in lower case";
+    const TIMEOUT: &str = "HAProxy bounds each pause of inactivity throughout";
+    const MAP_HOST: &str =
+        "the map is looked up with the Host without its port or trailing dot, which HAProxy keeps";
+    let expected: [(&str, bool, bool, &str); 27] = [
+        (
+            "lua-load",
+            true,
+            true,
+            "no rule calls Lua except the services --service answers",
+        ),
+        (
+            "timeout client",
+            false,
+            false,
+            "has no equivalent for it as written here",
+        ),
+        ("timeout server 30s", true, true, TIMEOUT),
+        ("redirect scheme https", true, true, PATH),
+        ("redirect scheme https", false, true, HOST_VALUE),
+        (
+            "stick-table",
+            true,
+            true,
+            "rate window is aligned on the clock",
+        ),
+        (
+            "set-src",
+            true,
+            true,
+            "anvil uses the header only when it is sent once",
+        ),
+        ("deny if banned_host", false, true, HOST),
+        ("deny if admin_path", false, true, PATH),
+        ("return status 200", true, true, PATH),
+        ("redirect prefix", true, true, HOST),
+        (
+            "redirect location",
+            true,
+            true,
+            "anvil runs the regex on the percent-decoded path",
+        ),
+        ("redirect location", false, true, HOST_VALUE),
+        ("use-service", true, true, PATH),
+        (
+            "use-service",
+            true,
+            true,
+            "translated by operator mapping; the handler's behavior was not compared with \
+             the Lua",
+        ),
+        ("X-Edge-Host", false, true, HOST_VALUE),
+        ("replace-header", true, true, "outside printable ASCII"),
+        ("use_backend api", true, true, HOST),
+        ("if known_site", true, true, HOST),
+        ("if known_site", true, true, MAP_HOST),
+        ("map_end(edge-wild.map)]", true, true, MAP_HOST),
+        (
+            "option httpchk",
+            true,
+            true,
+            "HAProxy's TLS check sends no SNI, anvil's sends SNI www.example.com",
+        ),
+        ("timeout server 60s", true, true, TIMEOUT),
+        (
+            "server www1",
+            true,
+            true,
+            "upstream certificate not verified, as in HAProxy",
+        ),
+        ("timeout server 10s", true, true, TIMEOUT),
+        (
+            "option httpchk GET /status",
+            true,
+            true,
+            "HAProxy probes with HTTP/1.0 or without Host here",
+        ),
+        (
+            "server shop1",
+            true,
+            true,
+            "anvil also marks a server down after 3 failed connects",
+        ),
+    ];
+    let mut matched = std::collections::BTreeSet::new();
+    for (needle, security, approximate, says) in expected {
+        let line = line_of(&text, needle);
+        let found: Vec<usize> = r
+            .unsupported
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| {
+                u.line == line
+                    && u.is_security() == security
+                    && u.is_approximate() == approximate
+                    && u.reason.contains(says)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "line {line} ({needle:?}, {says:?}): {:#?}",
+            r.unsupported
+        );
+        matched.insert(found[0]);
+    }
+    assert_eq!(matched.len(), expected.len());
+    assert_eq!(
+        r.unsupported.len(),
+        expected.len(),
+        "unexpected entries: {:#?}",
+        r.unsupported
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matched.contains(i))
+            .collect::<Vec<_>>()
+    );
+
+    // Settings anvil needs no equivalent of are header notes, not entries.
+    for (needle, says) in [
+        ("daemon", "anvil runs in the foreground"),
+        ("pidfile", "anvil writes no pid file"),
+        ("nbthread", "one worker thread per CPU"),
+        ("chroot", "anvil has no chroot"),
+        ("default-dh-param", "no finite-field Diffie-Hellman"),
+        ("ssl-default-bind-options", "at least as strict"),
+        ("set-src", SET_SRC_NOTE),
+    ] {
+        let line = line_of(&text, needle);
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.line == line && n.text.contains(says)),
+            "line {line} ({needle:?}): {:#?}",
+            r.notes
+        );
+    }
+    let notes = r.note_lines();
+    for says in [
+        "[handlers.click_redirect] is a stub for the Lua service follow: fill in \
+         click_server_url",
+        "HAProxy adds Cache-Control: no-cache to a 302, 303 or 307 redirect",
+    ] {
+        assert!(notes.iter().any(|n| n.contains(says)), "{says}: {notes:#?}");
+    }
+
+    // Server TLS, timeouts and health checks.
+    let o = out(&r);
+    let upstreams = &o["upstreams"];
+    assert_eq!(
+        upstreams["www"]["tls"],
+        table("verify = false\nsni = \"host\""),
+        "{}",
+        r.toml
+    );
+    assert_eq!(upstreams["www"]["timeout"].as_str(), Some("1m"));
+    let www = &upstreams["www"]["health"];
+    assert_eq!(www["expect_status"].as_str(), Some("2xx"), "{}", r.toml);
+    assert_eq!(www["host"].as_str(), Some("www.example.com"));
+    assert_eq!(www["headers"], table("X-Check = \"edge\""));
+    assert_eq!(upstreams["api"]["timeout"].as_str(), Some("10s"));
+    assert_eq!(upstreams["api"]["connect_timeout"].as_str(), Some("2s"));
+    assert_eq!(upstreams["api"]["health"]["path"].as_str(), Some("/status"));
+    assert_eq!(upstreams["shop"]["health"]["kind"].as_str(), Some("tcp"));
+    assert!(upstreams["blog"].get("health").is_none(), "{}", r.toml);
+    assert_eq!(
+        o["trusted_proxies"]["from_cdn"]["header"].as_str(),
+        Some("cf-connecting-ip")
+    );
+
+    // Written out it is refused until reviewed: line 2 is the INCOMPLETE marker.
+    let dir = tempfile::tempdir().unwrap();
+    write_output(&r, dir.path(), false).unwrap();
+    let path = dir.path().join("anvil.toml");
+    let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap();
+    assert_eq!(read("unsupported.txt"), r.report_text());
+    let errs = anvil_config::load(&path).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].line, Some(2), "{errs:?}");
+    assert!(errs[0].message.contains("not fully translated"), "{errs:?}");
+    // The operator deletes that line and fills in the stub.
+    let stub = "click_server_url = \"\"";
+    let written = read("anvil.toml");
+    assert_eq!(written.matches(stub).count(), 1, "{written}");
+    let reviewed: String = written
+        .lines()
+        .filter(|l| !l.starts_with("# INCOMPLETE:"))
+        .map(|l| format!("{l}\n"))
+        .collect::<String>()
+        .replace(
+            stub,
+            "click_server_url = \"https://click.example.net/follow\"",
+        );
+    std::fs::write(&path, reviewed).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let handlers = std::collections::BTreeSet::from(["click_redirect".to_string()]);
+    let p = Policy::compile_with_handlers(&loaded, &handlers)
+        .unwrap_or_else(|e| panic!("does not compile: {e:?}"));
+
+    // What HAProxy does with each request, and anvil with the same.
+    let said = |listener: &str, host: &str, target: &str, peer: &str, fields: &[(&str, &str)]| {
+        edge_decision(&p, listener, host, target, peer, fields)
+            .outcome
+            .to_string()
+    };
+    let web = |host: &str, target: &str| said("web", host, target, EDGE_CLIENT, &[]);
+    let site = |s: &str| format!("proxy site={s} upstream={s}");
+    // known_site finds the lowered Host in edge-sites.map, and the guarded dynamic
+    // use_backend looks the same key up: "shop".
+    assert_eq!(web("shop.example.com", "/"), site("shop"));
+    // `lower` folds the Host before both lookups.
+    assert_eq!(web("Blog.Example.com", "/posts"), site("blog"));
+    // No exact key; map_end finds ".shop.example.net" at the end of the Host.
+    assert_eq!(web("a.shop.example.net", "/"), site("shop"));
+    assert_eq!(web("x.y.blog.example.net", "/"), site("blog"));
+    // ".shop.example.net" is not a suffix of "shop.example.net": the last dynamic
+    // use_backend finds nothing, so HAProxy uses default_backend.
+    assert_eq!(web("shop.example.net", "/"), site("www"));
+    // field(1,:) drops the port before the compare.
+    assert_eq!(web("Api.Example.com:8443", "/v1"), site("api"));
+    // No ACL and no map key: default_backend.
+    assert_eq!(web("unknown.example.org", "/"), site("www"));
+    // banned_host reads edge-banned.lst; the deny runs before any use_backend, even
+    // for a path another rule would answer.
+    assert_eq!(web("banned.example.com", "/"), "deny 403");
+    assert_eq!(web("banned.example.com", "/r/abc"), "deny 403");
+    // path_beg -i: any case of /admin.
+    assert_eq!(web("www.example.com", "/Admin/users"), "deny 403");
+    // The return comes before the redirect for example.com, so it answers first.
+    assert_eq!(web("example.com", "/healthz"), "respond 200");
+    match edge_decision(&p, "web", "www.example.com", "/healthz", EDGE_CLIENT, &[]).outcome {
+        Outcome::Respond {
+            content_type, body, ..
+        } => {
+            assert_eq!(content_type.as_deref(), Some("text/plain"));
+            // HAProxy decodes \n in the quoted string.
+            assert_eq!(body, "ok\n");
+        }
+        other => panic!("{other:?}"),
+    }
+    // redirect prefix keeps the path and the query.
+    assert_eq!(
+        web("example.com", "/p?q=1"),
+        "redirect 301 https://www.example.com/p?q=1"
+    );
+    // path_reg ^/old/[0-9]+$; redirect location's default code is 302, and %[req.hdr(Host)]
+    // copies the Host.
+    assert_eq!(
+        web("www.example.com", "/old/42"),
+        "redirect 302 https://www.example.com/articles/"
+    );
+    assert_eq!(web("www.example.com", "/old/4x"), site("www"));
+    // use-service lua.follow, mapped by --service to click_redirect.
+    assert_eq!(web("www.example.com", "/r/abc"), "handler click_redirect");
+    // The plain frontend: redirect scheme https keeps the Host, path and query.
+    let plain = |host: &str, target: &str| said("plain", host, target, EDGE_CLIENT, &[]);
+    assert_eq!(
+        plain("example.com", "/p?q=1"),
+        "redirect 301 https://example.com/p?q=1"
+    );
+    // ... except under the anonymous negated ACL, which goes to default_backend.
+    assert_eq!(
+        plain("example.com", "/.well-known/acme-challenge/t1"),
+        site("www")
+    );
+
+    // set-src: from the CDN, CF-Connecting-IP becomes the client address, which the later
+    // `src` deny then reads.
+    let cdn_for = |client: &'static str| [("cf-connecting-ip", client)];
+    let d = edge_decision(
+        &p,
+        "web",
+        "www.example.com",
+        "/",
+        EDGE_CDN,
+        &cdn_for("203.0.113.66"),
+    );
+    assert_eq!(d.outcome.to_string(), "deny 403");
+    assert_eq!(d.client_ip.to_string(), "203.0.113.66");
+    let fields = cdn_for("203.0.113.77");
+    let d = edge_decision(&p, "web", "www.example.com", "/", EDGE_CDN, &fields);
+    assert_eq!(d.outcome.to_string(), site("www"));
+    assert_eq!(d.client_ip.to_string(), "203.0.113.77");
+    // X-Forwarded-For %[src] after the set-src: the address it left.
+    let mut sent = vec![("host", "www.example.com")];
+    sent.extend_from_slice(&fields);
+    let client = header_map(&sent);
+    let valid = anvil_message::validate_request(&http::Method::GET, "/", &client).unwrap();
+    let upstream =
+        anvil_proxy::upstream_request_headers(&client, &valid, &d, "https", false).unwrap();
+    assert_eq!(values(&upstream, "x-forwarded-for"), ["203.0.113.77"]);
+    assert_eq!(values(&upstream, "x-forwarded-proto"), ["https"]);
+    assert_eq!(values(&upstream, "x-edge-host"), ["www.example.com"]);
+    // From a peer outside edge-cdn.lst the header is ignored.
+    let d = edge_decision(
+        &p,
+        "web",
+        "www.example.com",
+        "/",
+        EDGE_CLIENT,
+        &cdn_for("203.0.113.66"),
+    );
+    assert_eq!(d.outcome.to_string(), site("www"));
+    assert_eq!(d.client_ip.to_string(), EDGE_CLIENT);
+    // The blocked client connecting directly.
+    assert_eq!(
+        said("web", "www.example.com", "/", "203.0.113.66", &[]),
+        "deny 403"
+    );
+
+    // replace-header rewrites the Location of a response.
+    let h = responded(&p, &[("location", b"http://www.example.com/x")]);
+    assert_eq!(values(&h, "location"), ["https://www.example.com/x"]);
+    assert_eq!(
+        values(&h, "strict-transport-security"),
+        ["max-age=31536000"]
+    );
+}
