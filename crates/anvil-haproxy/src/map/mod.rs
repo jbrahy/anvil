@@ -211,8 +211,11 @@ pub(crate) struct Mapper<'a> {
     pub trusted: Table,
     /// The lines of the translated `set-src` rules.
     pub real_ip_lines: BTreeSet<usize>,
-    /// Emitted rules setting a header to `%[src]`.
-    pub src_readers: Vec<Line<'a>>,
+    /// Emitted rules setting a header to `%[src]`, with the translated set-src before
+    /// them.
+    pub src_readers: Vec<(Line<'a>, Option<usize>)>,
+    /// Lists merged into a trusted proxy's: written only if something else names them.
+    pub merged_from: BTreeSet<String>,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
@@ -247,6 +250,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         trusted: Table::new(),
         real_ip_lines: BTreeSet::new(),
         src_readers: Vec::new(),
+        merged_from: BTreeSet::new(),
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -508,7 +512,7 @@ impl<'a> Mapper<'a> {
             .filter(|d| {
                 std::iter::once(&d.name)
                     .chain(&d.args)
-                    .any(|w| rules::SRC_CHANGES.contains(&w.as_str()))
+                    .any(|w| cond::SRC_CHANGES.contains(&w.as_str()))
             })
             .any(|d| {
                 let translated = d.name == "http-request"
@@ -521,9 +525,11 @@ impl<'a> Mapper<'a> {
                         .any(|u| u.line == d.line && !u.is_approximate());
                 !translated
             });
-        if changes {
-            for line in std::mem::take(&mut self.src_readers) {
+        for (line, real_ip) in std::mem::take(&mut self.src_readers) {
+            if changes {
                 self.report.approximate(&line, true, rules::XFF_SET_SRC);
+            } else if let Some(at) = real_ip {
+                self.report.note(line.d.line, rules::after_real_ip(at));
             }
         }
     }
@@ -587,6 +593,39 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// Leave out the copies of list files merged into a trusted proxy's list that no
+    /// rule or trusted proxy names.
+    fn drop_merged(&mut self) {
+        fn strings<'v>(v: &'v Value, out: &mut BTreeSet<&'v str>) {
+            match v {
+                Value::String(s) => {
+                    out.insert(s.strip_prefix('@').unwrap_or(s));
+                }
+                Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                Value::Table(t) => t.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut named = BTreeSet::new();
+        let tables = self.sites.values().flat_map(|s| {
+            s.rules
+                .rules
+                .iter()
+                .chain(s.response.iter().map(|(_, op)| op))
+        });
+        for t in tables.chain(std::iter::once(&self.trusted)) {
+            t.values().for_each(|v| strings(v, &mut named));
+        }
+        self.listeners.iter().for_each(|v| strings(v, &mut named));
+        let orphan: BTreeSet<String> = self
+            .merged_from
+            .iter()
+            .filter(|n| !named.contains(n.as_str()))
+            .cloned()
+            .collect();
+        self.files.copied.retain(|f| !orphan.contains(&f.name));
+    }
+
     fn assemble(mut self, global: Table, base_dir: Option<PathBuf>) -> Result<MapResult, MapError> {
         let mut root = Table::new();
         let section = |root: &mut Table, name: &str, value: Table| {
@@ -595,6 +634,7 @@ impl<'a> Mapper<'a> {
             }
         };
         section(&mut root, "global", global);
+        self.drop_merged();
         let mut maps = Table::new();
         let mut lists = Table::new();
         for f in &self.files.copied {

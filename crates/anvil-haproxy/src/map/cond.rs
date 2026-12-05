@@ -269,6 +269,17 @@ const PREDEFINED: [&str; 20] = [
     "TRUE",
 ];
 
+/// The keywords, actions and bind options that make the client address HAProxy's rules
+/// read (`src`, `%[src]`) an address other than the peer's. `set-src-port` changes only
+/// the port.
+pub(crate) const SRC_CHANGES: [&str; 5] = [
+    "set-src",
+    "expect-proxy",
+    "expect-netscaler-cip",
+    "accept-proxy",
+    "accept-netscaler-cip",
+];
+
 /// What rules that are not reproduced (or that rewrite the request) may have changed.
 /// A condition reading any of it would see something else in anvil.
 #[derive(Debug, Clone, Default)]
@@ -324,7 +335,7 @@ impl Taint {
                     }
                     None => self.all = true,
                 },
-                "set-src" | "set-src-port" => self.src = true,
+                _ if verb == "set-src-port" || SRC_CHANGES.contains(&verb) => self.src = true,
                 "set-path" | "replace-path" | "set-pathq" | "replace-pathq" | "set-query"
                 | "normalize-uri" => self.path = true,
                 "set-uri" | "replace-uri" => {

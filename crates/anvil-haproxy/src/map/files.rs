@@ -9,10 +9,10 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// Largest map or list file read.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How anvil reads a copied file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CopiedKind {
     Map,
     /// A map whose keys are host suffixes (`match = "suffix"`).
@@ -46,10 +46,16 @@ impl std::fmt::Debug for CopiedFile {
     }
 }
 
+/// What `Files::list` gives: the list's name, and whether an entry holds an upper-case
+/// letter or is a bracketed IPv6 address.
+type Listed = Result<(String, bool, bool), String>;
+
 pub(crate) struct Files {
     /// The config's directory, canonicalized; `None` when no file may be read.
     base: Option<PathBuf>,
     pub copied: Vec<CopiedFile>,
+    /// What `list` said of each file reference, so a file named many times is read once.
+    listed: std::collections::BTreeMap<(String, CopiedKind), Listed>,
 }
 
 impl Files {
@@ -57,6 +63,7 @@ impl Files {
         Files {
             base,
             copied: Vec::new(),
+            listed: Default::default(),
         }
     }
 
@@ -109,6 +116,20 @@ impl Files {
     /// whether an entry holds an upper-case letter, and whether one is a bracketed IPv6
     /// address. One bad entry rejects the file: a partial list matches something else.
     pub fn list(
+        &mut self,
+        written: &str,
+        kind: CopiedKind,
+    ) -> Result<(String, bool, bool), String> {
+        let key = (written.to_string(), kind);
+        if let Some(known) = self.listed.get(&key) {
+            return known.clone();
+        }
+        let out = self.list_once(written, kind);
+        self.listed.insert(key, out.clone());
+        out
+    }
+
+    fn list_once(
         &mut self,
         written: &str,
         kind: CopiedKind,

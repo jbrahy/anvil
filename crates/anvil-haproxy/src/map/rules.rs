@@ -4,8 +4,9 @@ use super::Mapper;
 use super::cond::{
     Approximation, Condition, Conditions, State, Track, acls, host_expression, scoped,
 };
-use super::files::{CopiedKind, data_lines, unique};
+use super::files::{CopiedKind, MAX_FILE_BYTES, data_lines, unique};
 use super::regex;
+use super::report::MARKER;
 use super::report::Report;
 use super::section::{Line, Setting, setting};
 use super::values::{PROXY_OWNED, duration, header_name, int, literal, millis, one, string, table};
@@ -167,16 +168,6 @@ pub(crate) struct Idioms {
     scripted: Option<&'static str>,
 }
 
-/// The keywords, actions and bind options that make `%[src]` an address other than the
-/// peer's. `set-src-port` changes only the port.
-pub(crate) const SRC_CHANGES: [&str; 5] = [
-    "set-src",
-    "expect-proxy",
-    "expect-netscaler-cip",
-    "accept-proxy",
-    "accept-netscaler-cip",
-];
-
 /// A Lua directive, or a word using a Lua action, fetch, converter or service, all
 /// named `lua.<name>`.
 fn lua_word(word: &str) -> bool {
@@ -249,6 +240,8 @@ pub(crate) struct Chain {
     pub host_set: BTreeSet<String>,
     /// An earlier rule, on some way to here, reads the client address.
     pub src_read: bool,
+    /// The line of a translated `set-src` before here, on some way to here.
+    pub real_ip: Option<usize>,
 }
 
 /// Whether a word reads the client address: a `src` fetch or criterion, `%[src]`, a
@@ -262,6 +255,7 @@ fn src_word(word: &str) -> bool {
         || w.starts_with("src_")
         || w.starts_with("src,")
         || w.contains("%[src")
+        || w.contains("32+src")
         || w.starts_with("track-sc")
         || w.starts_with("table_")
         || counter
@@ -285,7 +279,19 @@ pub(crate) const SET_SRC_FIRST: &str = "rules before this one see the proxy's ad
 const REAL_IP_VALUE: &str = "anvil uses the header only when it is sent once and holds one \
      address: where it is repeated or holds a comma-separated list HAProxy takes the last \
      value, and HAProxy also reads an IPv4 address written with leading zeros or followed by \
-     other characters (\"192.0.2.1:443\"); in each case anvil keeps the proxy's address";
+     other characters (\"192.0.2.1:443\"); in each case anvil keeps the proxy's address. \
+     HAProxy 2.4 and earlier change the connection's address, which then holds for the later \
+     requests and HTTP/2 streams on that connection; since 2.5, as in anvil, it holds for one \
+     request";
+
+/// What a header set to `%[src]` after a translated set-src notes, with that line.
+pub(crate) fn after_real_ip(line: usize) -> String {
+    format!(
+        "the address is the one the set-src on line {line} leaves: see that line for the \
+         header values anvil reads otherwise (comma lists, repeated headers) and for HAProxy \
+         before 2.5, which keeps it for the whole connection"
+    )
+}
 
 /// Once for the config when a `[trusted_proxies]` entry is written.
 const TRUSTED_EXEMPT: &str = "a peer in a [trusted_proxies] list is exempt, on every \
@@ -365,17 +371,18 @@ impl<'a> Mapper<'a> {
         for l in lines {
             let benign = matches!(
                 l.name(),
-                "http-request" | "http-response" | "acl" | "bind" | "server" | "use_backend"
+                "http-request" | "http-response" | "acl" | "server" | "use_backend"
             );
             if !benign {
                 state.taint.changes(l.name(), l.args(), section);
             }
         }
         let acls = acls(lines);
-        // tcp-request rules run before any http-request rule.
-        self.chain.src_read |= lines
-            .iter()
-            .any(|l| l.name() == "tcp-request" && reads_src(l, &acls));
+        // tcp-request rules, and the monitor URI's answer, come before any http-request
+        // rule.
+        self.chain.src_read |= lines.iter().any(|l| {
+            matches!(l.name(), "tcp-request" | "monitor" | "monitor-uri") && reads_src(l, &acls)
+        });
         // The line of an untranslated rule that may stop the rules after it from running.
         let mut ended = None;
         for line in lines.iter().filter(|l| l.name() == "http-request") {
@@ -479,11 +486,12 @@ impl<'a> Mapper<'a> {
                                 self.xff_line.get_or_insert(*line);
                             }
                             if action.reads_src {
-                                self.src_readers.push(*line);
+                                self.src_readers.push((*line, self.chain.real_ip));
                             }
                             if let Some((name, def)) = action.trusted {
                                 self.trusted.insert(name, Value::Table(def));
                                 self.real_ip_lines.insert(line.d.line);
+                                self.chain.real_ip = Some(line.d.line);
                             }
                             for (security, how) in action.approximations {
                                 self.report.approximate(line, security, how);
@@ -527,10 +535,12 @@ impl<'a> Mapper<'a> {
                 }
             }
         }
-        // In a frontend, before the backend's rules.
-        self.chain.src_read |= lines
-            .iter()
-            .any(|l| l.name() == "use_backend" && reads_src(l, &acls));
+        // In a frontend, every rule comes before the backend's (a set-src's own
+        // condition reads the address it starts from).
+        self.chain.src_read |= lines.iter().any(|l| {
+            let own = l.name() == "http-request" && l.arg(0) == "set-src";
+            !own && !matches!(l.name(), "acl" | "http-response") && reads_src(l, &acls)
+        });
     }
 
     /// `set-src hdr(<h>) if <acl>`, where every line of the ACL is `src` addresses or
@@ -603,14 +613,34 @@ impl<'a> Mapper<'a> {
                 .collect(),
             _ => None,
         };
-        let sources = sources.ok_or(
+        let mut sources = sources.ok_or(
             "the ACL holds more than src addresses, and anvil trusts a header from a list of \
              addresses only",
         )?;
+        // The same file named twice is one source.
+        let mut seen = Vec::new();
+        sources.retain(|v| {
+            let new = !seen.contains(v);
+            seen.push(*v);
+            new
+        });
         let list = match sources.as_slice() {
             [Value::String(r)] if r.starts_with('@') => r[1..].to_string(),
             _ => {
-                let mut entries = Vec::new();
+                let (mut entries, mut once) = (Vec::new(), BTreeSet::new());
+                let mut bytes = MARKER.len();
+                let mut add = |entry: &str| -> Result<(), String> {
+                    if once.insert(entry.to_string()) {
+                        bytes += entry.len() + 1;
+                        if bytes as u64 > MAX_FILE_BYTES {
+                            return Err("the addresses of the ACL's lines and files together \
+                                        come to more than 4 MiB, the most written in one list"
+                                .to_string());
+                        }
+                        entries.push(entry.to_string());
+                    }
+                    Ok(())
+                };
                 for v in sources {
                     match v {
                         Value::String(r) => {
@@ -620,10 +650,16 @@ impl<'a> Mapper<'a> {
                                 .iter()
                                 .find(|f| r.strip_prefix('@') == Some(f.name.as_str()))
                                 .ok_or("the ACL's list file is not translated")?;
-                            entries.extend(data_lines(&file.contents).map(|(_, e)| e.to_string()));
+                            // Not written unless something else names it.
+                            self.merged_from.insert(file.name.clone());
+                            for (_, e) in data_lines(&file.contents) {
+                                add(e)?;
+                            }
                         }
                         Value::Array(a) => {
-                            entries.extend(a.iter().filter_map(Value::as_str).map(str::to_string))
+                            for e in a.iter().filter_map(Value::as_str) {
+                                add(e)?;
+                            }
                         }
                         _ => return Err("the ACL's addresses are not translated".to_string()),
                     }
