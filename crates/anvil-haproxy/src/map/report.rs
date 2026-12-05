@@ -151,6 +151,18 @@ impl Report {
         }
     }
 
+    /// `line`'s health check is not emitted, or `line` is not translated for want of
+    /// one. A health check only decides whether a server of the upstream takes traffic,
+    /// so this is availability and never security, whatever the line's words.
+    pub fn reject_check(&mut self, line: &Line, reason: impl Into<String>) {
+        let reason = reason.into();
+        let d = line.d;
+        if self.seen.insert((d.line, reason.clone())) {
+            let section = line.section.label();
+            self.push(section, false, &d.name, &d.args, d.line, reason);
+        }
+    }
+
     /// Drop what was said of `line`, for a caller that now says something else.
     pub fn retract(&mut self, line: usize) {
         self.unsupported.retain(|u| u.line != line);

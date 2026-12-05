@@ -463,7 +463,7 @@ impl<'a> Mapper<'a> {
             Setting::Bad => Err("timeout check is not usable"),
             Setting::One(l) => match millis(l.arg(1)).filter(|_| l.args().len() == 2) {
                 None => {
-                    self.report.reject(
+                    self.report.reject_check(
                         &l,
                         "timeout check is not a whole number of milliseconds of at least 1ms, \
                          so no health check is emitted",
@@ -473,7 +473,7 @@ impl<'a> Mapper<'a> {
                 Some(check) => match connect {
                     Ok(connect) => Ok(Some((l, Limit { check, connect }))),
                     Err(()) => {
-                        self.report.reject(
+                        self.report.reject_check(
                             &l,
                             "timeout connect, which bounds the check's connect with it, is not \
                              usable, so no health check is emitted",
@@ -492,7 +492,7 @@ impl<'a> Mapper<'a> {
                 };
                 if option.is_none() && checks.is_empty() {
                     for s in &checked {
-                        self.report.reject(
+                        self.report.reject_check(
                             &s.line,
                             format!(
                                 "no health check is emitted: {why}; the server is not \
@@ -503,7 +503,7 @@ impl<'a> Mapper<'a> {
                 }
                 for l in option.iter().chain(&checks) {
                     self.report
-                        .reject(l, format!("no health check is emitted: {why}"));
+                        .reject_check(l, format!("no health check is emitted: {why}"));
                 }
                 return None;
             }
@@ -515,7 +515,7 @@ impl<'a> Mapper<'a> {
                 self.report.done(&l);
             } else {
                 self.report
-                    .reject(&l, "no health check is emitted, so it bounds none");
+                    .reject_check(&l, "no health check is emitted, so it bounds none");
             }
         }
         out
@@ -542,7 +542,7 @@ impl<'a> Mapper<'a> {
             }
             Setting::Absent => {
                 for s in checked {
-                    self.report.reject(
+                    self.report.reject_check(
                         &s.line,
                         "the check is not one anvil runs: an option other than httpchk sets \
                          it, or http-check lines come without option httpchk; the server is \
@@ -553,7 +553,7 @@ impl<'a> Mapper<'a> {
             }
             Setting::Bad => {
                 for l in checks {
-                    self.report.reject(
+                    self.report.reject_check(
                         l,
                         "option httpchk is not usable, so no health check is emitted",
                     );
@@ -565,7 +565,7 @@ impl<'a> Mapper<'a> {
             for l in std::iter::once(&option).chain(checks) {
                 mapper
                     .report
-                    .reject(l, format!("no health check is emitted: {why}"));
+                    .reject_check(l, format!("no health check is emitted: {why}"));
             }
             None
         };
@@ -577,7 +577,7 @@ impl<'a> Mapper<'a> {
         }
         if !alike(servers, checked) {
             for s in servers {
-                self.report.reject(
+                self.report.reject_check(
                     &s.line,
                     "anvil checks every server of an upstream alike; these differ",
                 );
@@ -647,7 +647,7 @@ impl<'a> Mapper<'a> {
             let anvil = sni.clone().unwrap_or_else(|| t.anvil_sni());
             how.push_str(&check_sni(t, &anvil, probe.host.as_deref(), servers));
         }
-        self.report.approximate(&option, true, &how);
+        self.report.approximate(&option, false, &how);
         Some((health, sni))
     }
 
@@ -662,7 +662,7 @@ impl<'a> Mapper<'a> {
     ) -> Option<(Table, Option<String>)> {
         let fail = |mapper: &mut Self, why: &str| {
             for s in checked {
-                mapper.report.reject(
+                mapper.report.reject_check(
                     &s.line,
                     format!(
                         "no health check is emitted: {why}; the server is not actively checked"
@@ -673,7 +673,7 @@ impl<'a> Mapper<'a> {
         };
         if !alike(servers, checked) {
             for s in servers {
-                self.report.reject(
+                self.report.reject_check(
                     &s.line,
                     "anvil checks every server of an upstream alike; these differ",
                 );
@@ -711,7 +711,7 @@ impl<'a> Mapper<'a> {
             let anvil = sni.clone().unwrap_or_else(|| t.anvil_sni());
             how.push_str(&check_sni(t, &anvil, None, servers));
         }
-        self.report.approximate(&first.line, true, &how);
+        self.report.approximate(&first.line, false, &how);
         Some((health, sni))
     }
 }

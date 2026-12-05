@@ -428,19 +428,27 @@ fn approximate_settings_are_reported() {
         r.notes
     );
     assert_eq!(r.config.global.limits.max_connections, Some(10));
-    for (body, needle) in [
+    for (body, needle, prefix) in [
         (
             "\nbackend x\n balance source\n server a 127.0.0.1:2",
             "balance",
+            "SECURITY: APPROXIMATE: ",
         ),
-        ("\nbackend x\n server h backend.example.test:80", "server h"),
+        (
+            "\nbackend x\n server h backend.example.test:80",
+            "server h",
+            "SECURITY: APPROXIMATE: ",
+        ),
+        // A health check decides availability only.
         (
             "\nbackend x\n option httpchk GET / HTTP/1.1 a.test\n server a 127.0.0.1:2 check",
             "option httpchk",
+            "APPROXIMATE: ",
         ),
         (
             " stick-table type ip size 9 expire 1m store http_req_rate(1s),conn_rate(1s)",
             "stick-table",
+            "SECURITY: APPROXIMATE: ",
         ),
     ] {
         let text = front(body);
@@ -448,7 +456,7 @@ fn approximate_settings_are_reported() {
         assert!(
             at(&r, line_of(&text, needle))
                 .iter()
-                .any(|u| u.reason.starts_with("SECURITY: APPROXIMATE: ")),
+                .any(|u| u.reason.starts_with(prefix)),
             "{needle}: {:#?}",
             r.unsupported
         );
@@ -7066,6 +7074,97 @@ fn timeout_check_bounds_the_health_check() {
     }
 }
 
+/// Regression: every check approximation was SECURITY. A health check decides only
+/// whether a server of the upstream takes traffic, so what it does otherwise is
+/// availability: anvil taking servers out sooner, or keeping one in that HAProxy takes
+/// out, never blocks, routes or counts otherwise.
+#[test]
+fn health_check_differences_are_not_security() {
+    for (timeouts, check, needle) in [
+        ("timeout check 1s", "", "server s"),
+        ("timeout check 10s\n timeout connect 5s", "", "server s"),
+        ("", "", "server s"),
+        (
+            "timeout check 1s",
+            " option httpchk GET /h\n",
+            "option httpchk",
+        ),
+        ("", " option httpchk\n", "option httpchk"),
+    ] {
+        let text = format!(
+            "defaults\n mode http\n {timeouts}\nfrontend web\n bind 127.0.0.1:18080\n \
+             default_backend app\nbackend app\n{check} server s 192.0.2.1:80 check\n"
+        );
+        let r = run(&text);
+        assert!(health_of(&r).is_some(), "{timeouts} {check}: {}", r.toml);
+        let u = approximate(&r, &text, needle);
+        assert!(!u.is_security(), "{timeouts} {check}: {}", u.reason);
+        nothing_lost(&r);
+    }
+    // A TLS check's SNI differs: still a matter of which server is up.
+    let text = backend(
+        " server s 192.0.2.1:443 ssl verify none sni req.hdr(host) check check-sni \
+         app.example.com",
+    );
+    let r = run(&text);
+    let entries = at(&r, line_of(&text, "server s"));
+    let check = entries
+        .iter()
+        .find(|u| u.reason.contains("failed connects"))
+        .unwrap_or_else(|| panic!("{entries:#?}"));
+    assert!(!check.is_security(), "{}", check.reason);
+}
+
+/// One rule for "no health check is emitted": anvil then keeps a dead server in
+/// rotation, which is availability, not security, whatever the line's words.
+#[test]
+fn no_health_check_is_never_security() {
+    let verify = " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca check";
+    for (body, needle) in [
+        // The TCP check on an upstream verifying by the Host has no name to verify.
+        (verify.to_string(), "server s1"),
+        // The same for an HTTP check without a Host.
+        (
+            format!(" option httpchk GET /h\n{verify} sni req.hdr(host)"),
+            "option httpchk",
+        ),
+        // A check header anvil refuses, on a line naming a credential header.
+        (
+            " option httpchk\n http-check send meth GET uri /auth hdr Authorization x \
+             hdr Connection close\n server s1 192.0.2.1:80 check"
+                .to_string(),
+            "http-check send",
+        ),
+        (
+            " option httpchk GET /auth HTTP/2\n server s1 192.0.2.1:80 check".to_string(),
+            "option httpchk",
+        ),
+        (
+            " timeout check 5x\n server s1 192.0.2.1:443 ssl verify none sni req.hdr(host) check"
+                .to_string(),
+            "server s1",
+        ),
+        (
+            " option tcp-check\n server s1 192.0.2.1:443 ssl verify none sni req.hdr(host) check"
+                .to_string(),
+            "server s1",
+        ),
+    ] {
+        let text = backend(&body);
+        let r = run(&text);
+        assert!(health_of(&r).is_none(), "{body}: {}", r.toml);
+        let line = line_of(&text, needle);
+        let lost: Vec<_> = at(&r, line)
+            .into_iter()
+            .filter(|u| u.reason.contains("health check") || u.reason.contains("checked"))
+            .collect();
+        assert!(!lost.is_empty(), "{body}: {:#?}", r.unsupported);
+        for u in lost {
+            assert!(!u.is_security(), "{body}: {}", u.reason);
+        }
+    }
+}
+
 #[test]
 fn an_unusable_timeout_check_emits_no_health_check() {
     for timeouts in ["timeout check 5x", "timeout check 1s\n timeout check 2s"] {
@@ -7787,7 +7886,7 @@ fn an_edge_shaped_config_imports_whole() {
         ("map_end(edge-wild.map)]", true, true, MAP_HOST),
         (
             "option httpchk",
-            true,
+            false,
             true,
             "HAProxy's TLS check sends no SNI, anvil's sends SNI www.example.com",
         ),
@@ -7801,13 +7900,13 @@ fn an_edge_shaped_config_imports_whole() {
         ("timeout server 10s", true, true, TIMEOUT),
         (
             "option httpchk GET /status",
-            true,
+            false,
             true,
             "HAProxy probes with HTTP/1.0 or without Host here",
         ),
         (
             "server shop1",
-            true,
+            false,
             true,
             "anvil also marks a server down after 3 failed connects",
         ),
