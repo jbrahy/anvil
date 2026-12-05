@@ -804,11 +804,6 @@ impl Conditions<'_, '_> {
                  req.fhdr"
                     .to_string(),
             ),
-            "reg" if name == "cookie" => Err(
-                "an HTTP/2 client sends each cookie as its own field, which HAProxy joins \
-                 into one value and anvil tests apart"
-                    .to_string(),
-            ),
             "reg" => {
                 let mut out = Vec::new();
                 for v in acl.values {

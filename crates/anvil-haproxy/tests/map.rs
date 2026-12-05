@@ -4272,7 +4272,6 @@ fn header_regex_forms_anvil_cannot_hold_are_refused() {
         ("hdr_reg(x-a) ^a$", "use req.fhdr"),
         ("req.fhdr(x-a,1) -m reg ^a$", "occurrence"),
         ("req.fhdr(x-a,-1) -m reg ^a$", "occurrence"),
-        ("req.fhdr(cookie) -m reg ^a=b$", "HTTP/2"),
         ("req.fhdr(x-a) -m reg ^a\\b", "word boundary"),
         ("req.fhdr(x-a) -m reg -f list.lst", "list"),
     ] {
@@ -4336,4 +4335,48 @@ fn a_folded_path_matches_the_kelvin_sign_and_says_so() {
     let u = approximate(&run(&text), &text, "http-request deny");
     assert!(u.reason.contains("Kelvin sign"), "{}", u.reason);
     assert!(u.reason.contains("\\w"), "{}", u.reason);
+}
+
+// Review fixes for paths, regexes and replace-header, round 2.
+
+/// anvil joins an HTTP/2 client's cookie fields with "; " before rules run, as HAProxy
+/// does, so a cookie regex is translated like any other whole-value header regex.
+#[test]
+fn a_cookie_regex_is_translated_like_other_headers() {
+    let text = front(" http-request deny if { req.fhdr(cookie) -m reg ^a=b$ }");
+    let r = run(&text);
+    assert_eq!(
+        first_match(&r),
+        matcher(r#"{ header = { name = "cookie", regex = '(?-u)^a=b$' } }"#),
+        "{}",
+        r.toml
+    );
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains(BYTES_NOTE), "{}", u.reason);
+    let p = compiled(&r);
+    let at = |v: &'static str| {
+        denied(decide_with(
+            &p,
+            "GET",
+            "a.example.com",
+            "/",
+            "192.0.2.1",
+            &[("cookie", v)],
+        ))
+    };
+    assert!(at("a=b"));
+    assert!(!at("a=b; c=d"));
+}
+
+/// Inside a class PCRE reads `\b` as a backspace, not a word boundary.
+#[test]
+fn a_backspace_in_a_class_is_refused_as_one() {
+    let why = regex_refusal("path_reg", "^/a[\\b]");
+    assert!(
+        why.contains("a backspace in PCRE, which anvil refuses"),
+        "{why}"
+    );
+    let why = regex_refusal("path_reg", "^/a\\b");
+    assert!(why.contains("word boundary"), "{why}");
 }

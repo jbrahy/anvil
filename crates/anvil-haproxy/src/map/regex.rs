@@ -101,7 +101,7 @@ pub(crate) fn vet(pattern: &str) -> Result<Vetted, String> {
                 }
             },
             '\\' => {
-                escape(chars.next())?;
+                escape(chars.next(), false)?;
                 Last::Atom
             }
             '[' => {
@@ -173,8 +173,8 @@ fn repetition(chars: &mut Peekable<Chars>) -> Result<bool, String> {
     Ok(most.is_none_or(|m| m > 1))
 }
 
-/// The escape after a backslash, in a class or not.
-fn escape(c: Option<char>) -> Result<(), String> {
+/// The escape after a backslash, inside a class or not.
+fn escape(c: Option<char>, in_class: bool) -> Result<(), String> {
     let Some(c) = c else {
         return Err("the regex ends in a backslash".to_string());
     };
@@ -204,6 +204,14 @@ fn escape(c: Option<char>) -> Result<(), String> {
             "and only ^ and $ are translated",
         ),
         'Q' | 'E' => (format!("the quoting escape \\{c}"), MISSING),
+        'b' if in_class => (
+            "the escape \\b in a class".to_string(),
+            "a backspace in PCRE, which anvil refuses",
+        ),
+        'B' if in_class => (
+            "the escape \\B in a class".to_string(),
+            "which PCRE refuses",
+        ),
         'b' | 'B' => (
             format!("the word boundary \\{c}"),
             "Unicode in anvil and ASCII in PCRE",
@@ -238,7 +246,7 @@ fn class(chars: &mut Peekable<Chars>) -> Result<(), String> {
                 ));
             }
             Some(']') => return Ok(()),
-            Some('\\') => escape(chars.next())?,
+            Some('\\') => escape(chars.next(), true)?,
             Some(c @ ('&' | '-' | '~')) if chars.peek() == Some(&c) => {
                 return Err(holds(
                     format!("the class operator {c}{c}"),
