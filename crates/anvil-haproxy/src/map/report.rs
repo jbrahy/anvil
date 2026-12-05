@@ -392,6 +392,15 @@ fn redact(userlist: bool, directive: &str, args: &[String]) -> Vec<String> {
         }
         before = std::mem::replace(&mut previous, w);
     }
+    // A CR or LF in a word starts headers HAProxy sends as written (the old
+    // `option httpchk <method> <uri> <version>\r\n<header>` form): whatever follows is
+    // not shown, whatever the header names.
+    for word in &mut out {
+        if let Some(at) = word.find(['\r', '\n']) {
+            word.truncate(at);
+            word.push_str(REDACTED);
+        }
+    }
     out
 }
 

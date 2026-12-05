@@ -2361,6 +2361,8 @@ fn reports_never_echo_credentials() {
         "http-check send hdr Authorization {S}",
         "http-check send hdr x-auth {S} foo",
         "option httpchk GET / \"HTTP/1.1\\r\\nAuthorization:\\ {S}\"",
+        "option httpchk GET /h HTTP/1.1\\r\\nX-Check:\\ {S}",
+        "option httpchk GET /h HTTP/1.0\\nX-Check:\\ {S}",
         "acl a req.hdr(authorization) -m str {S}",
         "acl a req.fhdr(x-api-key) {S}",
         "acl a hdr_sub(cookie) {S}",
@@ -2399,6 +2401,22 @@ fn reports_never_echo_credentials() {
     let r = run(&text);
     assert!(!r.report_text().contains(SECRET), "{}", r.report_text());
     assert!(r.report_text().contains("<redacted>"));
+}
+
+/// Regression: the old way of adding check headers, after a CR or LF in the version,
+/// showed their values whatever their names.
+#[test]
+fn headers_in_the_httpchk_version_are_redacted() {
+    let text = backend(
+        " option httpchk GET /h HTTP/1.1\\r\\nX-Check:\\ s3cr3tvalue\n \
+         server a 192.0.2.10:80 check",
+    );
+    let r = run(&text);
+    let u = reported(&r, &text, "option httpchk");
+    assert!(!format!("{:?}", u.args).contains("s3cr3tvalue"));
+    let shown = format!("{}{}", r.report_text(), r.note_lines().concat());
+    assert!(!shown.contains("s3cr3tvalue"), "{shown}");
+    assert!(shown.contains("HTTP/1.1<redacted>"), "{shown}");
 }
 
 /// Regression: a regex anvil refuses was quoted in the reason, so one compared with a
