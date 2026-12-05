@@ -2401,6 +2401,66 @@ fn reports_never_echo_credentials() {
     assert!(r.report_text().contains("<redacted>"));
 }
 
+/// Regression: a regex anvil refuses was quoted in the reason, so one compared with a
+/// credential header printed the credential.
+#[test]
+fn refused_regexes_are_never_quoted() {
+    const SECRET: &str = "s3cr3tvalue";
+    // The line itself is shown, redacted where it compares a credential; the reason
+    // never quotes the pattern.
+    for (line, credential) in [
+        (
+            "acl tok req.fhdr(authorization) -m reg ^Bearer\\ {S}(x{1000}){1000}$\n \
+             http-request deny if tok",
+            true,
+        ),
+        (
+            "http-request deny if { req.fhdr(x-api-key) -m reg ^{S}(y{1000}){1000}$ }",
+            true,
+        ),
+        (
+            "http-response replace-header Set-Cookie ^{S}(z{1000}){1000}$ x",
+            true,
+        ),
+        (
+            "http-request deny if { req.fhdr(x-plain) -m reg ^{S}(y{1000}){1000}$ }",
+            false,
+        ),
+        (
+            "http-request deny if { hdr(host) -m reg ^{S}(y{1000}){1000}$ }",
+            false,
+        ),
+        (
+            "http-request deny if { path_reg ^/{S}(y{1000}){1000}$ }",
+            false,
+        ),
+    ] {
+        let text = front(&format!(" {}", line.replace("{S}", SECRET)));
+        let r = run(&text);
+        assert!(!r.unsupported.is_empty(), "{line}");
+        for u in &r.unsupported {
+            assert!(!u.reason.contains(SECRET), "{line}: {}", u.reason);
+        }
+        if credential {
+            let shown = format!(
+                "{:?}{:?}{}{}",
+                r.unsupported,
+                r.notes,
+                r.report_text(),
+                r.note_lines().concat()
+            );
+            assert!(!shown.contains(SECRET), "{line}: {shown}");
+        }
+        assert!(
+            r.unsupported.iter().any(|u| u
+                .reason
+                .contains("the regex compiles larger than anvil allows")),
+            "{line}: {:#?}",
+            r.unsupported
+        );
+    }
+}
+
 /// Regression: text from the config reaches a terminal as control characters.
 #[test]
 fn report_text_escapes_control_characters() {

@@ -780,6 +780,46 @@ fn header_regex_keeps_compile_limits() {
     assert!(bad[0].message.contains("bad regex"), "{}", bad[0].message);
 }
 
+/// Regression: a refused regex compared against a credential header is quoted back in
+/// the error, which reaches logs and terminals. No error names the pattern.
+#[test]
+fn regex_errors_never_quote_the_pattern() {
+    let d = Data::default();
+    for (src, kind) in [
+        (
+            r#"header = { name = "Authorization", regex = "^Bearer s3cr3tvalue(x{1000}){1000}$" }"#,
+            "compiles",
+        ),
+        (
+            r#"header = { name = "Authorization", regex = "^Bearer s3cr3tvalue(" }"#,
+            "unclosed group",
+        ),
+        (
+            r#"path = { regex = "^/s3cr3tvalue(x{1000}){1000}$" }"#,
+            "compiles",
+        ),
+        (
+            r#"path = { regex = "^/s3cr3tvalue[" }"#,
+            "unclosed character class",
+        ),
+    ] {
+        let errs = compile(src, &d).unwrap_err();
+        let m = &errs[0].message;
+        assert!(!m.contains("s3cr3tvalue"), "{src}: {m}");
+        assert!(m.contains("bad regex"), "{src}: {m}");
+        assert!(m.contains(kind), "{src}: {m}");
+    }
+    for e in [
+        anvil_policy::check_header_regex("^Bearer s3cr3tvalue(x{1000}){1000}$").unwrap_err(),
+        anvil_policy::check_path_regex("^s3cr3tvalue(").unwrap_err(),
+        anvil_policy::check_replace_header("^s3cr3tvalue(", "").unwrap_err(),
+        anvil_policy::check_replace_header("^(a)$", "s3cr3tvalue=${2}").unwrap_err(),
+        anvil_policy::check_replace_header("^(a)$", "s3cr3tvalue=\\1").unwrap_err(),
+    ] {
+        assert!(!e.contains("s3cr3tvalue"), "{e}");
+    }
+}
+
 #[test]
 fn header_empty_needle_matches_any_value() {
     let d = Data::default();

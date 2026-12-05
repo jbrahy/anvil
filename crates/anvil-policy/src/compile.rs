@@ -1399,7 +1399,7 @@ fn replacement_errors(regex: &Regex, replace: &str) -> Vec<String> {
         };
         if !exists {
             errors.push(format!(
-                "replacement {replace:?} refers to capture group {name:?}, which the regex does not have"
+                "the replacement refers to capture group {name:?}, which the regex does not have"
             ));
         }
     };
@@ -1439,7 +1439,7 @@ fn replacement_errors(regex: &Regex, replace: &str) -> Vec<String> {
     }
     for n in backrefs {
         errors.push(format!(
-            "replacement {replace:?} uses a backslash backreference; use \"${{{n}}}\" instead of \"\\{n}\""
+            "the replacement uses a backslash backreference; use \"${{{n}}}\" instead of \"\\{n}\""
         ));
     }
     errors

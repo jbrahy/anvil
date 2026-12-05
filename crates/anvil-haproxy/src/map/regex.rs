@@ -305,6 +305,23 @@ fn group(chars: &mut Peekable<Chars>) -> Result<bool, String> {
     }
 }
 
+/// anvil-policy's refusal of a regex, in the converter's words. The pattern is never
+/// part of it: one compared with a credential header can hold the credential, and the
+/// reason is printed and written to unsupported.txt.
+fn refused(result: Result<(), String>) -> Result<(), String> {
+    result.map_err(|e| {
+        if e.contains("compiles larger") {
+            "the regex compiles larger than anvil allows".to_string()
+        } else if let Some(kind) = e.strip_prefix("bad regex: ") {
+            format!("anvil's regex engine refuses the regex: {kind}")
+        } else {
+            // The length limit, or the replacement's group references: anvil-policy
+            // quotes neither pattern nor replacement.
+            e
+        }
+    })
+}
+
 /// `pattern` with `(?i)` before it when `fold`.
 fn folded(pattern: &str, fold: bool) -> String {
     if fold {
@@ -318,7 +335,7 @@ fn folded(pattern: &str, fold: bool) -> String {
 pub(crate) fn header(pattern: &str, fold: bool) -> Result<String, String> {
     vet(pattern)?;
     let out = folded(pattern, fold);
-    anvil_policy::check_header_regex(&out)?;
+    refused(anvil_policy::check_header_regex(&out))?;
     Ok(out)
 }
 
@@ -329,7 +346,7 @@ pub(crate) fn header_bytes(pattern: &str, fold: bool) -> Result<String, String> 
     vet(pattern)?;
     let flags = if fold { "(?i-u)" } else { "(?-u)" };
     let out = format!("{flags}{pattern}");
-    anvil_policy::check_header_regex(&out)?;
+    refused(anvil_policy::check_header_regex(&out))?;
     Ok(out)
 }
 
@@ -343,7 +360,7 @@ pub(crate) fn path(pattern: &str, fold: bool) -> Result<String, String> {
         ));
     }
     let out = folded(pattern, fold);
-    anvil_policy::check_path_regex(&out)?;
+    refused(anvil_policy::check_path_regex(&out))?;
     Ok(out)
 }
 
@@ -360,7 +377,7 @@ pub(crate) fn path_folded(value: &str, prefix: bool) -> Result<String, String> {
     if !prefix {
         out.push('$');
     }
-    anvil_policy::check_path_regex(&out)?;
+    refused(anvil_policy::check_path_regex(&out))?;
     Ok(out)
 }
 
@@ -377,10 +394,10 @@ pub(crate) fn path_folded(value: &str, prefix: bool) -> Result<String, String> {
 pub(crate) fn replace_header(pattern: &str, replacement: &str) -> Result<(String, String), String> {
     let vetted = vet(pattern)?;
     // Alone first: an unbalanced pattern could close the group around it.
-    anvil_policy::check_replace_header(pattern, "")?;
+    refused(anvil_policy::check_replace_header(pattern, ""))?;
     let replace = replacement_of(replacement, &vetted)?;
     let regex = format!("^.*?(?:{pattern}).*$");
-    anvil_policy::check_replace_header(&regex, &replace)?;
+    refused(anvil_policy::check_replace_header(&regex, &replace))?;
     Ok((regex, replace))
 }
 
