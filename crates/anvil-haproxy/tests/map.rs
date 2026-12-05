@@ -5130,6 +5130,63 @@ fn option_forwardfor_after_set_src_sends_the_address_it_leaves() {
     assert!(approximate(&r, &text, "option forwardfor").is_security());
 }
 
+/// A rule that reads the client address after a translated set-src points back to it,
+/// as a `%[src]` header does: the address is the one the set-src leaves. The lines stay
+/// exact; the difference is the set-src line's own entry.
+#[test]
+fn src_readers_after_a_set_src_point_back_to_it() {
+    let set_src = " acl lb src 192.0.2.0/24\n http-request set-src hdr(X-Client-IP) if lb";
+    let text = format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+         stick-table type ip size 100 expire 1m store http_req_rate(10s)\n\
+         {set_src}\n \
+         http-request track-sc0 src\n \
+         http-request deny if {{ sc0_http_req_rate gt 50 }}\n \
+         acl blocked src 198.51.100.0/24\n \
+         http-request deny if blocked\n \
+         http-request deny if {{ src 203.0.113.7 }}\n \
+         use_backend other if {{ src 198.51.100.77 }}\n \
+         default_backend app\n\
+         backend app\n http-request deny if {{ src 203.0.113.8 }}\n server a 127.0.0.1:19001\n\
+         backend other\n server b 127.0.0.1:19002\n"
+    );
+    let r = run(&text);
+    let src_line = line_of(&text, "set-src");
+    let pointer = format!("set-src on line {src_line}");
+    for needle in [
+        "track-sc0 src",
+        "sc0_http_req_rate gt 50",
+        "deny if blocked",
+        "src 203.0.113.7",
+        "use_backend other",
+        "src 203.0.113.8",
+    ] {
+        let line = line_of(&text, needle);
+        assert!(
+            r.translated.contains(&line),
+            "{needle}: {:#?}",
+            r.unsupported
+        );
+        // The rate check keeps its own approximation of anvil's counting.
+        let rate = "anvil's rate window";
+        assert!(
+            at(&r, line)
+                .iter()
+                .all(|u| !u.is_security() || u.reason.contains(rate)),
+            "{needle}: {:#?}",
+            at(&r, line)
+        );
+        assert!(noted_at(&r, line, &pointer), "{needle}: {:?}", r.notes);
+    }
+    // Before the set-src, a rule sees the proxy's address; it has no such pointer.
+    let text = front(&format!(
+        " http-request deny if {{ src 203.0.113.7 }}\n{set_src}"
+    ));
+    let r = run(&text);
+    let line = line_of(&text, "src 203.0.113.7");
+    assert!(!r.notes.iter().any(|n| n.line == line), "{:?}", r.notes);
+}
+
 /// What HAProxy does with the arguments is not what anvil does.
 #[test]
 fn option_forwardfor_variants_stay_refused() {

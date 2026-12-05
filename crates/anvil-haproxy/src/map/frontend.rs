@@ -3,7 +3,7 @@
 use super::cond::{Approximation, Condition, Conditions, State, acls, combine, host_fetch, named};
 use super::files::{CopiedKind, MapLine, map_lines, plain_host, unique};
 use super::forwardfor::{Pending, Side};
-use super::rules::{Chain, Kind, ResponseOp, RuleList, respond_503};
+use super::rules::{Chain, Kind, ResponseOp, RuleList, reads_src, respond_503};
 use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
 use super::{Mapper, Proxy};
@@ -288,7 +288,12 @@ impl<'a> Mapper<'a> {
                 })
             };
             match outcome {
-                Ok(()) => self.used(line, &condition),
+                Ok(()) => {
+                    self.used(line, &condition);
+                    if reads_src(line, &acls) {
+                        self.src_readers.push((**line, front.chain.real_ip, false));
+                    }
+                }
                 Err(why) => self.unavailable_switch(line, &why, &condition, &mut front.rules),
             }
         }

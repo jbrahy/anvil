@@ -275,7 +275,7 @@ fn src_word(word: &str) -> bool {
 }
 
 /// Whether the line, or an ACL its condition names, reads the client address.
-fn reads_src(line: &Line, acls: &std::collections::BTreeMap<&str, Vec<Line>>) -> bool {
+pub(crate) fn reads_src(line: &Line, acls: &std::collections::BTreeMap<&str, Vec<Line>>) -> bool {
     line.args().iter().any(|w| {
         src_word(w)
             || acls
@@ -502,8 +502,9 @@ impl<'a> Mapper<'a> {
                                 self.chain.xff = true;
                                 self.xff_line.get_or_insert(*line);
                             }
-                            if action.reads_src {
-                                self.src_readers.push((*line, self.chain.real_ip));
+                            if action.reads_src || reads_src(line, &acls) {
+                                let header = action.reads_src;
+                                self.src_readers.push((*line, self.chain.real_ip, header));
                             }
                             if let Some(lua) = action.service {
                                 self.services_used.insert(line.d.line, lua);

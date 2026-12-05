@@ -221,9 +221,9 @@ pub(crate) struct Mapper<'a> {
     pub trusted: Table,
     /// The lines of the translated `set-src` rules.
     pub real_ip_lines: BTreeSet<usize>,
-    /// Emitted rules setting a header to `%[src]`, with the translated set-src before
-    /// them.
-    pub src_readers: Vec<(Line<'a>, Option<usize>)>,
+    /// Emitted rules reading the client address, with the translated set-src before
+    /// them and whether they set a header to `%[src]`.
+    pub src_readers: Vec<(Line<'a>, Option<usize>, bool)>,
     /// Lists merged into a trusted proxy's: written only if something else names them.
     pub merged_from: BTreeSet<String>,
 }
@@ -554,11 +554,13 @@ impl<'a> Mapper<'a> {
     }
 
     /// Mark each header set to `%[src]` when something that is not a translated
-    /// `http-request set-src` may change the address HAProxy has there.
+    /// `http-request set-src` may change the address HAProxy has there, and point every
+    /// other reader of the address after a translated set-src back to it. A condition
+    /// or track reading an address something untranslated changed is refused already.
     fn src_readers_read(&mut self) {
         let changes = self.src_changed();
-        for (line, real_ip) in std::mem::take(&mut self.src_readers) {
-            if changes {
+        for (line, real_ip, header) in std::mem::take(&mut self.src_readers) {
+            if header && changes {
                 self.report.approximate(&line, true, rules::XFF_SET_SRC);
             } else if let Some(at) = real_ip {
                 self.report.note(line.d.line, rules::after_real_ip(at));
