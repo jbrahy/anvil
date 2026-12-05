@@ -6852,7 +6852,8 @@ fn server_tls_options_anvil_lacks_refuse_the_server() {
     for (option, why) in [
         ("check-ssl", "check-ssl"),
         ("ssl", "verify"),
-        ("ssl verify none", "SNI"),
+        // Translatable alone (see below), but not the TLS of server good.
+        ("ssl verify none", "TLS settings differ"),
         ("ssl verify required", "ca-file"),
         (
             "ssl verify required ca-file ca.pem sni str(a.example.com)",
@@ -6884,6 +6885,52 @@ fn server_tls_options_anvil_lacks_refuse_the_server() {
         assert!(u.reason.contains(why), "{option}: {}", u.reason);
         compiled(&r);
     }
+}
+
+const NO_SNI: &str = "HAProxy sends no SNI; anvil sends the request Host as SNI, so an \
+                      upstream that picks a certificate or vhost by SNI may answer differently";
+
+/// `ssl verify none` without `sni`: HAProxy sends no SNI, anvil the request Host.
+#[test]
+fn verify_none_without_sni_sends_the_host() {
+    let text = backend(" server s 192.0.2.1:443 ssl verify none");
+    let r = run(&text);
+    let v = out(&r);
+    let tls = &v["upstreams"]["app"]["tls"];
+    assert_eq!(tls["verify"].as_bool(), Some(false), "{}", r.toml);
+    assert_eq!(tls["sni"].as_str(), Some("host"), "{}", r.toml);
+    let entries = at(&r, line_of(&text, "server s"));
+    let sni = entries
+        .iter()
+        .find(|u| u.reason.contains(NO_SNI))
+        .unwrap_or_else(|| panic!("{entries:#?}"));
+    assert!(sni.is_security(), "{}", sni.reason);
+    assert!(
+        sni.reason.starts_with("SECURITY: APPROXIMATE: "),
+        "{}",
+        sni.reason
+    );
+    assert!(entries.iter().any(|u| u.reason.contains(NOT_VERIFIED)));
+    compiled(&r);
+    // A check of such a server says what SNI anvil's check sends.
+    let text = backend(
+        " option httpchk\n http-check send meth GET uri /h ver HTTP/1.1 hdr Host \
+         www.example.com\n server s 192.0.2.1:443 ssl verify none check",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(v["upstreams"]["app"]["tls"]["sni"].as_str(), Some("host"));
+    assert!(v["upstreams"]["app"].get("health").is_some(), "{}", r.toml);
+    let check = approximate(&r, &text, "option httpchk");
+    assert!(
+        check
+            .reason
+            .contains("HAProxy's TLS check sends no SNI, anvil's sends SNI www.example.com"),
+        "{}",
+        check.reason
+    );
+    assert!(!check.is_security(), "{}", check.reason);
+    compiled(&r);
 }
 
 /// anvil has one TLS setting per upstream.

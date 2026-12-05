@@ -306,7 +306,17 @@ impl<'a> Mapper<'a> {
         if let Some(ca) = &tls.ca_file {
             out.insert("ca_file".to_string(), string(ca));
         }
-        let absent = if sni == "host" {
+        let absent = if !tls.verify {
+            let sent = if sni == "host" {
+                "the request Host".to_string()
+            } else {
+                sni.to_string()
+            };
+            format!(
+                "HAProxy sends no SNI; anvil sends {sent} as SNI, so an upstream that picks \
+                 a certificate or vhost by SNI may answer differently"
+            )
+        } else if sni == "host" {
             "HAProxy sends no SNI and checks only the certificate chain; anvil sends the \
              request Host as SNI and checks the certificate against it too"
                 .to_string()
@@ -336,7 +346,8 @@ impl<'a> Mapper<'a> {
                          Host without it"
                     },
                 ),
-                Sni::Absent => self.report.approximate(&s.line, false, &absent),
+                // Unverified, the name only picks the certificate or vhost.
+                Sni::Absent => self.report.approximate(&s.line, !tls.verify, &absent),
                 Sni::Host { .. } | Sni::Fixed(_) => {}
             }
         }
@@ -1088,13 +1099,6 @@ fn server_tls(w: &TlsWords) -> Result<Option<ServerTls>, String> {
              str(<DNS name>)",
         )?,
     };
-    if !verify && sni == Sni::Absent {
-        return Err(
-            "verify none without sni sends no SNI, and anvil always sends one (the \
-                    request Host or a fixed name)"
-                .into(),
-        );
-    }
     let check_sni = match w.check_sni {
         None => None,
         Some(name) => Some(dns_name(name).ok_or("check-sni is not a DNS name")?),
