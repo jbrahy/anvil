@@ -914,8 +914,8 @@ entry names it. Each translated regex assumes HAProxy was built with PCRE or PCR
   address, anvil only what the rule leaves. A `set-src`, `accept-proxy` or similar that is not
   translated makes it a SECURITY approximation, since HAProxy may then append another address.
 - When some backends are reached with neither a `%[src]` rule nor `option forwardfor`, one
-  note says so: HAProxy passes the client's own `X-Forwarded-For` through to those, and anvil
-  sends the client address instead.
+  note names them: HAProxy passes the client's own `X-Forwarded-For` through to those, and anvil
+  sends the client address (after `set_real_ip`) instead.
 - `set-src hdr(<name>) if <acl>` (or `req.hdr`) becomes a `[trusted_proxies]` entry named after
   the ACL, and `set_real_ip` at the rule's place:
 
@@ -939,8 +939,11 @@ entry names it. Each translated regex assumes HAProxy was built with PCRE or PCR
   address, where HAProxy takes the last of a repeated header or comma-separated list, and
   HAProxy 2.4 and earlier keep the address for the rest of the connection. A `set-src` after a
   rule that reads the client address gets a note, since those rules see the proxy's address, as
-  in HAProxy. Peers in the list are exempt from anvil's per-address limits, which is one note for
-  the config.
+  in HAProxy. A rule after it that reads the client address (a `src` condition, including one
+  on `use_backend`, `track-sc* src` or a rate check) gets a note pointing back to the `set-src`
+  line, whose entry gives how the address can differ; the rule is not marked SECURITY for it.
+  Peers in the list are exempt from anvil's per-address limits, which is one note for the
+  config.
 - `capture req.hdr(host) len <n>` is a note: anvil logs the Host in every access-log line.
 - `use-service lua.<name>`, with `--service` (see [Lua services](#lua-services---service)).
 
@@ -970,17 +973,27 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
 **Backends.**
 
 - `server <host>:<port>` with `check`, `inter`, `rise` and `fall`; `balance roundrobin`.
-- TLS toward a server: `ssl verify none` with `sni req.hdr(host)` (optionally `,field(1,:)`) or
-  `sni str(<name>)`, or `ssl verify required` with `ca-file` (an absolute path, or
+- `maxconn <n>` on every server of a backend: the upstream's `max_connections` and
+  `max_requests_per_client` are both the sum (so no client is held to a share), at most anvil's
+  100000, which a larger sum is clamped to with a note. It is an approximation: HAProxy limits
+  each server and queues requests past the limit, where anvil's limit is upstream-wide, answers
+  502 at once, and counts live connections including idle pooled ones. `maxconn 0` is HAProxy's
+  unlimited and writes nothing. A server with `maxconn` in a backend where the first server has
+  none, or the other way round, is left out with a reason.
+- TLS toward a server: `ssl verify none` with `sni req.hdr(host)` (optionally `,field(1,:)`),
+  `sni str(<name>)` or no `sni`, or `ssl verify required` with `ca-file` (an absolute path, or
   `@system-ca`) and optionally `sni`; `check-ssl` (with `ssl` only) and `check-sni`.
 
   ```text
   server app1 192.0.2.21:443 ssl verify none sni req.hdr(host)
   ```
 
-  becomes `tls = { verify = false, sni = "host" }` on the upstream. `verify none` and `ca-file`
-  are SECURITY approximations. `ssl` without `verify` is refused (its default comes from the
-  global `ssl-server-verify`), and so is any other server option: the server is left out.
+  becomes `tls = { verify = false, sni = "host" }` on the upstream, and so does
+  `ssl verify none` without `sni`. `verify none`, `verify none` without `sni` (HAProxy sends no
+  SNI, anvil the request Host, so an upstream that picks a certificate or vhost by SNI may answer
+  differently) and `ca-file` are SECURITY approximations. `ssl` without `verify` is refused
+  (its default comes from the global `ssl-server-verify`), and so is any other server option:
+  the server is left out.
 - `timeout server` becomes the upstream's `timeout`, and `timeout connect` its
   `connect_timeout`, from the backend or its `defaults`.
 - Health checks: `option httpchk` (bare, with a `<uri>`, or `<method> <uri> [<version>]`),
@@ -989,6 +1002,9 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
   becomes the status codes from 100 to 599 the regex matches. `check` without
   `option httpchk` becomes a TCP check (`kind = "tcp"`). The check timeout is just under
   `inter`, or with `timeout check` the least of that, `timeout check` and `timeout connect`.
+  Health check entries never carry `SECURITY:`, whether the check is translated with a
+  difference or refused so that no check is emitted: a check only decides which servers take
+  traffic, which is availability.
 
 Nothing at or after a line continued with a trailing backslash is translated, and neither is
 anything inside `.if` blocks, after an `.include` in the same section, or holding an environment
@@ -1022,9 +1038,10 @@ Each of these is an entry, with the reason:
   and signature schemes, and takes `verify` from each server line.
 - `timeout client` and the other client-side timeouts: anvil's are global
   (`[global.limits]`).
-- Server options other than those above, `ssl` without `verify`, `verify none` without `sni`
-  (anvil always sends one), `verify required` without `ca-file`, a relative `ca-file`, and
-  `check-ssl` without `ssl`.
+- Server options other than those above, `ssl` without `verify`, `verify required` without
+  `ca-file`, a relative `ca-file`, and `check-ssl` without `ssl`. A server whose TLS settings or
+  `maxconn` presence differ from the first server's is left out too: an anvil upstream has one
+  of each for all its servers. Any `default-server` line leaves out every server of its section.
 - A regex the two engines read otherwise (see above), `hdr(<name>)` with a regex, a header
   substring without `-i`, and a Host regex behind converters.
 
@@ -1079,13 +1096,14 @@ refuse less or route differently; the entry gives the full difference.
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
 | a `429` after a rate match | anvil adds `Retry-After` |
 | `tarpit` | at most `max_tarpit` (1024) requests are held |
-| health checks | the timeout covers the whole check; anvil sends its own `User-Agent` and `Connection`, and HTTP/1.1 with a Host where HAProxy may not; a TLS check sends SNI; failed connects also mark a server down |
+| health checks (never `SECURITY:`) | the timeout covers the whole check; anvil sends its own `User-Agent` and `Connection`, and HTTP/1.1 with a Host where HAProxy may not; a TLS check sends SNI; failed connects also mark a server down |
 | `http-check expect rstatus` | the codes are those the regex matches as PCRE reads it; a regex also matching codes outside 100 to 599 fails anvil's check where HAProxy's passes |
 | `timeout server` | anvil bounds sending the request and waiting for the response head as one span, then each pause between body chunks, so it can cut a slow but steady exchange |
-| `ssl verify none` | the certificate is not verified, as in HAProxy |
+| `ssl verify none` | the certificate is not verified, as in HAProxy; without `sni`, anvil sends the request Host as SNI where HAProxy sends none |
 | `ca-file` | anvil trusts the system roots as well |
 | hostname servers, other `balance` | resolved per connection; round-robin |
-| `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
+| global `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
+| server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers 502 at once where HAProxy queues; idle pooled connections count |
 | `lua-load` no rule calls | the script is not run |
 | `tune.ssl.cachesize 0`, `tune.ssl.lifetime` | anvil caches the last 256 TLS sessions and resumes them with no time limit |
 | `tune.ssl.ocsp-update.*` | anvil staples no OCSP responses |
