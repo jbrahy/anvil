@@ -29,12 +29,19 @@ const NOT_VERIFIED: &str = "upstream certificate not verified, as in HAProxy";
 const CA_FILE: &str = "anvil trusts the system roots as well as ca-file; HAProxy trusts ca-file \
                        alone";
 
-const TIMEOUT_SERVER: &str = "anvil bounds the wait for the response headers; HAProxy bounds \
-                              each pause while the response streams";
+/// anvil-proxy bounds `client.request` (the request sent, the response head awaited) by
+/// the timeout, then each wait for a response body frame by it again.
+const TIMEOUT_SERVER: &str = "anvil bounds sending the request and waiting for the response \
+                              headers as one span, then each pause between response body \
+                              chunks; HAProxy bounds each pause of inactivity throughout, so \
+                              anvil can cut a slow but steady exchange HAProxy lets run";
 
 const RSTATUS_WIDE: &str = "the regex also matches status codes outside 100 to 599, which \
                             expect_status cannot list: a server answering one passes HAProxy's \
                             check and fails anvil's";
+
+const RSTATUS_PCRE: &str = "the status codes are those the regex matches as PCRE reads it, \
+                            so this assumes HAProxy built with PCRE or PCRE2";
 
 /// The check options besides httpchk. With one, HAProxy's check is no plain TCP check.
 const OTHER_CHECKS: [&str; 9] = [
@@ -198,7 +205,8 @@ impl<'a> Mapper<'a> {
             // Every mapped server has the first one's TLS settings.
             let tls = mapped[0].tls.clone();
             let mut sni = tls.as_ref().map(ServerTls::anvil_sni);
-            if let Some((health, check_sni)) = self.health(lines, &mapped, tls.as_ref()) {
+            let connect = self.timeouts(lines, &mut upstream);
+            if let Some((health, check_sni)) = self.health(lines, &mapped, tls.as_ref(), connect) {
                 upstream.insert("health".to_string(), Value::Table(health));
                 sni = check_sni.or(sni);
             }
@@ -206,7 +214,6 @@ impl<'a> Mapper<'a> {
                 let tls = self.tls(&mapped, tls, sni);
                 upstream.insert("tls".to_string(), Value::Table(tls));
             }
-            self.timeouts(lines, &mut upstream);
             site.upstream = Some(upstream);
         }
         let reached = self.reach.get(proxy.name).cloned();
@@ -306,9 +313,15 @@ impl<'a> Mapper<'a> {
             match tls.sni {
                 Sni::Host { port_kept: true } => self.report.approximate(
                     &s.line,
-                    false,
-                    "HAProxy sends the Host's port, if any, in the SNI; anvil sends the Host \
-                     without it",
+                    tls.verify,
+                    if tls.verify {
+                        "HAProxy sends the Host's port, if any, in the SNI and verifies the \
+                         certificate against host:port, which fails; anvil sends the Host \
+                         without it and connects"
+                    } else {
+                        "HAProxy sends the Host's port, if any, in the SNI; anvil sends the \
+                         Host without it"
+                    },
                 ),
                 Sni::Absent => self.report.approximate(&s.line, false, &absent),
                 Sni::Host { .. } | Sni::Fixed(_) => {}
@@ -317,8 +330,11 @@ impl<'a> Mapper<'a> {
         out
     }
 
-    /// `timeout server` and `timeout connect` of the proxy, inherited or its own.
-    fn timeouts(&mut self, lines: &[Line<'a>], upstream: &mut Table) {
+    /// `timeout server` and `timeout connect` of the proxy, inherited or its own. Returns
+    /// the connect timeout in milliseconds as HAProxy reads it, `Err` when it is set but
+    /// not usable.
+    fn timeouts(&mut self, lines: &[Line<'a>], upstream: &mut Table) -> Connect {
+        let mut connect = Ok(None);
         for (kind, key, most, bound) in [
             ("server", "timeout", 3_600_000, "1h"),
             ("connect", "connect_timeout", 86_400_000, "24h"),
@@ -329,10 +345,19 @@ impl<'a> Mapper<'a> {
                 |l| l.name() == "timeout" && l.arg(0) == kind,
                 &mut self.report,
             );
-            let Setting::One(line) = found else {
-                continue;
+            let line = match found {
+                Setting::One(line) => line,
+                Setting::Bad if kind == "connect" => {
+                    connect = Err(());
+                    continue;
+                }
+                _ => continue,
             };
-            let ms = millis(line.arg(1)).filter(|ms| *ms <= most && line.args().len() == 2);
+            let read = millis(line.arg(1)).filter(|_| line.args().len() == 2);
+            if kind == "connect" {
+                connect = read.map(Some).ok_or(());
+            }
+            let ms = read.filter(|ms| *ms <= most);
             let Some(ms) = ms else {
                 self.report.reject(
                     &line,
@@ -346,9 +371,10 @@ impl<'a> Mapper<'a> {
             upstream.insert(key.to_string(), exact_duration(ms));
             self.report.done(&line);
             if kind == "server" {
-                self.report.approximate(&line, false, TIMEOUT_SERVER);
+                self.report.approximate(&line, true, TIMEOUT_SERVER);
             }
         }
+        connect
     }
 
     fn balance(&mut self, lines: &[Line<'a>]) {
@@ -378,7 +404,14 @@ impl<'a> Mapper<'a> {
         lines: &[Line<'a>],
         servers: &[Server<'a>],
         tls: Option<&ServerTls>,
+        connect: Connect,
     ) -> Option<(Table, Option<String>)> {
+        let timeout_check = setting(
+            lines,
+            "check",
+            |l| l.name() == "timeout" && l.arg(0) == "check",
+            &mut self.report,
+        );
         let httpchk = setting(
             lines,
             "httpchk",
@@ -394,26 +427,108 @@ impl<'a> Mapper<'a> {
             .iter()
             .any(|l| l.name() == "option" && OTHER_CHECKS.contains(&l.arg(0)));
         let checked: Vec<&Server> = servers.iter().filter(|s| s.check).collect();
-        let Some(first) = checked.first() else {
+        if checked.is_empty() {
             // Nothing is checked in HAProxy either.
-            let unused = match &httpchk {
-                Setting::One(l) => Some(*l),
-                _ => None,
-            };
+            let unused = [&httpchk, &timeout_check]
+                .into_iter()
+                .filter_map(|s| match s {
+                    Setting::One(l) => Some(*l),
+                    _ => None,
+                });
+            let unused: Vec<Line> = unused.collect();
             for l in unused.iter().chain(&checks).filter(|l| l.bad.is_none()) {
                 self.report.done(l);
                 self.report
                     .note(l.d.line, "no server has `check`, so no health check runs");
             }
             return None;
+        }
+        // With `timeout check`, HAProxy bounds a check's connect by `timeout connect` (and
+        // inter) and the rest by `timeout check`.
+        let limit = match timeout_check {
+            Setting::Absent => Ok(None),
+            Setting::Bad => Err("timeout check is not usable"),
+            Setting::One(l) => match millis(l.arg(1)).filter(|_| l.args().len() == 2) {
+                None => {
+                    self.report.reject(
+                        &l,
+                        "timeout check is not a whole number of milliseconds of at least 1ms, \
+                         so no health check is emitted",
+                    );
+                    Err("timeout check is not usable")
+                }
+                Some(check) => match connect {
+                    Ok(connect) => Ok(Some((l, Limit { check, connect }))),
+                    Err(()) => {
+                        self.report.reject(
+                            &l,
+                            "timeout connect, which bounds the check's connect with it, is not \
+                             usable, so no health check is emitted",
+                        );
+                        Err("timeout connect, which bounds the check's connect, is not usable")
+                    }
+                },
+            },
         };
+        let limit = match limit {
+            Ok(limit) => limit,
+            Err(why) => {
+                let option = match httpchk {
+                    Setting::One(l) => Some(l),
+                    _ => None,
+                };
+                if option.is_none() && checks.is_empty() {
+                    for s in &checked {
+                        self.report.reject(
+                            &s.line,
+                            format!(
+                                "no health check is emitted: {why}; the server is not \
+                                 actively checked"
+                            ),
+                        );
+                    }
+                }
+                for l in option.iter().chain(&checks) {
+                    self.report
+                        .reject(l, format!("no health check is emitted: {why}"));
+                }
+                return None;
+            }
+        };
+        let bound = limit.as_ref().map(|(_, b)| *b);
+        let out = self.checked_health(httpchk, &checks, other, servers, &checked, tls, bound);
+        if let Some((l, _)) = limit {
+            if out.is_some() {
+                self.report.done(&l);
+            } else {
+                self.report
+                    .reject(&l, "no health check is emitted, so it bounds none");
+            }
+        }
+        out
+    }
+
+    /// `health` once the servers are known to be checked and the bound of a check is
+    /// read.
+    #[allow(clippy::too_many_arguments)]
+    fn checked_health(
+        &mut self,
+        httpchk: Setting<'a>,
+        checks: &[Line<'a>],
+        other: bool,
+        servers: &[Server<'a>],
+        checked: &[&Server<'a>],
+        tls: Option<&ServerTls>,
+        limit: Option<Limit>,
+    ) -> Option<(Table, Option<String>)> {
+        let first = checked[0];
         let option = match httpchk {
             Setting::One(l) => l,
             Setting::Absent if !other && checks.is_empty() => {
-                return self.tcp_health(servers, &checked, tls);
+                return self.tcp_health(servers, checked, tls, limit);
             }
             Setting::Absent => {
-                for s in &checked {
+                for s in checked {
                     self.report.reject(
                         &s.line,
                         "the check is not one anvil runs: an option other than httpchk sets \
@@ -424,7 +539,7 @@ impl<'a> Mapper<'a> {
                 return None;
             }
             Setting::Bad => {
-                for l in &checks {
+                for l in checks {
                     self.report.reject(
                         l,
                         "option httpchk is not usable, so no health check is emitted",
@@ -434,7 +549,7 @@ impl<'a> Mapper<'a> {
             }
         };
         let fail = |mapper: &mut Self, why: &str| {
-            for l in std::iter::once(&option).chain(&checks) {
+            for l in std::iter::once(&option).chain(checks) {
                 mapper
                     .report
                     .reject(l, format!("no health check is emitted: {why}"));
@@ -447,7 +562,7 @@ impl<'a> Mapper<'a> {
                 "another check option is set as well, and HAProxy runs the last one",
             );
         }
-        if !alike(servers, &checked) {
+        if !alike(servers, checked) {
             for s in servers {
                 self.report.reject(
                     &s.line,
@@ -456,7 +571,7 @@ impl<'a> Mapper<'a> {
             }
             return fail(self, "its servers are not checked alike");
         }
-        let probe = match probe(&option, &checks) {
+        let probe = match probe(&option, checks) {
             Ok(p) => p,
             Err(why) => return fail(self, &why),
         };
@@ -483,13 +598,12 @@ impl<'a> Mapper<'a> {
             ("path", string(&probe.path)),
             ("expect_status", string(&probe.expect)),
             ("interval", duration(interval)),
-            // HAProxy bounds a check by `inter`; anvil's timeout must be below it.
-            ("timeout", duration(interval - 1)),
+            ("timeout", duration(bound(interval, limit))),
             ("rise", int(rise)),
             ("fall", int(fall)),
         ]);
         self.report.done(&option);
-        for l in &checks {
+        for l in checks {
             self.report.done(l);
         }
         if let Some(host) = &probe.host {
@@ -499,15 +613,17 @@ impl<'a> Mapper<'a> {
             let headers = probe.headers.iter().map(|(n, v)| (n.clone(), string(v)));
             health.insert("headers".to_string(), Value::Table(headers.collect()));
         }
-        if probe.wide
-            && let Some(l) = checks.iter().find(|l| l.arg(1) == "rstatus")
-        {
-            self.report.approximate(l, true, RSTATUS_WIDE);
+        if let Some(l) = checks.iter().find(|l| l.arg(1) == "rstatus") {
+            self.report.note(l.d.line, RSTATUS_PCRE);
+            if probe.wide {
+                self.report.approximate(l, false, RSTATUS_WIDE);
+            }
         }
-        let mut how = "anvil bounds a whole check by just under inter, sends its own \
-                       User-Agent and Connection headers, and also marks a server down after \
-                       3 failed connects"
-            .to_string();
+        let mut how = format!(
+            "{}; anvil sends its own User-Agent and Connection headers, and also marks a \
+             server down after 3 failed connects",
+            bound_text(interval, limit)
+        );
         if !probe.http11 || probe.host.is_none() {
             how.push_str(
                 "; HAProxy probes with HTTP/1.0 or without Host here, anvil with HTTP/1.1 \
@@ -529,6 +645,7 @@ impl<'a> Mapper<'a> {
         servers: &[Server<'a>],
         checked: &[&Server<'a>],
         tls: Option<&ServerTls>,
+        limit: Option<Limit>,
     ) -> Option<(Table, Option<String>)> {
         let fail = |mapper: &mut Self, why: &str| {
             for s in checked {
@@ -569,19 +686,55 @@ impl<'a> Mapper<'a> {
         let health = table([
             ("kind", string("tcp")),
             ("interval", duration(interval)),
-            ("timeout", duration(interval - 1)),
+            ("timeout", duration(bound(interval, limit))),
             ("rise", int(rise)),
             ("fall", int(fall)),
         ]);
-        let mut how = "anvil bounds a whole check by just under inter and also marks a server \
-                       down after 3 failed connects"
-            .to_string();
+        let mut how = format!(
+            "{}; anvil also marks a server down after 3 failed connects",
+            bound_text(interval, limit)
+        );
         if let Some(t) = tls {
             let anvil = sni.clone().unwrap_or_else(|| t.anvil_sni());
             how.push_str(&check_sni(t, &anvil, None, servers));
         }
         self.report.approximate(&first.line, true, &how);
         Some((health, sni))
+    }
+}
+
+/// The connect timeout in milliseconds, if set; `Err` when set but not usable.
+type Connect = Result<Option<u64>, ()>;
+
+/// `timeout check`, and `timeout connect` beside it, in milliseconds.
+#[derive(Clone, Copy)]
+struct Limit {
+    check: u64,
+    connect: Option<u64>,
+}
+
+/// anvil's timeout for a whole check, connect included. HAProxy bounds a check by inter;
+/// with `timeout check` it bounds the connect by `timeout connect` (and inter) and the
+/// rest by `timeout check`. The least of them keeps anvil from passing a check HAProxy
+/// fails.
+fn bound(interval: u64, limit: Option<Limit>) -> u64 {
+    let mut ms = interval - 1;
+    if let Some(l) = limit {
+        ms = ms.min(l.check).min(l.connect.unwrap_or(u64::MAX));
+    }
+    ms
+}
+
+/// How anvil's check timeout differs from HAProxy's, as the start of a note.
+fn bound_text(interval: u64, limit: Option<Limit>) -> String {
+    let ms = bound(interval, limit);
+    match limit {
+        None => format!("anvil bounds a whole check by just under inter ({ms}ms)"),
+        Some(_) => format!(
+            "anvil bounds a whole check, connect included, by {ms}ms, the least of just under \
+             inter, timeout check and timeout connect; HAProxy bounds the connect by timeout \
+             connect and inter and the rest by timeout check"
+        ),
     }
 }
 
@@ -940,7 +1093,10 @@ fn server_tls(w: &TlsWords) -> Result<Option<ServerTls>, String> {
             return Err("verify required without ca-file is refused by HAProxy itself".into());
         }
         (true, Some("@system-ca")) => None,
-        (true, Some(path)) if path.starts_with('/') => Some(path.to_string()),
+        (true, Some(path)) if path.starts_with('/') => {
+            ca_file_problem(path)?;
+            Some(path.to_string())
+        }
         (true, Some(_)) => {
             return Err(
                 "ca-file is a relative path, which HAProxy resolves against ca-base \
@@ -956,6 +1112,28 @@ fn server_tls(w: &TlsWords) -> Result<Option<ServerTls>, String> {
         check_sni,
     }))
 }
+
+/// Why anvil, which reads `path` when it loads the config, could not use it as a
+/// ca_file. Only the PEM header is looked for; anvil's own load parses the rest.
+fn ca_file_problem(path: &str) -> Result<(), String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("ca-file {path} cannot be read: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("ca-file {path} is not a file"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("ca-file {path} cannot be read: {e}"))?;
+    if !bytes
+        .windows(CERTIFICATE.len())
+        .any(|w| w == CERTIFICATE.as_bytes())
+    {
+        return Err(format!(
+            "ca-file {path} holds no PEM certificate, which anvil's ca_file needs"
+        ));
+    }
+    Ok(())
+}
+
+const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
 
 /// `req.hdr(host)` or `hdr(host)`, optionally followed by `,field(1,:)`, or
 /// `str(<DNS name>)`.

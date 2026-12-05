@@ -416,8 +416,7 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
     if let Err(diagnostics) = anvil::compile_policy(&result.loaded(&out.join("anvil.toml"))) {
         for d in diagnostics {
             // A diagnostic can quote a value, which can be a credential.
-            let message = d.message.split('"').next().unwrap_or_default();
-            eprintln!("{}", message.escape_debug());
+            eprintln!("{}", unquoted(&d.message).escape_debug());
         }
         return Err(report_only(
             "the generated config does not compile, so no anvil.toml is written",
@@ -443,6 +442,31 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
         result.security_count()
     );
     Ok(result.unsupported.is_empty())
+}
+
+/// `message` with each quoted value (Rust's `{:?}`, so `\"` and `\\` are escapes in it)
+/// shown as `"..."`, for a message that may quote a credential.
+fn unquoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' {
+            continue;
+        }
+        out.push_str("...\"");
+        // Skip to the closing quote; an unclosed one hides the rest.
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => break,
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// The `certificates:` line, and with `-v` every name and its challenges or reason.

@@ -314,6 +314,12 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     m.assemble(global, base_dir)
 }
 
+/// A global directive HAProxy applies to the TLS toward servers.
+fn server_tls_default(name: &str) -> bool {
+    name.starts_with("ssl-default-server-")
+        || matches!(name, "ssl-security-level" | "ssl-server-verify")
+}
+
 impl<'a> Mapper<'a> {
     /// `[global]`: `maxconn` and `user`.
     fn global(&mut self) -> Table {
@@ -345,6 +351,14 @@ impl<'a> Mapper<'a> {
                     .report
                     .reject(&l, "anvil's max_connections is 1 to 1000000"),
             }
+        }
+        for l in lines.iter().filter(|l| server_tls_default(l.name())) {
+            self.report.reject(
+                l,
+                "HAProxy applies it to the TLS of every ssl server; anvil's upstream TLS keeps \
+                 its own versions (1.2 and 1.3), cipher suites, groups and signature \
+                 schemes, and takes verify from each server line, so it is not carried over",
+            );
         }
         let user = |l: &Line| l.name() == "user";
         if let Setting::One(l) = setting(&lines, "user", user, &mut self.report)

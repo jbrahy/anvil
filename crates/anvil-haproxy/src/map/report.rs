@@ -71,8 +71,9 @@ pub(crate) const BEHAVIOR: [&str; 8] = [
      encoded slashes, dot segments and other ambiguous paths get 400",
     "anvil's default limits apply: 10 MiB request bodies, 100 headers, 16 KiB of header \
      bytes, 5s header, 15s idle and 30s body timeouts",
-    "toward upstreams anvil waits 3s to connect and 60s for a response, never retries, and \
-     marks a server down for a while after 3 failed connects",
+    "toward upstreams anvil waits 3s to connect and 60s for a response unless the \
+     upstream's connect_timeout and timeout say otherwise, never retries, and marks a server \
+     down for a while after 3 failed connects",
     "answers anvil generates (deny, redirect, 503) have empty bodies; error files are not used",
     "over [global.limits] max_connections (when set) anvil closes new connections; \
      HAProxy queues them",
@@ -271,7 +272,7 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         let own: Vec<String> = args.iter().map(|a| (*a).clone()).collect();
         return !harmless(directive, &own);
     }
-    const PARTS: [&str; 18] = [
+    const PARTS: [&str; 22] = [
         "deny",
         "reject",
         "tarpit",
@@ -290,6 +291,11 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         "allow",
         "set-src",
         "userlist",
+        // What HAProxy's upstream TLS takes ("ssl-server-verify" holds "verify").
+        "ssl-default-server",
+        "ssl-security-level",
+        "ssl-min-ver",
+        "ssl-max-ver",
     ];
     std::iter::once(directive)
         .chain(args.into_iter().map(String::as_str))

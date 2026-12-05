@@ -6032,8 +6032,26 @@ fn rstatus_matching_codes_anvil_cannot_list_is_approximate() {
     assert_eq!(got.as_deref(), Some("1xx,2xx,3xx,4xx,5xx"));
     let u = approximate(&r, &text, "rstatus");
     assert!(u.reason.contains("100 to 599"), "{}", u.reason);
+    // anvil fails such a server where HAProxy passes it: stricter, not a security gap.
+    assert!(!u.is_security(), "{}", u.reason);
     let (text, r) = rstatus("^2");
     assert!(at(&r, line_of(&text, "rstatus")).is_empty());
+}
+
+/// The codes are read from the regex as PCRE reads it, which the report says.
+#[test]
+fn rstatus_notes_that_it_assumes_pcre() {
+    for re in ["^2", "^[0-9]{3}$"] {
+        let (text, r) = rstatus(re);
+        let line = line_of(&text, "rstatus");
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.line == line && n.text.contains("PCRE")),
+            "{re}: {:#?}",
+            r.notes
+        );
+    }
 }
 
 #[test]
@@ -6224,11 +6242,22 @@ fn sni_from_the_whole_host_notes_the_port() {
         table("verify = false\nsni = \"host\"")
     );
     let line = line_of(&text, "server s1");
-    assert!(
-        at(&r, line).iter().any(|u| u.reason.contains("port")),
-        "{:#?}",
-        r.unsupported
+    let port = |r: &MapResult| -> Unsupported {
+        at(r, line)
+            .into_iter()
+            .find(|u| u.reason.contains("port"))
+            .unwrap_or_else(|| panic!("{:#?}", r.unsupported))
+            .clone()
+    };
+    assert!(!port(&r).is_security(), "{}", port(&r).reason);
+    compiled(&r);
+    // Verifying, HAProxy checks the certificate against host:port and fails where anvil
+    // connects.
+    let text = backend(
+        " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca sni req.hdr(Host)",
     );
+    let r = run(&text);
+    assert!(port(&r).is_security(), "{}", port(&r).reason);
     compiled(&r);
 }
 
@@ -6468,8 +6497,10 @@ fn servers_with_different_tls_are_not_mixed() {
     compiled(&r);
 }
 
-const TIMEOUT_SERVER: &str = "anvil bounds the wait for the response headers; HAProxy bounds \
-                              each pause while the response streams";
+const TIMEOUT_SERVER: &str = "anvil bounds sending the request and waiting for the response \
+                              headers as one span, then each pause between response body \
+                              chunks; HAProxy bounds each pause of inactivity throughout, so \
+                              anvil can cut a slow but steady exchange HAProxy lets run";
 
 #[test]
 fn timeout_server_and_connect_become_upstream_timeouts() {
@@ -6482,7 +6513,7 @@ fn timeout_server_and_connect_become_upstream_timeouts() {
         Some("5s")
     );
     let u = approximate(&r, &text, "timeout server");
-    assert!(!u.is_security(), "{}", u.reason);
+    assert!(u.is_security(), "{}", u.reason);
     assert!(u.reason.ends_with(TIMEOUT_SERVER), "{}", u.reason);
     assert!(at(&r, line_of(&text, "timeout connect")).is_empty());
     nothing_lost(&r);
@@ -6541,4 +6572,155 @@ fn timeouts_convert_exactly_or_are_refused() {
         }
         compiled(&r);
     }
+}
+
+/// `ca_file` with this content, in a fresh directory.
+fn ca_file_holding(content: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    std::fs::write(&path, content).unwrap();
+    let path = path.to_str().unwrap().to_string();
+    (dir, path)
+}
+
+/// anvil reads ca_file when it loads the config: a server whose file it could not use is
+/// refused at import, naming the file and what is wrong with it.
+#[test]
+fn a_ca_file_anvil_cannot_use_refuses_the_server() {
+    let (dir, empty) = ca_file_holding("no certificate here\n");
+    let missing = dir.path().join("missing.pem").to_str().unwrap().to_string();
+    let directory = dir.path().to_str().unwrap().to_string();
+    for (path, why) in [
+        (&missing, "cannot be read"),
+        (&directory, "is not a file"),
+        (&empty, "no PEM certificate"),
+    ] {
+        let text = backend(&format!(
+            " server s1 192.0.2.1:443 ssl verify required ca-file {path} sni \
+             str(app.example.com)\n server s2 192.0.2.2:80"
+        ));
+        let r = run(&text);
+        let u = reported(&r, &text, "server s1");
+        assert!(u.reason.contains(path.as_str()), "{}", u.reason);
+        assert!(u.reason.contains(why), "{path}: {}", u.reason);
+        assert!(u.is_security(), "{}", u.reason);
+        let v = out(&r);
+        assert_eq!(
+            v["upstreams"]["app"]["servers"].as_array().map(Vec::len),
+            Some(1),
+            "{}",
+            r.toml
+        );
+        compiled(&r);
+    }
+}
+
+/// HAProxy bounds a check's connect by `timeout connect` and the rest by `timeout check`
+/// once that is set, each also by inter; anvil bounds the whole check by one timeout,
+/// which is then the least of them.
+#[test]
+fn timeout_check_bounds_the_health_check() {
+    let httpchk = " option httpchk GET /h HTTP/1.1 a.example.com\n";
+    for (timeouts, check, want) in [
+        ("timeout check 1s", "", "1000ms"),
+        ("timeout check 1s", httpchk, "1000ms"),
+        ("timeout check 1500ms\n timeout connect 500ms", "", "500ms"),
+        (
+            "timeout check 1500ms\n timeout connect 500ms",
+            httpchk,
+            "500ms",
+        ),
+        ("timeout check 10s", "", "1999ms"),
+        ("timeout check 10s\n timeout connect 1h", httpchk, "1999ms"),
+        // Without timeout check, HAProxy bounds the whole check by inter alone.
+        ("timeout connect 500ms", "", "1999ms"),
+    ] {
+        let text = format!(
+            "defaults\n mode http\n {timeouts}\nfrontend web\n bind 127.0.0.1:18080\n \
+             default_backend app\nbackend app\n{check} server a 192.0.2.10:80 check\n"
+        );
+        let r = run(&text);
+        let got = health_of(&r).map(|h| h.timeout.0.as_millis());
+        let want_ms: u128 = want.trim_end_matches("ms").parse().unwrap();
+        assert_eq!(
+            got,
+            Some(want_ms),
+            "{timeouts} {check}: {:#?}",
+            r.unsupported
+        );
+        nothing_lost(&r);
+        let how = if check.is_empty() {
+            approximate(&r, &text, "server a")
+        } else {
+            approximate(&r, &text, "option httpchk")
+        };
+        assert!(how.reason.contains(want), "{timeouts}: {}", how.reason);
+        if timeouts.contains("timeout check") {
+            assert!(how.reason.contains("timeout check"), "{}", how.reason);
+        }
+        compiled(&r);
+    }
+}
+
+#[test]
+fn an_unusable_timeout_check_emits_no_health_check() {
+    for timeouts in ["timeout check 5x", "timeout check 1s\n timeout check 2s"] {
+        let text = backend(&format!(" {timeouts}\n server a 192.0.2.10:80 check"));
+        let r = run(&text);
+        assert!(health_of(&r).is_none(), "{timeouts}: {}", r.toml);
+        reported(&r, &text, "timeout check");
+        compiled(&r);
+    }
+    // With nothing checked it is without effect, as in HAProxy.
+    let text = backend(" timeout check 1s\n server a 192.0.2.10:80");
+    let r = run(&text);
+    nothing_lost(&r);
+    compiled(&r);
+}
+
+/// Global settings HAProxy applies to every `ssl` server are not carried over, and
+/// leaving them out can weaken upstream TLS.
+#[test]
+fn global_server_tls_settings_are_security() {
+    for global in [
+        "ssl-default-server-options ssl-min-ver TLSv1.3",
+        "ssl-default-server-ciphers ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ssl-default-server-ciphersuites TLS_AES_256_GCM_SHA384",
+        "ssl-default-server-curves X25519",
+        "ssl-default-server-sigalgs ECDSA+SHA256",
+        "ssl-security-level 3",
+        "ssl-server-verify none",
+    ] {
+        let text = format!(
+            "global\n {global}\ndefaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+             default_backend app\nbackend app\n server s1 192.0.2.1:443 ssl verify required \
+             ca-file @system-ca sni str(app.example.com)\n"
+        );
+        let r = run(&text);
+        let u = reported(&r, &text, global);
+        assert!(u.is_security(), "{global}: {}", u.reason);
+        assert!(u.reason.contains("ssl server"), "{global}: {}", u.reason);
+        compiled(&r);
+    }
+    for option in ["ssl-min-ver TLSv1.3", "ssl-max-ver TLSv1.2"] {
+        let text = backend(&format!(
+            " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca sni \
+             str(app.example.com) {option}\n server s2 192.0.2.2:80"
+        ));
+        let r = run(&text);
+        let u = reported(&r, &text, "server s1");
+        assert!(u.is_security(), "{option}: {}", u.reason);
+    }
+}
+
+/// The note on anvil's upstream timeouts holds when a backend sets its own.
+#[test]
+fn the_upstream_timeout_note_names_the_settings() {
+    let r = run(&backend(" timeout server 5s\n server a 192.0.2.1:80"));
+    let note = r
+        .note_lines()
+        .into_iter()
+        .find(|n| n.contains("toward upstreams"))
+        .unwrap();
+    assert!(note.contains("connect_timeout"), "{note}");
 }

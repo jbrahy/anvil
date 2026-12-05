@@ -933,6 +933,35 @@ fn exit_code_matches_report_state() {
     assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1);
 }
 
+/// A compile error of the output names what is wrong past the quoted values it hides.
+#[test]
+fn an_output_compile_error_is_printed_past_its_quotes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = tmp.path().join("ca.pem");
+    std::fs::write(
+        &ca,
+        "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("a.cfg");
+    std::fs::write(
+        &cfg,
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+             default_backend app\nbackend app\n server s1 192.0.2.1:443 ssl verify \
+             required ca-file {} sni str(app.example.com)\n",
+            ca.display()
+        ),
+    )
+    .unwrap();
+    import(&cfg, &tmp.path().join("out"), &[])
+        .code(2)
+        .stderr(predicates::str::contains(format!(
+            "tls.ca_file {}",
+            ca.display()
+        )));
+}
+
 #[test]
 fn nothing_translatable_is_fatal_but_reported() {
     let tmp = tempfile::tempdir().unwrap();
