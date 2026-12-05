@@ -217,6 +217,7 @@ dependencies = [
  "anvil-proxy",
  "http",
  "ipnet",
+ "regex",
  "tempfile",
  "thiserror",
  "toml",

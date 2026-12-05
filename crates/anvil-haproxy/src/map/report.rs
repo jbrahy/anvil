@@ -341,15 +341,20 @@ fn redact(userlist: bool, directive: &str, args: &[String]) -> Vec<String> {
     }
     let mut out = Vec::with_capacity(args.len());
     let mut previous = directive.to_ascii_lowercase();
+    // The word before `previous`.
+    let mut before = String::new();
     let (mut rest, mut next) = (false, takes_secret(&previous));
     // `setenv <name> <value>`: the value is whatever the operator put there.
     let environment = matches!(directive, "setenv" | "presetenv");
     for (i, word) in args.iter().enumerate() {
         let w = word.to_ascii_lowercase();
-        if rest || next || (environment && i > 0) {
+        // `http-check send ... hdr <name> <value>`: a check header other than Host may
+        // carry a credential.
+        let check_header = directive == "http-check" && before == "hdr" && previous != "host";
+        if rest || next || (environment && i > 0) || check_header {
             out.push(REDACTED.to_string());
             next = false;
-            previous = w;
+            before = std::mem::replace(&mut previous, w);
             continue;
         }
         let names_header = matches!(
@@ -372,7 +377,7 @@ fn redact(userlist: bool, directive: &str, args: &[String]) -> Vec<String> {
         } else {
             out.push(redact_word(word));
         }
-        previous = w;
+        before = std::mem::replace(&mut previous, w);
     }
     out
 }

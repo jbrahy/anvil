@@ -1,12 +1,14 @@
 //! Stick tables, servers, health checks and the sites backends become.
 
 use super::cond::{Approximation, State, TableInfo};
+use super::regex as vetting;
 use super::rules::RuleList;
 use super::section::{Line, Setting, setting};
-use super::values::{duration, int, millis, number, string, strings, table};
+use super::values::{duration, exact_duration, int, millis, number, string, strings, table};
 use super::{Mapper, Proxy};
 use crate::SectionKind;
-use anvil_config::schema::ExpectStatus;
+use anvil_config::schema::{ExpectStatus, HealthHeaders};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use toml::{Table, Value};
 
@@ -22,12 +24,86 @@ pub(crate) struct Site {
     pub response: Vec<(String, Table)>,
 }
 
+const NOT_VERIFIED: &str = "upstream certificate not verified, as in HAProxy";
+
+const CA_FILE: &str = "anvil trusts the system roots as well as ca-file; HAProxy trusts ca-file \
+                       alone";
+
+const TIMEOUT_SERVER: &str = "anvil bounds the wait for the response headers; HAProxy bounds \
+                              each pause while the response streams";
+
+const RSTATUS_WIDE: &str = "the regex also matches status codes outside 100 to 599, which \
+                            expect_status cannot list: a server answering one passes HAProxy's \
+                            check and fails anvil's";
+
+/// The check options besides httpchk. With one, HAProxy's check is no plain TCP check.
+const OTHER_CHECKS: [&str; 9] = [
+    "tcp-check",
+    "ssl-hello-chk",
+    "mysql-check",
+    "pgsql-check",
+    "redis-check",
+    "smtpchk",
+    "ldap-check",
+    "external-check",
+    "spop-check",
+];
+
+/// The server options this module reads, each of which may be given once.
+const TLS_OPTIONS: [&str; 6] = ["ssl", "check-ssl", "verify", "sni", "ca-file", "check-sni"];
+
 struct Server<'a> {
     line: Line<'a>,
     addr: String,
     check: bool,
     /// Check interval in milliseconds, rise and fall.
     timing: (u64, u64, u64),
+    tls: Option<ServerTls>,
+}
+
+/// The SNI HAProxy sends with the traffic of a server.
+#[derive(Clone, PartialEq)]
+enum Sni {
+    /// None: with `verify required` only the certificate chain is checked.
+    Absent,
+    /// The request Host, with its port unless `,field(1,:)` drops it.
+    Host { port_kept: bool },
+    /// `str(<name>)`.
+    Fixed(String),
+}
+
+/// `ssl` and what goes with it on a server line.
+#[derive(Clone, PartialEq)]
+struct ServerTls {
+    verify: bool,
+    sni: Sni,
+    /// Absent with `@system-ca`, or when nothing is verified.
+    ca_file: Option<String>,
+    /// The SNI of HAProxy's checks.
+    check_sni: Option<String>,
+}
+
+impl ServerTls {
+    /// The `tls.sni` anvil is given unless a check needs otherwise.
+    fn anvil_sni(&self) -> String {
+        match &self.sni {
+            Sni::Fixed(name) => name.clone(),
+            Sni::Absent | Sni::Host { .. } => "host".to_string(),
+        }
+    }
+
+    /// The fixed name a check verifies by when the traffic SNI is the Host, `Err` when
+    /// there is none. `Ok(None)` when no name is needed.
+    fn name_to_verify(&self) -> Result<Option<String>, ()> {
+        if !self.verify || self.anvil_sni() != "host" {
+            return Ok(None);
+        }
+        match (&self.sni, &self.check_sni) {
+            // Traffic sends no SNI in HAProxy, so anvil's may as well be check-sni.
+            (Sni::Absent, Some(name)) => Ok(Some(name.clone())),
+            _ => Err(()),
+        }
+    }
 }
 
 impl<'a> Mapper<'a> {
@@ -119,9 +195,18 @@ impl<'a> Mapper<'a> {
             self.balance(lines);
             let addresses = strings(mapped.iter().map(|s| s.addr.clone()));
             let mut upstream = table([("servers", addresses)]);
-            if let Some(health) = self.health(lines, &mapped) {
+            // Every mapped server has the first one's TLS settings.
+            let tls = mapped[0].tls.clone();
+            let mut sni = tls.as_ref().map(ServerTls::anvil_sni);
+            if let Some((health, check_sni)) = self.health(lines, &mapped, tls.as_ref()) {
                 upstream.insert("health".to_string(), Value::Table(health));
+                sni = check_sni.or(sni);
             }
+            if let (Some(tls), Some(sni)) = (&tls, &sni) {
+                let tls = self.tls(&mapped, tls, sni);
+                upstream.insert("tls".to_string(), Value::Table(tls));
+            }
+            self.timeouts(lines, &mut upstream);
             site.upstream = Some(upstream);
         }
         let reached = self.reach.get(proxy.name).cloned();
@@ -166,12 +251,20 @@ impl<'a> Mapper<'a> {
             }
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut out: Vec<Server<'a>> = Vec::new();
         for line in all {
             if line.bad.is_some() {
                 continue;
             }
             match server(line) {
+                Ok((server, _)) if out.first().is_some_and(|f| f.tls != server.tls) => {
+                    self.report.reject(
+                        line,
+                        "its TLS settings differ from the first server's, and an anvil \
+                         upstream has one TLS setting for all its servers; the server is left \
+                         out",
+                    );
+                }
                 Ok((server, hostname)) => {
                     self.report.done(line);
                     if hostname {
@@ -185,6 +278,77 @@ impl<'a> Mapper<'a> {
             }
         }
         out
+    }
+
+    /// `[upstreams.<name>.tls]` with `sni`, and what each server line says of it.
+    fn tls(&mut self, servers: &[Server<'a>], tls: &ServerTls, sni: &str) -> Table {
+        let mut out = table([("verify", Value::Boolean(tls.verify)), ("sni", string(sni))]);
+        if let Some(ca) = &tls.ca_file {
+            out.insert("ca_file".to_string(), string(ca));
+        }
+        let absent = if sni == "host" {
+            "HAProxy sends no SNI and checks only the certificate chain; anvil sends the \
+             request Host as SNI and checks the certificate against it too"
+                .to_string()
+        } else {
+            format!(
+                "HAProxy sends no SNI with traffic and checks only the certificate chain; \
+                 anvil sends {sni}, the check-sni, and checks the certificate against it too"
+            )
+        };
+        for s in servers {
+            if !tls.verify {
+                self.report.approximate(&s.line, true, NOT_VERIFIED);
+            }
+            if tls.ca_file.is_some() {
+                self.report.approximate(&s.line, true, CA_FILE);
+            }
+            match tls.sni {
+                Sni::Host { port_kept: true } => self.report.approximate(
+                    &s.line,
+                    false,
+                    "HAProxy sends the Host's port, if any, in the SNI; anvil sends the Host \
+                     without it",
+                ),
+                Sni::Absent => self.report.approximate(&s.line, false, &absent),
+                Sni::Host { .. } | Sni::Fixed(_) => {}
+            }
+        }
+        out
+    }
+
+    /// `timeout server` and `timeout connect` of the proxy, inherited or its own.
+    fn timeouts(&mut self, lines: &[Line<'a>], upstream: &mut Table) {
+        for (kind, key, most, bound) in [
+            ("server", "timeout", 3_600_000, "1h"),
+            ("connect", "connect_timeout", 86_400_000, "24h"),
+        ] {
+            let found = setting(
+                lines,
+                kind,
+                |l| l.name() == "timeout" && l.arg(0) == kind,
+                &mut self.report,
+            );
+            let Setting::One(line) = found else {
+                continue;
+            };
+            let ms = millis(line.arg(1)).filter(|ms| *ms <= most && line.args().len() == 2);
+            let Some(ms) = ms else {
+                self.report.reject(
+                    &line,
+                    format!(
+                        "anvil's upstream {key} is a whole number of milliseconds from 1ms to \
+                         {bound}"
+                    ),
+                );
+                continue;
+            };
+            upstream.insert(key.to_string(), exact_duration(ms));
+            self.report.done(&line);
+            if kind == "server" {
+                self.report.approximate(&line, false, TIMEOUT_SERVER);
+            }
+        }
     }
 
     fn balance(&mut self, lines: &[Line<'a>]) {
@@ -207,8 +371,14 @@ impl<'a> Mapper<'a> {
     }
 
     /// `[upstreams.<name>.health]`, or `None` (with the reason reported) when anvil
-    /// would not check the way HAProxy does.
-    fn health(&mut self, lines: &[Line<'a>], servers: &[Server<'a>]) -> Option<Table> {
+    /// would not check the way HAProxy does. With it, the `tls.sni` the check needs when
+    /// it is not the one traffic gives.
+    fn health(
+        &mut self,
+        lines: &[Line<'a>],
+        servers: &[Server<'a>],
+        tls: Option<&ServerTls>,
+    ) -> Option<(Table, Option<String>)> {
         let httpchk = setting(
             lines,
             "httpchk",
@@ -220,6 +390,9 @@ impl<'a> Mapper<'a> {
             .filter(|l| l.name() == "http-check")
             .copied()
             .collect();
+        let other = lines
+            .iter()
+            .any(|l| l.name() == "option" && OTHER_CHECKS.contains(&l.arg(0)));
         let checked: Vec<&Server> = servers.iter().filter(|s| s.check).collect();
         let Some(first) = checked.first() else {
             // Nothing is checked in HAProxy either.
@@ -236,12 +409,16 @@ impl<'a> Mapper<'a> {
         };
         let option = match httpchk {
             Setting::One(l) => l,
+            Setting::Absent if !other && checks.is_empty() => {
+                return self.tcp_health(servers, &checked, tls);
+            }
             Setting::Absent => {
                 for s in &checked {
                     self.report.reject(
                         &s.line,
-                        "`check` without option httpchk is a TCP check, which anvil lacks; \
-                         the server is not actively checked",
+                        "the check is not one anvil runs: an option other than httpchk sets \
+                         it, or http-check lines come without option httpchk; the server is \
+                         not actively checked",
                     );
                 }
                 return None;
@@ -264,7 +441,13 @@ impl<'a> Mapper<'a> {
             }
             None
         };
-        if checked.len() != servers.len() || checked.iter().any(|s| s.timing != first.timing) {
+        if other {
+            return fail(
+                self,
+                "another check option is set as well, and HAProxy runs the last one",
+            );
+        }
+        if !alike(servers, &checked) {
             for s in servers {
                 self.report.reject(
                     &s.line,
@@ -275,14 +458,25 @@ impl<'a> Mapper<'a> {
         }
         let probe = match probe(&option, &checks) {
             Ok(p) => p,
-            Err(why) => return fail(self, why),
+            Err(why) => return fail(self, &why),
         };
-        let (interval, rise, fall) = first.timing;
-        if !(100..=86_400_000).contains(&interval)
-            || !(1..=100).contains(&rise)
-            || !(1..=100).contains(&fall)
-        {
+        let Some((interval, rise, fall)) = timing(first) else {
             return fail(self, "inter, rise or fall is outside anvil's range");
+        };
+        let mut sni = None;
+        if probe.host.is_none()
+            && let Some(t) = tls
+        {
+            match t.name_to_verify() {
+                Ok(name) => sni = name,
+                Err(()) => {
+                    return fail(
+                        self,
+                        "the upstream verifies TLS by the request Host and the check sends no \
+                         Host, so anvil would have no name to verify",
+                    );
+                }
+            }
         }
         let mut health = table([
             ("method", string(&probe.method)),
@@ -301,6 +495,15 @@ impl<'a> Mapper<'a> {
         if let Some(host) = &probe.host {
             health.insert("host".to_string(), string(host));
         }
+        if !probe.headers.is_empty() {
+            let headers = probe.headers.iter().map(|(n, v)| (n.clone(), string(v)));
+            health.insert("headers".to_string(), Value::Table(headers.collect()));
+        }
+        if probe.wide
+            && let Some(l) = checks.iter().find(|l| l.arg(1) == "rstatus")
+        {
+            self.report.approximate(l, true, RSTATUS_WIDE);
+        }
         let mut how = "anvil bounds a whole check by just under inter, sends its own \
                        User-Agent and Connection headers, and also marks a server down after \
                        3 failed connects"
@@ -311,9 +514,127 @@ impl<'a> Mapper<'a> {
                  and a Host (the server address unless set)",
             );
         }
+        if let Some(t) = tls {
+            let anvil = sni.clone().unwrap_or_else(|| t.anvil_sni());
+            how.push_str(&check_sni(t, &anvil, probe.host.as_deref(), servers));
+        }
         self.report.approximate(&option, true, &how);
-        Some(health)
+        Some((health, sni))
     }
+
+    /// `check` with no check option: HAProxy connects, and completes the TLS handshake
+    /// on an `ssl` or `check-ssl` server.
+    fn tcp_health(
+        &mut self,
+        servers: &[Server<'a>],
+        checked: &[&Server<'a>],
+        tls: Option<&ServerTls>,
+    ) -> Option<(Table, Option<String>)> {
+        let fail = |mapper: &mut Self, why: &str| {
+            for s in checked {
+                mapper.report.reject(
+                    &s.line,
+                    format!(
+                        "no health check is emitted: {why}; the server is not actively checked"
+                    ),
+                );
+            }
+            None
+        };
+        if !alike(servers, checked) {
+            for s in servers {
+                self.report.reject(
+                    &s.line,
+                    "anvil checks every server of an upstream alike; these differ",
+                );
+            }
+            return None;
+        }
+        let first = checked[0];
+        let Some((interval, rise, fall)) = timing(first) else {
+            return fail(self, "inter, rise or fall is outside anvil's range");
+        };
+        let sni = match tls.map(ServerTls::name_to_verify) {
+            None | Some(Ok(None)) => None,
+            Some(Ok(Some(name))) => Some(name),
+            Some(Err(())) => {
+                return fail(
+                    self,
+                    "anvil refuses a TCP check on a TLS upstream that verifies by the request \
+                     Host, as the check has no name to verify (a check-sni, with no sni on \
+                     traffic, would give one)",
+                );
+            }
+        };
+        let health = table([
+            ("kind", string("tcp")),
+            ("interval", duration(interval)),
+            ("timeout", duration(interval - 1)),
+            ("rise", int(rise)),
+            ("fall", int(fall)),
+        ]);
+        let mut how = "anvil bounds a whole check by just under inter and also marks a server \
+                       down after 3 failed connects"
+            .to_string();
+        if let Some(t) = tls {
+            let anvil = sni.clone().unwrap_or_else(|| t.anvil_sni());
+            how.push_str(&check_sni(t, &anvil, None, servers));
+        }
+        self.report.approximate(&first.line, true, &how);
+        Some((health, sni))
+    }
+}
+
+/// Every server is checked, all with the same timing.
+fn alike(servers: &[Server], checked: &[&Server]) -> bool {
+    checked.len() == servers.len() && checked.iter().all(|s| s.timing == checked[0].timing)
+}
+
+/// The interval in milliseconds, rise and fall, when anvil takes them.
+fn timing(server: &Server) -> Option<(u64, u64, u64)> {
+    let (interval, rise, fall) = server.timing;
+    ((100..=86_400_000).contains(&interval)
+        && (1..=100).contains(&rise)
+        && (1..=100).contains(&fall))
+    .then_some(server.timing)
+}
+
+/// How the SNI of anvil's TLS check (`sni` is its `tls.sni`, `host` the check's Host)
+/// differs from HAProxy's, as the end of a note, or nothing.
+fn check_sni(tls: &ServerTls, sni: &str, host: Option<&str>, servers: &[Server]) -> String {
+    // `None`: the server address, which gives no SNI for an IP.
+    let anvil = if sni == "host" {
+        host.map(|h| {
+            anvil_policy::Host::parse(h).map_or_else(|_| h.to_string(), |h| h.as_str().to_string())
+        })
+    } else {
+        Some(sni.to_string())
+    };
+    let literal = servers.iter().all(|s| s.addr.parse::<SocketAddr>().is_ok());
+    let same = match (&anvil, &tls.check_sni) {
+        (Some(a), Some(c)) => a == c,
+        (None, None) => literal,
+        _ => false,
+    };
+    if same {
+        return String::new();
+    }
+    let haproxy = match (&tls.check_sni, tls.verify) {
+        (Some(n), true) => format!("SNI {n} and verifies the certificate against it"),
+        (Some(n), false) => format!("SNI {n}"),
+        (None, true) => "no SNI and verifies only the certificate chain".to_string(),
+        (None, false) => "no SNI".to_string(),
+    };
+    let ours = match anvil {
+        Some(n) => format!("SNI {n}"),
+        None => "the server address as SNI (none for an IP)".to_string(),
+    };
+    let verified = if tls.verify {
+        " and verifies the certificate against it"
+    } else {
+        ""
+    };
+    format!("; HAProxy's TLS check sends {haproxy}, anvil's sends {ours}{verified}")
 }
 
 struct Probe {
@@ -321,11 +642,15 @@ struct Probe {
     path: String,
     http11: bool,
     host: Option<String>,
+    /// Further headers, names as written.
+    headers: Vec<(String, String)>,
     expect: String,
+    /// An `rstatus` regex also matches codes `expect` cannot hold.
+    wide: bool,
 }
 
 /// What `option httpchk` and the `http-check` lines ask of a server.
-fn probe(option: &Line, checks: &[Line]) -> Result<Probe, &'static str> {
+fn probe(option: &Line, checks: &[Line]) -> Result<Probe, String> {
     let mut method = "OPTIONS";
     let mut path = "/";
     let mut version = None;
@@ -339,20 +664,26 @@ fn probe(option: &Line, checks: &[Line]) -> Result<Probe, &'static str> {
             (method, path, version) = (m, uri, Some(v.as_str()));
             host = Some(h.as_str());
         }
-        _ => return Err("option httpchk has unexpected words"),
+        _ => return Err("option httpchk has unexpected words".into()),
     }
     let mut expect = None;
+    let mut wide = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut sent = false;
     if checks.iter().any(|l| l.bad.is_some()) {
-        return Err("an http-check line is not trusted");
+        return Err("an http-check line is not trusted".into());
     }
     if checks.iter().any(|l| l.inherited) && checks.iter().any(|l| !l.inherited) {
-        return Err("http-check lines come from both defaults and the section");
+        return Err("http-check lines come from both defaults and the section".into());
     }
     for l in checks {
         let words: Vec<&str> = l.args().iter().map(String::as_str).collect();
         match words.as_slice() {
             ["expect", "status", list] if expect.is_none() => expect = Some(statuses(list)?),
+            ["expect", "rstatus", re] if expect.is_none() => {
+                let (list, outside) = rstatus(re)?;
+                (expect, wide) = (Some(list), outside);
+            }
             ["send", rest @ ..] if !sent => {
                 sent = true;
                 let mut rest = rest;
@@ -362,17 +693,54 @@ fn probe(option: &Line, checks: &[Line]) -> Result<Probe, &'static str> {
                         ["meth", v, tail @ ..] => (method, rest) = (v, tail),
                         ["uri", v, tail @ ..] => (path, rest) = (v, tail),
                         ["ver", v, tail @ ..] => (version, rest) = (Some(*v), tail),
-                        ["hdr", name, v, tail @ ..]
-                            if name.eq_ignore_ascii_case("host") && host.is_none() =>
+                        ["hdr", name, _, ..]
+                            if name.eq_ignore_ascii_case("host") && host.is_some() =>
                         {
+                            return Err("the check sets Host twice".into());
+                        }
+                        ["hdr", name, v, tail @ ..] if name.eq_ignore_ascii_case("host") => {
                             (host, rest) = (Some(*v), tail);
                         }
-                        _ => return Err("http-check send asks for something anvil cannot send"),
+                        // The value may be a credential: no message holds it.
+                        ["hdr", name, v, tail @ ..] => {
+                            if v.contains('%') {
+                                return Err(format!(
+                                    "the check header {name:?} holds a log-format expression, \
+                                     which anvil cannot evaluate"
+                                ));
+                            }
+                            if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                                return Err(format!(
+                                    "the check header {name:?} is sent twice, and anvil sends \
+                                     each once"
+                                ));
+                            }
+                            headers.push((name.to_string(), v.to_string()));
+                            rest = tail;
+                        }
+                        _ => {
+                            return Err(
+                                "http-check send asks for something anvil cannot send".into()
+                            );
+                        }
                     }
                 }
             }
-            _ => return Err("only one http-check send and one expect status are translated"),
+            _ => {
+                return Err(
+                    "only one http-check send and one expect status or rstatus are translated"
+                        .into(),
+                );
+            }
         }
+    }
+    let problems = headers
+        .iter()
+        .cloned()
+        .collect::<HealthHeaders>()
+        .problems();
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
     }
     let path_ok = path.starts_with('/')
         && !path.starts_with("//")
@@ -384,22 +752,53 @@ fn probe(option: &Line, checks: &[Line]) -> Result<Probe, &'static str> {
             && anvil_policy::Host::parse(h).is_ok()
     });
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
-        return Err("the check method must be upper-case letters");
+        return Err("the check method must be upper-case letters".into());
     }
     if !path_ok || !host_ok {
-        return Err("the check path or Host is not one anvil can send");
+        return Err("the check path or Host is not one anvil can send".into());
     }
     if !matches!(version, None | Some("HTTP/1.0" | "HTTP/1.1")) {
-        return Err("the check version is not HTTP/1.0 or HTTP/1.1");
+        return Err("the check version is not HTTP/1.0 or HTTP/1.1".into());
     }
     Ok(Probe {
         method: method.to_string(),
         path: path.to_string(),
         http11: version == Some("HTTP/1.1"),
         host: host.map(str::to_string),
+        headers,
         // HAProxy's default accepts 2xx and 3xx.
         expect: expect.unwrap_or_else(|| "2xx,3xx".to_string()),
+        wide,
     })
+}
+
+/// The codes from 100 to 599 that `http-check expect rstatus <re>` accepts, whole
+/// classes as `Nxx`, and whether it accepts a three-digit code outside them. HAProxy
+/// searches the code's text for the regex (`regex_exec2` on the status code in
+/// `tcpcheck_eval_expect_http`), case-sensitively.
+fn rstatus(re: &str) -> Result<(String, bool), String> {
+    vetting::vet(re)?;
+    let regex = ::regex::Regex::new(re)
+        .map_err(|_| "anvil's regex engine refuses the rstatus regex".to_string())?;
+    let found = |code: u16| regex.is_match(&format!("{code:03}"));
+    let mut out = Vec::new();
+    for class in 1..=5u16 {
+        let codes: Vec<u16> = (class * 100..class * 100 + 100)
+            .filter(|c| found(*c))
+            .collect();
+        if codes.len() == 100 {
+            out.push(format!("{class}xx"));
+        } else {
+            out.extend(codes.iter().map(u16::to_string));
+        }
+    }
+    if out.is_empty() {
+        return Err("the rstatus regex matches no status code from 100 to 599".to_string());
+    }
+    let outside = (0..100).chain(600..1000).any(found);
+    let out = out.join(",");
+    ExpectStatus::parse(&out)?;
+    Ok((out, outside))
 }
 
 /// A status list: codes, and ranges that are whole classes.
@@ -423,11 +822,11 @@ fn statuses(list: &str) -> Result<String, &'static str> {
     Ok(out)
 }
 
-/// `server <name> <address>:<port> [check [inter t] [rise n] [fall n]]`. The flag says
-/// the address is a hostname.
-fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), &'static str> {
+/// `server <name> <address>:<port>` with `check [inter t] [rise n] [fall n]` and the TLS
+/// options `ServerTls` holds. The flag says the address is a hostname.
+fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
     let [_, addr, options @ ..] = line.args() else {
-        return Err("the server line is incomplete");
+        return Err("the server line is incomplete".into());
     };
     let literal = addr.parse::<SocketAddr>().is_ok_and(|a| a.port() != 0);
     let hostname = !literal
@@ -440,26 +839,160 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), &'static str> {
                     .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         });
     if !literal && !hostname {
-        return Err("the address is not host:port with a fixed port");
+        return Err("the address is not host:port with a fixed port".into());
     }
     let mut server = Server {
         line: *line,
         addr: addr.clone(),
         check: false,
         timing: (2000, 2, 3),
+        tls: None,
     };
+    let mut words = TlsWords::default();
+    let mut seen = BTreeSet::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
+        let option = option.as_str();
+        if TLS_OPTIONS.contains(&option) && !seen.insert(option) {
+            return Err(format!("the server sets {option} twice"));
+        }
         let mut value = || options.next().map(String::as_str).unwrap_or("");
-        match option.as_str() {
+        match option {
             "check" => server.check = true,
             "inter" => server.timing.0 = millis(value()).ok_or("bad inter")?,
             "rise" => server.timing.1 = number(value()).ok_or("bad rise")?,
             "fall" => server.timing.2 = number(value()).ok_or("bad fall")?,
-            _ => return Err("the server has an option anvil cannot express"),
+            "ssl" => words.ssl = true,
+            "check-ssl" => words.check_ssl = true,
+            "verify" => words.verify = Some(value()),
+            "sni" => words.sni = Some(value()),
+            "ca-file" => words.ca_file = Some(value()),
+            "check-sni" => words.check_sni = Some(value()),
+            _ => return Err("the server has an option anvil cannot express".into()),
         }
     }
+    server.tls = server_tls(&words)?;
     Ok((server, hostname))
+}
+
+/// The TLS options of a server line, as written.
+#[derive(Default)]
+struct TlsWords<'w> {
+    ssl: bool,
+    check_ssl: bool,
+    verify: Option<&'w str>,
+    sni: Option<&'w str>,
+    ca_file: Option<&'w str>,
+    check_sni: Option<&'w str>,
+}
+
+/// The TLS of a server, when anvil can do it alike.
+fn server_tls(w: &TlsWords) -> Result<Option<ServerTls>, String> {
+    if !w.ssl {
+        if w.check_ssl {
+            return Err(
+                "check-ssl without ssl checks over TLS while traffic is cleartext, \
+                        which anvil cannot do"
+                    .into(),
+            );
+        }
+        if w.verify.is_some() || w.sni.is_some() || w.ca_file.is_some() || w.check_sni.is_some() {
+            return Err(
+                "verify, sni, ca-file or check-sni without ssl: anvil has no TLS \
+                        settings for a cleartext server"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    let verify = match w.verify {
+        Some("none") => false,
+        Some("required") => true,
+        Some(_) => return Err("verify is neither none nor required".into()),
+        None => {
+            return Err("ssl without verify takes its default from the global \
+                        ssl-server-verify; write verify none or verify required"
+                .into());
+        }
+    };
+    let sni = match w.sni {
+        None => Sni::Absent,
+        Some(expr) => sni(expr).ok_or(
+            "the sni expression is not req.hdr(host), optionally with ,field(1,:), or \
+             str(<DNS name>)",
+        )?,
+    };
+    if !verify && sni == Sni::Absent {
+        return Err(
+            "verify none without sni sends no SNI, and anvil always sends one (the \
+                    request Host or a fixed name)"
+                .into(),
+        );
+    }
+    let check_sni = match w.check_sni {
+        None => None,
+        Some(name) => Some(dns_name(name).ok_or("check-sni is not a DNS name")?),
+    };
+    let ca_file = match (verify, w.ca_file) {
+        // HAProxy reads no CA when it verifies nothing.
+        (false, _) => None,
+        (true, None) => {
+            return Err("verify required without ca-file is refused by HAProxy itself".into());
+        }
+        (true, Some("@system-ca")) => None,
+        (true, Some(path)) if path.starts_with('/') => Some(path.to_string()),
+        (true, Some(_)) => {
+            return Err(
+                "ca-file is a relative path, which HAProxy resolves against ca-base \
+                        or its working directory; anvil needs it absolute"
+                    .into(),
+            );
+        }
+    };
+    Ok(Some(ServerTls {
+        verify,
+        sni,
+        ca_file,
+        check_sni,
+    }))
+}
+
+/// `req.hdr(host)` or `hdr(host)`, optionally followed by `,field(1,:)`, or
+/// `str(<DNS name>)`.
+fn sni(expr: &str) -> Option<Sni> {
+    let (fetch, port_kept) = match expr.strip_suffix(",field(1,:)") {
+        Some(fetch) => (fetch, false),
+        None => (expr, true),
+    };
+    let host = ["req.hdr(", "hdr("].into_iter().any(|prefix| {
+        fetch
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|name| name.eq_ignore_ascii_case("host"))
+    });
+    if host {
+        return Some(Sni::Host { port_kept });
+    }
+    let name = expr.strip_prefix("str(")?.strip_suffix(')')?;
+    dns_name(name).map(Sni::Fixed)
+}
+
+/// A DNS name, lower-cased: dot-separated labels of letters, digits and inner hyphens,
+/// the last holding a letter (so no IP address).
+fn dns_name(name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let last = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| l.bytes().any(|b| b.is_ascii_lowercase()));
+    (name.len() <= 253 && name.split('.').all(label) && last).then_some(name)
 }
 
 /// The table, what `rate` needs to know, and whether some stored counter was left out.

@@ -1146,7 +1146,7 @@ fn security_relevant_lines_are_marked() {
 /// unreachable rule, a bad value, a dangling name), or panics the mapper.
 #[test]
 fn every_mix_of_lines_gives_a_config_that_compiles() {
-    const POOL: [&str; 40] = [
+    const POOL: [&str; 46] = [
         "frontend f1",
         "frontend f2",
         "backend app",
@@ -1187,6 +1187,12 @@ fn every_mix_of_lines_gives_a_config_that_compiles() {
         " option httpchk",
         " http-response set-header x 1",
         " http-response del-header x",
+        " server s3 127.0.0.1:9 ssl verify none sni req.hdr(host),field(1,:) check check-ssl",
+        " server s4 127.0.0.1:9 ssl verify required ca-file @system-ca check",
+        " timeout server 30s",
+        " http-check expect rstatus ^2",
+        " http-check send meth GET uri /h hdr X-A 1",
+        " http-check send meth GET uri /h hdr Host a.test",
     ];
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = |n: usize| {
@@ -1562,7 +1568,6 @@ fn health_check_lines_map_to_upstream_health() {
 fn health_checks_that_differ_are_not_emitted() {
     let ok = " option httpchk GET /h HTTP/1.1 a.test\n";
     for body in [
-        " server a 127.0.0.1:2 check".to_string(),
         format!("{ok} http-check expect string ok\n server a 127.0.0.1:2 check"),
         format!("{ok} http-check expect ! status 500\n server a 127.0.0.1:2 check"),
         format!("{ok} http-check expect status 200-204\n server a 127.0.0.1:2 check"),
@@ -5920,4 +5925,620 @@ fn set_src_counts_every_earlier_reader_of_the_address() {
         "{:#?}",
         r.notes
     );
+}
+
+// Server TLS, per-backend timeouts and health checks (spec 4.12 to 4.14).
+
+/// One frontend sending everything to backend `app`, whose lines are `body`.
+fn backend(body: &str) -> String {
+    format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n default_backend app\n\
+         backend app\n{body}\n"
+    )
+}
+
+fn health_of(r: &MapResult) -> Option<&anvil_config::schema::HealthCheck> {
+    r.config
+        .upstreams
+        .get("app")
+        .and_then(|u| u.health.as_ref())
+}
+
+fn rstatus(re: &str) -> (String, MapResult) {
+    let text = backend(&format!(
+        " option httpchk GET /h HTTP/1.1 a.example.com\n http-check expect rstatus {re}\n \
+         server a 192.0.2.10:80 check"
+    ));
+    let r = run(&text);
+    (text, r)
+}
+
+#[test]
+fn rstatus_becomes_the_codes_it_matches() {
+    for (re, want) in [
+        ("^200$", "200"),
+        ("^2[0-9][0-9]$", "2xx"),
+        ("^(200|301)$", "200,301"),
+        ("^5..$|^200$", "200,5xx"),
+        ("^2\\d\\d$", "2xx"),
+        ("^[23][0-9][0-9]$", "2xx,3xx"),
+        ("^(?i)20[04]$", "200,204"),
+        ("^2", "2xx"),
+    ] {
+        let (_, r) = rstatus(re);
+        let got = health_of(&r).and_then(|h| h.expect_status.clone());
+        assert_eq!(got.as_deref(), Some(want), "{re}: {:#?}", r.unsupported);
+        nothing_lost(&r);
+        compiled(&r);
+    }
+}
+
+/// HAProxy searches the status code text for the regex: an unanchored pattern matches
+/// any code holding it. The emitted set accepts exactly those codes.
+#[test]
+fn rstatus_is_searched_like_haproxy_does() {
+    type Holds = fn(&str) -> bool;
+    let cases: [(&str, Holds); 5] = [
+        ("2", |s| s.contains('2')),
+        ("0$", |s| s.ends_with('0')),
+        ("^1|9$", |s| s.starts_with('1') || s.ends_with('9')),
+        ("[45]0", |s| s.contains("40") || s.contains("50")),
+        ("^3.[17]", |s| {
+            s.starts_with('3') && (s.ends_with('1') || s.ends_with('7'))
+        }),
+    ];
+    for (re, matches) in cases {
+        let (_, r) = rstatus(re);
+        let got = health_of(&r)
+            .and_then(|h| h.expect_status.clone())
+            .unwrap_or_else(|| panic!("{re}: {:#?}", r.unsupported));
+        let set = anvil_config::schema::ExpectStatus::parse(&got).unwrap();
+        for code in 100..=599u16 {
+            assert_eq!(
+                set.matches(code),
+                matches(&code.to_string()),
+                "{re} on {code}: {got}"
+            );
+        }
+        compiled(&r);
+    }
+}
+
+#[test]
+fn rstatus_without_a_code_or_unlike_in_pcre_is_refused() {
+    for (re, why) in [
+        ("^9", "no status code from 100 to 599"),
+        ("^2..$x", "no status code from 100 to 599"),
+        ("^(?=2)", "lookahead"),
+        ("^2\\z", "anchor"),
+        ("^(2", "regex"),
+        // HAProxy's tokenizer reads `\x32` as `2`; `\\x32` reaches the regex as `\x32`.
+        ("^\\\\x32", "hex escape"),
+    ] {
+        let (text, r) = rstatus(re);
+        assert!(health_of(&r).is_none(), "{re}: {}", r.toml);
+        let u = reported(&r, &text, "rstatus");
+        assert!(u.reason.contains(why), "{re}: {}", u.reason);
+        compiled(&r);
+    }
+}
+
+/// Codes outside 100 to 599 are not in anvil's expect_status: a server answering one
+/// passes HAProxy's check and fails anvil's.
+#[test]
+fn rstatus_matching_codes_anvil_cannot_list_is_approximate() {
+    let (text, r) = rstatus("^[0-9]{3}$");
+    let got = health_of(&r).and_then(|h| h.expect_status.clone());
+    assert_eq!(got.as_deref(), Some("1xx,2xx,3xx,4xx,5xx"));
+    let u = approximate(&r, &text, "rstatus");
+    assert!(u.reason.contains("100 to 599"), "{}", u.reason);
+    let (text, r) = rstatus("^2");
+    assert!(at(&r, line_of(&text, "rstatus")).is_empty());
+}
+
+#[test]
+fn http_check_send_headers_go_to_host_and_headers() {
+    let text = backend(
+        " option httpchk\n http-check send meth GET uri /h ver HTTP/1.1 hdr Host \
+         a.example.com hdr X-Probe yes\n server a 192.0.2.10:80 check",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    let h = &v["upstreams"]["app"]["health"];
+    assert_eq!(h["host"].as_str(), Some("a.example.com"));
+    assert_eq!(h["headers"], table("X-Probe = \"yes\""));
+    assert!(h.get("kind").is_none() || h["kind"].as_str() == Some("http"));
+    nothing_lost(&r);
+    compiled(&r);
+}
+
+#[test]
+fn http_check_headers_anvil_refuses_refuse_the_check() {
+    for (hdr, why) in [
+        ("hdr Connection close", "\"Connection\""),
+        ("hdr User-Agent probe", "\"User-Agent\""),
+        ("hdr Content-Length 0", "\"Content-Length\""),
+        ("hdr Transfer-Encoding chunked", "\"Transfer-Encoding\""),
+        ("hdr TE trailers", "\"TE\""),
+        ("hdr Upgrade h2c", "\"Upgrade\""),
+        ("hdr Expect 100-continue", "\"Expect\""),
+        ("hdr X-A 1 hdr x-a 2", "twice"),
+        ("hdr Host a.example.com hdr Host b.example.com", "Host"),
+        ("hdr X-A %[src]", "log-format"),
+        ("hdr X-A \"a\\tb\"", "visible ASCII"),
+        ("hdr X-A", "send"),
+    ] {
+        let text = backend(&format!(
+            " option httpchk\n http-check send meth GET uri /h {hdr}\n \
+             server a 192.0.2.10:80 check"
+        ));
+        let r = run(&text);
+        assert!(health_of(&r).is_none(), "{hdr}: {}", r.toml);
+        let u = reported(&r, &text, "http-check send");
+        assert!(u.reason.contains(why), "{hdr}: {}", u.reason);
+        compiled(&r);
+    }
+}
+
+/// anvil sends at most 16 extra headers.
+#[test]
+fn http_check_headers_are_bounded() {
+    let headers = |n: usize| -> String { (0..n).map(|i| format!(" hdr X-H{i} v")).collect() };
+    let text = backend(&format!(
+        " option httpchk\n http-check send meth GET uri /h{}\n server a 192.0.2.10:80 check",
+        headers(16)
+    ));
+    let r = run(&text);
+    assert_eq!(health_of(&r).unwrap().headers.as_ref().unwrap().len(), 16);
+    compiled(&r);
+    let text = backend(&format!(
+        " option httpchk\n http-check send meth GET uri /h{}\n server a 192.0.2.10:80 check",
+        headers(17)
+    ));
+    let r = run(&text);
+    assert!(health_of(&r).is_none(), "{}", r.toml);
+    let u = reported(&r, &text, "http-check send");
+    assert!(u.reason.contains("at most 16"), "{}", u.reason);
+}
+
+/// A check header value may be a credential: the report never shows one.
+#[test]
+fn http_check_header_values_are_not_reported() {
+    let text = backend(
+        " option httpchk\n http-check send meth GET uri /h hdr X-Probe s3cr3tvalue \
+         hdr Connection close\n server a 192.0.2.10:80 check",
+    );
+    let r = run(&text);
+    reported(&r, &text, "http-check send");
+    assert!(
+        !r.report_text().contains("s3cr3tvalue"),
+        "{}",
+        r.report_text()
+    );
+    assert!(!format!("{:?}", r.unsupported).contains("s3cr3tvalue"));
+    assert!(!r.note_lines().concat().contains("s3cr3tvalue"));
+    // Emitted, the value is in the config and nowhere in the report.
+    let text = backend(
+        " option httpchk\n http-check send meth GET uri /h hdr X-Probe s3cr3tvalue\n \
+         server a 192.0.2.10:80 check",
+    );
+    let r = run(&text);
+    assert!(r.toml.contains("s3cr3tvalue"));
+    assert!(!r.report_text().contains("s3cr3tvalue"));
+    assert!(!r.note_lines().concat().contains("s3cr3tvalue"));
+}
+
+#[test]
+fn check_without_httpchk_is_a_tcp_check() {
+    let text = backend(" server a 192.0.2.10:80 check inter 3s rise 4 fall 5");
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["health"],
+        table(
+            r#"
+            kind = "tcp"
+            interval = "3000ms"
+            timeout = "2999ms"
+            rise = 4
+            fall = 5
+            "#
+        )
+    );
+    nothing_lost(&r);
+    approximate(&r, &text, "server a");
+    compiled(&r);
+}
+
+#[test]
+fn other_check_kinds_are_not_tcp_checks() {
+    for option in [
+        "option tcp-check",
+        "option ssl-hello-chk",
+        "option mysql-check",
+        "option pgsql-check user u",
+        "option redis-check",
+        "option smtpchk",
+        "option ldap-check",
+        "option external-check",
+        "option spop-check",
+        "http-check expect status 200",
+    ] {
+        let text = backend(&format!(" {option}\n server a 192.0.2.10:80 check"));
+        let r = run(&text);
+        assert!(health_of(&r).is_none(), "{option}: {}", r.toml);
+        reported(&r, &text, "server a");
+        compiled(&r);
+    }
+}
+
+const NOT_VERIFIED: &str = "upstream certificate not verified, as in HAProxy";
+
+/// The 26-server shape: TLS without verification, SNI from the Host.
+#[test]
+fn ssl_verify_none_with_the_host_as_sni_is_emitted() {
+    let servers: String = (1..=3)
+        .map(|i| {
+            format!(
+                " server s{i} 192.0.2.{i}:443 ssl verify none sni req.hdr(host),field(1,:) \
+                 check check-ssl\n"
+            )
+        })
+        .collect();
+    let text = backend(&format!(
+        " option httpchk\n http-check send meth GET uri /h ver HTTP/1.1 hdr Host \
+         a.example.com\n{servers}"
+    ));
+    let r = run(&text);
+    let v = out(&r);
+    let u = &v["upstreams"]["app"];
+    assert_eq!(u["servers"].as_array().unwrap().len(), 3, "{}", r.toml);
+    assert_eq!(u["tls"], table("verify = false\nsni = \"host\""));
+    for i in 1..=3 {
+        let a = approximate(&r, &text, &format!("server s{i} "));
+        assert!(a.is_security(), "{}", a.reason);
+        assert!(a.reason.contains(NOT_VERIFIED), "{}", a.reason);
+    }
+    nothing_lost(&r);
+    compiled(&r);
+    // A TCP check on it is accepted by anvil: nothing is verified.
+    let text = backend(
+        " server s1 192.0.2.1:443 ssl verify none sni req.hdr(host),field(1,:) check check-ssl",
+    );
+    let r = run(&text);
+    assert_eq!(
+        out(&r)["upstreams"]["app"]["health"]["kind"].as_str(),
+        Some("tcp")
+    );
+    nothing_lost(&r);
+    compiled(&r);
+}
+
+/// Without `field(1,:)` HAProxy sends a Host's port in the SNI, anvil never does.
+#[test]
+fn sni_from_the_whole_host_notes_the_port() {
+    let text = backend(" server s1 192.0.2.1:443 ssl verify none sni req.hdr(Host)");
+    let r = run(&text);
+    assert_eq!(
+        out(&r)["upstreams"]["app"]["tls"],
+        table("verify = false\nsni = \"host\"")
+    );
+    let line = line_of(&text, "server s1");
+    assert!(
+        at(&r, line).iter().any(|u| u.reason.contains("port")),
+        "{:#?}",
+        r.unsupported
+    );
+    compiled(&r);
+}
+
+/// A PEM file anvil's compile accepts, in a fresh directory.
+fn ca_file() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    std::fs::write(
+        &path,
+        "-----BEGIN CERTIFICATE-----\nMIIBAA==\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let path = path.to_str().unwrap().to_string();
+    (dir, path)
+}
+
+#[test]
+fn ssl_verify_required_with_a_ca_file_and_fixed_sni() {
+    let (_dir, ca) = ca_file();
+    for check in ["", " check"] {
+        let text = backend(&format!(
+            " server s1 192.0.2.1:443 ssl verify required ca-file {ca} sni \
+             str(app.example.com){check}"
+        ));
+        let r = run(&text);
+        let v = out(&r);
+        let u = &v["upstreams"]["app"];
+        assert_eq!(u["tls"]["verify"].as_bool(), Some(true), "{}", r.toml);
+        assert_eq!(u["tls"]["sni"].as_str(), Some("app.example.com"));
+        assert_eq!(u["tls"]["ca_file"].as_str(), Some(ca.as_str()));
+        if check.is_empty() {
+            assert!(u.get("health").is_none());
+        } else {
+            assert_eq!(u["health"]["kind"].as_str(), Some("tcp"), "{}", r.toml);
+        }
+        // anvil adds the file to the system roots, HAProxy trusts it alone.
+        let line = line_of(&text, "server s1");
+        assert!(
+            at(&r, line)
+                .iter()
+                .any(|u| u.is_security() && u.reason.contains("system")),
+            "{:#?}",
+            r.unsupported
+        );
+        nothing_lost(&r);
+        compiled(&r);
+    }
+    // The system roots alone are exact.
+    let text = backend(
+        " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca sni str(app.example.com)",
+    );
+    let r = run(&text);
+    let u = &out(&r)["upstreams"]["app"];
+    assert_eq!(u["tls"], table("verify = true\nsni = \"app.example.com\""));
+    assert!(
+        at(&r, line_of(&text, "server s1")).is_empty(),
+        "{:#?}",
+        r.unsupported
+    );
+    compiled(&r);
+}
+
+/// Without `sni` HAProxy sends none and checks only the chain; anvil sends the Host and
+/// checks the name too.
+#[test]
+fn ssl_verify_required_without_sni_verifies_the_host() {
+    let text = backend(
+        " option httpchk\n http-check send meth GET uri /h hdr Host a.example.com\n \
+         server s1 192.0.2.1:443 ssl verify required ca-file @system-ca check",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["tls"],
+        table("verify = true\nsni = \"host\"")
+    );
+    assert_eq!(
+        v["upstreams"]["app"]["health"]["host"].as_str(),
+        Some("a.example.com")
+    );
+    let line = line_of(&text, "server s1");
+    assert!(
+        at(&r, line)
+            .iter()
+            .any(|u| u.is_approximate() && !u.is_security() && u.reason.contains("chain")),
+        "{:#?}",
+        r.unsupported
+    );
+    compiled(&r);
+}
+
+/// anvil refuses a TCP check on a TLS upstream verifying by the request Host: it would
+/// have no name to verify. A fixed name from HAProxy is used, else the check is refused.
+#[test]
+fn a_tcp_check_needs_a_name_to_verify_by() {
+    let conflict = "no name to verify";
+    // No fixed name anywhere.
+    for sni in ["", " sni req.hdr(host)", " sni req.hdr(host),field(1,:)"] {
+        let text = backend(&format!(
+            " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca{sni} check"
+        ));
+        let r = run(&text);
+        let v = out(&r);
+        assert!(
+            v["upstreams"]["app"].get("health").is_none(),
+            "{sni}: {}",
+            r.toml
+        );
+        assert_eq!(v["upstreams"]["app"]["tls"]["sni"].as_str(), Some("host"));
+        let u = reported(&r, &text, "server s1");
+        let all: Vec<_> = at(&r, line_of(&text, "server s1"));
+        assert!(
+            all.iter().any(|u| u.reason.contains(conflict)),
+            "{sni}: {:#?} {}",
+            all,
+            u.reason
+        );
+        compiled(&r);
+    }
+    // check-sni names the server when traffic sends no SNI.
+    let text = backend(
+        " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca check \
+         check-sni app.example.com",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["tls"]["sni"].as_str(),
+        Some("app.example.com")
+    );
+    assert_eq!(
+        v["upstreams"]["app"]["health"]["kind"].as_str(),
+        Some("tcp")
+    );
+    nothing_lost(&r);
+    compiled(&r);
+    // Traffic sends the Host as SNI: check-sni cannot replace it for checks alone.
+    let text = backend(
+        " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca \
+         sni req.hdr(host) check check-sni app.example.com",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    assert!(v["upstreams"]["app"].get("health").is_none(), "{}", r.toml);
+    assert_eq!(v["upstreams"]["app"]["tls"]["sni"].as_str(), Some("host"));
+    assert!(
+        at(&r, line_of(&text, "server s1"))
+            .iter()
+            .any(|u| u.reason.contains(conflict)),
+        "{:#?}",
+        r.unsupported
+    );
+    compiled(&r);
+}
+
+/// The HTTP check of such an upstream needs a Host for the same reason.
+#[test]
+fn an_http_check_verifying_by_host_needs_a_host() {
+    let server = " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca \
+                  sni req.hdr(host),field(1,:) check";
+    let text = backend(&format!(" option httpchk GET /h\n{server}"));
+    let r = run(&text);
+    assert!(health_of(&r).is_none(), "{}", r.toml);
+    let u = reported(&r, &text, "option httpchk");
+    assert!(u.reason.contains("Host"), "{}", u.reason);
+    compiled(&r);
+    let text = backend(&format!(
+        " option httpchk\n http-check send meth GET uri /h hdr Host a.example.com\n{server}"
+    ));
+    let r = run(&text);
+    assert_eq!(
+        health_of(&r).unwrap().host.as_deref(),
+        Some("a.example.com")
+    );
+    compiled(&r);
+}
+
+#[test]
+fn server_tls_options_anvil_lacks_refuse_the_server() {
+    for (option, why) in [
+        ("check-ssl", "check-ssl"),
+        ("ssl", "verify"),
+        ("ssl verify none", "SNI"),
+        ("ssl verify required", "ca-file"),
+        (
+            "ssl verify required ca-file ca.pem sni str(a.example.com)",
+            "relative",
+        ),
+        ("ssl verify none sni req.hdr(host) alpn h2", "option"),
+        ("ssl verify none sni req.hdr(host) crt c.pem", "option"),
+        ("ssl verify none sni req.hdr(host),lower", "sni"),
+        ("ssl verify none sni str(-bad-)", "sni"),
+        (
+            "ssl verify required ca-file @system-ca verifyhost a.example.com",
+            "option",
+        ),
+        (
+            "ssl verify none sni req.hdr(host) check-sni bad_name",
+            "check-sni",
+        ),
+        ("verify none", "without ssl"),
+        ("sni req.hdr(host)", "without ssl"),
+        ("ssl verify none verify none sni req.hdr(host)", "twice"),
+    ] {
+        let text = front(&format!(
+            "\nbackend x\n server good 127.0.0.1:2\n server bad 192.0.2.1:443 {option}"
+        ));
+        let r = run(&text);
+        let servers = &out(&r)["upstreams"]["x"]["servers"];
+        assert_eq!(servers.as_array().unwrap().len(), 1, "{option}");
+        let u = reported(&r, &text, "server bad");
+        assert!(u.reason.contains(why), "{option}: {}", u.reason);
+        compiled(&r);
+    }
+}
+
+/// anvil has one TLS setting per upstream.
+#[test]
+fn servers_with_different_tls_are_not_mixed() {
+    let text = backend(
+        " server a 192.0.2.1:443 ssl verify none sni req.hdr(host)\n \
+         server b 192.0.2.2:80\n \
+         server c 192.0.2.3:443 ssl verify none sni str(app.example.com)",
+    );
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["servers"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.toml
+    );
+    for s in ["server b", "server c"] {
+        let u = reported(&r, &text, s);
+        assert!(u.reason.contains("TLS"), "{s}: {}", u.reason);
+    }
+    compiled(&r);
+}
+
+const TIMEOUT_SERVER: &str = "anvil bounds the wait for the response headers; HAProxy bounds \
+                              each pause while the response streams";
+
+#[test]
+fn timeout_server_and_connect_become_upstream_timeouts() {
+    let text = backend(" timeout server 100s\n timeout connect 5s\n server a 192.0.2.1:80");
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(v["upstreams"]["app"]["timeout"].as_str(), Some("100s"));
+    assert_eq!(
+        v["upstreams"]["app"]["connect_timeout"].as_str(),
+        Some("5s")
+    );
+    let u = approximate(&r, &text, "timeout server");
+    assert!(!u.is_security(), "{}", u.reason);
+    assert!(u.reason.ends_with(TIMEOUT_SERVER), "{}", u.reason);
+    assert!(at(&r, line_of(&text, "timeout connect")).is_empty());
+    nothing_lost(&r);
+    compiled(&r);
+    // From defaults, as HAProxy inherits them.
+    let text = "defaults\n mode http\n timeout server 30s\n timeout connect 4s\n\
+                frontend web\n bind 127.0.0.1:18080\n default_backend app\n\
+                backend app\n server a 192.0.2.1:80\n";
+    let r = run(text);
+    let v = out(&r);
+    assert_eq!(v["upstreams"]["app"]["timeout"].as_str(), Some("30s"));
+    assert_eq!(
+        v["upstreams"]["app"]["connect_timeout"].as_str(),
+        Some("4s")
+    );
+    nothing_lost(&r);
+    compiled(&r);
+}
+
+/// HAProxy's units (us, ms, s, m, h, d; ms without one) become anvil's (ms, s, m, h),
+/// and only what converts exactly within anvil's bounds is taken.
+#[test]
+fn timeouts_convert_exactly_or_are_refused() {
+    for (kind, value, want) in [
+        ("server", "1500", Some("1500ms")),
+        ("server", "250ms", Some("250ms")),
+        ("server", "90000", Some("90s")),
+        ("server", "120s", Some("2m")),
+        ("server", "2m", Some("2m")),
+        ("server", "1h", Some("1h")),
+        ("server", "60m", Some("1h")),
+        ("server", "3000us", Some("3ms")),
+        ("server", "1500us", None),
+        ("server", "0", None),
+        ("server", "61m", None),
+        ("server", "1d", None),
+        ("server", "5x", None),
+        ("server", "1.5s", None),
+        ("connect", "1d", Some("24h")),
+        ("connect", "2d", None),
+        ("connect", "0ms", None),
+    ] {
+        let text = backend(&format!(" timeout {kind} {value}\n server a 192.0.2.1:80"));
+        let r = run(&text);
+        let key = if kind == "server" {
+            "timeout"
+        } else {
+            "connect_timeout"
+        };
+        let v = out(&r);
+        let got = v["upstreams"]["app"].get(key).and_then(|v| v.as_str());
+        assert_eq!(got, want, "{kind} {value}: {}", r.toml);
+        if want.is_none() {
+            let u = reported(&r, &text, "timeout");
+            assert!(!u.is_approximate(), "{kind} {value}: {}", u.reason);
+        }
+        compiled(&r);
+    }
 }

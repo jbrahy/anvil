@@ -15,6 +15,7 @@ workspace = true
 anvil-config = { path = "../anvil-config" }
 anvil-policy = { path = "../anvil-policy" }
 ipnet = "2.12.2"
+regex = "1.13.2"
 thiserror = "2.0.21"
 toml = "1.2.2"
 
