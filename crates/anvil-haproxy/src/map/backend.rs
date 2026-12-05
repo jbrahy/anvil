@@ -57,8 +57,22 @@ const OTHER_CHECKS: [&str; 9] = [
     "spop-check",
 ];
 
-/// The server options this module reads, each of which may be given once.
-const TLS_OPTIONS: [&str; 6] = ["ssl", "check-ssl", "verify", "sni", "ca-file", "check-sni"];
+/// The server options this module reads that may be given once.
+const ONCE_OPTIONS: [&str; 7] = [
+    "ssl",
+    "check-ssl",
+    "verify",
+    "sni",
+    "ca-file",
+    "check-sni",
+    "maxconn",
+];
+
+const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers 502 at once; \
+                       anvil's limit counts live connections including idle pooled ones";
+
+/// anvil's most for `max_connections`.
+const MAX_CONNECTIONS: u64 = 100_000;
 
 struct Server<'a> {
     line: Line<'a>,
@@ -67,6 +81,8 @@ struct Server<'a> {
     /// Check interval in milliseconds, rise and fall.
     timing: (u64, u64, u64),
     tls: Option<ServerTls>,
+    /// `maxconn`, `None` when absent or 0 (HAProxy's unlimited).
+    maxconn: Option<u64>,
 }
 
 /// The SNI HAProxy sends with the traffic of a server.
@@ -203,6 +219,11 @@ impl<'a> Mapper<'a> {
             self.balance(lines);
             let addresses = strings(mapped.iter().map(|s| s.addr.clone()));
             let mut upstream = table([("servers", addresses)]);
+            if let Some(limit) = self.maxconn(&mapped) {
+                for key in ["max_connections", "max_requests_per_client"] {
+                    upstream.insert(key.to_string(), int(limit));
+                }
+            }
             // Every mapped server has the first one's TLS settings.
             let tls = mapped[0].tls.clone();
             let mut sni = tls.as_ref().map(ServerTls::anvil_sni);
@@ -285,6 +306,18 @@ impl<'a> Mapper<'a> {
                          out",
                     );
                 }
+                Ok((server, _))
+                    if out
+                        .first()
+                        .is_some_and(|f| f.maxconn.is_some() != server.maxconn.is_some()) =>
+                {
+                    self.report.reject(
+                        line,
+                        "maxconn is set on some servers of the backend and not on others, and \
+                         an anvil upstream has one connection limit for all its servers; the \
+                         server is left out",
+                    );
+                }
                 Ok((server, hostname)) => {
                     self.report.done(line);
                     if hostname {
@@ -298,6 +331,32 @@ impl<'a> Mapper<'a> {
             }
         }
         out
+    }
+
+    /// The `max_connections` of servers that all have a `maxconn`: their sum, at most
+    /// anvil's most. `max_requests_per_client` takes the same value, so no client is held
+    /// to a share of it, as in HAProxy.
+    fn maxconn(&mut self, servers: &[Server<'a>]) -> Option<u64> {
+        let sum = servers
+            .iter()
+            .map(|s| s.maxconn)
+            .try_fold(0u64, |sum, n| Some(sum.saturating_add(n?)))?;
+        let limit = sum.min(MAX_CONNECTIONS);
+        let mut how = format!(
+            "{MAXCONN}; the limit is upstream-wide, the sum of the servers' maxconn \
+             ({limit}), where HAProxy's is per server"
+        );
+        if sum > MAX_CONNECTIONS {
+            how = format!(
+                "{MAXCONN}; the limit is upstream-wide where HAProxy's is per server, and \
+                 the servers' maxconn add up to {sum}, above anvil's most of \
+                 {MAX_CONNECTIONS}, so the limit is {MAX_CONNECTIONS}"
+            );
+        }
+        for s in servers {
+            self.report.approximate(&s.line, false, &how);
+        }
+        Some(limit)
     }
 
     /// `[upstreams.<name>.tls]` with `sni`, and what each server line says of it.
@@ -1024,13 +1083,14 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
         check: false,
         timing: (2000, 2, 3),
         tls: None,
+        maxconn: None,
     };
     let mut words = TlsWords::default();
     let mut seen = BTreeSet::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let option = option.as_str();
-        if TLS_OPTIONS.contains(&option) && !seen.insert(option) {
+        if ONCE_OPTIONS.contains(&option) && !seen.insert(option) {
             return Err(format!("the server sets {option} twice"));
         }
         let mut value = || options.next().map(String::as_str).unwrap_or("");
@@ -1045,6 +1105,10 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
             "sni" => words.sni = Some(value()),
             "ca-file" => words.ca_file = Some(value()),
             "check-sni" => words.check_sni = Some(value()),
+            "maxconn" => {
+                let n = number(value()).ok_or("bad maxconn")?;
+                server.maxconn = (n > 0).then_some(n);
+            }
             _ => return Err("the server has an option anvil cannot express".into()),
         }
     }

@@ -6956,6 +6956,85 @@ fn servers_with_different_tls_are_not_mixed() {
     compiled(&r);
 }
 
+const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers 502 at once; \
+                       anvil's limit counts live connections including idle pooled ones";
+
+/// `maxconn` on every server becomes one upstream-wide limit, their sum.
+#[test]
+fn server_maxconn_becomes_the_upstream_limit() {
+    let text = backend(" server a 192.0.2.1:80 maxconn 30\n server b 192.0.2.2:80 maxconn 20");
+    let r = run(&text);
+    let v = out(&r);
+    let up = &v["upstreams"]["app"];
+    assert_eq!(up["servers"].as_array().unwrap().len(), 2, "{}", r.toml);
+    assert_eq!(up["max_connections"].as_integer(), Some(50), "{}", r.toml);
+    assert_eq!(up["max_requests_per_client"].as_integer(), Some(50));
+    for needle in ["server a", "server b"] {
+        let u = approximate(&r, &text, needle);
+        assert!(!u.is_security(), "{}", u.reason);
+        assert!(u.reason.contains(MAXCONN), "{}", u.reason);
+        assert!(u.reason.contains("upstream-wide"), "{}", u.reason);
+    }
+    nothing_lost(&r);
+    compiled(&r);
+    // Above anvil's most the sum is clamped, and the note says so.
+    let text =
+        backend(" server a 192.0.2.1:80 maxconn 60000\n server b 192.0.2.2:80 maxconn 70000");
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["max_connections"].as_integer(),
+        Some(100000)
+    );
+    assert_eq!(
+        v["upstreams"]["app"]["max_requests_per_client"].as_integer(),
+        Some(100000)
+    );
+    let u = approximate(&r, &text, "server a");
+    assert!(u.reason.contains("130000"), "{}", u.reason);
+    assert!(u.reason.contains("100000"), "{}", u.reason);
+    compiled(&r);
+    // maxconn 0 is HAProxy's unlimited: no limit is written, nothing is lost.
+    let text = backend(" server a 192.0.2.1:80 maxconn 0\n server b 192.0.2.2:80");
+    let r = run(&text);
+    let v = out(&r);
+    assert_eq!(
+        v["upstreams"]["app"]["servers"].as_array().unwrap().len(),
+        2
+    );
+    assert!(v["upstreams"]["app"].get("max_connections").is_none());
+    nothing_lost(&r);
+    compiled(&r);
+}
+
+/// A limit on some servers only has no upstream-wide form.
+#[test]
+fn server_maxconn_on_some_servers_only_is_refused() {
+    for (first, second, why) in [
+        ("maxconn 5", "", "maxconn"),
+        ("", "maxconn 5", "maxconn"),
+        ("maxconn 0", "maxconn 5", "maxconn"),
+        ("maxconn 5", "maxconn x", "bad maxconn"),
+        ("maxconn 5", "maxconn 5 maxconn 6", "twice"),
+    ] {
+        let text = backend(&format!(
+            " server a 192.0.2.1:80 {first}\n server b 192.0.2.2:80 {second}"
+        ));
+        let r = run(&text);
+        let v = out(&r);
+        assert_eq!(
+            v["upstreams"]["app"]["servers"].as_array().unwrap().len(),
+            1,
+            "{first} / {second}: {}",
+            r.toml
+        );
+        let u = reported(&r, &text, "server b");
+        assert!(!u.is_approximate(), "{}", u.reason);
+        assert!(u.reason.contains(why), "{first} / {second}: {}", u.reason);
+        compiled(&r);
+    }
+}
+
 const TIMEOUT_SERVER: &str = "anvil bounds sending the request and waiting for the response \
                               headers as one span, then each pause between response body \
                               chunks; HAProxy bounds each pause of inactivity throughout, so \
