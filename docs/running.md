@@ -978,8 +978,10 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
   100000, which a larger sum is clamped to with a note. It is an approximation: HAProxy limits
   each server and queues requests past the limit, where anvil's limit is upstream-wide, answers
   502 at once, and counts live connections including idle pooled ones. `maxconn 0` is HAProxy's
-  unlimited and writes nothing. A server with `maxconn` in a backend where the first server has
-  none, or the other way round, is left out with a reason.
+  unlimited, as a missing `maxconn` is. When some servers of a backend are limited and others
+  are not, every server is kept and no limit is written: each `maxconn` line is an approximation,
+  since anvil applies its default upstream limit (1024 connections, a per-client share of an
+  eighth) instead.
 - TLS toward a server: `ssl verify none` with `sni req.hdr(host)` (optionally `,field(1,:)`),
   `sni str(<name>)` or no `sni`, or `ssl verify required` with `ca-file` (an absolute path, or
   `@system-ca`) and optionally `sni`; `check-ssl` (with `ssl` only) and `check-sni`.
@@ -1042,9 +1044,9 @@ Each of these is an entry, with the reason:
 - `timeout client` and the other client-side timeouts: anvil's are global
   (`[global.limits]`).
 - Server options other than those above, `ssl` without `verify`, `verify required` without
-  `ca-file`, a relative `ca-file`, and `check-ssl` without `ssl`. A server whose TLS settings or
-  `maxconn` presence differ from the first server's is left out too: an anvil upstream has one
-  of each for all its servers. Any `default-server` line leaves out every server of its section.
+  `ca-file`, a relative `ca-file`, and `check-ssl` without `ssl`. A server whose TLS settings
+  differ from the first server's is left out too: an anvil upstream has one TLS setting for all
+  its servers. Any `default-server` line leaves out every server of its section.
 - A regex the two engines read otherwise (see above), `hdr(<name>)` with a regex, a header
   substring without `-i`, and a Host regex behind converters.
 
@@ -1106,7 +1108,7 @@ refuse less or route differently; the entry gives the full difference.
 | `ca-file` | anvil trusts the system roots as well |
 | hostname servers, other `balance` | resolved per connection; round-robin |
 | global `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
-| server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers 502 at once where HAProxy queues; idle pooled connections count |
+| server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers 502 at once where HAProxy queues; idle pooled connections count; when only some servers have one, anvil's default limit applies |
 | `lua-load` no rule calls | the script is not run |
 | `tune.ssl.cachesize 0`, `tune.ssl.lifetime` | anvil caches the last 256 TLS sessions and resumes them with no time limit |
 | `tune.ssl.ocsp-update.*` | anvil staples no OCSP responses |

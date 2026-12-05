@@ -1617,7 +1617,6 @@ fn server_lines_with_options_anvil_lacks_are_left_out() {
         "backup",
         "disabled",
         "weight 0",
-        "maxconn 5",
         "ssl",
         "ssl verify none",
         "send-proxy",
@@ -7007,30 +7006,73 @@ fn server_maxconn_becomes_the_upstream_limit() {
     compiled(&r);
 }
 
-/// A limit on some servers only has no upstream-wide form.
+const MAXCONN_MIXED: &str = "servers in this backend have different maxconn; anvil applies \
+                             its default upstream limit (1024 connections, a per-client share \
+                             of an eighth) instead";
+
+/// A limit on some servers only has no upstream-wide form: every server is kept, under
+/// anvil's default limit. `maxconn 0` is unlimited, as a missing one is.
 #[test]
-fn server_maxconn_on_some_servers_only_is_refused() {
-    for (first, second, why) in [
-        ("maxconn 5", "", "maxconn"),
-        ("", "maxconn 5", "maxconn"),
-        ("maxconn 0", "maxconn 5", "maxconn"),
-        ("maxconn 5", "maxconn x", "bad maxconn"),
-        ("maxconn 5", "maxconn 5 maxconn 6", "twice"),
+fn server_maxconn_on_some_servers_only_keeps_every_server() {
+    for servers in [
+        [" maxconn 5", "", ""],
+        ["", " maxconn 10", " maxconn 10"],
+        [" maxconn 0", " maxconn 5", ""],
+        [" maxconn 5", " maxconn 0", " maxconn 0"],
     ] {
         let text = backend(&format!(
-            " server a 192.0.2.1:80 {first}\n server b 192.0.2.2:80 {second}"
+            " server a 192.0.2.1:80{}\n server b 192.0.2.2:80{}\n server c 192.0.2.3:80{}",
+            servers[0], servers[1], servers[2]
+        ));
+        let r = run(&text);
+        let v = out(&r);
+        let up = &v["upstreams"]["app"];
+        assert_eq!(
+            up["servers"].as_array().unwrap().len(),
+            3,
+            "{servers:?}: {}",
+            r.toml
+        );
+        assert!(up.get("max_connections").is_none(), "{}", r.toml);
+        assert!(up.get("max_requests_per_client").is_none(), "{}", r.toml);
+        for (name, option) in ["a", "b", "c"].iter().zip(servers) {
+            let line = line_of(&text, &format!("server {name} "));
+            let entries = at(&r, line);
+            if option.is_empty() {
+                assert!(entries.is_empty(), "{servers:?} {name}: {entries:#?}");
+            } else {
+                assert_eq!(entries.len(), 1, "{servers:?} {name}: {entries:#?}");
+                let u = &entries[0];
+                assert!(u.is_approximate() && !u.is_security(), "{}", u.reason);
+                assert!(u.reason.contains(MAXCONN_MIXED), "{}", u.reason);
+            }
+        }
+        nothing_lost(&r);
+        compiled(&r);
+    }
+}
+
+/// A maxconn anvil cannot read leaves the server out.
+#[test]
+fn an_unreadable_server_maxconn_is_refused() {
+    for (option, why) in [
+        ("maxconn x", "bad maxconn"),
+        ("maxconn 5 maxconn 6", "twice"),
+    ] {
+        let text = backend(&format!(
+            " server a 192.0.2.1:80 maxconn 5\n server b 192.0.2.2:80 {option}"
         ));
         let r = run(&text);
         let v = out(&r);
         assert_eq!(
             v["upstreams"]["app"]["servers"].as_array().unwrap().len(),
             1,
-            "{first} / {second}: {}",
+            "{option}: {}",
             r.toml
         );
         let u = reported(&r, &text, "server b");
         assert!(!u.is_approximate(), "{}", u.reason);
-        assert!(u.reason.contains(why), "{first} / {second}: {}", u.reason);
+        assert!(u.reason.contains(why), "{option}: {}", u.reason);
         compiled(&r);
     }
 }

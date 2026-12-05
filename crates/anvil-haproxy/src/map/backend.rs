@@ -9,6 +9,7 @@ use super::values::{duration, exact_duration, int, millis, number, string, strin
 use super::{Mapper, Proxy};
 use crate::SectionKind;
 use anvil_config::schema::{ExpectStatus, HealthHeaders};
+use anvil_policy::DEFAULT_UPSTREAM_MAX_CONNECTIONS;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use toml::{Table, Value};
@@ -81,7 +82,7 @@ struct Server<'a> {
     /// Check interval in milliseconds, rise and fall.
     timing: (u64, u64, u64),
     tls: Option<ServerTls>,
-    /// `maxconn`, `None` when absent or 0 (HAProxy's unlimited).
+    /// `maxconn` as written; 0 is HAProxy's unlimited.
     maxconn: Option<u64>,
 }
 
@@ -306,18 +307,6 @@ impl<'a> Mapper<'a> {
                          out",
                     );
                 }
-                Ok((server, _))
-                    if out
-                        .first()
-                        .is_some_and(|f| f.maxconn.is_some() != server.maxconn.is_some()) =>
-                {
-                    self.report.reject(
-                        line,
-                        "maxconn is set on some servers of the backend and not on others, and \
-                         an anvil upstream has one connection limit for all its servers; the \
-                         server is left out",
-                    );
-                }
                 Ok((server, hostname)) => {
                     self.report.done(line);
                     if hostname {
@@ -333,14 +322,33 @@ impl<'a> Mapper<'a> {
         out
     }
 
-    /// The `max_connections` of servers that all have a `maxconn`: their sum, at most
-    /// anvil's most. `max_requests_per_client` takes the same value, so no client is held
-    /// to a share of it, as in HAProxy.
+    /// The `max_connections` of servers that all have a `maxconn` above 0: their sum, at
+    /// most anvil's most. `max_requests_per_client` takes the same value, so no client is
+    /// held to a share of it, as in HAProxy. When only some servers are limited, every
+    /// server is kept under anvil's default limit.
     fn maxconn(&mut self, servers: &[Server<'a>]) -> Option<u64> {
-        let sum = servers
+        let limits: Vec<Option<u64>> = servers
             .iter()
-            .map(|s| s.maxconn)
-            .try_fold(0u64, |sum, n| Some(sum.saturating_add(n?)))?;
+            .map(|s| s.maxconn.filter(|n| *n > 0))
+            .collect();
+        if limits.iter().all(Option::is_none) {
+            return None;
+        }
+        if limits.iter().any(Option::is_none) {
+            let how = format!(
+                "servers in this backend have different maxconn; anvil applies its default \
+                 upstream limit ({DEFAULT_UPSTREAM_MAX_CONNECTIONS} connections, a per-client \
+                 share of an eighth) instead"
+            );
+            for s in servers.iter().filter(|s| s.maxconn.is_some()) {
+                self.report.approximate(&s.line, false, &how);
+            }
+            return None;
+        }
+        let sum = limits
+            .iter()
+            .flatten()
+            .fold(0u64, |sum, n| sum.saturating_add(*n));
         let limit = sum.min(MAX_CONNECTIONS);
         let mut how = format!(
             "{MAXCONN}; the limit is upstream-wide, the sum of the servers' maxconn \
@@ -1106,8 +1114,7 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
             "ca-file" => words.ca_file = Some(value()),
             "check-sni" => words.check_sni = Some(value()),
             "maxconn" => {
-                let n = number(value()).ok_or("bad maxconn")?;
-                server.maxconn = (n > 0).then_some(n);
+                server.maxconn = Some(number(value()).ok_or("bad maxconn")?);
             }
             _ => return Err("the server has an option anvil cannot express".into()),
         }
