@@ -272,7 +272,7 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         let own: Vec<String> = args.iter().map(|a| (*a).clone()).collect();
         return !harmless(directive, &own);
     }
-    const PARTS: [&str; 22] = [
+    const PARTS: [&str; 23] = [
         "deny",
         "reject",
         "tarpit",
@@ -296,6 +296,8 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         "ssl-security-level",
         "ssl-min-ver",
         "ssl-max-ver",
+        // A script's tasks and init code can change maps, ACLs and servers.
+        "lua-load",
     ];
     std::iter::once(directive)
         .chain(args.into_iter().map(String::as_str))

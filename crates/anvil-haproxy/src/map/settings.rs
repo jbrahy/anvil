@@ -63,15 +63,33 @@ const SIGALGS: &str = "anvil's TLS listeners use the signature schemes rustls al
 const CLIENT_SIGALGS: &str = "anvil asks no client for a certificate, so client signature \
      algorithms are never used";
 
-const LUA_UNCALLED: &str = "no rule calls Lua (no lua.<name> action, fetch, converter, filter \
-     or service), so the script is left out; anvil does not run the task or init code it may \
-     register either (core.register_task, core.register_init): check the script has none \
-     that changes maps, ACLs or servers";
+/// An uncalled Lua script (controller decision, stricter than spec 4.15): what its tasks
+/// and init code do is unknown and not reproduced.
+const LUA_NOT_RUN: &str = "anvil does not run this script; if it registers tasks or init code \
+     that change maps, ACLs or servers, nothing replaces them";
 
-const LUA_MAPPED: &str = "Lua is called only by the services --service maps to anvil \
-     handlers, so the script is left out; anvil does not run the task or init code it may \
-     register either (core.register_task, core.register_init): check the script has none \
-     that changes maps, ACLs or servers";
+const LUA_MAPPED: &str = "no rule calls Lua except the services --service answers with anvil \
+     handlers; anvil does not run this script; if it registers tasks or init code that change \
+     maps, ACLs or servers, nothing replaces them";
+
+const LUA_PATH: &str = "it only says where Lua modules are found, and no rule calls Lua";
+
+const CHROOT: &str = "anvil has no chroot; it limits its own file access with Landlock on \
+     Linux kernels that support it (Landlock ABI 2, Linux 5.19 or later), unless \
+     [global.sandbox] mode is \"off\"; on other systems, or with the sandbox off, nothing \
+     replaces chroot";
+
+const SESSION_CACHE: &str = "anvil keeps its own cache of 256 TLS sessions (rustls's default) \
+     whatever size this sets";
+
+const NO_SESSION_CACHE: &str = "HAProxy keeps no TLS session cache, so it resumes no session \
+     by its ID; anvil caches the last 256 sessions and resumes them by ID and by the two TLS \
+     1.3 tickets it sends after each handshake";
+
+const SESSION_LIFETIME: &str = "anvil puts no time limit on resuming a TLS session: any of the \
+     last 256 it cached can be resumed however old it is (TLS 1.3 clients are told 24 hours)";
+
+const OCSP_UPDATE: &str = "anvil staples no OCSP responses, so there are none to update";
 
 /// Lines that load Lua or say where it is found.
 const LUA_LOADS: [&str; 3] = ["lua-load", "lua-load-per-thread", "lua-prepend-path"];
@@ -91,8 +109,21 @@ const RESOLVERS: [&str; 7] = [
 enum Verdict {
     Harmless(&'static str),
     Approximate(bool, &'static str),
+    /// Reported, for this reason.
+    Refuse(String),
     /// Reported as before.
     Keep,
+}
+
+/// Whether anything calls Lua.
+enum Lua {
+    /// No word of the config names Lua.
+    Uncalled,
+    /// Only `use-service` rules a `--service` maps.
+    Mapped,
+    Called,
+    /// A line the converter cannot read may call it; why.
+    Unknown(String),
 }
 
 impl Mapper<'_> {
@@ -100,7 +131,16 @@ impl Mapper<'_> {
     /// listeners and every rule are translated.
     pub(crate) fn harmless_settings(&mut self) {
         let cfg = self.cfg;
-        let lua = self.lua_called();
+        let unreadable = unreadable(cfg);
+        let lua = match (&unreadable, self.lua_called()) {
+            (_, Some(true)) => Lua::Called,
+            (Some(why), _) => Lua::Unknown(format!(
+                "{why} may call this Lua, so whether any rule does is unknown; anvil does \
+                 not run it"
+            )),
+            (None, Some(false)) => Lua::Mapped,
+            (None, None) => Lua::Uncalled,
+        };
         let globals = cfg
             .sections
             .iter()
@@ -110,11 +150,12 @@ impl Mapper<'_> {
                 if l.bad.is_some() || self.report.is_accounted(l.d.line) {
                     continue;
                 }
-                match verdict(&l, self.tls, lua) {
+                match verdict(&l, self.tls, &lua) {
                     Verdict::Harmless(note) => self.report.note(l.d.line, note),
                     Verdict::Approximate(security, how) => {
                         self.report.approximate(&l, security, how);
                     }
+                    Verdict::Refuse(why) => self.report.reject(&l, why),
                     Verdict::Keep => {}
                 }
             }
@@ -122,6 +163,18 @@ impl Mapper<'_> {
         for s in unused_resolvers(cfg) {
             // Said by `preflight`, before anything was known of its use.
             self.report.retract(s.line);
+            if let Some(why) = &unreadable {
+                let header = s.header();
+                let line = Line {
+                    d: &header,
+                    section: s,
+                    bad: None,
+                    inherited: false,
+                };
+                self.report
+                    .reject(&line, format!("{NO_EQUIVALENT}, and {why} may name it"));
+                continue;
+            }
             self.report.note(
                 s.line,
                 "no server or rule names this resolvers section, so it is left out",
@@ -161,13 +214,10 @@ impl Mapper<'_> {
     }
 }
 
-fn verdict(l: &Line, tls: bool, lua: Option<bool>) -> Verdict {
+fn verdict(l: &Line, tls: bool, lua: &Lua) -> Verdict {
     let name = l.name();
     match name {
-        "chroot" => Verdict::Harmless(
-            "anvil has no chroot; it confines its own file and port access at startup (its \
-             sandbox)",
-        ),
+        "chroot" => Verdict::Harmless(CHROOT),
         "pidfile" => {
             Verdict::Harmless("anvil writes no pid file; its service manager tracks the process")
         }
@@ -178,10 +228,7 @@ fn verdict(l: &Line, tls: bool, lua: Option<bool>) -> Verdict {
             "anvil runs one worker thread per CPU available to it (TOKIO_WORKER_THREADS sets \
              another number)",
         ),
-        _ if name.starts_with("tune.ssl.") => Verdict::Harmless(
-            "TLS tuning HAProxy's library takes; anvil's (rustls) keeps its own buffers, \
-             caches and record sizes",
-        ),
+        _ if name.starts_with("tune.ssl.") => tls_tuning(&name["tune.ssl.".len()..], l.args()),
         _ if name.starts_with("ssl-default-bind-") && !tls => Verdict::Harmless(BIND_UNUSED),
         "ssl-default-bind-options" => bind_options(l.args()),
         "ssl-default-bind-ciphers" => match l.args() {
@@ -204,13 +251,85 @@ fn verdict(l: &Line, tls: bool, lua: Option<bool>) -> Verdict {
             _ => Verdict::Keep,
         },
         "ssl-default-bind-client-sigalgs" => Verdict::Harmless(CLIENT_SIGALGS),
-        _ if LUA_LOADS.contains(&name) => match lua {
-            None => Verdict::Harmless(LUA_UNCALLED),
-            Some(false) => Verdict::Harmless(LUA_MAPPED),
-            Some(true) => Verdict::Keep,
+        _ if LUA_LOADS.contains(&name) => match (lua, name) {
+            (Lua::Called, _) => Verdict::Keep,
+            (Lua::Unknown(why), _) => Verdict::Refuse(why.clone()),
+            (_, "lua-prepend-path") => Verdict::Harmless(LUA_PATH),
+            (Lua::Uncalled, _) => Verdict::Approximate(true, LUA_NOT_RUN),
+            (Lua::Mapped, _) => Verdict::Approximate(true, LUA_MAPPED),
         },
         _ => Verdict::Keep,
     }
+}
+
+/// `tune.ssl.<key>`: an allowlist. Turning off or limiting session reuse is a SECURITY
+/// approximation, as anvil resumes from rustls's cache of 256 sessions with no time
+/// limit; any key not named here stays reported.
+fn tls_tuning(key: &str, args: &[String]) -> Verdict {
+    match (key, args) {
+        ("default-dh-param", [_]) => Verdict::Harmless(
+            "anvil's TLS listeners offer no finite-field Diffie-Hellman suites, so no DH \
+             parameters are used",
+        ),
+        ("maxrecord" | "hard-maxrecord", [_]) => Verdict::Harmless(
+            "anvil's TLS (rustls) sizes its own records; the record size does not change what \
+             is accepted",
+        ),
+        ("capture-buffer-size", [_]) => Verdict::Harmless(
+            "anvil captures no client cipher lists, so there is no buffer to size",
+        ),
+        ("ssl-ctx-cache-size", [_]) => Verdict::Harmless(
+            "anvil generates no TLS context per name, so there is no context cache to size",
+        ),
+        ("force-private-cache", []) => Verdict::Harmless(
+            "anvil is one process, so its TLS session cache is never shared with another",
+        ),
+        ("keylog", [_]) => Verdict::Harmless(
+            "anvil exposes no TLS session keys, so there is nothing to turn on or off",
+        ),
+        ("cachesize", [n]) => match n.parse::<u64>() {
+            Ok(0) => Verdict::Approximate(true, NO_SESSION_CACHE),
+            Ok(_) => Verdict::Harmless(SESSION_CACHE),
+            Err(_) => Verdict::Keep,
+        },
+        // anvil has no time limit at all, so every lifetime is one it does not hold.
+        ("lifetime", [_]) => Verdict::Approximate(true, SESSION_LIFETIME),
+        (_, [_, ..]) if key.starts_with("ocsp-update.") => Verdict::Approximate(false, OCSP_UPDATE),
+        _ => Verdict::Keep,
+    }
+}
+
+/// The first line whose words the converter cannot know, which may then call Lua or name
+/// a resolvers section, as `line N (what)`.
+fn unreadable(cfg: &HaproxyConfig) -> Option<String> {
+    let include = cfg
+        .preprocessor
+        .iter()
+        .filter(|p| p.name == ".include")
+        .map(|p| (p.line, ".include, whose file is not read"));
+    let environment = cfg
+        .sections
+        .iter()
+        .flat_map(|s| {
+            std::iter::once((s.line, s.env_expansion))
+                .chain(s.directives.iter().map(|d| (d.line, d.env_expansion)))
+        })
+        .filter(|(_, env)| *env)
+        .map(|(line, _)| {
+            (
+                line,
+                "environment variable reference, which is not expanded",
+            )
+        });
+    let continued = cfg
+        .continuation_lines
+        .iter()
+        .map(|line| (*line, "continued line, which HAProxy may read differently"));
+    include
+        .chain(environment)
+        .chain(continued)
+        .min_by_key(|(line, _)| *line)
+        .map(|(line, what)| format!("line {line} ({what})"))
 }
 
 /// `ssl-default-bind-options`: harmless when every option is one anvil's listeners

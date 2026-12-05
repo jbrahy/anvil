@@ -333,6 +333,20 @@ pub fn map_with(
     m.assemble(global, base_dir)
 }
 
+/// `name` as a TOML key: bare when it may be, else quoted (a Lua service name holds no
+/// character a quoted key escapes).
+fn toml_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        name.to_string()
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
 /// A global directive HAProxy applies to the TLS toward servers.
 fn server_tls_default(name: &str) -> bool {
     name.starts_with("ssl-default-server-")
@@ -360,10 +374,10 @@ impl<'a> Mapper<'a> {
                     let limits = table([("max_connections", int(n))]);
                     out.insert("limits".to_string(), Value::Table(limits));
                     self.report.done(&l);
-                    self.report.note(
-                        l.d.line,
-                        "written as [global.limits] max_connections; over it anvil closes \
-                         new connections where HAProxy queues them",
+                    self.report.approximate(
+                        &l,
+                        false,
+                        "over the limit anvil closes new connections, HAProxy queues them",
                     );
                 }
                 _ => self
@@ -691,7 +705,7 @@ impl<'a> Mapper<'a> {
                     if let Value::Table(files) = files {
                         files.insert(service.lua.clone(), Value::Table(stub));
                     }
-                    format!("[handlers.static_files.{}]", service.lua)
+                    format!("[handlers.static_files.{}]", toml_key(&service.lua))
                 }
             };
             self.report.note(

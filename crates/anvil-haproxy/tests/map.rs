@@ -417,14 +417,15 @@ fn approximate_settings_are_reported() {
         "{late:#?}"
     );
 
-    // Closing where HAProxy queues is a behavior note of every config, so the line is
-    // only noted (spec 4.15).
+    // Translated, but anvil closes where HAProxy queues.
     let text = format!("global\n maxconn 10\n{}", front(""));
     let r = run(&text);
+    let u = approximate(&r, &text, "maxconn");
+    assert!(u.reason.starts_with("APPROXIMATE: "), "{}", u.reason);
     assert!(
-        at(&r, line_of(&text, "maxconn")).is_empty(),
-        "{:#?}",
-        r.unsupported
+        !r.notes.iter().any(|n| n.line == line_of(&text, "maxconn")),
+        "{:?}",
+        r.notes
     );
     assert_eq!(r.config.global.limits.max_connections, Some(10));
     for (body, needle) in [
@@ -6780,17 +6781,21 @@ fn harmless_settings_land_in_the_header_not_the_report() {
         " pidfile /run/haproxy.pid",
         " daemon",
         " nbthread 4",
-        " maxconn 1000",
         " tune.ssl.default-dh-param 2048",
         " tune.ssl.cachesize 100000",
+        " tune.ssl.maxrecord 1400",
+        " tune.ssl.hard-maxrecord 16384",
+        " tune.ssl.capture-buffer-size 96",
+        " tune.ssl.ssl-ctx-cache-size 1000",
+        " tune.ssl.force-private-cache",
+        " tune.ssl.keylog on",
         " ssl-default-bind-options prefer-client-ciphers no-sslv3 no-tlsv10 no-tlsv11 \
          no-tls-tickets",
         &format!(" ssl-default-bind-ciphers {MOZILLA_CIPHERS}"),
         " ssl-default-bind-ciphersuites \
          TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
         " ssl-default-bind-client-sigalgs ECDSA+SHA256",
-        " lua-load /etc/haproxy/unused.lua",
-        " lua-load-per-thread /etc/haproxy/lua.d/unused.lua",
+        " lua-prepend-path /etc/haproxy/lua.d/?.lua",
     ];
     let text = format!(
         "{}resolvers dns\n nameserver ns1 192.0.2.53:53\n hold valid 10s\n",
@@ -6812,11 +6817,12 @@ fn harmless_settings_land_in_the_header_not_the_report() {
     for inside in ["nameserver ns1", "hold valid"] {
         assert!(at(&r, line_of(&text, inside)).is_empty(), "{inside}");
     }
-    let lua = harmless(&r, &text, "lua-load /etc");
-    assert!(lua.contains("task") && lua.contains("init"), "{lua}");
-    let maxconn = harmless(&r, &text, "maxconn");
-    assert!(maxconn.contains("max_connections"), "{maxconn}");
-    assert_eq!(r.config.global.limits.max_connections, Some(1000));
+    // Only where Landlock confines anvil does anything stand in for chroot.
+    let chroot = harmless(&r, &text, "chroot");
+    assert!(
+        chroot.contains("Landlock") && chroot.contains("nothing replaces chroot"),
+        "{chroot}"
+    );
     compiled(&r);
     // The TLS versions anvil refuses anyway.
     for options in [
@@ -6902,7 +6908,7 @@ fn a_called_lua_load_or_a_used_resolvers_stays_reported() {
         ] {
             let text = format!("global\n {load}\n{}", front(call));
             let r = run(&text);
-            reported(&r, &text, load);
+            assert!(reported(&r, &text, load).is_security(), "{call}");
             assert!(
                 !r.notes.iter().any(|n| n.line == line_of(&text, load)),
                 "{call}"
@@ -7002,8 +7008,13 @@ fn a_mapped_lua_service_becomes_a_handler_rule_and_a_stub() {
         mapping.is_approximate() && mapping.is_security(),
         "{mapping:?}"
     );
-    // The only Lua call is mapped, so the script's lua-load is a note.
-    harmless(&r, &text, "lua-load");
+    // The only Lua call is mapped: the script is not run, which may leave out tasks.
+    let load = approximate(&r, &text, "lua-load");
+    assert!(
+        load.is_security() && load.reason.contains(LUA_NOT_RUN),
+        "{}",
+        load.reason
+    );
     // The mapping (and the path matchers) are approximate, nothing is lost, and the
     // INCOMPLETE line stays.
     nothing_lost(&r);
@@ -7045,6 +7056,21 @@ fn a_mapped_lua_service_becomes_a_handler_rule_and_a_stub() {
     assert_eq!(
         decide(&p, "GET", "example.com", "/static/a.css", "192.0.2.1"),
         handler("pages")
+    );
+    // The stub note names the table as TOML writes its key.
+    let text = front(" http-request use-service lua.a.b if { path_beg /static }");
+    let r = run_services(&text, &["a.b=static_files"]);
+    assert!(
+        r.toml.contains("[handlers.static_files.\"a.b\"]"),
+        "{}",
+        r.toml
+    );
+    assert!(
+        r.note_lines()
+            .iter()
+            .any(|n| n.starts_with("[handlers.static_files.\"a.b\"] is a stub")),
+        "{:?}",
+        r.note_lines()
     );
     // Handler and site names are apart: one named like a backend takes only its rule.
     let text = front(" http-request use-service lua.app if { path_beg /static }");
@@ -7139,4 +7165,110 @@ fn service_flags_are_bounded_and_checked() {
     // The name of the one click_redirect handler is free when nothing else takes it.
     let services = vec!["click_redirect=static_files".parse().unwrap()];
     assert!(Options::new(services).is_ok());
+}
+
+/// What an uncalled Lua script's line says it leaves out.
+const LUA_NOT_RUN: &str = "anvil does not run this script; if it registers tasks or init \
+                           code that change maps, ACLs or servers, nothing replaces them";
+
+/// No rule calls the script, but its tasks and init code could change maps, ACLs or
+/// servers, which nothing replaces: a SECURITY approximation, not a header note.
+#[test]
+fn an_uncalled_lua_load_is_a_security_approximation() {
+    for load in [
+        "lua-load /etc/haproxy/unused.lua",
+        "lua-load-per-thread /etc/haproxy/lua.d/unused.lua",
+    ] {
+        let text = format!("global\n {load}\n{}", front(""));
+        let r = run(&text);
+        let u = approximate(&r, &text, load);
+        assert!(u.is_security(), "{load}: {}", u.reason);
+        assert!(u.reason.contains(LUA_NOT_RUN), "{load}: {}", u.reason);
+        assert!(
+            !r.notes.iter().any(|n| n.line == line_of(&text, load)),
+            "{load}"
+        );
+        compiled(&r);
+    }
+}
+
+/// TLS tuning is an allowlist: what turns off or limits session reuse is SECURITY,
+/// OCSP updates an approximation, and anything else stays reported.
+#[test]
+fn tls_tuning_anvil_holds_less_than_is_approximate_or_reported() {
+    for (line, needle) in [
+        ("tune.ssl.cachesize 0", "256"),
+        ("tune.ssl.lifetime 30", "time limit"),
+        ("tune.ssl.lifetime 86400", "time limit"),
+    ] {
+        let text = tls_front(&format!(" {line}"));
+        let r = run(&text);
+        let u = approximate(&r, &text, line);
+        assert!(u.is_security(), "{line}: {}", u.reason);
+        assert!(u.reason.contains(needle), "{line}: {}", u.reason);
+        compiled(&r);
+    }
+    for line in [
+        "tune.ssl.ocsp-update.mode on",
+        "tune.ssl.ocsp-update.maxdelay 3600",
+    ] {
+        let text = tls_front(&format!(" {line}"));
+        let r = run(&text);
+        let u = approximate(&r, &text, line);
+        assert!(!u.is_security(), "{line}: {}", u.reason);
+        assert!(u.reason.contains("OCSP"), "{line}: {}", u.reason);
+    }
+    for line in [
+        "tune.ssl.some-future-key on",
+        "tune.ssl.cachesize lots",
+        "tune.ssl.cachesize",
+    ] {
+        let text = tls_front(&format!(" {line}"));
+        let u = reported(&run(&text), &text, line);
+        assert!(!u.is_approximate(), "{line}: {}", u.reason);
+    }
+}
+
+/// A line whose words the converter cannot know (an `.include`, an environment
+/// reference, a continued line) may call Lua or name a resolvers section, so neither is
+/// declared unused; the reason names that line.
+#[test]
+fn an_unreadable_line_keeps_lua_load_and_resolvers_reported() {
+    let base = format!(
+        "global\n lua-load /etc/haproxy/check.lua\n{}resolvers dns\n nameserver ns1 \
+         192.0.2.53:53\n",
+        front("")
+    );
+    for (extra, at_needle, why) in [
+        (".include /etc/haproxy/more.cfg\n", ".include", ".include"),
+        (
+            "backend b\n http-request set-header x-a \"${A}\"\n server c 192.0.2.11:80\n",
+            "set-header x-a",
+            "environment",
+        ),
+        (
+            "backend b\n server c 192.0.2.11:80 \\\n check\n",
+            "server c",
+            "continued",
+        ),
+    ] {
+        let text = format!("{base}{extra}");
+        let r = run(&text);
+        let why = format!("line {} ({why}", line_of(&text, at_needle));
+        // Its tasks are not run either way.
+        assert!(reported(&r, &text, "lua-load").is_security(), "{why}");
+        for needle in ["lua-load", "resolvers dns"] {
+            let found = at(&r, line_of(&text, needle));
+            assert!(
+                found
+                    .iter()
+                    .any(|u| !u.is_approximate() && u.reason.contains(&why)),
+                "{needle} with {why}: {found:#?}"
+            );
+            assert!(
+                !r.notes.iter().any(|n| n.line == line_of(&text, needle)),
+                "{needle} with {why}"
+            );
+        }
+    }
 }
