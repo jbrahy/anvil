@@ -99,7 +99,7 @@ anvil reload [--socket <PATH>]
 anvil admin <CMD> [--field value ...] [--socket <PATH>]
 anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
 anvil import certbot <LETSENCRYPT_DIR> --store <DIR> [--dry-run]
-anvil import haproxy <HAPROXY_CFG> --out <DIR> [--dry-run]
+anvil import haproxy <HAPROXY_CFG> --out <DIR> [--dry-run] [--service <LUA-NAME>=<HANDLER-KIND> ...]
 ```
 
 `import certbot` and `import haproxy` bring certificates or a configuration over from another tool; see [Importing from certbot](docs/running.md#importing-from-certbot) and [Importing from HAProxy](docs/running.md#importing-from-haproxy).
