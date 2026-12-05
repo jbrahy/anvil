@@ -2,7 +2,7 @@
 
 use super::cond::{Approximation, Condition, Conditions, State, acls, combine, host_fetch, named};
 use super::files::{CopiedKind, MapLine, map_lines, plain_host, unique};
-use super::rules::{Kind, ResponseOp, RuleList, respond_503};
+use super::rules::{Chain, Kind, ResponseOp, RuleList, respond_503};
 use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
 use super::{Mapper, Proxy};
@@ -21,6 +21,8 @@ pub(crate) struct Front<'a> {
     rules: RuleList,
     state: State,
     response: Vec<ResponseOp<'a>>,
+    /// What holds after its rules, for the backends it reaches.
+    chain: Chain,
 }
 
 impl<'a> Front<'a> {
@@ -28,6 +30,49 @@ impl<'a> Front<'a> {
     pub fn state(&self) -> &State {
         &self.state
     }
+}
+
+/// For each backend, what holds on every way to it from a translated frontend: the
+/// backends a frontend names in `use_backend` or `default_backend`, every backend when
+/// a target is computed or not trusted, and a `listen` section's own.
+pub(crate) fn reach(fronts: &[Front], proxies: &[Proxy]) -> BTreeMap<String, Chain> {
+    let backends: Vec<&str> = proxies
+        .iter()
+        .filter(|p| p.section.kind != SectionKind::Frontend)
+        .map(|p| p.name)
+        .collect();
+    let mut out: BTreeMap<String, Chain> = BTreeMap::new();
+    for front in fronts {
+        let proxy = &proxies[front.proxy];
+        let mut targets = BTreeSet::new();
+        if proxy.section.kind == SectionKind::Listen {
+            targets.insert(proxy.name);
+        }
+        let mut every = false;
+        for l in proxy
+            .lines
+            .iter()
+            .filter(|l| matches!(l.name(), "use_backend" | "default_backend"))
+        {
+            let target = l.arg(0);
+            if l.bad.is_some() || target.contains(['%', '$']) {
+                every = true;
+            }
+            targets.insert(target);
+        }
+        for backend in backends.iter().filter(|b| every || targets.contains(*b)) {
+            match out.get_mut(*backend) {
+                Some(chain) => {
+                    chain.tls_only &= front.chain.tls_only;
+                    chain.host_set.retain(|v| front.chain.host_set.contains(v));
+                }
+                None => {
+                    out.insert((*backend).to_string(), front.chain.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 impl<'a> Mapper<'a> {
@@ -56,9 +101,15 @@ impl<'a> Mapper<'a> {
             rules: RuleList::default(),
             state: State::default(),
             response: Vec::new(),
+            chain: Chain::default(),
+        };
+        self.chain = Chain {
+            tls_only: front.binds[0].is_empty(),
+            host_set: BTreeSet::new(),
         };
         self.requests(proxy.name, &proxy.lines, &mut front.state, &mut front.rules);
         front.response = self.responses(&proxy.lines);
+        front.chain = std::mem::take(&mut self.chain);
         Some(front)
     }
 

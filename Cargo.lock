@@ -212,6 +212,7 @@ name = "anvil-haproxy"
 version = "0.7.0"
 dependencies = [
  "anvil-config",
+ "anvil-message",
  "anvil-policy",
  "anvil-proxy",
  "http",

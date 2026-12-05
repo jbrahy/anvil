@@ -194,6 +194,15 @@ pub(crate) struct Mapper<'a> {
     pub rate_routed: bool,
     /// Backend rules answering 429 with no rate match of their own phase before them.
     pub unrated_429: Vec<Line<'a>>,
+    /// What the whole config says about Host variables, X-Forwarded-For and set-src.
+    pub idioms: rules::Idioms,
+    /// What holds for the rules being translated now.
+    pub chain: rules::Chain,
+    /// What holds on every way from a translated frontend to each backend.
+    pub reach: BTreeMap<String, rules::Chain>,
+    /// Rules setting a variable from the Host, by line: they emit nothing, and readers
+    /// of the variable use `{host}`.
+    pub host_writers: BTreeMap<usize, (Line<'a>, String)>,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
@@ -219,6 +228,10 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         tls: false,
         rate_routed: false,
         unrated_429: Vec::new(),
+        idioms: rules::Idioms::new(cfg),
+        chain: rules::Chain::default(),
+        reach: BTreeMap::new(),
+        host_writers: BTreeMap::new(),
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -242,6 +255,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     }
     // Only what the backends add is wanted: frontend rules run before any use_backend.
     m.unrated_429.clear();
+    m.reach = frontend::reach(&fronts, &proxies);
     for p in proxies.iter().filter(|p| p.problem.is_none() && p.serves()) {
         let before = State {
             taint: seen.taint.clone(),
@@ -269,6 +283,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
             m.report.approximate(&line, false, rules::RETRY_AFTER);
         }
     }
+    m.host_writers_read();
     m.unread_acls(&proxies);
     m.sweep();
     m.assemble(global, base_dir)

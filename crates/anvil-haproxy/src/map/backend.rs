@@ -126,11 +126,13 @@ impl<'a> Mapper<'a> {
         }
         if !listen {
             self.report.done(&proxy.header());
+            self.chain = self.reach.get(proxy.name).cloned().unwrap_or_default();
             self.requests(proxy.name, lines, &mut state, &mut site.rules);
             for op in self.responses(lines) {
                 op.done(&mut self.report);
                 site.response.push((op.name, op.op));
             }
+            self.chain = Default::default();
             for l in lines
                 .iter()
                 .filter(|l| l.name() == "mode" && l.bad.is_none())

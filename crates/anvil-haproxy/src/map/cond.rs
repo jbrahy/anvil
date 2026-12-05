@@ -233,6 +233,18 @@ pub(crate) fn host_fetch(expression: &str) -> Option<HostFetch<'_>> {
     })
 }
 
+/// Whether `expression` (the inside of `%[...]`) is the Host as anvil's `{host}` stands
+/// for it: `hdr(host)` or `req.hdr(host)`, perhaps with `lower` and `field(1,:)`.
+pub(crate) fn host_expression(expression: &str) -> bool {
+    let plain = expression
+        .strip_prefix("req.")
+        .unwrap_or(expression)
+        .strip_prefix("hdr(")
+        .and_then(|h| h.strip_suffix(')'))
+        .is_some_and(|h| h.eq_ignore_ascii_case("host"));
+    plain || host_fetch(expression).is_some_and(|f| f.lookup.is_none())
+}
+
 /// ACL names HAProxy predefines.
 const PREDEFINED: [&str; 20] = [
     "FALSE",
@@ -344,7 +356,7 @@ impl Taint {
         }
     }
 
-    fn header(&self, name: &str) -> bool {
+    pub fn header(&self, name: &str) -> bool {
         self.all || self.headers.contains(name)
     }
 }

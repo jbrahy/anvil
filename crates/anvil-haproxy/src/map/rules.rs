@@ -1,11 +1,15 @@
 //! `http-request` and `http-response` lines.
 
 use super::Mapper;
-use super::cond::{Approximation, Condition, Conditions, State, Track, acls, scoped};
+use super::cond::{
+    Approximation, Condition, Conditions, State, Track, acls, host_expression, scoped,
+};
 use super::regex;
 use super::report::Report;
 use super::section::{Line, Setting, setting};
 use super::values::{PROXY_OWNED, duration, header_name, int, literal, millis, one, string, table};
+use crate::HaproxyConfig;
+use std::collections::BTreeSet;
 use toml::{Table, Value};
 
 pub(crate) const RETRY_AFTER: &str =
@@ -90,15 +94,22 @@ pub(crate) fn respond_503() -> Table {
 
 /// A translated action, before it joins the rules.
 struct Action {
+    /// Empty when anvil does what the rule does without one.
     value: Table,
     kind: Kind,
     effect: Effect,
     /// Lines the action reads besides its own.
     reads: Vec<usize>,
-    /// A `deny` or `tarpit`, and with which status.
+    /// A `deny`, `tarpit` or `return` of 400 or more, and with which status.
     refuses: Option<u16>,
-    /// How the action itself differs, in a way that lets more requests through.
-    approximation: Option<&'static str>,
+    /// How the action itself differs, and whether that is security relevant.
+    approximations: Vec<(bool, &'static str)>,
+    /// How an action that emits nothing differs when the rule has a condition: anvil
+    /// does it for every request.
+    conditional: Option<&'static str>,
+    notes: Vec<&'static str>,
+    /// The variable this rule sets from the Host.
+    host_var: Option<String>,
 }
 
 enum Effect {
@@ -116,10 +127,114 @@ impl Action {
             effect: Effect::None,
             reads: Vec::new(),
             refuses: None,
-            approximation: None,
+            approximations: Vec::new(),
+            conditional: None,
+            notes: Vec::new(),
+            host_var: None,
         }
     }
+
+    /// What anvil does without a rule.
+    fn nothing(effect: Effect) -> Action {
+        let mut action = Action::new(Table::new(), Kind::Plain);
+        action.effect = effect;
+        action
+    }
 }
+
+/// What the whole config says about the rules of sections 4.9 and 4.10 of the design.
+#[derive(Debug, Default)]
+pub(crate) struct Idioms {
+    /// Variables whose every writer is an unconditional `http-request set-var(<v>)` of
+    /// the Host, and that nothing else (Lua included) could set.
+    host_vars: BTreeSet<String>,
+    /// Variables an `http-request set-var` sets from the client's X-Forwarded-For.
+    xff_vars: BTreeSet<String>,
+    /// Some line changes the client address that `%[src]` reads.
+    set_src: bool,
+}
+
+/// The variable a word sets or clears, as in `set-var(txn.a)` or
+/// `do-resolve(txn.a,dns)`.
+fn written_var(word: &str) -> Option<&str> {
+    ["set-var(", "set-var-fmt(", "unset-var(", "do-resolve("]
+        .iter()
+        .find_map(|p| word.strip_prefix(p))
+        .map(|rest| rest.split([',', ')']).next().unwrap_or(""))
+}
+
+impl Idioms {
+    pub fn new(cfg: &HaproxyConfig) -> Idioms {
+        let mut out = Idioms::default();
+        let directives = cfg.sections.iter().flat_map(|s| &s.directives);
+        let mut writers: std::collections::BTreeMap<&str, bool> = Default::default();
+        let mut lua = false;
+        for d in directives {
+            let words = || std::iter::once(&d.name).chain(&d.args);
+            lua |= words().any(|w| w.contains("lua"));
+            out.set_src |= words().any(|w| w.contains("set-src"));
+            for (i, word) in d.args.iter().enumerate() {
+                let Some(var) = written_var(word) else {
+                    continue;
+                };
+                let set = d.name == "http-request" && i == 0 && *word == format!("set-var({var})");
+                let from_host = set && d.args.len() == 2 && host_expression(&d.args[1]);
+                *writers.entry(var).or_insert(true) &= from_host;
+                let next = d.args.get(i + 1).map(|w| w.to_ascii_lowercase());
+                if set && next.is_some_and(|w| w.contains("x-forwarded-for")) {
+                    out.xff_vars.insert(var.to_string());
+                }
+            }
+        }
+        if !lua {
+            out.host_vars = writers
+                .into_iter()
+                .filter(|(var, host)| *host && scoped(var))
+                .map(|(var, _)| var.to_string())
+                .collect();
+        }
+        out
+    }
+}
+
+/// What holds for the rules being translated, from the listeners that reach them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Chain {
+    /// Every listener that reaches the rules is TLS only.
+    pub tls_only: bool,
+    /// Host variables an earlier rule set for every request that reaches here.
+    pub host_set: BTreeSet<String>,
+}
+
+/// How `{host}` differs from the Host HAProxy copies.
+const HOST: &str = "anvil's {host} is the Host in lower case, without its port or a trailing \
+     dot, where HAProxy copies it as sent; a request without a Host gets 400 from anvil \
+     before any rule, where HAProxy would leave the host empty";
+
+/// How a redirect to the request's own URI differs.
+const SLASHES: &str = "a path starting with \"//\" is sent back starting with one \"/\", where \
+     HAProxy would send a Location naming another host";
+
+const EMPTY_RETURN: &str =
+    "anvil's answer carries Content-Type: text/plain; charset=utf-8, HAProxy's empty one none";
+
+const XFF_CONDITIONAL: &str = "anvil sets X-Forwarded-For to the client address for every \
+     request; where the condition does not hold HAProxy forwards what the client sent";
+
+const XFF_SET_SRC: &str = "the configuration has set-src: HAProxy sends the address %[src] \
+     holds when this rule runs, anvil the client address it settles on";
+
+const XFP_CONDITIONAL: &str = "anvil sets X-Forwarded-Proto to https for every request on a \
+     TLS listener; where the condition does not hold HAProxy forwards what the client sent";
+
+const CLIENT_XFF: &str = "anvil never forwards a client-supplied X-Forwarded-For; the upstream \
+     will see only the real client address";
+
+const CAPTURE: &str = "anvil logs Host in every access-log line";
+
+const LOG_FORMAT: &str = "the value holds a log-format expression, which anvil cannot evaluate";
+const HOST_CHANGED: &str = "an earlier rule may change the Host this copies";
+const PATH_CHANGED: &str = "an earlier rule may change the path this redirect carries";
 
 /// The words before the condition, and the condition.
 fn split_condition(words: &[String]) -> (&[String], &[String]) {
@@ -206,22 +321,46 @@ impl<'a> Mapper<'a> {
                         };
                         state.tracks.insert(*slot, track);
                     }
-                    match list.push(
-                        line.d.line,
-                        condition.matcher.clone(),
-                        action.value,
-                        action.kind,
-                    ) {
+                    let emits = !action.value.is_empty();
+                    let placed = if emits {
+                        list.push(
+                            line.d.line,
+                            condition.matcher.clone(),
+                            action.value,
+                            action.kind,
+                        )
+                    } else {
+                        list.covered(&condition.matcher).map_or(Ok(()), Err)
+                    };
+                    // Accounted once every reader of the variable is known.
+                    let deferred = placed.is_ok() && action.host_var.is_some();
+                    match placed {
                         Ok(()) => {
                             if let Effect::Header(name) = action.effect {
                                 state.taint.headers.insert(name);
                             }
+                            if let Some(var) = action.host_var {
+                                // anvil has no such variable for a condition to read.
+                                state.taint.vars.insert(var.clone());
+                                self.chain.host_set.insert(var.clone());
+                                self.host_writers.insert(line.d.line, (*line, var));
+                            }
                             for used in action.reads {
                                 self.report.translated.insert(used);
                             }
-                            self.approximations(line, &condition, action.refuses.is_some());
-                            if let Some(how) = action.approximation {
-                                self.report.approximate(line, true, how);
+                            // What anvil does without a rule it does whatever the condition.
+                            if emits {
+                                self.approximations(line, &condition, action.refuses.is_some());
+                            } else if let Some(how) = action.conditional
+                                && !condition.matcher.is_empty()
+                            {
+                                self.report.approximate(line, false, how);
+                            }
+                            for (security, how) in action.approximations {
+                                self.report.approximate(line, security, how);
+                            }
+                            for note in action.notes {
+                                self.report.note(line.d.line, note);
                             }
                             state.rated |= condition
                                 .approximations
@@ -237,7 +376,9 @@ impl<'a> Mapper<'a> {
                         }
                         Err(by) => self.unreachable(line, by),
                     }
-                    self.used(line, &condition);
+                    if !deferred {
+                        self.used(line, &condition);
+                    }
                 }
                 Err(mut why) => {
                     if line.arg(0) == "allow" {
@@ -333,19 +474,34 @@ impl<'a> Mapper<'a> {
                 // `timeout connect` has a second meaning, which is not translated.
                 action.reads.extend(from);
                 action.refuses = Some(s);
-                action.approximation = Some(
+                action.approximations.push((
+                    true,
                     "anvil holds at most [global.limits] max_tarpit (1024) tarpitted requests \
                      and answers further ones at once",
-                );
+                ));
                 Ok(action)
             }
-            ("redirect", _) => redirect(args),
+            ("redirect", _) => self.redirect(args, state),
+            ("return", _) => respond(args),
+            ("capture", [fetch, "len", n])
+                if host_expression(fetch) && n.parse::<u16>().is_ok() =>
+            {
+                let mut action = Action::nothing(Effect::None);
+                action.notes.push(CAPTURE);
+                Ok(action)
+            }
             ("set-header", [name, value]) => {
                 let name = rewritable(name)?;
-                let value = literal(value)?;
+                if let Some(action) = self.forwarding(&name, value)? {
+                    return Ok(action);
+                }
+                let (value, host) = self.template(value, state, false)?;
                 let set = table([("name", string(&name)), ("value", string(value))]);
                 let mut action = Action::new(one("set_header", Value::Table(set)), Kind::Plain);
                 action.effect = Effect::Header(name);
+                if host {
+                    action.approximations.push((false, HOST));
+                }
                 Ok(action)
             }
             ("del-header", [name]) => {
@@ -363,6 +519,17 @@ impl<'a> Mapper<'a> {
                     .and_then(|v| v.strip_suffix(')'))
                     .filter(|v| scoped(v))
                     .ok_or("only txn and req variables without options are translated")?;
+                if let [fetch] = args
+                    && host_expression(fetch)
+                    && self.idioms.host_vars.contains(name)
+                {
+                    if state.taint.header("host") {
+                        return Err(HOST_CHANGED.to_string());
+                    }
+                    let mut action = Action::nothing(Effect::None);
+                    action.host_var = Some(name.to_string());
+                    return Ok(action);
+                }
                 let value = match args {
                     [e] => e.strip_prefix("str(").and_then(|e| e.strip_suffix(')')),
                     _ => None,
@@ -374,6 +541,219 @@ impl<'a> Mapper<'a> {
             }
             _ if verb.starts_with("track-sc") => self.track(section, verb, args, state),
             _ => Err("anvil has no equivalent of this action or of its arguments".to_string()),
+        }
+    }
+
+    /// X-Forwarded-For and X-Forwarded-Proto values anvil sets itself, or refuses.
+    /// `None`: an ordinary header.
+    fn forwarding(&self, name: &str, value: &str) -> Result<Option<Action>, String> {
+        let lower = value.to_ascii_lowercase();
+        let client = ["%[req.hdr(x-forwarded-for)]", "%[hdr(x-forwarded-for)]"]
+            .iter()
+            .any(|f| lower.contains(f))
+            || self
+                .idioms
+                .xff_vars
+                .iter()
+                .any(|v| lower.contains(&format!("%[var({})]", v.to_ascii_lowercase())));
+        match name {
+            "x-forwarded-for" if value == "%[src]" => {
+                let mut action = Action::nothing(Effect::Header(name.to_string()));
+                action.conditional = Some(XFF_CONDITIONAL);
+                if self.idioms.set_src {
+                    action.approximations.push((true, XFF_SET_SRC));
+                }
+                Ok(Some(action))
+            }
+            // With or without the client address after it.
+            "x-forwarded-for" if client => Err(CLIENT_XFF.to_string()),
+            "x-forwarded-proto" if value == "https" && self.chain.tls_only => {
+                let mut action = Action::nothing(Effect::Header(name.to_string()));
+                action.conditional = Some(XFP_CONDITIONAL);
+                Ok(Some(action))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `value`, a log-format string, as an anvil template: braces escaped, and each
+    /// `%[...]` that is the Host, or a variable set from it, as `{host}`. Whether
+    /// `{host}` is used comes second. In a `response` only such a variable can be.
+    fn template(
+        &self,
+        value: &str,
+        state: &State,
+        response: bool,
+    ) -> Result<(String, bool), &'static str> {
+        if value.is_empty() || value.trim() != value {
+            return Err("the value is empty or has surrounding space");
+        }
+        if !value.chars().all(|c| (' '..='~').contains(&c)) {
+            return Err("the value holds a character anvil does not allow in a header");
+        }
+        if value.starts_with('@') {
+            return Err("anvil would read the value as a list reference");
+        }
+        let escape = |text: &str| text.replace('{', "{{").replace('}', "}}");
+        let (mut out, mut host, mut rest) = (String::new(), false, value);
+        while let Some(at) = rest.find('%') {
+            out.push_str(&escape(&rest[..at]));
+            let after = &rest[at + 1..];
+            let (expression, tail) = after
+                .strip_prefix('[')
+                .and_then(|a| a.split_once(']'))
+                .ok_or(LOG_FORMAT)?;
+            let var = expression
+                .strip_prefix("var(")
+                .and_then(|v| v.strip_suffix(')'))
+                .filter(|v| self.chain.host_set.contains(*v))
+                .filter(|v| !response || v.starts_with("txn."));
+            if var.is_none() {
+                if response || !host_expression(expression) {
+                    return Err(LOG_FORMAT);
+                }
+                if state.taint.header("host") {
+                    return Err(HOST_CHANGED);
+                }
+            }
+            out.push_str("{host}");
+            host = true;
+            rest = tail;
+        }
+        out.push_str(&escape(rest));
+        Ok((out, host))
+    }
+
+    /// `redirect scheme|prefix|location <target> [code N] [drop-query]`.
+    fn redirect(&self, args: &[&str], state: &State) -> Result<Action, String> {
+        let [kind, target, options @ ..] = args else {
+            return Err("incomplete redirect".to_string());
+        };
+        let (mut code, mut drop_query, mut options) = (302, false, options);
+        loop {
+            match options {
+                [] => break,
+                ["code", n, rest @ ..] => {
+                    code = n
+                        .parse()
+                        .ok()
+                        .filter(|c| matches!(c, 301 | 302 | 303 | 307 | 308))
+                        .ok_or("not a redirect status anvil sends")?;
+                    options = rest;
+                }
+                ["drop-query", rest @ ..] => {
+                    drop_query = true;
+                    options = rest;
+                }
+                ["set-cookie" | "clear-cookie", ..] => {
+                    return Err("anvil's redirect sets no cookie".to_string());
+                }
+                ["append-slash", ..] => {
+                    return Err(
+                        "anvil cannot add a slash to only the paths that lack one".to_string()
+                    );
+                }
+                _ => return Err("anvil's redirect has no such option".to_string()),
+            }
+        }
+        // `{path}` and `{uri}` are the path (and query) as received, which is what
+        // HAProxy appends.
+        let uri = if drop_query { "{path}" } else { "{uri}" };
+        let carries_path = matches!(*kind, "scheme" | "prefix");
+        if carries_path && (state.taint.all || state.taint.path) {
+            return Err(PATH_CHANGED.to_string());
+        }
+        let mut approximations = Vec::new();
+        let location = match *kind {
+            "scheme" => {
+                let scheme = target.split_at_checked(1).is_some_and(|(first, rest)| {
+                    first.chars().all(|c| c.is_ascii_alphabetic())
+                        && rest
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                });
+                if !scheme {
+                    return Err("the scheme is not a plain scheme name".to_string());
+                }
+                if state.taint.header("host") {
+                    return Err(HOST_CHANGED.to_string());
+                }
+                approximations.push((false, HOST));
+                format!("{target}://{{host}}{uri}")
+            }
+            // HAProxy inserts nothing for the prefix "/".
+            "prefix" if *target == "/" => {
+                approximations.push((false, SLASHES));
+                uri.to_string()
+            }
+            "prefix" | "location" => {
+                let (text, host) = self.template(target, state, false)?;
+                if host {
+                    approximations.push((false, HOST));
+                }
+                // `drop-query` has no effect on a location.
+                if *kind == "prefix" {
+                    format!("{text}{uri}")
+                } else {
+                    text
+                }
+            }
+            _ => return Err("not a redirect anvil has".to_string()),
+        };
+        let redirect = table([("status", int(code)), ("location", string(location))]);
+        let mut action = Action::new(one("redirect", Value::Table(redirect)), Kind::Terminal);
+        action.approximations = approximations;
+        Ok(action)
+    }
+
+    /// Mark each rule setting a variable from the Host as translated, when every line
+    /// reading the variable is: anvil itself has no such variable.
+    pub(crate) fn host_writers_read(&mut self) {
+        let writers = std::mem::take(&mut self.host_writers);
+        let lost = |report: &Report, line: usize| {
+            !report.translated.contains(&line)
+                || report
+                    .unsupported
+                    .iter()
+                    .any(|u| u.line == line && !u.is_approximate())
+        };
+        for (line_no, (line, var)) in writers {
+            // Inherited by another proxy, where it was not translated.
+            let refused = self
+                .report
+                .unsupported
+                .iter()
+                .any(|u| u.line == line_no && !u.is_approximate());
+            if refused {
+                continue;
+            }
+            let read = format!("var({var})");
+            let reader = self
+                .cfg
+                .sections
+                .iter()
+                .flat_map(|s| &s.directives)
+                .filter(|d| {
+                    d.args.iter().any(|w| {
+                        w.match_indices(&read).any(|(at, _)| {
+                            let before = w[..at].chars().next_back();
+                            let after = w[at + read.len()..].chars().next();
+                            before != Some('-') && matches!(after, Some(')' | ',' | ']') | None)
+                        })
+                    })
+                })
+                .map(|d| d.line)
+                .find(|l| lost(&self.report, *l));
+            match reader {
+                None => self.report.done(&line),
+                Some(at) => self.report.reject(
+                    &line,
+                    format!(
+                        "line {at} reads the variable and is not translated, and anvil has no \
+                         variable set from the Host"
+                    ),
+                ),
+            }
         }
     }
 
@@ -441,6 +821,7 @@ impl<'a> Mapper<'a> {
 
     /// The `http-response` lines of a proxy: unconditional literal header changes.
     pub(crate) fn responses(&mut self, lines: &[Line<'a>]) -> Vec<ResponseOp<'a>> {
+        let state = State::default();
         let mut out = Vec::new();
         let mut stopped = false;
         for line in lines.iter().filter(|l| l.name() == "http-response") {
@@ -455,9 +836,13 @@ impl<'a> Mapper<'a> {
             let translated = match (line.bad, words.as_slice()) {
                 (Some(why), _) => Err(why.to_string()),
                 (None, ["set-header", name, value]) => rewritable(name).and_then(|name| {
-                    let value = literal(value)?;
+                    let (value, host) = self.template(value, &state, true)?;
+                    if host && name == "refresh" {
+                        return Err("anvil takes no placeholder in a Refresh header".to_string());
+                    }
                     let set = table([("name", string(&name)), ("value", string(value))]);
-                    Ok((name, one("set_header", Value::Table(set)), None))
+                    let note = host.then_some((false, HOST));
+                    Ok((name, one("set_header", Value::Table(set)), note))
                 }),
                 (None, ["del-header", name]) => rewritable(name)
                     .map(|name| (name.clone(), one("del_header", string(name)), None)),
@@ -472,7 +857,7 @@ impl<'a> Mapper<'a> {
                         Ok((
                             name,
                             one("replace_header", Value::Table(op)),
-                            Some(REPLACE_HEADER),
+                            Some((true, REPLACE_HEADER)),
                         ))
                     }),
                 _ => Err(
@@ -516,7 +901,8 @@ const REPLACE_HEADER: &str = "anvil leaves a header value holding a character ou
 pub(crate) struct ResponseOp<'a> {
     pub name: String,
     pub op: Table,
-    pub note: Option<&'static str>,
+    /// How it differs, and whether that is security relevant.
+    pub note: Option<(bool, &'static str)>,
     pub line: Line<'a>,
 }
 
@@ -524,10 +910,8 @@ impl ResponseOp<'_> {
     /// Records the rule as translated, with its approximation if it has one.
     pub(crate) fn done(&self, report: &mut Report) {
         report.done(&self.line);
-        if let Some(how) = self.note {
-            // Which values anvil leaves can decide what a client is sent, as for a
-            // cookie flag: count it as security.
-            report.approximate(&self.line, true, how);
+        if let Some((security, how)) = self.note {
+            report.approximate(&self.line, security, how);
         }
     }
 }
@@ -600,46 +984,64 @@ fn rewritable(name: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// `redirect location <url> [code N]` and `redirect prefix <url> drop-query [code N]`.
-fn redirect(args: &[&str]) -> Result<Action, String> {
-    let [kind, target, options @ ..] = args else {
-        return Err("incomplete redirect".to_string());
-    };
-    let (mut code, mut drop_query, mut options) = (302, false, options);
+/// `return [status N] [content-type <t>] [string <s> | lf-string <s>]` as `respond`.
+fn respond(args: &[&str]) -> Result<Action, String> {
+    let (mut status, mut content_type, mut body, mut rest) = (200u16, None, None, args);
     loop {
-        match options {
+        match rest {
             [] => break,
-            ["code", n, rest @ ..] => {
-                code = n
+            ["status", n, tail @ ..] => {
+                status = n
                     .parse()
                     .ok()
-                    .filter(|c| matches!(c, 301 | 302 | 303 | 307 | 308))
-                    .ok_or("not a redirect status anvil sends")?;
-                options = rest;
+                    .filter(|s| (200..=599).contains(s))
+                    .ok_or("anvil answers with a status from 200 to 599")?;
+                rest = tail;
             }
-            ["drop-query", rest @ ..] => {
-                drop_query = true;
-                options = rest;
+            ["content-type", t, tail @ ..] => {
+                let valid =
+                    !t.is_empty() && t.trim() == *t && t.chars().all(|c| (' '..='~').contains(&c));
+                if !valid {
+                    return Err("the content type is not a header value anvil sends".to_string());
+                }
+                content_type = Some(*t);
+                rest = tail;
             }
-            _ => return Err("anvil's redirect has no such option".to_string()),
+            ["string" | "lf-string", s, tail @ ..] if body.is_none() => {
+                if rest[0] == "lf-string" && s.contains('%') {
+                    return Err(LOG_FORMAT.to_string());
+                }
+                body = Some(*s);
+                rest = tail;
+            }
+            [
+                "errorfile" | "errorfiles" | "default-errorfiles" | "file" | "lf-file",
+                ..,
+            ] => {
+                return Err("anvil answers with a string only, never a file".to_string());
+            }
+            ["hdr", ..] => return Err("anvil's answer carries no other header".to_string()),
+            _ => return Err("anvil's return has no such argument".to_string()),
         }
     }
-    let target = literal(target)?;
-    let location = match (*kind, drop_query) {
-        ("location", false) => target.to_string(),
-        // `{path}` is the path as received, which is what HAProxy appends.
-        ("prefix", true) if target != "/" => format!("{target}{{path}}"),
-        _ => {
-            return Err(
-                "anvil reproduces `redirect location` and `redirect prefix ... drop-query` \
-                 only: it cannot keep a query string or the Host as sent"
-                    .to_string(),
-            );
+    let mut respond = table([("status", int(status.into()))]);
+    let mut approximations = Vec::new();
+    match (body, content_type) {
+        (Some(_), None) => {
+            return Err("HAProxy needs a content-type with a string".to_string());
         }
-    };
-    let redirect = table([("status", int(code)), ("location", string(location))]);
-    Ok(Action::new(
-        one("redirect", Value::Table(redirect)),
-        Kind::Terminal,
-    ))
+        (Some(_), Some(_)) if matches!(status, 204 | 304) => {
+            return Err("anvil sends no body with a 204 or 304".to_string());
+        }
+        (Some(body), Some(t)) => {
+            respond.insert("content_type".to_string(), string(t));
+            respond.insert("body".to_string(), string(body));
+        }
+        // HAProxy ignores the content type of an empty answer.
+        (None, _) => approximations.push((false, EMPTY_RETURN)),
+    }
+    let mut action = Action::new(one("respond", Value::Table(respond)), Kind::Terminal);
+    action.refuses = (status >= 400).then_some(status);
+    action.approximations = approximations;
+    Ok(action)
 }

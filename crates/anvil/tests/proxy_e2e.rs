@@ -290,6 +290,13 @@ then = [{ redirect = { status = 301, location = "https://{host}{uri}" } }]
         assert_eq!(r.status, 400, "{target}");
         assert_eq!(r.header("location"), None, "{target}");
     }
+    // Without a Host no rule runs, so `https://{host}{uri}` never becomes `https:///p`
+    // (HAProxy's `redirect scheme https` would send that).
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let r = anvil.roundtrip(&format!("GET /p {version}\r\n\r\n")).await;
+        assert_eq!(r.status, 400, "{version}");
+        assert_eq!(r.header("location"), None, "{version}");
+    }
     assert!(up.seen().is_empty());
 }
 
