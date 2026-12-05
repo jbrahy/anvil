@@ -213,8 +213,8 @@ pub(crate) struct Mapper<'a> {
     pub host_writers: BTreeMap<usize, (Line<'a>, String)>,
     /// The first rule setting X-Forwarded-For from `%[src]`.
     pub xff_line: Option<Line<'a>>,
-    /// Some backend is reached on a way without such a rule or `option forwardfor`.
-    pub xff_bare: bool,
+    /// The backends reached on some way without such a rule or `option forwardfor`.
+    pub xff_bare: Vec<String>,
     /// Plain `option forwardfor` lines, settled once every rule is known.
     pub forwardfor_pending: Vec<forwardfor::Pending<'a>>,
     /// `[trusted_proxies]`, from translated `set-src` rules.
@@ -267,7 +267,7 @@ pub fn map_with(
         reach: BTreeMap::new(),
         host_writers: BTreeMap::new(),
         xff_line: None,
-        xff_bare: false,
+        xff_bare: Vec::new(),
         forwardfor_pending: Vec::new(),
         trusted: Table::new(),
         real_ip_lines: BTreeSet::new(),
@@ -325,10 +325,10 @@ pub fn map_with(
         }
     }
     let forwardfor = m.forwardfor_read(&proxies);
-    if m.xff_bare
+    if !m.xff_bare.is_empty()
         && let Some(line) = m.xff_line.map(|l| l.d.line).or(forwardfor)
     {
-        m.report.note(line, rules::XFF_SOME);
+        m.report.note(line, rules::xff_some(&m.xff_bare));
     }
     m.src_readers_read();
     m.host_writers_read();

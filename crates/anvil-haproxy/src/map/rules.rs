@@ -343,11 +343,19 @@ pub(crate) const XFF_SET_SRC: &str = "the configuration has a set-src, expect-pr
      HAProxy's %[src] may be an address other than anvil's client address at this rule";
 
 /// Once for the config, where X-Forwarded-For is set from `%[src]` or by `option
-/// forwardfor` on some ways only.
-pub(crate) const XFF_SOME: &str = "on backends that neither a rule setting X-Forwarded-For \
-     nor option forwardfor covers, HAProxy passes the client's X-Forwarded-For through, while \
-     anvil sends only the address it sees (after set_real_ip); an upstream that trusted the \
-     passed value gets the proxy's view instead";
+/// forwardfor` on some ways only: `backends` are those reached on a way without either.
+pub(crate) fn xff_some(backends: &[String]) -> String {
+    let named = match backends {
+        [one] => format!("backend {one}"),
+        many => format!("backends {}", many.join(", ")),
+    };
+    format!(
+        "on {named}, which neither a rule setting X-Forwarded-For nor option forwardfor \
+         covers on every way to it, HAProxy passes the client's X-Forwarded-For through, \
+         while anvil sends only the address it sees (after set_real_ip); an upstream that \
+         trusted the passed value gets the proxy's view instead"
+    )
+}
 
 const REAL_IP_CONDITIONAL: &str = "anvil sets X-Real-IP to the client address for every \
      request; where the condition does not hold HAProxy forwards what the client sent";

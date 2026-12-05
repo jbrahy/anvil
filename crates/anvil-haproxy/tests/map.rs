@@ -5304,6 +5304,31 @@ fn option_forwardfor_counts_for_the_x_forwarded_for_note() {
         "{:?}",
         r.notes
     );
+    // It names the backends left uncovered, not the one the option covers.
+    let line = line_of(&text, "option forwardfor");
+    assert!(noted_at(&r, line, "on backend other,"), "{:?}", r.notes);
+    assert!(!noted_at(&r, line, "backend app"), "{:?}", r.notes);
+    let text = forwarding(ff, "", "");
+    assert!(!xff_some(&run(&text)));
+    let text = forwarding("", "", "");
+    assert!(
+        !xff_some(&run(&text)),
+        "nothing sets it anywhere: no anchor"
+    );
+    let text = format!(
+        "{}backend third\n server c 127.0.0.1:19003\n",
+        forwarding(" use_backend third if { path_beg /t }", ff, "")
+    );
+    let r = run(&text);
+    assert!(
+        noted_at(
+            &r,
+            line_of(&text, "option forwardfor"),
+            "on backends other, third,"
+        ),
+        "{:?}",
+        r.notes
+    );
     // Two frontends: covered only where both are.
     let two = |web: &str| {
         format!(
@@ -5313,7 +5338,13 @@ fn option_forwardfor_counts_for_the_x_forwarded_for_note() {
              backend app\n server a 127.0.0.1:19001\n"
         )
     };
-    assert!(xff_some(&run(&two(""))));
+    let r = run(&two(""));
+    assert!(xff_some(&r));
+    assert!(
+        r.notes.iter().any(|n| n.text.contains("on backend app,")),
+        "{:?}",
+        r.notes
+    );
     assert!(!xff_some(&run(&two(ff))));
     assert!(!xff_some(&run(&two(set))));
 }
@@ -7858,6 +7889,11 @@ fn an_edge_shaped_config_imports_whole() {
     }
     let shop_rule = line_of(&text, "X-Forwarded-For %[src]");
     assert!(noted_at(&r, shop_rule, XFF_SOME_NOTE), "{:#?}", r.notes);
+    assert!(
+        noted_at(&r, shop_rule, "on backend blog,"),
+        "{:#?}",
+        r.notes
+    );
     let notes = r.note_lines();
     for says in [
         "[handlers.click_redirect] is a stub for the Lua service follow: fill in \

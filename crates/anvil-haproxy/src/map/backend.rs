@@ -255,7 +255,7 @@ impl<'a> Mapper<'a> {
         let covered =
             chain.xff || forwardfor.is_some() || reached.as_ref().is_some_and(|c| c.covered);
         if reached.is_some() && site.upstream.is_some() && !covered {
-            self.xff_bare = true;
+            self.xff_bare.push(proxy.name.to_string());
         }
         Some(site)
     }
