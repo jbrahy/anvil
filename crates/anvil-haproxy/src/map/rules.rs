@@ -14,6 +14,11 @@ use crate::HaproxyConfig;
 use std::collections::BTreeSet;
 use toml::{Table, Value};
 
+/// Spec 4.16: what a Lua service mapped by `--service` is. Security relevant: what the
+/// script answered, or refused, is unknown.
+const SERVICE_MAPPED: &str = "translated by operator mapping; the handler's behavior was not \
+     compared with the Lua";
+
 pub(crate) const RETRY_AFTER: &str =
     "anvil adds Retry-After to a 429 answered after a rate match, HAProxy does not";
 
@@ -120,6 +125,8 @@ struct Action {
     config_notes: Vec<&'static str>,
     /// The variable this rule sets from the Host.
     host_var: Option<String>,
+    /// The Lua service a `--service` maps this rule's handler from.
+    service: Option<String>,
 }
 
 enum Effect {
@@ -145,6 +152,7 @@ impl Action {
             notes: Vec::new(),
             config_notes: Vec::new(),
             host_var: None,
+            service: None,
         }
     }
 
@@ -170,7 +178,7 @@ pub(crate) struct Idioms {
 
 /// A Lua directive, or a word using a Lua action, fetch, converter or service, all
 /// named `lua.<name>`.
-fn lua_word(word: &str) -> bool {
+pub(crate) fn lua_word(word: &str) -> bool {
     matches!(
         word,
         "lua-load" | "lua-load-per-thread" | "lua-prepend-path"
@@ -488,6 +496,9 @@ impl<'a> Mapper<'a> {
                             if action.reads_src {
                                 self.src_readers.push((*line, self.chain.real_ip));
                             }
+                            if let Some(lua) = action.service {
+                                self.services_used.insert(line.d.line, lua);
+                            }
                             if let Some((name, def)) = action.trusted {
                                 self.trusted.insert(name, Value::Table(def));
                                 self.real_ip_lines.insert(line.d.line);
@@ -779,6 +790,7 @@ impl<'a> Mapper<'a> {
                 Ok(action)
             }
             ("redirect", _) => self.redirect(args, state),
+            ("use-service", [lua]) if lua.starts_with("lua.") => self.service(&lua[4..]),
             ("return", _) => respond(args),
             ("capture", [fetch, "len", n])
                 if host_expression(fetch) && n.parse::<u16>().is_ok() =>
@@ -934,6 +946,21 @@ impl<'a> Mapper<'a> {
         }
         out.push_str(&escape(rest));
         Ok((out, host))
+    }
+
+    /// `use-service lua.<lua>`: the handler a `--service` names, at the rule's place
+    /// (spec 4.16). Without one the Lua is not run, so the rule is refused.
+    fn service(&self, lua: &str) -> Result<Action, String> {
+        let service = self.options.service(lua).ok_or_else(|| {
+            format!(
+                "anvil does not run Lua; give --service {lua}=<handler kind> to answer with \
+                 an anvil handler (kinds: click_redirect, static_files)"
+            )
+        })?;
+        let mut action = Action::new(one("handler", string(service.handler())), Kind::Terminal);
+        action.approximations.push((true, SERVICE_MAPPED));
+        action.service = Some(lua.to_string());
+        Ok(action)
     }
 
     /// `redirect scheme|prefix|location <target> [code N] [drop-query]`.

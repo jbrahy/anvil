@@ -111,6 +111,11 @@ enum ImportFrom {
         /// Report what would be written and write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Answer `http-request use-service lua.<lua-name>` with an anvil handler of this
+        /// kind (click_redirect or static_files). Its settings are left empty for you to
+        /// fill in; anvil refuses the config until then. Repeatable, at most 16.
+        #[arg(long = "service", value_name = "LUA-NAME=HANDLER-KIND")]
+        services: Vec<anvil_haproxy::Service>,
     },
 }
 
@@ -338,8 +343,20 @@ fn reload(socket: Option<PathBuf>) -> ExitCode {
 }
 
 /// `anvil import haproxy`.
-fn import_haproxy(config: &Path, out: &Path, dry_run: bool) -> ExitCode {
-    match convert_haproxy(config, out, dry_run) {
+fn import_haproxy(
+    config: &Path,
+    out: &Path,
+    dry_run: bool,
+    services: Vec<anvil_haproxy::Service>,
+) -> ExitCode {
+    let options = match anvil_haproxy::Options::new(services) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    match convert_haproxy(config, out, dry_run, &options) {
         Ok(complete) => ExitCode::from(u8::from(!complete)),
         Err(message) => {
             eprintln!("error: {message}");
@@ -367,7 +384,12 @@ fn read_haproxy(config: &Path) -> std::io::Result<String> {
 }
 
 /// Whether everything was translated exactly; `Err` when there is no usable output.
-fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, String> {
+fn convert_haproxy(
+    config: &Path,
+    out: &Path,
+    dry_run: bool,
+    options: &anvil_haproxy::Options,
+) -> Result<bool, String> {
     let shown = config.display();
     let text = read_haproxy(config).map_err(|e| format!("{shown} cannot be read: {e}"))?;
     let parsed = anvil_haproxy::parse(&text).map_err(|e| format!("{shown}: {e}"))?;
@@ -375,7 +397,7 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let result = anvil_haproxy::map(&parsed, base).map_err(|e| e.to_string())?;
+    let result = anvil_haproxy::map_with(&parsed, base, options).map_err(|e| e.to_string())?;
     // A closed stdout must not turn the exit code into a panic.
     let mut stdout = std::io::stdout();
     for line in result.note_lines() {
@@ -412,8 +434,22 @@ fn convert_haproxy(config: &Path, out: &Path, dry_run: bool) -> Result<bool, Str
             "no listener could be translated, so no anvil.toml is written",
         ));
     }
-    // What `anvil validate` would say of the files about to be written.
-    if let Err(diagnostics) = anvil::compile_policy(&result.loaded(&out.join("anvil.toml"))) {
+    // What `anvil validate` would say of the files about to be written. The handler
+    // stubs `--service` writes are refused until filled in, so their names are taken as
+    // known and only the rest is checked.
+    let loaded = result.loaded(&out.join("anvil.toml"));
+    let handlers = &loaded.config.handlers;
+    let compiled = if handlers.click_redirect.is_some() || !handlers.static_files.is_empty() {
+        let mut names: std::collections::BTreeSet<String> =
+            handlers.static_files.keys().cloned().collect();
+        if handlers.click_redirect.is_some() {
+            names.insert("click_redirect".to_string());
+        }
+        anvil_policy::Policy::compile_with_handlers(&loaded, &names).map(|_| ())
+    } else {
+        anvil::compile_policy(&loaded).map(|_| ())
+    };
+    if let Err(diagnostics) = compiled {
         for d in diagnostics {
             // A diagnostic can quote a value, which can be a credential.
             eprintln!("{}", unquoted(&d.message).escape_debug());
@@ -638,8 +674,9 @@ fn main() -> ExitCode {
                     config,
                     out,
                     dry_run,
+                    services,
                 },
-        } => import_haproxy(&config, &out, dry_run),
+        } => import_haproxy(&config, &out, dry_run, services),
         Command::Validate { config, verbose } => {
             // Said whether or not the config loads: a skipped conf.d is often why it does not.
             if let Some(w) = anvil_config::confd::skipped_confd_warning(&config) {

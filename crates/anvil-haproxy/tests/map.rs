@@ -1,6 +1,8 @@
 //! Mapping a parsed haproxy.cfg to anvil's configuration. All hosts are examples.
 
-use anvil_haproxy::{MapResult, Unsupported, map, parse, write_output, write_report};
+use anvil_haproxy::{
+    MapResult, Options, Service, Unsupported, map, map_with, parse, write_output, write_report,
+};
 use anvil_policy::{Host, NoCounters, NormalizedPath, Outcome, Policy, RequestFacts};
 use std::path::{Path, PathBuf};
 
@@ -415,9 +417,16 @@ fn approximate_settings_are_reported() {
         "{late:#?}"
     );
 
+    // Closing where HAProxy queues is a behavior note of every config, so the line is
+    // only noted (spec 4.15).
     let text = format!("global\n maxconn 10\n{}", front(""));
-    let u = approximate(&run(&text), &text, "maxconn");
-    assert!(u.reason.starts_with("APPROXIMATE: "), "{}", u.reason);
+    let r = run(&text);
+    assert!(
+        at(&r, line_of(&text, "maxconn")).is_empty(),
+        "{:#?}",
+        r.unsupported
+    );
+    assert_eq!(r.config.global.limits.max_connections, Some(10));
     for (body, needle) in [
         (
             "\nbackend x\n balance source\n server a 127.0.0.1:2",
@@ -6723,4 +6732,411 @@ fn the_upstream_timeout_note_names_the_settings() {
         .find(|n| n.contains("toward upstreams"))
         .unwrap();
     assert!(note.contains("connect_timeout"), "{note}");
+}
+
+/// A config with `global` holding `settings` and one TLS frontend.
+fn tls_front(settings: &str) -> String {
+    format!(
+        "global\n{settings}\ndefaults\n mode http\nfrontend web\n bind 127.0.0.1:18443 ssl \
+         crt-list certs.crt-list alpn h2,http/1.1\n default_backend app\nbackend app\n \
+         server a 192.0.2.10:80\n"
+    )
+}
+
+/// The note given for the line holding `needle`, which is in the header and not in
+/// the report.
+fn harmless(r: &MapResult, text: &str, needle: &str) -> String {
+    let line = line_of(text, needle);
+    assert!(
+        at(r, line).is_empty(),
+        "line {line} ({needle:?}) is reported: {:#?}",
+        at(r, line)
+    );
+    let note = r
+        .notes
+        .iter()
+        .find(|n| n.line == line)
+        .unwrap_or_else(|| panic!("line {line} ({needle:?}) has no note\n{}", r.toml));
+    assert!(
+        r.toml.contains(&format!("#   haproxy line {line}: ")),
+        "{needle:?}: {}",
+        r.toml
+    );
+    note.text.clone()
+}
+
+/// The ciphers Mozilla's intermediate profile lists: every TLS 1.2 suite anvil offers,
+/// and two it does not.
+const MOZILLA_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+     ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:\
+     ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384";
+
+/// Spec 4.15: settings anvil needs no equivalent of are one header note each, not a
+/// report entry.
+#[test]
+fn harmless_settings_land_in_the_header_not_the_report() {
+    let settings = [
+        " chroot /var/empty",
+        " pidfile /run/haproxy.pid",
+        " daemon",
+        " nbthread 4",
+        " maxconn 1000",
+        " tune.ssl.default-dh-param 2048",
+        " tune.ssl.cachesize 100000",
+        " ssl-default-bind-options prefer-client-ciphers no-sslv3 no-tlsv10 no-tlsv11 \
+         no-tls-tickets",
+        &format!(" ssl-default-bind-ciphers {MOZILLA_CIPHERS}"),
+        " ssl-default-bind-ciphersuites \
+         TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+        " ssl-default-bind-client-sigalgs ECDSA+SHA256",
+        " lua-load /etc/haproxy/unused.lua",
+        " lua-load-per-thread /etc/haproxy/lua.d/unused.lua",
+    ];
+    let text = format!(
+        "{}resolvers dns\n nameserver ns1 192.0.2.53:53\n hold valid 10s\n",
+        tls_front(&settings.join("\n"))
+    );
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}\n{}", r.unsupported, r.toml);
+    assert!(!r.toml.contains("# INCOMPLETE:"), "{}", r.toml);
+    for s in settings {
+        let word = s.split_whitespace().next().unwrap();
+        let note = harmless(&r, &text, s.trim());
+        assert!(!note.is_empty(), "{word}");
+    }
+    assert!(
+        harmless(&r, &text, "resolvers dns").contains("no server"),
+        "{}",
+        r.toml
+    );
+    for inside in ["nameserver ns1", "hold valid"] {
+        assert!(at(&r, line_of(&text, inside)).is_empty(), "{inside}");
+    }
+    let lua = harmless(&r, &text, "lua-load /etc");
+    assert!(lua.contains("task") && lua.contains("init"), "{lua}");
+    let maxconn = harmless(&r, &text, "maxconn");
+    assert!(maxconn.contains("max_connections"), "{maxconn}");
+    assert_eq!(r.config.global.limits.max_connections, Some(1000));
+    compiled(&r);
+    // The TLS versions anvil refuses anyway.
+    for options in [
+        "ssl-min-ver TLSv1.2",
+        "ssl-min-ver TLSv1.0 no-sslv3",
+        "ssl-max-ver TLSv1.3",
+    ] {
+        let text = tls_front(&format!(" ssl-default-bind-options {options}"));
+        let r = run(&text);
+        assert!(r.unsupported.is_empty(), "{options}: {:#?}", r.unsupported);
+        harmless(&r, &text, options);
+    }
+    // Without a TLS listener the bind defaults apply to nothing, here or in HAProxy.
+    let text = format!(
+        "global\n ssl-default-bind-options ssl-min-ver TLSv1.3\n{}",
+        front("")
+    );
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    harmless(&r, &text, "ssl-default-bind-options");
+}
+
+/// Bind defaults stricter than anvil's listeners are not harmless: anvil accepts TLS 1.2
+/// where HAProxy would not, or offers suites HAProxy's list may leave out.
+#[test]
+fn bind_defaults_anvil_holds_less_than_are_approximate() {
+    for options in [
+        "ssl-min-ver TLSv1.3",
+        "force-tlsv13",
+        "no-sslv3 no-tlsv10 no-tlsv11 no-tlsv12",
+    ] {
+        let line = format!("ssl-default-bind-options {options}");
+        let text = tls_front(&format!(" {line}"));
+        let r = run(&text);
+        let u = approximate(&r, &text, &line);
+        assert!(u.is_security(), "{options}: {}", u.reason);
+        assert!(u.reason.contains("TLS 1.2"), "{options}: {}", u.reason);
+        compiled(&r);
+    }
+    for (line, names) in [
+        (
+            "ssl-default-bind-ciphers ECDHE-RSA-AES256-GCM-SHA384",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ),
+        (
+            "ssl-default-bind-ciphers HIGH:!aNULL:!MD5",
+            "ECDHE-RSA-AES128-GCM-SHA256",
+        ),
+        (
+            "ssl-default-bind-ciphersuites TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+        ),
+        ("ssl-default-bind-curves X25519:P-256", "X25519MLKEM768"),
+        ("ssl-default-bind-sigalgs ECDSA+SHA256", "signature"),
+    ] {
+        let text = tls_front(&format!(" {line}"));
+        let r = run(&text);
+        let u = approximate(&r, &text, line);
+        assert!(!u.is_security(), "{line}: {}", u.reason);
+        assert!(u.reason.contains(names), "{line}: {}", u.reason);
+    }
+    // An option nothing here knows stays reported, not approximated.
+    let text = tls_front(" ssl-default-bind-options no-sslv3 no-ca-names");
+    let u = reported(&run(&text), &text, "ssl-default-bind-options");
+    assert!(!u.is_approximate(), "{}", u.reason);
+}
+
+/// A script some rule calls does something anvil does not, so its `lua-load` stays
+/// reported; so does a resolvers section a server or rule names.
+#[test]
+fn a_called_lua_load_or_a_used_resolvers_stays_reported() {
+    for call in [
+        " http-request lua.check",
+        " http-request set-header x-a %[lua.f]",
+        " http-request set-header x-a %[req.hdr(x-b),lua.conv]",
+        " http-request use-service lua.svc",
+        " acl a lua.is yes\n http-request deny if a",
+        " filter lua.trace",
+    ] {
+        for load in [
+            "lua-load /etc/haproxy/a.lua",
+            "lua-load-per-thread /etc/haproxy/a.lua",
+        ] {
+            let text = format!("global\n {load}\n{}", front(call));
+            let r = run(&text);
+            reported(&r, &text, load);
+            assert!(
+                !r.notes.iter().any(|n| n.line == line_of(&text, load)),
+                "{call}"
+            );
+            // Called from a backend.
+            let text = format!(
+                "global\n {load}\n{}\nbackend b\n{call}\n server c 192.0.2.11:80\n",
+                front("")
+            );
+            reported(&run(&text), &text, load);
+        }
+    }
+    for user in [
+        "\nbackend b\n server c 192.0.2.11:80 resolvers dns",
+        " http-request do-resolve(txn.ip,dns) hdr(host)",
+    ] {
+        let text = format!(
+            "{}resolvers dns\n nameserver ns1 192.0.2.53:53\n",
+            front(user)
+        );
+        reported(&run(&text), &text, "resolvers dns");
+    }
+}
+
+/// Map `text` with `--service` values `services`.
+fn run_services(text: &str, services: &[&str]) -> MapResult {
+    let services = services.iter().map(|s| s.parse::<Service>().unwrap());
+    let options = Options::new(services.collect()).unwrap();
+    map_with(&parse(text).unwrap(), &fixtures(), &options).unwrap()
+}
+
+/// What `anvil validate` compiles against: the handler names the stubs define.
+fn compiled_with_handlers(r: &MapResult) -> Policy {
+    let handlers = &r.config.handlers;
+    let mut names: std::collections::BTreeSet<String> =
+        handlers.static_files.keys().cloned().collect();
+    if handlers.click_redirect.is_some() {
+        names.insert("click_redirect".to_string());
+    }
+    Policy::compile_with_handlers(&r.loaded(Path::new("out/anvil.toml")), &names)
+        .unwrap_or_else(|e| panic!("does not compile: {e:?}\n{}", r.toml))
+}
+
+fn handler(name: &str) -> Outcome {
+    Outcome::Handler {
+        name: name.to_string(),
+    }
+}
+
+/// Spec 4.16: an operator-mapped Lua service becomes a handler rule at its place, with a
+/// stub that cannot start until it is filled.
+#[test]
+fn a_mapped_lua_service_becomes_a_handler_rule_and_a_stub() {
+    let text = format!(
+        "global\n lua-load /etc/haproxy/follow.lua\n{}",
+        front(
+            " acl click path_beg /A\n http-request use-service lua.follow if click\n \
+             use_backend other if { path_beg /b }"
+        )
+    );
+    let r = run_services(&text, &["follow=click_redirect"]);
+    let rules = &out(&r)["listeners"][0]["rules"];
+    assert_eq!(
+        rules[0],
+        table(
+            r#"
+            match = { path = { prefix = "/A" } }
+            then = [{ handler = "click_redirect" }]
+            "#
+        ),
+        "{}",
+        r.toml
+    );
+    assert_eq!(
+        rules[1]["then"][0]["site"].as_str(),
+        Some("other"),
+        "{}",
+        r.toml
+    );
+    assert_eq!(
+        out(&r)["handlers"],
+        table("click_redirect = { click_server_url = \"\" }"),
+        "{}",
+        r.toml
+    );
+    let mapping = at(&r, line_of(&text, "use-service"))
+        .into_iter()
+        .find(|u| {
+            u.reason.contains(
+                "translated by operator mapping; the handler's behavior was not compared \
+                 with the Lua",
+            )
+        })
+        .unwrap_or_else(|| panic!("{:#?}", r.unsupported))
+        .clone();
+    assert!(
+        mapping.is_approximate() && mapping.is_security(),
+        "{mapping:?}"
+    );
+    // The only Lua call is mapped, so the script's lua-load is a note.
+    harmless(&r, &text, "lua-load");
+    // The mapping (and the path matchers) are approximate, nothing is lost, and the
+    // INCOMPLETE line stays.
+    nothing_lost(&r);
+    assert!(
+        r.toml.lines().nth(1).unwrap().starts_with("# INCOMPLETE: "),
+        "{}",
+        r.toml
+    );
+    assert!(
+        r.note_lines()
+            .iter()
+            .any(|n| n.contains("click_server_url") && n.contains("stub")),
+        "{:?}",
+        r.note_lines()
+    );
+    let p = compiled_with_handlers(&r);
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/Atoken", "192.0.2.1"),
+        handler("click_redirect")
+    );
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/b", "192.0.2.1"),
+        proxy("other")
+    );
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/c", "192.0.2.1"),
+        proxy("app")
+    );
+    // A static_files handler takes the Lua name, and its root is left empty.
+    let text = front(" http-request use-service lua.pages if { path_beg /static }");
+    let r = run_services(&text, &["pages=static_files"]);
+    assert_eq!(
+        out(&r)["handlers"],
+        table("static_files = { pages = { root = \"\" } }"),
+        "{}",
+        r.toml
+    );
+    let p = compiled_with_handlers(&r);
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/static/a.css", "192.0.2.1"),
+        handler("pages")
+    );
+    // Handler and site names are apart: one named like a backend takes only its rule.
+    let text = front(" http-request use-service lua.app if { path_beg /static }");
+    let r = run_services(&text, &["app=static_files"]);
+    let p = compiled_with_handlers(&r);
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/static/a", "192.0.2.1"),
+        handler("app")
+    );
+    assert_eq!(
+        decide(&p, "GET", "example.com", "/x", "192.0.2.1"),
+        proxy("app")
+    );
+}
+
+/// Without a matching `--service` a Lua service stays refused, and the reason names the
+/// flag; a `--service` no translated rule uses is noted, not silent.
+#[test]
+fn an_unmapped_lua_service_is_refused_and_an_unused_mapping_noted() {
+    let text = front(" http-request use-service lua.follow if { path_beg /A }");
+    for services in [&[][..], &["other=click_redirect"][..]] {
+        let r = run_services(&text, services);
+        let u = reported(&r, &text, "use-service");
+        assert!(u.reason.contains("--service"), "{}", u.reason);
+        assert!(u.reason.contains("follow"), "{}", u.reason);
+        assert!(r.config.handlers.click_redirect.is_none(), "{}", r.toml);
+    }
+    let r = run_services(&text, &["other=click_redirect"]);
+    assert!(
+        r.note_lines()
+            .iter()
+            .any(|n| n.contains("--service other=click_redirect")),
+        "{:?}",
+        r.note_lines()
+    );
+    // A Lua call besides the mapped service keeps the lua-load reported.
+    let text = format!(
+        "global\n lua-load /etc/haproxy/a.lua\n{}",
+        front(" http-request lua.log\n http-request use-service lua.follow if { path_beg /A }")
+    );
+    let r = run_services(&text, &["follow=click_redirect"]);
+    reported(&r, &text, "lua-load");
+}
+
+/// `--service` values: `<lua-name>=<handler kind>`, the name 1 to 64 of
+/// `A-Z a-z 0-9 _ . -`, a kind anvil has, at most 16, and no handler name twice.
+#[test]
+fn service_flags_are_bounded_and_checked() {
+    let name = |n: usize| "a".repeat(n);
+    assert!(
+        format!("{}=click_redirect", name(64))
+            .parse::<Service>()
+            .is_ok()
+    );
+    assert!("a.b-c_9=static_files".parse::<Service>().is_ok());
+    for bad in [
+        format!("{}=click_redirect", name(65)),
+        "a b=click_redirect".to_string(),
+        "a/b=static_files".to_string(),
+        "lua.a=static_files".to_string().replace('.', "\u{e9}"),
+        "=click_redirect".to_string(),
+        "follow".to_string(),
+        "follow=".to_string(),
+        "follow=lua".to_string(),
+        "follow=x402".to_string(),
+        "follow=Click_Redirect".to_string(),
+    ] {
+        assert!(bad.parse::<Service>().is_err(), "{bad}");
+    }
+    let unknown = "follow=nope".parse::<Service>().unwrap_err();
+    assert!(
+        unknown.contains("click_redirect") && unknown.contains("static_files"),
+        "{unknown}"
+    );
+    let services = |n: usize| -> Vec<Service> {
+        (0..n)
+            .map(|i| format!("s{i}=static_files").parse().unwrap())
+            .collect()
+    };
+    assert!(Options::new(services(16)).is_ok());
+    let e = Options::new(services(17)).unwrap_err();
+    assert!(e.contains("--service") && e.contains("16"), "{e}");
+    for pair in [
+        ["a=static_files", "a=click_redirect"],
+        ["a=click_redirect", "b=click_redirect"],
+        ["click_redirect=static_files", "b=click_redirect"],
+    ] {
+        let services = pair.iter().map(|s| s.parse().unwrap()).collect();
+        let e = Options::new(services).unwrap_err();
+        assert!(e.contains("--service"), "{e}");
+    }
+    // The name of the one click_redirect handler is free when nothing else takes it.
+    let services = vec!["click_redirect=static_files".parse().unwrap()];
+    assert!(Options::new(services).is_ok());
 }

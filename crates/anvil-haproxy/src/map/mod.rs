@@ -12,11 +12,14 @@ mod regex;
 mod report;
 mod rules;
 mod section;
+mod service;
+mod settings;
 mod values;
 
 pub use files::{CopiedFile, CopiedKind};
 pub(crate) use report::{MARKER, describe, printable};
 pub use report::{Note, Unsupported};
+pub use service::{HandlerKind, MAX_SERVICES, Options, Service};
 
 use crate::{HaproxyConfig, Section, SectionKind};
 use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile};
@@ -178,6 +181,10 @@ impl<'a> Proxy<'a> {
 
 pub(crate) struct Mapper<'a> {
     cfg: &'a HaproxyConfig,
+    /// What the operator adds (`--service`).
+    options: &'a Options,
+    /// Lines of emitted `use-service` rules, with the Lua service each maps.
+    pub services_used: BTreeMap<usize, String>,
     pub report: Report,
     pub files: Files,
     /// `[stick_tables]` and what `rate` criteria need of them.
@@ -221,6 +228,15 @@ pub(crate) struct Mapper<'a> {
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
 /// and nowhere else.
 pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> {
+    map_with(cfg, base_dir, &Options::default())
+}
+
+/// [`map`], with what the operator adds (`--service`).
+pub fn map_with(
+    cfg: &HaproxyConfig,
+    base_dir: &Path,
+    options: &Options,
+) -> Result<MapResult, MapError> {
     let base_dir = std::fs::canonicalize(base_dir).ok();
     let moved = cfg
         .sections
@@ -229,6 +245,8 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         .any(|d| d.name == "default-path");
     let mut m = Mapper {
         cfg,
+        options,
+        services_used: BTreeMap::new(),
         report: Report::default(),
         files: Files::new(base_dir.clone().filter(|_| !moved)),
         stick: Table::new(),
@@ -310,6 +328,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     m.src_readers_read();
     m.host_writers_read();
     m.unread_acls(&proxies);
+    m.harmless_settings();
     m.sweep();
     m.assemble(global, base_dir)
 }
@@ -341,10 +360,10 @@ impl<'a> Mapper<'a> {
                     let limits = table([("max_connections", int(n))]);
                     out.insert("limits".to_string(), Value::Table(limits));
                     self.report.done(&l);
-                    self.report.approximate(
-                        &l,
-                        false,
-                        "over the limit anvil closes new connections, HAProxy queues them",
+                    self.report.note(
+                        l.d.line,
+                        "written as [global.limits] max_connections; over it anvil closes \
+                         new connections where HAProxy queues them",
                     );
                 }
                 _ => self
@@ -640,6 +659,53 @@ impl<'a> Mapper<'a> {
         self.files.copied.retain(|f| !orphan.contains(&f.name));
     }
 
+    /// `[handlers]`: a stub for each `--service` a translated rule uses, its required
+    /// key empty so `anvil validate` refuses it until the operator fills it. A
+    /// `--service` no rule uses is noted.
+    fn handler_stubs(&mut self) -> Table {
+        let used: BTreeSet<&str> = self.services_used.values().map(String::as_str).collect();
+        let mut out = Table::new();
+        for service in self.options.services() {
+            if !used.contains(service.lua.as_str()) {
+                self.report.note(
+                    0,
+                    format!(
+                        "--service {service} was given but no translated `use-service lua.{}` \
+                         rule uses it, so no handler is written for it",
+                        service.lua
+                    ),
+                );
+                continue;
+            }
+            let key = service.kind.required();
+            let stub = table([(key, string(""))]);
+            let block = match service.kind {
+                HandlerKind::ClickRedirect => {
+                    out.insert("click_redirect".to_string(), Value::Table(stub));
+                    "[handlers.click_redirect]".to_string()
+                }
+                HandlerKind::StaticFiles => {
+                    let files = out
+                        .entry("static_files")
+                        .or_insert_with(|| Value::Table(Table::new()));
+                    if let Value::Table(files) = files {
+                        files.insert(service.lua.clone(), Value::Table(stub));
+                    }
+                    format!("[handlers.static_files.{}]", service.lua)
+                }
+            };
+            self.report.note(
+                0,
+                format!(
+                    "{block} is a stub for the Lua service {}: fill in {key}; anvil validate \
+                     refuses it until then",
+                    service.lua
+                ),
+            );
+        }
+        out
+    }
+
     fn assemble(mut self, global: Table, base_dir: Option<PathBuf>) -> Result<MapResult, MapError> {
         let mut root = Table::new();
         let section = |root: &mut Table, name: &str, value: Table| {
@@ -704,6 +770,8 @@ impl<'a> Mapper<'a> {
         section(&mut root, "upstreams", upstreams);
         section(&mut root, "sites", sites);
         section(&mut root, "stick_tables", std::mem::take(&mut self.stick));
+        let handlers = self.handler_stubs();
+        section(&mut root, "handlers", handlers);
         if self.tls {
             let dir = format!("{CERT_STORE}/certs");
             section(&mut root, "tls", table([("cert_dir", string(&dir))]));

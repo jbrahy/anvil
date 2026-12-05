@@ -10,6 +10,7 @@ const CONTINUED: &str = "at or after a continued line, which HAProxy may read di
 const CONDITIONAL: &str = "inside a conditional block, which is not evaluated";
 pub(crate) const ENVIRONMENT: &str =
     "holds an environment variable reference, which is not expanded";
+pub(crate) const NO_EQUIVALENT: &str = "anvil has no equivalent of this section";
 const INCLUDED: &str = "follows an .include, so which section it belongs to is unknown";
 
 impl Section {
@@ -124,7 +125,7 @@ pub(crate) fn header_problem(cfg: &HaproxyConfig, s: &Section) -> Option<&'stati
     } else if s.env_expansion {
         Some(ENVIRONMENT)
     } else if matches!(s.kind, SectionKind::Other(_)) {
-        Some("anvil has no equivalent of this section")
+        Some(NO_EQUIVALENT)
     } else if !s.extra_args.is_empty() {
         Some("the section header has words the converter does not understand")
     } else {

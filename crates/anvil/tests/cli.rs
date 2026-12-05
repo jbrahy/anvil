@@ -1046,6 +1046,105 @@ fn an_incomplete_import_is_refused_until_its_marker_is_deleted() {
         .stdout(predicates::str::starts_with("ok: 1 listeners"));
 }
 
+/// A config with one Lua service, `lua.follow`, ahead of a `use_backend`.
+const SERVICE_CFG: &str = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                           http-request use-service lua.follow if { path_beg /A }\n \
+                           use_backend other if { path_beg /b }\n default_backend app\n\
+                           backend app\n server a 192.0.2.10:80\nbackend other\n \
+                           server b 192.0.2.11:80\n";
+
+/// `--service follow=click_redirect`: the handler stub is refused for the INCOMPLETE
+/// line, then for its empty key, and loads once it is filled.
+#[test]
+fn a_service_stub_is_refused_until_it_is_filled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("svc.cfg");
+    std::fs::write(&cfg, SERVICE_CFG).unwrap();
+    let out = tmp.path().join("out");
+    import(&cfg, &out, &["--service", "follow=click_redirect"])
+        .code(1)
+        .stdout(predicates::str::contains("click_server_url"));
+    let config = out.join("anvil.toml");
+    refused_until_reviewed(&config)
+        .code(1)
+        .stderr(predicates::str::contains("click_server_url"));
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("click_server_url = \"\""), "{text}");
+    let filled = text.replace(
+        "click_server_url = \"\"",
+        "click_server_url = \"http://click.example.com/c\"",
+    );
+    std::fs::write(&config, filled).unwrap();
+    anvil().arg("validate").arg(&config).assert().success();
+    for (path, outcome) in [("/Atoken", "handler click_redirect"), ("/b", "site=other")] {
+        anvil()
+            .arg("explain")
+            .arg(&config)
+            .args(["--listener", "web", "--host", "example.com", "--path", path])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(outcome));
+    }
+    // A static_files stub's empty root is refused too.
+    let out = tmp.path().join("static");
+    import(&cfg, &out, &["--service", "follow=static_files"]).code(1);
+    refused_until_reviewed(&out.join("anvil.toml"))
+        .code(1)
+        .stderr(predicates::str::contains(
+            "[handlers.static_files.follow] root",
+        ));
+}
+
+/// Every `--service` mistake is an error naming the flag, and nothing is written.
+#[test]
+fn service_flag_errors_name_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let long = format!("{}=static_files", "a".repeat(65));
+    for bad in [
+        "follow=nope",
+        "fol low=click_redirect",
+        long.as_str(),
+        "follow",
+    ] {
+        import(&fixture("chain.cfg"), &out, &["--service", bad])
+            .code(2)
+            .stderr(predicates::str::contains("--service"));
+        assert!(!out.exists(), "{bad}");
+    }
+    let many: Vec<String> = (0..17).map(|i| format!("s{i}=static_files")).collect();
+    let args = |n: usize| -> Vec<&str> {
+        many[..n]
+            .iter()
+            .flat_map(|s| ["--service", s.as_str()])
+            .collect()
+    };
+    import(&fixture("chain.cfg"), &out, &args(17))
+        .code(2)
+        .stderr(predicates::str::contains("--service"))
+        .stderr(predicates::str::contains("16"));
+    import(
+        &fixture("chain.cfg"),
+        &out,
+        &[
+            "--service",
+            "a=static_files",
+            "--service",
+            "a=click_redirect",
+        ],
+    )
+    .code(2)
+    .stderr(predicates::str::contains("--service"));
+    assert!(!out.exists());
+    // Sixteen are accepted; one no rule uses is said, not silent.
+    let long = format!("{}=static_files", "b".repeat(64));
+    let mut sixteen = args(15);
+    sixteen.extend(["--service", long.as_str()]);
+    import(&fixture("chain.cfg"), &out, &sixteen)
+        .code(0)
+        .stdout(predicates::str::contains("--service s0=static_files"));
+}
+
 #[test]
 fn dry_run_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();

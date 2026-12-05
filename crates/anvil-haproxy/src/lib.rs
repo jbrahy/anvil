@@ -8,7 +8,10 @@ mod parse;
 mod token;
 mod write;
 
-pub use map::{CopiedFile, CopiedKind, MapError, MapResult, Note, Unsupported, map};
+pub use map::{
+    CopiedFile, CopiedKind, HandlerKind, MAX_SERVICES, MapError, MapResult, Note, Options, Service,
+    Unsupported, map, map_with,
+};
 pub use model::{
     ConditionalBlock, Directive, FileKind, HaproxyConfig, ReferencedFile, Section, SectionKind,
 };
