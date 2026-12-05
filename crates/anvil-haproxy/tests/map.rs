@@ -7700,6 +7700,29 @@ fn an_edge_shaped_config_imports_whole() {
             r.notes
         );
     }
+    // Plain option forwardfor on www and api: nothing emitted, noted, and the address
+    // HAProxy appends is the one the set-src leaves. shop sets X-Forwarded-For by a rule;
+    // blog has neither, which the rule's line notes.
+    let set_src = format!("set-src on line {}", line_of(&text, "set-src"));
+    let forwardfor: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "option forwardfor")
+        .map(|(i, _)| i + 1)
+        .collect();
+    assert_eq!(forwardfor.len(), 2);
+    for line in forwardfor {
+        assert!(r.translated.contains(&line), "line {line}");
+        for says in [FORWARDFOR_NOTE, set_src.as_str()] {
+            assert!(
+                noted_at(&r, line, says),
+                "line {line} {says:?}: {:#?}",
+                r.notes
+            );
+        }
+    }
+    let shop_rule = line_of(&text, "X-Forwarded-For %[src]");
+    assert!(noted_at(&r, shop_rule, XFF_SOME_NOTE), "{:#?}", r.notes);
     let notes = r.note_lines();
     for says in [
         "[handlers.click_redirect] is a stub for the Lua service follow: fill in \
@@ -7856,6 +7879,39 @@ fn an_edge_shaped_config_imports_whole() {
     assert_eq!(values(&upstream, "x-forwarded-for"), ["203.0.113.77"]);
     assert_eq!(values(&upstream, "x-forwarded-proto"), ["https"]);
     assert_eq!(values(&upstream, "x-edge-host"), ["www.example.com"]);
+    // A client sending its own X-Forwarded-For. HAProxy sends it, then the address it
+    // appends, to www and api (option forwardfor); the address alone to shop (the rule);
+    // and the client's alone to blog. anvil sends the address alone to each.
+    let xff_to = |listener: &str, host: &str, target: &str, scheme: &'static str| {
+        let fields = [("x-forwarded-for", "192.0.2.99")];
+        let d = edge_decision(&p, listener, host, target, EDGE_CLIENT, &fields);
+        let mut sent = vec![("host", host)];
+        sent.extend_from_slice(&fields);
+        let client = header_map(&sent);
+        let valid = anvil_message::validate_request(&http::Method::GET, target, &client).unwrap();
+        let upstream =
+            anvil_proxy::upstream_request_headers(&client, &valid, &d, scheme, false).unwrap();
+        (d.outcome.to_string(), values(&upstream, "x-forwarded-for"))
+    };
+    for (listener, host, target, scheme, backend) in [
+        ("web", "www.example.com", "/", "https", "www"),
+        (
+            "plain",
+            "www.example.com",
+            "/.well-known/acme-challenge/t1",
+            "http",
+            "www",
+        ),
+        ("web", "api.example.com", "/v1", "https", "api"),
+        ("web", "shop.example.com", "/", "https", "shop"),
+        ("web", "blog.example.com", "/", "https", "blog"),
+    ] {
+        assert_eq!(
+            xff_to(listener, host, target, scheme),
+            (site(backend), vec![EDGE_CLIENT.to_string()]),
+            "{listener} {host}{target}"
+        );
+    }
     // From a peer outside edge-cdn.lst the header is ignored.
     let d = edge_decision(
         &p,
