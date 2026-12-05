@@ -26,6 +26,8 @@ pub(crate) enum Approximation {
     /// Host suffixes without a leading dot, named.
     ByteSuffix(String),
     HeaderPresence,
+    /// A regex on a header value other than the Host, read as bytes.
+    HeaderRegex,
     Rate,
 }
 
@@ -36,7 +38,9 @@ impl Approximation {
                 "path matchers read the percent-decoded path with repeated slashes merged, \
                  so anvil also matches encoded spellings; anvil refuses an encoded \";\" \
                  (%3B) with 400, and refuses with 400 a path whose \";\" parameters, once \
-                 removed, change a rule's answer; HAProxy reads the path as received"
+                 removed, change a rule's answer; HAProxy reads the path as received; with \
+                 -i, anvil folds case by Unicode, so \"k\" also matches the Kelvin sign \
+                 (U+212A) and \"s\" the long s (U+017F), which HAProxy reads as % escapes"
             }
             Approximation::PathRegex => {
                 "anvil runs the regex on the percent-decoded path with repeated slashes \
@@ -44,8 +48,17 @@ impl Approximation {
                  or fewer: \"%41\" is one character to anvil and three to HAProxy, and \
                  \"//\" is one slash; anvil refuses an encoded \";\" (%3B) with 400, and \
                  refuses with 400 a path whose \";\" parameters, once removed, change a \
-                 rule's answer; the regex is read as PCRE, so this assumes HAProxy built \
-                 with PCRE or PCRE2"
+                 rule's answer; anvil reads the decoded path as Unicode text, so \".\" and \
+                 a negated class match a character of several bytes as one, \\w, \\d and \
+                 \\s also match letters, digits and spaces outside ASCII, and case folding \
+                 matches the Kelvin sign (U+212A) with \"k\" and the long s (U+017F) with \
+                 \"s\"; the regex is read as PCRE, so this assumes HAProxy built with PCRE \
+                 or PCRE2"
+            }
+            Approximation::HeaderRegex => {
+                "anvil also tests a header value that is not valid UTF-8 with each invalid \
+                 sequence replaced by U+FFFD, so it may match where HAProxy does not; the \
+                 regex is read as PCRE, so this assumes HAProxy built with PCRE or PCRE2"
             }
             Approximation::Host => {
                 "host matchers ignore a port and a trailing dot in the Host header, so anvil \
@@ -88,7 +101,10 @@ impl Approximation {
             // anvil matches fewer.
             Approximation::HostHeader | Approximation::ByteSuffix(_) => !negated,
             // anvil matches more or fewer.
-            Approximation::PathRegex | Approximation::HeaderPresence | Approximation::Rate => true,
+            Approximation::PathRegex
+            | Approximation::HeaderRegex
+            | Approximation::HeaderPresence
+            | Approximation::Rate => true,
         }
     }
 }
@@ -617,7 +633,7 @@ impl Conditions<'_, '_> {
             ("var", Some(name)) => self.var(&acl, name),
             (
                 "hdr" | "req.hdr" | "req.fhdr" | "hdr_sub" | "req.hdr_sub" | "hdr_end"
-                | "req.hdr_end",
+                | "req.hdr_end" | "hdr_reg" | "req.hdr_reg",
                 Some(name),
             ) => self.header(&acl, name),
             ("sc0_http_req_rate", None) => self.rate(&acl, 0),
@@ -783,6 +799,23 @@ impl Conditions<'_, '_> {
         };
         let tidy = |v: &String| !v.is_empty() && v.trim() == v && !v.starts_with('@');
         match kind {
+            "reg" if !full => Err(
+                "HAProxy splits hdr() values at commas and anvil matches the whole line; use \
+                 req.fhdr"
+                    .to_string(),
+            ),
+            "reg" if name == "cookie" => Err(
+                "an HTTP/2 client sends each cookie as its own field, which HAProxy joins \
+                 into one value and anvil tests apart"
+                    .to_string(),
+            ),
+            "reg" => {
+                let mut out = Vec::new();
+                for v in acl.values {
+                    out.push(header("regex", string(regex::header_bytes(v, acl.fold)?)));
+                }
+                non_empty(out).map(|out| (out, vec![Approximation::HeaderRegex]))
+            }
             "found" if full && acl.values.is_empty() => {
                 let present = header("present", Value::Boolean(true));
                 Ok((vec![present], vec![Approximation::HeaderPresence]))

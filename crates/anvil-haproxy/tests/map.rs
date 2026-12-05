@@ -121,7 +121,10 @@ fn decide_with(
     let path = NormalizedPath::parse(path).unwrap();
     let mut headers = http::HeaderMap::new();
     for (name, value) in fields {
-        headers.append(*name, http::HeaderValue::from_static(value));
+        headers.append(
+            *name,
+            http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
     }
     let facts = RequestFacts {
         method: &method,
@@ -661,7 +664,6 @@ fn unsupported_matcher_forms_are_reported() {
         "hdr(x-a,1) -i -m sub v",
         "req.fhdr(x-a) -i v",
         "req.fhdr(x-a) -m str @v",
-        "req.fhdr(x-a) -m reg v",
         "method get",
         "method -i GET",
         "src example.test",
@@ -4125,4 +4127,213 @@ fn replace_header_forms_anvil_cannot_hold_are_refused() {
         assert!(u.reason.contains(why), "{line}: {}", u.reason);
         compiled(&r);
     }
+}
+
+// Review fixes for paths, regexes and replace-header, round 1.
+
+/// PCRE reads `[]-a]` as the range from `]` to `a`, Rust as three characters, so a
+/// class may not start with `]`: it must be written `\]`, which both read alike.
+#[test]
+fn a_class_starting_with_a_bracket_is_refused() {
+    let text = front(" http-request deny unless { hdr(host) -m reg ^a[]-a]b\\.example$ }");
+    let r = run(&text);
+    assert_eq!(rule_count(&r), 0, "{}", r.toml);
+    let u = reported(&r, &text, "http-request deny");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains("\\]"), "{}", u.reason);
+    for re in ["^/[]-a]admin", "^/[^]-a]admin", "^/[]a]"] {
+        let why = regex_refusal("path_reg", re);
+        assert!(why.contains("\\]"), "{re}: {why}");
+    }
+    let text = front(" http-response replace-header X-Foo ^([]-a]+)$ y\\1");
+    let r = run(&text);
+    assert!(r.config.listeners[0].response.is_empty(), "{}", r.toml);
+    let u = reported(&r, &text, "http-response ");
+    assert!(u.reason.contains("\\]"), "{}", u.reason);
+    // Escaped, the range reads alike: `]` to `a` holds `_` and not `-`.
+    let text = front(" http-request deny if { path_reg ^/[\\]-a]x$ }");
+    let r = run(&text);
+    let p = compiled(&r);
+    assert!(denied(get(&p, "a.example.com", "/_x")), "{}", r.toml);
+    assert!(!denied(get(&p, "a.example.com", "/-x")));
+}
+
+/// A group that repeats keeps a different last value in PCRE and Rust when an
+/// iteration can match empty: `^([a-z]*,?)*$` on `a,b` leaves group 1 empty in
+/// HAProxy and `b` in anvil. A replacement may not refer to such a group.
+#[test]
+fn a_replacement_may_not_refer_to_a_repeated_group() {
+    for (line, group) in [
+        ("^([a-z]*,?)*$ last=\\1", "group 1"),
+        ("^(?:([a-z]*),?)*$ \\1", "group 1"),
+        ("^(a)(b){2}$ \\1\\2", "group 2"),
+        ("^(?:x(a)|(b))+$ \\2", "group 2"),
+        ("^((a)|b){1,3}$ \\2", "group 2"),
+    ] {
+        let text = front(&format!(" http-response replace-header X-List {line}"));
+        let r = run(&text);
+        assert!(
+            r.config.listeners[0].response.is_empty(),
+            "{line}: {}",
+            r.toml
+        );
+        let u = reported(&r, &text, "http-response ");
+        assert!(u.reason.contains(group), "{line}: {}", u.reason);
+        assert!(u.reason.contains("repeat"), "{line}: {}", u.reason);
+    }
+    // A group repeated at most once, or one the replacement does not use, is fine.
+    let text = front(" http-response replace-header X-A ^(a)+(b)?(c){1}$ <\\2\\3>");
+    let r = run(&text);
+    let p = compiled(&r);
+    let h = responded(&p, &[("x-a", b"aabc")]);
+    assert_eq!(values(&h, "x-a"), ["<bc>"], "{}", r.toml);
+}
+
+const BYTES_NOTE: &str = "not valid UTF-8";
+
+/// `req.fhdr(<name>) -m reg` reads the whole value as bytes, as HAProxy's PCRE does
+/// without UTF mode: `(?-u)` makes `.` one byte in anvil too.
+#[test]
+fn a_header_regex_reads_bytes_like_haproxy() {
+    let text = front(" http-request deny if { req.fhdr(x-a) -m reg ^.{0,10}$ }");
+    let r = run(&text);
+    assert_eq!(
+        first_match(&r),
+        matcher(r#"{ header = { name = "x-a", regex = '(?-u)^.{0,10}$' } }"#),
+        "{}",
+        r.toml
+    );
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains(BYTES_NOTE), "{}", u.reason);
+    let p = compiled(&r);
+    let at =
+        |v: &'static str| decide_with(&p, "GET", "a.example.com", "/", "192.0.2.1", &[("x-a", v)]);
+    // Six two-byte characters are twelve bytes.
+    assert!(!denied(at("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")));
+    assert!(denied(at("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")));
+    assert!(denied(at("abc")));
+    // An empty value is a value.
+    assert!(denied(at("")));
+    let text = front(" http-request deny if { req.fhdr(x-a) -i -m reg ^abc$ }");
+    let r = run(&text);
+    assert_eq!(
+        first_match(&r),
+        matcher(r#"{ header = { name = "x-a", regex = '(?i-u)^abc$' } }"#),
+        "{}",
+        r.toml
+    );
+    let p = compiled(&r);
+    let at =
+        |v: &'static str| decide_with(&p, "GET", "a.example.com", "/", "192.0.2.1", &[("x-a", v)]);
+    assert!(denied(at("ABC")));
+    assert!(!denied(at("abd")));
+}
+
+#[test]
+fn a_header_regex_is_security_either_way() {
+    for cond in [
+        "if { req.fhdr(x-a) -m reg ^a$ }",
+        "unless { req.fhdr(x-a) -m reg ^a$ }",
+        "if !{ req.fhdr(x-a) -m reg ^a$ }",
+    ] {
+        let text = front(&format!(" http-request deny {cond}"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 1, "{cond}: {:#?}", r.unsupported);
+        assert!(
+            approximate(&r, &text, "http-request deny").is_security(),
+            "{cond}"
+        );
+    }
+    // An absent header matches no regex, so its negation holds, as in HAProxy.
+    let text = front(" http-request deny if !{ req.fhdr(x-a) -m reg ^a$ }");
+    let p = compiled(&run(&text));
+    let at = |fields: &[(&'static str, &'static str)]| {
+        denied(decide_with(
+            &p,
+            "GET",
+            "a.example.com",
+            "/",
+            "192.0.2.1",
+            fields,
+        ))
+    };
+    assert!(at(&[]));
+    assert!(at(&[("x-a", "b")]));
+    assert!(!at(&[("x-a", "a")]));
+    assert!(!at(&[("x-a", "b"), ("x-a", "a")]));
+}
+
+#[test]
+fn header_regex_forms_anvil_cannot_hold_are_refused() {
+    for (acl, why) in [
+        ("hdr(x-a) -m reg ^a$", "use req.fhdr"),
+        ("req.hdr(x-a) -m reg ^a$", "use req.fhdr"),
+        ("hdr_reg(x-a) ^a$", "use req.fhdr"),
+        ("req.fhdr(x-a,1) -m reg ^a$", "occurrence"),
+        ("req.fhdr(x-a,-1) -m reg ^a$", "occurrence"),
+        ("req.fhdr(cookie) -m reg ^a=b$", "HTTP/2"),
+        ("req.fhdr(x-a) -m reg ^a\\b", "word boundary"),
+        ("req.fhdr(x-a) -m reg -f list.lst", "list"),
+    ] {
+        let text = front(&format!(" acl a {acl}\n http-request deny if a"));
+        let r = run(&text);
+        assert_eq!(rule_count(&r), 0, "{acl}: {}", r.toml);
+        let u = reported(&r, &text, "acl a ");
+        assert!(u.reason.contains(why), "{acl}: {}", u.reason);
+        assert!(
+            reported(&r, &text, "http-request deny").is_security(),
+            "{acl}"
+        );
+        compiled(&r);
+    }
+    // What an earlier rule changes is not matched as received.
+    let text =
+        front(" http-request set-header x-a b\n http-request deny if { req.fhdr(x-a) -m reg ^a$ }");
+    let r = run(&text);
+    let u = reported(&r, &text, "http-request deny");
+    assert!(u.reason.contains("earlier rule"), "{}", u.reason);
+}
+
+#[test]
+fn a_negated_path_regex_in_a_deny_is_security() {
+    let text = front(" http-request deny unless { path_reg ^/a/ }");
+    let r = run(&text);
+    assert_eq!(rule_count(&r), 1, "{:#?}", r.unsupported);
+    assert!(approximate(&r, &text, "http-request deny").is_security());
+}
+
+/// anvil refuses with 400 a path whose `;` parameters change a rule's answer.
+#[test]
+fn a_folded_path_with_parameters_is_refused_with_400() {
+    let text = front(" http-request deny if { path -i /ask }");
+    let p = compiled(&run(&text));
+    for path in ["/ASK;x=1", "/ask;x"] {
+        assert_eq!(
+            get(&p, "a.example.com", path),
+            Outcome::Deny {
+                status: http::StatusCode::BAD_REQUEST
+            },
+            "{path}"
+        );
+    }
+    assert!(denied(get(&p, "a.example.com", "/AsK")));
+}
+
+/// anvil folds case by Unicode: the Kelvin sign is a `k`, where HAProxy compares the
+/// raw `%E2%84%AA` with ASCII case. anvil denies more, and the note says so.
+#[test]
+fn a_folded_path_matches_the_kelvin_sign_and_says_so() {
+    let text = front(" http-request deny if { path -i /ask }");
+    let r = run(&text);
+    let u = approximate(&r, &text, "http-request deny");
+    assert!(!u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains("Kelvin sign"), "{}", u.reason);
+    assert!(u.reason.contains("long s"), "{}", u.reason);
+    let p = compiled(&r);
+    assert!(denied(get(&p, "a.example.com", "/as%E2%84%AA")));
+    let text = front(" http-request deny if { path_reg ^/a\\w$ }");
+    let u = approximate(&run(&text), &text, "http-request deny");
+    assert!(u.reason.contains("Kelvin sign"), "{}", u.reason);
+    assert!(u.reason.contains("\\w"), "{}", u.reason);
 }
