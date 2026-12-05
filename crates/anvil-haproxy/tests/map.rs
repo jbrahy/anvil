@@ -5160,3 +5160,559 @@ fn a_capture_of_the_host_is_accounted_with_a_note() {
     let r = run(&text);
     assert!(!reported(&r, &text, "capture").is_security());
 }
+
+/// The client address the rules leave, for a GET from `peer` carrying `fields`.
+fn client_after(p: &Policy, peer: &str, fields: &[(&str, &str)]) -> String {
+    let method = http::Method::GET;
+    let host = Host::parse("example.com").unwrap();
+    let path = NormalizedPath::parse("/").unwrap();
+    let headers = header_map(fields);
+    let facts = RequestFacts {
+        method: &method,
+        host: &host,
+        path: &path,
+        query: None,
+        headers: &headers,
+        peer_ip: peer.parse().unwrap(),
+    };
+    p.evaluate("web", &facts, &NoCounters).client_ip.to_string()
+}
+
+/// What the import says of a translated `set-src`: emitted, approximate only for the
+/// header values anvil reads otherwise.
+fn real_ip_entry(r: &MapResult, text: &str) -> Unsupported {
+    let u = approximate(r, text, "set-src");
+    assert!(u.is_security(), "{}", u.reason);
+    assert!(u.reason.contains("comma"), "{}", u.reason);
+    u
+}
+
+const SET_SRC_NOTE: &str = "rules before this one see the proxy's address, as in HAProxy; \
+                            anvil's docs recommend set_real_ip first";
+
+#[test]
+fn set_src_from_a_trusted_header_is_set_real_ip_in_place() {
+    let text = front(
+        " acl from_cdn src 192.0.2.0/24\n acl bad src 198.51.100.7\n \
+         http-request set-src hdr(cf-connecting-ip) if from_cdn\n http-request deny if bad",
+    );
+    let r = run(&text);
+    nothing_lost(&r);
+    real_ip_entry(&r, &text);
+    // Nothing else is reported: the later `src` rule reads the address set-src left.
+    assert_eq!(r.unsupported.len(), 1, "{:#?}", r.unsupported);
+    let o = out(&r);
+    let tp = &o["trusted_proxies"]["from_cdn"];
+    assert_eq!(
+        tp["header"].as_str(),
+        Some("cf-connecting-ip"),
+        "{}",
+        r.toml
+    );
+    let list = tp["list"].as_str().unwrap();
+    assert_eq!(
+        o["lists"][list]["kind"].as_str(),
+        Some("cidr"),
+        "{}",
+        r.toml
+    );
+    let rules = o["listeners"][0]["rules"].as_array().unwrap();
+    assert_eq!(
+        rules[0]["then"][0]["set_real_ip"].as_str(),
+        Some("from_cdn"),
+        "{}",
+        r.toml
+    );
+    assert!(
+        rules[0]
+            .get("match")
+            .is_none_or(|m| m.as_table().unwrap().is_empty())
+    );
+    assert!(rules[1]["then"][0].get("deny").is_some(), "{}", r.toml);
+    let p = compiled(&r);
+    let cdn = [("cf-connecting-ip", "198.51.100.7")];
+    // A request through a listed proxy is the client the header names.
+    let got = decide_with(&p, "GET", "example.com", "/", "192.0.2.10", &cdn);
+    assert!(matches!(got, Outcome::Deny { .. }), "{got:?}");
+    let other = [("cf-connecting-ip", "198.51.100.8")];
+    let got = decide_with(&p, "GET", "example.com", "/", "192.0.2.10", &other);
+    assert_eq!(got, proxy("app"));
+    // From a peer that is not listed the header is ignored.
+    let got = decide_with(&p, "GET", "example.com", "/", "203.0.113.5", &cdn);
+    assert_eq!(got, proxy("app"));
+    assert_eq!(client_after(&p, "203.0.113.5", &cdn), "203.0.113.5");
+    // `req.hdr` is the same fetch.
+    let text = text.replace("hdr(cf-connecting-ip)", "req.hdr(CF-Connecting-IP)");
+    let r = run(&text);
+    nothing_lost(&r);
+    assert_eq!(
+        out(&r)["trusted_proxies"]["from_cdn"]["header"].as_str(),
+        Some("cf-connecting-ip")
+    );
+    let got = decide_with(&compiled(&r), "GET", "example.com", "/", "192.0.2.10", &cdn);
+    assert!(matches!(got, Outcome::Deny { .. }), "{got:?}");
+}
+
+#[test]
+fn set_src_reads_the_header_as_haproxy_does_where_it_says_so() {
+    let text = front(" acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-client) if cdn");
+    let r = run(&text);
+    let u = real_ip_entry(&r, &text);
+    let p = compiled(&r);
+    let peer = "192.0.2.10";
+    // Exact: one value that is an address, with spaces around it or not.
+    for (value, want) in [
+        ("198.51.100.7", "198.51.100.7"),
+        (" 198.51.100.7 ", "198.51.100.7"),
+        ("2001:db8::7", "2001:db8::7"),
+        // Not an address to either: the address stays the peer's.
+        ("[2001:db8::7]", peer),
+        ("[2001:db8::7]:443", peer),
+        ("not-an-address", peer),
+        ("", peer),
+        ("198.51.100.7,", peer),
+    ] {
+        assert_eq!(
+            client_after(&p, peer, &[("x-client", value)]),
+            want,
+            "{value:?}"
+        );
+    }
+    assert_eq!(client_after(&p, peer, &[]), peer);
+    // Where HAProxy takes the last value, or reads an IPv4 address up to what follows
+    // it, anvil keeps the peer's address; the report says so.
+    for fields in [
+        &[("x-client", "198.51.100.7, 198.51.100.8")][..],
+        &[("x-client", "198.51.100.7"), ("x-client", "198.51.100.8")][..],
+        &[("x-client", "198.51.100.7:443")][..],
+        &[("x-client", "198.051.100.7")][..],
+    ] {
+        assert_eq!(client_after(&p, peer, fields), peer, "{fields:?}");
+    }
+    for words in ["comma", "repeated", "leading zeros", "192.0.2.1:443"] {
+        assert!(u.reason.contains(words), "{words}: {}", u.reason);
+    }
+}
+
+#[test]
+fn set_src_trusts_exactly_the_peers_haproxy_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    // (pattern, trusted peers, other peers)
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        // A bare address is one address.
+        (
+            "192.0.2.1",
+            &[
+                "192.0.2.1",
+                "::ffff:192.0.2.1",
+                "2002:c000:201::7",
+                "::192.0.2.1",
+            ],
+            &["192.0.2.2", "2001:db8::c000:201"],
+        ),
+        (
+            "2001:db8::1",
+            &["2001:db8::1"],
+            &["2001:db8::2", "192.0.2.1"],
+        ),
+        (
+            "192.0.2.77/24",
+            &["192.0.2.9", "2002:c000:2ff:1::", "::192.0.2.200"],
+            &["192.0.3.1", "2002:c000:300::"],
+        ),
+        (
+            "::ffff:0:0/96",
+            &["203.0.113.1"],
+            &["2001:db8::1", "::203.0.113.1"],
+        ),
+        (
+            "::ffff:192.0.2.1/80",
+            &["203.0.113.1", "::1"],
+            &["2001:db8::1", "::1:0:0:1"],
+        ),
+        (
+            "2001:db8::/32",
+            &["2001:db8::5"],
+            &["203.0.113.1", "2001:db9::"],
+        ),
+    ];
+    let header = [("x-client", "198.51.100.7")];
+    for (pattern, yes, no) in cases {
+        std::fs::write(dir.path().join("p.lst"), format!("{pattern}\n")).unwrap();
+        for source in [pattern.to_string(), "-f p.lst".to_string()] {
+            let text = front(&format!(
+                " acl cdn src {source}\n http-request set-src hdr(x-client) if cdn"
+            ));
+            let r = run_in(dir.path(), &text);
+            nothing_lost(&r);
+            let p = compiled(&r);
+            for (peers, trusted) in [(yes, true), (no, false)] {
+                for peer in peers {
+                    let got = client_after(&p, peer, &header);
+                    assert_eq!(
+                        got == "198.51.100.7",
+                        trusted,
+                        "{source} {peer}: {}",
+                        r.toml
+                    );
+                }
+            }
+        }
+    }
+    // Several lines, inline values and files together, are one list.
+    std::fs::write(dir.path().join("v6.lst"), "# edge\n2001:db8::/32\n").unwrap();
+    std::fs::write(dir.path().join("v4.lst"), "203.0.113.0/24\n").unwrap();
+    let text = front(
+        " acl cdn src 192.0.2.0/24 198.51.100.1\n acl cdn src -f v6.lst -f v4.lst\n \
+         http-request set-src hdr(x-client) if cdn",
+    );
+    let r = run_in(dir.path(), &text);
+    nothing_lost(&r);
+    let p = compiled(&r);
+    for peer in ["192.0.2.9", "198.51.100.1", "2001:db8::9", "203.0.113.9"] {
+        assert_eq!(client_after(&p, peer, &header), "198.51.100.7", "{peer}");
+    }
+    for peer in ["198.51.100.2", "2001:db9::1", "192.0.3.1"] {
+        assert_eq!(client_after(&p, peer, &header), peer, "{peer}");
+    }
+    // A list file anvil cannot read as HAProxy does refuses the rule, as for any `src`.
+    std::fs::write(
+        dir.path().join("bad.lst"),
+        "192.0.2.0/24\nedge.example.com\n",
+    )
+    .unwrap();
+    for (acl, why) in [
+        ("src -f bad.lst", "list file line 2"),
+        ("src -f /etc/haproxy/cdn.lst", "absolute"),
+        ("src -f missing.lst", "cannot be read"),
+    ] {
+        let text = front(&format!(
+            " acl cdn {acl}\n http-request set-src hdr(x-client) if cdn"
+        ));
+        let r = run_in(dir.path(), &text);
+        let u = reported(&r, &text, "set-src");
+        assert!(
+            !u.is_approximate() && u.is_security(),
+            "{acl}: {}",
+            u.reason
+        );
+        assert!(
+            r.unsupported.iter().any(|u| u.reason.contains(why)),
+            "{acl}: {:#?}",
+            r.unsupported
+        );
+        assert!(out(&r).get("trusted_proxies").is_none(), "{}", r.toml);
+    }
+}
+
+/// The list file read for a trusted proxy is bounded as every list file is.
+#[test]
+fn a_trusted_proxy_list_file_is_read_up_to_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = 4 * 1024 * 1024;
+    let entry = "192.0.2.0/24\n";
+    let mut text = String::from(entry);
+    let comment = format!("#{}\n", "x".repeat(1000));
+    while text.len() + comment.len() <= limit {
+        text.push_str(&comment);
+    }
+    text.push_str(&"\n".repeat(limit - text.len()));
+    assert_eq!(text.len(), limit);
+    std::fs::write(dir.path().join("cdn.lst"), &text).unwrap();
+    let cfg = front(" acl cdn src -f cdn.lst\n http-request set-src hdr(x-client) if cdn");
+    let r = run_in(dir.path(), &cfg);
+    nothing_lost(&r);
+    let p = compiled(&r);
+    assert_eq!(
+        client_after(&p, "192.0.2.9", &[("x-client", "198.51.100.7")]),
+        "198.51.100.7"
+    );
+    text.push('\n');
+    std::fs::write(dir.path().join("cdn.lst"), &text).unwrap();
+    let r = run_in(dir.path(), &cfg);
+    let u = reported(&r, &cfg, "set-src");
+    assert!(!u.is_approximate(), "{}", u.reason);
+    assert!(
+        r.unsupported.iter().any(|u| u.reason.contains("4 MiB")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn set_src_after_a_rule_reading_the_address_keeps_its_place_with_a_note() {
+    let head = " stick-table type ip size 10 expire 1m store http_req_rate(10s)\n \
+                acl cdn src 192.0.2.0/24\n";
+    let set_src = " http-request set-src hdr(x-client) if cdn";
+    for before in [
+        " http-request track-sc0 src",
+        " acl bad src 198.51.100.9\n http-request deny if bad",
+        " http-request track-sc0 src\n acl fast sc0_http_req_rate gt 5\n \
+          http-request deny if fast",
+    ] {
+        let text = front(&format!("{head}{before}\n{set_src}"));
+        let r = run(&text);
+        nothing_lost(&r);
+        let line = line_of(&text, "set-src");
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.line == line && n.text == SET_SRC_NOTE),
+            "{before}: {:#?}",
+            r.notes
+        );
+        // The order is HAProxy's.
+        let rules = rules_text(&r);
+        let real_ip = rules.find("SetRealIp").unwrap();
+        let first = rules.find("Track").or(rules.find("Deny")).unwrap();
+        assert!(first < real_ip, "{before}: {rules}");
+        compiled(&r);
+    }
+    // A track in the frontend comes before a set-src in the backend.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                stick-table type ip size 10 expire 1m store http_req_rate(10s)\n \
+                http-request track-sc0 src\n default_backend app\nbackend app\n \
+                acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-client) if cdn\n \
+                server a 127.0.0.1:19001\n";
+    let r = run(text);
+    nothing_lost(&r);
+    let line = line_of(text, "set-src");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.line == line && n.text == SET_SRC_NOTE),
+        "{:#?}",
+        r.notes
+    );
+    let p = compiled(&r);
+    assert_eq!(
+        client_after(&p, "192.0.2.9", &[("x-client", "198.51.100.7")]),
+        "198.51.100.7"
+    );
+    // So does a use_backend reading the address.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                acl office src 198.51.100.0/24\n use_backend app if office\n \
+                default_backend app\nbackend app\n acl cdn src 192.0.2.0/24\n \
+                http-request set-src hdr(x-client) if cdn\n server a 127.0.0.1:19001\n";
+    let r = run(text);
+    let line = line_of(text, "set-src");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.line == line && n.text == SET_SRC_NOTE)
+    );
+    // With nothing before it, no note.
+    let text = front(&format!("{head}{set_src}\n http-request track-sc0 src"));
+    let r = run(&text);
+    nothing_lost(&r);
+    assert!(
+        !r.notes.iter().any(|n| n.text == SET_SRC_NOTE),
+        "{:#?}",
+        r.notes
+    );
+}
+
+#[test]
+fn set_src_with_any_other_condition_or_fetch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let acls = " acl cdn src 192.0.2.0/24\n acl p path_beg /a\n \
+                acl mixed src 192.0.2.0/24\n acl mixed path_beg /a\n";
+    for rule in [
+        "set-src hdr(x) if { path_beg /a }",
+        "set-src hdr(x) if { src 192.0.2.0/24 }",
+        "set-src hdr(x)",
+        "set-src hdr(x) if !cdn",
+        "set-src hdr(x) unless cdn",
+        "set-src hdr(x) if cdn p",
+        "set-src hdr(x) if cdn || p",
+        "set-src hdr(x) if p",
+        "set-src hdr(x) if mixed",
+        "set-src hdr(x) if nowhere",
+        "set-src hdr(x,1) if cdn",
+        "set-src hdr(x,-1) if cdn",
+        "set-src hdr_ip(x) if cdn",
+        "set-src hdr(x),ipmask(24) if cdn",
+        "set-src req.fhdr(x) if cdn",
+        "set-src src if cdn",
+        "set-src hdr(host) if cdn",
+        "set-src hdr(x) y if cdn",
+    ] {
+        let text = front(&format!("{acls} http-request {rule}"));
+        let r = run_in(dir.path(), &text);
+        let u = reported(&r, &text, "set-src");
+        assert!(
+            !u.is_approximate() && u.is_security(),
+            "{rule}: {}",
+            u.reason
+        );
+        assert!(!rules_text(&r).contains("SetRealIp"), "{rule}: {}", r.toml);
+        assert!(
+            out(&r).get("trusted_proxies").is_none(),
+            "{rule}: {}",
+            r.toml
+        );
+        compiled(&r);
+    }
+    // An ACL with flags anvil has no equivalent for, or declared in defaults.
+    for acl in [
+        " acl cdn src -i 192.0.2.0/24",
+        " acl cdn src -m str 192.0.2.1",
+    ] {
+        let text = front(&format!("{acl}\n http-request set-src hdr(x) if cdn"));
+        let r = run(&text);
+        assert!(!reported(&r, &text, "set-src").is_approximate(), "{acl}");
+    }
+    let text = "defaults\n mode http\n acl cdn src 192.0.2.0/24\nfrontend web\n \
+                bind 127.0.0.1:18080\n http-request set-src hdr(x) if cdn\n \
+                default_backend app\nbackend app\n server a 127.0.0.1:19001\n";
+    let r = run(text);
+    assert!(!reported(&r, text, "set-src").is_approximate());
+    // A header an earlier rule changed: anvil reads the header as received.
+    let text = front(
+        " acl cdn src 192.0.2.0/24\n http-request set-header x-client 198.51.100.1\n \
+         http-request set-src hdr(x-client) if cdn",
+    );
+    let r = run(&text);
+    assert!(!reported(&r, &text, "set-src").is_approximate());
+    // An earlier set-src that is not translated changes the address the list is
+    // compared with.
+    let text = front(
+        " acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-a)\n \
+         http-request set-src hdr(x-client) if cdn",
+    );
+    let r = run(&text);
+    assert!(!reported(&r, &text, "hdr(x-client)").is_approximate());
+}
+
+#[test]
+fn trusted_proxy_names_never_collide() {
+    // One ACL, two headers: two trusted proxies; the same header again: the same one.
+    let text = front(
+        " acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-a) if cdn\n \
+         http-request set-src hdr(x-b) if cdn\n http-request set-src hdr(x-a) if cdn",
+    );
+    let r = run(&text);
+    nothing_lost(&r);
+    let o = out(&r);
+    let tp = o["trusted_proxies"].as_table().unwrap();
+    assert_eq!(tp.len(), 2, "{}", r.toml);
+    assert_eq!(tp["cdn"]["header"].as_str(), Some("x-a"));
+    assert_eq!(tp["cdn-2"]["header"].as_str(), Some("x-b"));
+    let rules = o["listeners"][0]["rules"].as_array().unwrap();
+    let names: Vec<_> = rules
+        .iter()
+        .map(|r| r["then"][0]["set_real_ip"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["cdn", "cdn-2", "cdn"]);
+    let p = compiled(&r);
+    // x-a gives 192.0.2.50, still listed, so x-b is read from it; x-a again comes from
+    // 198.51.100.7, which is not listed.
+    let got = client_after(
+        &p,
+        "192.0.2.9",
+        &[("x-a", "192.0.2.50"), ("x-b", "198.51.100.7")],
+    );
+    assert_eq!(got, "198.51.100.7");
+    // The same name in two sections with different lists.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-a) if cdn\n \
+                default_backend app\nbackend app\n acl cdn src 203.0.113.0/24\n \
+                http-request set-src hdr(x-a) if cdn\n server a 127.0.0.1:19001\n";
+    let r = run(text);
+    nothing_lost(&r);
+    let o = out(&r);
+    let tp = o["trusted_proxies"].as_table().unwrap();
+    assert_eq!(tp.len(), 2, "{}", r.toml);
+    assert_ne!(tp["cdn"]["list"], tp["cdn-2"]["list"], "{}", r.toml);
+    compiled(&r);
+    // HAProxy's other name characters are kept, as a quoted key.
+    let text = front(
+        " acl cdn.v4:edge-1_a src 192.0.2.0/24\n http-request set-src hdr(x-a) if cdn.v4:edge-1_a",
+    );
+    let r = run(&text);
+    nothing_lost(&r);
+    assert!(
+        out(&r)["trusted_proxies"].get("cdn.v4:edge-1_a").is_some(),
+        "{}",
+        r.toml
+    );
+    let p = compiled(&r);
+    assert_eq!(
+        client_after(&p, "192.0.2.9", &[("x-a", "198.51.100.7")]),
+        "198.51.100.7"
+    );
+    // A name HAProxy refuses is not guessed at.
+    let text = front(" acl cdn/x src 192.0.2.0/24\n http-request set-src hdr(x-a) if cdn/x");
+    let r = run(&text);
+    let u = reported(&r, &text, "set-src");
+    assert!(u.reason.contains("name"), "{}", u.reason);
+}
+
+/// A `%[src]` after a translated set-src is the address anvil has there too.
+#[test]
+fn src_headers_follow_a_translated_set_src_in_order() {
+    let set_src = " acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-client) if cdn";
+    let header = [("x-client", "198.51.100.7")];
+    for (name, before) in [
+        ("X-Forwarded-For", true),
+        ("X-Forwarded-For", false),
+        ("X-Peer", true),
+        ("X-Peer", false),
+    ] {
+        let set = format!(" http-request set-header {name} %[src]");
+        let body = if before {
+            format!("{set}\n{set_src}")
+        } else {
+            format!("{set_src}\n{set}")
+        };
+        let text = front(&body);
+        let r = run(&text);
+        nothing_lost(&r);
+        let line = line_of(&text, "set-header");
+        assert!(at(&r, line).is_empty(), "{body}: {:#?}", r.unsupported);
+        let sent = upstream_headers(&compiled(&r), "example.com", &header);
+        // `upstream_headers` sends from 192.0.2.7, a listed proxy.
+        let want = if before { "192.0.2.7" } else { "198.51.100.7" };
+        assert_eq!(values(&sent, &name.to_ascii_lowercase()), [want], "{body}");
+        // anvil's own headers carry the client address after set_real_ip.
+        if name != "X-Forwarded-For" {
+            assert_eq!(values(&sent, "x-forwarded-for"), ["198.51.100.7"], "{body}");
+        }
+        assert_eq!(values(&sent, "x-real-ip"), ["198.51.100.7"], "{body}");
+    }
+    // A set-src that is not translated still marks them.
+    for change in [
+        " acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-client) if !cdn",
+        " tcp-request content set-src hdr_ip(x-client)",
+    ] {
+        let text = front(&format!("{change}\n http-request set-header X-Peer %[src]"));
+        let r = run(&text);
+        assert!(approximate(&r, &text, "X-Peer").is_security(), "{change}");
+    }
+    // As does one in another section, translated in one place and not the other.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                http-request set-header X-Peer %[src]\n default_backend app\nbackend app\n \
+                http-request set-src hdr(x-client) if { path_beg /a }\n \
+                server a 127.0.0.1:19001\n";
+    let r = run(text);
+    assert!(approximate(&r, text, "X-Peer").is_security());
+}
+
+#[test]
+fn trusted_proxies_note_their_exemption_from_per_address_limits() {
+    let text = front(" acl cdn src 192.0.2.0/24\n http-request set-src hdr(x-client) if cdn");
+    let r = run(&text);
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.line == 0 && n.text.contains("max_connections_per_ip")),
+        "{:#?}",
+        r.notes
+    );
+    let r = run(&front(""));
+    assert!(
+        !r.notes
+            .iter()
+            .any(|n| n.text.contains("max_connections_per_ip"))
+    );
+}

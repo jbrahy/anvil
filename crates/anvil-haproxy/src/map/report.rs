@@ -65,8 +65,8 @@ pub struct Note {
 
 /// Where anvil's behavior differs from HAProxy's whatever the config says.
 pub(crate) const BEHAVIOR: [&str; 8] = [
-    "anvil sets X-Forwarded-For, X-Real-IP and X-Forwarded-Proto itself, and drops \
-     Forwarded, other client forwarding headers and header names holding \"_\"",
+    "anvil sets X-Forwarded-For, X-Real-IP and X-Forwarded-Proto itself (the first two to \
+     the client address after any set_real_ip), and drops Forwarded, other client forwarding headers and header names holding \"_\"",
     "only GET, HEAD, POST, PUT, DELETE, OPTIONS and PATCH are served (501 otherwise); \
      encoded slashes, dot segments and other ambiguous paths get 400",
     "anvil's default limits apply: 10 MiB request bodies, 100 headers, 16 KiB of header \

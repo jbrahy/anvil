@@ -207,6 +207,12 @@ pub(crate) struct Mapper<'a> {
     pub xff_line: Option<Line<'a>>,
     /// Some backend is reached on a way without such a rule.
     pub xff_bare: bool,
+    /// `[trusted_proxies]`, from translated `set-src` rules.
+    pub trusted: Table,
+    /// The lines of the translated `set-src` rules.
+    pub real_ip_lines: BTreeSet<usize>,
+    /// Emitted rules setting a header to `%[src]`.
+    pub src_readers: Vec<Line<'a>>,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
@@ -238,6 +244,9 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         host_writers: BTreeMap::new(),
         xff_line: None,
         xff_bare: false,
+        trusted: Table::new(),
+        real_ip_lines: BTreeSet::new(),
+        src_readers: Vec::new(),
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -294,6 +303,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     {
         m.report.note(line.d.line, rules::XFF_SOME);
     }
+    m.src_readers_read();
     m.host_writers_read();
     m.unread_acls(&proxies);
     m.sweep();
@@ -487,6 +497,37 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// Mark each header set to `%[src]` when something that is not a translated
+    /// `http-request set-src` may change the address HAProxy has there.
+    fn src_readers_read(&mut self) {
+        let changes = self
+            .cfg
+            .sections
+            .iter()
+            .flat_map(|s| &s.directives)
+            .filter(|d| {
+                std::iter::once(&d.name)
+                    .chain(&d.args)
+                    .any(|w| rules::SRC_CHANGES.contains(&w.as_str()))
+            })
+            .any(|d| {
+                let translated = d.name == "http-request"
+                    && d.args.first().is_some_and(|a| a == "set-src")
+                    && self.real_ip_lines.contains(&d.line)
+                    && !self
+                        .report
+                        .unsupported
+                        .iter()
+                        .any(|u| u.line == d.line && !u.is_approximate());
+                !translated
+            });
+        if changes {
+            for line in std::mem::take(&mut self.src_readers) {
+                self.report.approximate(&line, true, rules::XFF_SET_SRC);
+            }
+        }
+    }
+
     /// An ACL nothing translated: either nothing names it (no effect, here or in
     /// HAProxy), or every rule that does was left out.
     fn unread_acls(&mut self, proxies: &[Proxy]) {
@@ -579,6 +620,11 @@ impl<'a> Mapper<'a> {
         }
         section(&mut root, "maps", maps);
         section(&mut root, "lists", lists);
+        section(
+            &mut root,
+            "trusted_proxies",
+            std::mem::take(&mut self.trusted),
+        );
         let mut upstreams = Table::new();
         let mut sites = Table::new();
         for (name, site) in std::mem::take(&mut self.sites) {

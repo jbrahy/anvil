@@ -65,6 +65,7 @@ pub(crate) fn reach(fronts: &[Front], proxies: &[Proxy]) -> BTreeMap<String, Cha
                 Some(chain) => {
                     chain.xff &= front.chain.xff;
                     chain.host_set.retain(|v| front.chain.host_set.contains(v));
+                    chain.src_read |= front.chain.src_read;
                 }
                 None => {
                     out.insert((*backend).to_string(), front.chain.clone());

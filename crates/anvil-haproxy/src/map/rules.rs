@@ -4,6 +4,7 @@ use super::Mapper;
 use super::cond::{
     Approximation, Condition, Conditions, State, Track, acls, host_expression, scoped,
 };
+use super::files::{CopiedKind, data_lines, unique};
 use super::regex;
 use super::report::Report;
 use super::section::{Line, Setting, setting};
@@ -109,6 +110,10 @@ struct Action {
     conditional: Option<(bool, &'static str)>,
     /// Sets X-Forwarded-For to the client address.
     forwards_src: bool,
+    /// Sets a header to the client address (`%[src]`).
+    reads_src: bool,
+    /// The `[trusted_proxies]` entry a `set_real_ip` names, by name.
+    trusted: Option<(String, Table)>,
     notes: Vec<&'static str>,
     /// Behaviour notes for the whole config, given once.
     config_notes: Vec<&'static str>,
@@ -134,6 +139,8 @@ impl Action {
             approximations: Vec::new(),
             conditional: None,
             forwards_src: false,
+            reads_src: false,
+            trusted: None,
             notes: Vec::new(),
             config_notes: Vec::new(),
             host_var: None,
@@ -156,15 +163,13 @@ pub(crate) struct Idioms {
     host_vars: BTreeSet<String>,
     /// Variables an `http-request set-var` sets from the client's X-Forwarded-For.
     xff_vars: BTreeSet<String>,
-    /// Some line changes the client address that `%[src]` reads.
-    set_src: bool,
     /// What else in the configuration can set a variable: Lua or an SPOE agent.
     scripted: Option<&'static str>,
 }
 
 /// The keywords, actions and bind options that make `%[src]` an address other than the
 /// peer's. `set-src-port` changes only the port.
-const SRC_CHANGES: [&str; 5] = [
+pub(crate) const SRC_CHANGES: [&str; 5] = [
     "set-src",
     "expect-proxy",
     "expect-netscaler-cip",
@@ -203,7 +208,6 @@ impl Idioms {
             lua |= words().any(|w| lua_word(w));
             spoe |= (d.name == "filter" && d.args.first().is_some_and(|a| a == "spoe"))
                 || words().any(|w| w == "send-spoe-group");
-            out.set_src |= words().any(|w| SRC_CHANGES.contains(&w.as_str()));
             for (i, word) in d.args.iter().enumerate() {
                 let Some(var) = written_var(word) else {
                     continue;
@@ -243,7 +247,56 @@ pub(crate) struct Chain {
     pub xff: bool,
     /// Host variables an earlier rule set for every request that reaches here.
     pub host_set: BTreeSet<String>,
+    /// An earlier rule, on some way to here, reads the client address.
+    pub src_read: bool,
 }
+
+/// Whether a word reads the client address: a `src` fetch or criterion, `%[src]`, a
+/// stick counter or the tracking that fills one.
+fn src_word(word: &str) -> bool {
+    let w = word.trim_start_matches('!');
+    let counter = w
+        .strip_prefix("sc")
+        .is_some_and(|r| r.starts_with('_') || r.starts_with(|c: char| c.is_ascii_digit()));
+    w == "src"
+        || w.starts_with("src_")
+        || w.starts_with("src,")
+        || w.contains("%[src")
+        || w.starts_with("track-sc")
+        || w.starts_with("table_")
+        || counter
+}
+
+/// Whether the line, or an ACL its condition names, reads the client address.
+fn reads_src(line: &Line, acls: &std::collections::BTreeMap<&str, Vec<Line>>) -> bool {
+    line.args().iter().any(|w| {
+        src_word(w)
+            || acls
+                .get(w.trim_start_matches('!'))
+                .is_some_and(|ls| ls.iter().flat_map(|l| l.args()).any(|w| src_word(w)))
+    })
+}
+
+/// What a translated `set-src` before which a rule reads the address notes.
+pub(crate) const SET_SRC_FIRST: &str = "rules before this one see the proxy's address, as in \
+     HAProxy; anvil's docs recommend set_real_ip first";
+
+/// How anvil's `set_real_ip` reads the header otherwise than HAProxy's `hdr()`.
+const REAL_IP_VALUE: &str = "anvil uses the header only when it is sent once and holds one \
+     address: where it is repeated or holds a comma-separated list HAProxy takes the last \
+     value, and HAProxy also reads an IPv4 address written with leading zeros or followed by \
+     other characters (\"192.0.2.1:443\"); in each case anvil keeps the proxy's address";
+
+/// Once for the config when a `[trusted_proxies]` entry is written.
+const TRUSTED_EXEMPT: &str = "a peer in a [trusted_proxies] list is exempt, on every \
+     listener, from anvil's per-address connection cap ([global.limits] \
+     max_connections_per_ip, set or default), and its requests whose header names no client \
+     from an upstream's per-client share (max_requests_per_client); HAProxy has neither cap";
+
+/// Why a `set-src` with another condition is not translated.
+const REAL_IP_CONDITION: &str = "anvil trusts a header only from the addresses of a list: \
+     only set-src hdr(<name>) if <acl>, with one ACL whose every line is src addresses or \
+     -f files, is translated";
 
 /// How `{host}` differs from the Host HAProxy copies.
 const HOST: &str = "anvil's {host} is the Host in lower case, without its port or a trailing \
@@ -266,9 +319,9 @@ const EMPTY_RETURN: &str =
 const XFF_CONDITIONAL: &str = "anvil sets X-Forwarded-For to the client address for every \
      request; where the condition does not hold HAProxy forwards what the client sent";
 
-const XFF_SET_SRC: &str = "the configuration has set-src, expect-proxy, \
-     expect-netscaler-cip, accept-proxy or accept-netscaler-cip: HAProxy's %[src] may be an \
-     address other than the peer's, which is anvil's";
+pub(crate) const XFF_SET_SRC: &str = "the configuration has a set-src, expect-proxy, \
+     expect-netscaler-cip, accept-proxy or accept-netscaler-cip that is not translated: \
+     HAProxy's %[src] may be an address other than anvil's client address at this rule";
 
 /// Once for the config, where X-Forwarded-For is set from `%[src]` on some ways only.
 pub(crate) const XFF_SOME: &str = "on backends no rule sets X-Forwarded-For for, HAProxy \
@@ -319,9 +372,16 @@ impl<'a> Mapper<'a> {
             }
         }
         let acls = acls(lines);
+        // tcp-request rules run before any http-request rule.
+        self.chain.src_read |= lines
+            .iter()
+            .any(|l| l.name() == "tcp-request" && reads_src(l, &acls));
         // The line of an untranslated rule that may stop the rules after it from running.
         let mut ended = None;
         for line in lines.iter().filter(|l| l.name() == "http-request") {
+            let src_read = self.chain.src_read;
+            // A set-src's own condition reads the address it starts from.
+            self.chain.src_read |= line.arg(0) != "set-src" && reads_src(line, &acls);
             // A rule emitted after such a one would also act on the requests it exempts.
             if let Some(at) = ended {
                 let words = acls
@@ -363,9 +423,12 @@ impl<'a> Mapper<'a> {
             };
             let read = conditions.read_by(condition_words);
             let condition = conditions.compile(condition_words);
-            let result = self
-                .action(section, lines, action_words, state)
-                .and_then(|a| Ok((a, condition?)));
+            let result = if line.arg(0) == "set-src" {
+                self.real_ip(action_words, condition_words, condition, state, src_read)
+            } else {
+                self.action(section, lines, action_words, state)
+                    .and_then(|a| Ok((a, condition?)))
+            };
             match result {
                 Ok((action, condition)) => {
                     if let Effect::Track(slot, table) = &action.effect {
@@ -415,6 +478,13 @@ impl<'a> Mapper<'a> {
                                 self.chain.xff = true;
                                 self.xff_line.get_or_insert(*line);
                             }
+                            if action.reads_src {
+                                self.src_readers.push(*line);
+                            }
+                            if let Some((name, def)) = action.trusted {
+                                self.trusted.insert(name, Value::Table(def));
+                                self.real_ip_lines.insert(line.d.line);
+                            }
                             for (security, how) in action.approximations {
                                 self.report.approximate(line, security, how);
                             }
@@ -457,6 +527,135 @@ impl<'a> Mapper<'a> {
                 }
             }
         }
+        // In a frontend, before the backend's rules.
+        self.chain.src_read |= lines
+            .iter()
+            .any(|l| l.name() == "use_backend" && reads_src(l, &acls));
+    }
+
+    /// `set-src hdr(<h>) if <acl>`, where every line of the ACL is `src` addresses or
+    /// files: `set_real_ip` with a trusted proxy holding exactly HAProxy's addresses, so
+    /// the header is read from those peers only. `condition` is the ACL compiled.
+    fn real_ip(
+        &mut self,
+        words: &[String],
+        condition_words: &[String],
+        condition: Result<Condition, String>,
+        state: &State,
+        src_read: bool,
+    ) -> Result<(Action, Condition), String> {
+        let acl = match condition_words {
+            [keyword, name] if keyword == "if" && !name.starts_with(['!', '{']) => name,
+            _ => return Err(REAL_IP_CONDITION.to_string()),
+        };
+        let name_ok = acl
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
+        if !name_ok {
+            return Err(
+                "HAProxy refuses the ACL name, which holds a character other than letters, \
+                 digits, \"-\", \"_\", \".\" and \":\""
+                    .to_string(),
+            );
+        }
+        let [_, fetch] = words else {
+            return Err("set-src takes one expression".to_string());
+        };
+        let header = fetch
+            .strip_prefix("hdr(")
+            .or_else(|| fetch.strip_prefix("req.hdr("))
+            .and_then(|f| f.strip_suffix(')'))
+            .filter(|h| !h.contains(['(', ')']))
+            .ok_or(
+                "anvil's set_real_ip takes the address from one header as hdr(<name>) gives \
+                 it; this fetch or converter has no equivalent",
+            )?;
+        if header.contains(',') {
+            return Err("anvil's set_real_ip has no header occurrence argument".to_string());
+        }
+        let header = header_name(header).ok_or("the header name is not a valid HTTP token")?;
+        if header == "host" {
+            return Err(
+                "anvil's Host may come from the request target or HTTP/2's :authority, which \
+                 hdr(host) reads otherwise"
+                    .to_string(),
+            );
+        }
+        if state.taint.header(&header) {
+            return Err(
+                "an earlier rule may change the header, which anvil's set_real_ip reads as \
+                 the client sent it"
+                    .to_string(),
+            );
+        }
+        let condition = condition?;
+        // Each line is `src_ip = "@<list>"` or `src_ip = [<cidrs>]`.
+        let sources: Option<Vec<&Value>> = match condition.matcher.iter().next() {
+            _ if condition.matcher.len() != 1 || !condition.approximations.is_empty() => None,
+            Some((key, v)) if key == "src_ip" => Some(vec![v]),
+            Some((key, Value::Array(any))) if key == "any" => any
+                .iter()
+                .map(|m| {
+                    m.as_table()
+                        .filter(|t| t.len() == 1)
+                        .and_then(|t| t.get("src_ip"))
+                })
+                .collect(),
+            _ => None,
+        };
+        let sources = sources.ok_or(
+            "the ACL holds more than src addresses, and anvil trusts a header from a list of \
+             addresses only",
+        )?;
+        let list = match sources.as_slice() {
+            [Value::String(r)] if r.starts_with('@') => r[1..].to_string(),
+            _ => {
+                let mut entries = Vec::new();
+                for v in sources {
+                    match v {
+                        Value::String(r) => {
+                            let file = self
+                                .files
+                                .copied
+                                .iter()
+                                .find(|f| r.strip_prefix('@') == Some(f.name.as_str()))
+                                .ok_or("the ACL's list file is not translated")?;
+                            entries.extend(data_lines(&file.contents).map(|(_, e)| e.to_string()));
+                        }
+                        Value::Array(a) => {
+                            entries.extend(a.iter().filter_map(Value::as_str).map(str::to_string))
+                        }
+                        _ => return Err("the ACL's addresses are not translated".to_string()),
+                    }
+                }
+                let source = std::path::PathBuf::from(format!("{acl}.lst"));
+                self.files.add(source, CopiedKind::CidrList, &entries)
+            }
+        };
+        let def = table([("list", string(&list)), ("header", string(&header))]);
+        let existing = self
+            .trusted
+            .iter()
+            .find(|(_, v)| v.as_table() == Some(&def))
+            .map(|(k, _)| k.clone());
+        let name = existing.unwrap_or_else(|| {
+            unique(acl, |n| {
+                self.trusted.keys().any(|k| k.eq_ignore_ascii_case(n))
+            })
+        });
+        let mut action = Action::new(one("set_real_ip", string(&name)), Kind::State);
+        action.trusted = Some((name, def));
+        action.approximations.push((true, REAL_IP_VALUE));
+        action.config_notes.push(TRUSTED_EXEMPT);
+        if src_read {
+            action.notes.push(SET_SRC_FIRST);
+        }
+        let condition = Condition {
+            matcher: Table::new(),
+            used: condition.used,
+            approximations: Vec::new(),
+        };
+        Ok((action, condition))
     }
 
     /// Mark a translated rule and what its condition reads.
@@ -629,9 +828,8 @@ impl<'a> Mapper<'a> {
                 _ => None,
             };
             action.forwards_src = name == "x-forwarded-for";
-            if self.idioms.set_src {
-                action.approximations.push((true, XFF_SET_SRC));
-            }
+            // Settled once every set-src is known to be translated or not.
+            action.reads_src = true;
             return Ok(Some(action));
         }
         if name != "x-forwarded-for" {
