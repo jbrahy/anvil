@@ -2,6 +2,7 @@
 
 use super::cond::{Approximation, Condition, Conditions, State, acls, combine, host_fetch, named};
 use super::files::{CopiedKind, MapLine, map_lines, plain_host, unique};
+use super::forwardfor::{Pending, Side};
 use super::rules::{Chain, Kind, ResponseOp, RuleList, respond_503};
 use super::section::{ENVIRONMENT, Line, Setting, setting};
 use super::values::{one, string, strings, table};
@@ -36,45 +37,53 @@ impl<'a> Front<'a> {
 /// backends a frontend names in `use_backend` or `default_backend`, every backend when
 /// a target is computed or not trusted, and a `listen` section's own.
 pub(crate) fn reach(fronts: &[Front], proxies: &[Proxy]) -> BTreeMap<String, Chain> {
-    let backends: Vec<&str> = proxies
-        .iter()
-        .filter(|p| p.section.kind != SectionKind::Frontend)
-        .map(|p| p.name)
-        .collect();
     let mut out: BTreeMap<String, Chain> = BTreeMap::new();
     for front in fronts {
-        let proxy = &proxies[front.proxy];
-        let mut targets = BTreeSet::new();
-        if proxy.section.kind == SectionKind::Listen {
-            targets.insert(proxy.name);
-        }
-        let mut every = false;
-        for l in proxy
-            .lines
-            .iter()
-            .filter(|l| matches!(l.name(), "use_backend" | "default_backend"))
-        {
-            let target = l.arg(0);
-            if l.bad.is_some() || target.contains(['%', '$']) {
-                every = true;
-            }
-            targets.insert(target);
-        }
-        for backend in backends.iter().filter(|b| every || targets.contains(*b)) {
-            match out.get_mut(*backend) {
+        for backend in targets(&proxies[front.proxy], proxies) {
+            match out.get_mut(backend) {
                 Some(chain) => {
                     chain.xff &= front.chain.xff;
+                    chain.covered &= front.chain.covered;
                     chain.host_set.retain(|v| front.chain.host_set.contains(v));
                     chain.src_read |= front.chain.src_read;
                     chain.real_ip = chain.real_ip.or(front.chain.real_ip);
+                    chain.xff_rule = chain.xff_rule.or(front.chain.xff_rule);
                 }
                 None => {
-                    out.insert((*backend).to_string(), front.chain.clone());
+                    out.insert(backend.to_string(), front.chain.clone());
                 }
             }
         }
     }
     out
+}
+
+/// The backends a proxy that listens may send a request to: those it names in
+/// `use_backend` or `default_backend`, every backend when a target is computed or not
+/// trusted, and a `listen` section's own.
+pub(crate) fn targets<'p>(proxy: &Proxy, proxies: &[Proxy<'p>]) -> Vec<&'p str> {
+    let mut named = BTreeSet::new();
+    if proxy.section.kind == SectionKind::Listen {
+        named.insert(proxy.name);
+    }
+    let mut every = false;
+    for l in proxy
+        .lines
+        .iter()
+        .filter(|l| matches!(l.name(), "use_backend" | "default_backend"))
+    {
+        let target = l.arg(0);
+        if l.bad.is_some() || target.contains(['%', '$']) {
+            every = true;
+        }
+        named.insert(target);
+    }
+    proxies
+        .iter()
+        .filter(|p| p.section.kind != SectionKind::Frontend)
+        .map(|p| p.name)
+        .filter(|b| every || named.contains(b))
+        .collect()
 }
 
 impl<'a> Mapper<'a> {
@@ -109,6 +118,16 @@ impl<'a> Mapper<'a> {
         self.requests(proxy.name, &proxy.lines, &mut front.state, &mut front.rules);
         front.response = self.responses(&proxy.lines);
         front.chain = std::mem::take(&mut self.chain);
+        let forwardfor = self.forwardfor(&proxy.lines);
+        front.chain.covered = front.chain.xff || forwardfor.is_some();
+        if let Some(line) = forwardfor {
+            self.forwardfor_pending.push(Pending {
+                line,
+                side: Side::Front(index),
+                rule: front.chain.xff_rule,
+                real_ip: front.chain.real_ip,
+            });
+        }
         Some(front)
     }
 

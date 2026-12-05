@@ -250,6 +250,11 @@ pub(crate) struct Chain {
     pub src_read: bool,
     /// The line of a translated `set-src` before here, on some way to here.
     pub real_ip: Option<usize>,
+    /// X-Forwarded-For is set, by such a rule or a plain `option forwardfor`, on every
+    /// way to here.
+    pub covered: bool,
+    /// The first rule setting or removing X-Forwarded-For, on some way to here.
+    pub xff_rule: Option<usize>,
 }
 
 /// Whether a word reads the client address: a `src` fetch or criterion, `%[src]`, a
@@ -337,11 +342,12 @@ pub(crate) const XFF_SET_SRC: &str = "the configuration has a set-src, expect-pr
      expect-netscaler-cip, accept-proxy or accept-netscaler-cip that is not translated: \
      HAProxy's %[src] may be an address other than anvil's client address at this rule";
 
-/// Once for the config, where X-Forwarded-For is set from `%[src]` on some ways only.
-pub(crate) const XFF_SOME: &str = "on backends no rule sets X-Forwarded-For for, HAProxy \
-     passes the client's X-Forwarded-For through, while anvil sends only the address it sees \
-     (after set_real_ip); an upstream that trusted the passed value gets the proxy's view \
-     instead";
+/// Once for the config, where X-Forwarded-For is set from `%[src]` or by `option
+/// forwardfor` on some ways only.
+pub(crate) const XFF_SOME: &str = "on backends that neither a rule setting X-Forwarded-For \
+     nor option forwardfor covers, HAProxy passes the client's X-Forwarded-For through, while \
+     anvil sends only the address it sees (after set_real_ip); an upstream that trusted the \
+     passed value gets the proxy's view instead";
 
 const REAL_IP_CONDITIONAL: &str = "anvil sets X-Real-IP to the client address for every \
      request; where the condition does not hold HAProxy forwards what the client sent";
@@ -393,6 +399,9 @@ impl<'a> Mapper<'a> {
         });
         // The line of an untranslated rule that may stop the rules after it from running.
         let mut ended = None;
+        if let Some(at) = super::forwardfor::xff_rule(lines, section) {
+            self.chain.xff_rule.get_or_insert(at);
+        }
         for line in lines.iter().filter(|l| l.name() == "http-request") {
             let src_read = self.chain.src_read;
             // A set-src's own condition reads the address it starts from.

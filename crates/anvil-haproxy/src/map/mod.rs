@@ -7,6 +7,7 @@
 mod backend;
 mod cond;
 mod files;
+mod forwardfor;
 mod frontend;
 mod regex;
 mod report;
@@ -212,8 +213,10 @@ pub(crate) struct Mapper<'a> {
     pub host_writers: BTreeMap<usize, (Line<'a>, String)>,
     /// The first rule setting X-Forwarded-For from `%[src]`.
     pub xff_line: Option<Line<'a>>,
-    /// Some backend is reached on a way without such a rule.
+    /// Some backend is reached on a way without such a rule or `option forwardfor`.
     pub xff_bare: bool,
+    /// Plain `option forwardfor` lines, settled once every rule is known.
+    pub forwardfor_pending: Vec<forwardfor::Pending<'a>>,
     /// `[trusted_proxies]`, from translated `set-src` rules.
     pub trusted: Table,
     /// The lines of the translated `set-src` rules.
@@ -265,6 +268,7 @@ pub fn map_with(
         host_writers: BTreeMap::new(),
         xff_line: None,
         xff_bare: false,
+        forwardfor_pending: Vec::new(),
         trusted: Table::new(),
         real_ip_lines: BTreeSet::new(),
         src_readers: Vec::new(),
@@ -320,10 +324,11 @@ pub fn map_with(
             m.report.approximate(&line, false, rules::RETRY_AFTER);
         }
     }
+    let forwardfor = m.forwardfor_read(&proxies);
     if m.xff_bare
-        && let Some(line) = m.xff_line
+        && let Some(line) = m.xff_line.map(|l| l.d.line).or(forwardfor)
     {
-        m.report.note(line.d.line, rules::XFF_SOME);
+        m.report.note(line, rules::XFF_SOME);
     }
     m.src_readers_read();
     m.host_writers_read();
@@ -551,8 +556,20 @@ impl<'a> Mapper<'a> {
     /// Mark each header set to `%[src]` when something that is not a translated
     /// `http-request set-src` may change the address HAProxy has there.
     fn src_readers_read(&mut self) {
-        let changes = self
-            .cfg
+        let changes = self.src_changed();
+        for (line, real_ip) in std::mem::take(&mut self.src_readers) {
+            if changes {
+                self.report.approximate(&line, true, rules::XFF_SET_SRC);
+            } else if let Some(at) = real_ip {
+                self.report.note(line.d.line, rules::after_real_ip(at));
+            }
+        }
+    }
+
+    /// Something that is not a translated `http-request set-src` may change the address
+    /// HAProxy has for the client.
+    fn src_changed(&self) -> bool {
+        self.cfg
             .sections
             .iter()
             .flat_map(|s| &s.directives)
@@ -571,14 +588,7 @@ impl<'a> Mapper<'a> {
                         .iter()
                         .any(|u| u.line == d.line && !u.is_approximate());
                 !translated
-            });
-        for (line, real_ip) in std::mem::take(&mut self.src_readers) {
-            if changes {
-                self.report.approximate(&line, true, rules::XFF_SET_SRC);
-            } else if let Some(at) = real_ip {
-                self.report.note(line.d.line, rules::after_real_ip(at));
-            }
-        }
+            })
     }
 
     /// An ACL nothing translated: either nothing names it (no effect, here or in

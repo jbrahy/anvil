@@ -138,6 +138,11 @@ impl Report {
     /// A `use_backend` line, or an entry of its map, whose backend is lost. `reason`
     /// says what the output does with the requests instead.
     pub fn lost_backend(&mut self, line: &Line, reason: &str) {
+        self.refuse_security(line, reason);
+    }
+
+    /// `line` is not translated, and that is security relevant whatever its words.
+    pub fn refuse_security(&mut self, line: &Line, reason: &str) {
         let reason = format!("SECURITY: {reason}");
         let d = line.d;
         if self.seen.insert((d.line, reason.clone())) {

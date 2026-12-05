@@ -1,6 +1,7 @@
 //! Stick tables, servers, health checks and the sites backends become.
 
 use super::cond::{Approximation, State, TableInfo};
+use super::forwardfor::{Pending, Side};
 use super::regex as vetting;
 use super::rules::RuleList;
 use super::section::{Line, Setting, setting};
@@ -218,16 +219,16 @@ impl<'a> Mapper<'a> {
         }
         let reached = self.reach.get(proxy.name).cloned();
         // A listen section's own rules are in its chain already.
-        let mut xff = reached.as_ref().is_some_and(|c| c.xff);
+        let mut chain = reached.clone().unwrap_or_default();
         if !listen {
             self.report.done(&proxy.header());
-            self.chain = reached.clone().unwrap_or_default();
+            self.chain = chain;
             self.requests(proxy.name, lines, &mut state, &mut site.rules);
             for op in self.responses(lines) {
                 op.done(&mut self.report);
                 site.response.push((op.name, op.op));
             }
-            xff = std::mem::take(&mut self.chain).xff;
+            chain = std::mem::take(&mut self.chain);
             for l in lines
                 .iter()
                 .filter(|l| l.name() == "mode" && l.bad.is_none())
@@ -239,9 +240,21 @@ impl<'a> Mapper<'a> {
                 site.rules.unavailable();
             }
         }
-        // HAProxy passes the client's X-Forwarded-For through to a backend no rule sets
+        // HAProxy appends its X-Forwarded-For after the backend's rules too.
+        let forwardfor = self.forwardfor(lines);
+        if let Some(line) = forwardfor {
+            self.forwardfor_pending.push(Pending {
+                line,
+                side: Side::Back,
+                rule: chain.xff_rule,
+                real_ip: chain.real_ip,
+            });
+        }
+        // HAProxy passes the client's X-Forwarded-For through to a backend nothing sets
         // it for; anvil does not.
-        if reached.is_some() && site.upstream.is_some() && !xff {
+        let covered =
+            chain.xff || forwardfor.is_some() || reached.as_ref().is_some_and(|c| c.covered);
+        if reached.is_some() && site.upstream.is_some() && !covered {
             self.xff_bare = true;
         }
         Some(site)

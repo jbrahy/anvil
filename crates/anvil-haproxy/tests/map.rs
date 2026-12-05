@@ -4955,6 +4955,234 @@ fn xff_on_some_backends_only_is_noted() {
     assert!(!noted(&config(&format!(" {xff}"), "")));
 }
 
+/// What a translated plain `option forwardfor` notes.
+const FORWARDFOR_NOTE: &str =
+    "HAProxy appends the client address after the client's own X-Forwarded-For";
+
+/// The note for backends nothing sets X-Forwarded-For for.
+const XFF_SOME_NOTE: &str = "passes the client's X-Forwarded-For";
+
+fn noted_at(r: &MapResult, line: usize, text: &str) -> bool {
+    r.notes
+        .iter()
+        .any(|n| n.line == line && n.text.contains(text))
+}
+
+fn xff_some(r: &MapResult) -> bool {
+    r.notes.iter().any(|n| n.text.contains(XFF_SOME_NOTE))
+}
+
+/// A frontend reaching `app` by default and `other` for `/o`, with these lines in each.
+fn forwarding(front: &str, app: &str, other: &str) -> String {
+    format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n{front}\n \
+         use_backend other if {{ path_beg /o }}\n default_backend app\n\
+         backend app\n{app}\n server a 127.0.0.1:19001\n\
+         backend other\n{other}\n server b 127.0.0.1:19002\n"
+    )
+}
+
+/// Plain `option forwardfor` appends `X-Forwarded-For: <src>` after the rules have run;
+/// anvil already sends the client address there, so nothing is emitted and it is noted.
+#[test]
+fn plain_option_forwardfor_is_translated_with_a_note() {
+    let ff = " option forwardfor";
+    let in_defaults = "defaults\n mode http\n option forwardfor\nfrontend web\n \
+                       bind 127.0.0.1:18080\n default_backend app\n\
+                       backend app\n server a 127.0.0.1:19001\n"
+        .to_string();
+    let in_listen = "defaults\n mode http\nlisten web\n bind 127.0.0.1:18080\n \
+                     option forwardfor\n server a 127.0.0.1:19001\n"
+        .to_string();
+    let named = forwarding(" option forwardfor header X-Forwarded-For", "", "");
+    for text in [
+        in_defaults,
+        forwarding(ff, "", ""),
+        forwarding("", ff, ff),
+        in_listen,
+        named,
+    ] {
+        let r = run(&text);
+        nothing_lost(&r);
+        let line = line_of(&text, "option forwardfor");
+        assert!(at(&r, line).is_empty(), "{text}\n{:#?}", r.unsupported);
+        assert!(r.translated.contains(&line), "{text}");
+        assert!(noted_at(&r, line, FORWARDFOR_NOTE), "{text}\n{:?}", r.notes);
+        assert!(!xff_some(&r), "{text}\n{:?}", r.notes);
+        let sent = upstream_headers(
+            &compiled(&r),
+            "example.com",
+            &[("x-forwarded-for", "203.0.113.50")],
+        );
+        assert_eq!(values(&sent, "x-forwarded-for"), ["192.0.2.7"], "{text}");
+    }
+}
+
+/// HAProxy appends the address a set-src leaves; so does anvil after set_real_ip. A
+/// set-src that is not translated may leave HAProxy another address.
+#[test]
+fn option_forwardfor_after_set_src_sends_the_address_it_leaves() {
+    let set_src = " acl lb src 192.0.2.0/24\n http-request set-src hdr(X-Client-IP) if lb";
+    let text = forwarding(&format!("{set_src}\n option forwardfor"), "", "");
+    let r = run(&text);
+    let line = line_of(&text, "option forwardfor");
+    assert!(r.translated.contains(&line), "{:#?}", r.unsupported);
+    assert!(at(&r, line).is_empty(), "{:#?}", at(&r, line));
+    let src_line = line_of(&text, "set-src");
+    assert!(
+        noted_at(&r, line, &format!("set-src on line {src_line}")),
+        "{:?}",
+        r.notes
+    );
+    let sent = upstream_headers(
+        &compiled(&r),
+        "example.com",
+        &[
+            ("x-client-ip", "198.51.100.9"),
+            ("x-forwarded-for", "203.0.113.50"),
+        ],
+    );
+    assert_eq!(values(&sent, "x-forwarded-for"), ["198.51.100.9"]);
+    let text = forwarding(
+        " http-request set-src hdr(X-Client-IP) if { path /a }\n option forwardfor",
+        "",
+        "",
+    );
+    let r = run(&text);
+    assert!(approximate(&r, &text, "option forwardfor").is_security());
+}
+
+/// What HAProxy does with the arguments is not what anvil does.
+#[test]
+fn option_forwardfor_variants_stay_refused() {
+    for (args, why, security) in [
+        ("except 10.0.0.0/8", "except", false),
+        (
+            "if-none",
+            "anvil never forwards a client-supplied X-Forwarded-For",
+            true,
+        ),
+        ("header X-Real-IP", "X-Real-IP", false),
+        ("header X-Client-IP", "appends", false),
+        ("sometimes", "except, header and if-none", false),
+    ] {
+        let text = forwarding(&format!(" option forwardfor {args}"), "", "");
+        let r = run(&text);
+        let u = reported(&r, &text, "option forwardfor");
+        assert!(u.reason.contains(why), "{args}: {}", u.reason);
+        assert_eq!(u.is_security(), security, "{args}: {}", u.reason);
+        assert!(!u.is_approximate(), "{args}: {}", u.reason);
+        assert!(
+            !r.translated.contains(&line_of(&text, "option forwardfor")),
+            "{args}"
+        );
+        // anvil still sends the client address alone.
+        let sent = upstream_headers(
+            &compiled(&r),
+            "example.com",
+            &[("x-forwarded-for", "203.0.113.50")],
+        );
+        assert_eq!(values(&sent, "x-forwarded-for"), ["192.0.2.7"], "{args}");
+    }
+}
+
+/// HAProxy appends after the rules: where one sets or deletes X-Forwarded-For on the
+/// way, it sends the rule's value and then the address, anvil the rule's value alone.
+#[test]
+fn option_forwardfor_with_a_rule_on_x_forwarded_for_is_refused() {
+    let set = " http-request set-header X-Forwarded-For %[src]";
+    let del = " http-request del-header X-Forwarded-For";
+    let ff = " option forwardfor";
+    for (text, rule) in [
+        // The frontend's option reaches the backend with the rule.
+        (forwarding(ff, "", set), set),
+        (forwarding(del, ff, ""), del),
+        (forwarding(&format!("{set}\n{ff}"), "", ""), set),
+    ] {
+        let r = run(&text);
+        let u = reported(&r, &text, "option forwardfor");
+        let at = line_of(&text, rule.trim());
+        assert!(
+            u.reason.contains(&format!("line {at}")),
+            "{text}\n{}",
+            u.reason
+        );
+        assert!(u.reason.contains("appends"), "{}", u.reason);
+    }
+    // A rule only on ways the option is not on changes nothing.
+    let two = |admin_reach: &str| {
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n option forwardfor\n \
+             default_backend app\nfrontend admin\n bind 127.0.0.1:18081\n\
+             {set}\n{admin_reach}\n default_backend other\n\
+             backend app\n option forwardfor\n server a 127.0.0.1:19001\n\
+             backend other\n server b 127.0.0.1:19002\n"
+        )
+    };
+    let text = two("");
+    let r = run(&text);
+    nothing_lost(&r);
+    assert!(!xff_some(&r), "{:?}", r.notes);
+    // The backend's option is on the admin frontend's ways too once it reaches it.
+    let text = two(" use_backend app if { path_beg /a }");
+    let r = run(&text);
+    let web = line_of(&text, "option forwardfor");
+    assert!(at(&r, web).is_empty(), "{:#?}", at(&r, web));
+    let backend = line_of(&text, "default_backend other") + 2;
+    let found = at(&r, backend);
+    assert_eq!(found.len(), 1, "{:#?}", r.unsupported);
+    assert!(!found[0].is_approximate(), "{}", found[0].reason);
+    assert!(
+        found[0]
+            .reason
+            .contains(&format!("line {}", line_of(&text, set.trim()))),
+        "{}",
+        found[0].reason
+    );
+}
+
+/// HAProxy does not load a config holding `no option forwardfor`.
+#[test]
+fn no_option_forwardfor_is_refused_like_haproxy_refuses_it() {
+    let text = "defaults\n mode http\n option forwardfor\nfrontend web\n \
+                bind 127.0.0.1:18080\n default_backend app\n\
+                backend app\n no option forwardfor\n server a 127.0.0.1:19001\n";
+    let r = run(text);
+    let u = reported(&r, text, "no option forwardfor");
+    assert!(u.reason.contains("negation"), "{}", u.reason);
+}
+
+/// The note on X-Forwarded-For passed through counts the option as setting it, in a
+/// frontend for every backend it reaches.
+#[test]
+fn option_forwardfor_counts_for_the_x_forwarded_for_note() {
+    let set = " http-request set-header X-Forwarded-For %[src]";
+    let ff = " option forwardfor";
+    // A rule on one backend and the option on the other.
+    let r = run(&forwarding("", set, ff));
+    assert!(!xff_some(&r), "{:?}", r.notes);
+    // The option on one backend only: noted at the option.
+    let text = forwarding("", ff, "");
+    let r = run(&text);
+    assert!(
+        noted_at(&r, line_of(&text, "option forwardfor"), XFF_SOME_NOTE),
+        "{:?}",
+        r.notes
+    );
+    // Two frontends: covered only where both are.
+    let two = |web: &str| {
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n{web}\n \
+             default_backend app\nfrontend admin\n bind 127.0.0.1:18081\n \
+             option forwardfor\n default_backend app\n\
+             backend app\n server a 127.0.0.1:19001\n"
+        )
+    };
+    assert!(xff_some(&run(&two(""))));
+    assert!(!xff_some(&run(&two(ff))));
+    assert!(!xff_some(&run(&two(set))));
+}
+
 /// Lua and SPOE agents can set any variable, so no variable is known to hold the Host.
 #[test]
 fn a_host_variable_with_lua_or_spoe_is_refused_naming_them() {
