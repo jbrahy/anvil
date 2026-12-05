@@ -203,6 +203,10 @@ pub(crate) struct Mapper<'a> {
     /// Rules setting a variable from the Host, by line: they emit nothing, and readers
     /// of the variable use `{host}`.
     pub host_writers: BTreeMap<usize, (Line<'a>, String)>,
+    /// The first rule setting X-Forwarded-For from `%[src]`.
+    pub xff_line: Option<Line<'a>>,
+    /// Some backend is reached on a way without such a rule.
+    pub xff_bare: bool,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
@@ -232,6 +236,8 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         chain: rules::Chain::default(),
         reach: BTreeMap::new(),
         host_writers: BTreeMap::new(),
+        xff_line: None,
+        xff_bare: false,
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -282,6 +288,11 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         for line in std::mem::take(&mut m.unrated_429) {
             m.report.approximate(&line, false, rules::RETRY_AFTER);
         }
+    }
+    if m.xff_bare
+        && let Some(line) = m.xff_line
+    {
+        m.report.note(line.d.line, rules::XFF_SOME);
     }
     m.host_writers_read();
     m.unread_acls(&proxies);

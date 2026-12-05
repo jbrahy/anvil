@@ -104,9 +104,11 @@ struct Action {
     refuses: Option<u16>,
     /// How the action itself differs, and whether that is security relevant.
     approximations: Vec<(bool, &'static str)>,
-    /// How an action that emits nothing differs when the rule has a condition: anvil
-    /// does it for every request.
-    conditional: Option<&'static str>,
+    /// How the action differs when the rule has a condition, and whether that is
+    /// security relevant: anvil does part of it for every request.
+    conditional: Option<(bool, &'static str)>,
+    /// Sets X-Forwarded-For to the client address.
+    forwards_src: bool,
     notes: Vec<&'static str>,
     /// The variable this rule sets from the Host.
     host_var: Option<String>,
@@ -129,6 +131,7 @@ impl Action {
             refuses: None,
             approximations: Vec::new(),
             conditional: None,
+            forwards_src: false,
             notes: Vec::new(),
             host_var: None,
         }
@@ -152,6 +155,8 @@ pub(crate) struct Idioms {
     xff_vars: BTreeSet<String>,
     /// Some line changes the client address that `%[src]` reads.
     set_src: bool,
+    /// What else in the configuration can set a variable: Lua or an SPOE agent.
+    scripted: Option<&'static str>,
 }
 
 /// The variable a word sets or clears, as in `set-var(txn.a)` or
@@ -168,11 +173,22 @@ impl Idioms {
         let mut out = Idioms::default();
         let directives = cfg.sections.iter().flat_map(|s| &s.directives);
         let mut writers: std::collections::BTreeMap<&str, bool> = Default::default();
-        let mut lua = false;
+        let (mut lua, mut spoe) = (false, false);
         for d in directives {
             let words = || std::iter::once(&d.name).chain(&d.args);
             lua |= words().any(|w| w.contains("lua"));
-            out.set_src |= words().any(|w| w.contains("set-src"));
+            spoe |= words().any(|w| w.contains("spoe"));
+            // Each makes `%[src]` an address other than the peer's.
+            out.set_src |= words().any(|w| {
+                [
+                    "set-src",
+                    "expect-proxy",
+                    "accept-proxy",
+                    "accept-netscaler-cip",
+                ]
+                .iter()
+                .any(|change| w.contains(change))
+            });
             for (i, word) in d.args.iter().enumerate() {
                 let Some(var) = written_var(word) else {
                     continue;
@@ -180,13 +196,21 @@ impl Idioms {
                 let set = d.name == "http-request" && i == 0 && *word == format!("set-var({var})");
                 let from_host = set && d.args.len() == 2 && host_expression(&d.args[1]);
                 *writers.entry(var).or_insert(true) &= from_host;
-                let next = d.args.get(i + 1).map(|w| w.to_ascii_lowercase());
-                if set && next.is_some_and(|w| w.contains("x-forwarded-for")) {
+                // Any writer at all, with any option, in any ruleset.
+                if d.args[i + 1..]
+                    .iter()
+                    .any(|w| w.to_ascii_lowercase().contains("x-forwarded-for"))
+                {
                     out.xff_vars.insert(var.to_string());
                 }
             }
         }
-        if !lua {
+        out.scripted = match (lua, spoe) {
+            (true, _) => Some("Lua"),
+            (false, true) => Some("an SPOE agent"),
+            (false, false) => None,
+        };
+        if out.scripted.is_none() {
             out.host_vars = writers
                 .into_iter()
                 .filter(|(var, host)| *host && scoped(var))
@@ -200,8 +224,8 @@ impl Idioms {
 /// What holds for the rules being translated, from the listeners that reach them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chain {
-    /// Every listener that reaches the rules is TLS only.
-    pub tls_only: bool,
+    /// An earlier rule sets X-Forwarded-For from `%[src]` on every way to here.
+    pub xff: bool,
     /// Host variables an earlier rule set for every request that reaches here.
     pub host_set: BTreeSet<String>,
 }
@@ -213,7 +237,12 @@ const HOST: &str = "anvil's {host} is the Host in lower case, without its port o
 
 /// How a redirect to the request's own URI differs.
 const SLASHES: &str = "a path starting with \"//\" is sent back starting with one \"/\", where \
-     HAProxy would send a Location naming another host";
+     HAProxy sends it as received, a Location naming another host (\"//evil.example/x\"), or, \
+     in versions with its fix of November 2026, \"/.//evil.example/x\"";
+
+/// What a 302, 303 or 307 from HAProxy carries that anvil's does not.
+const CACHE_CONTROL: &str = "HAProxy adds Cache-Control: no-cache to a 302, 303 or 307 \
+     redirect, anvil adds no Cache-Control";
 
 const EMPTY_RETURN: &str =
     "anvil's answer carries Content-Type: text/plain; charset=utf-8, HAProxy's empty one none";
@@ -221,11 +250,13 @@ const EMPTY_RETURN: &str =
 const XFF_CONDITIONAL: &str = "anvil sets X-Forwarded-For to the client address for every \
      request; where the condition does not hold HAProxy forwards what the client sent";
 
-const XFF_SET_SRC: &str = "the configuration has set-src: HAProxy sends the address %[src] \
-     holds when this rule runs, anvil the client address it settles on";
+const XFF_SET_SRC: &str = "the configuration has set-src, expect-proxy, accept-proxy or \
+     accept-netscaler-cip: HAProxy's %[src] may be an address other than the peer's, which \
+     is anvil's";
 
-const XFP_CONDITIONAL: &str = "anvil sets X-Forwarded-Proto to https for every request on a \
-     TLS listener; where the condition does not hold HAProxy forwards what the client sent";
+/// Once for the config, where X-Forwarded-For is set from `%[src]` on some ways only.
+pub(crate) const XFF_SOME: &str = "anvil replaces a client's X-Forwarded-For with the client \
+     address for every backend, including those where HAProxy passes it through (stricter)";
 
 const CLIENT_XFF: &str = "anvil never forwards a client-supplied X-Forwarded-For; the upstream \
      will see only the real client address";
@@ -233,6 +264,8 @@ const CLIENT_XFF: &str = "anvil never forwards a client-supplied X-Forwarded-For
 const CAPTURE: &str = "anvil logs Host in every access-log line";
 
 const LOG_FORMAT: &str = "the value holds a log-format expression, which anvil cannot evaluate";
+const SCRIPTED: &str = "in the configuration could set the variable, so anvil cannot read it \
+     as the Host";
 const HOST_CHANGED: &str = "an earlier rule may change the Host this copies";
 const PATH_CHANGED: &str = "an earlier rule may change the path this redirect carries";
 
@@ -348,13 +381,18 @@ impl<'a> Mapper<'a> {
                             for used in action.reads {
                                 self.report.translated.insert(used);
                             }
-                            // What anvil does without a rule it does whatever the condition.
                             if emits {
                                 self.approximations(line, &condition, action.refuses.is_some());
-                            } else if let Some(how) = action.conditional
+                            }
+                            // What anvil does without a rule it does whatever the condition.
+                            if let Some((security, how)) = action.conditional
                                 && !condition.matcher.is_empty()
                             {
-                                self.report.approximate(line, false, how);
+                                self.report.approximate(line, security, how);
+                            }
+                            if action.forwards_src {
+                                self.chain.xff = true;
+                                self.xff_line.get_or_insert(*line);
                             }
                             for (security, how) in action.approximations {
                                 self.report.approximate(line, security, how);
@@ -495,6 +533,7 @@ impl<'a> Mapper<'a> {
                 if let Some(action) = self.forwarding(&name, value)? {
                     return Ok(action);
                 }
+
                 let (value, host) = self.template(value, state, false)?;
                 let set = table([("name", string(&name)), ("value", string(value))]);
                 let mut action = Action::new(one("set_header", Value::Table(set)), Kind::Plain);
@@ -521,6 +560,12 @@ impl<'a> Mapper<'a> {
                     .ok_or("only txn and req variables without options are translated")?;
                 if let [fetch] = args
                     && host_expression(fetch)
+                    && let Some(who) = self.idioms.scripted
+                {
+                    return Err(format!("{who} {SCRIPTED}"));
+                }
+                if let [fetch] = args
+                    && host_expression(fetch)
                     && self.idioms.host_vars.contains(name)
                 {
                     if state.taint.header("host") {
@@ -544,36 +589,38 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// X-Forwarded-For and X-Forwarded-Proto values anvil sets itself, or refuses.
-    /// `None`: an ordinary header.
+    /// X-Forwarded-For values: the client address, at the rule's place, since anvil sets
+    /// its own before any rule and an earlier rule may have changed it; or the client's
+    /// own value, which is refused. `None`: an ordinary header.
     fn forwarding(&self, name: &str, value: &str) -> Result<Option<Action>, String> {
-        let lower = value.to_ascii_lowercase();
-        let client = ["%[req.hdr(x-forwarded-for)]", "%[hdr(x-forwarded-for)]"]
-            .iter()
-            .any(|f| lower.contains(f))
-            || self
-                .idioms
-                .xff_vars
-                .iter()
-                .any(|v| lower.contains(&format!("%[var({})]", v.to_ascii_lowercase())));
-        match name {
-            "x-forwarded-for" if value == "%[src]" => {
-                let mut action = Action::nothing(Effect::Header(name.to_string()));
-                action.conditional = Some(XFF_CONDITIONAL);
-                if self.idioms.set_src {
-                    action.approximations.push((true, XFF_SET_SRC));
-                }
-                Ok(Some(action))
-            }
-            // With or without the client address after it.
-            "x-forwarded-for" if client => Err(CLIENT_XFF.to_string()),
-            "x-forwarded-proto" if value == "https" && self.chain.tls_only => {
-                let mut action = Action::nothing(Effect::Header(name.to_string()));
-                action.conditional = Some(XFP_CONDITIONAL);
-                Ok(Some(action))
-            }
-            _ => Ok(None),
+        if name != "x-forwarded-for" {
+            return Ok(None);
         }
+        if value == "%[src]" {
+            let set = table([("name", string(name)), ("value", string("{src_ip}"))]);
+            let mut action = Action::new(one("set_header", Value::Table(set)), Kind::Plain);
+            action.effect = Effect::Header(name.to_string());
+            action.conditional = Some((true, XFF_CONDITIONAL));
+            action.forwards_src = true;
+            if self.idioms.set_src {
+                action.approximations.push((true, XFF_SET_SRC));
+            }
+            return Ok(Some(action));
+        }
+        // Any fetch of the header (`hdr`, `fhdr`, with an occurrence or a converter), or
+        // a variable set from it; with or without the client address after it.
+        let client = expressions(value).any(|e| {
+            let e = e.to_ascii_lowercase();
+            e.contains("x-forwarded-for")
+                || self.idioms.xff_vars.iter().any(|v| {
+                    e.strip_prefix(&format!("var({})", v.to_ascii_lowercase()))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
+                })
+        });
+        if client {
+            return Err(CLIENT_XFF.to_string());
+        }
+        Ok(None)
     }
 
     /// `value`, a log-format string, as an anvil template: braces escaped, and each
@@ -588,8 +635,8 @@ impl<'a> Mapper<'a> {
         if value.is_empty() || value.trim() != value {
             return Err("the value is empty or has surrounding space");
         }
-        if !value.chars().all(|c| (' '..='~').contains(&c)) {
-            return Err("the value holds a character anvil does not allow in a header");
+        if value.chars().any(char::is_control) {
+            return Err("the value holds a control character");
         }
         if value.starts_with('@') {
             return Err("anvil would read the value as a list reference");
@@ -700,6 +747,9 @@ impl<'a> Mapper<'a> {
             }
             _ => return Err("not a redirect anvil has".to_string()),
         };
+        if matches!(code, 302 | 303 | 307) {
+            approximations.push((false, CACHE_CONTROL));
+        }
         let redirect = table([("status", int(code)), ("location", string(location))]);
         let mut action = Action::new(one("redirect", Value::Table(redirect)), Kind::Terminal);
         action.approximations = approximations;
@@ -1026,7 +1076,8 @@ fn respond(args: &[&str]) -> Result<Action, String> {
     }
     let mut respond = table([("status", int(status.into()))]);
     let mut approximations = Vec::new();
-    match (body, content_type) {
+    // HAProxy sends an empty payload as no payload, without its content type.
+    match (body.filter(|b| !b.is_empty()), content_type) {
         (Some(_), None) => {
             return Err("HAProxy needs a content-type with a string".to_string());
         }
@@ -1044,4 +1095,12 @@ fn respond(args: &[&str]) -> Result<Action, String> {
     action.refuses = (status >= 400).then_some(status);
     action.approximations = approximations;
     Ok(action)
+}
+
+/// The expressions of the `%[...]` in a log-format `value`.
+fn expressions(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split("%[")
+        .skip(1)
+        .map(|part| part.split_once(']').map_or(part, |(e, _)| e))
 }

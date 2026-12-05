@@ -124,15 +124,18 @@ impl<'a> Mapper<'a> {
             }
             site.upstream = Some(upstream);
         }
+        let reached = self.reach.get(proxy.name).cloned();
+        // A listen section's own rules are in its chain already.
+        let mut xff = reached.as_ref().is_some_and(|c| c.xff);
         if !listen {
             self.report.done(&proxy.header());
-            self.chain = self.reach.get(proxy.name).cloned().unwrap_or_default();
+            self.chain = reached.clone().unwrap_or_default();
             self.requests(proxy.name, lines, &mut state, &mut site.rules);
             for op in self.responses(lines) {
                 op.done(&mut self.report);
                 site.response.push((op.name, op.op));
             }
-            self.chain = Default::default();
+            xff = std::mem::take(&mut self.chain).xff;
             for l in lines
                 .iter()
                 .filter(|l| l.name() == "mode" && l.bad.is_none())
@@ -143,6 +146,11 @@ impl<'a> Mapper<'a> {
             if site.upstream.is_none() {
                 site.rules.unavailable();
             }
+        }
+        // HAProxy passes the client's X-Forwarded-For through to a backend no rule sets
+        // it for; anvil does not.
+        if reached.is_some() && site.upstream.is_some() && !xff {
+            self.xff_bare = true;
         }
         Some(site)
     }

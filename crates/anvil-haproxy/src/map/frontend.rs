@@ -63,7 +63,7 @@ pub(crate) fn reach(fronts: &[Front], proxies: &[Proxy]) -> BTreeMap<String, Cha
         for backend in backends.iter().filter(|b| every || targets.contains(*b)) {
             match out.get_mut(*backend) {
                 Some(chain) => {
-                    chain.tls_only &= front.chain.tls_only;
+                    chain.xff &= front.chain.xff;
                     chain.host_set.retain(|v| front.chain.host_set.contains(v));
                 }
                 None => {
@@ -103,10 +103,7 @@ impl<'a> Mapper<'a> {
             response: Vec::new(),
             chain: Chain::default(),
         };
-        self.chain = Chain {
-            tls_only: front.binds[0].is_empty(),
-            host_set: BTreeSet::new(),
-        };
+        self.chain = Chain::default();
         self.requests(proxy.name, &proxy.lines, &mut front.state, &mut front.rules);
         front.response = self.responses(&proxy.lines);
         front.chain = std::mem::take(&mut self.chain);

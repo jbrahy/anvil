@@ -4450,12 +4450,22 @@ fn redirected(p: &Policy, host: &str, target: &str) -> (u16, String) {
 /// The request headers the upstream receives for a GET of `/` to `host` with `fields`,
 /// on a cleartext listener.
 fn upstream_headers(p: &Policy, host: &str, fields: &[(&str, &str)]) -> http::HeaderMap {
+    upstream_headers_on(p, host, fields, "http")
+}
+
+/// As `upstream_headers`, on a listener of `scheme`.
+fn upstream_headers_on(
+    p: &Policy,
+    host: &str,
+    fields: &[(&str, &str)],
+    scheme: &'static str,
+) -> http::HeaderMap {
     let decision = evaluate(p, host, "/", fields);
     let mut sent = vec![("host", host)];
     sent.extend_from_slice(fields);
     let client = header_map(&sent);
     let valid = anvil_message::validate_request(&http::Method::GET, "/", &client).unwrap();
-    anvil_proxy::upstream_request_headers(&client, &valid, &decision, "http", false).unwrap()
+    anvil_proxy::upstream_request_headers(&client, &valid, &decision, scheme, false).unwrap()
 }
 
 #[test]
@@ -4487,17 +4497,17 @@ fn redirect_scheme_keeps_the_path_and_query_on_the_normalized_host() {
 
 #[test]
 fn redirect_prefix_keeps_path_and_query() {
-    let text = front(" http-request redirect prefix https://x.example.net code 302");
+    let text = front(" http-request redirect prefix https://x.example.net code 301");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     let p = compiled(&r);
     assert_eq!(
         redirected(&p, "example.com", "/p?q=1"),
-        (302, "https://x.example.net/p?q=1".to_string())
+        (301, "https://x.example.net/p?q=1".to_string())
     );
     assert_eq!(
         redirected(&p, "example.com", "/a/b"),
-        (302, "https://x.example.net/a/b".to_string())
+        (301, "https://x.example.net/a/b".to_string())
     );
     let r = run(&front(
         " http-request redirect prefix https://x.example.net drop-query",
@@ -4517,6 +4527,7 @@ fn redirect_prefix_slash_redirects_to_the_same_uri() {
     let u = approximate(&r, &text, "redirect prefix");
     assert!(!u.is_security(), "{}", u.reason);
     assert!(u.reason.contains("\"//\""), "{}", u.reason);
+    assert!(u.reason.contains("/.//"), "{}", u.reason);
     let p = compiled(&r);
     assert_eq!(
         redirected(&p, "example.com", "/p?q=1"),
@@ -4538,24 +4549,24 @@ fn redirect_prefix_slash_redirects_to_the_same_uri() {
 fn redirect_location_puts_the_host_in_place_of_its_fetch() {
     for fetch in ["req.hdr(Host)", "hdr(host)", "req.hdr(host),lower"] {
         let text = front(&format!(
-            " http-request redirect location https://p.example.net/?domain=%[{fetch}]"
+            " http-request redirect location https://p.example.net/?domain=%[{fetch}] code 301"
         ));
         let r = run(&text);
         nothing_lost(&r);
         assert!(!approximate(&r, &text, "redirect location").is_security());
         assert_eq!(
             redirected(&compiled(&r), "Example.com", "/x?y"),
-            (302, "https://p.example.net/?domain=example.com".to_string()),
+            (301, "https://p.example.net/?domain=example.com".to_string()),
             "{fetch}"
         );
     }
     // Braces are literal to HAProxy, so they are escaped for anvil.
-    let text = front(" http-request redirect location /a{b}c drop-query");
+    let text = front(" http-request redirect location /a{b}c drop-query code 308");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     assert_eq!(
         redirected(&compiled(&r), "example.com", "/x"),
-        (302, "/a{b}c".to_string())
+        (308, "/a{b}c".to_string())
     );
 }
 
@@ -4668,6 +4679,20 @@ fn return_without_a_body_is_approximate() {
         Outcome::Respond { status, content_type: None, body, .. }
             if status == 404 && body.is_empty()
     ));
+    // HAProxy drops the content type of an empty payload.
+    for body in ["string \"\"", "lf-string \"\""] {
+        let text = front(&format!(
+            " http-request return status 403 content-type text/html {body}"
+        ));
+        let r = run(&text);
+        let u = approximate(&r, &text, "return status");
+        assert!(u.reason.contains("Content-Type"), "{}", u.reason);
+        assert!(matches!(
+            evaluate(&compiled(&r), "example.com", "/", &[]).outcome,
+            Outcome::Respond { status, content_type: None, body, .. }
+                if status == 403 && body.is_empty()
+        ));
+    }
     // `return` with no status answers 200.
     let r = run(&front(
         " http-request return content-type text/plain string ok",
@@ -4754,6 +4779,15 @@ fn client_xff_append_is_refused_as_security() {
          http-request set-header x-forwarded-for %[var(req.xff)],%[src] if { method GET }",
         " http-request set-header X-Forwarded-For \"%[req.hdr(X-Forwarded-For)], %[src]\"",
         " http-request set-header X-Forwarded-For %[hdr(x-forwarded-for)]",
+        " http-request set-header X-Forwarded-For \"%[req.fhdr(X-Forwarded-For)], %[src]\"",
+        " http-request set-header X-Forwarded-For \"%[hdr(x-forwarded-for,-1)], %[src]\"",
+        " http-request set-header X-Forwarded-For %[req.hdr(x-forwarded-for,1),lower]",
+        " http-request set-var(txn.xff,ifnotexists) req.hdr(x-forwarded-for)\n \
+         http-request set-header X-Forwarded-For %[var(txn.xff)],%[src]",
+        " tcp-request content set-var(txn.xff) req.fhdr(x-forwarded-for)\n \
+         http-request set-header X-Forwarded-For %[var(txn.xff)],%[src]",
+        " http-request set-var-fmt(txn.xff) \"%[req.hdr(x-forwarded-for)]\"\n \
+         http-request set-header X-Forwarded-For %[var(txn.xff),lower]",
     ] {
         let text = front(body);
         let r = run(&text);
@@ -4767,66 +4801,173 @@ fn client_xff_append_is_refused_as_security() {
     }
 }
 
-/// anvil replaces any X-Forwarded-For the client sent with the client's address, which
-/// is what `set-header X-Forwarded-For %[src]` does.
+/// anvil replaces any X-Forwarded-For the client sent with the client's address before
+/// any rule; `set-header X-Forwarded-For %[src]` is emitted with `{src_ip}` so that it
+/// also undoes an earlier rule's value, as in HAProxy.
 #[test]
-fn xff_from_src_emits_nothing_and_the_upstream_sees_only_the_client() {
+fn xff_from_src_sets_the_client_address_where_the_rule_is() {
     let text = front(" http-request set-header X-Forwarded-For %[src]");
     let r = run(&text);
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
-    assert!(r.translated.contains(&line_of(&text, "X-Forwarded-For")));
-    assert_eq!(rule_count(&r), 0, "{}", r.toml);
+    assert!(rules_text(&r).contains("{src_ip}"), "{}", r.toml);
     let sent = upstream_headers(
         &compiled(&r),
         "example.com",
         &[("x-forwarded-for", "203.0.113.50")],
     );
     assert_eq!(values(&sent, "x-forwarded-for"), ["192.0.2.7"]);
-    // Where the condition fails HAProxy forwards the client's value; anvil does not.
-    let text = front(" http-request set-header X-Forwarded-For %[src] if { method GET }");
+    // Where the condition fails HAProxy forwards the client's value, say a load
+    // balancer's; anvil sends the load balancer's own address.
+    let text = front(" http-request set-header X-Forwarded-For %[src] if !{ src 10.0.0.0/8 }");
     let r = run(&text);
-    assert_eq!(rule_count(&r), 0, "{}", r.toml);
-    assert!(!approximate(&r, &text, "X-Forwarded-For").is_security());
-    // With set-src anywhere, HAProxy's `%[src]` may be another address than anvil's.
+    nothing_lost(&r);
+    assert!(
+        at(&r, line_of(&text, "X-Forwarded-For"))
+            .iter()
+            .any(|u| u.is_security() && u.reason.contains("condition")),
+        "{:#?}",
+        r.unsupported
+    );
+    // When the client address can be another than the peer's, HAProxy's `%[src]` may
+    // not be anvil's.
+    for change in [
+        " http-request set-src hdr(x-real-ip) if { src 10.0.0.0/8 }",
+        " tcp-request connection expect-proxy layer4 if { src 10.0.0.0/8 }",
+    ] {
+        let text = front(&format!(
+            "{change}\n http-request set-header X-Forwarded-For %[src]"
+        ));
+        let r = run(&text);
+        assert!(
+            approximate(&r, &text, "X-Forwarded-For").is_security(),
+            "{change}"
+        );
+    }
+    // A bind with these is not translated, but its section may reach the same backends.
+    for bind in ["accept-netscaler-cip 1234", "accept-proxy"] {
+        let text = format!(
+            "{}frontend lb\n bind 127.0.0.1:18081 {bind}\n default_backend app\n",
+            front(" http-request set-header X-Forwarded-For %[src]")
+        );
+        let r = run(&text);
+        assert!(
+            approximate(&r, &text, "X-Forwarded-For").is_security(),
+            "{bind}"
+        );
+    }
+}
+
+/// anvil inserts its own X-Forwarded-For and X-Forwarded-Proto before any rule, so
+/// emitting nothing for HAProxy's would let an earlier rule's change stand.
+#[test]
+fn forwarding_headers_follow_earlier_rules_on_them() {
+    // The frontend deletes both, the backend sets them again.
+    let text = "defaults\n mode http\nfrontend web\n \
+                bind 127.0.0.1:18443 ssl crt /etc/ssl/example.pem alpn h2,http/1.1\n \
+                http-request del-header X-Forwarded-For\n \
+                http-request del-header X-Forwarded-Proto\n default_backend app\n\
+                backend app\n http-request set-header X-Forwarded-For %[src]\n \
+                http-request set-header X-Forwarded-Proto https\n \
+                server a 127.0.0.1:19001\n";
+    let r = run(text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers_on(
+        &compiled(&r),
+        "example.com",
+        &[("x-forwarded-for", "203.0.113.50")],
+        "https",
+    );
+    assert_eq!(values(&sent, "x-forwarded-for"), ["192.0.2.7"]);
+    assert_eq!(values(&sent, "x-forwarded-proto"), ["https"]);
+    // An earlier literal value is replaced by the client address.
     let text = front(
-        " http-request set-src hdr(x-real-ip) if { src 10.0.0.0/8 }\n \
+        " http-request set-header X-Forwarded-For 10.9.9.9\n \
          http-request set-header X-Forwarded-For %[src]",
     );
     let r = run(&text);
-    assert!(approximate(&r, &text, "X-Forwarded-For").is_security());
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers(&compiled(&r), "example.com", &[]);
+    assert_eq!(values(&sent, "x-forwarded-for"), ["192.0.2.7"]);
+    // On a cleartext listener the upstream sees the https the rule says.
+    let text = front(" http-request set-header X-Forwarded-Proto https");
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers(&compiled(&r), "example.com", &[]);
+    assert_eq!(values(&sent, "x-forwarded-proto"), ["https"]);
+}
+
+/// Where only some backends set X-Forwarded-For from `%[src]`, HAProxy passes the
+/// client's own through the others; anvil replaces it everywhere.
+#[test]
+fn xff_on_some_backends_only_is_noted() {
+    let xff = "http-request set-header X-Forwarded-For %[src]";
+    let config = |front_rule: &str, app_rule: &str| {
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n{front_rule}\n \
+             use_backend other if {{ path_beg /o }}\n default_backend app\n\
+             backend app\n{app_rule}\n server a 127.0.0.1:19001\n\
+             backend other\n server b 127.0.0.1:19002\n"
+        )
+    };
+    let noted = |text: &str| {
+        let r = run(text);
+        let line = line_of(text, "X-Forwarded-For");
+        r.notes
+            .iter()
+            .any(|n| n.line == line && n.text.contains("every backend"))
+    };
+    assert!(noted(&config("", &format!(" {xff}"))));
+    assert!(!noted(&config(&format!(" {xff}"), "")));
+}
+
+/// Lua and SPOE agents can set any variable, so no variable is known to hold the Host.
+#[test]
+fn a_host_variable_with_lua_or_spoe_is_refused_naming_them() {
+    let rules = " http-request set-var(txn.site) req.hdr(host)\n \
+                 http-request set-header X-Site %[var(txn.site)]";
+    let lua = format!("global\n lua-load /etc/haproxy/a.lua\n{}", front(rules));
+    let spoe = front(&format!(
+        " filter spoe engine e config /etc/haproxy/spoe.conf\n{rules}"
+    ));
+    for (text, why) in [(lua, "Lua"), (spoe, "SPOE")] {
+        let r = run(&text);
+        let u = reported(&r, &text, "set-var(txn.site)");
+        assert!(u.reason.contains(why), "{why}: {}", u.reason);
+        assert!(!rules_text(&r).contains("{host}"), "{}", r.toml);
+    }
 }
 
 #[test]
-fn x_forwarded_proto_follows_the_listeners_that_reach_it() {
-    let rule = "http-request set-header X-Forwarded-Proto https";
-    let text = format!(
-        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n default_backend app\n\
-         frontend secure\n bind 127.0.0.1:18443 ssl crt /etc/ssl/example.pem alpn h2,http/1.1\n \
-         {rule}\n use_backend app if {{ path_beg /app }}\n default_backend vault\n\
-         backend app\n {rule}\n server a 127.0.0.1:19001\n\
-         backend vault\n {rule}\n server b 127.0.0.1:19002\n"
-    );
+fn header_values_may_hold_bytes_above_ascii_but_no_control() {
+    let text = front(" http-request set-header X-City café");
     let r = run(&text);
-    for u in &r.unsupported {
-        assert!(!u.args.iter().any(|a| a == "X-Forwarded-Proto"), "{u:#?}");
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers(&compiled(&r), "example.com", &[]);
+    assert_eq!(sent["x-city"].as_bytes(), "café".as_bytes());
+    let text = front(" http-request set-header X-A \"a\\tb\"");
+    let r = run(&text);
+    let u = reported(&r, &text, "X-A");
+    assert!(u.reason.contains("control"), "{}", u.reason);
+}
+
+/// HAProxy adds `Cache-Control: no-cache` to a 302, 303 or 307; anvil does not.
+#[test]
+fn redirect_codes_haproxy_marks_uncacheable_are_approximate() {
+    for code in ["", " code 302", " code 303", " code 307"] {
+        let text = front(&format!(
+            " http-request redirect prefix https://x.example.net{code}"
+        ));
+        let r = run(&text);
+        let u = approximate(&r, &text, "redirect prefix");
+        assert!(!u.is_security(), "{}", u.reason);
+        assert!(u.reason.contains("Cache-Control"), "{code}: {}", u.reason);
     }
-    let site = |name: &str| format!("{:?}", r.config.sites[name].rules);
-    // `app` is reached from the port-80 frontend: anvil would say `http` there.
-    assert!(site("app").contains("x-forwarded-proto"), "{}", r.toml);
-    // Only TLS reaches `vault` and the `secure` frontend: anvil says `https` itself.
-    assert!(r.config.sites["vault"].rules.is_empty(), "{}", r.toml);
-    let secure = r
-        .config
-        .listeners
-        .iter()
-        .find(|l| l.name == "secure")
-        .unwrap();
-    assert!(
-        !format!("{:?}", secure.rules).contains("x-forwarded-proto"),
-        "{}",
-        r.toml
-    );
-    compiled(&r);
+    for code in [" code 301", " code 308"] {
+        let text = front(&format!(
+            " http-request redirect prefix https://x.example.net{code}"
+        ));
+        assert!(run(&text).unsupported.is_empty(), "{code}");
+    }
 }
 
 #[test]
