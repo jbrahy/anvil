@@ -7241,10 +7241,10 @@ fn health_check_differences_are_not_security() {
     assert!(!check.is_security(), "{}", check.reason);
 }
 
-/// One rule for "no health check is emitted": anvil then keeps a dead server in
-/// rotation, which is availability, not security, whatever the line's words.
+/// One rule for "no health check is emitted" while HAProxy checks the server: anvil
+/// keeps routing to a server HAProxy would take out, which may serve the wrong thing.
 #[test]
-fn no_health_check_is_never_security() {
+fn no_health_check_is_security() {
     let verify = " server s1 192.0.2.1:443 ssl verify required ca-file @system-ca check";
     for (body, needle) in [
         // The TCP check on an upstream verifying by the Host has no name to verify.
@@ -7253,6 +7253,24 @@ fn no_health_check_is_never_security() {
         (
             format!(" option httpchk GET /h\n{verify} sni req.hdr(host)"),
             "option httpchk",
+        ),
+        // HAProxy checks the body; anvil cannot.
+        (
+            " option httpchk GET /h\n http-check expect string OK\n server s1 192.0.2.1:80 check"
+                .to_string(),
+            "http-check expect",
+        ),
+        (
+            " option httpchk GET /h\n http-check expect status 200\n http-check expect \
+             status 201\n server s1 192.0.2.1:80 check"
+                .to_string(),
+            "option httpchk",
+        ),
+        (
+            " option httpchk GET /h\n http-check expect rstatus (\n server s1 192.0.2.1:80 \
+             check"
+                .to_string(),
+            "http-check expect",
         ),
         // A check header anvil refuses, on a line naming a credential header.
         (
@@ -7286,8 +7304,60 @@ fn no_health_check_is_never_security() {
             .collect();
         assert!(!lost.is_empty(), "{body}: {:#?}", r.unsupported);
         for u in lost {
-            assert!(!u.is_security(), "{body}: {}", u.reason);
+            assert!(u.is_security(), "{body}: {}", u.reason);
+            assert!(!u.is_approximate(), "{body}: {}", u.reason);
         }
+    }
+}
+
+/// A translated expect accepts no status HAProxy's refuses: such a check would keep a
+/// server HAProxy takes out, which is security. Where the two differ, anvil's is the
+/// stricter one, which is availability only.
+#[test]
+fn translated_expects_accept_no_more_than_haproxy() {
+    for (expect, status, stricter) in [
+        ("", "2xx,3xx", false),
+        ("\n http-check expect status 200", "200", false),
+        ("\n http-check expect status 200-299,404", "2xx,404", false),
+        ("\n http-check expect rstatus ^5", "5xx", false),
+        ("\n http-check expect rstatus ^(200|204)$", "200,204", false),
+        // HAProxy also passes 600 to 999 here.
+        (
+            "\n http-check expect rstatus ^[2-9]",
+            "2xx,3xx,4xx,5xx",
+            true,
+        ),
+    ] {
+        let text = backend(&format!(
+            " option httpchk GET /h{expect}\n server s1 192.0.2.1:80 check"
+        ));
+        let r = run(&text);
+        let v = out(&r);
+        assert_eq!(
+            v["upstreams"]["app"]["health"]["expect_status"].as_str(),
+            Some(status),
+            "{expect}: {}",
+            r.toml
+        );
+        let wide: Vec<_> = r
+            .unsupported
+            .iter()
+            .filter(|u| u.reason.contains("which expect_status cannot list"))
+            .collect();
+        assert_eq!(wide.len(), usize::from(stricter), "{expect}: {wide:#?}");
+        for u in wide {
+            assert!(
+                u.reason
+                    .contains("passes HAProxy's check and fails anvil's")
+            );
+            assert!(!u.is_security(), "{}", u.reason);
+        }
+        assert!(
+            r.unsupported.iter().all(|u| !u.is_security()),
+            "{expect}: {:#?}",
+            r.unsupported
+        );
+        compiled(&r);
     }
 }
 

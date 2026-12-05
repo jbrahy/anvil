@@ -152,10 +152,11 @@ impl Report {
     }
 
     /// `line`'s health check is not emitted, or `line` is not translated for want of
-    /// one. A health check only decides whether a server of the upstream takes traffic,
-    /// so this is availability and never security, whatever the line's words.
+    /// one, while HAProxy checks the server. anvil then keeps routing to a server HAProxy
+    /// would take out, which may serve the wrong thing, so this is always security,
+    /// whatever the line's words.
     pub fn reject_check(&mut self, line: &Line, reason: impl Into<String>) {
-        let reason = reason.into();
+        let reason = format!("SECURITY: {}", reason.into());
         let d = line.d;
         if self.seen.insert((d.line, reason.clone())) {
             let section = line.section.label();

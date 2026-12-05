@@ -1002,9 +1002,12 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
   becomes the status codes from 100 to 599 the regex matches. `check` without
   `option httpchk` becomes a TCP check (`kind = "tcp"`). The check timeout is just under
   `inter`, or with `timeout check` the least of that, `timeout check` and `timeout connect`.
-  Health check entries never carry `SECURITY:`, whether the check is translated with a
-  difference or refused so that no check is emitted: a check only decides which servers take
-  traffic, which is availability.
+  A check that is not translated, so that no health check is emitted while HAProxy checks the
+  server (`expect string`, a second `expect`, an `rstatus` anvil cannot read, and so on), is a
+  `SECURITY:` entry: anvil keeps routing to a server HAProxy would take out, which may serve the
+  wrong thing. A translated check's differences (timing, `User-Agent`, HTTP version, SNI, and a
+  check stricter than HAProxy's) are plain `APPROXIMATE:`: a translated `expect` never accepts a
+  status HAProxy's refuses.
 
 Nothing at or after a line continued with a trailing backslash is translated, and neither is
 anything inside `.if` blocks, after an `.include` in the same section, or holding an environment
@@ -1096,7 +1099,7 @@ refuse less or route differently; the entry gives the full difference.
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
 | a `429` after a rate match | anvil adds `Retry-After` |
 | `tarpit` | at most `max_tarpit` (1024) requests are held |
-| health checks (never `SECURITY:`) | the timeout covers the whole check; anvil sends its own `User-Agent` and `Connection`, and HTTP/1.1 with a Host where HAProxy may not; a TLS check sends SNI; failed connects also mark a server down |
+| health checks (not `SECURITY:`) | the timeout covers the whole check; anvil sends its own `User-Agent` and `Connection`, and HTTP/1.1 with a Host where HAProxy may not; a TLS check sends SNI; failed connects also mark a server down |
 | `http-check expect rstatus` | the codes are those the regex matches as PCRE reads it; a regex also matching codes outside 100 to 599 fails anvil's check where HAProxy's passes |
 | `timeout server` | anvil bounds sending the request and waiting for the response head as one span, then each pause between body chunks, so it can cut a slow but steady exchange |
 | `ssl verify none` | the certificate is not verified, as in HAProxy; without `sni`, anvil sends the request Host as SNI where HAProxy sends none |
