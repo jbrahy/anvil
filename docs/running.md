@@ -901,6 +901,21 @@ entry names it. Each translated regex assumes HAProxy was built with PCRE or PCR
   both headers to the client address on every request, where HAProxy forwards what the client
   sent when the condition does not hold. `X-Forwarded-Proto` set to a literal such as `https` is
   an ordinary header.
+- Plain `option forwardfor`, in `defaults`, `frontend`, `backend` or `listen` (and
+  `option forwardfor header X-Forwarded-For`), emits nothing, since anvil already sends the
+  client address in `X-Forwarded-For`. It gets a note: HAProxy appends the client address after
+  the client's own `X-Forwarded-For` lines, and anvil sends the client address alone, which is
+  stricter for an upstream reading the first value and identical for one reading the last.
+  HAProxy appends once every `http-request` rule of the frontend and the backend has run, so
+  the address is the one a translated `set-src` leaves (the note names that line), as in anvil.
+  An option in a frontend covers every backend it reaches; one in a backend, every frontend
+  that reaches it. Where a rule on one of those ways sets or deletes `X-Forwarded-For`, the
+  option is an entry naming the rule: HAProxy sends what the rule leaves and then the client
+  address, anvil only what the rule leaves. A `set-src`, `accept-proxy` or similar that is not
+  translated makes it a SECURITY approximation, since HAProxy may then append another address.
+- When some backends are reached with neither a `%[src]` rule nor `option forwardfor`, one
+  note says so: HAProxy passes the client's own `X-Forwarded-For` through to those, and anvil
+  sends the client address instead.
 - `set-src hdr(<name>) if <acl>` (or `req.hdr`) becomes a `[trusted_proxies]` entry named after
   the ACL, and `set_real_ip` at the rule's place:
 
@@ -990,8 +1005,13 @@ Each of these is an entry, with the reason:
   no translated rule of its section (see "Left out" above).
 - `http-response` rules with a condition, `replace-value`, and response values holding a
   `%[...]` other than a `txn` variable set from the Host.
-- `option forwardfor`. anvil always sets `X-Forwarded-For` and `X-Real-IP` itself (see the
-  notes), so check what the upstream expects.
+- `option forwardfor` with `except <network>` (HAProxy then adds nothing for those clients and
+  passes their own `X-Forwarded-For` through), with `header` naming another header, or with
+  `if-none`, which is SECURITY: HAProxy then passes the client's `X-Forwarded-For` through
+  unchanged, and anvil never forwards a client-supplied value. `header X-Real-IP` is refused too:
+  HAProxy appends `X-Real-IP` after the client's own and adds no `X-Forwarded-For`, where anvil
+  replaces the client's `X-Real-IP` and always sends its own `X-Forwarded-For`.
+  `no option forwardfor` is an entry as well: HAProxy refuses to load it.
 - A `set-header X-Forwarded-For` that carries the client's own `X-Forwarded-For` (directly or
   through a variable), as SECURITY: anvil never forwards a client-supplied value, so the
   upstream sees only the client address.
