@@ -159,6 +159,27 @@ pub(crate) struct Idioms {
     scripted: Option<&'static str>,
 }
 
+/// The keywords, actions and bind options that make `%[src]` an address other than the
+/// peer's. `set-src-port` changes only the port.
+const SRC_CHANGES: [&str; 5] = [
+    "set-src",
+    "expect-proxy",
+    "expect-netscaler-cip",
+    "accept-proxy",
+    "accept-netscaler-cip",
+];
+
+/// A Lua directive, or a word using a Lua action, fetch, converter or service, all
+/// named `lua.<name>`.
+fn lua_word(word: &str) -> bool {
+    matches!(
+        word,
+        "lua-load" | "lua-load-per-thread" | "lua-prepend-path"
+    ) || word
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)))
+        .any(|part| part.starts_with("lua."))
+}
+
 /// The variable a word sets or clears, as in `set-var(txn.a)` or
 /// `do-resolve(txn.a,dns)`.
 fn written_var(word: &str) -> Option<&str> {
@@ -176,19 +197,10 @@ impl Idioms {
         let (mut lua, mut spoe) = (false, false);
         for d in directives {
             let words = || std::iter::once(&d.name).chain(&d.args);
-            lua |= words().any(|w| w.contains("lua"));
-            spoe |= words().any(|w| w.contains("spoe"));
-            // Each makes `%[src]` an address other than the peer's.
-            out.set_src |= words().any(|w| {
-                [
-                    "set-src",
-                    "expect-proxy",
-                    "accept-proxy",
-                    "accept-netscaler-cip",
-                ]
-                .iter()
-                .any(|change| w.contains(change))
-            });
+            lua |= words().any(|w| lua_word(w));
+            spoe |= (d.name == "filter" && d.args.first().is_some_and(|a| a == "spoe"))
+                || words().any(|w| w == "send-spoe-group");
+            out.set_src |= words().any(|w| SRC_CHANGES.contains(&w.as_str()));
             for (i, word) in d.args.iter().enumerate() {
                 let Some(var) = written_var(word) else {
                     continue;
@@ -250,13 +262,18 @@ const EMPTY_RETURN: &str =
 const XFF_CONDITIONAL: &str = "anvil sets X-Forwarded-For to the client address for every \
      request; where the condition does not hold HAProxy forwards what the client sent";
 
-const XFF_SET_SRC: &str = "the configuration has set-src, expect-proxy, accept-proxy or \
-     accept-netscaler-cip: HAProxy's %[src] may be an address other than the peer's, which \
-     is anvil's";
+const XFF_SET_SRC: &str = "the configuration has set-src, expect-proxy, \
+     expect-netscaler-cip, accept-proxy or accept-netscaler-cip: HAProxy's %[src] may be an \
+     address other than the peer's, which is anvil's";
 
 /// Once for the config, where X-Forwarded-For is set from `%[src]` on some ways only.
-pub(crate) const XFF_SOME: &str = "anvil replaces a client's X-Forwarded-For with the client \
-     address for every backend, including those where HAProxy passes it through (stricter)";
+pub(crate) const XFF_SOME: &str = "on backends no rule sets X-Forwarded-For for, HAProxy \
+     passes the client's X-Forwarded-For through, while anvil sends only the address it sees \
+     (after set_real_ip); an upstream that trusted the passed value gets the proxy's view \
+     instead";
+
+const REAL_IP_CONDITIONAL: &str = "anvil sets X-Real-IP to the client address for every \
+     request; where the condition does not hold HAProxy forwards what the client sent";
 
 const CLIENT_XFF: &str = "anvil never forwards a client-supplied X-Forwarded-For; the upstream \
      will see only the real client address";
@@ -589,23 +606,29 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// X-Forwarded-For values: the client address, at the rule's place, since anvil sets
-    /// its own before any rule and an earlier rule may have changed it; or the client's
-    /// own value, which is refused. `None`: an ordinary header.
+    /// A header set to exactly `%[src]`: `{src_ip}`, at the rule's place, since anvil sets
+    /// its own X-Forwarded-For and X-Real-IP before any rule and an earlier rule may have
+    /// changed them. An X-Forwarded-For carrying the client's own value is refused.
+    /// `None`: an ordinary header.
     fn forwarding(&self, name: &str, value: &str) -> Result<Option<Action>, String> {
-        if name != "x-forwarded-for" {
-            return Ok(None);
-        }
         if value == "%[src]" {
             let set = table([("name", string(name)), ("value", string("{src_ip}"))]);
             let mut action = Action::new(one("set_header", Value::Table(set)), Kind::Plain);
             action.effect = Effect::Header(name.to_string());
-            action.conditional = Some((true, XFF_CONDITIONAL));
-            action.forwards_src = true;
+            // anvil sets these two itself before any rule.
+            action.conditional = match name {
+                "x-forwarded-for" => Some((true, XFF_CONDITIONAL)),
+                "x-real-ip" => Some((true, REAL_IP_CONDITIONAL)),
+                _ => None,
+            };
+            action.forwards_src = name == "x-forwarded-for";
             if self.idioms.set_src {
                 action.approximations.push((true, XFF_SET_SRC));
             }
             return Ok(Some(action));
+        }
+        if name != "x-forwarded-for" {
+            return Ok(None);
         }
         // Any fetch of the header (`hdr`, `fhdr`, with an occurrence or a converter), or
         // a variable set from it; with or without the client address after it.
@@ -615,6 +638,7 @@ impl<'a> Mapper<'a> {
                 || self.idioms.xff_vars.iter().any(|v| {
                     e.strip_prefix(&format!("var({})", v.to_ascii_lowercase()))
                         .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
+                        || e.starts_with(&format!("var({},", v.to_ascii_lowercase()))
                 })
         });
         if client {

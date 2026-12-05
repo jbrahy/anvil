@@ -1727,7 +1727,7 @@ fn unsupported_actions_and_values_are_reported() {
         "redirect location /a%20b",
         "redirect location @x",
         "redirect location /x code 300",
-        "set-header x-a %[src]",
+        "set-header x-a ip=%[src]",
         "set-header x-a %ci",
         "set-header x-a @list",
         "set-header x-a \"$EXAMPLE_VAR\"",
@@ -4788,6 +4788,8 @@ fn client_xff_append_is_refused_as_security() {
          http-request set-header X-Forwarded-For %[var(txn.xff)],%[src]",
         " http-request set-var-fmt(txn.xff) \"%[req.hdr(x-forwarded-for)]\"\n \
          http-request set-header X-Forwarded-For %[var(txn.xff),lower]",
+        " http-request set-var(txn.c) req.hdr(x-forwarded-for)\n \
+         http-request set-header X-Forwarded-For %[var(txn.c,none)]",
     ] {
         let text = front(body);
         let r = run(&text);
@@ -4833,6 +4835,10 @@ fn xff_from_src_sets_the_client_address_where_the_rule_is() {
     for change in [
         " http-request set-src hdr(x-real-ip) if { src 10.0.0.0/8 }",
         " tcp-request connection expect-proxy layer4 if { src 10.0.0.0/8 }",
+        " tcp-request connection expect-netscaler-cip layer4",
+        " tcp-request connection set-src hdr_ip(x-real-ip)",
+        " tcp-request session set-src src,ipmask(24)",
+        " tcp-request content set-src hdr_ip(x-real-ip)",
     ] {
         let text = front(&format!(
             "{change}\n http-request set-header X-Forwarded-For %[src]"
@@ -4842,6 +4848,20 @@ fn xff_from_src_sets_the_client_address_where_the_rule_is() {
             approximate(&r, &text, "X-Forwarded-For").is_security(),
             "{change}"
         );
+    }
+    // Keywords are whole words: a value that only contains one changes nothing, and
+    // set-src-port changes no address.
+    for other in [
+        " http-request set-header X-Note expect-proxy-later",
+        " http-request set-header X-Note not-set-src",
+        " tcp-request connection set-src-port int(4000)",
+    ] {
+        let text = front(&format!(
+            "{other}\n http-request set-header X-Forwarded-For %[src]"
+        ));
+        let r = run(&text);
+        let line = line_of(&text, "X-Forwarded-For");
+        assert!(at(&r, line).is_empty(), "{other}: {:#?}", r.unsupported);
     }
     // A bind with these is not translated, but its section may reach the same backends.
     for bind in ["accept-netscaler-cip 1234", "accept-proxy"] {
@@ -4914,7 +4934,7 @@ fn xff_on_some_backends_only_is_noted() {
         let line = line_of(text, "X-Forwarded-For");
         r.notes
             .iter()
-            .any(|n| n.line == line && n.text.contains("every backend"))
+            .any(|n| n.line == line && n.text.contains("passes the client's X-Forwarded-For"))
     };
     assert!(noted(&config("", &format!(" {xff}"))));
     assert!(!noted(&config(&format!(" {xff}"), "")));
@@ -4929,12 +4949,65 @@ fn a_host_variable_with_lua_or_spoe_is_refused_naming_them() {
     let spoe = front(&format!(
         " filter spoe engine e config /etc/haproxy/spoe.conf\n{rules}"
     ));
-    for (text, why) in [(lua, "Lua"), (spoe, "SPOE")] {
+    let per_thread = format!(
+        "global\n lua-load-per-thread /etc/haproxy/a.lua\n{}",
+        front(rules)
+    );
+    let action = front(&format!("{rules}\n http-request lua.auth"));
+    let fetch = front(&format!("{rules}\n http-request set-header X-L %[lua.f]"));
+    let group = front(&format!("{rules}\n http-request send-spoe-group e g"));
+    for (text, why) in [
+        (lua, "Lua"),
+        (per_thread, "Lua"),
+        (action, "Lua"),
+        (fetch, "Lua"),
+        (spoe, "SPOE"),
+        (group, "SPOE"),
+    ] {
         let r = run(&text);
         let u = reported(&r, &text, "set-var(txn.site)");
         assert!(u.reason.contains(why), "{why}: {}", u.reason);
         assert!(!rules_text(&r).contains("{host}"), "{}", r.toml);
     }
+    // Names that only contain the words are neither.
+    let text = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                http-request set-var(txn.h) req.hdr(host)\n \
+                http-request set-header X-H %[var(txn.h)]\n default_backend evaluation\n\
+                backend evaluation\n server a 127.0.0.1:19003\n\
+                backend despoe\n server b 127.0.0.1:19004\n";
+    let r = run(text);
+    nothing_lost(&r);
+    assert!(rules_text(&r).contains("{host}"), "{}", r.toml);
+}
+
+/// A header set to exactly `%[src]` is the client address, as `{src_ip}` renders it.
+#[test]
+fn any_header_from_src_uses_the_client_address() {
+    let text = front(" http-request set-header X-Client %[src]");
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers(&compiled(&r), "example.com", &[]);
+    assert_eq!(values(&sent, "x-client"), ["192.0.2.7"]);
+    let text = front(" http-request set-header X-Real-IP %[src]");
+    let r = run(&text);
+    assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
+    let sent = upstream_headers(&compiled(&r), "example.com", &[("x-real-ip", "10.1.1.1")]);
+    assert_eq!(values(&sent, "x-real-ip"), ["192.0.2.7"]);
+    // anvil sets X-Real-IP itself for every request, as it does X-Forwarded-For.
+    let text = front(" http-request set-header X-Real-IP %[src] if { method GET }");
+    let r = run(&text);
+    assert!(approximate(&r, &text, "X-Real-IP").is_security());
+    // Another header with a condition is exact.
+    let text = front(" http-request set-header X-Client %[src] if { method GET }");
+    assert!(run(&text).unsupported.is_empty());
+    // When HAProxy's `%[src]` may not be the peer.
+    let text =
+        front(" http-request set-src hdr_ip(x-real-ip)\n http-request set-header X-Client %[src]");
+    let r = run(&text);
+    assert!(approximate(&r, &text, "X-Client").is_security());
+    // Mixed values stay refused.
+    let text = front(" http-request set-header X-Client ip=%[src]");
+    reported(&run(&text), &text, "X-Client");
 }
 
 #[test]
