@@ -38,7 +38,7 @@ fn drive(l: &Arc<Limiter>, now: &mut u64, concurrent: usize, answer_ms: u64, ans
         t.finish(
             *now,
             Outcome::Answered {
-                ready_ms: admitted_ms,
+                latency_us: (*now - admitted_ms) * 1_000,
             },
         );
         finished += 1;
@@ -310,7 +310,7 @@ fn window_at(l: &Arc<Limiter>, now: &mut u64, step_ms: u64, peak: usize, latency
                 t.finish(
                     *now,
                     Outcome::Answered {
-                        ready_ms: *now - latency_ms,
+                        latency_us: latency_ms * 1_000,
                     },
                 );
                 answered += 1;

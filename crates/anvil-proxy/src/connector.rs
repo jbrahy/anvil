@@ -377,7 +377,7 @@ mod tests {
         let ticket = lim.admit(0).unwrap();
         let first = c.call(uri.clone()).await.unwrap();
         // The ticket saw a dial: no sample.
-        ticket.finish(5, Outcome::Answered { ready_ms: 0 });
+        ticket.finish(5, Outcome::Answered { latency_us: 5_000 });
         assert_eq!(lim.report().samples, 0);
         let err = c.call(uri.clone()).await.err().unwrap();
         assert_eq!(
@@ -412,7 +412,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        ticket.finish(5, Outcome::Answered { ready_ms: 0 });
+        ticket.finish(5, Outcome::Answered { latency_us: 5_000 });
         assert_eq!(lim.report().samples, 0);
     }
 

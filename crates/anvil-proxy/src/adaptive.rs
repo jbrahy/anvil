@@ -58,13 +58,16 @@ impl UpstreamTicket {
     }
 
     /// The response head arrived. `ready` is when the request was ready on an upstream
-    /// connection (after the request body's last frame, if any).
+    /// connection (after the request body's last frame, if any). The sample is taken in
+    /// microseconds; only the window clock is in milliseconds.
     pub fn finish_answered(self, ready: Instant) {
-        let ready_ms = ms_at(ready);
-        self.ticket.finish(now_ms(), Outcome::Answered { ready_ms });
+        let latency = Instant::now().saturating_duration_since(ready);
+        let latency_us = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
+        self.ticket
+            .finish(now_ms(), Outcome::Answered { latency_us });
     }
 
-    /// The upstream answered 503 or 429, or anvil timed it out.
+    /// The upstream answered 503, or anvil timed it out.
     pub fn finish_overload(self) {
         self.ticket.finish(now_ms(), Outcome::Overload);
     }
@@ -121,7 +124,12 @@ mod tests {
             }
             let (t, at) = open.pop_front().expect("a ticket is open");
             *now = (*now).max(at + answer_ms);
-            t.finish(*now, Outcome::Answered { ready_ms: at });
+            t.finish(
+                *now,
+                Outcome::Answered {
+                    latency_us: (*now - at) * 1_000,
+                },
+            );
             finished += 1;
         }
     }
@@ -216,5 +224,26 @@ mod tests {
         assert_eq!((report.samples, report.overload_signals), (1, 1));
         assert_eq!(report.in_flight, 0);
         assert!(ms_at(ready) <= now_ms());
+    }
+
+    /// Regression caught (I1): a sample truncated to whole milliseconds, so a 0.4 ms
+    /// answer reads as 0 or 1 ms and a sub-2 ms upstream is cut for nothing.
+    #[test]
+    fn a_sample_is_measured_in_microseconds() {
+        let ups = Upstreams::from_config(&config(&["a"], None));
+        let answer = |ups: &Upstreams| {
+            let ready = Instant::now() - std::time::Duration::from_micros(400);
+            ups.admit("a").unwrap().finish_answered(ready);
+        };
+        for _ in 0..50 {
+            answer(&ups);
+        }
+        // The warm-up window closes at the first answer past 100 ms.
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        answer(&ups);
+        let (_, report, _) = ups.limiter_report().next().unwrap();
+        let p50 = report.last_p50_us.expect("the warm-up window closed");
+        // At least 400 us; the bucket and the time to finish add a little.
+        assert!((400..800).contains(&p50), "p50 {p50} us");
     }
 }

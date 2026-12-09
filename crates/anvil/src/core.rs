@@ -780,14 +780,21 @@ impl Class {
 }
 
 /// The upstream's answer (its status) or the failure, as the live limit counts it: 503
-/// and 429 and anvil's own timeout are overload signals; a 101 and every other 5xx, and
-/// every other failure, are neither; any other answer is a sample. `body_done` says the
+/// and anvil's own timeout are overload signals; a 101, a 429 (about one client, RFC
+/// 6585, so one client's 429s must not cut the limit for everyone), every other 5xx and
+/// every other failure are neither; any other answer is a sample. `body_done` says the
 /// whole request went out (it had no body, or its last frame was sent): a timeout before
 /// that is the client's slow upload, not the upstream's, and is neither.
 pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) -> Class {
     match result {
-        Ok(StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS) => Class::Overload,
-        Ok(s) if s == StatusCode::SWITCHING_PROTOCOLS || s.is_server_error() => Class::Neither,
+        Ok(StatusCode::SERVICE_UNAVAILABLE) => Class::Overload,
+        Ok(s)
+            if s == StatusCode::SWITCHING_PROTOCOLS
+                || s == StatusCode::TOO_MANY_REQUESTS
+                || s.is_server_error() =>
+        {
+            Class::Neither
+        }
         Ok(_) => Class::Answered,
         Err(ProxyError::Timeout) if body_done => Class::Overload,
         Err(_) => Class::Neither,
@@ -947,10 +954,10 @@ mod tests {
     use anvil_policy::{Host, NormalizedPath, Template};
     use http::HeaderName;
 
-    /// Regression caught: an upstream 503 or 429 (or anvil's own timeout) is taken as a
-    /// fast answer, so a shedding upstream gets more traffic; or another 5xx, a 101 or a
-    /// failure that never reached the upstream's queue moves the limit; or a client that
-    /// uploads slower than the timeout cuts the limit for everyone.
+    /// Regression caught: an upstream 503 (or anvil's own timeout) is taken as a fast
+    /// answer, so a shedding upstream gets more traffic; or another 5xx, a 101 or a
+    /// failure that never reached the upstream's queue moves the limit; or one client's
+    /// 429s, or a client that uploads slower than the timeout, cut the limit for everyone.
     #[test]
     fn classify_every_outcome() {
         // An answer means the body was sent (or the upstream answered early): `body_done`
@@ -960,11 +967,10 @@ mod tests {
                 let status = StatusCode::from_u16(s).unwrap();
                 assert_eq!(classify(Ok(status), body_done), Class::Answered, "{s}");
             }
-            for s in [429, 503] {
-                let status = StatusCode::from_u16(s).unwrap();
-                assert_eq!(classify(Ok(status), body_done), Class::Overload, "{s}");
-            }
-            for s in [101, 500, 501, 502, 504, 599] {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(classify(Ok(status), body_done), Class::Overload);
+            // A 429 is about one client (RFC 6585), not the upstream's queue.
+            for s in [101, 429, 500, 501, 502, 504, 599] {
                 let status = StatusCode::from_u16(s).unwrap();
                 assert_eq!(classify(Ok(status), body_done), Class::Neither, "{s}");
             }

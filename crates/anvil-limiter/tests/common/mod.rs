@@ -10,8 +10,8 @@
 //! still does its work, as real servers do.
 //!
 //! The model drives only the public `Limiter` API. Event times are integer
-//! microseconds; the limiter gets them rounded down to milliseconds, so its
-//! clock never goes backwards. The random numbers come from a seeded
+//! microseconds; the limiter's clock gets them rounded down to milliseconds,
+//! so it never goes backwards, and samples get them in microseconds. The random numbers come from a seeded
 //! splitmix64, so every run of a scenario is the same.
 
 use std::cmp::Reverse;
@@ -174,8 +174,7 @@ pub struct LimitChange {
     pub t: f64,
     pub before: usize,
     pub after: usize,
-    /// `report().overload_signals` right after the change (a request that
-    /// dialed gives no signal, so this can be below the 503s sent).
+    /// `report().overload_signals` right after the change.
     pub signals: u64,
 }
 
@@ -360,7 +359,7 @@ impl Sim {
             Outcome::Neither
         } else {
             Outcome::Answered {
-                ready_ms: req.ready_us / 1_000,
+                latency_us: self.now - req.ready_us,
             }
         };
         self.finish(id, outcome, true);

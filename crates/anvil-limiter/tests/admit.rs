@@ -36,7 +36,7 @@ fn in_flight_returns_to_zero_after_finish_and_drop() {
     let b = l.admit(0).unwrap();
     let c = l.admit(0).unwrap();
     assert_eq!(l.in_flight(), 3);
-    a.finish(5, Outcome::Answered { ready_ms: 2 });
+    a.finish(5, Outcome::Answered { latency_us: 3_000 });
     b.finish(5, Outcome::Overload);
     drop(c);
     assert_eq!(l.in_flight(), 0);
@@ -111,19 +111,30 @@ fn dial_after_admission_is_remembered_by_the_ticket() {
     // 49 samples, then one from a request that dialed after admission: the
     // warm-up window still lacks its 50th sample.
     for _ in 0..49 {
-        l.admit(0)
-            .unwrap()
-            .finish(200, Outcome::Answered { ready_ms: 0 });
+        l.admit(0).unwrap().finish(
+            200,
+            Outcome::Answered {
+                latency_us: 200_000,
+            },
+        );
     }
     let t = l.admit(0).unwrap();
     l.note_dial();
-    t.finish(200, Outcome::Answered { ready_ms: 0 });
+    t.finish(
+        200,
+        Outcome::Answered {
+            latency_us: 200_000,
+        },
+    );
     assert_eq!(l.in_flight(), 0);
     assert_eq!(l.report().state, "warmup");
     // A ticket admitted after the dial is clean and gives the 50th.
-    l.admit(0)
-        .unwrap()
-        .finish(200, Outcome::Answered { ready_ms: 0 });
+    l.admit(0).unwrap().finish(
+        200,
+        Outcome::Answered {
+            latency_us: 200_000,
+        },
+    );
     assert_eq!(l.report().state, "slow_start");
 }
 
@@ -151,11 +162,11 @@ fn samples_counts_answers_that_gave_a_sample() {
     let l = adaptive(None);
     l.admit(0)
         .unwrap()
-        .finish(5, Outcome::Answered { ready_ms: 0 });
+        .finish(5, Outcome::Answered { latency_us: 5_000 });
     assert_eq!(l.report().samples, 1);
     let dialed = l.admit(5).unwrap();
     l.note_dial();
-    dialed.finish(9, Outcome::Answered { ready_ms: 6 });
+    dialed.finish(9, Outcome::Answered { latency_us: 3_000 });
     l.admit(9).unwrap().finish(10, Outcome::Overload);
     l.admit(10).unwrap().finish(11, Outcome::Neither);
     assert_eq!(l.report().samples, 1);

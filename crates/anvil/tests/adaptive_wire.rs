@@ -24,8 +24,8 @@ struct Gates {
     warm: tokio::sync::watch::Sender<bool>,
 }
 
-/// An upstream whose `/hold`, `/stream` and `/warm` stall on `Gates`; `/503` and `/500`
-/// answer with that status; `/upload` answers 10 ms after the whole body arrived;
+/// An upstream whose `/hold`, `/stream` and `/warm` stall on `Gates`; `/503`, `/500`
+/// and `/429` answer with that status; `/upload` answers 10 ms after the whole body arrived;
 /// anything else answers at once.
 async fn gated_upstream() -> (Upstream, Gates) {
     let (hold, hold_rx) = tokio::sync::watch::channel(false);
@@ -57,6 +57,9 @@ async fn gated_upstream() -> (Upstream, Gates) {
             )],
             "/500" => vec![Step::Write(
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            )],
+            "/429" => vec![Step::Write(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
             )],
             "/upload" => {
                 let mut s = vec![Step::Sleep(Duration::from_millis(10))];
@@ -315,22 +318,26 @@ async fn upstream_503_is_a_signal_not_a_sample() {
     assert_eq!(r.in_flight, 0);
 }
 
-/// Regression caught: an upstream 500 is taken as a sample or a signal; it says nothing
-/// about queueing at the upstream.
+/// Regression caught: an upstream 500 or 429 is taken as a sample or a signal. A 500
+/// says nothing about queueing at the upstream; a 429 is about one client (RFC 6585), so
+/// one client's 429s must not cut the shared limit for everyone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upstream_500_is_neither() {
-    let (up, _gates) = gated_upstream().await;
-    let dir = tempfile::tempdir().unwrap();
-    let anvil = start(&wire_config(up.addr, &dir, "")).await;
-    // One answered request: the ticket is taken and finished.
-    assert_eq!(anvil.roundtrip(GET).await.status, 200);
-    let before = report(&anvil, "app");
-    hammer(&anvil, "/500", 500, Duration::from_millis(500)).await;
-    let r = report(&anvil, "app");
-    assert_eq!(r.overload_signals, 0, "{r:?}");
-    assert_eq!(r.samples, before.samples, "{r:?}");
-    assert_eq!(r.limit, 64);
-    assert_eq!(r.in_flight, 0);
+async fn upstream_500_and_429_are_neither() {
+    for status in [500u16, 429] {
+        let (up, _gates) = gated_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let anvil = start(&wire_config(up.addr, &dir, "")).await;
+        // One answered request: the ticket is taken and finished.
+        assert_eq!(anvil.roundtrip(GET).await.status, 200);
+        let before = report(&anvil, "app");
+        let path = format!("/{status}");
+        hammer(&anvil, &path, status, Duration::from_millis(500)).await;
+        let r = report(&anvil, "app");
+        assert_eq!(r.overload_signals, 0, "{status}: {r:?}");
+        assert_eq!(r.samples, before.samples, "{status}: {r:?}");
+        assert_eq!(r.limit, 64, "{status}");
+        assert_eq!(r.in_flight, 0, "{status}");
+    }
 }
 
 /// Regression caught: a request whose client goes away mid-upload keeps its ticket, so
@@ -392,8 +399,8 @@ async fn unfinished_upload_timeout_is_not_an_overload_signal() {
     let limits = "[global.limits]\nbody_min_rate = 0\n";
     let global = format!("{limits}{}", trusted_loopback(&dir));
     let anvil = start(&config(up.addr, "1s", &global, "")).await;
-    // Two pooled upstream connections: a timed-out exchange drops its connection, and a
-    // request in flight across a dial gives no signal.
+    // Two pooled upstream connections: a timed-out exchange drops its connection, so
+    // each of the two requests below finds one ready.
     let mut warm = Vec::new();
     for _ in 0..2 {
         warm.push(send_held(&anvil, &get("/warm")).await);

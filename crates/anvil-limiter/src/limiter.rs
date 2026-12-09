@@ -44,10 +44,11 @@ pub struct Overload;
 /// How a request ended, as far as the limiter is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The response head arrived; `ready_ms` is when the request was ready on
-    /// an upstream connection.
-    Answered { ready_ms: u64 },
-    /// The upstream signalled overload (503, 429) or anvil timed it out.
+    /// The response head arrived `latency_us` microseconds after the request
+    /// was ready on an upstream connection. Microseconds, so an upstream that
+    /// answers in under 2 ms is measured, not rounded to 0 or 1 ms.
+    Answered { latency_us: u64 },
+    /// The upstream answered 503, or anvil timed it out.
     Overload,
     /// Anything that gives neither a sample nor a signal.
     Neither,
@@ -331,8 +332,8 @@ pub struct Ticket {
 
 impl Ticket {
     /// End the request: record its sample or overload signal in the current
-    /// window, then close or drop the window if it is due. A request that
-    /// dialed since admission gives neither.
+    /// window, then close or drop the window if it is due. A request in
+    /// flight across a dial gives no sample; its overload signal still counts.
     pub fn finish(self, now_ms: u64, outcome: Outcome) {
         let l = &self.limiter;
         if !l.adaptive.load(Ordering::Relaxed) {
@@ -341,12 +342,11 @@ impl Ticket {
         l.window.start_if_unset(now_ms);
         let dialed = self.epoch != l.dial_epoch.load(Ordering::Acquire);
         match outcome {
-            Outcome::Answered { ready_ms } if !dialed => {
-                l.window
-                    .record_sample(now_ms.saturating_sub(ready_ms).saturating_mul(1_000));
+            Outcome::Answered { latency_us } if !dialed => {
+                l.window.record_sample(latency_us);
                 l.samples.fetch_add(1, Ordering::Relaxed);
             }
-            Outcome::Overload if !dialed => {
+            Outcome::Overload => {
                 l.window.record_overload();
                 l.overload_signals.fetch_add(1, Ordering::Relaxed);
             }

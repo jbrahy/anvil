@@ -40,7 +40,7 @@ fn drive(l: &Arc<Limiter>, now: &mut u64, concurrent: usize, answer_us: u64, ans
         t.finish(
             *now,
             Outcome::Answered {
-                ready_ms: admitted_ms,
+                latency_us: (*now - admitted_ms) * 1_000,
             },
         );
         finished += 1;
@@ -68,7 +68,7 @@ fn answer_at(l: &Arc<Limiter>, n: usize, admitted_ms: u64, at_ms: u64) {
         t.finish(
             at_ms,
             Outcome::Answered {
-                ready_ms: admitted_ms,
+                latency_us: (at_ms - admitted_ms) * 1_000,
             },
         );
     }
@@ -311,7 +311,12 @@ fn a_dropped_window_with_refusals_grows_the_limit() {
     // 64 slow requests fill the limit; a few answer, far fewer than 50.
     let mut held: Vec<_> = (0..64).map(|_| l.admit(0).unwrap()).collect();
     for t in held.drain(..5) {
-        t.finish(400, Outcome::Answered { ready_ms: 0 });
+        t.finish(
+            400,
+            Outcome::Answered {
+                latency_us: 400_000,
+            },
+        );
     }
     let refill: Vec<_> = (0..5).map(|_| l.admit(400).unwrap()).collect();
     assert!(l.admit(500).is_err());
@@ -401,17 +406,80 @@ fn request_that_dialed_gives_no_sample() {
     answer_at(&l, 49, 0, 200);
     let t = l.admit(0).unwrap();
     l.note_dial();
-    t.finish(200, Outcome::Answered { ready_ms: 0 });
-    // A dialed overload is not a signal either.
-    let t = l.admit(0).unwrap();
-    l.note_dial();
-    t.finish(200, Outcome::Overload);
+    t.finish(
+        200,
+        Outcome::Answered {
+            latency_us: 200_000,
+        },
+    );
     let r = l.report();
     assert_eq!(r.state, "warmup");
-    assert_eq!(r.overload_signals, 0);
+    assert_eq!(r.samples, 49);
     // A dial before admission does not taint the ticket.
     answer_at(&l, 1, 0, 200);
     assert_eq!(l.report().state, "slow_start");
+}
+
+/// Regression caught (I3): a dial voided overload signals as well as
+/// samples, so an upstream shedding load while the pool grew was never cut.
+#[test]
+fn a_dial_does_not_void_an_overload_signal() {
+    let l = adaptive(None);
+    let mut now = 0;
+    learned_10ms(&l, &mut now);
+    let t = l.admit(now).unwrap();
+    l.note_dial();
+    now += 100;
+    t.finish(now, Outcome::Overload);
+    let r = l.report();
+    assert_eq!(r.overload_signals, 1);
+    // The signal closed the window and cut 10%.
+    assert_eq!(l.limit(), 57);
+    assert_eq!(r.state, "steady");
+}
+
+/// What a window close can change.
+fn closed_view(l: &Arc<Limiter>) -> (usize, Option<u64>, Option<u64>, &'static str) {
+    let r = l.report();
+    (r.limit, r.last_p50_us, r.baseline_us, r.state)
+}
+
+/// `concurrent` answers of `latency_us` every 10 ms until a window closes
+/// (what it can change changed).
+fn sub_ms_window(l: &Arc<Limiter>, now: &mut u64, concurrent: usize, latency_us: u64) {
+    let before = closed_view(l);
+    for _ in 0..1_000 {
+        let held: Vec<_> = (0..concurrent).map(|_| l.admit(*now).unwrap()).collect();
+        for t in held {
+            t.finish(*now, Outcome::Answered { latency_us });
+        }
+        *now += 10;
+        if closed_view(l) != before {
+            return;
+        }
+    }
+    panic!("no window closed");
+}
+
+/// Regression caught (I1): samples in whole milliseconds. A 0.4 ms upstream
+/// learned a baseline of 1 us (0 ms), then 1.25 x read as 1 ms and was cut.
+#[test]
+fn a_sub_millisecond_upstream_is_measured_in_microseconds() {
+    let l = adaptive(None);
+    let mut now = 0;
+    sub_ms_window(&l, &mut now, 10, 400);
+    sub_ms_window(&l, &mut now, 10, 400);
+    let baseline = l.report().baseline_us.expect("a baseline");
+    assert!(baseline.abs_diff(400) <= 40, "baseline {baseline} us");
+    assert_eq!(l.limit(), 64);
+    // Loaded at 0.5 ms (1.25 x): within tolerance, slow start doubles.
+    sub_ms_window(&l, &mut now, 64, 500);
+    assert_eq!(l.limit(), 128);
+    assert_eq!(l.report().state, "slow_start");
+    // Loaded at 0.9 ms (2.25 x): a cut.
+    sub_ms_window(&l, &mut now, 64, 900);
+    assert!(l.limit() < 128, "limit {}", l.limit());
+    assert_eq!(l.report().state, "steady");
 }
 
 #[test]
@@ -431,15 +499,15 @@ fn other_outcomes_give_nothing() {
 }
 
 #[test]
-fn clean_window_with_a_429_still_holds() {
+fn clean_window_with_a_503_still_holds() {
     let l = adaptive(None);
     let mut now = 0;
     learned_10ms(&l, &mut now);
-    // Eleven in flight (under half of 64): ten answer in 50 ms, then a 429.
+    // Eleven in flight (under half of 64): ten answer in 50 ms, then a 503.
     let mut held: Vec<_> = (0..11).map(|_| l.admit(now).unwrap()).collect();
     let last = held.pop().unwrap();
     for t in held {
-        t.finish(now + 50, Outcome::Answered { ready_ms: now });
+        t.finish(now + 50, Outcome::Answered { latency_us: 50_000 });
     }
     now += 100;
     last.finish(now, Outcome::Overload);
