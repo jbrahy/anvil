@@ -431,9 +431,14 @@ impl Link<'_> {
                 Ok(Ok(f)) => f,
             };
             last = Instant::now();
-            self.stats.heard(self.inner.since_epoch_ms());
+            // A retired link is counted and logged nowhere: the status
+            // reflects the winning link alone.
+            let retired = self.ctl.is_superseded();
+            if !retired {
+                self.stats.heard(self.inner.since_epoch_ms());
+            }
             if !budget.take(last) {
-                if self.inner.logs.allow(&self.peer, Kind::Flood) {
+                if !retired && self.inner.logs.allow(&self.peer, Kind::Flood) {
                     tracing::warn!(
                         node = %self.inner.me,
                         peer = %self.peer,
@@ -452,7 +457,11 @@ impl Link<'_> {
                     let Some((_, t)) = self.agreed.get(usize::from(table)) else {
                         return LinkError::UnknownTable;
                     };
-                    self.apply(&t.table, updates);
+                    // A retired link's updates are dropped: the winning
+                    // link carries the same data.
+                    if !self.ctl.is_superseded() {
+                        self.apply(&t.table, updates);
+                    }
                 }
                 Frame::ResyncDone { table } => {
                     if usize::from(table) >= self.agreed.len() {
@@ -517,11 +526,17 @@ impl Link<'_> {
             next_frame: Instant::now(),
             next_ping: Instant::now() + KEEPALIVE,
         };
-        // Every (re)connect starts with a full resync.
+        // Every (re)connect starts with a full resync. A link retired by the
+        // tie-break sends no table data at all: it only keeps alive until it
+        // is closed; the winning link carries the data.
         let mut resync = true;
         loop {
             if self.ctl.resync.swap(false, Ordering::AcqRel) {
                 resync = true;
+            }
+            if self.ctl.is_superseded() {
+                resync = false;
+                while self.ctl.pop().is_some() {}
             }
             if resync {
                 resync = false;
@@ -568,6 +583,10 @@ impl Link<'_> {
         for (idx, (_, t)) in self.agreed.iter().enumerate() {
             let mut cursor = SnapshotCursor::default();
             loop {
+                if self.ctl.is_superseded() {
+                    // Retired mid-resync: stop; the winner resyncs.
+                    return Ok(());
+                }
                 out.clear();
                 let done = t
                     .table

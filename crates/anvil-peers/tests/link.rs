@@ -3,6 +3,10 @@
 //! Every test runs on a current-thread runtime, so the mesh tasks run on the
 //! test's own thread and the thread-local log capture sees their lines.
 //! Tests that depend on real time poll with generous deadlines.
+//!
+//! One test may skip: `strangers_cannot_block_a_node` needs a dual-stack
+//! loopback (127.0.0.1 and ::1); without it the test prints a skip message on
+//! stderr and passes.
 
 use anvil_peers::{
     Frame, LinkState, MAX_WIRE, Mesh, MeshConfig, PeerStatus, PeerTls, SharedTable, TableOffer,
@@ -1535,6 +1539,88 @@ async fn simultaneous_dials_keep_one_connection() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(to_b.active.load(Ordering::SeqCst), 1);
     assert_eq!(to_a.total.load(Ordering::SeqCst), 1, "no new fallback dial");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn retired_links_are_capped_and_get_no_data() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    let (ta, tb) = (table(1), table(2));
+    let a = Mesh::start(
+        la,
+        config(
+            "edge-a",
+            1,
+            pki.tls("edge-a"),
+            nodes(&[("edge-b", ab)]),
+            one_table(&ta),
+            fixed(),
+        ),
+    );
+    let b = Mesh::start(
+        lb,
+        config(
+            "edge-b",
+            2,
+            pki.tls("edge-b"),
+            nodes(&[("edge-a", aa)]),
+            one_table(&tb),
+            fixed(),
+        ),
+    );
+    track(&ta, "k", 3);
+    eventually(10, "honest link up with data", || {
+        is_up(&a, "edge-b") && read(&tb, "k") == 3
+    })
+    .await;
+    let before = peer(&a, "edge-b");
+    // 20 connections dialed "by edge-b" (the higher name) with b's live
+    // incarnation: each loses the tie-break to a's lower-dialed link.
+    let cert = pki.node("edge-b");
+    let mut most = 0;
+    let burst = async {
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            out.push(
+                raw_peer_as(aa, "edge-a", &pki, &cert, "edge-b", 2, vec![offer("t", 1)]).await,
+            );
+        }
+        out
+    };
+    let sample = async {
+        for _ in 0..300 {
+            most = most.max(a.retired_links());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ((), raws) = tokio::join!(sample, burst);
+    assert!(most >= 1, "the burst retired a link");
+    assert!(most <= 1, "at most one retired link at a time, saw {most}");
+    // New data while the losers are open: none of it may reach them.
+    track(&ta, "k", 2);
+    eventually(10, "honest link carries the new data", || {
+        read(&tb, "k") == 5
+    })
+    .await;
+    for mut raw in raws {
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Some(f) = raw.next().await {
+                assert!(
+                    !matches!(f, Frame::Updates { .. } | Frame::ResyncDone { .. }),
+                    "table data sent on a retired link: {f:?}"
+                );
+            }
+        })
+        .await;
+    }
+    let after = peer(&a, "edge-b");
+    assert_eq!(after.state, LinkState::Up);
+    assert_eq!(after.disconnects, before.disconnects, "{after:?}");
+    assert_eq!(after.resyncs, before.resyncs, "{after:?}");
+    assert!(a.retired_links() <= 1);
     a.shutdown().await;
     b.shutdown().await;
 }

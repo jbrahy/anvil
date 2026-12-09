@@ -60,6 +60,12 @@ const DIAL_POLL: Duration = Duration::from_millis(100);
 /// How long a link that lost the tie-break stays open before this side
 /// closes it, so that both sides have retired it before either closes it.
 pub(crate) const TIE_BREAK_GRACE: Duration = Duration::from_secs(2);
+/// Most retired links (losers of the tie-break, in their grace period) per
+/// node. A loser that arrives while one is retired is closed at once.
+const MAX_RETIRED_PER_NODE: usize = 1;
+/// A dialed link that stayed up this long resets the dial backoff; one that
+/// ends sooner (a peer that completes the hello and closes) does not.
+const STABLE_LINK: Duration = Duration::from_secs(10);
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// One log line per peer per kind in this long.
@@ -81,7 +87,8 @@ pub struct MeshConfig {
     /// [`MeshConfig::new`]. Tests inject another.
     pub clock: Arc<dyn Clock>,
     /// Most updates queued per link; 65,536 from [`MeshConfig::new`]. Tests
-    /// lower it; production keeps the default.
+    /// lower it; production keeps the default. `Mesh::start` clamps it to
+    /// 65,536, so it can never be raised.
     pub queue_max: usize,
     /// How long a higher-named process waits without a link before it dials;
     /// 3 s from [`MeshConfig::new`]. Tests shorten it; production keeps the
@@ -281,6 +288,10 @@ impl LinkCtl {
         self.superseded.store(true, Ordering::Release);
         self.retire.notify_one();
     }
+
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire)
+    }
 }
 
 impl LinkCtl {
@@ -342,6 +353,22 @@ struct NodeEntry {
     /// Stops this node's dial loop (every node has one; see the module doc).
     dialer: Option<Arc<Notify>>,
     links: Vec<LinkReg>,
+    /// Links retired by the tie-break, still in their grace period: at most
+    /// [`MAX_RETIRED_PER_NODE`]; each leaves when its guard drops.
+    retired: Vec<(u64, Arc<LinkCtl>)>,
+}
+
+impl NodeEntry {
+    /// Retires `ctl` (serial `serial`); past the bound the oldest retired
+    /// link is closed at once (still quietly: it is superseded).
+    fn retire(&mut self, serial: u64, ctl: Arc<LinkCtl>) {
+        ctl.supersede();
+        self.retired.push((serial, ctl));
+        while self.retired.len() > MAX_RETIRED_PER_NODE {
+            let (_, old) = self.retired.remove(0);
+            old.close.notify_one();
+        }
+    }
 }
 
 struct State {
@@ -463,6 +490,7 @@ impl Inner {
                 stats: Arc::new(PeerStats::default()),
                 dialer,
                 links: Vec::new(),
+                retired: Vec::new(),
             },
         );
     }
@@ -501,12 +529,16 @@ impl Inner {
         //   has retired it too before it sees the close; neither side counts
         //   or logs it. The winner is never retired, so the pair is never
         //   left without a link by the tie-break.
+        // - At most `MAX_RETIRED_PER_NODE` retired links per node: a loser
+        //   that arrives while one is retired is closed at once, quietly. A
+        //   retired link sends no table data and merges nothing it receives.
         let lower_dialed = if est.dialed_here {
             *self.me < *est.peer
         } else {
             *est.peer < *self.me
         };
         let mut loses = false;
+        let mut beaten = Vec::new();
         node.links.retain(|l| {
             if l.incarnation != est.peer_incarnation {
                 return true;
@@ -515,13 +547,20 @@ impl Inner {
                 l.ctl.close.notify_one();
                 false
             } else if lower_dialed {
-                l.ctl.supersede();
+                beaten.push((l.serial, l.ctl.clone()));
                 false
             } else {
                 loses = true;
                 true
             }
         });
+        for (serial, c) in beaten {
+            node.retire(serial, c);
+        }
+        if loses && node.retired.len() >= MAX_RETIRED_PER_NODE {
+            // A loser while one is already retired: closed at once, quietly.
+            return None;
+        }
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
         let guard = LinkGuard {
             inner: self.clone(),
@@ -529,7 +568,7 @@ impl Inner {
             serial,
         };
         if loses {
-            ctl.supersede();
+            node.retire(serial, ctl.clone());
             return Some((ctl, guard));
         }
         // A third process of one node replaces the oldest.
@@ -662,12 +701,13 @@ impl Inner {
             match res {
                 Ok(est) => {
                     stats.set_dialing(false);
-                    backoff = BACKOFF_FIRST;
+                    let up = Instant::now();
                     tokio::select! {
                         () = self.run_link(est) => {}
                         () = stop.notified() => return,
                         _ = shutdown.wait_for(|s| *s) => return,
                     }
+                    backoff = backoff_after_link(backoff, up.elapsed());
                 }
                 Err(e) => {
                     if self.logs.allow(&name, Kind::Dial) {
@@ -681,7 +721,7 @@ impl Inner {
                 () = stop.notified() => return,
                 _ = shutdown.wait_for(|s| *s) => return,
             }
-            backoff = (backoff * 2).min(BACKOFF_CAP);
+            backoff = doubled(backoff);
         }
     }
 
@@ -891,8 +931,24 @@ impl Drop for LinkGuard {
         let mut st = lock(&self.inner.state);
         if let Some(n) = st.nodes.get_mut(&self.peer) {
             n.links.retain(|l| l.serial != self.serial);
+            n.retired.retain(|(s, _)| *s != self.serial);
         }
     }
+}
+
+/// The backoff after a dialed link ended: back to the first step only if the
+/// link stayed up for [`STABLE_LINK`]; a peer that completes the hello and
+/// closes keeps the backoff growing.
+fn backoff_after_link(current: Duration, up_for: Duration) -> Duration {
+    if up_for >= STABLE_LINK {
+        BACKOFF_FIRST
+    } else {
+        current
+    }
+}
+
+fn doubled(d: Duration) -> Duration {
+    (d * 2).min(BACKOFF_CAP)
 }
 
 /// A delay in `[d / 2, d]`, from std's randomly seeded hasher.
@@ -912,19 +968,24 @@ fn close_node(n: &NodeEntry) {
     for l in &n.links {
         l.ctl.close.notify_one();
     }
+    for (_, c) in &n.retired {
+        c.close.notify_one();
+    }
 }
 
 impl Mesh {
     /// Takes an already-bound listener (bound before the sandbox). Spawns the
-    /// accept loop, the pump and one dial loop per higher-named node, on the
-    /// current tokio runtime.
+    /// accept loop, the pump and one dial loop per configured node (the lower
+    /// name dials first; a higher-named process dials only after
+    /// `fallback_dial_after` without a link), on the current tokio runtime.
+    /// `cfg.queue_max` is clamped to 65,536: tests may only lower it.
     pub fn start(listener: TcpListener, cfg: MeshConfig) -> Mesh {
         let (shutdown, _) = watch::channel(false);
         let inner = Arc::new(Inner {
             me: Arc::from(cfg.me),
             incarnation: cfg.incarnation,
             clock: cfg.clock,
-            queue_max: cfg.queue_max,
+            queue_max: cfg.queue_max.min(QUEUE_MAX),
             fallback_dial_after: cfg.fallback_dial_after,
             handshake_timeout: cfg.handshake_timeout,
             tls: cfg.tls,
@@ -1009,6 +1070,9 @@ impl Mesh {
                 for l in &n.links {
                     l.ctl.close.notify_one();
                 }
+                for (_, c) in &n.retired {
+                    c.close.notify_one();
+                }
             }
         }
     }
@@ -1059,6 +1123,17 @@ impl Mesh {
             .collect()
     }
 
+    /// Links retired by the tie-break and still in their grace period, over
+    /// all nodes (at most one per node). For tests.
+    #[doc(hidden)]
+    pub fn retired_links(&self) -> usize {
+        lock(&self.inner.state)
+            .nodes
+            .values()
+            .map(|n| n.retired.len())
+            .sum()
+    }
+
     /// Times an update was skipped because its key is longer than 256 bytes.
     /// A skip, not a key: one key counts once each time the pump takes its
     /// change, and once per link in each resync that reaches it.
@@ -1104,6 +1179,22 @@ impl Drop for Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_lived_link_keeps_the_backoff_growing() {
+        // A peer that completes the hello and closes at once: the delay
+        // doubles to the cap instead of restarting at 250 ms.
+        let mut b = BACKOFF_FIRST;
+        for _ in 0..10 {
+            b = doubled(backoff_after_link(b, Duration::from_millis(50)));
+        }
+        assert_eq!(b, BACKOFF_CAP);
+        // Just under the stable time still counts as short.
+        let short = STABLE_LINK - Duration::from_millis(1);
+        assert_eq!(backoff_after_link(BACKOFF_CAP, short), BACKOFF_CAP);
+        // A link that stayed up resets it.
+        assert_eq!(backoff_after_link(BACKOFF_CAP, STABLE_LINK), BACKOFF_FIRST);
+    }
 
     #[test]
     fn strangers_never_take_a_nodes_handshake_slots() {
