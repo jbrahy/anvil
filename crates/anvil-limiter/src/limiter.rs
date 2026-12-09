@@ -1,14 +1,18 @@
 //! Admission, tickets and counters for one upstream.
 //!
 //! The request path touches atomics only. In-flight is taken with a CAS loop
-//! against the live limit, so admission is lock-free. The window rule (a later
-//! task) adds its own state behind a `try_lock` and publishes the limit it
-//! computes through `rule_limit`; nothing here changes shape when it does.
+//! against the live limit, so admission is lock-free. A finish records into
+//! the current window; the request that finds the window ready to close (or
+//! old enough to drop) runs the rule under a `try_lock`, and one that loses
+//! the lock skips. The rule publishes its limit through `rule_limit`, and the
+//! values `report()` shows through atomics.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
+use crate::rule::{Phase, State};
 use crate::tuning;
+use crate::window::{Window, min_age_for};
 
 /// Connection cap when neither a ceiling nor the adaptive rule sets one.
 const DEFAULT_CONNECTION_CAP: usize = 1024;
@@ -81,6 +85,13 @@ pub struct Limiter {
     refused_pending: AtomicU64,
     /// Time of the last refusal report plus one; 0 means none yet.
     last_report_plus_one: AtomicU64,
+    window: Window,
+    state: Mutex<State>,
+    /// Published by the rule for `report()`: a `Phase`, and 0 for `None`.
+    phase: AtomicU8,
+    baseline_us: AtomicU64,
+    last_p50_us: AtomicU64,
+    overload_signals: AtomicU64,
 }
 
 impl Limiter {
@@ -95,6 +106,12 @@ impl Limiter {
             refused_total: AtomicU64::new(0),
             refused_pending: AtomicU64::new(0),
             last_report_plus_one: AtomicU64::new(0),
+            window: Window::new(),
+            state: Mutex::new(State::new()),
+            phase: AtomicU8::new(Phase::Warmup as u8),
+            baseline_us: AtomicU64::new(0),
+            last_p50_us: AtomicU64::new(0),
+            overload_signals: AtomicU64::new(0),
         };
         l.recompute_limit();
         l
@@ -128,7 +145,7 @@ impl Limiter {
     }
 
     /// Admit one request or refuse it. With `adaptive` off it never refuses.
-    pub fn admit(self: &Arc<Self>, _now_ms: u64) -> Result<Ticket, Overload> {
+    pub fn admit(self: &Arc<Self>, now_ms: u64) -> Result<Ticket, Overload> {
         if self.adaptive.load(Ordering::Relaxed) {
             let limit = self.limit.load(Ordering::Relaxed);
             let mut cur = self.in_flight.load(Ordering::Relaxed);
@@ -136,6 +153,9 @@ impl Limiter {
                 if cur >= limit {
                     self.refused_total.fetch_add(1, Ordering::Relaxed);
                     self.refused_pending.fetch_add(1, Ordering::Relaxed);
+                    self.window.note_refused();
+                    // No finish may come to drop an old window: check here too.
+                    self.run_window(now_ms);
                     return Err(Overload);
                 }
                 match self.in_flight.compare_exchange_weak(
@@ -148,15 +168,52 @@ impl Limiter {
                     Err(seen) => cur = seen,
                 }
             }
+            self.window.note_in_flight(cur + 1);
         } else {
             self.in_flight.fetch_add(1, Ordering::AcqRel);
         }
         Ok(Ticket {
             limiter: Arc::clone(self),
             epoch: self.dial_epoch.load(Ordering::Acquire),
-            outcome: Outcome::Neither,
-            now_ms: 0,
         })
+    }
+
+    /// Close the window if it is ready, or drop it if it is too old. Cheap
+    /// checks first; the rule runs under `try_lock`, re-checked there, so a
+    /// window closes once. A request that loses the lock skips.
+    fn run_window(&self, now_ms: u64) {
+        if !self.window.ready(now_ms) && !self.window.expired(now_ms) {
+            return;
+        }
+        let mut state = match self.state.try_lock() {
+            Ok(guard) => guard,
+            // A panic in the rule must not freeze the limiter for good.
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let limit = self.limit.load(Ordering::Relaxed);
+        let next = if self.window.ready(now_ms) {
+            let closed = self.window.take(now_ms, self.in_flight());
+            let next = state.on_close(now_ms, limit, &closed);
+            if let Some(p50) = state.last_p50_us() {
+                self.window.set_min_age_ms(min_age_for(p50));
+            }
+            next
+        } else if self.window.expired(now_ms) {
+            let dropped = self.window.take(now_ms, self.in_flight());
+            state.on_drop(limit, &dropped)
+        } else {
+            return;
+        };
+        if let Some(n) = next {
+            self.rule_limit.store(n, Ordering::Relaxed);
+            self.recompute_limit();
+        }
+        self.phase.store(state.phase() as u8, Ordering::Relaxed);
+        self.baseline_us
+            .store(state.baseline_us().unwrap_or(0), Ordering::Relaxed);
+        self.last_p50_us
+            .store(state.last_p50_us().unwrap_or(0), Ordering::Relaxed);
     }
 
     /// Called by the connector at the start and at the end of every dial.
@@ -229,14 +286,18 @@ impl Limiter {
             connection_cap: self.connection_cap(),
             ceiling: self.ceiling(),
             client_share: self.default_client_share(),
-            baseline_us: None,
-            last_p50_us: None,
-            state: "warmup",
+            baseline_us: nonzero(self.baseline_us.load(Ordering::Relaxed)),
+            last_p50_us: nonzero(self.last_p50_us.load(Ordering::Relaxed)),
+            state: Phase::name(self.phase.load(Ordering::Relaxed)),
             refused_overload: self.refused_total.load(Ordering::Relaxed),
-            overload_signals: 0,
+            overload_signals: self.overload_signals.load(Ordering::Relaxed),
             probes: 0,
         }
     }
+}
+
+fn nonzero(v: u64) -> Option<u64> {
+    (v != 0).then_some(v)
 }
 
 /// One admitted request. Dropping it without `finish` is `Outcome::Neither`.
@@ -244,17 +305,30 @@ pub struct Ticket {
     limiter: Arc<Limiter>,
     /// The dial epoch seen at admission.
     epoch: u64,
-    outcome: Outcome,
-    now_ms: u64,
 }
 
 impl Ticket {
-    /// End the request. The window rule (a later task) records from here.
-    pub fn finish(mut self, now_ms: u64, outcome: Outcome) {
-        self.now_ms = now_ms;
-        self.outcome = outcome;
-        // A sample only counts if no dial happened since admission.
-        let _clean = self.epoch == self.limiter.dial_epoch.load(Ordering::Acquire);
+    /// End the request: record its sample or overload signal in the current
+    /// window, then close or drop the window if it is due. A request that
+    /// dialed since admission gives neither.
+    pub fn finish(self, now_ms: u64, outcome: Outcome) {
+        let l = &self.limiter;
+        if !l.adaptive.load(Ordering::Relaxed) {
+            return;
+        }
+        let dialed = self.epoch != l.dial_epoch.load(Ordering::Acquire);
+        match outcome {
+            Outcome::Answered { ready_ms } if !dialed => {
+                l.window
+                    .record_sample(now_ms.saturating_sub(ready_ms).saturating_mul(1_000));
+            }
+            Outcome::Overload if !dialed => {
+                l.window.record_overload();
+                l.overload_signals.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        l.run_window(now_ms);
     }
 }
 

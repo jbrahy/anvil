@@ -108,10 +108,23 @@ fn configure_lowering_ceiling_refuses_new_without_underflow() {
 #[test]
 fn dial_after_admission_is_remembered_by_the_ticket() {
     let l = adaptive(None);
+    // 49 samples, then one from a request that dialed after admission: the
+    // warm-up window still lacks its 50th sample.
+    for _ in 0..49 {
+        l.admit(0)
+            .unwrap()
+            .finish(200, Outcome::Answered { ready_ms: 0 });
+    }
     let t = l.admit(0).unwrap();
     l.note_dial();
-    t.finish(5, Outcome::Answered { ready_ms: 1 });
+    t.finish(200, Outcome::Answered { ready_ms: 0 });
     assert_eq!(l.in_flight(), 0);
+    assert_eq!(l.report().state, "warmup");
+    // A ticket admitted after the dial is clean and gives the 50th.
+    l.admit(0)
+        .unwrap()
+        .finish(200, Outcome::Answered { ready_ms: 0 });
+    assert_eq!(l.report().state, "slow_start");
 }
 
 #[test]
