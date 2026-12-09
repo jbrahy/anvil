@@ -1367,17 +1367,21 @@ down while the slow backup served can refuse requests the normal servers could t
 grown back. For such an upstream, set `adaptive_limit = false`.
 
 A server is usable when its admin state (see [Per-server drain](#per-server-drain)) is `up`,
-its health says `up`, and, for a hostname server with `dns_ttl`, its host has a current address
-(see [Hostname servers and dns_ttl](#hostname-servers-and-dns_ttl)). Health comes from the active
+its health says `up`, and, for a hostname server whose host has `dns_ttl` (its own, or set by
+another server entry for the same host), that host has a current address (see
+[Hostname servers and dns_ttl](#hostname-servers-and-dns_ttl)). Health comes from the active
 check when the upstream has a `health` table, and from passive marking either way (see
 [Health checks](#health-checks)).
 
 **Without a `[health]` table, anvil learns that a normal server is gone only from requests.**
 Three consecutive failed connects mark it down for 10 seconds. Each time the 10 seconds end, the
 dead server is tried again: at least 3 requests, and every request given to it until the third
-connect fails or times out (up to `connect_timeout` each), get a 502 with no retry elsewhere. The
-other requests go to the other usable normal servers, or to the backups when no normal server is
-usable. Configure `[health]` on any upstream that has a backup.
+connect fails or times out (up to `connect_timeout` each), fail with no retry elsewhere. They get
+a 502 (`upstream_connect`), as long as the upstream's `timeout` is at least its
+`connect_timeout`; with a shorter `timeout`, a connect that hangs ends in a 504
+(`upstream_timeout`) instead. The other requests go to the other usable normal servers, or to
+the backups when no normal server is usable. Configure `[health]` on any upstream that has a
+backup.
 
 To see which tier is serving, `show-upstreams` has `on_backups` for each upstream and
 `show-server` has `role` (`normal` or `backup`) for each server (see
@@ -1394,12 +1398,13 @@ connect error or a timeout) does not take it off them, so a dead normal server t
 10 seconds does not log a return. Neither does the answer to a request that was already in flight
 to a normal server when it was drained or marked down. The state is observed by requests, not
 polled: an upstream that gets no requests keeps the value it had. The request that causes a
-change logs it after its upstream call returns, and a change held back by the one-second limit is
-logged by the next request to that upstream that is not refused by the client share or the
-adaptive limit. A request refused before a server is chosen (every server down, or refused by the
-client share or the adaptive limit) changes nothing. A reload keeps the state (one that leaves
-the upstream without backups clears it); after a binary upgrade the new process starts as not on
-its backups, and logs the move again with the first request it gives to a backup.
+change logs it after its upstream call returns. A change held back by the one-second limit is
+logged by the first request to that upstream, once the second has passed, that is not refused by
+the client share or the adaptive limit. A request refused before a server is chosen (every
+server down, or refused by the client share or the adaptive limit) changes nothing. A reload
+keeps the state (one that leaves the upstream without backups clears it); after a binary upgrade
+the new process starts as not on its backups, and logs the move again with the first request it
+gives to a backup.
 
 Backup servers are about which server of one upstream takes a request. Moving the public
 address between anvil hosts is a different problem, and this does not do it.
