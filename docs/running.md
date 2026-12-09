@@ -1389,16 +1389,17 @@ upstream "api": a normal server is usable again, backup servers idle
 ```
 
 An upstream is on its backups from the first request given to a backup server until a normal
-server next answers a request. A request given to a normal server that fails (a connect error or
-a timeout) does not take it off them, so a dead normal server tried again every 10 seconds does
-not log a return. The state is observed by requests, not polled: an upstream that gets no
-requests keeps the value it had. The request that causes a change logs it after its upstream call
-returns, and a change held back by the one-second limit is logged by the next request to that
-upstream that is not refused by the client share or the adaptive limit. A request refused before
-a server is chosen (every server down, or refused by the client share or the adaptive limit)
-changes nothing. A reload keeps the state (one that leaves the upstream without backups clears
-it); after a binary upgrade the new process starts as not on its backups, and logs the move again with the first
-request it gives to a backup.
+server that is still usable answers a request. A request given to a normal server that fails (a
+connect error or a timeout) does not take it off them, so a dead normal server tried again every
+10 seconds does not log a return. Neither does the answer to a request that was already in flight
+to a normal server when it was drained or marked down. The state is observed by requests, not
+polled: an upstream that gets no requests keeps the value it had. The request that causes a
+change logs it after its upstream call returns, and a change held back by the one-second limit is
+logged by the next request to that upstream that is not refused by the client share or the
+adaptive limit. A request refused before a server is chosen (every server down, or refused by the
+client share or the adaptive limit) changes nothing. A reload keeps the state (one that leaves
+the upstream without backups clears it); after a binary upgrade the new process starts as not on
+its backups, and logs the move again with the first request it gives to a backup.
 
 Backup servers are about which server of one upstream takes a request. Moving the public
 address between anvil hosts is a different problem, and this does not do it.
@@ -1869,7 +1870,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `role` (`normal` or `backup`), `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
-| `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server next answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
+| `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server that is still usable answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
 | `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held`, `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
 | `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries` and `diagnostics` (warnings, such as a `[trusted_proxies]` list made too broad). |

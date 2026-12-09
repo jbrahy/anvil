@@ -121,7 +121,8 @@ struct Pool {
 
 /// Whether an upstream is on its backup servers, as observed per request (not polled), and
 /// the state last handed to `take_tier_changes`. It goes on them when a request is given to
-/// a backup server, and comes off only when a normal server answers a request.
+/// a backup server, and comes off only when a normal server that is still usable answers a
+/// request.
 struct TierState {
     on_backups: AtomicBool,
     reported: AtomicBool,
@@ -504,9 +505,11 @@ impl Upstreams {
     }
 
     /// Whether upstream `upstream` is on its backup servers: from the first request given
-    /// to a backup server until a normal server next answers a request. A request given to
-    /// a normal server that fails (connect error, timeout) changes nothing, and neither
-    /// does a request refused before a server is chosen. The state is observed by
+    /// to a backup server until a normal server that is still usable (admin state `Up` and
+    /// healthy when it answers) answers a request. A request given to a normal server that
+    /// fails (connect error, timeout) changes nothing, nor does an answer from one drained
+    /// or marked down while the request was in flight, nor a request refused before a
+    /// server is chosen. The state is observed by
     /// requests, not polled: it says nothing of an upstream that has taken none since its
     /// servers changed. `None` for an unknown upstream; `Some(false)` for one with no
     /// backup servers.
@@ -614,11 +617,16 @@ impl Upstreams {
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => {
-                // A normal server answered: off the backups. Only an answer counts, so a
-                // dead normal server tried again (a passive mark that ended, a reload)
-                // changes nothing.
+                // A normal server that is still usable answered: off the backups. Only an
+                // answer counts, so a dead normal server tried again (a passive mark that
+                // ended, a reload) changes nothing; and only from a server still usable, so
+                // a request that was in flight when the server was drained or marked down
+                // changes nothing either. `looks_up`, not `is_up`: reading changes nothing.
                 if tier == Tier::Normal && on_backups.load(Ordering::Relaxed) {
-                    on_backups.store(false, Ordering::Relaxed);
+                    let server = &pool.servers[idx];
+                    if server.operator.state() == AdminState::Up && server.looks_up() {
+                        on_backups.store(false, Ordering::Relaxed);
+                    }
                 }
                 Ok(resp)
             }

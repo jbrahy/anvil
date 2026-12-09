@@ -1381,3 +1381,81 @@ async fn tier_change_held_by_the_window_survives_a_reload() {
     assert_eq!(second.take_tier_change_at("u", T + 999), None);
     assert_eq!(second.take_tier_change_at("u", T + 1000), Some(false));
 }
+
+/// An origin that answers 200 to every request once `release` is true, and holds each
+/// request until then. Returns its address and how many requests it has read.
+async fn holding_origin(
+    release: tokio::sync::watch::Receiver<bool>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let read = Arc::new(AtomicUsize::new(0));
+    let counter = read.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let (mut release, read) = (release.clone(), counter.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                read.fetch_add(1, Ordering::SeqCst);
+                let _ = release.wait_for(|r| *r).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, read)
+}
+
+/// Regression caught: a request already in flight to a normal server when the upstream moved
+/// to its backups (here: the operator drained it) is answered, and that answer is taken for a
+/// return to the normal servers, so a false "usable again" line is logged (and, with slow
+/// requests under a drain, again about once a second). Report times are given.
+#[tokio::test]
+async fn an_answer_from_a_drained_server_does_not_report_recovery() {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let (a, a_read) = holding_origin(released).await;
+    let b = origin(200).await;
+    let ups = Arc::new(Upstreams::from_config(&with_backups(
+        cfg(&[a, b.addr], None, None),
+        &[b.addr],
+    )));
+    // One request held in flight to A.
+    let held = tokio::spawn({
+        let ups = ups.clone();
+        async move { get(&ups).await }
+    });
+    until(|| a_read.load(Ordering::SeqCst) == 1).await;
+    // A drained: the next request goes to the backup, and the move is reported.
+    ups.set_admin_state("u", &a.to_string(), AdminState::Drain)
+        .unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(b.non_checks(), 1);
+    assert_eq!(ups.take_tier_change_at("u", T), Some(true));
+    // A answers the held request: the upstream is still on its backups.
+    release.send(true).unwrap();
+    assert_eq!(held.await.unwrap(), Ok(200));
+    assert_eq!(ups.on_backups("u"), Some(true), "left the backups");
+    assert_eq!(ups.take_tier_change_at("u", T + 5000), None);
+    // A set up again and answering: the return, reported once.
+    ups.set_admin_state("u", &a.to_string(), AdminState::Up)
+        .unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(a_read.load(Ordering::SeqCst), 2);
+    assert_eq!(ups.on_backups("u"), Some(false));
+    assert_eq!(ups.take_tier_change_at("u", T + 10_000), Some(false));
+    assert_eq!(ups.take_tier_change_at("u", T + 20_000), None);
+}

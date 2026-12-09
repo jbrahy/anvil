@@ -790,7 +790,7 @@ struct UpstreamJson<'a> {
     overload_signals: u64,
     probes: u64,
     /// Whether the upstream is on its backups: from a request given to a backup server
-    /// until a normal server next answers one (observed per request).
+    /// until a normal server that is still usable answers one (observed per request).
     on_backups: bool,
 }
 
