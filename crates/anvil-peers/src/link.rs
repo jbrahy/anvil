@@ -56,8 +56,6 @@ pub(crate) enum LinkError {
     CertName,
     /// The claimed name is not a configured node other than this one.
     NotConfigured,
-    /// The peer is the higher name, so it should have waited for this node.
-    Direction,
     /// The dialed node answered with another name.
     WrongNode,
     /// The same table offered twice.
@@ -82,7 +80,6 @@ impl fmt::Display for LinkError {
             LinkError::Version => "protocol version differs",
             LinkError::CertName => "certificate does not carry the claimed name",
             LinkError::NotConfigured => "not a configured node",
-            LinkError::Direction => "the lower name dials; this peer should not",
             LinkError::WrongNode => "answered with another node's name",
             LinkError::DuplicateTable => "a table offered twice",
             LinkError::Silent => "silent for 5 s",
@@ -167,14 +164,17 @@ pub(crate) struct Established {
     pub(crate) refused: usize,
     pub(crate) offset_ms: i64,
     pub(crate) generation: u64,
+    /// This side dialed.
+    pub(crate) dialed_here: bool,
 }
 
 /// What the hello must name.
 enum Expect<'a> {
     /// The node this side dialed.
     Dialed(&'a str),
-    /// A configured node with a lower name than this one.
-    Lower,
+    /// Any configured node other than this one (the lower name dials first,
+    /// and a higher-named process with no link dials as a fallback).
+    Configured,
 }
 
 pub(crate) async fn dial(
@@ -198,7 +198,7 @@ pub(crate) async fn accept(inner: &Arc<Inner>, tcp: TcpStream) -> Result<Establi
         .accept(tcp)
         .await
         .map_err(|_| LinkError::Tls)?;
-    hello(inner, TlsStream::Server(tls), Expect::Lower).await
+    hello(inner, TlsStream::Server(tls), Expect::Configured).await
 }
 
 async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Result<(), LinkError> {
@@ -273,13 +273,7 @@ async fn hello(
     }
     match expect {
         Expect::Dialed(want) if node != want => return Err(LinkError::WrongNode),
-        Expect::Lower if node.as_str() >= &*inner.me => {
-            return Err(if node == *inner.me {
-                LinkError::NotConfigured
-            } else {
-                LinkError::Direction
-            });
-        }
+        Expect::Configured if node == *inner.me => return Err(LinkError::NotConfigured),
         _ => {}
     }
     let Some((peer, peer_id, stats)) = inner.node(&node) else {
@@ -326,6 +320,7 @@ async fn hello(
         refused,
         offset_ms,
         generation: tables.generation,
+        dialed_here: dialer,
     })
 }
 
@@ -370,6 +365,10 @@ pub(crate) async fn run(inner: &Arc<Inner>, est: Established, ctl: Arc<LinkCtl>)
         e = link.read_loop(rd, reader) => e,
         e = link.write_loop(wr) => e,
         () = link.ctl.close.notified() => LinkError::ClosedHere,
+        () = async {
+            link.ctl.retire.notified().await;
+            tokio::time::sleep(crate::mesh::TIE_BREAK_GRACE).await;
+        } => LinkError::ClosedHere,
     }
 }
 

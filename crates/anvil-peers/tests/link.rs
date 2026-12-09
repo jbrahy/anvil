@@ -292,21 +292,43 @@ async fn eventually(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
 
 /// A TCP forwarder that counts the connections it is given.
 async fn counting_proxy(target: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let p = proxy(target, Duration::ZERO).await;
+    (p.addr, p.total)
+}
+
+struct Proxy {
+    addr: SocketAddr,
+    /// Connections accepted.
+    total: Arc<AtomicUsize>,
+    /// Connections still open.
+    active: Arc<AtomicUsize>,
+}
+
+/// A TCP forwarder that waits `hold` before connecting each connection on.
+async fn proxy(target: SocketAddr, hold: Duration) -> Proxy {
     let l = bind().await;
     let addr = l.local_addr().unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
-    let c = count.clone();
+    let (total, active) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (t, a) = (total.clone(), active.clone());
     tokio::spawn(async move {
         while let Ok((mut inbound, _)) = l.accept().await {
-            c.fetch_add(1, Ordering::SeqCst);
+            t.fetch_add(1, Ordering::SeqCst);
+            a.fetch_add(1, Ordering::SeqCst);
+            let a = a.clone();
             tokio::spawn(async move {
+                tokio::time::sleep(hold).await;
                 if let Ok(mut out) = TcpStream::connect(target).await {
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
                 }
+                a.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
-    (addr, count)
+    Proxy {
+        addr,
+        total,
+        active,
+    }
 }
 
 // ---------------------------------------------------------------- raw client
@@ -1318,4 +1340,170 @@ async fn silence_for_five_seconds_marks_the_link_down() {
     drop(raw);
     tokio::time::resume();
     d.shutdown().await;
+}
+
+#[tokio::test]
+async fn higher_named_new_process_links_during_a_drain() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    let (ta, ua, tb1) = (table(1), table(1), table(2));
+    let a = Mesh::start(
+        la,
+        config(
+            "edge-a",
+            1,
+            pki.tls("edge-a"),
+            nodes(&[("edge-b", ab)]),
+            BTreeMap::from([
+                ("t".to_string(), shared(&ta, 1)),
+                ("u".to_string(), shared(&ua, 5)),
+            ]),
+            fixed(),
+        ),
+    );
+    // The old edge-b process owns the configured address.
+    let b1 = Mesh::start(
+        lb,
+        config(
+            "edge-b",
+            2,
+            pki.tls("edge-b"),
+            nodes(&[("edge-a", aa)]),
+            one_table(&tb1),
+            fixed(),
+        ),
+    );
+    eventually(10, "a and the old b up", || {
+        is_up(&a, "edge-b") && is_up(&b1, "edge-a")
+    })
+    .await;
+    track(&ta, "x", 5);
+    track(&tb1, "y", 4);
+    eventually(10, "counts flow with the old b", || {
+        read(&tb1, "x") == 5 && read(&ta, "y") == 4
+    })
+    .await;
+    assert_eq!(peer(&a, "edge-b").tables_refused, 0);
+
+    // The new edge-b process: a new incarnation. edge-a stays linked to the
+    // old one and has a single address for edge-b, so it does not dial the
+    // new one; the new process has its own listener nobody dials and reaches
+    // edge-a by the fallback dial. It also offers a table `u` that differs
+    // from a's, so a's status shows which process it reports.
+    let (tb2, ub2) = (table(3), table(3));
+    let b2 = Mesh::start(
+        bind().await,
+        config(
+            "edge-b",
+            3,
+            pki.tls("edge-b"),
+            nodes(&[("edge-a", aa)]),
+            BTreeMap::from([
+                ("t".to_string(), shared(&tb2, 1)),
+                ("u".to_string(), shared(&ub2, 6)),
+            ]),
+            fixed(),
+        ),
+    );
+    eventually(10, "the new b links to a", || is_up(&b2, "edge-a")).await;
+    eventually(
+        10,
+        "the new b gets a's counts and its old process's back",
+        || read(&tb2, "x") == 5 && read(&tb2, "y") == 4,
+    )
+    .await;
+    // Two links on a, one per process: both carry a's counts, and a's status
+    // shows the newest process (3), which refuses `u`.
+    track(&ta, "w", 2);
+    track(&tb2, "z", 3);
+    eventually(10, "both b processes read a, a reads the new b", || {
+        read(&tb1, "w") == 2 && read(&tb2, "w") == 2 && read(&ta, "z") == 3
+    })
+    .await;
+    let s = peer(&a, "edge-b");
+    assert_eq!(
+        (s.state, s.tables_agreed, s.tables_refused),
+        (LinkState::Up, 1, 1),
+        "{s:?}"
+    );
+    let b2_before = peer(&b2, "edge-a");
+
+    // The old process exits: the new link stays, with no reconnect.
+    b1.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    track(&ta, "v", 1);
+    eventually(10, "the new b still reads a", || read(&tb2, "v") == 1).await;
+    let b2_after = peer(&b2, "edge-a");
+    assert_eq!(b2_after.state, LinkState::Up);
+    assert_eq!(b2_after.disconnects, b2_before.disconnects, "no reconnect");
+    assert!(is_up(&a, "edge-b"));
+    a.shutdown().await;
+    b2.shutdown().await;
+}
+
+#[tokio::test]
+async fn simultaneous_dials_keep_one_connection() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    // a's first dial to b is held past the fallback delay, so b (the higher
+    // name, no link for 3 s) dials a as well: one connection each way for the
+    // same pair of processes.
+    let to_a = proxy(aa, Duration::ZERO).await;
+    let to_b = proxy(ab, Duration::from_millis(3_800)).await;
+    let (ta, tb) = (table(1), table(2));
+    let b = Mesh::start(
+        lb,
+        config(
+            "edge-b",
+            2,
+            pki.tls("edge-b"),
+            nodes(&[("edge-a", to_a.addr)]),
+            one_table(&tb),
+            fixed(),
+        ),
+    );
+    let a = Mesh::start(
+        la,
+        config(
+            "edge-a",
+            1,
+            pki.tls("edge-a"),
+            nodes(&[("edge-b", to_b.addr)]),
+            one_table(&ta),
+            fixed(),
+        ),
+    );
+    eventually(10, "b's fallback dial reached a", || {
+        to_a.total.load(Ordering::SeqCst) == 1 && is_up(&a, "edge-b") && is_up(&b, "edge-a")
+    })
+    .await;
+    // a's held dial completes; it was dialed by the lower name and wins on
+    // both sides; b's fallback connection is closed quietly after the grace.
+    eventually(15, "only a's connection is left", || {
+        to_a.active.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    assert_eq!(to_b.total.load(Ordering::SeqCst), 1, "a dialed once");
+    assert_eq!(
+        to_b.active.load(Ordering::SeqCst),
+        1,
+        "a's connection is the link"
+    );
+    assert_eq!(to_a.total.load(Ordering::SeqCst), 1, "b dialed once");
+    for (m, other) in [(&a, "edge-b"), (&b, "edge-a")] {
+        let s = peer(m, other);
+        assert_eq!((s.state, s.disconnects), (LinkState::Up, 0), "{s:?}");
+    }
+    track(&ta, "k", 2);
+    eventually(10, "counts flow on the remaining link", || {
+        read(&tb, "k") == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(to_b.active.load(Ordering::SeqCst), 1);
+    assert_eq!(to_a.total.load(Ordering::SeqCst), 1, "no new fallback dial");
+    a.shutdown().await;
+    b.shutdown().await;
 }

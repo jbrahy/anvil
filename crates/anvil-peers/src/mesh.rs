@@ -6,7 +6,11 @@
 //!   their handshake are capped by source: [`PENDING_PER_NODE_IP`] for each
 //!   configured node's IP, and [`PENDING_OTHERS`] shared by every other
 //!   source, so a stranger can never take a configured node's slots;
-//! - one dial loop per node with a higher name than this one;
+//! - one dial loop per node. The lower name dials first; a higher-named
+//!   process that has had no link to a node for [`FALLBACK_DIAL_AFTER`]
+//!   dials too (the new process during a binary upgrade of the higher node,
+//!   while the lower node is still linked to the old one). A loop dials only
+//!   while this node has no link to that node;
 //! - the pump, which every 100 ms takes each table's changes once and fans
 //!   them out to every Up link's bounded queue.
 //!
@@ -49,6 +53,13 @@ const PENDING_OTHERS: usize = 4;
 const LINKS_PER_NODE: usize = 2;
 /// Most node ids handed out in this process (`NodeId` is a `u8`; 0 is this node).
 const MAX_NODE_ID: u8 = u8::MAX;
+/// A higher-named process with no link to a node for this long dials it.
+const FALLBACK_DIAL_AFTER: Duration = Duration::from_secs(3);
+/// How often a dial loop checks whether it is needed.
+const DIAL_POLL: Duration = Duration::from_millis(100);
+/// How long a link that lost the tie-break stays open before this side
+/// closes it, so that both sides have retired it before either closes it.
+pub(crate) const TIE_BREAK_GRACE: Duration = Duration::from_secs(2);
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// One log line per peer per kind in this long.
@@ -115,8 +126,8 @@ pub enum LinkState {
     /// Dialing or in the handshake.
     Connecting,
     Up,
-    /// Not connected: waiting to redial, or (for a lower-named node, which
-    /// dials this one) waiting to be dialed.
+    /// Not connected: waiting to redial, or (toward a lower-named node,
+    /// which dials first) waiting to be dialed or for the fallback dial.
     Down,
 }
 
@@ -245,6 +256,18 @@ pub(crate) struct LinkCtl {
     pub(crate) close: Notify,
     pub(crate) resync: AtomicBool,
     pub(crate) pong: AtomicBool,
+    /// Lost the tie-break: no longer in the node's links, closed after
+    /// [`TIE_BREAK_GRACE`] (or by the peer), counted and logged nowhere.
+    superseded: AtomicBool,
+    /// Starts the grace period of a superseded link.
+    pub(crate) retire: Notify,
+}
+
+impl LinkCtl {
+    fn supersede(&self) {
+        self.superseded.store(true, Ordering::Release);
+        self.retire.notify_one();
+    }
 }
 
 impl LinkCtl {
@@ -290,6 +313,8 @@ pub(crate) struct Tables {
 struct LinkReg {
     serial: u64,
     incarnation: u64,
+    /// Dialed by the lower name of the pair (the normal direction).
+    lower_dialed: bool,
     ctl: Arc<LinkCtl>,
     agreed: usize,
     refused: usize,
@@ -301,7 +326,7 @@ struct NodeEntry {
     id: NodeId,
     addr: SocketAddr,
     stats: Arc<PeerStats>,
-    /// Stops this node's dial loop; `None` when the node dials this one.
+    /// Stops this node's dial loop (every node has one; see the module doc).
     dialer: Option<Arc<Notify>>,
     links: Vec<LinkReg>,
 }
@@ -412,7 +437,7 @@ impl Inner {
                 id
             }
         };
-        let dialer = (*self.me < *name).then(|| self.spawn_dialer(name.clone(), addr));
+        let dialer = Some(self.spawn_dialer(name.clone(), addr));
         st.nodes.insert(
             name.clone(),
             NodeEntry {
@@ -444,16 +469,54 @@ impl Inner {
             close: Notify::new(),
             resync: AtomicBool::new(false),
             pong: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
+            retire: Notify::new(),
         });
-        // The same process reconnecting replaces its old link; a third
-        // process of one node replaces the oldest.
+        // Two links between the same two processes (same peer incarnation):
+        // - Same direction: the process reconnected; the old link is stale
+        //   and closes now.
+        // - Opposite directions (both dialed, e.g. a slow first dial and the
+        //   higher name's fallback): the link dialed by the lower name wins on
+        //   both sides. Each side decides alone from facts both sides hold
+        //   after the hello (who dialed, both incarnations), and each retires
+        //   only the higher-dialed link, only once a lower-dialed link of the
+        //   same pair is registered there. The retired link leaves `links`
+        //   at once and is closed after `TIE_BREAK_GRACE`, so the other side
+        //   has retired it too before it sees the close; neither side counts
+        //   or logs it. The winner is never retired, so the pair is never
+        //   left without a link by the tie-break.
+        let lower_dialed = if est.dialed_here {
+            *self.me < *est.peer
+        } else {
+            *est.peer < *self.me
+        };
+        let mut loses = false;
         node.links.retain(|l| {
-            let keep = l.incarnation != est.peer_incarnation;
-            if !keep {
-                l.ctl.close.notify_one();
+            if l.incarnation != est.peer_incarnation {
+                return true;
             }
-            keep
+            if l.lower_dialed == lower_dialed {
+                l.ctl.close.notify_one();
+                false
+            } else if lower_dialed {
+                l.ctl.supersede();
+                false
+            } else {
+                loses = true;
+                true
+            }
         });
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let guard = LinkGuard {
+            inner: self.clone(),
+            peer: est.peer.clone(),
+            serial,
+        };
+        if loses {
+            ctl.supersede();
+            return Some((ctl, guard));
+        }
+        // A third process of one node replaces the oldest.
         while node.links.len() >= LINKS_PER_NODE {
             let Some(oldest) = node
                 .links
@@ -466,10 +529,10 @@ impl Inner {
             };
             node.links.remove(oldest).ctl.close.notify_one();
         }
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
         node.links.push(LinkReg {
             serial,
             incarnation: est.peer_incarnation,
+            lower_dialed,
             ctl: ctl.clone(),
             agreed: est.agreed.len(),
             refused: est.refused,
@@ -481,14 +544,15 @@ impl Inner {
         s.offset.store(est.offset_ms, Ordering::Relaxed);
         s.has_offset.store(true, Ordering::Relaxed);
         s.heard(self.since_epoch_ms());
-        Some((
-            ctl,
-            LinkGuard {
-                inner: self.clone(),
-                peer: est.peer.clone(),
-                serial,
-            },
-        ))
+        Some((ctl, guard))
+    }
+
+    /// Whether any link to `name` is registered (superseded ones are not).
+    fn has_links(&self, name: &str) -> bool {
+        lock(&self.state)
+            .nodes
+            .get(name)
+            .is_some_and(|n| !n.links.is_empty())
     }
 
     /// Registers and runs an established link until it ends.
@@ -498,9 +562,15 @@ impl Inner {
         };
         let peer = est.peer.clone();
         let stats = est.stats.clone();
-        self.after_hello(&est);
-        let why = link::run(self, est, ctl).await;
+        if !ctl.superseded.load(Ordering::Acquire) {
+            self.after_hello(&est);
+        }
+        let why = link::run(self, est, ctl.clone()).await;
         drop(guard);
+        if ctl.superseded.load(Ordering::Acquire) {
+            // Lost the tie-break: a quiet close, not a disconnect.
+            return;
+        }
         stats.disconnects.fetch_add(1, Ordering::Relaxed);
         if !matches!(why, LinkError::ClosedHere | LinkError::Flood)
             && self.logs.allow(&peer, Kind::Lost)
@@ -542,8 +612,29 @@ impl Inner {
         let Some((_, _, stats)) = self.node(&name) else {
             return;
         };
+        // The lower name dials first; a higher-named process only after
+        // FALLBACK_DIAL_AFTER with no link. Either dials only while there is
+        // no link to the node.
+        let first = *self.me < *name;
         let mut backoff = BACKOFF_FIRST;
+        let mut lonely_since: Option<Instant> = None;
         loop {
+            loop {
+                if self.has_links(&name) {
+                    lonely_since = None;
+                    backoff = BACKOFF_FIRST;
+                } else {
+                    let since = *lonely_since.get_or_insert_with(Instant::now);
+                    if first || since.elapsed() >= FALLBACK_DIAL_AFTER {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(DIAL_POLL) => {}
+                    () = stop.notified() => return,
+                    _ = shutdown.wait_for(|s| *s) => return,
+                }
+            }
             stats.set_dialing(true);
             let attempt = tokio::time::timeout(HANDSHAKE_TIMEOUT, link::dial(&self, &name, addr));
             let res = tokio::select! {
