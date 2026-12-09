@@ -260,7 +260,7 @@ fn debug_never_shows_key_bytes() {
     );
     assert!(!s.contains("SECRET"), "{s}");
     assert!(!s.contains("83, 69"), "{s}");
-    assert!(s.contains('9'));
+    assert!(s.contains("key_len: 9"), "{s}");
 }
 
 #[test]
@@ -389,4 +389,189 @@ fn digest_differs_on_what_matters() {
     let mut none = spec();
     none.table.counters.remove(1);
     assert_ne!(table_digest(&none), base);
+}
+
+fn max_frame_updates(extra_key: usize) -> Vec<WireUpdate> {
+    // 184 largest updates (355 bytes each) plus one of 211 bytes fill a body of
+    // 65,531 bytes; with the 5 bytes of type, table and count the length
+    // field is exactly MAX_FRAME. `extra_key` grows the last key.
+    let mut v: Vec<WireUpdate> = (0..184)
+        .map(|i| WireUpdate {
+            key: vec![i as u8; MAX_KEY],
+            origin_node: "a".repeat(63),
+            ..upd(0)
+        })
+        .collect();
+    v.push(WireUpdate {
+        key: vec![1; 174 + extra_key],
+        origin_node: "a".into(),
+        ..upd(0)
+    });
+    v
+}
+
+#[test]
+fn budget_constants_agree_with_encoding() {
+    assert_eq!(
+        UPDATES_OVERHEAD,
+        enc(&Frame::Updates {
+            table: 0,
+            updates: vec![]
+        })
+        .len()
+    );
+    assert_eq!(MAX_WIRE, MAX_FRAME + 4);
+    let ups = max_frame_updates(0);
+    assert_eq!(
+        ups.iter().map(WireUpdate::encoded_len).sum::<usize>(),
+        UPDATES_BUDGET
+    );
+}
+
+#[test]
+fn frame_of_exactly_max_frame_round_trips() {
+    let f = Frame::Updates {
+        table: 1,
+        updates: max_frame_updates(0),
+    };
+    assert_eq!(check(&f), Ok(()));
+    let b = enc(&f);
+    assert_eq!(b.len(), MAX_WIRE);
+    assert_eq!(
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize,
+        MAX_FRAME
+    );
+    assert_eq!(decode(&b).unwrap().unwrap(), (f, MAX_WIRE));
+}
+
+#[test]
+fn one_byte_over_max_frame_is_rejected_by_check_and_decode() {
+    let f = Frame::Updates {
+        table: 1,
+        updates: max_frame_updates(1),
+    };
+    assert_eq!(check(&f), Err(WireError::FrameTooLarge));
+    assert_eq!(decode(&enc(&f)), Err(WireError::FrameTooLarge));
+}
+
+#[test]
+fn check_rejects_each_over_bound_case() {
+    let ups = |u: WireUpdate| Frame::Updates {
+        table: 0,
+        updates: vec![u],
+    };
+    assert_eq!(
+        check(&ups(WireUpdate {
+            key: vec![0; MAX_KEY + 1],
+            ..upd(0)
+        })),
+        Err(WireError::KeyTooLong)
+    );
+    assert_eq!(
+        check(&ups(WireUpdate {
+            origin_node: "Bad_Name".into(),
+            ..upd(0)
+        })),
+        Err(WireError::BadNodeName)
+    );
+    assert_eq!(
+        check(&Frame::Updates {
+            table: 0,
+            updates: vec![
+                WireUpdate {
+                    key: vec![],
+                    ..upd(0)
+                };
+                MAX_UPDATES + 1
+            ]
+        }),
+        Err(WireError::TooManyUpdates)
+    );
+    let offer = |name: &str| TableOffer {
+        name: name.into(),
+        digest: [0; 32],
+    };
+    let hello = |node: &str, tables| Frame::Hello {
+        version: 1,
+        node: node.into(),
+        incarnation: 0,
+        unix_ms: 0,
+        tables,
+    };
+    assert_eq!(
+        check(&hello(
+            "a",
+            (0..=MAX_TABLES).map(|i| offer(&format!("t{i}"))).collect()
+        )),
+        Err(WireError::TooManyTables)
+    );
+    assert_eq!(
+        check(&hello("a", vec![offer("")])),
+        Err(WireError::BadTableName)
+    );
+    assert_eq!(
+        check(&hello("a", vec![offer(&"t".repeat(65))])),
+        Err(WireError::BadTableName)
+    );
+    assert_eq!(check(&hello("A", vec![])), Err(WireError::BadNodeName));
+}
+
+#[test]
+fn check_ok_implies_decode_of_encode_is_the_frame() {
+    let mut x: u64 = 0xDEAD_BEEF_CAFE_F00D;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let names = ["a", "edge-a", "Bad", "", "-x", "é", "n1", "a-b"];
+    let (mut ok, mut bad) = (0, 0);
+    for _ in 0..3000 {
+        let n = (next() % 700) as usize;
+        let updates = (0..n)
+            .map(|_| WireUpdate {
+                key: vec![next() as u8; (next() % 300) as usize],
+                origin_node: names[(next() % 8) as usize].to_string(),
+                incarnation: next(),
+                counter: next() as u8,
+                bucket: next(),
+                cur: next(),
+                prev: next(),
+            })
+            .collect::<Vec<_>>();
+        let f = if next() % 4 == 0 {
+            Frame::Hello {
+                version: next() as u8,
+                node: names[(next() % 8) as usize].to_string(),
+                incarnation: next(),
+                unix_ms: next(),
+                tables: (0..next() % 70)
+                    .map(|i| TableOffer {
+                        name: if next() % 20 == 0 {
+                            String::new()
+                        } else {
+                            format!("t{i}")
+                        },
+                        digest: [next() as u8; 32],
+                    })
+                    .collect(),
+            }
+        } else {
+            // Mostly small batches so many frames are valid.
+            let take = if next() % 3 == 0 { n } else { n.min(40) };
+            Frame::Updates {
+                table: next() as u16,
+                updates: updates.into_iter().take(take).collect(),
+            }
+        };
+        match check(&f) {
+            Ok(()) => {
+                ok += 1;
+                assert_eq!(decode(&enc(&f)).unwrap().unwrap().0, f);
+            }
+            Err(_) => bad += 1,
+        }
+    }
+    assert!(ok > 100 && bad > 100, "ok {ok} bad {bad}");
 }

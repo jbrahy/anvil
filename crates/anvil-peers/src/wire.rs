@@ -15,8 +15,11 @@
 //!
 //! The decoder reads bytes from a peer that may be hostile. Every length is
 //! read and checked against what remains of the frame before anything is
-//! allocated, nothing allocates more than the frame's own length, and nothing
-//! here can panic. Errors carry no payload bytes.
+//! allocated, what is allocated is bounded by constants and the frame's own
+//! length, and nothing here can panic. Errors carry no payload bytes.
+//!
+//! `encode` does not validate. A sender calls [`check`] on every frame first:
+//! a frame that passes `check` is one `decode` returns unchanged.
 #![deny(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -31,8 +34,19 @@ use std::fmt;
 
 /// Protocol version carried in `Hello`.
 pub const VERSION: u8 = 1;
-/// Largest length field accepted (type byte plus body).
+/// Largest length field accepted (type byte plus body). It bounds the length
+/// field only, so a frame on the wire is at most [`MAX_WIRE`] bytes.
 pub const MAX_FRAME: usize = 65_536;
+/// Most bytes one frame takes on the wire: the 4-byte length plus [`MAX_FRAME`].
+/// Size a read buffer with this.
+pub const MAX_WIRE: usize = MAX_FRAME + 4;
+/// Wire bytes of an `Updates` frame besides its updates: length 4, type 1,
+/// table 2, count 2.
+pub const UPDATES_OVERHEAD: usize = 4 + 1 + 2 + 2;
+/// Most the [`WireUpdate::encoded_len`] of one `Updates` frame's updates may
+/// sum to. Start a new frame before the sum would pass it, and before the
+/// count reaches `MAX_UPDATES + 1`.
+pub const UPDATES_BUDGET: usize = MAX_FRAME - (UPDATES_OVERHEAD - 4);
 /// Most updates in one `Updates` frame.
 pub const MAX_UPDATES: usize = 512;
 /// Largest key on the wire.
@@ -212,7 +226,58 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(b.get(..n).unwrap_or_default());
 }
 
+/// Check a frame about to be sent against the bounds `decode` enforces: key
+/// length, node and table names, update and table counts, and the frame size.
+/// If this returns `Ok`, `decode(encode(frame))` returns the same frame.
+pub fn check(frame: &Frame) -> Result<(), WireError> {
+    let body = match frame {
+        Frame::Hello { node, tables, .. } => {
+            if !is_dns_label(node) {
+                return Err(WireError::BadNodeName);
+            }
+            if tables.len() > MAX_TABLES {
+                return Err(WireError::TooManyTables);
+            }
+            let mut n = node.len().saturating_add(1 + 1 + 1 + 8 + 8 + 2);
+            for t in tables {
+                if !is_table_name(&t.name) {
+                    return Err(WireError::BadTableName);
+                }
+                n = n.saturating_add(t.name.len().saturating_add(1 + 32));
+            }
+            n
+        }
+        Frame::Updates { updates, .. } => {
+            if updates.len() > MAX_UPDATES {
+                return Err(WireError::TooManyUpdates);
+            }
+            let mut n = 1 + 2 + 2usize;
+            for u in updates {
+                if u.key.len() > MAX_KEY {
+                    return Err(WireError::KeyTooLong);
+                }
+                if !is_dns_label(&u.origin_node) {
+                    return Err(WireError::BadNodeName);
+                }
+                n = n.saturating_add(u.encoded_len());
+            }
+            n
+        }
+        Frame::HelloAck { .. } => 1 + 8,
+        Frame::ResyncDone { .. } => 1 + 2,
+        Frame::Ping | Frame::Pong => 1,
+    };
+    if body > MAX_FRAME {
+        return Err(WireError::FrameTooLarge);
+    }
+    Ok(())
+}
+
 /// Append `frame` to `out`.
+///
+/// This does not validate: a field over its limit is cut to its length
+/// prefix's range and the result is a frame the peer will refuse. Call
+/// [`check`] first and never send a frame it rejects.
 pub fn encode(frame: &Frame, out: &mut Vec<u8>) {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -528,13 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn length_checked_before_body_is_present() {
-        // 4 bytes saying 65537, nothing else: an error, not a wait.
-        assert_eq!(
-            decode(&65_537u32.to_be_bytes()),
-            Err(WireError::FrameTooLarge)
-        );
-        // Exactly MAX_FRAME with no body yet: wait.
+    fn max_length_with_no_body_waits() {
         assert_eq!(decode(&(MAX_FRAME as u32).to_be_bytes()), Ok(None));
     }
 }

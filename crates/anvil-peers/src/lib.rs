@@ -5,6 +5,7 @@
 pub mod wire;
 
 pub use wire::{
-    Frame, MAX_FRAME, MAX_KEY, MAX_TABLES, MAX_UPDATES, TableOffer, VERSION, WireError, WireUpdate,
-    counter_from_wire, counter_to_wire, decode, encode, table_digest,
+    Frame, MAX_FRAME, MAX_KEY, MAX_TABLES, MAX_UPDATES, MAX_WIRE, TableOffer, UPDATES_BUDGET,
+    UPDATES_OVERHEAD, VERSION, WireError, WireUpdate, check, counter_from_wire, counter_to_wire,
+    decode, encode, table_digest,
 };
