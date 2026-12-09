@@ -43,7 +43,11 @@ pub(crate) struct State {
     candidates: VecDeque<(u64, u64)>,
     /// The last closed window's p50; sizes the next window.
     prev_p50_us: Option<u64>,
-    /// Cut windows in a row.
+    /// Closed windows in a row that were cuts or, loaded, had a p50 above
+    /// tolerance (spec, "Probe": 10 cut windows in a row). At a small limit
+    /// the `sqrt(limit)` growth can offset a cut, so latency above tolerance
+    /// counts too: either way latency did not come back, and the baseline
+    /// may be stale.
     cut_streak: usize,
     /// Closed windows in a row that ran with the limit at the floor.
     floor_streak: usize,
@@ -225,7 +229,8 @@ impl State {
         let g = (tuning::TOLERANCE * baseline.max(1) as f64 / p50 as f64)
             .clamp(tuning::G_MIN, tuning::G_MAX);
         let (next, cut) = self.step(limit, g);
-        self.cut_streak = if cut {
+        // g < 1 means p50 above TOLERANCE x baseline.
+        self.cut_streak = if cut || g < tuning::G_MAX {
             self.cut_streak.saturating_add(1)
         } else {
             0

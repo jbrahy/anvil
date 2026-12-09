@@ -422,3 +422,75 @@ fn a_clean_window_holds_no_higher_than_the_recent_cap() {
     assert_eq!(l.limit(), 64);
     assert_eq!(l.report().probes, 0);
 }
+
+/// A limiter held at 16 by a ceiling, with a 10 ms baseline learned from
+/// clean windows (5 in flight, under half of 16).
+fn at_16_learned_10ms(now: &mut u64) -> Arc<Limiter> {
+    let l = Arc::new(Limiter::new(Settings {
+        adaptive: true,
+        ceiling: Some(16),
+    }));
+    close_window(&l, now, 5, 10);
+    close_window(&l, now, 5, 10);
+    assert_eq!(l.report().baseline_us, Some(P50_10MS));
+    assert_eq!(l.limit(), 16);
+    l
+}
+
+/// A loaded window at limit 16 with p50 at 2 x the baseline: g = 0.75, so
+/// `new = 16 x 0.75 + sqrt(16) = 16`, not a cut, yet latency is above
+/// tolerance.
+fn above_tolerance_not_a_cut(l: &Arc<Limiter>, now: &mut u64) {
+    close_window(l, now, 16, 20);
+    assert_eq!(l.limit(), 16);
+}
+
+#[test]
+fn ten_loaded_windows_above_tolerance_at_a_small_limit_start_a_probe() {
+    let mut now = 0;
+    let l = at_16_learned_10ms(&mut now);
+    for _ in 0..10 {
+        above_tolerance_not_a_cut(&l, &mut now);
+        assert_ne!(l.report().state, "probing");
+    }
+    close_window(&l, &mut now, 16, 20);
+    let r = l.report();
+    assert_eq!(r.state, "probing");
+    assert_eq!(r.limit, 8);
+    assert_eq!(r.probes, 1);
+}
+
+#[test]
+fn a_window_within_tolerance_resets_the_streak() {
+    let mut now = 0;
+    let l = at_16_learned_10ms(&mut now);
+    for _ in 0..9 {
+        above_tolerance_not_a_cut(&l, &mut now);
+    }
+    // Loaded (16 in flight) at the baseline latency.
+    close_window(&l, &mut now, 16, 10);
+    for _ in 0..9 {
+        above_tolerance_not_a_cut(&l, &mut now);
+        assert_eq!(l.report().probes, 0);
+    }
+    close_window(&l, &mut now, 16, 20);
+    assert_eq!(l.report().probes, 0);
+    close_window(&l, &mut now, 16, 20);
+    assert_eq!(l.report().probes, 1);
+}
+
+#[test]
+fn a_clean_window_resets_the_streak() {
+    let mut now = 0;
+    let l = at_16_learned_10ms(&mut now);
+    for _ in 0..9 {
+        above_tolerance_not_a_cut(&l, &mut now);
+    }
+    close_window(&l, &mut now, 5, 10);
+    for _ in 0..10 {
+        above_tolerance_not_a_cut(&l, &mut now);
+        assert_eq!(l.report().probes, 0);
+    }
+    close_window(&l, &mut now, 16, 20);
+    assert_eq!(l.report().probes, 1);
+}
