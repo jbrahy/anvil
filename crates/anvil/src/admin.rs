@@ -455,6 +455,7 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "show-stick" => show(request, "show-stick", || show_stick(handle)),
         "show-server" => show(request, "show-server", || show_server(handle)),
         "show-capacity" => show(request, "show-capacity", || show_capacity(handle)),
+        "show-upstreams" => show(request, "show-upstreams", || show_upstreams(handle)),
         "reload" => reload(context, request).await,
         "reload-map" => reload_map(context, request).await,
         "renew-cert" => renew_cert(context, request).await,
@@ -763,6 +764,59 @@ fn show_capacity(handle: &ReloadHandle) -> AdminResponse {
         refused_memory: r.refused_memory,
         max_connections: handle.limits().max_connections,
     })
+}
+
+/// One upstream's live limit state: `LimiterReport` and the upstream's counters, with the
+/// microsecond figures in milliseconds.
+#[derive(Serialize)]
+struct UpstreamJson<'a> {
+    name: &'a str,
+    limit: usize,
+    in_flight: usize,
+    connections: usize,
+    connection_cap: usize,
+    /// The ceiling on the live limit (`max_connections`), or null when unset.
+    max_connections: Option<usize>,
+    client_share: usize,
+    baseline_ms: Option<f64>,
+    last_p50_ms: Option<f64>,
+    state: &'static str,
+    refused_overload: u64,
+    refused_client: u64,
+    refused_connections: u64,
+    overload_signals: u64,
+    probes: u64,
+}
+
+#[derive(Serialize)]
+struct UpstreamsReport<'a> {
+    upstreams: Vec<UpstreamJson<'a>>,
+}
+
+fn show_upstreams(handle: &ReloadHandle) -> AdminResponse {
+    let runtime = handle.runtime().load_full();
+    let upstreams = runtime
+        .upstreams
+        .limiter_report()
+        .map(|(name, r, c)| UpstreamJson {
+            name,
+            limit: r.limit,
+            in_flight: r.in_flight,
+            connections: c.connections,
+            connection_cap: r.connection_cap,
+            max_connections: r.ceiling,
+            client_share: r.client_share,
+            baseline_ms: r.baseline_us.map(|us| us as f64 / 1000.0),
+            last_p50_ms: r.last_p50_us.map(|us| us as f64 / 1000.0),
+            state: r.state,
+            refused_overload: r.refused_overload,
+            refused_client: c.refused_client,
+            refused_connections: c.refused_connections,
+            overload_signals: r.overload_signals,
+            probes: r.probes,
+        })
+        .collect();
+    AdminResponse::success(&UpstreamsReport { upstreams })
 }
 
 /// One stick table: its configured name and numbers. No field can hold a key.

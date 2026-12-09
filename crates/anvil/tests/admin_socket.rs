@@ -1273,6 +1273,7 @@ fn show_commands_not_logged() {
         "show-maps",
         "show-stick",
         "show-server",
+        "show-upstreams",
     ] {
         ok(&rig.socket, cmd);
     }
@@ -1495,4 +1496,120 @@ fn show_capacity_reports_a_set_ceiling() {
     let (_anvil, _) = rig.start();
     let r = ok(&rig.socket, "show-capacity");
     assert_eq!(r["max_connections"], 321);
+}
+
+/// A backend that answers every request with a 200, except `/hold`, which it keeps until
+/// `release` is set. One thread per connection; it exits with the test process.
+fn holding_backend(release: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    let listener = ports::locked(|| std::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let mut conn = conn;
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if seen.starts_with(b"GET /hold ") {
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    addr
+}
+
+/// `show-upstreams` answers one entry per upstream, with every key, the ceiling as a number
+/// or null, a known state, and the per-client refusal counted.
+#[test]
+fn show_upstreams_reports_each_limiter() {
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = holding_backend(release.clone());
+    let rest = format!(
+        "[upstreams.fixed]\nservers = [\"{backend}\"]\nadaptive_limit = false\n\
+         max_requests_per_client = 1\n\n\
+         [upstreams.capped]\nservers = [\"{backend}\"]\nmax_connections = 50\n\n\
+         [sites.fixed]\nupstream = \"fixed\"\n\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"fixed\"\n"
+    );
+    let rig = Rig::new("", &rest);
+    let (_anvil, addr) = rig.start();
+    let entries = |r: &Value| -> Value { r["upstreams"].clone() };
+    let find = |r: &Value, name: &str| -> Value {
+        entries(r)
+            .as_array()
+            .expect("upstreams is a list")
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("no upstream {name}: {r}"))
+            .clone()
+    };
+    let r = ok(&rig.socket, "show-upstreams");
+    assert_eq!(entries(&r).as_array().map(Vec::len), Some(2), "{r}");
+    for name in ["fixed", "capped"] {
+        let e = find(&r, name);
+        for key in [
+            "limit",
+            "in_flight",
+            "connections",
+            "connection_cap",
+            "max_connections",
+            "client_share",
+            "baseline_ms",
+            "last_p50_ms",
+            "state",
+            "refused_overload",
+            "refused_client",
+            "refused_connections",
+            "overload_signals",
+            "probes",
+        ] {
+            assert!(e.get(key).is_some(), "{name} has no {key}: {e}");
+        }
+        let state = e["state"].as_str().expect("state is a string");
+        assert!(
+            ["warmup", "slow_start", "steady", "probing"].contains(&state),
+            "unknown state {state}"
+        );
+    }
+    assert!(find(&r, "fixed")["max_connections"].is_null());
+    assert_eq!(find(&r, "capped")["max_connections"], 50);
+    assert_eq!(find(&r, "fixed")["refused_client"], 0);
+    // One request held, a second from the same client is refused by the share of 1.
+    let mut held = TcpStream::connect(&addr).unwrap();
+    held.write_all(b"GET /hold HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while find(&ok(&rig.socket, "show-upstreams"), "fixed")["in_flight"] != 1 {
+        assert!(Instant::now() < deadline, "the held request never counted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut second = TcpStream::connect(&addr).unwrap();
+    second.set_read_timeout(Some(WAIT)).unwrap();
+    second
+        .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    let mut head = [0u8; 12];
+    second.read_exact(&mut head).unwrap();
+    assert_ne!(&head, b"HTTP/1.1 200", "the second request was not refused");
+    let r = ok(&rig.socket, "show-upstreams");
+    assert_eq!(find(&r, "fixed")["refused_client"], 1, "{r}");
+    assert_eq!(find(&r, "capped")["refused_client"], 0, "{r}");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The command takes no fields.
+    let r = ask(&rig.socket, json!({ "cmd": "show-upstreams", "x": "y" }));
+    assert_refused(&r);
+    assert_eq!(r["error"], "show-upstreams takes no fields");
 }
