@@ -1136,17 +1136,21 @@ What a refusal looks like:
 What the limit learns from:
 
 - **Samples.** A sample is the time from the request being ready on an upstream connection to
-  its response head. A request with a body is timed from the last frame of the body, so a
-  client's upload time is not counted. Dial time must not be in a sample: a request that
-  dialed a new connection gives none, and neither does any request in flight to that
-  upstream while a connection to it is being dialed. Under load almost every request reuses a
-  pooled connection, but while the pool grows (a cold start, or a burst) few samples come.
-- **Overload signals.** An answer with status 503 or 429 from the upstream, or anvil's own
-  `upstream_timeout`. A timeout while the client is still sending its request body is not a
-  signal: that time is the client's.
-- **Neither.** Any other 5xx, `upstream_connect`, `upstream_abort`, `no_server`, a client that
-  goes away, and a 101 say nothing about queueing. Connect failures are left to health
-  checking, so an outage does not cut the limit.
+  its response head, measured in microseconds, so an upstream that answers in well under a
+  millisecond is measured too. A request with a body is timed from the last frame of the body,
+  so a client's upload time is not counted; an answer that arrives while the client is still
+  sending its body gives no sample. Dial time must not be in a sample: when a connection to
+  the upstream is being dialed, every request in flight to it at the start or the end of that
+  dial gives no sample. Under load almost every request reuses a pooled connection, but while
+  the pool grows (a cold start, or a burst) few samples come.
+- **Overload signals.** An answer with status 503 from the upstream, or anvil's own
+  `upstream_timeout`. A dial does not cancel a signal. A timeout while the client is still
+  sending its request body is not a signal: that time is the client's.
+- **Neither.** A 429 from the upstream (it is about one client, so one client's 429s must not
+  lower the limit for everyone; an upstream that sheds load with 429 is limited by its latency
+  alone), any other 5xx, `upstream_connect`, `upstream_abort`, `no_server`, a client that goes
+  away, and a 101 say nothing about queueing. Connect failures are left to health checking, so
+  an outage does not cut the limit.
 
 The rule:
 
@@ -1154,24 +1158,30 @@ The rule:
   is at least `max(100 ms, 2 x the previous window's p50)` old (at most 10 s) and holds 50
   samples or one overload signal. A window that reaches `max(1 s, 2 x that minimum age)`
   without them is dropped; if requests were refused for the limit during it, the limit grows
-  (demand was above the limit and nothing showed queueing), otherwise nothing changes. The
-  first window after a start only sizes the next.
+  by `sqrt(limit)` (demand was above the limit and nothing showed queueing), otherwise nothing
+  changes. A dropped window never doubles the limit, even in slow start. The first window
+  after a start only sizes the next.
 - **Clean window** (its peak in flight stayed under half the limit) with samples: its p50
   becomes a baseline candidate and the limit holds, even if the window also saw an overload
   signal.
-- **Baseline:** the median of the candidates from the last 30 s. With none at all (a start),
-  the first loaded window's p50 stands in, and ages out like the others.
+- **Baseline:** the median of the candidates from the last 30 s. With none at all (a start, or
+  after a probe that ran out of time), the first loaded window's p50 stands in, and ages out
+  like the others.
 - **Overload signal** in any other window (one that was not clean, or that closed on a signal
   before it had samples): the limit times 0.9.
 - **Loaded window** otherwise: `g = clamp(1.5 x baseline / p50, 0.5, 1.0)` and
   `new = limit x g + sqrt(limit)`. Below the limit, it is a cut, smoothed to
   `0.8 x limit + 0.2 x new` (at most 10% a window). Otherwise the limit becomes `new`, and
-  until the first cut since the start at least twice the limit (slow start).
+  until the first cut since the start at least twice the limit (slow start). Slow start
+  doubles only on a closed window; a dropped window neither doubles the limit nor ends slow
+  start.
 - **Bounds:** at least 8 and at most `max(64, 2 x the peak in flight of the last 60 s)`, so idle
   time cannot inflate it; at most `max_connections` when that is set.
 - **Probe.** When the baseline may be stale, the limit is halved (at least 8) until a window
   stays at or under it. That window's p50 replaces every candidate and the old limit returns.
-  At `max(2 s, 4 x the last p50)` the probe ends without learning. A probe starts after 10
+  At `max(2 s, 4 x the last p50)` the probe ends without learning, and the next loaded
+  window's p50 becomes a provisional candidate, so such a probe repeats at most once per 30 s.
+  A probe starts after 10
   windows in a row that were cuts or ran above 1.5 x the baseline (the latter stop counting
   once a probe has re-measured a baseline within 1.5 x the one it replaced, until the next
   clean window), after 5 windows at the floor, or when a loaded window finds every candidate
@@ -1179,7 +1189,9 @@ The rule:
 - **Start:** 64, with slow start. A start in front of an upstream that needs many more
   requests in flight refuses some requests in its first seconds while it grows: the pool is
   still dialing then, so few samples come, and the limit grows from windows dropped with
-  refusals.
+  refusals. A cold start into an overloaded upstream can overshoot briefly before the first
+  cut: in the simulation (a 200 ms upstream with 50 workers at 150% load) the limit rose from
+  64 to about 140 before it was cut back to about 70 to 90.
 
 These numbers (1.5 x, 50 samples, 30 s, 10 windows, the floor of 8, the start of 64) are
 starting points from a simulation of an upstream as a simple queue, not from production. A
@@ -1204,7 +1216,8 @@ Reading `show-upstreams` (`anvil admin show-upstreams`), one entry per upstream:
 - `connections`, `connection_cap` (in effect), `max_connections` (as set, or null),
   `client_share` (in effect: the set value, or the default from the limit).
 - `baseline_ms`: the normal latency the limit compares against; `last_p50_ms`: the median of
-  the last closed window. Null until learned.
+  the last closed window. Both are in milliseconds with a fraction (0.4 for 400 microseconds).
+  Null until learned.
 - `state`: `warmup` (no window closed yet; also stays so with `adaptive_limit = false`),
   `slow_start`, `steady` or `probing`.
 - `refused_overload` (503 `upstream_overload`), `refused_client` (503
@@ -2729,7 +2742,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
 | `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_overload` (the upstream's [live limit](#adaptive-upstream-limit) is reached, status 503), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_client_limit` (the client is over the upstream's [`max_requests_per_client`](#max_requests_per_client) share, status 503), `upstream_overload` (the upstream's [live limit](#adaptive-upstream-limit) is reached, status 503), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
@@ -2799,6 +2812,8 @@ Changes an operator can notice after an upgrade, newest first.
   - **Slow uploads.** A request whose body is still arriving when the upstream `timeout` fires is
     a 504 `upstream_timeout` as before, but it is not an overload signal and does not cut the
     limit.
+  - **Upstream 429s.** A 429 from an upstream is not an overload signal and does not lower the
+    limit; an upstream that sheds load with 429 instead of 503 is limited by its latency alone.
   - **The numbers are starting points.** The thresholds come from a simulation, not from
     production; see [Adaptive upstream limit](#adaptive-upstream-limit).
 

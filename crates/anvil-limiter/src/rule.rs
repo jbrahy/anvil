@@ -268,10 +268,11 @@ impl State {
     }
 
     /// End a probe that reached its deadline, without learning. Returns the
-    /// limit to restore. The candidates count as never had, so the next
-    /// loaded window's p50 is a provisional one that ages out like the
-    /// others: a probe that cannot drain in time repeats at most once per
-    /// 30 s, not at every loaded window.
+    /// limit to restore. It clears `aged_out` (the candidates stay as they
+    /// are), so once they have aged out the next loaded window's p50 is a
+    /// provisional candidate that ages out like the others: a probe that
+    /// cannot drain in time repeats at most once per 30 s, not at every
+    /// loaded window.
     pub fn end_probe_if_due(&mut self, now_ms: u64) -> Option<usize> {
         let due = self.probe.as_ref()?.deadline_ms <= now_ms;
         due.then(|| {
