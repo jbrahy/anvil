@@ -294,3 +294,34 @@ fn adaptive_limit_parses_as_a_bool_and_rejects_a_string() {
     assert_eq!(cfg.upstreams["up"].adaptive_limit, Some(false));
     assert!(anvil_config::parse_str(&src("\"no\""), Path::new("t.toml")).is_err());
 }
+
+#[test]
+fn server_table_takes_backup() {
+    use anvil_config::schema::Upstream;
+    let u: Upstream =
+        toml::from_str(r#"servers = ["192.0.2.1:80", { addr = "192.0.2.2:80", backup = true }]"#)
+            .unwrap();
+    assert!(!u.servers[0].backup);
+    assert!(u.servers[1].backup);
+    assert!(!u.all_backups());
+}
+
+#[test]
+fn all_backups_parses() {
+    use anvil_config::schema::Upstream;
+    let u: Upstream = toml::from_str(
+        r#"servers = ["192.0.2.1:80", { addr = "192.0.2.2:80", backup = true }]
+all_backups = true"#,
+    )
+    .unwrap();
+    assert!(u.all_backups());
+}
+
+#[test]
+fn backup_must_be_a_boolean() {
+    use anvil_config::schema::Upstream;
+    assert!(
+        toml::from_str::<Upstream>(r#"servers = [{ addr = "192.0.2.2:80", backup = "yes" }]"#)
+            .is_err()
+    );
+}

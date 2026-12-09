@@ -154,6 +154,7 @@ fn named(addr: &str, ttl: Std) -> ServerSpec {
     ServerSpec {
         addr: ServerAddr::new(addr.to_string()),
         dns_ttl: Some(ttl),
+        backup: false,
     }
 }
 
@@ -167,6 +168,7 @@ fn upstream(servers: Vec<ServerSpec>) -> Upstream {
         max_connections: None,
         max_requests_per_client: None,
         adaptive_limit: None,
+        all_backups: None,
     }
 }
 

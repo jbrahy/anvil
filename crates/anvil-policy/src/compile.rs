@@ -911,6 +911,18 @@ impl Compiler<'_> {
             if u.servers.len() > 1000 {
                 self.err(&owner, "an upstream has at most 1000 servers".to_string());
             }
+            if !u.servers.is_empty() && u.servers.iter().all(|s| s.backup) {
+                self.err(
+                    &owner,
+                    "an upstream needs at least one server that is not a backup".to_string(),
+                );
+            }
+            if u.all_backups() && !u.servers.iter().any(|s| s.backup) {
+                self.err(
+                    &owner,
+                    "all_backups is set but no server is a backup".to_string(),
+                );
+            }
             for s in u.servers.iter().map(|s| s.addr.as_str()) {
                 if !valid_server(s) {
                     self.err(

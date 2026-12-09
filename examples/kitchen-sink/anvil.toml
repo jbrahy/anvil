@@ -180,7 +180,10 @@ expire = "2m"
 
 # A literal-IP server with a health check and every connection setting.
 [upstreams.app]
-servers = ["127.0.0.1:18201"]
+# A backup server takes requests only when no primary can; all_backups = true lets backups
+# share the load with the primaries from the start.
+servers = ["127.0.0.1:18201", { addr = "127.0.0.1:18205", backup = true }]
+all_backups = true
 connect_timeout = "1s"
 timeout = "10s"
 max_connections = 64

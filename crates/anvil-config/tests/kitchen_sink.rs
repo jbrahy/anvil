@@ -51,6 +51,7 @@ const EXPECTED: &str = "
     stick.ipv6_prefix
     upstream.servers upstream.health upstream.connect_timeout upstream.timeout upstream.tls
     upstream.max_connections upstream.max_requests_per_client upstream.adaptive_limit=false server.literal server.hostname server.dns_ttl
+    server.backup upstream.all_backups
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
     health.kind=http health.kind=tcp health.path health.interval health.timeout health.method
     health.host health.headers health.expect_status health.rise health.fall
@@ -457,15 +458,22 @@ impl Walk {
             max_connections,
             max_requests_per_client,
             adaptive_limit,
+            all_backups,
         } = u;
         self.see("upstream.servers", !servers.is_empty());
-        for ServerSpec { addr, dns_ttl } in servers {
+        for ServerSpec {
+            addr,
+            dns_ttl,
+            backup,
+        } in servers
+        {
             let label = match addr {
                 ServerAddr::Literal(_) => "server.literal",
                 ServerAddr::Hostname(_) => "server.hostname",
             };
             self.see(label, true);
             self.see("server.dns_ttl", dns_ttl.is_some());
+            self.see("server.backup", *backup);
         }
         self.see("upstream.health", health.is_some());
         self.see("upstream.connect_timeout", connect_timeout.is_some());
@@ -480,6 +488,7 @@ impl Walk {
             "upstream.adaptive_limit=false",
             *adaptive_limit == Some(false),
         );
+        self.see("upstream.all_backups", *all_backups == Some(true));
         if let Some(HealthCheck {
             kind,
             path,
