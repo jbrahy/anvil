@@ -194,6 +194,21 @@ fn shared(t: &Arc<Table>, digest: u8) -> SharedTable {
     }
 }
 
+/// A shared table whose digest is `table_digest` of its real definition.
+fn defined(t: &Arc<Table>, window: u64) -> SharedTable {
+    let spec = anvil_policy::StickSpec {
+        table: spec(1_000, window),
+        key: anvil_policy::KeyKind::SrcIp,
+        ipv6_prefix: 64,
+        shared: true,
+    };
+    SharedTable {
+        table: t.clone(),
+        digest: anvil_peers::table_digest(&spec),
+        shortest_window_ms: window,
+    }
+}
+
 fn one_table(t: &Arc<Table>) -> BTreeMap<String, SharedTable> {
     BTreeMap::from([("t".to_string(), shared(t, 1))])
 }
@@ -329,12 +344,8 @@ async fn raw_tls(
     addr: SocketAddr,
     server: &str,
     cfg: Arc<rustls::ClientConfig>,
-    small_recv_buffer: bool,
 ) -> io::Result<TlsStream<TcpStream>> {
     let sock = tokio::net::TcpSocket::new_v4()?;
-    if small_recv_buffer {
-        sock.set_recv_buffer_size(4096)?;
-    }
     let name = rustls::pki_types::ServerName::try_from(server.to_string()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async move {
         let tcp = sock.connect(addr).await?;
@@ -387,37 +398,59 @@ impl Raw {
     }
 }
 
-/// Dials `addr` as `claim` with certificate `cert`, reads the mesh's Hello,
-/// answers with the same table offers and a HelloAck, and reads its HelloAck.
-async fn raw_peer(
+/// Dials `addr` as `claim` with certificate `cert` and sends its Hello with
+/// `incarnation` and `offers`. The mesh (the accepting side) answers only if
+/// it accepts the claim.
+async fn raw_claim(
     addr: SocketAddr,
     server: &str,
     pki: &Pki,
     cert: &NodeCert,
     claim: &str,
-    small_recv_buffer: bool,
+    incarnation: u64,
+    offers: Vec<TableOffer>,
 ) -> Raw {
     let cfg = client_config(pki, Some(cert), &[&rustls::version::TLS13]);
-    let s = raw_tls(addr, server, cfg, small_recv_buffer).await.unwrap();
+    let s = raw_tls(addr, server, cfg).await.unwrap();
     let mut raw = Raw { s, buf: Vec::new() };
-    let hello = tokio::time::timeout(Duration::from_secs(10), raw.next()).await;
-    let Ok(Some(Frame::Hello { tables, .. })) = hello else {
-        panic!("expected the mesh's Hello");
-    };
     raw.send(&Frame::Hello {
         version: VERSION,
         node: claim.to_string(),
-        incarnation: 7,
+        incarnation,
         unix_ms: T0,
-        tables: tables
-            .iter()
-            .map(|t| TableOffer {
-                name: t.name.clone(),
-                digest: t.digest,
-            })
-            .collect(),
+        tables: offers,
     })
     .await;
+    raw
+}
+
+fn offer(name: &str, digest: u8) -> TableOffer {
+    TableOffer {
+        name: name.to_string(),
+        digest: [digest; 32],
+    }
+}
+
+/// `raw_claim` with incarnation 7 and the tables' usual offer, then the
+/// mesh's Hello and the HelloAck exchange.
+async fn raw_peer(addr: SocketAddr, server: &str, pki: &Pki, cert: &NodeCert, claim: &str) -> Raw {
+    raw_peer_as(addr, server, pki, cert, claim, 7, vec![offer("t", 1)]).await
+}
+
+async fn raw_peer_as(
+    addr: SocketAddr,
+    server: &str,
+    pki: &Pki,
+    cert: &NodeCert,
+    claim: &str,
+    incarnation: u64,
+    offers: Vec<TableOffer>,
+) -> Raw {
+    let mut raw = raw_claim(addr, server, pki, cert, claim, incarnation, offers).await;
+    let hello = tokio::time::timeout(Duration::from_secs(10), raw.next()).await;
+    let Ok(Some(Frame::Hello { .. })) = hello else {
+        panic!("expected the mesh's Hello");
+    };
     raw.send(&Frame::HelloAck { unix_ms: T0 }).await;
     raw
 }
@@ -666,13 +699,19 @@ async fn san_must_match_the_claimed_name() {
     );
     let (d, t, addr) = acceptor(&pki).await;
     for _ in 0..3 {
-        let mut raw = raw_peer(addr, "edge-d", &pki, &c, "edge-b", false).await;
+        let mut raw = raw_claim(addr, "edge-d", &pki, &c, "edge-b", 7, vec![offer("t", 1)]).await;
         raw.send(&Frame::Updates {
             table: 0,
             updates: vec![wire_update("k", "edge-b", 9)],
         })
         .await;
-        assert!(raw.closed_within(10).await, "the mesh must close the link");
+        // The mesh says nothing (no Hello: not its tables, not its
+        // incarnation) and closes.
+        let first = tokio::time::timeout(Duration::from_secs(10), raw.next()).await;
+        assert!(
+            matches!(first, Ok(None)),
+            "the mesh must close without a frame"
+        );
     }
     assert_eq!(
         logs.count(&["node=edge-d", "peer refused"]),
@@ -694,7 +733,7 @@ async fn tls12_is_refused() {
     let (d, t, addr) = acceptor(&pki).await;
     for _ in 0..3 {
         let cfg = client_config(&pki, Some(&c), &[&rustls::version::TLS12]);
-        assert!(raw_tls(addr, "edge-d", cfg, false).await.is_err());
+        assert!(raw_tls(addr, "edge-d", cfg).await.is_err());
     }
     eventually(10, "a refusal line", || {
         logs.count(&["node=edge-d", "peer refused"]) >= 1
@@ -721,7 +760,7 @@ async fn no_client_certificate_is_refused() {
         let cfg = client_config(&pki, None, &[&rustls::version::TLS13]);
         // With TLS 1.3 the client's handshake can finish before the server
         // refuses; the refusal shows on the next read.
-        if let Ok(s) = raw_tls(addr, "edge-d", cfg, false).await {
+        if let Ok(s) = raw_tls(addr, "edge-d", cfg).await {
             let mut raw = Raw { s, buf: Vec::new() };
             assert!(raw.closed_within(10).await);
         }
@@ -746,19 +785,25 @@ async fn no_client_certificate_is_refused() {
 async fn third_node_origin_is_ignored() {
     let pki = Pki::new();
     let (d, t, addr) = acceptor(&pki).await;
-    let mut raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b", false).await;
+    let mut raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b").await;
     eventually(10, "d up with b", || is_up(&d, "edge-b")).await;
     raw.send(&Frame::Updates {
         table: 0,
         updates: vec![
             wire_update("third", "edge-c", 5),
+            // Newer than the process on this link (incarnation 7).
+            WireUpdate {
+                incarnation: 8,
+                ..wire_update("later", "edge-b", 4)
+            },
             wire_update("own", "edge-b", 7),
         ],
     })
     .await;
     eventually(10, "b's own update applied", || read(&t, "own") == 7).await;
     assert_eq!(read(&t, "third"), 0);
-    assert_eq!(peer(&d, "edge-b").updates_ignored, 1);
+    assert_eq!(read(&t, "later"), 0);
+    assert_eq!(peer(&d, "edge-b").updates_ignored, 2);
     assert!(
         is_up(&d, "edge-b"),
         "an ignored update does not drop the link"
@@ -771,16 +816,20 @@ async fn mismatched_table_is_not_exchanged() {
     let pki = Pki::new();
     let (la, lb) = (bind().await, bind().await);
     let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
-    let (a1, a2, b1, b2) = (table(1), table(1), table(2), table(2));
+    // t1 is the same on both; t2 has a 60 s window on a and 120 s on b, and
+    // the digests come from the real definitions.
+    let (a1, a2, b1) = (table(1), table(1), table(2));
+    let b2 = table_with(fixed(), 2, 1_000, 2 * WINDOW);
     let ta = BTreeMap::from([
-        ("t1".to_string(), shared(&a1, 1)),
-        ("t2".to_string(), shared(&a2, 2)),
+        ("t1".to_string(), defined(&a1, WINDOW)),
+        ("t2".to_string(), defined(&a2, WINDOW)),
     ]);
-    // Same name, a different definition (window) on b.
     let tb = BTreeMap::from([
-        ("t1".to_string(), shared(&b1, 1)),
-        ("t2".to_string(), shared(&b2, 3)),
+        ("t1".to_string(), defined(&b1, WINDOW)),
+        ("t2".to_string(), defined(&b2, 2 * WINDOW)),
     ]);
+    assert_ne!(ta["t2"].digest, tb["t2"].digest);
+    assert_eq!(ta["t1"].digest, tb["t1"].digest);
     let a = Mesh::start(
         la,
         config(
@@ -874,6 +923,13 @@ async fn restart_gets_its_counts_back() {
     b.shutdown().await;
 }
 
+/// What a raw peer has read from the mesh.
+#[derive(Default)]
+struct Seen {
+    keys: std::collections::HashSet<Vec<u8>>,
+    resync_done: usize,
+}
+
 #[tokio::test]
 async fn queue_overflow_resyncs() {
     const KEYS: usize = 100_000;
@@ -895,10 +951,38 @@ async fn queue_overflow_resyncs() {
             fixed(),
         ),
     );
-    // A peer that completes the hello, keeps pinging, and never reads.
-    let raw = raw_peer(ab, "edge-b", &pki, &pki.node("edge-a"), "edge-a", true).await;
-    eventually(10, "b up with the stalled peer", || is_up(&b, "edge-a")).await;
-    let (_rd, mut wr) = tokio::io::split(raw.s);
+    // A peer that reads every frame and keeps pinging. B's writer sends at
+    // most 100 frames a second (about 51,200 updates), so 100,000 changes
+    // taken by the pump within a few batches overflow its queue.
+    let raw = raw_peer(ab, "edge-b", &pki, &pki.node("edge-a"), "edge-a").await;
+    eventually(10, "b up with the peer", || is_up(&b, "edge-a")).await;
+    let Raw { s, buf } = raw;
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let reader = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = buf;
+            let mut chunk = vec![0; MAX_WIRE];
+            loop {
+                while let Ok(Some((f, used))) = decode(&buf) {
+                    buf.drain(..used);
+                    let mut seen = seen.lock().unwrap();
+                    match f {
+                        Frame::Updates { updates, .. } => {
+                            seen.keys.extend(updates.into_iter().map(|u| u.key));
+                        }
+                        Frame::ResyncDone { .. } => seen.resync_done += 1,
+                        _ => {}
+                    }
+                }
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+    };
     let pinger = tokio::spawn(async move {
         let mut ping = Vec::new();
         encode(&Frame::Ping, &mut ping);
@@ -909,7 +993,13 @@ async fn queue_overflow_resyncs() {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     });
-    let resyncs_before = peer(&b, "edge-a").resyncs;
+    eventually(10, "the first resync is done", || {
+        seen.lock().unwrap().resync_done == 1
+    })
+    .await;
+    let before = peer(&b, "edge-a");
+    assert_eq!(before.resyncs, 1);
+
     let mut most = 0;
     for i in 0..KEYS {
         tb.track(&key(&format!("key-{i}")));
@@ -923,14 +1013,70 @@ async fn queue_overflow_resyncs() {
         logs.count(&["node=edge-b", "queue overflow"]) >= 1
     })
     .await;
+
+    // On the same link, the overflow is caught up by a full resync.
+    eventually(60, "the peer has every key and a second ResyncDone", || {
+        most = most.max(peer(&b, "edge-a").queue);
+        let s = seen.lock().unwrap();
+        s.keys.len() == KEYS && s.resync_done >= 2
+    })
+    .await;
     assert!(most <= QUEUE, "queue reached {most}");
     assert!(most > 1_000, "the queue never filled ({most})");
-
-    // The stalled peer goes away; the real edge-a comes up.
+    let after = peer(&b, "edge-a");
+    assert!(after.resyncs > before.resyncs, "{after:?}");
+    assert_eq!(
+        after.disconnects, before.disconnects,
+        "the same link throughout"
+    );
+    assert_eq!(after.state, LinkState::Up);
+    reader.abort();
     pinger.abort();
-    let ta = table_with(fixed(), 1, 120_000, WINDOW);
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn strangers_cannot_block_a_node() {
+    let pki = Pki::new();
+    // B listens on both families. Node a is configured at ::1; strangers
+    // come from 127.0.0.1, so they are not a configured node's address.
+    let lb = TcpListener::bind("[::]:0").await.unwrap();
+    let port = lb.local_addr().unwrap().port();
+    let la = TcpListener::bind("[::1]:0").await.unwrap();
+    let aa = la.local_addr().unwrap();
+    let ab: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+    let tb = table(2);
+    let b = Mesh::start(
+        lb,
+        config(
+            "edge-b",
+            2,
+            pki.tls("edge-b"),
+            nodes(&[("edge-a", aa)]),
+            one_table(&tb),
+            fixed(),
+        ),
+    );
+    // Strangers keep idle connections open, more than any shared pool.
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    }
+    // ... and keep opening more, never closing one (a closed one would free
+    // its slot at once).
+    let flood = tokio::spawn(async move {
+        while idle.len() < 200 {
+            if let Ok(c) = TcpStream::connect(("127.0.0.1", port)).await {
+                idle.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::future::pending::<()>().await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ta = table(1);
     let a = Mesh::start(
-        bind().await,
+        la,
         config(
             "edge-a",
             1,
@@ -940,19 +1086,34 @@ async fn queue_overflow_resyncs() {
             fixed(),
         ),
     );
-    eventually(60, "a converges on every key", || {
-        if let Some(p) = b.status().into_iter().find(|p| p.node == "edge-a") {
-            assert!(p.queue <= QUEUE, "queue reached {}", p.queue);
-        }
-        ta.len() == KEYS
+    // Well inside the 5 s the strangers' handshakes may hold their slots.
+    eventually(4, "a's link is up despite the strangers", || {
+        is_up(&a, "edge-b") && is_up(&b, "edge-a")
     })
     .await;
-    for i in (0..KEYS).step_by(997) {
-        assert_eq!(read(&ta, &format!("key-{i}")), 1);
-    }
-    assert!(peer(&b, "edge-a").resyncs > resyncs_before);
+    track(&ta, "k", 2);
+    eventually(10, "b reads a", || read(&tb, "k") == 2).await;
+    flood.abort();
     a.shutdown().await;
     b.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_links_report_the_newest_process() {
+    let pki = Pki::new();
+    let (d, _t, addr) = acceptor(&pki).await;
+    let c = pki.node("edge-b");
+    // The newer process (8) agrees on t; the older (7), connecting second,
+    // offers a different definition.
+    let _new = raw_peer_as(addr, "edge-d", &pki, &c, "edge-b", 8, vec![offer("t", 1)]).await;
+    eventually(10, "first link up", || is_up(&d, "edge-b")).await;
+    let _old = raw_peer_as(addr, "edge-d", &pki, &c, "edge-b", 7, vec![offer("t", 9)]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = peer(&d, "edge-b");
+    assert_eq!(s.state, LinkState::Up);
+    assert_eq!((s.tables_agreed, s.tables_refused), (1, 0), "{s:?}");
+    assert_eq!(s.disconnects, 0, "two processes of one node keep two links");
+    d.shutdown().await;
 }
 
 #[tokio::test]
@@ -960,7 +1121,7 @@ async fn flood_is_disconnected() {
     let logs = Logs::capture();
     let pki = Pki::new();
     let (d, _t, addr) = acceptor(&pki).await;
-    let mut raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b", false).await;
+    let mut raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b").await;
     eventually(10, "up", || is_up(&d, "edge-b")).await;
     let before = peer(&d, "edge-b").disconnects;
     let mut burst = Vec::new();
@@ -1124,7 +1285,7 @@ async fn reconfigure_removes_a_node_and_keeps_the_other_link() {
 async fn silence_for_five_seconds_marks_the_link_down() {
     let pki = Pki::new();
     let (d, _t, addr) = acceptor(&pki).await;
-    let raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b", false).await;
+    let raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b").await;
     eventually(10, "up", || is_up(&d, "edge-b")).await;
     // From here the raw peer says nothing (and is kept open).
     tokio::time::pause();

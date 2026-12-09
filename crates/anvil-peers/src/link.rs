@@ -217,8 +217,11 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Result<(), Lin
     }
 }
 
-/// Both sides send `Hello` at once, answer the other's with `HelloAck`, and
-/// take the clock offset from the `HelloAck` they get back.
+/// The dialer sends `Hello` first. The acceptor reads and checks it before
+/// sending anything, so a certificate for an unconfigured node learns
+/// nothing (not the tables, not the incarnation). Each side answers the
+/// other's `Hello` with `HelloAck` and takes the clock offset from the
+/// `HelloAck` it gets back, timed from its own `Hello`.
 async fn hello(
     inner: &Arc<Inner>,
     mut s: TlsStream<TcpStream>,
@@ -232,27 +235,26 @@ async fn hello(
             .unwrap_or_default()
     };
     let tables = inner.tables();
-    let offers: Vec<TableOffer> = tables
-        .list
-        .iter()
-        .take(MAX_TABLES)
-        .map(|(name, t)| TableOffer {
-            name: name.to_string(),
-            digest: t.digest,
-        })
-        .collect();
-    let t0 = inner.clock.now_ms();
-    send(
-        &mut s,
-        &Frame::Hello {
-            version: VERSION,
-            node: inner.me.to_string(),
-            incarnation: inner.incarnation,
-            unix_ms: t0,
-            tables: offers,
-        },
-    )
-    .await?;
+    let my_hello = |t0: u64| Frame::Hello {
+        version: VERSION,
+        node: inner.me.to_string(),
+        incarnation: inner.incarnation,
+        unix_ms: t0,
+        tables: tables
+            .list
+            .iter()
+            .take(MAX_TABLES)
+            .map(|(name, t)| TableOffer {
+                name: name.to_string(),
+                digest: t.digest,
+            })
+            .collect(),
+    };
+    let dialer = matches!(expect, Expect::Dialed(_));
+    let mut t0 = inner.clock.now_ms();
+    if dialer {
+        send(&mut s, &my_hello(t0)).await?;
+    }
 
     let mut reader = FrameReader::new();
     let Frame::Hello {
@@ -289,6 +291,10 @@ async fn hello(
     let mut names = BTreeSet::new();
     if !theirs.iter().all(|t| names.insert(t.name.as_str())) {
         return Err(LinkError::DuplicateTable);
+    }
+    if !dialer {
+        t0 = inner.clock.now_ms();
+        send(&mut s, &my_hello(t0)).await?;
     }
     send(
         &mut s,
@@ -345,6 +351,7 @@ pub(crate) async fn run(inner: &Arc<Inner>, est: Established, ctl: Arc<LinkCtl>)
         reader,
         peer,
         peer_id,
+        peer_incarnation,
         stats,
         agreed,
         ..
@@ -353,6 +360,7 @@ pub(crate) async fn run(inner: &Arc<Inner>, est: Established, ctl: Arc<LinkCtl>)
         inner,
         peer,
         peer_id,
+        peer_incarnation,
         stats,
         agreed,
         ctl,
@@ -369,37 +377,43 @@ struct Link<'a> {
     inner: &'a Arc<Inner>,
     peer: Arc<str>,
     peer_id: NodeId,
+    /// The incarnation in the peer's `Hello`.
+    peer_incarnation: u64,
     stats: Arc<PeerStats>,
     agreed: Vec<(Arc<str>, crate::SharedTable)>,
     ctl: Arc<LinkCtl>,
 }
 
-/// A token bucket over frames received.
-struct FrameBudget {
-    tokens: f64,
-    at: Instant,
+/// Frames received in the last second: at most [`MAX_FRAMES_PER_SEC`] in any
+/// one-second window, never more (a sliding window over the arrival times of
+/// the last 200 frames accepted).
+pub(crate) struct FrameBudget {
+    times: std::collections::VecDeque<Instant>,
 }
 
 impl FrameBudget {
-    fn new() -> FrameBudget {
+    pub(crate) fn new() -> FrameBudget {
         FrameBudget {
-            tokens: f64::from(MAX_FRAMES_PER_SEC),
-            at: Instant::now(),
+            times: std::collections::VecDeque::with_capacity(MAX_FRAMES_PER_SEC as usize),
         }
     }
 
-    fn take(&mut self) -> bool {
-        let now = Instant::now();
-        let rate = f64::from(MAX_FRAMES_PER_SEC);
-        let refill = now.saturating_duration_since(self.at).as_secs_f64() * rate;
-        self.tokens = (self.tokens + refill).min(rate);
-        self.at = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
+    /// Accepts a frame arriving at `now` unless 200 were accepted in the
+    /// second before it. `now` never goes backwards (tokio's clock).
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
+        let max = MAX_FRAMES_PER_SEC as usize;
+        if self.times.len() >= max {
+            match self.times.front() {
+                Some(&oldest) if now.saturating_duration_since(oldest) < Duration::from_secs(1) => {
+                    return false;
+                }
+                _ => {
+                    self.times.pop_front();
+                }
+            }
         }
+        self.times.push_back(now);
+        true
     }
 }
 
@@ -419,7 +433,7 @@ impl Link<'_> {
             };
             last = Instant::now();
             self.stats.heard(self.inner.since_epoch_ms());
-            if !budget.take() {
+            if !budget.take(last) {
                 if self.inner.logs.allow(&self.peer, Kind::Flood) {
                     tracing::warn!(
                         node = %self.inner.me,
@@ -452,11 +466,19 @@ impl Link<'_> {
     }
 
     /// Merges a peer's updates. Only origins naming the peer or this node are
-    /// taken; anything else is ignored and counted.
+    /// taken; anything else is ignored and counted. An origin naming the peer
+    /// must not be newer than the process on this link: a peer never holds
+    /// counts for a later run of itself. Origins naming this node are not
+    /// limited, because during a binary upgrade the old process gets the new
+    /// one's counts back from a peer.
     fn apply(&self, table: &anvil_stick::Table, updates: Vec<WireUpdate>) {
         let mut ignored = 0u64;
         for u in updates {
             let node = if *u.origin_node == *self.peer {
+                if u.incarnation > self.peer_incarnation {
+                    ignored += 1;
+                    continue;
+                }
                 self.peer_id
             } else if *u.origin_node == *self.inner.me {
                 NodeId(0)
@@ -551,14 +573,15 @@ impl Link<'_> {
                 let done = t
                     .table
                     .snapshot(self.peer_id, &mut cursor, SNAPSHOT_CHUNK, &mut out);
-                self.send_updates(w, wr, idx, &out).await?;
+                let sent = self.send_updates(w, wr, idx, &out).await?;
                 self.keepalive(w, wr).await?;
                 if done {
                     break;
                 }
-                if out.is_empty() {
-                    // A chunk that sent nothing still yields 10 ms; one that
-                    // sent a frame was paced by `flush`.
+                if !sent {
+                    // A chunk that sent no frame (empty, or only long keys)
+                    // still yields 10 ms; one that sent a frame was paced by
+                    // `flush`.
                     w.pace().await;
                 }
             }
@@ -593,13 +616,14 @@ impl Link<'_> {
         wr: &mut W,
         idx: usize,
         updates: &[Update],
-    ) -> Result<(), LinkError> {
+    ) -> Result<bool, LinkError> {
         let table = u16::try_from(idx).unwrap_or(u16::MAX);
+        let mut sent = false;
         let mut batch: Vec<WireUpdate> = Vec::new();
         let mut bytes = 0usize;
         for u in updates {
             if u.key.as_bytes().len() > MAX_KEY {
-                self.inner.key_not_sent();
+                self.inner.long_key_skipped();
                 continue;
             }
             let origin_node = if u.origin.node == NodeId(0) {
@@ -621,13 +645,14 @@ impl Link<'_> {
             };
             let n = wu.encoded_len();
             if batch.len() == MAX_UPDATES || bytes.saturating_add(n) > UPDATES_BUDGET {
-                self.flush(w, wr, table, &mut batch).await?;
+                sent |= self.flush(w, wr, table, &mut batch).await?;
                 bytes = 0;
             }
             bytes = bytes.saturating_add(n);
             batch.push(wu);
         }
-        self.flush(w, wr, table, &mut batch).await
+        sent |= self.flush(w, wr, table, &mut batch).await?;
+        Ok(sent)
     }
 
     async fn flush<W: AsyncWrite + Unpin>(
@@ -636,9 +661,9 @@ impl Link<'_> {
         wr: &mut W,
         table: u16,
         batch: &mut Vec<WireUpdate>,
-    ) -> Result<(), LinkError> {
+    ) -> Result<bool, LinkError> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let frame = Frame::Updates {
             table,
@@ -650,11 +675,12 @@ impl Link<'_> {
                 tracing::warn!(node = %self.inner.me, peer = %self.peer, error = %e,
                     "peer frame not sent: it breaks a wire bound");
             }
-            return Ok(());
+            return Ok(false);
         }
         self.keepalive(w, wr).await?;
         w.pace().await;
-        send(wr, &frame).await
+        send(wr, &frame).await?;
+        Ok(true)
     }
 }
 
@@ -668,5 +694,64 @@ impl Writer {
     async fn pace(&mut self) {
         tokio::time::sleep_until(self.next_frame).await;
         self.next_frame = Instant::now() + FRAME_GAP;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accepted frames in every one-second window starting at an accepted frame.
+    fn most_in_any_second(accepted: &[Instant]) -> usize {
+        accepted
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                accepted[i..]
+                    .iter()
+                    .take_while(|&&u| u.saturating_duration_since(t) < Duration::from_secs(1))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_burst_after_quiet_gets_exactly_200() {
+        let base = Instant::now();
+        let mut b = FrameBudget::new();
+        // A quiet minute, then 400 frames at once.
+        let at = base + Duration::from_secs(60);
+        let n = (0..400).filter(|_| b.take(at)).count();
+        assert_eq!(n, 200);
+        // One second after the burst, room again.
+        assert!(!b.take(at + Duration::from_millis(999)));
+        assert!(b.take(at + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn no_one_second_window_passes_200() {
+        let base = Instant::now();
+        let mut b = FrameBudget::new();
+        let mut accepted = Vec::new();
+        let mut t = base;
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Gaps of 0 to 9 ms, with an occasional quiet stretch of up to 2 s.
+            let gap = if x.is_multiple_of(97) {
+                x % 2_000
+            } else {
+                x % 10
+            };
+            t += Duration::from_millis(gap);
+            if b.take(t) {
+                accepted.push(t);
+            }
+        }
+        assert!(accepted.len() > 1_000, "the test must accept many frames");
+        assert_eq!(most_in_any_second(&accepted), 200);
     }
 }

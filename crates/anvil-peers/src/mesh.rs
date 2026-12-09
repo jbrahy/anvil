@@ -2,8 +2,10 @@
 //! status the admin socket reads.
 //!
 //! Tasks (all in one `JoinSet`, stopped by `shutdown`, aborted on drop):
-//! - the accept loop, and one task per accepted connection (at most
-//!   [`MAX_PENDING_HANDSHAKES`] in their handshake at once);
+//! - the accept loop, and one task per accepted connection. Connections in
+//!   their handshake are capped by source: [`PENDING_PER_NODE_IP`] for each
+//!   configured node's IP, and [`PENDING_OTHERS`] shared by every other
+//!   source, so a stranger can never take a configured node's slots;
 //! - one dial loop per node with a higher name than this one;
 //! - the pump, which every 100 ms takes each table's changes once and fans
 //!   them out to every Up link's bounded queue.
@@ -17,12 +19,13 @@ use crate::wire::MAX_KEY;
 use anvil_stick::{Clock, NodeId, Table, Update, WallClock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasher;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -35,8 +38,13 @@ const QUEUE_MAX: usize = 65_536;
 const TAKE_MAX: usize = 512;
 /// Most `take_changed` calls per table per batch (65,536 updates).
 const TAKES_PER_BATCH: usize = 128;
-/// Connections allowed in their TLS handshake and hello at once.
-const MAX_PENDING_HANDSHAKES: usize = 16;
+/// Connections from one configured node's IP allowed in their handshake at
+/// once. Honest, it has at most one (two during a binary upgrade).
+const PENDING_PER_NODE_IP: usize = 2;
+/// Connections from every other source allowed in their handshake at once,
+/// together. Kept for a node reached through NAT, whose source is not its
+/// configured address.
+const PENDING_OTHERS: usize = 4;
 /// Live links from one node: two processes of it during a binary upgrade.
 const LINKS_PER_NODE: usize = 2;
 /// Most node ids handed out in this process (`NodeId` is a `u8`; 0 is this node).
@@ -210,6 +218,10 @@ impl PeerStats {
 /// A chunk of one table's changes, shared by every link it is queued for.
 pub(crate) struct Chunk {
     pub(crate) table: Arc<str>,
+    /// The tables generation it was taken under; a link of another
+    /// generation never gets it, so a replaced table's changes cannot be sent
+    /// as the new table's.
+    generation: u64,
     pub(crate) updates: Arc<[Update]>,
 }
 
@@ -224,6 +236,8 @@ pub(crate) struct LinkCtl {
     peer: Arc<str>,
     /// Names of the agreed tables.
     agreed: Vec<Arc<str>>,
+    /// The tables generation the link agreed under.
+    generation: u64,
     queue: Mutex<Queue>,
     /// Wakes the writer: a chunk was queued, a pong is due, or a resync.
     pub(crate) wake: Notify,
@@ -234,8 +248,8 @@ pub(crate) struct LinkCtl {
 }
 
 impl LinkCtl {
-    fn agrees(&self, table: &str) -> bool {
-        self.agreed.iter().any(|n| **n == *table)
+    fn agrees(&self, chunk: &Chunk) -> bool {
+        chunk.generation == self.generation && self.agreed.contains(&chunk.table)
     }
 
     /// Queues a chunk. Past [`QUEUE_MAX`] the queue is dropped and the link
@@ -277,6 +291,9 @@ struct LinkReg {
     serial: u64,
     incarnation: u64,
     ctl: Arc<LinkCtl>,
+    agreed: usize,
+    refused: usize,
+    offset_ms: i64,
 }
 
 struct NodeEntry {
@@ -311,8 +328,8 @@ pub(crate) struct Inner {
     shutdown: watch::Sender<bool>,
     epoch: Instant,
     serial: AtomicU64,
-    keys_not_sent: AtomicU64,
-    handshakes: Arc<Semaphore>,
+    long_key_skips: AtomicU64,
+    pending: Mutex<Pending>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,8 +359,9 @@ impl Inner {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn key_not_sent(&self) {
-        let n = self.keys_not_sent.fetch_add(1, Ordering::Relaxed);
+    /// One update skipped for a key over 256 bytes.
+    pub(crate) fn long_key_skipped(&self) {
+        let n = self.long_key_skips.fetch_add(1, Ordering::Relaxed);
         if self.logs.allow("all", Kind::KeyTooLong) {
             tracing::warn!(node = %self.me, count = n.saturating_add(1),
                 "peer update not sent: key longer than 256 bytes");
@@ -420,6 +438,7 @@ impl Inner {
         let ctl = Arc::new(LinkCtl {
             peer: est.peer.clone(),
             agreed: est.agreed.iter().map(|(n, _)| n.clone()).collect(),
+            generation: est.generation,
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
             close: Notify::new(),
@@ -452,6 +471,9 @@ impl Inner {
             serial,
             incarnation: est.peer_incarnation,
             ctl: ctl.clone(),
+            agreed: est.agreed.len(),
+            refused: est.refused,
+            offset_ms: est.offset_ms,
         });
         let s = &est.stats;
         s.agreed.store(est.agreed.len(), Ordering::Relaxed);
@@ -562,15 +584,18 @@ impl Inner {
                 r = listener.accept() => r,
                 _ = shutdown.wait_for(|s| *s) => return,
             };
-            let Ok((tcp, _)) = tcp else {
+            let Ok((tcp, from)) = tcp else {
                 // Out of descriptors or similar: do not spin.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = shutdown.wait_for(|s| *s) => return,
+                }
                 continue;
             };
-            let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
+            let Some(permit) = self.admit(from.ip()) else {
                 if self.logs.allow("unknown", Kind::Refused) {
                     tracing::warn!(node = %self.me, peer = "unknown",
-                        reason = "too many handshakes at once", "peer refused");
+                        reason = "too many handshakes at once from this source", "peer refused");
                 }
                 continue;
             };
@@ -579,7 +604,22 @@ impl Inner {
         }
     }
 
-    async fn incoming(self: Arc<Self>, tcp: TcpStream, permit: OwnedSemaphorePermit) {
+    /// A handshake slot for a connection from `ip`: a configured node's IP
+    /// draws on its own allowance, anything else on the shared one.
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
+        let ip = ip.to_canonical();
+        let node_ip = {
+            let st = lock(&self.state);
+            st.nodes.values().any(|n| n.addr.ip().to_canonical() == ip)
+        };
+        let key = node_ip.then_some(ip);
+        lock(&self.pending).admit(key).then(|| Slot {
+            inner: self.clone(),
+            key,
+        })
+    }
+
+    async fn incoming(self: Arc<Self>, tcp: TcpStream, permit: Slot) {
         let mut shutdown = self.stop_rx();
         let res = tokio::select! {
             r = tokio::time::timeout(HANDSHAKE_TIMEOUT, link::accept(&self, tcp)) => {
@@ -629,11 +669,12 @@ impl Inner {
                     let before = out.len();
                     out.retain(|u| u.key.as_bytes().len() <= MAX_KEY);
                     for _ in out.len()..before {
-                        self.key_not_sent();
+                        self.long_key_skipped();
                     }
                     if !out.is_empty() {
                         chunks.push(Chunk {
                             table: name.clone(),
+                            generation: tables.generation,
                             updates: Arc::from(std::mem::take(&mut out)),
                         });
                     }
@@ -653,9 +694,10 @@ impl Inner {
             };
             for l in &links {
                 let mut overflowed = false;
-                for c in chunks.iter().filter(|c| l.agrees(&c.table)) {
+                for c in chunks.iter().filter(|c| l.agrees(c)) {
                     overflowed |= l.push(Chunk {
                         table: c.table.clone(),
+                        generation: c.generation,
                         updates: c.updates.clone(),
                     });
                 }
@@ -666,6 +708,63 @@ impl Inner {
                 l.wake.notify_one();
             }
         }
+    }
+}
+
+/// Connections in their handshake, by source.
+#[derive(Default)]
+pub(crate) struct Pending {
+    /// Per configured node IP; an entry goes when its count reaches 0, so
+    /// there are never more entries than node IPs with a handshake open.
+    nodes: HashMap<IpAddr, usize>,
+    others: usize,
+}
+
+impl Pending {
+    /// `Some(ip)` for a configured node's IP, `None` for any other source.
+    pub(crate) fn admit(&mut self, key: Option<IpAddr>) -> bool {
+        match key {
+            Some(ip) => {
+                let n = self.nodes.entry(ip).or_insert(0);
+                if *n >= PENDING_PER_NODE_IP {
+                    return false;
+                }
+                *n += 1;
+            }
+            None => {
+                if self.others >= PENDING_OTHERS {
+                    return false;
+                }
+                self.others += 1;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn release(&mut self, key: Option<IpAddr>) {
+        match key {
+            Some(ip) => {
+                if let Some(n) = self.nodes.get_mut(&ip) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.nodes.remove(&ip);
+                    }
+                }
+            }
+            None => self.others = self.others.saturating_sub(1),
+        }
+    }
+}
+
+/// One admitted handshake; frees its place when dropped.
+struct Slot {
+    inner: Arc<Inner>,
+    key: Option<IpAddr>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.inner.pending).release(self.key);
     }
 }
 
@@ -728,8 +827,8 @@ impl Mesh {
             shutdown,
             epoch: Instant::now(),
             serial: AtomicU64::new(0),
-            keys_not_sent: AtomicU64::new(0),
-            handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            long_key_skips: AtomicU64::new(0),
+            pending: Mutex::new(Pending::default()),
         });
         {
             let mut st = lock(&inner.state);
@@ -816,19 +915,29 @@ impl Mesh {
                     LinkState::Down
                 };
                 let heard = s.last_heard.load(Ordering::Relaxed);
+                // With two links (a binary upgrade of that node) the per-link
+                // facts are the newest process's, and the queue the larger.
+                let newest = n.links.iter().max_by_key(|l| l.incarnation);
+                let (agreed, refused, offset) = match newest {
+                    Some(l) => (l.agreed, l.refused, Some(l.offset_ms)),
+                    None => (
+                        s.agreed.load(Ordering::Relaxed),
+                        s.refused.load(Ordering::Relaxed),
+                        s.has_offset
+                            .load(Ordering::Relaxed)
+                            .then(|| s.offset.load(Ordering::Relaxed)),
+                    ),
+                };
                 PeerStatus {
                     node: n.name.to_string(),
                     state,
                     since_last_message_ms: (heard > 0)
                         .then(|| now.saturating_sub(heard.saturating_sub(1))),
-                    clock_offset_ms: s
-                        .has_offset
-                        .load(Ordering::Relaxed)
-                        .then(|| s.offset.load(Ordering::Relaxed)),
-                    queue: n.links.iter().map(|l| l.ctl.len()).sum(),
+                    clock_offset_ms: offset,
+                    queue: n.links.iter().map(|l| l.ctl.len()).max().unwrap_or(0),
                     resyncs: s.resyncs.load(Ordering::Relaxed),
-                    tables_agreed: s.agreed.load(Ordering::Relaxed),
-                    tables_refused: s.refused.load(Ordering::Relaxed),
+                    tables_agreed: agreed,
+                    tables_refused: refused,
                     updates_ignored: s.updates_ignored.load(Ordering::Relaxed),
                     disconnects: s.disconnects.load(Ordering::Relaxed),
                 }
@@ -836,9 +945,11 @@ impl Mesh {
             .collect()
     }
 
-    /// Updates not sent because their key is longer than 256 bytes.
-    pub fn keys_not_sent(&self) -> u64 {
-        self.inner.keys_not_sent.load(Ordering::Relaxed)
+    /// Times an update was skipped because its key is longer than 256 bytes.
+    /// A skip, not a key: one key counts once each time the pump takes its
+    /// change, and once per link in each resync that reaches it.
+    pub fn long_key_skips(&self) -> u64 {
+        self.inner.long_key_skips.load(Ordering::Relaxed)
     }
 
     /// Stops every task and waits for them (aborting any still running after
@@ -873,5 +984,30 @@ impl Drop for Mesh {
         // Dropping the set aborts every task still in it; done outside the lock.
         let set = lock(&self.inner.tasks).take();
         drop(set);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strangers_never_take_a_nodes_handshake_slots() {
+        let node: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut p = Pending::default();
+        // Strangers fill their shared pool and are refused past it.
+        let strangers = (0..32).filter(|_| p.admit(None)).count();
+        assert_eq!(strangers, PENDING_OTHERS);
+        // The configured node still gets its own allowance.
+        assert!(p.admit(Some(node)));
+        assert!(p.admit(Some(node)));
+        assert!(!p.admit(Some(node)));
+        p.release(Some(node));
+        assert!(p.admit(Some(node)));
+        p.release(None);
+        assert!(p.admit(None));
+        p.release(Some(node));
+        p.release(Some(node));
+        assert!(p.nodes.is_empty(), "no entry left for an idle node IP");
     }
 }
