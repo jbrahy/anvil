@@ -461,8 +461,9 @@ fall = 3
 | `servers` | Required | DNS name, IPv4, or bracketed IPv6 with a nonzero port; at most 1000 entries. A hostname entry may be `{ addr = "host:port", dns_ttl = "30s" }` to cache and [re-resolve](docs/running.md#hostname-servers-and-dns_ttl) it. |
 | `connect_timeout` | `3s` | Bounds TCP connection and upstream TLS handshake. |
 | `timeout` | `60s` | Bounds the exchange through receipt of response headers, then each gap between response body frames. Maximum 3600 seconds. |
-| `max_connections` | `1024` | Live connections per upstream, including idle pooled connections. Range 1 to 100000. |
-| `max_requests_per_client` | `max(1, max_connections / 8)`: 128 at the default | Most requests one client address may have in flight to this upstream, from 1 to this upstream's `max_connections`. A request past it gets a 503 (`upstream_client_limit`) before anything is dialed. The client is the address after `set_real_ip`; an IPv6 client is its /64. A request from a peer inside a `[trusted_proxies]` list takes no slot when the list's header is absent; with the header present but unusable it takes a slot of the peer's address. To turn the share off, set it equal to `max_connections`. See [`max_requests_per_client`](docs/running.md#max_requests_per_client). |
+| `max_connections` | Unset: `max(1024, 4 x the live limit)`; `1024` with `adaptive_limit = false` | Cap on live connections per upstream, including idle pooled connections; when it is full a new connection fails at once with 502 (`upstream_limit`). When set, it is also the ceiling of the live limit. Range 1 to 100000. |
+| `max_requests_per_client` | An eighth of the live limit, at least 1; with `adaptive_limit = false`, an eighth of the connection cap: 128 at the default | Most requests one client address may have in flight to this upstream, from 1 to this upstream's `max_connections` (1024 when unset). A set value is fixed; unset, it follows the live limit. A request past it gets a 503 (`upstream_client_limit`) before anything is dialed. The client is the address after `set_real_ip`; an IPv6 client is its /64. A request from a peer inside a `[trusted_proxies]` list takes no slot when the list's header is absent; with the header present but unusable it takes a slot of the peer's address. To turn the share off, set it equal to `max_connections`. See [`max_requests_per_client`](docs/running.md#max_requests_per_client). |
+| `adaptive_limit` | `true` | Keeps a live limit on this upstream's requests in flight, learned from how fast it answers. A request over the limit gets a 503 (`upstream_overload`) before anything is dialed. `false` turns the live limit off for this upstream: only the connection cap and the client share apply, with their 0.5.0 defaults. See [Adaptive upstream limit](docs/running.md#adaptive-upstream-limit). |
 | `tls` | Absent | Absence means cleartext HTTP; presence enables TLS 1.2 or 1.3. |
 | `tls.verify` | `true` | Verifies certificate chain and server name. `false` still uses TLS but accepts any certificate. |
 | `tls.sni` | `"host"` | Uses the original request Host for SNI and pooling, or a fixed valid DNS name. |
@@ -472,13 +473,14 @@ Prefer a private CA over `verify = false`. With `sni = "host"`, each distinct re
 
 ### Balancing, pooling, and failures
 
-Servers start healthy and are selected round-robin per request, skipping servers marked down by health checks, set to `down` or `drain` through the admin socket, or whose [`dns_ttl` host](docs/running.md#hostname-servers-and-dns_ttl) is unresolved or stale. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
+Servers start healthy and are selected round-robin per request, skipping servers marked down by health checks, set to `down` or `drain` through the admin socket, or whose [`dns_ttl` host](docs/running.md#hostname-servers-and-dns_ttl) is unresolved or stale. Pools are separated by server and SNI, retain at most 32 idle connections per pool key, and close idle connections after 90 seconds. Reaching `max_connections` fails immediately instead of queueing, and so does a request over the upstream's [live limit](docs/running.md#adaptive-upstream-limit): it gets a 503 at once and is never queued. The only retry is for a request that was never written because an idle pooled connection had already closed; there are no general retries.
 
 | Condition | Client result | Access-log `term` |
 |---|---|---|
 | Connect or TLS failure | 502 | `upstream_connect` |
 | Connection cap reached | 502 | `upstream_limit` |
 | Client over its share of the upstream | 503 | `upstream_client_limit` |
+| Upstream over its live limit (requests in flight) | 503 | `upstream_overload` |
 | Exchange timeout before response headers | 504 | `upstream_timeout` |
 | Upstream protocol error or stalled response body | 502 before headers; aborted response afterward | `upstream_abort` |
 | No server is eligible (all down, drained, or with an unresolved or stale `dns_ttl` host) | 503 | `no_server` |
@@ -570,7 +572,7 @@ Example:
 | `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_overload`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 

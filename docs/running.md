@@ -950,7 +950,8 @@ does not affect matching.
 ```toml
 [upstreams.api]
 servers = ["10.0.0.5:8443", "10.0.0.6:8443"]
-max_connections = 512                # default 1024
+max_connections = 512                # default max(1024, 4 x the live limit)
+adaptive_limit = true                # default true
 
 [upstreams.api.tls]                  # absent means cleartext HTTP/1.1
 verify = true                        # default true
@@ -1039,7 +1040,12 @@ and health check, and every address of the answer is tried. With `dns_ttl`:
 ### max_connections
 
 The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
-to 100000, default 1024. A reload keeps the count (by upstream name): connections still open
+to 100000. Unset, it is `max(1024, 4 x the live limit)` (see
+[Adaptive upstream limit](#adaptive-upstream-limit)), so never below 1024; with
+`adaptive_limit = false` it is 1024. A set value is also the ceiling of the live limit. Since
+every request in flight holds its own connection, a busy upstream then usually reaches the
+live limit first and answers 503 `upstream_overload`; 502 `upstream_limit` still comes when
+idle pooled connections or open tunnels fill the cap, since neither is in flight. A reload keeps the count (by upstream name): connections still open
 from before it, tunnels included, count against the new limit. Old idle ones count too, so
 on a tight cap a reload can cause `upstream_limit` 502s for up to 90s. The count passes
 from one running config to the next only: an upstream removed by one reload and added back
@@ -1050,8 +1056,11 @@ with at most 32 idle per pool key.
 ### max_requests_per_client
 
 The most requests one client address may have in flight to one upstream. From 1 to that
-upstream's `max_connections`; unset means `max(1, max_connections / 8)`, which is 128 at the
-default of 1024. A value equal to `max_connections` turns the share off.
+upstream's `max_connections` (1024 when unset). A set value is fixed. Unset, it is an eighth
+of the live limit, at least 1, read again on every request, so it moves with the limit: the
+limit starts at 64, so the share is 8 at first. With `adaptive_limit = false` it is an eighth
+of the connection cap: 128 at the default. A value equal to `max_connections` turns the
+share off.
 
 - Every proxied request, over HTTP/1 and HTTP/2, takes a slot for its client before anything is
   dialed. The slot is held until the response body ends. For an upgrade (WebSocket) it is held
@@ -1079,18 +1088,137 @@ default of 1024. A value equal to `max_connections` turns the share off.
   config to the next only: an upstream removed by one reload and added back by a later one
   starts at 0.
 - Browsers: the share counts requests in flight, and one browser is one address. Over HTTP/2 a
-  page load can send dozens of requests at once, over HTTP/1 about 6 connections per host. An
-  upstream with `max_connections` below about 128 (a default share below 16) can return 503 on
-  ordinary page loads. On a small upstream that serves browsers, set `max_requests_per_client`
-  explicitly, for example 32 or more.
-- Small upstreams: with a small `max_connections`, one caller that is not a trusted proxy (a
-  health checker or a single internal service) is refused above `max(1, max_connections / 8)`
-  requests in flight. Raise `max_requests_per_client` for that upstream, or list the caller
-  under `[trusted_proxies]`.
+  page load can send dozens of requests at once, over HTTP/1 about 6 connections per host. A
+  default share below 16 (a live limit below 128, which includes the start limit of 64, or
+  with `adaptive_limit = false` a `max_connections` below 128) can return 503 on ordinary page
+  loads. On an upstream that serves browsers, set `max_requests_per_client` explicitly, for
+  example 32 or more.
+- Single callers: one caller that is not a trusted proxy (a health checker, a NAT gateway or
+  a single internal service) is refused above the default share, 8 while the live limit is at
+  its start of 64. Raise `max_requests_per_client` for that upstream, or list the caller under
+  `[trusted_proxies]`.
 
-What remains: about eight client addresses (`max_connections / max_requests_per_client`) can
-still fill an upstream between them. A `conn_cur` or rate rule narrows that. There is no
+What remains: with the default share, about eight client addresses (the limit over the share)
+can still fill an upstream between them. A `conn_cur` or rate rule narrows that. There is no
 minimum read rate for responses, so a few clients reading slowly can still hold their slots.
+
+### Adaptive upstream limit
+
+Each upstream has a live limit on its requests in flight, learned from how fast it answers
+and checked on every request. When the upstream starts to queue (its answers get slower
+because anvil sends more than it can work on at once), anvil sends less; while it keeps up,
+anvil lets more through. Under overload, the requests let through are answered near the
+upstream's normal latency, and the rest are refused at once instead of waiting in its queue.
+It is on by default. There is one limit per `[upstreams.*]`, shared by its servers, so one
+slow server pulls the shared latency up.
+
+What is counted:
+
+- A request is in flight from its admission to its response head, or to its failure. The
+  response body is not counted: downloads, event streams and long responses are paced by the
+  client, not by the upstream's queue.
+- A request on a pooled connection counts the same as one on a new connection. Over HTTP/2
+  each stream is one request. A WebSocket or other upgrade counts until its 101 arrives (its
+  connection and client slot stay held for the tunnel, as before).
+- Order per request: the client share ([`max_requests_per_client`](#max_requests_per_client)),
+  then the live limit, then the dial ([`max_connections`](#max_connections)).
+
+What a refusal looks like:
+
+- 503 at once, log term `upstream_overload`, no `Retry-After`. Nothing is dialed and nothing
+  is sent upstream; there is no queue. On HTTP/1, a refused request that sent
+  `Expect: 100-continue` has already received its 100.
+- While it refuses, anvil logs a warning at most once a second per upstream:
+  `upstream <name>: requests refused: <n> since the last report (overload)`. The count since
+  the last line is logged with the next refusal, so the tail of a burst appears only at the
+  next overload refusal. `refused_overload` in `show-upstreams` is always current.
+
+What the limit learns from:
+
+- **Samples.** A sample is the time from the request being ready on an upstream connection to
+  its response head. A request with a body is timed from the last frame of the body, so a
+  client's upload time is not counted. Dial time must not be in a sample: a request that
+  dialed a new connection gives none, and neither does any request in flight to that
+  upstream while a connection to it is being dialed. Under load almost every request reuses a
+  pooled connection, but while the pool grows (a cold start, or a burst) few samples come.
+- **Overload signals.** An answer with status 503 or 429 from the upstream, or anvil's own
+  `upstream_timeout`. A timeout while the client is still sending its request body is not a
+  signal: that time is the client's.
+- **Neither.** Any other 5xx, `upstream_connect`, `upstream_abort`, `no_server`, a client that
+  goes away, and a 101 say nothing about queueing. Connect failures are left to health
+  checking, so an outage does not cut the limit.
+
+The rule:
+
+- **Windows.** Samples are gathered in windows. A window closes at the first answer after it
+  is at least `max(100 ms, 2 x the previous window's p50)` old (at most 10 s) and holds 50
+  samples or one overload signal. A window that reaches `max(1 s, 2 x that minimum age)`
+  without them is dropped; if requests were refused for the limit during it, the limit grows
+  (demand was above the limit and nothing showed queueing), otherwise nothing changes. The
+  first window after a start only sizes the next.
+- **Clean window** (its peak in flight stayed under half the limit) with samples: its p50
+  becomes a baseline candidate and the limit holds, even if the window also saw an overload
+  signal.
+- **Baseline:** the median of the candidates from the last 30 s. With none at all (a start),
+  the first loaded window's p50 stands in, and ages out like the others.
+- **Overload signal** in any other window (one that was not clean, or that closed on a signal
+  before it had samples): the limit times 0.9.
+- **Loaded window** otherwise: `g = clamp(1.5 x baseline / p50, 0.5, 1.0)` and
+  `new = limit x g + sqrt(limit)`. Below the limit, it is a cut, smoothed to
+  `0.8 x limit + 0.2 x new` (at most 10% a window). Otherwise the limit becomes `new`, and
+  until the first cut since the start at least twice the limit (slow start).
+- **Bounds:** at least 8 and at most `max(64, 2 x the peak in flight of the last 60 s)`, so idle
+  time cannot inflate it; at most `max_connections` when that is set.
+- **Probe.** When the baseline may be stale, the limit is halved (at least 8) until a window
+  stays at or under it. That window's p50 replaces every candidate and the old limit returns.
+  At `max(2 s, 4 x the last p50)` the probe ends without learning. A probe starts after 10
+  windows in a row that were cuts or ran above 1.5 x the baseline (the latter stop counting
+  once a probe has re-measured a baseline within 1.5 x the one it replaced, until the next
+  clean window), after 5 windows at the floor, or when a loaded window finds every candidate
+  aged out. Steady traffic keeps producing clean windows, so it rarely probes.
+- **Start:** 64, with slow start. A start in front of an upstream that needs many more
+  requests in flight refuses some requests in its first seconds while it grows: the pool is
+  still dialing then, so few samples come, and the limit grows from windows dropped with
+  refusals.
+
+These numbers (1.5 x, 50 samples, 30 s, 10 windows, the floor of 8, the start of 64) are
+starting points from a simulation of an upstream as a simple queue, not from production. A
+real upstream is not such a queue, and an upstream whose request costs vary widely can make
+the median misleading. If an upstream gets `upstream_overload` refusals it should not, turn
+the limit off for it:
+
+```toml
+[upstreams.reports]
+servers = ["192.0.2.10:8080"]
+adaptive_limit = false   # no live limit: max_connections (default 1024) and the client share apply
+```
+
+With `adaptive_limit = false` nothing is refused for latency, the connection cap is
+`max_connections` or 1024, and an unset client share is an eighth of the cap (128 at 1024),
+as in 0.5.0.
+
+Reading `show-upstreams` (`anvil admin show-upstreams`), one entry per upstream:
+
+- `limit`: the live limit now (with `adaptive_limit = false`, the connection cap).
+  `in_flight`: requests admitted and not yet answered.
+- `connections`, `connection_cap` (in effect), `max_connections` (as set, or null),
+  `client_share` (in effect: the set value, or the default from the limit).
+- `baseline_ms`: the normal latency the limit compares against; `last_p50_ms`: the median of
+  the last closed window. Null until learned.
+- `state`: `warmup` (no window closed yet; also stays so with `adaptive_limit = false`),
+  `slow_start`, `steady` or `probing`.
+- `refused_overload` (503 `upstream_overload`), `refused_client` (503
+  `upstream_client_limit`), `refused_connections` (502 `upstream_limit`), `overload_signals`
+  and `probes`: counts since the upstream was first loaded.
+
+`in_flight` at `limit` with `refused_overload` rising and `last_p50_ms` well above
+`baseline_ms` means the upstream is queueing and anvil is shedding load for it. A `limit` that
+keeps falling while `last_p50_ms` stays near `baseline_ms` is worth a look, and
+`adaptive_limit = false` is the escape hatch.
+
+A reload and a `reload-map` keep each upstream's limit, baseline, current window, peaks and
+counters by upstream name; this config's `max_connections` and `adaptive_limit` apply from
+then on. An upstream removed by one reload and added back by a later one starts fresh.
 
 ### Health checks
 
@@ -1313,6 +1441,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
+| `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`. See [Adaptive upstream limit](#adaptive-upstream-limit). |
 | `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held`, `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
 | `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries` and `diagnostics` (warnings, such as a `[trusted_proxies]` list made too broad). |
@@ -2600,7 +2729,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
 | `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
 | `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_overload` (the upstream's [live limit](#adaptive-upstream-limit) is reached, status 503), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
@@ -2646,6 +2775,33 @@ Idle keep-alive connections that close without a request are not logged.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **Each upstream has an adaptive limit on requests in flight (unreleased).** See
+  [Adaptive upstream limit](#adaptive-upstream-limit). What you can notice:
+  - **Connection cap.** Unset `max_connections` now means `max(1024, 4 x the live limit)`, never
+    below the old 1024, so nothing to do.
+  - **Upstreams whose latency rises under load.** New 503s with term `upstream_overload` when an
+    upstream's answers get slower than 1.5 x its normal latency while anvil keeps it busy. This is
+    the intended behavior. `anvil admin show-upstreams` shows the limit and the baseline. To turn
+    it off for one upstream, set `adaptive_limit = false`.
+  - **A set `max_connections` is also the ceiling of the live limit.** A busy upstream now
+    usually answers 503 `upstream_overload` where it used to answer 502 `upstream_limit` (502
+    remains when idle pooled connections or open tunnels fill the cap). A check or alert keyed
+    on 502 `upstream_limit` should look for both. `adaptive_limit = false` restores the old
+    behavior.
+  - **Clients with many requests in flight to one upstream** (HTTP/2 browsers, NAT gateways, a
+    balancer outside `[trusted_proxies]`, one internal service). The default client share is now
+    an eighth of the live limit, which starts at 64, so it is 8 at first where 0.5.0 allowed
+    128, and such a client can get 503 `upstream_client_limit`. Set `max_requests_per_client` to
+    keep a fixed share.
+  - **The refusal summary line.** `upstream <name>: requests refused: <n> since the last report
+    (overload)` is logged at most once a second; the count of the last refusals of a burst
+    appears only with the next overload refusal.
+  - **Slow uploads.** A request whose body is still arriving when the upstream `timeout` fires is
+    a 504 `upstream_timeout` as before, but it is not an overload signal and does not cut the
+    limit.
+  - **The numbers are starting points.** The thresholds come from a simulation, not from
+    production; see [Adaptive upstream limit](#adaptive-upstream-limit).
+
 - **`click_redirect` refuses a token parameter already in `click_server_url` (0.7.0).**
   The new `token_params` setting (default `["token"]`) names the query parameters the token
   is sent under. Only a deployment whose `click_server_url` already carries one of those
@@ -2684,7 +2840,8 @@ Changes an operator can notice after an upgrade, newest first.
 
 - **One client address can no longer hold a whole upstream (0.5.0).** Each upstream now has
   `max_requests_per_client`, default `max(1, max_connections / 8)` (128 at the default
-  `max_connections`). A request past it gets 503 with log term `upstream_client_limit`. You see
+  `max_connections`; a later release changed the default again, see the adaptive limit entry
+  above). A request past it gets 503 with log term `upstream_client_limit`. You see
   new 503s if more than that many requests are in flight to one upstream from one address that
   is not a trusted proxy: a balancer or CDN that is not under `[trusted_proxies]`, a NAT
   gateway, a health checker, or one internal service calling an upstream with a small
