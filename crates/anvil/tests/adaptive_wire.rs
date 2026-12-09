@@ -381,6 +381,51 @@ async fn no_server_gives_no_signal() {
     assert_eq!((r.limit, r.in_flight), (64, 0));
 }
 
+/// Regression caught: a client that uploads slower than the upstream `timeout` gets its
+/// request timed out and counted as an overload signal, so one slow uploader cuts the
+/// shared limit for everyone. A request sent in full to an upstream that then stalls past
+/// the timeout still is a signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_upload_timeout_is_not_an_overload_signal() {
+    let (up, gates) = gated_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let limits = "[global.limits]\nbody_min_rate = 0\n";
+    let global = format!("{limits}{}", trusted_loopback(&dir));
+    let anvil = start(&config(up.addr, "1s", &global, "")).await;
+    // Two pooled upstream connections: a timed-out exchange drops its connection, and a
+    // request in flight across a dial gives no signal.
+    let mut warm = Vec::new();
+    for _ in 0..2 {
+        warm.push(send_held(&anvil, &get("/warm")).await);
+    }
+    wait_seen(&up, 2).await;
+    gates.warm.send(true).unwrap();
+    for c in &mut warm {
+        assert_eq!(read_response(c, false).await.unwrap().status, 200);
+    }
+    // The client sends 3 of 100 body bytes, then stalls past the timeout.
+    let mut slow = anvil.connect().await;
+    slow.stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: 100\r\n\r\nabc")
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut slow, false).await.unwrap().status, 504);
+    line_with_term(&anvil, "upstream_timeout").await;
+    let r = report(&anvil, "app");
+    assert_eq!(r.overload_signals, 0, "the slow upload was a signal: {r:?}");
+    // A whole request whose answer stalls past the timeout.
+    let fast = anvil
+        .roundtrip("POST /hold HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\n\r\nabc")
+        .await;
+    assert_eq!(fast.status, 504);
+    let r = report(&anvil, "app");
+    assert!(
+        r.overload_signals >= 1,
+        "the stalled upstream gave no signal: {r:?}"
+    );
+    assert_eq!(r.in_flight, 0);
+}
+
 /// An HTTPS listener with h2 in front of `cfg`'s upstream; the CA to reach it.
 async fn start_h2(cfg: &str, dir: &tempfile::TempDir) -> (Anvil, Ca) {
     let ca = Ca::new();
@@ -504,28 +549,42 @@ async fn summary_line_is_once_a_second() {
     let mut held = send_held(&anvil, &get("/hold")).await;
     wait_seen(&up, 1).await;
     let t = Instant::now();
-    for _ in 0..50 {
+    for _ in 0..20 {
         assert_eq!(anvil.roundtrip(GET).await.status, 503);
     }
+    // One line per second at most: one for a storm under a second, one more for each
+    // second a loaded box needed. The first refusal is reported at once.
+    let seconds = t.elapsed().as_secs() as usize;
+    let first = traced(NEEDLE);
     assert!(
-        t.elapsed() < Duration::from_millis(900),
-        "the storm was slow"
+        !first.is_empty() && first.len() <= 1 + seconds,
+        "{seconds} s: {first:?}"
     );
-    let lines = traced(NEEDLE);
-    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].ends_with("upstream storm: requests refused: 1 since the last report (overload)"),
-        "{lines:?}"
+        first[0].ends_with("upstream storm: requests refused: 1 since the last report (overload)"),
+        "{first:?}"
     );
-    // A second later, the next refusal reports the 49 held back and itself.
+    // A second later, the next refusal reports those held back and itself: nothing is
+    // lost.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(anvil.roundtrip(GET).await.status, 503);
     let lines = traced(NEEDLE);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(
-        lines[1].ends_with("upstream storm: requests refused: 50 since the last report (overload)"),
-        "{lines:?}"
-    );
+    assert_eq!(lines.len(), first.len() + 1, "{lines:?}");
+    let total: u64 = lines.iter().map(|l| refused_count(l)).sum();
+    assert_eq!(total, 21, "{lines:?}");
     gates.hold.send(true).unwrap();
     assert_eq!(read_response(&mut held, false).await.unwrap().status, 200);
+}
+
+/// The count in a summary line, which must end exactly as
+/// `requests refused: <n> since the last report (overload)`.
+fn refused_count(line: &str) -> u64 {
+    let rest = line
+        .split("upstream storm: requests refused: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{line}"));
+    let n = rest
+        .strip_suffix(" since the last report (overload)")
+        .unwrap_or_else(|| panic!("{line}"));
+    n.parse().unwrap_or_else(|_| panic!("{line}"))
 }

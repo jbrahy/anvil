@@ -681,14 +681,16 @@ pub(crate) async fn send_upstream(
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
     let sent = rt.upstreams.send(upstream, &host, request).await;
+    // When the request body ended; `None` when it had none to send.
+    let body_end = body_end.map(|at| at.get().copied());
+    // Every byte of the request went out: no body, or its end was stamped.
+    let body_done = !matches!(body_end, Some(None));
     // Ready on the upstream connection: admitted, or the request body's end if later.
-    let ready = body_end
-        .and_then(|at| at.get().copied())
-        .map_or(admitted, |end| end.max(admitted));
+    let ready = body_end.flatten().map_or(admitted, |end| end.max(admitted));
     let mut resp = match sent {
         Ok(resp) => resp,
         Err(e) => {
-            classify(Err(e)).finish(ticket, ready);
+            classify(Err(e), body_done).finish(ticket, ready);
             return Err(UpstreamError::Proxy(e));
         }
     };
@@ -700,7 +702,7 @@ pub(crate) async fn send_upstream(
         None
     };
     // The head is here: the response body is not counted.
-    classify(Ok(resp.status())).finish(ticket, ready);
+    classify(Ok(resp.status()), body_done).finish(ticket, ready);
     let (parts, incoming) = resp.into_parts();
     let status = parts.status;
     let mut headers = parts.headers;
@@ -779,13 +781,15 @@ impl Class {
 
 /// The upstream's answer (its status) or the failure, as the live limit counts it: 503
 /// and 429 and anvil's own timeout are overload signals; a 101 and every other 5xx, and
-/// every other failure, are neither; any other answer is a sample.
-pub(crate) fn classify(result: Result<StatusCode, ProxyError>) -> Class {
+/// every other failure, are neither; any other answer is a sample. `body_done` says the
+/// whole request went out (it had no body, or its last frame was sent): a timeout before
+/// that is the client's slow upload, not the upstream's, and is neither.
+pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) -> Class {
     match result {
         Ok(StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS) => Class::Overload,
         Ok(s) if s == StatusCode::SWITCHING_PROTOCOLS || s.is_server_error() => Class::Neither,
         Ok(_) => Class::Answered,
-        Err(ProxyError::Timeout) => Class::Overload,
+        Err(ProxyError::Timeout) if body_done => Class::Overload,
         Err(_) => Class::Neither,
     }
 }
@@ -945,32 +949,40 @@ mod tests {
 
     /// Regression caught: an upstream 503 or 429 (or anvil's own timeout) is taken as a
     /// fast answer, so a shedding upstream gets more traffic; or another 5xx, a 101 or a
-    /// failure that never reached the upstream's queue moves the limit.
+    /// failure that never reached the upstream's queue moves the limit; or a client that
+    /// uploads slower than the timeout cuts the limit for everyone.
     #[test]
     fn classify_every_outcome() {
-        for s in [200, 201, 204, 301, 304, 400, 404, 451, 499] {
-            let status = StatusCode::from_u16(s).unwrap();
-            assert_eq!(classify(Ok(status)), Class::Answered, "{s}");
+        // An answer means the body was sent (or the upstream answered early): `body_done`
+        // does not change how an answer counts.
+        for body_done in [true, false] {
+            for s in [200, 201, 204, 301, 304, 400, 404, 451, 499] {
+                let status = StatusCode::from_u16(s).unwrap();
+                assert_eq!(classify(Ok(status), body_done), Class::Answered, "{s}");
+            }
+            for s in [429, 503] {
+                let status = StatusCode::from_u16(s).unwrap();
+                assert_eq!(classify(Ok(status), body_done), Class::Overload, "{s}");
+            }
+            for s in [101, 500, 501, 502, 504, 599] {
+                let status = StatusCode::from_u16(s).unwrap();
+                assert_eq!(classify(Ok(status), body_done), Class::Neither, "{s}");
+            }
+            for e in [
+                ProxyError::Connect,
+                ProxyError::Protocol,
+                ProxyError::NoServer,
+                ProxyError::Limit,
+                ProxyError::ClientLimit,
+                ProxyError::Overload,
+            ] {
+                assert_eq!(classify(Err(e), body_done), Class::Neither, "{e:?}");
+            }
         }
-        for s in [429, 503] {
-            let status = StatusCode::from_u16(s).unwrap();
-            assert_eq!(classify(Ok(status)), Class::Overload, "{s}");
-        }
-        for s in [101, 500, 501, 502, 504, 599] {
-            let status = StatusCode::from_u16(s).unwrap();
-            assert_eq!(classify(Ok(status)), Class::Neither, "{s}");
-        }
-        assert_eq!(classify(Err(ProxyError::Timeout)), Class::Overload);
-        for e in [
-            ProxyError::Connect,
-            ProxyError::Protocol,
-            ProxyError::NoServer,
-            ProxyError::Limit,
-            ProxyError::ClientLimit,
-            ProxyError::Overload,
-        ] {
-            assert_eq!(classify(Err(e)), Class::Neither, "{e:?}");
-        }
+        // A timeout once the request was all sent (or had no body) is the upstream's; one
+        // while the client was still uploading is the client's.
+        assert_eq!(classify(Err(ProxyError::Timeout), true), Class::Overload);
+        assert_eq!(classify(Err(ProxyError::Timeout), false), Class::Neither);
     }
 
     /// One frame, then the end, which it reports only by yielding `None`.
