@@ -1586,6 +1586,9 @@ fn show_upstreams_reports_each_limiter() {
     }
     assert!(find(&r, "fixed")["max_connections"].is_null());
     assert_eq!(find(&r, "capped")["max_connections"], 50);
+    // The share in effect: a set `max_requests_per_client`, else the default.
+    assert_eq!(find(&r, "fixed")["client_share"], 1, "{r}");
+    assert_eq!(find(&r, "capped")["client_share"], 6, "{r}");
     assert_eq!(find(&r, "fixed")["refused_client"], 0);
     // One request held, a second from the same client is refused by the share of 1.
     let mut held = TcpStream::connect(&addr).unwrap();

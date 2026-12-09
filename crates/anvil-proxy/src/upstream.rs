@@ -409,7 +409,12 @@ impl Upstreams {
                 refused_client: pool.refused.client.load(Ordering::Relaxed),
                 refused_connections: pool.refused.connections.load(Ordering::Relaxed),
             };
-            (name.as_str(), pool.limiter.report(), counters)
+            let mut report = pool.limiter.report();
+            // The share in effect: a set `max_requests_per_client` is the pool's.
+            if let Some(share) = pool.client_share {
+                report.client_share = share;
+            }
+            (name.as_str(), report, counters)
         })
     }
 
