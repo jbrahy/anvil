@@ -620,6 +620,9 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             for w in anvil_policy::path_var_warnings(&loaded.config) {
                 eprintln!("warning: {w}");
             }
+            for w in anvil_policy::peers_warnings(&loaded.config) {
+                eprintln!("warning: {w}");
+            }
             for w in policy.trusted_proxy_warnings() {
                 eprintln!("warning: {w}");
             }

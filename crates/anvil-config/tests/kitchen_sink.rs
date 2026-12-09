@@ -48,7 +48,8 @@ const EXPECTED: &str = "
     trusted_proxy.list trusted_proxy.header
     stick.key=src_ip stick.key=header stick.key=var stick.store=http_req_rate
     stick.store=http_err_rate stick.store=conn_cur stick.store=gpc stick.size stick.expire
-    stick.ipv6_prefix
+    stick.ipv6_prefix stick.shared
+    peers.name peers.bind peers.cert peers.key peers.ca peers.nodes peers.node.addr
     upstream.servers upstream.health upstream.connect_timeout upstream.timeout upstream.tls
     upstream.max_connections upstream.max_requests_per_client upstream.adaptive_limit=false server.literal server.hostname server.dns_ttl
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
@@ -126,6 +127,7 @@ impl Walk {
             x402,
             handlers,
             asn,
+            peers,
             listeners,
         } = c;
         self.global(global);
@@ -135,6 +137,25 @@ impl Walk {
         }
         for t in stick_tables.values() {
             self.stick(t);
+        }
+        if let Some(Peers {
+            name,
+            bind,
+            cert,
+            key,
+            ca,
+            nodes,
+        }) = peers
+        {
+            self.see("peers.name", !name.is_empty());
+            self.see("peers.bind", !bind.is_empty());
+            self.see("peers.cert", !cert.as_os_str().is_empty());
+            self.see("peers.key", !key.as_os_str().is_empty());
+            self.see("peers.ca", !ca.as_os_str().is_empty());
+            self.see("peers.nodes", !nodes.is_empty());
+            for PeerNode { addr } in nodes.values() {
+                self.see("peers.node.addr", !addr.is_empty());
+            }
         }
         for (name, MapDef { file, match_kind }) in maps {
             self.see("map.file", !file.as_os_str().is_empty());
@@ -426,6 +447,7 @@ impl Walk {
             size,
             expire: _, // required by the schema
             ipv6_prefix,
+            shared,
         } = t;
         let label = match key {
             StickKey::SrcIp => "stick.key=src_ip",
@@ -445,6 +467,7 @@ impl Walk {
         self.see("stick.size", *size > 0);
         self.see("stick.expire", true);
         self.see("stick.ipv6_prefix", ipv6_prefix.is_some());
+        self.see("stick.shared", *shared == Some(true));
     }
 
     fn upstream(&mut self, name: &str, u: &Upstream) {

@@ -147,6 +147,8 @@ pub struct StickSpec {
     pub key: KeyKind,
     /// Applies to `src_ip` keys; 64 unless configured.
     pub ipv6_prefix: u8,
+    /// Counters are shared with the `[peers]` nodes.
+    pub shared: bool,
 }
 
 impl StickSpec {
@@ -183,6 +185,7 @@ impl StickSpec {
             },
             key,
             ipv6_prefix: t.ipv6_prefix.unwrap_or(64),
+            shared: t.shared(),
         })
     }
 

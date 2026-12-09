@@ -92,3 +92,13 @@ fn vars_read<'a>(m: &'a Match, out: &mut BTreeSet<&'a str>) {
         vars_read(c, out);
     }
 }
+
+/// One warning when `[peers]` is set and no stick table is `shared`: the section opens a
+/// listener and dials nodes for nothing.
+pub fn peers_warnings(cfg: &Config) -> Vec<String> {
+    if cfg.peers.is_some() && !cfg.stick_tables.values().any(|t| t.shared()) {
+        vec!["[peers] is set but no stick table is shared".to_string()]
+    } else {
+        Vec::new()
+    }
+}

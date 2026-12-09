@@ -24,7 +24,7 @@ pub use compile::{
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use host::{Host, HostError};
-pub use lint::path_var_warnings;
+pub use lint::{path_var_warnings, peers_warnings};
 pub use matcher::{EvalState, Matcher, RequestFacts, check_header_regex, check_path_regex};
 pub use path::{NormalizedPath, PathError};
 pub use stick::{Counters, KeyKind, Limited, NoCounters, StickSpec, Track, TrackKind};
