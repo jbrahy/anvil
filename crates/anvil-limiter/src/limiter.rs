@@ -128,8 +128,15 @@ impl Limiter {
     }
 
     /// Apply new settings from a reload. State is kept; the new limit holds
-    /// for the next request.
+    /// for the next request. It takes the rule's lock (blocking: reloads are
+    /// rare), so a window closing at the same time cannot store a live limit
+    /// computed with the old ceiling after this one.
     pub fn configure(&self, settings: Settings) {
+        // A panic in the rule must not stop a reload.
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.adaptive.store(settings.adaptive, Ordering::Relaxed);
         self.ceiling
             .store(encode_ceiling(settings.ceiling), Ordering::Relaxed);

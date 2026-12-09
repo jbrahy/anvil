@@ -556,3 +556,32 @@ fn clock_origin_does_not_matter() {
     );
     assert_eq!(run_from(1_700_000_000_000), from_zero);
 }
+
+/// A reload's new ceiling applies at once, also right after a window that held
+/// the limit (M1: `configure` recomputes the live limit under the rule's lock,
+/// so a window closing at the same time cannot overwrite it with the old
+/// ceiling; that interleaving is not reproducible from a test).
+#[test]
+fn a_configure_after_a_hold_window_applies_at_once() {
+    let l = adaptive(None);
+    let mut now = 0;
+    learned_10ms(&l, &mut now);
+    close_window(&l, &mut now, 64, 10, 100);
+    assert_eq!(l.limit(), 128);
+    // A clean window holds the limit.
+    close_window(&l, &mut now, 10, 10, 100);
+    assert_eq!(l.limit(), 128);
+    l.configure(Settings {
+        adaptive: true,
+        ceiling: Some(100),
+    });
+    assert_eq!(l.limit(), 100);
+    close_window(&l, &mut now, 10, 10, 100);
+    assert_eq!(l.limit(), 100);
+    // Lifting the ceiling gives back the rule's limit.
+    l.configure(Settings {
+        adaptive: true,
+        ceiling: None,
+    });
+    assert_eq!(l.limit(), 128);
+}
