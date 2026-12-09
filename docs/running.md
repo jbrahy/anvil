@@ -1377,9 +1377,11 @@ check when the upstream has a `health` table, and from passive marking either wa
 Three consecutive failed connects mark it down for 10 seconds. Each time the 10 seconds end, the
 dead server is tried again: at least 3 requests, and every request given to it until the third
 connect fails or times out (up to `connect_timeout` each), fail with no retry elsewhere. They get
-a 502 (`upstream_connect`), as long as the upstream's `timeout` is at least its
-`connect_timeout`; with a shorter `timeout`, a connect that hangs ends in a 504
-(`upstream_timeout`) instead. The other requests go to the other usable normal servers, or to
+a 502 (`upstream_connect`), as long as the upstream's `timeout` is longer than its
+`connect_timeout`. With a `timeout` that is not longer, a connect that hangs can end in a 504
+(`upstream_timeout`) instead, and that connect does not count toward marking the server down:
+a server that hangs is then never marked down, and the backups never take over. Keep `timeout`
+longer than `connect_timeout`. The other requests go to the other usable normal servers, or to
 the backups when no normal server is usable. Configure `[health]` on any upstream that has a
 backup.
 
