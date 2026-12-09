@@ -68,6 +68,10 @@ const ONCE_OPTIONS: [&str; 7] = [
     "maxconn",
 ];
 
+const BACKUP_WITHOUT_CHECK: &str = "HAProxy never leaves a server that has no check, so it would \
+                                    not use this backup; anvil moves to it after 3 failed \
+                                    connects and returns after 10 seconds";
+
 const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers at once, 503 while its adaptive limit (it starts at 64 or this ceiling, whichever is less, and moves under it) is full, 502 when the connections are; anvil's limit counts live connections including idle pooled ones";
 
 /// anvil's most for `max_connections`.
@@ -82,6 +86,22 @@ struct Server<'a> {
     tls: Option<ServerTls>,
     /// `maxconn` as written; 0 is HAProxy's unlimited.
     maxconn: Option<u64>,
+    /// `backup`: used only when no other server can take the request.
+    backup: bool,
+}
+
+impl Server<'_> {
+    /// The server as an upstream's `servers` entry: the address, or a table when the
+    /// entry needs a key besides it.
+    fn entry(&self) -> Value {
+        if !self.backup {
+            return string(&self.addr);
+        }
+        Value::Table(table([
+            ("addr", string(&self.addr)),
+            ("backup", Value::Boolean(true)),
+        ]))
+    }
 }
 
 /// The SNI HAProxy sends with the traffic of a server.
@@ -215,9 +235,24 @@ impl<'a> Mapper<'a> {
                 }
                 return None;
             }
+            // anvil refuses an upstream with no server that is not a backup.
+            if mapped.iter().all(|s| s.backup) {
+                let reason = "every server is a backup; anvil needs one that is not";
+                self.report.refuse_security(&proxy.header(), reason);
+                // Nothing of the section is in the output, the servers included.
+                for s in &mapped {
+                    self.report.translated.remove(&s.line.d.line);
+                    self.report.retract(s.line.d.line);
+                }
+                return None;
+            }
             self.balance(lines);
-            let addresses = strings(mapped.iter().map(|s| s.addr.clone()));
+            let addresses = Value::Array(mapped.iter().map(Server::entry).collect());
             let mut upstream = table([("servers", addresses)]);
+            if self.all_backups(lines, &mapped) {
+                upstream.insert("all_backups".to_string(), Value::Boolean(true));
+            }
+            self.unchecked_backups(&mapped);
             if let Some(limit) = self.maxconn(&mapped) {
                 for key in ["max_connections", "max_requests_per_client"] {
                     upstream.insert(key.to_string(), int(limit));
@@ -318,6 +353,47 @@ impl<'a> Mapper<'a> {
             }
         }
         out
+    }
+
+    /// Whether `option allbackups` is on for this backend and has an effect. On a backend
+    /// with no backup server the option is read and dropped, with a note when the backend
+    /// wrote it itself.
+    fn all_backups(&mut self, lines: &[Line<'a>], servers: &[Server<'a>]) -> bool {
+        let found = setting(
+            lines,
+            "allbackups",
+            |l| l.name() == "option" && l.arg(0) == "allbackups",
+            &mut self.report,
+        );
+        let Setting::One(line) = found else {
+            return false;
+        };
+        if line.args().len() != 1 {
+            return false;
+        }
+        self.report.done(&line);
+        if servers.iter().any(|s| s.backup) {
+            return true;
+        }
+        if !line.inherited {
+            self.report.note(
+                line.d.line,
+                "option allbackups has no effect: no server in this backend is a backup",
+            );
+        }
+        false
+    }
+
+    /// HAProxy leaves a server that has no `check` in rotation whatever happens, so it
+    /// never reaches a backup; anvil does after failed connects.
+    fn unchecked_backups(&mut self, servers: &[Server<'a>]) {
+        if servers.iter().all(|s| s.backup || s.check) {
+            return;
+        }
+        for s in servers.iter().filter(|s| s.backup) {
+            self.report
+                .approximate(&s.line, false, BACKUP_WITHOUT_CHECK);
+        }
     }
 
     /// The `max_connections` of servers that all have a `maxconn` above 0: their sum, at
@@ -1086,6 +1162,7 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
         timing: (2000, 2, 3),
         tls: None,
         maxconn: None,
+        backup: false,
     };
     let mut words = TlsWords::default();
     let mut seen = BTreeSet::new();
@@ -1098,6 +1175,7 @@ fn server<'a>(line: &Line<'a>) -> Result<(Server<'a>, bool), String> {
         let mut value = || options.next().map(String::as_str).unwrap_or("");
         match option {
             "check" => server.check = true,
+            "backup" => server.backup = true,
             "inter" => server.timing.0 = millis(value()).ok_or("bad inter")?,
             "rise" => server.timing.1 = number(value()).ok_or("bad rise")?,
             "fall" => server.timing.2 = number(value()).ok_or("bad fall")?,
