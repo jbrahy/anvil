@@ -1,0 +1,17 @@
+[package]
+name = "anvil-peers"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anvil-policy = { path = "../anvil-policy" }
+anvil-stick = { path = "../anvil-stick" }
+aws-lc-rs = "1.19.0"
+
+[lints]
+workspace = true

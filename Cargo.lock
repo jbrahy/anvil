@@ -259,6 +259,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-peers"
+version = "0.9.0"
+dependencies = [
+ "anvil-policy",
+ "anvil-stick",
+ "aws-lc-rs",
+]
+
+[[package]]
 name = "anvil-policy"
 version = "0.9.0"
 dependencies = [
