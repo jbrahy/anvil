@@ -85,6 +85,17 @@ pub(crate) fn duration(ms: u64) -> Value {
     string(format!("{ms}ms"))
 }
 
+/// `ms` in the largest of anvil's units (`h`, `m`, `s`, `ms`) that holds it exactly.
+pub(crate) fn exact_duration(ms: u64) -> Value {
+    let unit = [(3_600_000, "h"), (60_000, "m"), (1000, "s")]
+        .into_iter()
+        .find(|(size, _)| ms.is_multiple_of(*size));
+    match unit {
+        Some((size, name)) => string(format!("{}{name}", ms / size)),
+        None => duration(ms),
+    }
+}
+
 /// A plain decimal number.
 pub(crate) fn number(value: &str) -> Option<u64> {
     value

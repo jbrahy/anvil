@@ -78,6 +78,9 @@ cp conv/anvil.toml conv/shadow.toml
 
 In `conv/shadow.toml`:
 
+- [ ] **Delete line 2, `# INCOMPLETE: ...`,** once you have read `unsupported.txt`: anvil
+      refuses to load a config that still has it (see
+      [Importing from HAProxy](running.md#importing-from-haproxy)).
 - [ ] **Change every `bind`.** The converter writes the ports HAProxy holds. Use free ports
       above 1024 on loopback, for example `bind = ["127.0.0.1:18080"]` and
       `bind = ["127.0.0.1:18443"]`.

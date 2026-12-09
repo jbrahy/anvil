@@ -249,6 +249,57 @@ set_header = { name = "Location", value = "{path}/", always = true }
     assert!(up.seen().is_empty());
 }
 
+/// `{uri}` end to end: the raw path and query, an empty query kept, slashes from the path
+/// never a host, and an absolute-form or authority-form target refused before any rule,
+/// so its scheme and host can never reach a Location.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uri_redirects_and_never_carries_a_client_host() {
+    let up = upstream(|_| ok("hello")).await;
+    let rules = r#"
+[[listeners.rules]]
+match = { path = { prefix = "/bare" } }
+then = [{ redirect = { status = 302, location = "{uri}" } }]
+
+[[listeners.rules]]
+then = [{ redirect = { status = 301, location = "https://{host}{uri}" } }]
+"#;
+    let anvil = start(&config(up.addr, "5s", "", rules)).await;
+    let mut c = anvil.connect().await;
+    let mut next = async |target: &str, host: &str| {
+        let req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        c.stream.write_all(req.as_bytes()).await.unwrap();
+        read_response(&mut c, false).await.unwrap()
+    };
+    for (target, host, want) in [
+        ("/p?q=1", "Example.TEST:8080", "https://example.test/p?q=1"),
+        ("/p?", "example.test", "https://example.test/p?"),
+        ("/p", "example.test", "https://example.test/p"),
+        ("/bare?x", "example.test", "/bare?x"),
+        ("//bare/x?y", "example.test", "/bare/x?y"),
+    ] {
+        let r = next(target, host).await;
+        assert!(r.status == 301 || r.status == 302, "{target}: {}", r.status);
+        assert_eq!(r.header("location").unwrap(), want, "{target}");
+    }
+    for target in ["http://evil.example/p?q", "evil.example:443"] {
+        let r = anvil
+            .roundtrip(&format!(
+                "GET {target} HTTP/1.1\r\nHost: example.test\r\n\r\n"
+            ))
+            .await;
+        assert_eq!(r.status, 400, "{target}");
+        assert_eq!(r.header("location"), None, "{target}");
+    }
+    // Without a Host no rule runs, so `https://{host}{uri}` never becomes `https:///p`
+    // (HAProxy's `redirect scheme https` would send that).
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let r = anvil.roundtrip(&format!("GET /p {version}\r\n\r\n")).await;
+        assert_eq!(r.status, 400, "{version}");
+        assert_eq!(r.header("location"), None, "{version}");
+    }
+    assert!(up.seen().is_empty());
+}
+
 const ADMIN_EXCEPT_PUBLIC: &str = r#"
 [[listeners.rules]]
 match = { all = [{ path = { prefix = "/admin/" } }, { not = { path = { prefix = "/admin/public/" } } }] }

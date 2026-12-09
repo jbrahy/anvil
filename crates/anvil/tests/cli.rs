@@ -324,6 +324,66 @@ fn broken_config_exits_1_with_all_errors() {
     assert!(lines.iter().all(|l| l.starts_with("error: ")), "{stderr}");
 }
 
+/// Regression caught: `validate` (plain or `-v`), `explain`, or a refusal prints a
+/// health header value, which is often a token.
+#[test]
+fn health_header_values_are_never_printed() {
+    const SECRET: &str = "s3cr3t-health-token";
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let src = std::fs::read_to_string(&cfg).unwrap();
+    let with = |value: &str| {
+        src.replace(
+            "[upstreams.sms_proxy]\nservers = [\"127.0.0.1:8080\"]\n",
+            &format!(
+                "[upstreams.sms_proxy]\nservers = [\"127.0.0.1:8080\"]\nhealth = {{ path = \"/h\", headers = {{ \"X-Check-Token\" = {value:?} }} }}\n"
+            ),
+        )
+    };
+    assert_ne!(with(SECRET), src, "the upstream was not found");
+    std::fs::write(&cfg, with(SECRET)).unwrap();
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    for args in [vec!["validate"], vec!["validate", "-v"]] {
+        let out = anvil().args(&args).arg(&cfg).assert().success();
+        let out = text(out.get_output());
+        assert!(!out.contains(SECRET), "{args:?}: {out}");
+    }
+    let out = anvil()
+        .arg("explain")
+        .arg(&cfg)
+        .args(["--listener", "https", "--host", "a.example", "--path", "/"])
+        .assert()
+        .success();
+    let out = text(out.get_output());
+    assert!(!out.contains(SECRET), "{out}");
+
+    // Refused values: too long, and a control character.
+    for bad in [
+        format!("{SECRET}{}", "a".repeat(1024)),
+        format!("{SECRET}\t"),
+    ] {
+        std::fs::write(&cfg, with(&bad)).unwrap();
+        for cmd in ["validate", "explain"] {
+            let mut c = anvil();
+            c.arg(cmd).arg(&cfg);
+            if cmd == "explain" {
+                c.args(["--listener", "https", "--host", "a.example", "--path", "/"]);
+            }
+            let out = c.assert().code(1);
+            let out = text(out.get_output());
+            assert!(out.contains("X-Check-Token"), "{cmd}: {out}");
+            assert!(!out.contains(SECRET), "{cmd}: {out}");
+        }
+    }
+}
+
 #[test]
 fn explain_with_broken_config_exits_1() {
     let tmp = tempfile::tempdir().unwrap();
@@ -764,6 +824,48 @@ fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(HAPROXY).join(name)
 }
 
+const INCOMPLETE_REFUSAL: &str = "this config has an `# INCOMPLETE:` line in its first 10 \
+                                  lines (written by anvil import when a config is not fully \
+                                  translated); review unsupported.txt, then delete the line";
+
+/// `config` is an import marked INCOMPLETE on line 2: `validate`, `run` and `explain`
+/// refuse it, naming the file and line. Then the line is deleted and `validate` runs
+/// again, its result returned.
+fn refused_until_reviewed(config: &Path) -> assert_cmd::assert::Assert {
+    let explain = ["--listener", "web", "--host", "example.com", "--path", "/"];
+    for (command, extra) in [
+        ("validate", &[][..]),
+        ("run", &[][..]),
+        ("explain", &explain[..]),
+    ] {
+        anvil()
+            .arg(command)
+            .arg(config)
+            .args(extra)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!(
+                "error: {}:2: {INCOMPLETE_REFUSAL}\n",
+                config.display()
+            ));
+    }
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(
+        text.lines().nth(1).unwrap().starts_with("# INCOMPLETE: "),
+        "{text}"
+    );
+    let reviewed: String = text
+        .lines()
+        .enumerate()
+        .filter(|(n, _)| *n != 1)
+        .map(|(_, l)| format!("{l}\n"))
+        .collect();
+    std::fs::write(config, reviewed).unwrap();
+    anvil().arg("validate").arg(config).assert()
+}
+
 #[test]
 fn exit_code_matches_report_state() {
     let tmp = tempfile::tempdir().unwrap();
@@ -795,11 +897,7 @@ fn exit_code_matches_report_state() {
             count > 0 && last.contains(&format!("{count} APPROXIMATE")),
             "{last}"
         );
-        anvil()
-            .arg("validate")
-            .arg(out.join("anvil.toml"))
-            .assert()
-            .code(0);
+        refused_until_reviewed(&out.join("anvil.toml")).code(0);
     }
     // Regression: the printed report shows a password from the config.
     import(&fixture("unsupported.cfg"), &tmp.path().join("u"), &[])
@@ -833,6 +931,35 @@ fn exit_code_matches_report_state() {
     .unwrap();
     import(&src.join("a.cfg"), &src, &[]).code(2);
     assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1);
+}
+
+/// A compile error of the output names what is wrong past the quoted values it hides.
+#[test]
+fn an_output_compile_error_is_printed_past_its_quotes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = tmp.path().join("ca.pem");
+    std::fs::write(
+        &ca,
+        "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("a.cfg");
+    std::fs::write(
+        &cfg,
+        format!(
+            "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+             default_backend app\nbackend app\n server s1 192.0.2.1:443 ssl verify \
+             required ca-file {} sni str(app.example.com)\n",
+            ca.display()
+        ),
+    )
+    .unwrap();
+    import(&cfg, &tmp.path().join("out"), &[])
+        .code(2)
+        .stderr(predicates::str::contains(format!(
+            "tls.ca_file {}",
+            ca.display()
+        )));
 }
 
 #[test]
@@ -880,18 +1007,142 @@ fn output_written_even_with_unsupported_directives() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("out");
     import(&fixture("unsupported.cfg"), &out, &[]).code(1);
-    anvil()
-        .arg("validate")
-        .arg(out.join("anvil.toml"))
-        .assert()
-        .success()
-        .stdout(predicates::str::starts_with("ok: 1 listeners"));
     let report = std::fs::read_to_string(out.join("unsupported.txt")).unwrap();
     assert!(report.contains("frobnicate"), "{report}");
     // Regression: unsupported.txt holds a password from the config.
     assert!(!report.contains("not-a-real-password"), "{report}");
+    refused_until_reviewed(&out.join("anvil.toml"))
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"));
+}
+
+/// End to end: an import with one directive it cannot translate is refused by `validate`
+/// and `run` until the operator deletes the INCOMPLETE line, and then loads.
+#[test]
+fn an_incomplete_import_is_refused_until_its_marker_is_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("one.cfg");
+    std::fs::write(
+        &cfg,
+        "defaults\n    mode http\nfrontend web\n    bind 127.0.0.1:18080\n    \
+         frobnicate the widget\n    default_backend app\nbackend app\n    \
+         server a 127.0.0.1:19001\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("out");
+    import(&cfg, &out, &[]).code(1);
+    let report = std::fs::read_to_string(out.join("unsupported.txt")).unwrap();
+    assert!(report.contains("frobnicate"), "{report}");
     let toml = std::fs::read_to_string(out.join("anvil.toml")).unwrap();
-    assert!(toml.lines().take(3).any(|l| l.contains("INCOMPLETE")));
+    assert!(
+        toml.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("# INCOMPLETE: 1 items "),
+        "{toml}"
+    );
+    refused_until_reviewed(&out.join("anvil.toml"))
+        .success()
+        .stdout(predicates::str::starts_with("ok: 1 listeners"));
+}
+
+/// A config with one Lua service, `lua.follow`, ahead of a `use_backend`.
+const SERVICE_CFG: &str = "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n \
+                           http-request use-service lua.follow if { path_beg /A }\n \
+                           use_backend other if { path_beg /b }\n default_backend app\n\
+                           backend app\n server a 192.0.2.10:80\nbackend other\n \
+                           server b 192.0.2.11:80\n";
+
+/// `--service follow=click_redirect`: the handler stub is refused for the INCOMPLETE
+/// line, then for its empty key, and loads once it is filled.
+#[test]
+fn a_service_stub_is_refused_until_it_is_filled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("svc.cfg");
+    std::fs::write(&cfg, SERVICE_CFG).unwrap();
+    let out = tmp.path().join("out");
+    import(&cfg, &out, &["--service", "follow=click_redirect"])
+        .code(1)
+        .stdout(predicates::str::contains("click_server_url"));
+    let config = out.join("anvil.toml");
+    refused_until_reviewed(&config)
+        .code(1)
+        .stderr(predicates::str::contains("click_server_url"));
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("click_server_url = \"\""), "{text}");
+    let filled = text.replace(
+        "click_server_url = \"\"",
+        "click_server_url = \"http://click.example.com/c\"",
+    );
+    std::fs::write(&config, filled).unwrap();
+    anvil().arg("validate").arg(&config).assert().success();
+    for (path, outcome) in [("/Atoken", "handler click_redirect"), ("/b", "site=other")] {
+        anvil()
+            .arg("explain")
+            .arg(&config)
+            .args(["--listener", "web", "--host", "example.com", "--path", path])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(outcome));
+    }
+    // A static_files stub's empty root is refused too.
+    let out = tmp.path().join("static");
+    import(&cfg, &out, &["--service", "follow=static_files"]).code(1);
+    refused_until_reviewed(&out.join("anvil.toml"))
+        .code(1)
+        .stderr(predicates::str::contains(
+            "[handlers.static_files.follow] root",
+        ));
+}
+
+/// Every `--service` mistake is an error naming the flag, and nothing is written.
+#[test]
+fn service_flag_errors_name_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let long = format!("{}=static_files", "a".repeat(65));
+    for bad in [
+        "follow=nope",
+        "fol low=click_redirect",
+        long.as_str(),
+        "follow",
+    ] {
+        import(&fixture("chain.cfg"), &out, &["--service", bad])
+            .code(2)
+            .stderr(predicates::str::contains("--service"));
+        assert!(!out.exists(), "{bad}");
+    }
+    let many: Vec<String> = (0..17).map(|i| format!("s{i}=static_files")).collect();
+    let args = |n: usize| -> Vec<&str> {
+        many[..n]
+            .iter()
+            .flat_map(|s| ["--service", s.as_str()])
+            .collect()
+    };
+    import(&fixture("chain.cfg"), &out, &args(17))
+        .code(2)
+        .stderr(predicates::str::contains("--service"))
+        .stderr(predicates::str::contains("16"));
+    import(
+        &fixture("chain.cfg"),
+        &out,
+        &[
+            "--service",
+            "a=static_files",
+            "--service",
+            "a=click_redirect",
+        ],
+    )
+    .code(2)
+    .stderr(predicates::str::contains("--service"));
+    assert!(!out.exists());
+    // Sixteen are accepted; one no rule uses is said, not silent.
+    let long = format!("{}=static_files", "b".repeat(64));
+    let mut sixteen = args(15);
+    sixteen.extend(["--service", long.as_str()]);
+    import(&fixture("chain.cfg"), &out, &sixteen)
+        .code(0)
+        .stdout(predicates::str::contains("--service s0=static_files"));
 }
 
 #[test]

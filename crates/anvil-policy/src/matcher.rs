@@ -43,7 +43,7 @@ pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| regex_error(pattern, &e))
+        .map_err(|e| regex_error(&e))
 }
 
 /// As `build_regex`, for matching bytes that need not be UTF-8 (header values).
@@ -54,7 +54,19 @@ fn build_bytes_regex(pattern: &str) -> Result<regex::bytes::Regex, String> {
     regex::bytes::RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| regex_error(pattern, &e))
+        .map_err(|e| regex_error(&e))
+}
+
+/// Whether `pattern` is a header regex a config may hold: within the length and
+/// compiled-size limits, in the syntax `header = { regex = ... }` compiles.
+pub fn check_header_regex(pattern: &str) -> Result<(), String> {
+    build_bytes_regex(pattern).map(|_| ())
+}
+
+/// Whether `pattern` is a path regex a config may hold: within the length and
+/// compiled-size limits, in the syntax `path = { regex = ... }` compiles.
+pub fn check_path_regex(pattern: &str) -> Result<(), String> {
+    build_regex(pattern).map(|_| ())
 }
 
 fn check_regex_len(pattern: &str) -> Result<(), String> {
@@ -64,16 +76,25 @@ fn check_regex_len(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The regex error spans several lines; keep the diagnostic on one.
-fn regex_error(pattern: &str, e: &regex::Error) -> String {
-    let detail: Vec<String> = e
-        .to_string()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
-    format!("bad regex {pattern:?}: {}", detail.join(" "))
+/// The regex error, on one line and without the pattern: a pattern compared with a
+/// credential header can hold the credential, and the error reaches logs and terminals.
+fn regex_error(e: &regex::Error) -> String {
+    match e {
+        regex::Error::CompiledTooBig(limit) => {
+            format!("bad regex: it compiles larger than the limit of {limit} bytes")
+        }
+        // The syntax error quotes the pattern with a caret under the fault; only its
+        // `error:` line names the kind.
+        regex::Error::Syntax(text) => match text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("error:"))
+            .next()
+        {
+            Some(kind) => format!("bad regex: {}", kind.trim()),
+            None => "bad regex: invalid syntax".to_string(),
+        },
+        _ => "bad regex".to_string(),
+    }
 }
 
 /// A regex compared by its pattern string.

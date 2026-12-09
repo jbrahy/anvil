@@ -7,15 +7,20 @@
 mod backend;
 mod cond;
 mod files;
+mod forwardfor;
 mod frontend;
+mod regex;
 mod report;
 mod rules;
 mod section;
+mod service;
+mod settings;
 mod values;
 
 pub use files::{CopiedFile, CopiedKind};
 pub(crate) use report::{MARKER, describe, printable};
 pub use report::{Note, Unsupported};
+pub use service::{HandlerKind, MAX_SERVICES, Options, Service};
 
 use crate::{HaproxyConfig, Section, SectionKind};
 use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile};
@@ -88,7 +93,7 @@ impl MapResult {
                 entries,
             };
             match f.kind {
-                CopiedKind::Map => data.maps.insert(f.name.clone(), raw),
+                CopiedKind::Map | CopiedKind::SuffixMap => data.maps.insert(f.name.clone(), raw),
                 _ => data.lists.insert(f.name.clone(), raw),
             };
         }
@@ -177,6 +182,10 @@ impl<'a> Proxy<'a> {
 
 pub(crate) struct Mapper<'a> {
     cfg: &'a HaproxyConfig,
+    /// What the operator adds (`--service`).
+    options: &'a Options,
+    /// Lines of emitted `use-service` rules, with the Lua service each maps.
+    pub services_used: BTreeMap<usize, String>,
     pub report: Report,
     pub files: Files,
     /// `[stick_tables]` and what `rate` criteria need of them.
@@ -193,11 +202,44 @@ pub(crate) struct Mapper<'a> {
     pub rate_routed: bool,
     /// Backend rules answering 429 with no rate match of their own phase before them.
     pub unrated_429: Vec<Line<'a>>,
+    /// What the whole config says about Host variables, X-Forwarded-For and set-src.
+    pub idioms: rules::Idioms,
+    /// What holds for the rules being translated now.
+    pub chain: rules::Chain,
+    /// What holds on every way from a translated frontend to each backend.
+    pub reach: BTreeMap<String, rules::Chain>,
+    /// Rules setting a variable from the Host, by line: they emit nothing, and readers
+    /// of the variable use `{host}`.
+    pub host_writers: BTreeMap<usize, (Line<'a>, String)>,
+    /// The first rule setting X-Forwarded-For from `%[src]`.
+    pub xff_line: Option<Line<'a>>,
+    /// The backends reached on some way without such a rule or `option forwardfor`.
+    pub xff_bare: Vec<String>,
+    /// Plain `option forwardfor` lines, settled once every rule is known.
+    pub forwardfor_pending: Vec<forwardfor::Pending<'a>>,
+    /// `[trusted_proxies]`, from translated `set-src` rules.
+    pub trusted: Table,
+    /// The lines of the translated `set-src` rules.
+    pub real_ip_lines: BTreeSet<usize>,
+    /// Emitted rules reading the client address, with the translated set-src before
+    /// them and whether they set a header to `%[src]`.
+    pub src_readers: Vec<(Line<'a>, Option<usize>, bool)>,
+    /// Lists merged into a trusted proxy's: written only if something else names them.
+    pub merged_from: BTreeSet<String>,
 }
 
 /// Translate `cfg`. Map and list files are read from `base_dir`, the config's directory,
 /// and nowhere else.
 pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> {
+    map_with(cfg, base_dir, &Options::default())
+}
+
+/// [`map`], with what the operator adds (`--service`).
+pub fn map_with(
+    cfg: &HaproxyConfig,
+    base_dir: &Path,
+    options: &Options,
+) -> Result<MapResult, MapError> {
     let base_dir = std::fs::canonicalize(base_dir).ok();
     let moved = cfg
         .sections
@@ -206,6 +248,8 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         .any(|d| d.name == "default-path");
     let mut m = Mapper {
         cfg,
+        options,
+        services_used: BTreeMap::new(),
         report: Report::default(),
         files: Files::new(base_dir.clone().filter(|_| !moved)),
         stick: Table::new(),
@@ -218,6 +262,17 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
         tls: false,
         rate_routed: false,
         unrated_429: Vec::new(),
+        idioms: rules::Idioms::new(cfg),
+        chain: rules::Chain::default(),
+        reach: BTreeMap::new(),
+        host_writers: BTreeMap::new(),
+        xff_line: None,
+        xff_bare: Vec::new(),
+        forwardfor_pending: Vec::new(),
+        trusted: Table::new(),
+        real_ip_lines: BTreeSet::new(),
+        src_readers: Vec::new(),
+        merged_from: BTreeSet::new(),
     };
     section::preflight(cfg, &mut m.report);
     let global = m.global();
@@ -241,6 +296,7 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
     }
     // Only what the backends add is wanted: frontend rules run before any use_backend.
     m.unrated_429.clear();
+    m.reach = frontend::reach(&fronts, &proxies);
     for p in proxies.iter().filter(|p| p.problem.is_none() && p.serves()) {
         let before = State {
             taint: seen.taint.clone(),
@@ -268,9 +324,38 @@ pub fn map(cfg: &HaproxyConfig, base_dir: &Path) -> Result<MapResult, MapError> 
             m.report.approximate(&line, false, rules::RETRY_AFTER);
         }
     }
+    let forwardfor = m.forwardfor_read(&proxies);
+    if !m.xff_bare.is_empty()
+        && let Some(line) = m.xff_line.map(|l| l.d.line).or(forwardfor)
+    {
+        m.report.note(line, rules::xff_some(&m.xff_bare));
+    }
+    m.src_readers_read();
+    m.host_writers_read();
     m.unread_acls(&proxies);
+    m.harmless_settings();
     m.sweep();
     m.assemble(global, base_dir)
+}
+
+/// `name` as a TOML key: bare when it may be, else quoted (a Lua service name holds no
+/// character a quoted key escapes).
+fn toml_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        name.to_string()
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
+/// A global directive HAProxy applies to the TLS toward servers.
+fn server_tls_default(name: &str) -> bool {
+    name.starts_with("ssl-default-server-")
+        || matches!(name, "ssl-security-level" | "ssl-server-verify")
 }
 
 impl<'a> Mapper<'a> {
@@ -304,6 +389,14 @@ impl<'a> Mapper<'a> {
                     .report
                     .reject(&l, "anvil's max_connections is 1 to 1000000"),
             }
+        }
+        for l in lines.iter().filter(|l| server_tls_default(l.name())) {
+            self.report.reject(
+                l,
+                "HAProxy applies it to the TLS of every ssl server; anvil's upstream TLS keeps \
+                 its own versions (1.2 and 1.3), cipher suites, groups and signature \
+                 schemes, and takes verify from each server line, so it is not carried over",
+            );
         }
         let user = |l: &Line| l.name() == "user";
         if let Setting::One(l) = setting(&lines, "user", user, &mut self.report)
@@ -460,6 +553,46 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// Mark each header set to `%[src]` when something that is not a translated
+    /// `http-request set-src` may change the address HAProxy has there, and point every
+    /// other reader of the address after a translated set-src back to it. A condition
+    /// or track reading an address something untranslated changed is refused already.
+    fn src_readers_read(&mut self) {
+        let changes = self.src_changed();
+        for (line, real_ip, header) in std::mem::take(&mut self.src_readers) {
+            if header && changes {
+                self.report.approximate(&line, true, rules::XFF_SET_SRC);
+            } else if let Some(at) = real_ip {
+                self.report.note(line.d.line, rules::after_real_ip(at));
+            }
+        }
+    }
+
+    /// Something that is not a translated `http-request set-src` may change the address
+    /// HAProxy has for the client.
+    fn src_changed(&self) -> bool {
+        self.cfg
+            .sections
+            .iter()
+            .flat_map(|s| &s.directives)
+            .filter(|d| {
+                std::iter::once(&d.name)
+                    .chain(&d.args)
+                    .any(|w| cond::SRC_CHANGES.contains(&w.as_str()))
+            })
+            .any(|d| {
+                let translated = d.name == "http-request"
+                    && d.args.first().is_some_and(|a| a == "set-src")
+                    && self.real_ip_lines.contains(&d.line)
+                    && !self
+                        .report
+                        .unsupported
+                        .iter()
+                        .any(|u| u.line == d.line && !u.is_approximate());
+                !translated
+            })
+    }
+
     /// An ACL nothing translated: either nothing names it (no effect, here or in
     /// HAProxy), or every rule that does was left out.
     fn unread_acls(&mut self, proxies: &[Proxy]) {
@@ -519,6 +652,86 @@ impl<'a> Mapper<'a> {
         }
     }
 
+    /// Leave out the copies of list files merged into a trusted proxy's list that no
+    /// rule or trusted proxy names.
+    fn drop_merged(&mut self) {
+        fn strings<'v>(v: &'v Value, out: &mut BTreeSet<&'v str>) {
+            match v {
+                Value::String(s) => {
+                    out.insert(s.strip_prefix('@').unwrap_or(s));
+                }
+                Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                Value::Table(t) => t.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut named = BTreeSet::new();
+        let tables = self.sites.values().flat_map(|s| {
+            s.rules
+                .rules
+                .iter()
+                .chain(s.response.iter().map(|(_, op)| op))
+        });
+        for t in tables.chain(std::iter::once(&self.trusted)) {
+            t.values().for_each(|v| strings(v, &mut named));
+        }
+        self.listeners.iter().for_each(|v| strings(v, &mut named));
+        let orphan: BTreeSet<String> = self
+            .merged_from
+            .iter()
+            .filter(|n| !named.contains(n.as_str()))
+            .cloned()
+            .collect();
+        self.files.copied.retain(|f| !orphan.contains(&f.name));
+    }
+
+    /// `[handlers]`: a stub for each `--service` a translated rule uses, its required
+    /// key empty so `anvil validate` refuses it until the operator fills it. A
+    /// `--service` no rule uses is noted.
+    fn handler_stubs(&mut self) -> Table {
+        let used: BTreeSet<&str> = self.services_used.values().map(String::as_str).collect();
+        let mut out = Table::new();
+        for service in self.options.services() {
+            if !used.contains(service.lua.as_str()) {
+                self.report.note(
+                    0,
+                    format!(
+                        "--service {service} was given but no translated `use-service lua.{}` \
+                         rule uses it, so no handler is written for it",
+                        service.lua
+                    ),
+                );
+                continue;
+            }
+            let key = service.kind.required();
+            let stub = table([(key, string(""))]);
+            let block = match service.kind {
+                HandlerKind::ClickRedirect => {
+                    out.insert("click_redirect".to_string(), Value::Table(stub));
+                    "[handlers.click_redirect]".to_string()
+                }
+                HandlerKind::StaticFiles => {
+                    let files = out
+                        .entry("static_files")
+                        .or_insert_with(|| Value::Table(Table::new()));
+                    if let Value::Table(files) = files {
+                        files.insert(service.lua.clone(), Value::Table(stub));
+                    }
+                    format!("[handlers.static_files.{}]", toml_key(&service.lua))
+                }
+            };
+            self.report.note(
+                0,
+                format!(
+                    "{block} is a stub for the Lua service {}: fill in {key}; anvil validate \
+                     refuses it until then",
+                    service.lua
+                ),
+            );
+        }
+        out
+    }
+
     fn assemble(mut self, global: Table, base_dir: Option<PathBuf>) -> Result<MapResult, MapError> {
         let mut root = Table::new();
         let section = |root: &mut Table, name: &str, value: Table| {
@@ -527,12 +740,17 @@ impl<'a> Mapper<'a> {
             }
         };
         section(&mut root, "global", global);
+        self.drop_merged();
         let mut maps = Table::new();
         let mut lists = Table::new();
         for f in &self.files.copied {
             let mut def = table([("file", string(&f.target))]);
             let kind = match f.kind {
                 CopiedKind::Map => None,
+                CopiedKind::SuffixMap => {
+                    def.insert("match".to_string(), string("suffix"));
+                    None
+                }
                 CopiedKind::HostList => Some("host"),
                 CopiedKind::CidrList => Some("cidr"),
             };
@@ -548,6 +766,11 @@ impl<'a> Mapper<'a> {
         }
         section(&mut root, "maps", maps);
         section(&mut root, "lists", lists);
+        section(
+            &mut root,
+            "trusted_proxies",
+            std::mem::take(&mut self.trusted),
+        );
         let mut upstreams = Table::new();
         let mut sites = Table::new();
         for (name, site) in std::mem::take(&mut self.sites) {
@@ -573,6 +796,8 @@ impl<'a> Mapper<'a> {
         section(&mut root, "upstreams", upstreams);
         section(&mut root, "sites", sites);
         section(&mut root, "stick_tables", std::mem::take(&mut self.stick));
+        let handlers = self.handler_stubs();
+        section(&mut root, "handlers", handlers);
         if self.tls {
             let dir = format!("{CERT_STORE}/certs");
             section(&mut root, "tls", table([("cert_dir", string(&dir))]));
@@ -597,6 +822,9 @@ impl<'a> Mapper<'a> {
         report.unsupported.sort_by_key(|u| u.line);
         report.notes.sort_by_key(|n| n.line);
 
+        // The INCOMPLETE line goes on line 2, right under the generated-by line, where
+        // loading looks for it (`anvil_config::load`): such a config is
+        // refused until the operator deletes it.
         let mut text = MARKER.to_string();
         if !report.unsupported.is_empty() {
             let all = &report.unsupported;
@@ -604,9 +832,10 @@ impl<'a> Mapper<'a> {
             let approximate = all.iter().filter(|u| u.is_approximate()).count();
             let _ = writeln!(
                 text,
-                "# INCOMPLETE: {} items were not translated exactly ({approximate} \
+                "{} {} items were not translated exactly ({approximate} \
                  APPROXIMATE, {security} SECURITY, an entry can be both); see \
                  unsupported.txt",
+                anvil_config::INCOMPLETE_MARKER,
                 all.len()
             );
         }

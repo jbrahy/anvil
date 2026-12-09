@@ -3,7 +3,7 @@
 //! run on real time with short intervals; the passive timer test uses paused time.
 
 use anvil_config::Duration;
-use anvil_config::schema::{HealthCheck, Upstream, UpstreamTls};
+use anvil_config::schema::{HealthCheck, HealthHeaders, HealthKind, Upstream, UpstreamTls};
 use anvil_policy::Host;
 use anvil_proxy::{ProxyBody, ProxyError, Upstreams};
 use bytes::Bytes;
@@ -157,26 +157,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 fn tls_server(sans: &[&str]) -> Arc<rustls::ServerConfig> {
-    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.subject_alt_names = sans
-        .iter()
-        .map(|s| rcgen::SanType::DnsName((*s).try_into().unwrap()))
-        .collect();
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        )
-        .unwrap(),
-    )
+    tls_server_and_pem(sans).0
 }
 
 fn ms(n: u64) -> Duration {
@@ -185,12 +166,14 @@ fn ms(n: u64) -> Duration {
 
 fn health(interval: Duration) -> HealthCheck {
     HealthCheck {
-        path: CHECK.to_string(),
+        kind: HealthKind::Http,
+        path: Some(CHECK.to_string()),
         interval,
         timeout: ms(40),
-        method: "GET".to_string(),
+        method: None,
         host: None,
-        expect_status: "2xx".to_string(),
+        headers: None,
+        expect_status: None,
         rise: 2,
         fall: 3,
     }
@@ -308,7 +291,7 @@ async fn expect_status_classes() {
     for (expect, status) in [("2xx,3xx", 302), ("200,204", 204)] {
         let o = origin(status).await;
         let mut h = health(ms(40));
-        h.expect_status = expect.to_string();
+        h.expect_status = Some(expect.to_string());
         let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
         until(|| o.checks().len() >= 6).await;
         assert_eq!(get(&ups).await, Ok(status), "{expect}");
@@ -316,7 +299,7 @@ async fn expect_status_classes() {
     // "200,204" refuses a 201.
     let o = origin(201).await;
     let mut h = health(ms(60));
-    h.expect_status = "200,204".to_string();
+    h.expect_status = Some("200,204".to_string());
     let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
     until_result(&ups, Err(ProxyError::NoServer)).await;
 }
@@ -328,7 +311,7 @@ async fn health_host_header_sent() {
     let o = origin(200).await;
     let mut h = health(ms(60));
     h.host = Some("app.internal".to_string());
-    h.method = "HEAD".to_string();
+    h.method = Some("HEAD".to_string());
     let _ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), None));
     until(|| !o.checks().is_empty()).await;
     let (line, host, _) = o.checks()[0].clone();
@@ -341,6 +324,132 @@ async fn health_host_header_sent() {
     until(|| !o.checks().is_empty()).await;
     assert_eq!(o.checks()[0].0, format!("GET {CHECK} HTTP/1.1"));
     assert_eq!(o.checks()[0].1, o.addr.to_string());
+}
+
+/// A loopback server that keeps the head of every request it gets and answers 200.
+async fn head_recorder() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = heads.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let h = h.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                h.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (addr, heads)
+}
+
+fn headers(pairs: &[(&str, &str)]) -> HealthHeaders {
+    HealthHeaders::from_iter(pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())))
+}
+
+/// Regression caught: `health.headers` are not sent, are sent before anvil's own headers
+/// or out of name order.
+#[tokio::test]
+async fn health_extra_headers_sent_after_own_in_name_order() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[
+        ("X-Zed", "last"),
+        ("Authorization", "Bearer abc"),
+        ("x-mid", "a b"),
+    ]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert_eq!(
+        head,
+        format!(
+            "GET {CHECK} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: anvil-health\r\nAccept: */*\r\nConnection: close\r\nAuthorization: Bearer abc\r\nX-Zed: last\r\nx-mid: a b\r\n\r\n"
+        )
+    );
+}
+
+/// Regression caught: a config built without validation (compile refuses these) injects
+/// a header or a second request through a value or name with CR or LF, or replaces Host.
+#[tokio::test]
+async fn health_invalid_extra_headers_are_never_sent() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[
+        ("X-Bad", "a\r\nX-Injected: 1"),
+        ("X-Bad2\r\nX-Injected", "1"),
+        ("Host", "evil.example"),
+        ("X-Good", "yes"),
+    ]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert!(!head.contains("Injected"), "{head:?}");
+    assert!(!head.contains("evil.example"), "{head:?}");
+    assert!(!head.contains("X-Bad"), "{head:?}");
+    assert!(
+        head.ends_with("Connection: close\r\nX-Good: yes\r\n\r\n"),
+        "{head:?}"
+    );
+}
+
+/// Regression caught: a configured `Accept` is sent next to anvil's own `Accept: */*`,
+/// so the origin sees two.
+#[tokio::test]
+async fn health_configured_accept_replaces_the_default() {
+    let (addr, heads) = head_recorder().await;
+    let mut h = health(ms(60));
+    h.headers = Some(headers(&[("accept", "application/json"), ("X-A", "1")]));
+    let _ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !heads.lock().unwrap().is_empty()).await;
+    let head = heads.lock().unwrap()[0].clone();
+    assert_eq!(
+        head,
+        format!(
+            "GET {CHECK} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: anvil-health\r\nConnection: close\r\nX-A: 1\r\naccept: application/json\r\n\r\n"
+        )
+    );
+}
+
+/// Regression caught: a config built without validation (compile refuses these) puts CR
+/// or LF into the request line or the Host header, injecting headers or a second request.
+/// A bad value fails the check instead; nothing is sent.
+#[tokio::test]
+async fn health_invalid_request_line_or_host_is_never_sent() {
+    let bad: [fn(&mut HealthCheck); 4] = [
+        |h| h.method = Some("GET /x HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET".to_string()),
+        |h| h.path = Some("/h\r\nX-Injected: 1".to_string()),
+        |h| h.path = Some("/h HTTP/1.1\r\nX-Injected: 1".to_string()),
+        |h| h.host = Some("a.test\r\nX-Injected: 1".to_string()),
+    ];
+    for set in bad {
+        let (addr, heads) = head_recorder().await;
+        let mut h = health(ms(60));
+        h.fall = 1;
+        set(&mut h);
+        let ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+        until(|| !healthy(&ups)).await;
+        tokio::time::sleep(Std::from_millis(150)).await;
+        let heads = heads.lock().unwrap();
+        assert!(heads.iter().all(|h| !h.contains("Injected")), "{heads:?}");
+        assert!(heads.is_empty(), "a request was sent: {heads:?}");
+    }
 }
 
 fn tls_cfg(verify: bool, sni: &str) -> UpstreamTls {
@@ -395,6 +504,171 @@ async fn tls_health_check() {
     ));
     until_result(&ups, Err(ProxyError::NoServer)).await;
     assert!(o.checks().is_empty());
+}
+
+fn tcp_health(interval: Duration) -> HealthCheck {
+    HealthCheck {
+        kind: HealthKind::Tcp,
+        path: None,
+        ..health(interval)
+    }
+}
+
+/// A loopback listener that accepts, keeps every connection open and never writes.
+/// Returns its address, the connections accepted and the bytes received on them.
+async fn silent() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (accepted, bytes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (a, b) = (accepted.clone(), bytes.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            a.fetch_add(1, Ordering::SeqCst);
+            let b = b.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = s.read(&mut chunk).await {
+                    if n == 0 {
+                        return;
+                    }
+                    b.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    (addr, accepted, bytes)
+}
+
+fn healthy(ups: &Upstreams) -> bool {
+    ups.servers().next().unwrap().healthy
+}
+
+/// Regression caught: a TCP check sends an HTTP request or waits for an answer, so a
+/// service that does not speak HTTP is marked down.
+#[tokio::test]
+async fn tcp_check_passes_on_connect_alone() {
+    let (addr, accepted, bytes) = silent().await;
+    let mut h = tcp_health(ms(60));
+    h.fall = 1;
+    let ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| accepted.load(Ordering::SeqCst) >= 4).await;
+    assert!(healthy(&ups), "a connect alone must pass");
+    assert_eq!(bytes.load(Ordering::SeqCst), 0, "a TCP check sent bytes");
+
+    // The same listener fails an HTTP check: it never answers.
+    let (addr, _, _) = silent().await;
+    let mut h = health(ms(60));
+    h.fall = 1;
+    let ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    until(|| !healthy(&ups)).await;
+}
+
+/// Regression caught: a TCP check passes without a connection, or `fall` and `rise` do
+/// not apply to it.
+#[tokio::test]
+async fn tcp_check_fails_on_a_closed_port_and_recovers() {
+    let addr = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let mut h = tcp_health(ms(60));
+    h.rise = 2;
+    h.fall = 3;
+    let ups = Upstreams::from_config(&cfg(&[addr], Some(h), None));
+    let t = Instant::now();
+    until(|| !healthy(&ups)).await;
+    // Down on the third failure: the first runs at once, then one per 60ms.
+    assert!(t.elapsed() >= Std::from_millis(100), "{:?}", t.elapsed());
+    // Open the port: back up after `rise` connects.
+    let l = TcpListener::bind(addr).await.unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let a = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            a.fetch_add(1, Ordering::SeqCst);
+            held.push(s);
+        }
+    });
+    until(|| healthy(&ups)).await;
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 2,
+        "up before rise connects"
+    );
+}
+
+/// A TLS server for `sans` and its certificate as PEM, to trust with `tls.ca_file`.
+fn tls_server_and_pem(sans: &[&str]) -> (Arc<rustls::ServerConfig>, String) {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = sans
+        .iter()
+        .map(|s| rcgen::SanType::DnsName((*s).try_into().unwrap()))
+        .collect();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .unwrap();
+    (Arc::new(config), cert.pem())
+}
+
+/// Regression caught: a TCP check on a TLS upstream passes on the connect alone, so a
+/// server whose TLS is broken or whose certificate fails verification stays up; or it
+/// ignores `ca_file` and fails a server traffic would accept.
+#[tokio::test]
+async fn tcp_check_on_tls_upstream_needs_the_handshake() {
+    // A listener that never speaks TLS: the handshake does not finish within timeout.
+    let (addr, accepted, _) = silent().await;
+    let mut h = tcp_health(ms(60));
+    h.fall = 1;
+    let ups = Upstreams::from_config(&cfg(
+        &[addr],
+        Some(h.clone()),
+        Some(tls_cfg(false, "fixed.test")),
+    ));
+    until(|| !healthy(&ups)).await;
+    assert!(accepted.load(Ordering::SeqCst) >= 1);
+    drop(ups);
+
+    // A certificate verification rejects: down.
+    let o = origin_on("127.0.0.1:0", 200, Some(tls_server(&["fixed.test"]))).await;
+    let ups = Upstreams::from_config(&cfg(
+        &[o.addr],
+        Some(h.clone()),
+        Some(tls_cfg(true, "fixed.test")),
+    ));
+    until(|| !healthy(&ups)).await;
+    drop(ups);
+
+    // The same certificate trusted through ca_file: the handshake completes, the server
+    // stays up, and no request is sent.
+    let (server, pem) = tls_server_and_pem(&["fixed.test"]);
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, pem).unwrap();
+    let o = origin_on("127.0.0.1:0", 200, Some(server)).await;
+    let tls = UpstreamTls {
+        ca_file: Some(ca),
+        ..tls_cfg(true, "fixed.test")
+    };
+    let ups = Upstreams::from_config(&cfg(&[o.addr], Some(h), Some(tls)));
+    until(|| o.accepted.load(Ordering::SeqCst) >= 4).await;
+    assert!(healthy(&ups), "a verified handshake must pass");
+    assert!(
+        o.seen.lock().unwrap().is_empty(),
+        "a TCP check sent a request"
+    );
 }
 
 /// Regression caught: connect failures are not counted (a dead server is dialed forever),

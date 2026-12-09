@@ -65,14 +65,15 @@ pub struct Note {
 
 /// Where anvil's behavior differs from HAProxy's whatever the config says.
 pub(crate) const BEHAVIOR: [&str; 8] = [
-    "anvil sets X-Forwarded-For, X-Real-IP and X-Forwarded-Proto itself, and drops \
-     Forwarded, other client forwarding headers and header names holding \"_\"",
+    "anvil sets X-Forwarded-For, X-Real-IP and X-Forwarded-Proto itself (the first two to \
+     the client address after any set_real_ip), and drops Forwarded, other client forwarding headers and header names holding \"_\"",
     "only GET, HEAD, POST, PUT, DELETE, OPTIONS and PATCH are served (501 otherwise); \
      encoded slashes, dot segments and other ambiguous paths get 400",
     "anvil's default limits apply: 10 MiB request bodies, 100 headers, 16 KiB of header \
      bytes, 5s header, 15s idle and 30s body timeouts",
-    "toward upstreams anvil waits 3s to connect and 60s for a response, never retries, and \
-     marks a server down for a while after 3 failed connects",
+    "toward upstreams anvil waits 3s to connect and 60s for a response unless the \
+     upstream's connect_timeout and timeout say otherwise, never retries, and marks a server \
+     down for a while after 3 failed connects",
     "answers anvil generates (deny, redirect, 503) have empty bodies; error files are not used",
     "over [global.limits] max_connections (when set) anvil closes new connections; \
      HAProxy queues them",
@@ -137,7 +138,25 @@ impl Report {
     /// A `use_backend` line, or an entry of its map, whose backend is lost. `reason`
     /// says what the output does with the requests instead.
     pub fn lost_backend(&mut self, line: &Line, reason: &str) {
+        self.refuse_security(line, reason);
+    }
+
+    /// `line` is not translated, and that is security relevant whatever its words.
+    pub fn refuse_security(&mut self, line: &Line, reason: &str) {
         let reason = format!("SECURITY: {reason}");
+        let d = line.d;
+        if self.seen.insert((d.line, reason.clone())) {
+            let section = line.section.label();
+            self.push(section, false, &d.name, &d.args, d.line, reason);
+        }
+    }
+
+    /// `line`'s health check is not emitted, or `line` is not translated for want of
+    /// one, while HAProxy checks the server. anvil then keeps routing to a server HAProxy
+    /// would take out, which may serve the wrong thing, so this is always security,
+    /// whatever the line's words.
+    pub fn reject_check(&mut self, line: &Line, reason: impl Into<String>) {
+        let reason = format!("SECURITY: {}", reason.into());
         let d = line.d;
         if self.seen.insert((d.line, reason.clone())) {
             let section = line.section.label();
@@ -271,7 +290,7 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         let own: Vec<String> = args.iter().map(|a| (*a).clone()).collect();
         return !harmless(directive, &own);
     }
-    const PARTS: [&str; 18] = [
+    const PARTS: [&str; 23] = [
         "deny",
         "reject",
         "tarpit",
@@ -290,6 +309,13 @@ fn is_security<'a>(directive: &'a str, args: impl Iterator<Item = &'a String>) -
         "allow",
         "set-src",
         "userlist",
+        // What HAProxy's upstream TLS takes ("ssl-server-verify" holds "verify").
+        "ssl-default-server",
+        "ssl-security-level",
+        "ssl-min-ver",
+        "ssl-max-ver",
+        // A script's tasks and init code can change maps, ACLs and servers.
+        "lua-load",
     ];
     std::iter::once(directive)
         .chain(args.into_iter().map(String::as_str))
@@ -341,15 +367,20 @@ fn redact(userlist: bool, directive: &str, args: &[String]) -> Vec<String> {
     }
     let mut out = Vec::with_capacity(args.len());
     let mut previous = directive.to_ascii_lowercase();
+    // The word before `previous`.
+    let mut before = String::new();
     let (mut rest, mut next) = (false, takes_secret(&previous));
     // `setenv <name> <value>`: the value is whatever the operator put there.
     let environment = matches!(directive, "setenv" | "presetenv");
     for (i, word) in args.iter().enumerate() {
         let w = word.to_ascii_lowercase();
-        if rest || next || (environment && i > 0) {
+        // `http-check send ... hdr <name> <value>`: a check header other than Host may
+        // carry a credential.
+        let check_header = directive == "http-check" && before == "hdr" && previous != "host";
+        if rest || next || (environment && i > 0) || check_header {
             out.push(REDACTED.to_string());
             next = false;
-            previous = w;
+            before = std::mem::replace(&mut previous, w);
             continue;
         }
         let names_header = matches!(
@@ -372,7 +403,16 @@ fn redact(userlist: bool, directive: &str, args: &[String]) -> Vec<String> {
         } else {
             out.push(redact_word(word));
         }
-        previous = w;
+        before = std::mem::replace(&mut previous, w);
+    }
+    // A CR or LF in a word starts headers HAProxy sends as written (the old
+    // `option httpchk <method> <uri> <version>\r\n<header>` form): whatever follows is
+    // not shown, whatever the header names.
+    for word in &mut out {
+        if let Some(at) = word.find(['\r', '\n']) {
+            word.truncate(at);
+            word.push_str(REDACTED);
+        }
     }
     out
 }

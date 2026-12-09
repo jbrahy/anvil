@@ -52,8 +52,8 @@ const EXPECTED: &str = "
     upstream.servers upstream.health upstream.connect_timeout upstream.timeout upstream.tls
     upstream.max_connections upstream.max_requests_per_client upstream.adaptive_limit=false server.literal server.hostname server.dns_ttl
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
-    health.path health.interval health.timeout health.method health.host health.expect_status
-    health.rise health.fall
+    health.kind=http health.kind=tcp health.path health.interval health.timeout health.method
+    health.host health.headers health.expect_status health.rise health.fall
     site.upstream site.rules site.response
     listener.name listener.bind listener.tls listener.cleartext listener.default_site
     listener.upgrade_idle_timeout listener.rules listener.response
@@ -481,27 +481,35 @@ impl Walk {
             *adaptive_limit == Some(false),
         );
         if let Some(HealthCheck {
+            kind,
             path,
             interval: _,
             timeout: _,
-            method: _,
+            method,
             host,
-            expect_status: _,
+            headers,
+            expect_status,
             rise: _,
             fall: _,
         }) = health
         {
-            self.see("health.path", !path.is_empty());
+            // The default kind must be written to count.
+            match kind {
+                HealthKind::Http => {
+                    self.written("health.kind=http", &["upstreams", name, "health", "kind"])
+                }
+                HealthKind::Tcp => self.see("health.kind=tcp", true),
+            }
+            self.see("health.path", path.is_some());
+            self.see("health.method", method.is_some());
             self.see("health.host", host.is_some());
+            self.see(
+                "health.headers",
+                headers.as_ref().is_some_and(|h| !h.is_empty()),
+            );
+            self.see("health.expect_status", expect_status.is_some());
             // These have defaults.
-            for key in [
-                "interval",
-                "timeout",
-                "method",
-                "expect_status",
-                "rise",
-                "fall",
-            ] {
+            for key in ["interval", "timeout", "rise", "fall"] {
                 self.written(
                     &format!("health.{key}"),
                     &["upstreams", name, "health", key],

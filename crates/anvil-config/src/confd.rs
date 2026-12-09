@@ -440,6 +440,7 @@ pub fn merge_files_sourced(files: &[PathBuf]) -> Result<(Table, Sources), Diagno
     };
     let src =
         std::fs::read_to_string(main).map_err(|e| diag(main, format!("cannot read file: {e}")))?;
+    crate::refuse_incomplete(&src, main)?;
     let mut table = parse_src(&src, main)?;
     let config = crate::parse_str(&src, main)?;
     let listeners: BTreeSet<String> = config.listeners.into_iter().map(|l| l.name).collect();
@@ -454,6 +455,7 @@ pub fn merge_files_sourced(files: &[PathBuf]) -> Result<(Table, Sources), Diagno
     merge_top_level(&mut merged, table, main, &mut owners)?;
     for file in members {
         let src = read_member(file)?;
+        crate::refuse_incomplete(&src, file)?;
         let table = parse_src(&src, file)?;
         check_member(&table, file, main, &listeners)?;
         toml::from_str::<Member>(&src).map_err(|e| Diagnostic {

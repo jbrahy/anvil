@@ -959,21 +959,30 @@ fn default_sni() -> String {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
-    /// Origin-form path, for example `/healthz`.
-    pub path: String,
+    /// `"http"` (the default) sends a request and reads the status; `"tcp"` passes on a
+    /// connect, plus the TLS handshake when the upstream has `tls`.
+    #[serde(default)]
+    pub kind: HealthKind,
+    /// Origin-form path, for example `/healthz`. Required for `kind = "http"`, refused
+    /// for `"tcp"`.
+    pub path: Option<String>,
     /// Time between checks of one server. Default 5s.
     #[serde(default = "default_interval")]
     pub interval: Duration,
-    /// Bound on one check, connect to status line. Default 2s; less than `interval`.
+    /// Bound on one check: connect to status line, or for `tcp` connect plus TLS handshake.
+    /// Default 2s; less than `interval`.
     #[serde(default = "default_check_timeout")]
     pub timeout: Duration,
-    #[serde(default = "default_method")]
-    pub method: String,
-    /// Host header (and TLS SNI) of the check. Default: the server address.
+    /// Default `"GET"`: see [`HealthCheck::method`]. HTTP only.
+    pub method: Option<String>,
+    /// Host header (and TLS SNI) of the check. Default: the server address. HTTP only.
     pub host: Option<String>,
-    /// Comma list of codes or `Nxx` classes. Default `"2xx"`.
-    #[serde(default = "default_expect")]
-    pub expect_status: String,
+    /// Extra request headers, sent after anvil's own in byte order of the names (upper
+    /// case before lower case). Values may be secrets. HTTP only.
+    pub headers: Option<HealthHeaders>,
+    /// Comma list of codes or `Nxx` classes. Default `"2xx"`: see
+    /// [`HealthCheck::expect_status`]. HTTP only.
+    pub expect_status: Option<String>,
     /// Consecutive successes that bring a down server up. Default 2.
     #[serde(default = "default_rise")]
     pub rise: u32,
@@ -982,20 +991,166 @@ pub struct HealthCheck {
     pub fall: u32,
 }
 
+impl HealthCheck {
+    /// The request method, `"GET"` unless set.
+    pub fn method(&self) -> &str {
+        self.method.as_deref().unwrap_or("GET")
+    }
+
+    /// The accepted statuses, `"2xx"` unless set.
+    pub fn expect_status(&self) -> &str {
+        self.expect_status.as_deref().unwrap_or("2xx")
+    }
+}
+
+/// What a health check probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthKind {
+    /// An HTTP request whose status must match `expect_status`.
+    #[default]
+    Http,
+    /// A TCP connect, plus the TLS handshake on a `tls` upstream.
+    Tcp,
+}
+
+/// Most `health.headers` entries.
+pub const MAX_HEALTH_HEADERS: usize = 16;
+/// Longest `health.headers` value, in bytes.
+pub const MAX_HEALTH_HEADER_VALUE: usize = 1024;
+/// Longest `health.headers` name, in bytes.
+pub const MAX_HEALTH_HEADER_NAME: usize = 256;
+
+/// Names a health header may not have: anvil sends them itself, they frame the request,
+/// or (`expect`) they would make the origin answer `100 Continue`, which the status-line
+/// reader takes as a failed check.
+const FORBIDDEN_HEALTH_HEADERS: [&str; 8] = [
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "user-agent",
+    "expect",
+];
+
+/// `health.headers`: extra request headers of the check, sent in byte order of the names.
+/// Values may be secrets, so `Debug` shows names only and no message ever holds a value.
+#[derive(Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(transparent)]
+pub struct HealthHeaders(std::collections::BTreeMap<String, String>);
+
+impl std::fmt::Debug for HealthHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Hidden;
+        impl std::fmt::Debug for Hidden {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("<hidden>")
+            }
+        }
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, Hidden)))
+            .finish()
+    }
+}
+
+impl HealthHeaders {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every entry, in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
+    /// The entries that may go on the wire, in name order: what the probe sends. Validation
+    /// refuses a config with any other, so this only matters for one built without it.
+    pub fn sendable(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.iter()
+            .filter(|(n, v)| health_header_problem(n, v).is_none())
+            .take(MAX_HEALTH_HEADERS)
+    }
+
+    /// Every problem, each naming the header and never its value.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.0.len() > MAX_HEALTH_HEADERS {
+            out.push(format!(
+                "health.headers has {} entries, at most {MAX_HEALTH_HEADERS} are allowed",
+                self.0.len()
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in self.iter() {
+            if let Some(m) = health_header_problem(name, value) {
+                out.push(m);
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                out.push(format!(
+                    "health.headers {name:?} is given twice (header names ignore case)"
+                ));
+            }
+        }
+        out
+    }
+}
+
+impl FromIterator<(String, String)> for HealthHeaders {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        HealthHeaders(iter.into_iter().collect())
+    }
+}
+
+/// What is wrong with one health header, naming it and never its value.
+fn health_header_problem(name: &str, value: &str) -> Option<String> {
+    // RFC 9110 token characters.
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || name.len() > MAX_HEALTH_HEADER_NAME || !name.bytes().all(tchar) {
+        return Some(format!(
+            "health.headers {name:?} is not a valid header name: 1 to {MAX_HEALTH_HEADER_NAME} letters, digits or !#$%&'*+-.^_`|~"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "host" {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: set health.host instead"
+        ));
+    }
+    if lower == "expect" {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: the check reads only the first status line, so a 100 Continue would fail it"
+        ));
+    }
+    if FORBIDDEN_HEALTH_HEADERS.contains(&lower.as_str()) {
+        return Some(format!(
+            "health.headers {name:?} is not allowed: anvil sets it itself or it frames the request"
+        ));
+    }
+    if value.len() > MAX_HEALTH_HEADER_VALUE {
+        return Some(format!(
+            "health.headers {name:?} value must be at most {MAX_HEALTH_HEADER_VALUE} bytes"
+        ));
+    }
+    if !value.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Some(format!(
+            "health.headers {name:?} value must be visible ASCII or spaces: no CR, LF, NUL, tab, other control or non-ASCII characters"
+        ));
+    }
+    None
+}
+
 fn default_interval() -> Duration {
     Duration(std::time::Duration::from_secs(5))
 }
 
 fn default_check_timeout() -> Duration {
     Duration(std::time::Duration::from_secs(2))
-}
-
-fn default_method() -> String {
-    "GET".to_string()
-}
-
-fn default_expect() -> String {
-    "2xx".to_string()
 }
 
 fn default_rise() -> u32 {

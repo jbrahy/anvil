@@ -20,12 +20,12 @@ pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{
     CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, X402Auth,
-    compile_data, upstream_client_share,
+    check_replace_header, compile_data, upstream_client_share,
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use host::{Host, HostError};
 pub use lint::path_var_warnings;
-pub use matcher::{EvalState, Matcher, RequestFacts};
+pub use matcher::{EvalState, Matcher, RequestFacts, check_header_regex, check_path_regex};
 pub use path::{NormalizedPath, PathError};
 pub use stick::{Counters, KeyKind, Limited, NoCounters, StickSpec, Track, TrackKind};
 pub use template::Template;

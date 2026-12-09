@@ -101,6 +101,20 @@ pub(crate) fn digest(loaded: &LoadedConfig) -> String {
         sha.0.update(&(url.len() as u64).to_be_bytes());
         sha.0.update(url);
     }
+    // Health header values are hidden from the Debug too (they may be secrets): each is
+    // hashed with its upstream and name, in name order, every part length-prefixed.
+    for (upstream, u) in &loaded.config.upstreams {
+        let Some(headers) = u.health.as_ref().and_then(|h| h.headers.as_ref()) else {
+            continue;
+        };
+        for (name, value) in headers.iter() {
+            sha.0.update(b"\nhealth_header ");
+            for part in [upstream.as_str(), name, value] {
+                sha.0.update(&(part.len() as u64).to_be_bytes());
+                sha.0.update(part.as_bytes());
+            }
+        }
+    }
     let hash = sha.0.finish();
     hash.as_ref().iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -146,5 +160,30 @@ mod tests {
         let a = loaded("http://10.0.0.1/click");
         assert_ne!(digest(&a), digest(&loaded("http://10.0.0.2/click")));
         assert_eq!(digest(&a), digest(&loaded("http://10.0.0.1/click")));
+    }
+
+    /// Regression caught: a health header value is left out of the hash (the config's
+    /// Debug hides it, as it may be a secret), so a config changed only there reports the
+    /// old hash as still running.
+    #[test]
+    fn digest_covers_health_header_values() {
+        let loaded = |name: &str, value: &str| {
+            LoadedConfig {
+            config: anvil_config::parse_str(
+                &format!(
+                    "listeners = []\n[upstreams.up]\nservers = [\"10.0.0.1:80\"]\nhealth = {{ path = \"/h\", headers = {{ \"{name}\" = \"{value}\" }} }}\n"
+                ),
+                Path::new("t.toml"),
+            )
+            .unwrap(),
+            config_path: PathBuf::from("t.toml"),
+            data: Default::default(),
+        }
+        };
+        let a = loaded("X-Token", "one");
+        assert_ne!(digest(&a), digest(&loaded("X-Token", "two")));
+        assert_ne!(digest(&a), digest(&loaded("X-Token", "on")));
+        assert_ne!(digest(&a), digest(&loaded("X-Tokeno", "ne")));
+        assert_eq!(digest(&a), digest(&loaded("X-Token", "one")));
     }
 }

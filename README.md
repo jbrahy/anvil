@@ -99,7 +99,7 @@ anvil reload [--socket <PATH>]
 anvil admin <CMD> [--field value ...] [--socket <PATH>]
 anvil explain <CONFIG> --listener <NAME> --host <HOST> --path <PATH> [OPTIONS]
 anvil import certbot <LETSENCRYPT_DIR> --store <DIR> [--dry-run]
-anvil import haproxy <HAPROXY_CFG> --out <DIR> [--dry-run]
+anvil import haproxy <HAPROXY_CFG> --out <DIR> [--dry-run] [--service <LUA-NAME>=<HANDLER-KIND> ...]
 ```
 
 `import certbot` and `import haproxy` bring certificates or a configuration over from another tool; see [Importing from certbot](docs/running.md#importing-from-certbot) and [Importing from HAProxy](docs/running.md#importing-from-haproxy).
@@ -260,6 +260,7 @@ Header values, redirect locations, and `set_var` values support these placeholde
 | `{host}` | Normalized host, lowercase with no port or trailing dot. |
 | `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect, respond, handler or x402 rule checks a var set from `{path}`, and when a stick table is keyed on one. |
 | `{query}` | Raw query string without `?`, or empty when absent. |
+| `{uri}` | Original request path, then `?` and the raw query when the request target had a `?`, exactly as received: `/a?x=1` gives `/a?x=1`, `/a?` gives `/a?`, `/a` gives `/a`. Like HAProxy's `%[url]` for an origin-form target. It carries the raw path, so the `{path}` warning about access-control `var` checks applies to it too. |
 | `{src_ip}` | Effective client IP at the point the action runs. |
 | `{method}` | Request method. |
 
@@ -271,7 +272,7 @@ A redirect location, and a `Location` or `Content-Location` set by a response `s
 - After a literal scheme such as `https:`, a run of one or more slashes that a placeholder helped make is replaced, scheme included, by a single `/`: `https:{path}` with `//evil.example/x` gives `/evil.example/x`. (A browser on a page of another scheme reads even `https:/evil.example/x` as the host `evil.example`.)
 - A run written entirely in the template's literal text is kept, so `//other.example{path}` and `https://other.example{path}` work as written.
 
-`{query}` may appear in these values only after a literal `?` (`"/new?{query}"`, `"{path}?{query}"`); anywhere else it could set the scheme or host (`https://other.example{query}` with the query `@evil.example/`), so `validate` refuses it. A response `Refresh` header may not hold placeholders at all, since browsers parse its `url=` part loosely. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is syntax-validated.
+`{query}` may appear in these values only after a literal `?` (`"/new?{query}"`, `"{path}?{query}"`); anywhere else it could set the scheme or host (`https://other.example{query}` with the query `@evil.example/`), so `validate` refuses it. A `?` inside `{uri}` does not count, so `{uri}{query}` is refused too. `{uri}` itself is allowed anywhere `{path}` is (`location = "https://{host}{uri}"`) and gets the same slash rules above: `location = "{uri}"` with `//evil.example/x?y` gives `/evil.example/x?y`. Its query always follows its own `?`, and anvil refuses an absolute-form (`GET http://evil.example/p`) or authority-form request target with a 400 before any rule runs, so a client cannot put a scheme or host into it. A response `Refresh` header may not hold placeholders at all, since browsers parse its `url=` part loosely. A location that is not a valid header value is answered with a 500 instead; placeholders cannot cause that, because the request target never carries a control character and the host is syntax-validated.
 
 `{host}` is only syntax-validated: it is not checked against the hosts a site serves. On a listener whose `default_site` answers any Host, `https://{host}{path}` reflects whatever syntactically valid Host the client sent (as nginx `$host` does), so a redirect there can point at a host you do not own. Write the literal host instead, for example `https://www.example.com{path}`.
 
@@ -487,15 +488,17 @@ Servers start healthy and are selected round-robin per request, skipping servers
 
 ### Health checks
 
-An optional `[upstreams.<name>.health]` table starts one active HTTP check per server, immediately and then at each interval:
+An optional `[upstreams.<name>.health]` table starts one active check per server, immediately and then at each interval:
 
 | Setting | Default | Validation and behavior |
 |---|---|---|
-| `path` | Required | Origin-form path such as `/healthz`. |
+| `kind` | `http` | `http` sends a request and matches its status. `tcp` passes on a connect within `timeout`, plus the TLS handshake (verified as traffic is) on a `tls` upstream, and refuses `path`, `method`, `host`, `headers` and `expect_status`. |
+| `path` | Required for `http` | Origin-form path such as `/healthz`. |
 | `interval` | `5s` | At least 100ms. |
-| `timeout` | `2s` | Greater than zero and less than `interval`; covers connect through the status line. |
+| `timeout` | `2s` | Greater than zero and less than `interval`; covers connect through the status line, or for `tcp`: connect plus TLS handshake. |
 | `method` | `GET` | Uppercase letters only. |
-| `host` | Server address | Probe Host header and, with `sni = "host"`, its TLS server name. Required for verified TLS with `sni = "host"`. |
+| `host` | Server address | Probe Host header and, with `sni = "host"`, its TLS server name. Required for verified TLS with `sni = "host"` (where `kind = "tcp"` is refused; set a fixed `tls.sni`). |
+| `headers` | None | Extra probe headers, sent after anvil's own in byte order of the names (upper case before lower case); a configured `Accept` replaces anvil's `Accept: */*`. At most 16; a name is an HTTP token, not `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Upgrade`, `TE`, `User-Agent` or `Expect`; a value is visible ASCII or spaces, at most 1024 bytes. Values are never logged or printed. |
 | `expect_status` | `2xx` | Comma-separated status codes or classes, for example `200,204` or `2xx,3xx`. |
 | `rise` | `2` | Consecutive successes needed to recover a server downed by active checks; range 1 to 100. |
 | `fall` | `3` | Consecutive failures that mark a server down; range 1 to 100. |

@@ -140,11 +140,50 @@ fn health_defaults() {
     let h = cfg.upstreams["a"].health.clone().unwrap();
     let s = std::time::Duration::from_secs;
     assert_eq!((h.interval.0, h.timeout.0), (s(5), s(2)));
-    assert_eq!(
-        (h.method.as_str(), h.expect_status.as_str()),
-        ("GET", "2xx")
-    );
+    assert_eq!((h.method(), h.expect_status()), ("GET", "2xx"));
     assert_eq!((h.rise, h.fall, h.host), (2, 3, None));
+    assert_eq!(h.kind, anvil_config::schema::HealthKind::Http);
+}
+
+/// Regression caught: a health header value (often a token) shows in Debug output, which
+/// ends up in test failures and logs; or headers come back out of name order.
+#[test]
+fn health_headers_parse_in_name_order_and_debug_hides_values() {
+    let src = r#"
+        [upstreams.a]
+        servers = ["127.0.0.1:1"]
+        health = { path = "/h", headers = { "X-Zed" = "zed-s3cr3t", "Authorization" = "Bearer abc-s3cr3t" } }
+        [[listeners]]
+        name = "l"
+        bind = ["127.0.0.1:80"]
+    "#;
+    let cfg = anvil_config::parse_str(src, Path::new("t.toml")).unwrap();
+    let h = cfg.upstreams["a"].health.clone().unwrap();
+    let headers = h.headers.clone().unwrap();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(
+        headers.iter().collect::<Vec<_>>(),
+        [
+            ("Authorization", "Bearer abc-s3cr3t"),
+            ("X-Zed", "zed-s3cr3t")
+        ]
+    );
+    for shown in [
+        format!("{h:?}"),
+        format!("{h:#?}"),
+        format!("{headers:?}"),
+        format!("{cfg:?}"),
+    ] {
+        assert!(!shown.contains("s3cr3t"), "a value is shown: {shown}");
+        assert!(shown.contains("Authorization"), "{shown}");
+    }
+    // Absent: no headers.
+    let src = src.replace(
+        r#", headers = { "X-Zed" = "zed-s3cr3t", "Authorization" = "Bearer abc-s3cr3t" }"#,
+        "",
+    );
+    let cfg = anvil_config::parse_str(&src, Path::new("t.toml")).unwrap();
+    assert_eq!(cfg.upstreams["a"].health.clone().unwrap().headers, None);
 }
 
 #[test]

@@ -189,11 +189,15 @@ max_connections = 64
 max_requests_per_client = 16
 
 [upstreams.app.health]
+kind = "http"                        # the default: a request whose status must match
 path = "/"
 interval = "2s"
 timeout = "1s"
 method = "HEAD"
 host = "app.localhost"
+# Extra probe headers, sent after anvil's own in byte order of the names (upper case
+# before lower case). Values are never logged or shown.
+headers = { "X-Health-Check" = "kitchen-sink" }
 expect_status = "2xx,3xx"
 rise = 1
 fall = 4
@@ -204,6 +208,13 @@ fall = 4
 servers = [{ addr = "localhost:18202", dns_ttl = "30s" }]
 # Turns the live limit off for this upstream; only max_connections and the client share apply.
 adaptive_limit = false
+
+# A TCP check: a connect within timeout passes (plus the TLS handshake on a tls upstream).
+# path, method, host, headers and expect_status are refused with it.
+[upstreams.named.health]
+kind = "tcp"
+interval = "5s"
+timeout = "1s"
 
 # TLS with verification, a fixed SNI name and an extra CA.
 [upstreams.secure]

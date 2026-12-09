@@ -9,12 +9,14 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// Largest map or list file read.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How anvil reads a copied file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CopiedKind {
     Map,
+    /// A map whose keys are host suffixes (`match = "suffix"`).
+    SuffixMap,
     HostList,
     CidrList,
 }
@@ -44,10 +46,16 @@ impl std::fmt::Debug for CopiedFile {
     }
 }
 
+/// What `Files::list` gives: the list's name, and whether an entry holds an upper-case
+/// letter or is a bracketed IPv6 address.
+type Listed = Result<(String, bool, bool), String>;
+
 pub(crate) struct Files {
     /// The config's directory, canonicalized; `None` when no file may be read.
     base: Option<PathBuf>,
     pub copied: Vec<CopiedFile>,
+    /// What `list` said of each file reference, so a file named many times is read once.
+    listed: std::collections::BTreeMap<(String, CopiedKind), Listed>,
 }
 
 impl Files {
@@ -55,6 +63,7 @@ impl Files {
         Files {
             base,
             copied: Vec::new(),
+            listed: Default::default(),
         }
     }
 
@@ -103,17 +112,47 @@ impl Files {
         Ok((path, text))
     }
 
-    /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does.
-    /// One bad entry rejects the file: a partial list matches something else.
-    pub fn list(&mut self, written: &str, kind: CopiedKind) -> Result<String, String> {
+    /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does,
+    /// whether an entry holds an upper-case letter, and whether one is a bracketed IPv6
+    /// address. One bad entry rejects the file: a partial list matches something else.
+    pub fn list(
+        &mut self,
+        written: &str,
+        kind: CopiedKind,
+    ) -> Result<(String, bool, bool), String> {
+        let key = (written.to_string(), kind);
+        if let Some(known) = self.listed.get(&key) {
+            return known.clone();
+        }
+        let out = self.list_once(written, kind);
+        self.listed.insert(key, out.clone());
+        out
+    }
+
+    fn list_once(
+        &mut self,
+        written: &str,
+        kind: CopiedKind,
+    ) -> Result<(String, bool, bool), String> {
         let (source, text) = self.read(written)?;
         let mut entries = Vec::new();
-        for (line, entry) in data_lines(&text) {
+        let (mut upper, mut bracketed) = (false, false);
+        for (line, entry) in list_lines(&text)? {
+            if entry.ends_with([' ', '\t']) {
+                return Err(format!(
+                    "list file line {line} ends in a space or tab, which HAProxy keeps in the \
+                     pattern"
+                ));
+            }
             match kind {
                 CopiedKind::CidrList => entries.extend(source_nets(entry).ok_or_else(|| {
                     format!("list file line {line} is not one address or CIDR anvil can hold")
                 })?),
-                _ if plain_host(entry) => entries.push(entry.to_string()),
+                _ if plain_host(entry) => {
+                    upper |= entry.bytes().any(|b| b.is_ascii_uppercase());
+                    bracketed |= entry.starts_with('[');
+                    entries.push(entry.to_string());
+                }
                 _ => {
                     return Err(format!(
                         "list file line {line} is not one host name without port anvil can hold"
@@ -121,7 +160,18 @@ impl Files {
                 }
             }
         }
-        Ok(self.add(source, kind, &entries))
+        Ok((self.add(source, kind, &entries), upper, bracketed))
+    }
+
+    /// The canonical path of the map file `written` names and the key of each of its
+    /// data lines, numbered.
+    pub fn map_keys(&self, written: &str) -> Result<(PathBuf, Vec<(usize, String)>), String> {
+        let (source, text) = self.read(written)?;
+        let keys = map_lines(&text)?
+            .into_iter()
+            .map(|l| (l.at, l.key.to_string()))
+            .collect();
+        Ok((source, keys))
     }
 
     /// Record a rewritten file and return its config name. The same source read the same
@@ -187,13 +237,105 @@ pub(crate) fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
     candidate
 }
 
-/// The numbered, trimmed lines holding data: HAProxy and anvil both skip empty lines
-/// and lines starting with `#`.
+/// The numbered, trimmed lines holding data in a file anvil wrote: anvil skips empty
+/// lines and lines starting with `#`.
 pub(crate) fn data_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.lines()
         .enumerate()
         .map(|(i, l)| (i + 1, l.trim()))
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// The longest line HAProxy reads whole with its default `tune.bufsize` (16384): it
+/// reads a longer one as several lines.
+const MAX_LINE_BYTES: usize = 16383;
+
+/// The numbered data lines of a map or list file (`what`), as HAProxy reads them: a
+/// line starting with `#` in its first column is a comment, leading spaces and tabs are
+/// skipped, and an empty line is ignored. A line HAProxy reads otherwise than anvil
+/// refuses the file: one longer than HAProxy's buffer, or one holding a control
+/// character that is not a space (HAProxy stops a key or value at a NUL). Callers
+/// refuse spaces other than space and tab.
+fn file_lines<'a>(
+    what: &'static str,
+    text: &'a str,
+) -> impl Iterator<Item = Result<(usize, &'a str), String>> {
+    text.lines().enumerate().filter_map(move |(i, line)| {
+        let at = i + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.len() > MAX_LINE_BYTES {
+            return Some(Err(format!(
+                "{what} file line {at} is longer than {MAX_LINE_BYTES} bytes, which HAProxy \
+                 reads as more than one line (assuming its default tune.bufsize (16384))"
+            )));
+        }
+        if line.starts_with('#') {
+            return None;
+        }
+        if line.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+            return Some(Err(format!(
+                "{what} file line {at} holds a control character, where HAProxy may end the \
+                 key or value"
+            )));
+        }
+        let line = line.trim_start_matches([' ', '\t']);
+        (!line.is_empty()).then_some(Ok((at, line)))
+    })
+}
+
+/// The numbered entries of a list file. HAProxy keeps trailing spaces in an entry.
+fn list_lines(text: &str) -> Result<Vec<(usize, &str)>, String> {
+    file_lines("list", text)
+        .map(|line| {
+            let (at, entry) = line?;
+            if entry
+                .chars()
+                .any(|c| c.is_whitespace() && c != ' ' && c != '\t')
+            {
+                return Err(format!(
+                    "list file line {at} holds a space other than space or tab, which \
+                     HAProxy and anvil may read otherwise"
+                ));
+            }
+            Ok((at, entry))
+        })
+        .collect()
+}
+
+/// A data line of a map file, split as HAProxy splits it.
+pub(crate) struct MapLine<'a> {
+    /// Its line number.
+    pub at: usize,
+    /// Up to the first space or tab.
+    pub key: &'a str,
+    /// The rest, without the spaces and tabs around it: possibly empty, possibly with
+    /// spaces inside.
+    pub value: &'a str,
+}
+
+/// The data lines of the map file `text`, read as [`file_lines`] says, and split at the
+/// first space or tab; a line holding any other space (a Unicode space) refuses the
+/// file, as HAProxy and anvil may split it otherwise.
+pub(crate) fn map_lines(text: &str) -> Result<Vec<MapLine<'_>>, String> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let mut out = Vec::new();
+    for line in file_lines("map", text) {
+        let (at, line) = line?;
+        let line = line.trim_end_matches(blank);
+        if line.chars().any(|c| c.is_whitespace() && !blank(c)) {
+            return Err(format!(
+                "map file line {at} holds a space other than space or tab, which HAProxy \
+                 and anvil may split otherwise"
+            ));
+        }
+        let (key, value) = line.split_once(blank).unwrap_or((line, ""));
+        out.push(MapLine {
+            at,
+            key,
+            value: value.trim_matches(blank),
+        });
+    }
+    Ok(out)
 }
 
 /// The CIDRs that make anvil match the clients HAProxy matches with the pattern
