@@ -734,13 +734,14 @@ pub struct Upstream {
     /// Default true. false turns off the live limit for this upstream; only `max_connections`
     /// and the client share apply.
     pub adaptive_limit: Option<bool>,
-    /// Default false. true lets backup servers take traffic while any primary is still up,
-    /// not only once every primary is down.
+    /// Default false. While no normal server is usable, true spreads requests over every
+    /// usable backup server instead of sending them all to the first.
     pub all_backups: Option<bool>,
 }
 
 impl Upstream {
-    /// Whether backup servers serve alongside the primaries (`all_backups`, default false).
+    /// Whether requests are spread over every usable backup server, not only the first,
+    /// while no normal server is usable (`all_backups`, default false).
     pub fn all_backups(&self) -> bool {
         self.all_backups.unwrap_or(false)
     }
@@ -754,7 +755,8 @@ pub struct ServerSpec {
     /// As written, clamped to 5s..1h. Other servers naming the same host inherit it
     /// (see `dns_hosts`).
     pub dns_ttl: Option<std::time::Duration>,
-    /// Default false. A backup server is used only when no primary can take the request.
+    /// Default false. A backup server is used only when no normal server can take the
+    /// request.
     pub backup: bool,
 }
 
