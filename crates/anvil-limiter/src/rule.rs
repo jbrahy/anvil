@@ -48,8 +48,8 @@ pub(crate) struct State {
     /// Closed windows in a row that ran with the limit at the floor.
     floor_streak: usize,
     /// Every candidate aged out while windows kept closing. Cleared by a new
-    /// candidate (a probe that learns sets one) and by 30 s without a closed
-    /// window. A probe that ends without learning leaves it set.
+    /// candidate (a probe that learns sets one), by 30 s without a closed
+    /// window and by a probe's deadline.
     aged_out: bool,
     /// When the last window closed.
     last_close_ms: Option<u64>,
@@ -245,10 +245,16 @@ impl State {
     }
 
     /// End a probe that reached its deadline, without learning. Returns the
-    /// limit to restore.
+    /// limit to restore. The candidates count as never had, so the next
+    /// loaded window's p50 is a provisional one that ages out like the
+    /// others: a probe that cannot drain in time repeats at most once per
+    /// 30 s, not at every loaded window.
     pub fn end_probe_if_due(&mut self, now_ms: u64) -> Option<usize> {
         let due = self.probe.as_ref()?.deadline_ms <= now_ms;
-        due.then(|| self.end_probe())
+        due.then(|| {
+            self.aged_out = false;
+            self.end_probe()
+        })
     }
 
     /// Halve the limit (at least 8) until a window's peak stays under it, for

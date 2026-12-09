@@ -406,9 +406,10 @@ fn clean_window_with_a_429_still_holds() {
     assert_eq!(r.overload_signals, 1);
     // Clean first: the limit holds and the p50 becomes a candidate.
     assert_eq!(l.limit(), 64);
-    assert!(r.last_p50_us.unwrap() > 40_000);
-    let baseline = r.baseline_us.unwrap();
-    assert!(baseline > P50_10MS, "baseline {baseline}");
+    // 51_200 is the bucket midpoint for 50 ms; the baseline is the mean of
+    // the middle two candidates, 9_728 and 51_200.
+    assert_eq!(r.last_p50_us, Some(51_200));
+    assert_eq!(r.baseline_us, Some(30_464));
     assert_eq!(r.state, "slow_start");
 }
 

@@ -154,21 +154,21 @@ fn all_candidates_aged_out_starts_a_probe() {
     assert_eq!(r.limit, 32);
 }
 
-#[test]
-fn a_probe_that_learns_nothing_leaves_the_candidates_aged_out() {
-    let l = adaptive();
-    let mut now = 0;
-    learned_10ms(&l, &mut now);
-    let last_clean = now;
-    while now - last_clean < 30_000 {
-        close_window(&l, &mut now, 32, 10);
+/// An aged-out probe that misses its deadline (held requests keep its
+/// windows above the probe limit), then one loaded window at 10 ms. Returns
+/// when that window closed.
+fn miss_a_probe_deadline(l: &Arc<Limiter>, now: &mut u64) -> u64 {
+    learned_10ms(l, now);
+    let last_clean = *now;
+    while *now - last_clean < 30_000 {
+        close_window(l, now, 32, 10);
     }
     assert_eq!(l.report().probes, 0);
     // Thirty-three requests stay in flight, above the coming probe limit of
     // 32; the next loaded window finds the candidate aged out.
-    let mut held: VecDeque<_> = (0..33).map(|_| l.admit(now).unwrap()).collect();
-    close_window(&l, &mut now, 31, 10);
-    let start = now;
+    let mut held: VecDeque<_> = (0..33).map(|_| l.admit(*now).unwrap()).collect();
+    close_window(l, now, 31, 10);
+    let start = *now;
     assert_eq!(l.report().probes, 1);
     assert_eq!(l.report().state, "probing");
     assert_eq!(l.limit(), 32);
@@ -176,19 +176,49 @@ fn a_probe_that_learns_nothing_leaves_the_candidates_aged_out() {
     held.pop_front()
         .unwrap()
         .finish(start + 2_000, Outcome::Neither);
-    now = start + 2_000;
+    *now = start + 2_000;
     let r = l.report();
     assert_ne!(r.state, "probing");
     assert_eq!(r.limit, 64);
     assert_eq!(r.baseline_us, None);
     drop(held);
-    // Still no candidate: the next loaded window probes again, rather than
-    // learning a provisional baseline under load.
-    close_window(&l, &mut now, 32, 10);
+    close_window(l, now, 32, 10);
+    *now
+}
+
+#[test]
+fn a_probe_that_misses_its_deadline_does_not_probe_again_at_once() {
+    let l = adaptive();
+    let mut now = 0;
+    miss_a_probe_deadline(&l, &mut now);
+    // The loaded window's own p50 is a provisional candidate; g = 1 against
+    // itself, so slow start doubles (the cap is 2 x the 64 peak).
     let r = l.report();
-    assert_eq!(r.state, "probing");
+    assert_eq!(r.probes, 1);
+    assert_eq!(r.state, "slow_start");
+    assert_eq!(r.baseline_us, Some(P50_10MS));
+    assert_eq!(r.limit, 128);
+}
+
+#[test]
+fn a_provisional_candidate_that_ages_out_can_start_a_probe_again() {
+    let l = adaptive();
+    let mut now = 0;
+    let provisional = miss_a_probe_deadline(&l, &mut now);
+    // Loaded windows (peak 64, half of 128) hold the limit at the cap.
+    loop {
+        close_window(&l, &mut now, 64, 10);
+        if now - provisional <= 30_000 {
+            assert_eq!(l.report().probes, 1, "at {now}");
+            assert_eq!(l.limit(), 128);
+        } else {
+            break;
+        }
+    }
+    let r = l.report();
     assert_eq!(r.probes, 2);
-    assert_eq!(r.baseline_us, None);
+    assert_eq!(r.state, "probing");
+    assert_eq!(r.limit, 64);
 }
 
 #[test]
