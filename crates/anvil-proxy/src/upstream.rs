@@ -473,7 +473,8 @@ impl Upstreams {
             .map_or("/", |p| p.as_str())
             .to_owned();
         // The pool does not call the connector for an idle connection, so the server is
-        // chosen here, per request, among those that are up. Its index is the URI port,
+        // chosen here, per request, among those that are up (normal servers first, then
+        // backups: see `select::choose`). Its index is the URI port,
         // part of the pool key: the connections of a server that takes no new requests
         // are simply not chosen and the others are untouched. None left: answer at once,
         // before the pool. The connector checks health only, so a request already given

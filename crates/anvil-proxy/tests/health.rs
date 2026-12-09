@@ -1068,11 +1068,13 @@ async fn all_down_is_503_without_a_dial() {
 /// tried is read from which server the failures landed on.
 #[tokio::test(start_paused = true)]
 async fn passive_mark_expiry_returns_to_normal() {
-    let refused = || async {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap()
-    };
-    let (a, b) = (refused().await, refused().await);
+    // Both listeners are held until both addresses are taken, so the ports differ.
+    let (la, lb) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let (a, b) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    drop((la, lb));
     let ups = Upstreams::from_config(&with_backups(cfg(&[a, b], None, None), &[b]));
     // The normal server takes the three failures that mark it down; the backup is next.
     for _ in 0..3 {
