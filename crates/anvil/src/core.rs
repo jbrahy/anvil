@@ -814,9 +814,11 @@ fn log_overload_refusals(upstreams: &Upstreams) {
     }
 }
 
-/// Logs that `upstream` went to its backup servers or came back, once per change and at
-/// most once a second. Called per request to `upstream`: a change held back by the window is
-/// logged with the next request to it.
+/// Logs that `upstream` went to its backup servers (a request was given to one) or came
+/// back (a normal server answered a request), once per change and at most once a second.
+/// Called per request to `upstream`, after its upstream call returns: a change held back by
+/// the window is logged with the next request to it. A request refused before a server is
+/// chosen changes nothing.
 fn log_tier_change(upstreams: &Upstreams, upstream: &str) {
     match upstreams.take_tier_change(upstream) {
         Some(true) => tracing::warn!(

@@ -1186,6 +1186,83 @@ async fn tier_state_survives_a_reload() {
     assert_eq!(none.take_tier_changes(), vec![]);
 }
 
+/// A loopback address that refuses connections (its listener is closed), for a dead server
+/// that can come back with `origin_on`.
+async fn refused() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+}
+
+/// Regression caught: without `[health]`, each time the passive mark ends the next request is
+/// given to the dead normal server, and that is taken for a return to the normal servers (a
+/// false "usable again" line, then "using backup servers" three failures later). Real time,
+/// two mark expiries and a third for the return: about 30 s.
+#[tokio::test]
+async fn retrying_a_dead_normal_server_does_not_report_recovery() {
+    let a = refused().await;
+    let b = origin(200).await;
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a, b.addr], None, None), &[b.addr]));
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.take_tier_changes(), vec![("u".to_string(), true)]);
+
+    // Each expiry gives A three requests that fail before it is marked down again.
+    let deadline = Instant::now() + Std::from_secs(40);
+    let mut failures = 0;
+    while failures < 6 {
+        assert!(Instant::now() < deadline, "A was not retried twice");
+        match get(&ups).await {
+            Err(ProxyError::Connect) => failures += 1,
+            other => assert_eq!(other, Ok(200)),
+        }
+        assert_eq!(ups.on_backups("u"), Some(true), "left the backups");
+        assert_eq!(ups.take_tier_changes(), vec![], "a change was reported");
+        tokio::time::sleep(Std::from_millis(100)).await;
+    }
+
+    // A comes back: the first request it answers is the return, reported once.
+    let a = origin_on(&a.to_string(), 200, None).await;
+    let deadline = Instant::now() + Std::from_secs(20);
+    let mut reports = Vec::new();
+    while a.non_checks() == 0 {
+        assert!(Instant::now() < deadline, "A never answered");
+        assert_eq!(get(&ups).await, Ok(200));
+        reports.extend(ups.take_tier_changes());
+        tokio::time::sleep(Std::from_millis(100)).await;
+    }
+    assert_eq!(ups.on_backups("u"), Some(false));
+    assert_eq!(get(&ups).await, Ok(200));
+    reports.extend(ups.take_tier_changes());
+    assert_eq!(reports, vec![("u".to_string(), false)]);
+}
+
+/// Regression caught: a reload while on the backups starts every server up, the next request
+/// is given to the dead normal server, and that is taken for a return to the normal servers.
+#[tokio::test]
+async fn reload_while_on_backups_does_not_report_recovery() {
+    let a = refused().await;
+    let b = origin(200).await;
+    let conf = with_backups(cfg(&[a, b.addr], None, None), &[b.addr]);
+    let first = Upstreams::from_config(&conf);
+    for _ in 0..3 {
+        assert_eq!(get(&first).await, Err(ProxyError::Connect));
+    }
+    assert_eq!(get(&first).await, Ok(200));
+    assert_eq!(first.take_tier_changes(), vec![("u".to_string(), true)]);
+    // Past the one-second window, so a change would be reported at once.
+    tokio::time::sleep(Std::from_millis(1100)).await;
+    let second = Upstreams::replacing(&conf, Some(&first));
+    assert_eq!(
+        get(&second).await,
+        Err(ProxyError::Connect),
+        "A was not tried"
+    );
+    assert_eq!(second.on_backups("u"), Some(true));
+    assert_eq!(second.take_tier_changes(), vec![]);
+}
+
 /// Regression caught: `servers()` does not say which server is a backup.
 #[tokio::test]
 async fn server_status_says_which_is_a_backup() {

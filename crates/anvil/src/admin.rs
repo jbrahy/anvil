@@ -789,7 +789,8 @@ struct UpstreamJson<'a> {
     refused_connections: u64,
     overload_signals: u64,
     probes: u64,
-    /// Whether the last request went to a backup server (observed per request).
+    /// Whether the upstream is on its backups: from a request given to a backup server
+    /// until a normal server next answers one (observed per request).
     on_backups: bool,
 }
 

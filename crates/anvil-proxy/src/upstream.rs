@@ -109,7 +109,8 @@ struct Pool {
     client_share: Option<usize>,
     /// Refusals for `ClientLimit` and `Limit`, shared across reloads.
     refused: Arc<Refused>,
-    /// The tier of the last choice and what was last reported of it, shared across reloads.
+    /// Whether the upstream is on its backups and what was last reported of it, shared
+    /// across reloads.
     tier: Arc<TierState>,
     /// Round-robin position, per request.
     next: AtomicUsize,
@@ -118,8 +119,9 @@ struct Pool {
     moving: Vec<Option<MovingClient>>,
 }
 
-/// Which tier an upstream's last choice came from, as observed per request (not polled),
-/// and the state last handed to `take_tier_changes`.
+/// Whether an upstream is on its backup servers, as observed per request (not polled), and
+/// the state last handed to `take_tier_changes`. It goes on them when a request is given to
+/// a backup server, and comes off only when a normal server answers a request.
 struct TierState {
     on_backups: AtomicBool,
     reported: AtomicBool,
@@ -499,28 +501,33 @@ impl Upstreams {
             .collect()
     }
 
-    /// Whether upstream `upstream`'s last request was given to a backup server. The
-    /// state is observed by requests, not polled: it says nothing of an upstream that has
-    /// taken none since its servers changed. `None` for an unknown upstream;
-    /// `Some(false)` for one with no backup servers.
+    /// Whether upstream `upstream` is on its backup servers: from the first request given
+    /// to a backup server until a normal server next answers a request. A request given to
+    /// a normal server that fails (connect error, timeout) changes nothing, and neither
+    /// does a request refused before a server is chosen. The state is observed by
+    /// requests, not polled: it says nothing of an upstream that has taken none since its
+    /// servers changed. `None` for an unknown upstream; `Some(false)` for one with no
+    /// backup servers.
     pub fn on_backups(&self, upstream: &str) -> Option<bool> {
         let pool = self.pools.get(upstream)?;
         Some(pool.tier.on_backups.load(Ordering::Relaxed))
     }
 
-    /// If upstream `upstream`'s tier differs from the one last reported and a second has
-    /// passed since that report, returns whether it is now on its backups, once per
-    /// change. The state is observed by requests, not polled: a change held back by the
-    /// one-second window is delivered by the next call after it, so a caller that calls
-    /// per request logs it with the next request to that upstream. A change undone before
-    /// it was reported is not reported. `None` otherwise, and for an unknown upstream.
-    /// The state is shared across reloads. No lock, no allocation.
+    /// If whether upstream `upstream` is on its backups (see `on_backups`) differs from
+    /// what was last reported and a second has passed since that report, returns whether
+    /// it is now on them, once per change. The state is observed by requests, not
+    /// polled: a change held back by the one-second window is delivered by the next call
+    /// after it, so a caller that calls per request logs it with the next request to that
+    /// upstream. A change undone before it was reported is not reported. `None`
+    /// otherwise, and for an unknown upstream. The state is shared across reloads. No
+    /// lock, no allocation.
     pub fn take_tier_change(&self, upstream: &str) -> Option<bool> {
         self.pools.get(upstream)?.tier.claim(now_ms())
     }
 
-    /// `take_tier_change` for every upstream, by name. Same observation rule: a held
-    /// change is delivered by the first call after the window.
+    /// `take_tier_change` for every upstream, by name. Same rules: on the backups as
+    /// `on_backups` says, and a held change is delivered by the first call after the
+    /// window.
     pub fn take_tier_changes(&self) -> Vec<(String, bool)> {
         let now = now_ms();
         self.pools
@@ -552,7 +559,7 @@ impl Upstreams {
     /// connector. `host` is the request's validated Host: for a TLS upstream with
     /// `sni = "host"` it is the SNI name and the pool key, and it has no other effect.
     /// The caller sets the Host header. The whole call is bounded by the upstream's
-    /// `timeout`. No retries.
+    /// `timeout`. No retries. Moves the upstream on and off its backups (`on_backups`).
     pub async fn send(
         &self,
         name: &str,
@@ -577,10 +584,11 @@ impl Upstreams {
             pool.servers[i].takes_new_requests()
         })
         .ok_or(ProxyError::NoServer)?;
-        // The tier of this choice, for `on_backups`: a load per request, a store on change.
-        let on_backups = tier == Tier::Backup;
-        if pool.tier.on_backups.load(Ordering::Relaxed) != on_backups {
-            pool.tier.on_backups.store(on_backups, Ordering::Relaxed);
+        // On the backups from the first request given to one (see `on_backups`): a load
+        // per request, a store on change.
+        let on_backups = &pool.tier.on_backups;
+        if tier == Tier::Backup && !on_backups.load(Ordering::Relaxed) {
+            on_backups.store(true, Ordering::Relaxed);
         }
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;
@@ -597,7 +605,15 @@ impl Upstreams {
         let client = own.as_ref().unwrap_or(&pool.client);
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
-            Ok(Ok(resp)) => Ok(resp),
+            Ok(Ok(resp)) => {
+                // A normal server answered: off the backups. Only an answer counts, so a
+                // dead normal server tried again (a passive mark that ended, a reload)
+                // changes nothing.
+                if tier == Tier::Normal && on_backups.load(Ordering::Relaxed) {
+                    on_backups.store(false, Ordering::Relaxed);
+                }
+                Ok(resp)
+            }
             Ok(Err(e)) if e.is_connect() => {
                 let err = connect_error(&e);
                 if err == ProxyError::Limit {
