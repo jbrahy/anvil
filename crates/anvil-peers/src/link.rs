@@ -1,0 +1,672 @@
+//! One peer connection: the TLS handshake, the hello exchange, then a reader
+//! and a writer until the link ends.
+//!
+//! Both run as futures of one task, so when either ends the other is dropped
+//! with the connection. Neither holds a lock across an `.await`: table methods
+//! are synchronous and every mutex here is taken and released between awaits.
+
+use crate::mesh::{Inner, Kind, LinkCtl, PeerStats, Tables};
+use crate::wire::{
+    self, Frame, MAX_KEY, MAX_TABLES, MAX_UPDATES, MAX_WIRE, TableOffer, UPDATES_BUDGET, VERSION,
+    WireError, WireUpdate,
+};
+use anvil_stick::{Key, Merge, NodeId, Origin, SnapshotCursor, Update};
+use rustls::pki_types::ServerName;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+
+/// TLS handshake plus hello exchange, on either side.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A ping is sent this often.
+const KEEPALIVE: Duration = Duration::from_secs(1);
+/// A link that hears nothing for this long is dead.
+const SILENCE: Duration = Duration::from_secs(5);
+/// A write that cannot finish in this long means the peer stopped reading.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most frames accepted from one peer per second (a token bucket of this
+/// size, refilled at this rate).
+const MAX_FRAMES_PER_SEC: u32 = 200;
+/// Least time between two `Updates` or `ResyncDone` frames this node sends:
+/// at most 100 such frames a second, half the peer's limit, which leaves room
+/// for pings, pongs and frames bunched up by the network.
+const FRAME_GAP: Duration = Duration::from_millis(10);
+/// Updates asked of `snapshot` per call: one frame's worth.
+const SNAPSHOT_CHUNK: usize = 512;
+
+/// Why a link could not be set up or why it ended. Carries no peer bytes.
+#[derive(Debug)]
+pub(crate) enum LinkError {
+    Io,
+    Closed,
+    Tls,
+    Timeout,
+    Wire(WireError),
+    /// A frame that is not valid at this point of the exchange.
+    Unexpected,
+    Version,
+    /// The peer's certificate does not carry the name it claims.
+    CertName,
+    /// The claimed name is not a configured node other than this one.
+    NotConfigured,
+    /// The peer is the higher name, so it should have waited for this node.
+    Direction,
+    /// The dialed node answered with another name.
+    WrongNode,
+    /// The same table offered twice.
+    DuplicateTable,
+    Silent,
+    Flood,
+    UnknownTable,
+    WriteStalled,
+    /// Closed by this node (reconfigure, a newer link, shutdown).
+    ClosedHere,
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            LinkError::Io => "connection error",
+            LinkError::Closed => "closed by the peer",
+            LinkError::Tls => "tls handshake failed",
+            LinkError::Timeout => "handshake timed out",
+            LinkError::Wire(e) => return write!(f, "bad frame: {e}"),
+            LinkError::Unexpected => "unexpected frame",
+            LinkError::Version => "protocol version differs",
+            LinkError::CertName => "certificate does not carry the claimed name",
+            LinkError::NotConfigured => "not a configured node",
+            LinkError::Direction => "the lower name dials; this peer should not",
+            LinkError::WrongNode => "answered with another node's name",
+            LinkError::DuplicateTable => "a table offered twice",
+            LinkError::Silent => "silent for 5 s",
+            LinkError::Flood => "more than 200 frames a second",
+            LinkError::UnknownTable => "a table index outside the agreed list",
+            LinkError::WriteStalled => "peer stopped reading",
+            LinkError::ClosedHere => "closed by this node",
+        };
+        f.write_str(s)
+    }
+}
+
+impl From<std::io::Error> for LinkError {
+    fn from(_: std::io::Error) -> Self {
+        LinkError::Io
+    }
+}
+
+/// Reads whole frames into a buffer of one maximum frame; never holds more.
+pub(crate) struct FrameReader {
+    buf: Box<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl FrameReader {
+    pub(crate) fn new() -> FrameReader {
+        FrameReader {
+            buf: vec![0; MAX_WIRE].into_boxed_slice(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub(crate) async fn next<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+    ) -> Result<Frame, LinkError> {
+        loop {
+            let pending = self.buf.get(self.start..self.end).unwrap_or_default();
+            match wire::decode(pending) {
+                Ok(Some((frame, used))) => {
+                    self.start = self.start.saturating_add(used).min(self.end);
+                    if self.start == self.end {
+                        self.start = 0;
+                        self.end = 0;
+                    }
+                    return Ok(frame);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(LinkError::Wire(e)),
+            }
+            if self.end == self.buf.len() {
+                if self.start == 0 {
+                    // Cannot happen: a frame is at most MAX_WIRE bytes.
+                    return Err(LinkError::Wire(WireError::FrameTooLarge));
+                }
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            let free = self.buf.get_mut(self.end..).unwrap_or_default();
+            let n = rd.read(free).await?;
+            if n == 0 {
+                return Err(LinkError::Closed);
+            }
+            self.end = self.end.saturating_add(n).min(self.buf.len());
+        }
+    }
+}
+
+/// A link after a successful hello, not yet registered.
+pub(crate) struct Established {
+    stream: TlsStream<TcpStream>,
+    reader: FrameReader,
+    pub(crate) peer: Arc<str>,
+    pub(crate) peer_incarnation: u64,
+    pub(crate) peer_id: NodeId,
+    pub(crate) stats: Arc<PeerStats>,
+    /// Index is the wire table index.
+    pub(crate) agreed: Vec<(Arc<str>, crate::SharedTable)>,
+    pub(crate) refused: usize,
+    pub(crate) offset_ms: i64,
+    pub(crate) generation: u64,
+}
+
+/// What the hello must name.
+enum Expect<'a> {
+    /// The node this side dialed.
+    Dialed(&'a str),
+    /// A configured node with a lower name than this one.
+    Lower,
+}
+
+pub(crate) async fn dial(
+    inner: &Arc<Inner>,
+    name: &str,
+    addr: SocketAddr,
+) -> Result<Established, LinkError> {
+    let tcp = TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    let server = ServerName::try_from(name.to_string()).map_err(|_| LinkError::Tls)?;
+    let tls = TlsConnector::from(inner.tls.client.clone())
+        .connect(server, tcp)
+        .await
+        .map_err(|_| LinkError::Tls)?;
+    hello(inner, TlsStream::Client(tls), Expect::Dialed(name)).await
+}
+
+pub(crate) async fn accept(inner: &Arc<Inner>, tcp: TcpStream) -> Result<Established, LinkError> {
+    let _ = tcp.set_nodelay(true);
+    let tls = TlsAcceptor::from(inner.tls.server.clone())
+        .accept(tcp)
+        .await
+        .map_err(|_| LinkError::Tls)?;
+    hello(inner, TlsStream::Server(tls), Expect::Lower).await
+}
+
+async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Result<(), LinkError> {
+    wire::check(frame).map_err(LinkError::Wire)?;
+    let mut buf = Vec::new();
+    wire::encode(frame, &mut buf);
+    match tokio::time::timeout(WRITE_TIMEOUT, async {
+        w.write_all(&buf).await?;
+        w.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(LinkError::Io),
+        Err(_) => Err(LinkError::WriteStalled),
+    }
+}
+
+/// Both sides send `Hello` at once, answer the other's with `HelloAck`, and
+/// take the clock offset from the `HelloAck` they get back.
+async fn hello(
+    inner: &Arc<Inner>,
+    mut s: TlsStream<TcpStream>,
+    expect: Expect<'_>,
+) -> Result<Established, LinkError> {
+    let sans = {
+        let (_, conn) = s.get_ref();
+        conn.peer_certificates()
+            .and_then(|c| c.first())
+            .map(crate::tls::dns_names)
+            .unwrap_or_default()
+    };
+    let tables = inner.tables();
+    let offers: Vec<TableOffer> = tables
+        .list
+        .iter()
+        .take(MAX_TABLES)
+        .map(|(name, t)| TableOffer {
+            name: name.to_string(),
+            digest: t.digest,
+        })
+        .collect();
+    let t0 = inner.clock.now_ms();
+    send(
+        &mut s,
+        &Frame::Hello {
+            version: VERSION,
+            node: inner.me.to_string(),
+            incarnation: inner.incarnation,
+            unix_ms: t0,
+            tables: offers,
+        },
+    )
+    .await?;
+
+    let mut reader = FrameReader::new();
+    let Frame::Hello {
+        version,
+        node,
+        incarnation,
+        tables: theirs,
+        ..
+    } = reader.next(&mut s).await?
+    else {
+        return Err(LinkError::Unexpected);
+    };
+    // Authenticate the claim before anything else depends on it.
+    if !sans.contains(&node) {
+        return Err(LinkError::CertName);
+    }
+    match expect {
+        Expect::Dialed(want) if node != want => return Err(LinkError::WrongNode),
+        Expect::Lower if node.as_str() >= &*inner.me => {
+            return Err(if node == *inner.me {
+                LinkError::NotConfigured
+            } else {
+                LinkError::Direction
+            });
+        }
+        _ => {}
+    }
+    let Some((peer, peer_id, stats)) = inner.node(&node) else {
+        return Err(LinkError::NotConfigured);
+    };
+    if version != VERSION {
+        return Err(LinkError::Version);
+    }
+    let mut names = BTreeSet::new();
+    if !theirs.iter().all(|t| names.insert(t.name.as_str())) {
+        return Err(LinkError::DuplicateTable);
+    }
+    send(
+        &mut s,
+        &Frame::HelloAck {
+            unix_ms: inner.clock.now_ms(),
+        },
+    )
+    .await?;
+    let Frame::HelloAck { unix_ms: theirs_ms } = reader.next(&mut s).await? else {
+        return Err(LinkError::Unexpected);
+    };
+    let t1 = inner.clock.now_ms();
+    let mid = (i128::from(t0) + i128::from(t1)) / 2;
+    let offset_ms = i64::try_from(i128::from(theirs_ms) - mid).unwrap_or(if theirs_ms > t1 {
+        i64::MAX
+    } else {
+        i64::MIN
+    });
+
+    let (agreed, refused) = agree(&tables, &theirs);
+    Ok(Established {
+        stream: s,
+        reader,
+        peer,
+        peer_incarnation: incarnation,
+        peer_id,
+        stats,
+        agreed,
+        refused,
+        offset_ms,
+        generation: tables.generation,
+    })
+}
+
+/// The tables both sides offered with equal digests, in name order (the same
+/// list on both sides), and how many both named with different digests.
+fn agree(mine: &Tables, theirs: &[TableOffer]) -> (Vec<(Arc<str>, crate::SharedTable)>, usize) {
+    let mut agreed = Vec::new();
+    let mut refused = 0;
+    for (name, t) in mine.list.iter().take(MAX_TABLES) {
+        match theirs.iter().find(|o| *o.name == **name) {
+            Some(o) if o.digest == t.digest => agreed.push((name.clone(), t.clone())),
+            Some(_) => refused += 1,
+            None => {}
+        }
+    }
+    (agreed, refused)
+}
+
+/// Runs a registered link until it ends. Returns why it ended.
+pub(crate) async fn run(inner: &Arc<Inner>, est: Established, ctl: Arc<LinkCtl>) -> LinkError {
+    let Established {
+        stream,
+        reader,
+        peer,
+        peer_id,
+        stats,
+        agreed,
+        ..
+    } = est;
+    let link = Link {
+        inner,
+        peer,
+        peer_id,
+        stats,
+        agreed,
+        ctl,
+    };
+    let (rd, wr) = tokio::io::split(stream);
+    tokio::select! {
+        e = link.read_loop(rd, reader) => e,
+        e = link.write_loop(wr) => e,
+        () = link.ctl.close.notified() => LinkError::ClosedHere,
+    }
+}
+
+struct Link<'a> {
+    inner: &'a Arc<Inner>,
+    peer: Arc<str>,
+    peer_id: NodeId,
+    stats: Arc<PeerStats>,
+    agreed: Vec<(Arc<str>, crate::SharedTable)>,
+    ctl: Arc<LinkCtl>,
+}
+
+/// A token bucket over frames received.
+struct FrameBudget {
+    tokens: f64,
+    at: Instant,
+}
+
+impl FrameBudget {
+    fn new() -> FrameBudget {
+        FrameBudget {
+            tokens: f64::from(MAX_FRAMES_PER_SEC),
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let rate = f64::from(MAX_FRAMES_PER_SEC);
+        let refill = now.saturating_duration_since(self.at).as_secs_f64() * rate;
+        self.tokens = (self.tokens + refill).min(rate);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Link<'_> {
+    async fn read_loop<R: AsyncRead + Unpin>(
+        &self,
+        mut rd: R,
+        mut reader: FrameReader,
+    ) -> LinkError {
+        let mut budget = FrameBudget::new();
+        let mut last = Instant::now();
+        loop {
+            let frame = match tokio::time::timeout_at(last + SILENCE, reader.next(&mut rd)).await {
+                Err(_) => return LinkError::Silent,
+                Ok(Err(e)) => return e,
+                Ok(Ok(f)) => f,
+            };
+            last = Instant::now();
+            self.stats.heard(self.inner.since_epoch_ms());
+            if !budget.take() {
+                if self.inner.logs.allow(&self.peer, Kind::Flood) {
+                    tracing::warn!(
+                        node = %self.inner.me,
+                        peer = %self.peer,
+                        "peer flood: more than 200 frames a second, link closed"
+                    );
+                }
+                return LinkError::Flood;
+            }
+            match frame {
+                Frame::Ping => {
+                    self.ctl.pong.store(true, Ordering::Relaxed);
+                    self.ctl.wake.notify_one();
+                }
+                Frame::Pong => {}
+                Frame::Updates { table, updates } => {
+                    let Some((_, t)) = self.agreed.get(usize::from(table)) else {
+                        return LinkError::UnknownTable;
+                    };
+                    self.apply(&t.table, updates);
+                }
+                Frame::ResyncDone { table } => {
+                    if usize::from(table) >= self.agreed.len() {
+                        return LinkError::UnknownTable;
+                    }
+                }
+                Frame::Hello { .. } | Frame::HelloAck { .. } => return LinkError::Unexpected,
+            }
+        }
+    }
+
+    /// Merges a peer's updates. Only origins naming the peer or this node are
+    /// taken; anything else is ignored and counted.
+    fn apply(&self, table: &anvil_stick::Table, updates: Vec<WireUpdate>) {
+        let mut ignored = 0u64;
+        for u in updates {
+            let node = if *u.origin_node == *self.peer {
+                self.peer_id
+            } else if *u.origin_node == *self.inner.me {
+                NodeId(0)
+            } else {
+                ignored += 1;
+                continue;
+            };
+            let Some(counter) = wire::counter_from_wire(u.counter) else {
+                ignored += 1;
+                continue;
+            };
+            let update = Update {
+                key: Key::from(u.key),
+                origin: Origin {
+                    node,
+                    incarnation: u.incarnation,
+                },
+                counter,
+                bucket: u.bucket,
+                cur: u.cur,
+                prev: u.prev,
+            };
+            match table.merge(&update) {
+                Merge::Stored | Merge::Stale => {}
+                Merge::TooFarAhead | Merge::OriginsFull | Merge::UnknownCounter => ignored += 1,
+            }
+        }
+        if ignored > 0 {
+            self.stats
+                .updates_ignored
+                .fetch_add(ignored, Ordering::Relaxed);
+        }
+    }
+
+    async fn write_loop<W: AsyncWrite + Unpin>(&self, mut wr: W) -> LinkError {
+        let mut w = Writer {
+            next_frame: Instant::now(),
+            next_ping: Instant::now() + KEEPALIVE,
+        };
+        // Every (re)connect starts with a full resync.
+        let mut resync = true;
+        loop {
+            if self.ctl.resync.swap(false, Ordering::AcqRel) {
+                resync = true;
+            }
+            if resync {
+                resync = false;
+                self.stats.resyncs.fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = self.resync(&mut w, &mut wr).await {
+                    return e;
+                }
+            }
+            while let Some(chunk) = self.ctl.pop() {
+                let Some(idx) = self.agreed.iter().position(|(n, _)| *n == chunk.table) else {
+                    continue;
+                };
+                if let Err(e) = self
+                    .send_updates(&mut w, &mut wr, idx, &chunk.updates)
+                    .await
+                {
+                    return e;
+                }
+                if self.ctl.resync.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if let Err(e) = self.keepalive(&mut w, &mut wr).await {
+                return e;
+            }
+            if self.ctl.resync.load(Ordering::Acquire) {
+                continue;
+            }
+            tokio::select! {
+                () = self.ctl.wake.notified() => {}
+                () = tokio::time::sleep_until(w.next_ping) => {}
+            }
+        }
+    }
+
+    /// Streams every agreed table: this node's origin and every origin of the
+    /// peer, 512 updates a frame, at most one frame per 10 ms, then `ResyncDone`.
+    async fn resync<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut Writer,
+        wr: &mut W,
+    ) -> Result<(), LinkError> {
+        let mut out = Vec::with_capacity(SNAPSHOT_CHUNK);
+        for (idx, (_, t)) in self.agreed.iter().enumerate() {
+            let mut cursor = SnapshotCursor::default();
+            loop {
+                out.clear();
+                let done = t
+                    .table
+                    .snapshot(self.peer_id, &mut cursor, SNAPSHOT_CHUNK, &mut out);
+                self.send_updates(w, wr, idx, &out).await?;
+                self.keepalive(w, wr).await?;
+                if done {
+                    break;
+                }
+                if out.is_empty() {
+                    // A chunk that sent nothing still yields 10 ms; one that
+                    // sent a frame was paced by `flush`.
+                    w.pace().await;
+                }
+            }
+            let table = u16::try_from(idx).unwrap_or(u16::MAX);
+            w.pace().await;
+            send(wr, &Frame::ResyncDone { table }).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends a ping when one is due and a pong when the peer asked.
+    async fn keepalive<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut Writer,
+        wr: &mut W,
+    ) -> Result<(), LinkError> {
+        if self.ctl.pong.swap(false, Ordering::Relaxed) {
+            send(wr, &Frame::Pong).await?;
+        }
+        if Instant::now() >= w.next_ping {
+            send(wr, &Frame::Ping).await?;
+            w.next_ping = Instant::now() + KEEPALIVE;
+        }
+        Ok(())
+    }
+
+    /// Packs updates into frames of at most `MAX_UPDATES` and
+    /// `UPDATES_BUDGET` bytes, skipping (and counting) keys over `MAX_KEY`.
+    async fn send_updates<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut Writer,
+        wr: &mut W,
+        idx: usize,
+        updates: &[Update],
+    ) -> Result<(), LinkError> {
+        let table = u16::try_from(idx).unwrap_or(u16::MAX);
+        let mut batch: Vec<WireUpdate> = Vec::new();
+        let mut bytes = 0usize;
+        for u in updates {
+            if u.key.as_bytes().len() > MAX_KEY {
+                self.inner.key_not_sent();
+                continue;
+            }
+            let origin_node = if u.origin.node == NodeId(0) {
+                self.inner.me.to_string()
+            } else if u.origin.node == self.peer_id {
+                self.peer.to_string()
+            } else {
+                // Never relay a third node's numbers.
+                continue;
+            };
+            let wu = WireUpdate {
+                key: u.key.as_bytes().to_vec(),
+                origin_node,
+                incarnation: u.origin.incarnation,
+                counter: wire::counter_to_wire(u.counter),
+                bucket: u.bucket,
+                cur: u.cur,
+                prev: u.prev,
+            };
+            let n = wu.encoded_len();
+            if batch.len() == MAX_UPDATES || bytes.saturating_add(n) > UPDATES_BUDGET {
+                self.flush(w, wr, table, &mut batch).await?;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(n);
+            batch.push(wu);
+        }
+        self.flush(w, wr, table, &mut batch).await
+    }
+
+    async fn flush<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut Writer,
+        wr: &mut W,
+        table: u16,
+        batch: &mut Vec<WireUpdate>,
+    ) -> Result<(), LinkError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let frame = Frame::Updates {
+            table,
+            updates: std::mem::take(batch),
+        };
+        if let Err(e) = wire::check(&frame) {
+            // Not reachable with the bounds applied above; never send it.
+            if self.inner.logs.allow(&self.peer, Kind::Frame) {
+                tracing::warn!(node = %self.inner.me, peer = %self.peer, error = %e,
+                    "peer frame not sent: it breaks a wire bound");
+            }
+            return Ok(());
+        }
+        self.keepalive(w, wr).await?;
+        w.pace().await;
+        send(wr, &frame).await
+    }
+}
+
+/// The writer's clocks: frame pacing and the next ping.
+struct Writer {
+    next_frame: Instant,
+    next_ping: Instant,
+}
+
+impl Writer {
+    async fn pace(&mut self) {
+        tokio::time::sleep_until(self.next_frame).await;
+        self.next_frame = Instant::now() + FRAME_GAP;
+    }
+}

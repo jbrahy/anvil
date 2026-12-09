@@ -264,7 +264,15 @@ version = "0.9.0"
 dependencies = [
  "anvil-policy",
  "anvil-stick",
+ "anvil-tls",
  "aws-lc-rs",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]
