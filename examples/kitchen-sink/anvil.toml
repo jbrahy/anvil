@@ -202,6 +202,8 @@ fall = 4
 # resolver gives for localhost is dialed, so listen on both 127.0.0.1 and ::1.
 [upstreams.named]
 servers = [{ addr = "localhost:18202", dns_ttl = "30s" }]
+# Turns the live limit off for this upstream; only max_connections and the client share apply.
+adaptive_limit = false
 
 # TLS with verification, a fixed SNI name and an extra CA.
 [upstreams.secure]

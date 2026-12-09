@@ -50,7 +50,7 @@ const EXPECTED: &str = "
     stick.store=http_err_rate stick.store=conn_cur stick.store=gpc stick.size stick.expire
     stick.ipv6_prefix
     upstream.servers upstream.health upstream.connect_timeout upstream.timeout upstream.tls
-    upstream.max_connections upstream.max_requests_per_client server.literal server.hostname server.dns_ttl
+    upstream.max_connections upstream.max_requests_per_client upstream.adaptive_limit=false server.literal server.hostname server.dns_ttl
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
     health.path health.interval health.timeout health.method health.host health.expect_status
     health.rise health.fall
@@ -456,6 +456,7 @@ impl Walk {
             tls,
             max_connections,
             max_requests_per_client,
+            adaptive_limit,
         } = u;
         self.see("upstream.servers", !servers.is_empty());
         for ServerSpec { addr, dns_ttl } in servers {
@@ -474,6 +475,10 @@ impl Walk {
         self.see(
             "upstream.max_requests_per_client",
             max_requests_per_client.is_some(),
+        );
+        self.see(
+            "upstream.adaptive_limit=false",
+            *adaptive_limit == Some(false),
         );
         if let Some(HealthCheck {
             path,

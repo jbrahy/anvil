@@ -164,6 +164,7 @@ fn upstream(servers: Vec<ServerSpec>) -> Upstream {
         tls: None,
         max_connections: None,
         max_requests_per_client: None,
+        adaptive_limit: None,
     }
 }
 

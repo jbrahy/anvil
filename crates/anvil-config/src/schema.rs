@@ -721,13 +721,19 @@ pub struct Upstream {
     pub timeout: Option<Duration>,
     /// Absent means cleartext HTTP/1.1.
     pub tls: Option<UpstreamTls>,
-    /// Most live connections (idle pooled ones included) anvil holds to this upstream.
-    /// Default 1024. Past it a new connection fails at once (502) instead of queueing.
+    /// The cap on live connections (idle pooled ones included) anvil holds to this upstream.
+    /// Past it a new connection fails at once (502) instead of queueing. When set it is also
+    /// a ceiling on the live limit. Unset, the cap is max(1024, 4 x the live limit) with the
+    /// live limit on, and 1024 with `adaptive_limit = false`.
     pub max_connections: Option<u32>,
-    /// Most requests in flight one client address may have to this upstream. Unset means
-    /// an eighth of `max_connections` (at least 1). From 1 to `max_connections`; equal to
-    /// `max_connections` turns the share off.
+    /// Most requests in flight one client address may have to this upstream. From 1 to
+    /// `max_connections`; equal to `max_connections` turns the share off. Unset follows the
+    /// live limit divided by 8 (at least 1), or the connection cap divided by 8 when
+    /// `adaptive_limit = false`.
     pub max_requests_per_client: Option<u32>,
+    /// Default true. false turns off the live limit for this upstream; only `max_connections`
+    /// and the client share apply.
+    pub adaptive_limit: Option<bool>,
 }
 
 /// One entry of `servers`: `"host:port"`, or `{ addr = "host:port", dns_ttl = "30s" }`.

@@ -50,6 +50,7 @@ fn cfg(addr: String) -> BTreeMap<String, Upstream> {
             tls: None,
             max_connections: None,
             max_requests_per_client: None,
+            adaptive_limit: None,
         },
     );
     m

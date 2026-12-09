@@ -27,17 +27,10 @@ const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
 /// An upstream's `max_connections` when the config sets none.
 pub const DEFAULT_UPSTREAM_MAX_CONNECTIONS: u32 = 1024;
 
-/// An unset `max_requests_per_client` is this fraction (one over it) of `max_connections`.
-pub const UPSTREAM_CLIENT_SHARE_DIVISOR: u32 = 8;
-
-/// The most requests in flight one client address may have to `u`: its `max_requests_per_client`,
-/// or `max(1, max_connections / UPSTREAM_CLIENT_SHARE_DIVISOR)` when unset.
-pub fn upstream_client_share(u: &anvil_config::schema::Upstream) -> usize {
-    let max = u
-        .max_connections
-        .unwrap_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS);
-    u.max_requests_per_client
-        .unwrap_or_else(|| (max / UPSTREAM_CLIENT_SHARE_DIVISOR).max(1)) as usize
+/// The most requests in flight one client address may have to `u`: its `max_requests_per_client`
+/// when set, else `None` (the pool then takes the limiter's default share).
+pub fn upstream_client_share(u: &anvil_config::schema::Upstream) -> Option<usize> {
+    u.max_requests_per_client.map(|n| n as usize)
 }
 
 /// A listener's `upgrade_idle_timeout` when the config sets none.

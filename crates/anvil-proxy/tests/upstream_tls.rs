@@ -169,6 +169,7 @@ fn cfg(servers: Vec<String>, tls: Option<UpstreamTls>) -> BTreeMap<String, Upstr
             tls,
             max_connections: None,
             max_requests_per_client: None,
+            adaptive_limit: None,
         },
     );
     m

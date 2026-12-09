@@ -19,8 +19,8 @@ pub use asn_cache::{AsnCache, AsnLookup, AsnSource};
 pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{
-    CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap,
-    UPSTREAM_CLIENT_SHARE_DIVISOR, X402Auth, compile_data, upstream_client_share,
+    CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, X402Auth,
+    compile_data, upstream_client_share,
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use host::{Host, HostError};

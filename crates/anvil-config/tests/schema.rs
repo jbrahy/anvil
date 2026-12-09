@@ -243,3 +243,15 @@ fn global_rejects_unknown_admin_field() {
     let e = anvil_config::parse_str(src, Path::new("t.toml")).unwrap_err();
     assert!(e.message.contains("admin_sockets"), "{}", e.message);
 }
+
+#[test]
+fn adaptive_limit_parses_as_a_bool_and_rejects_a_string() {
+    let src = |v: &str| {
+        format!(
+            "[upstreams.up]\nservers = [\"127.0.0.1:80\"]\nadaptive_limit = {v}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        )
+    };
+    let cfg = anvil_config::parse_str(&src("false"), Path::new("t.toml")).unwrap();
+    assert_eq!(cfg.upstreams["up"].adaptive_limit, Some(false));
+    assert!(anvil_config::parse_str(&src("\"no\""), Path::new("t.toml")).is_err());
+}

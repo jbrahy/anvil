@@ -321,7 +321,13 @@ impl Upstreams {
                     servers,
                     live,
                     clients,
-                    client_share: upstream_client_share(u),
+                    client_share: upstream_client_share(u).unwrap_or_else(|| {
+                        // Task 7 replaces this with the limiter's default share.
+                        let max = u
+                            .max_connections
+                            .unwrap_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS);
+                        (max / 8).max(1) as usize
+                    }),
                     next: AtomicUsize::new(0),
                     client,
                     moving,

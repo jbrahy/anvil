@@ -212,6 +212,7 @@ fn cfg(
             tls,
             max_connections: None,
             max_requests_per_client: None,
+            adaptive_limit: None,
         },
     );
     m

@@ -962,24 +962,25 @@ fn up_src(extra: &str) -> String {
     )
 }
 
-fn share_of(extra: &str) -> usize {
+fn share_of(extra: &str) -> Option<usize> {
     let cfg = parse_str(&up_src(extra), Path::new("t.toml")).unwrap();
     anvil_policy::upstream_client_share(&cfg.upstreams["up"])
 }
 
 #[test]
-fn upstream_client_share_default_is_an_eighth_of_max_connections() {
-    assert_eq!(share_of(""), 128);
-    assert_eq!(share_of("max_connections = 4"), 1);
-    assert_eq!(share_of("max_connections = 800"), 100);
+fn upstream_client_share_unset_is_none() {
+    assert_eq!(share_of(""), None);
+    assert_eq!(share_of("max_connections = 4"), None);
+    assert_eq!(share_of("adaptive_limit = false"), None);
 }
 
 #[test]
 fn upstream_client_share_explicit_value_is_returned_as_written() {
-    assert_eq!(share_of("max_requests_per_client = 7"), 7);
+    assert_eq!(share_of("max_requests_per_client = 5"), Some(5));
+    assert_eq!(share_of("max_requests_per_client = 7"), Some(7));
     assert_eq!(
         share_of("max_connections = 64\nmax_requests_per_client = 64"),
-        64
+        Some(64)
     );
 }
 
