@@ -4,11 +4,17 @@
 //! close check does not walk the buckets), its overload signals, the requests
 //! refused for the limit and its peak in-flight. It knows its start and its
 //! minimum age; the rule sets the minimum age when a window closes.
+//!
+//! The first window starts at the first admit or finish, so the clock may
+//! start anywhere (process time or epoch time).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::histogram::Histogram;
 use crate::tuning;
+
+/// `start_ms` before the first admit or finish.
+const NOT_STARTED: u64 = u64::MAX;
 
 /// What a closed or dropped window held.
 pub(crate) struct Closed {
@@ -45,7 +51,7 @@ impl Window {
             overloads: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             peak: AtomicUsize::new(0),
-            start_ms: AtomicU64::new(0),
+            start_ms: AtomicU64::new(NOT_STARTED),
             min_age_ms: AtomicU64::new(tuning::WINDOW_MIN_AGE_FLOOR_MS),
         }
     }
@@ -70,8 +76,23 @@ impl Window {
         }
     }
 
+    /// Start the first window at `now_ms`; a no-op (one load) once started.
+    pub fn start_if_unset(&self, now_ms: u64) {
+        if self.start_ms.load(Ordering::Relaxed) == NOT_STARTED {
+            let _ = self.start_ms.compare_exchange(
+                NOT_STARTED,
+                now_ms,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn age(&self, now_ms: u64) -> u64 {
-        now_ms.saturating_sub(self.start_ms.load(Ordering::Acquire))
+        match self.start_ms.load(Ordering::Acquire) {
+            NOT_STARTED => 0,
+            start => now_ms.saturating_sub(start),
+        }
     }
 
     /// Old enough, and with 50 samples or an overload signal.

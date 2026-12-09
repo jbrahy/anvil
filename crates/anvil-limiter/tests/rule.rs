@@ -231,7 +231,8 @@ fn ceiling_below_floor_gives_the_ceiling() {
         assert_eq!(l.limit(), ceiling);
         close_window(&l, &mut now, ceiling, 10, 100);
         assert_eq!(l.limit(), ceiling);
-        // Loaded at twice the baseline: cuts.
+        // Loaded at twice the baseline: at limits this small sqrt growth outweighs
+        // g = 0.75, so the rule grows and the ceiling bounds it; no cut.
         for _ in 0..5 {
             close_window(&l, &mut now, ceiling, 20, 100);
             assert_eq!(l.limit(), ceiling);
@@ -386,4 +387,62 @@ fn other_outcomes_give_nothing() {
     assert_eq!(l.limit(), 64);
     answer_at(&l, 1, 0, 200);
     assert_eq!(l.report().state, "slow_start");
+}
+
+#[test]
+fn clean_window_with_a_429_still_holds() {
+    let l = adaptive(None);
+    let mut now = 0;
+    learned_10ms(&l, &mut now);
+    // Eleven in flight (under half of 64): ten answer in 50 ms, then a 429.
+    let mut held: Vec<_> = (0..11).map(|_| l.admit(now).unwrap()).collect();
+    let last = held.pop().unwrap();
+    for t in held {
+        t.finish(now + 50, Outcome::Answered { ready_ms: now });
+    }
+    now += 100;
+    last.finish(now, Outcome::Overload);
+    let r = l.report();
+    assert_eq!(r.overload_signals, 1);
+    // Clean first: the limit holds and the p50 becomes a candidate.
+    assert_eq!(l.limit(), 64);
+    assert!(r.last_p50_us.unwrap() > 40_000);
+    let baseline = r.baseline_us.unwrap();
+    assert!(baseline > P50_10MS, "baseline {baseline}");
+    assert_eq!(r.state, "slow_start");
+}
+
+/// Warm-up, slow start, a sqrt step and an overload cut, from a clock that
+/// starts at `origin`. Returns (limit, state) after each window.
+fn run_from(origin: u64) -> Vec<(usize, &'static str)> {
+    let l = adaptive(None);
+    let mut now = origin;
+    let mut seen = Vec::new();
+    for concurrent in [10, 10, 64] {
+        close_window(&l, &mut now, concurrent, 10, 100);
+        seen.push((l.limit(), l.report().state));
+    }
+    let t = l.admit(now).unwrap();
+    now += 100;
+    t.finish(now, Outcome::Overload);
+    seen.push((l.limit(), l.report().state));
+    close_window(&l, &mut now, 115, 10, 100);
+    seen.push((l.limit(), l.report().state));
+    seen
+}
+
+#[test]
+fn clock_origin_does_not_matter() {
+    let from_zero = run_from(0);
+    assert_eq!(
+        from_zero,
+        vec![
+            (64, "slow_start"),
+            (64, "slow_start"),
+            (128, "slow_start"),
+            (115, "steady"),
+            (125, "steady"),
+        ]
+    );
+    assert_eq!(run_from(1_700_000_000_000), from_zero);
 }

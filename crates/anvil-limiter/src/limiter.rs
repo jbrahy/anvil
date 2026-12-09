@@ -92,6 +92,9 @@ pub struct Limiter {
     baseline_us: AtomicU64,
     last_p50_us: AtomicU64,
     overload_signals: AtomicU64,
+    probes: AtomicU64,
+    /// The running probe's deadline; 0 means no probe.
+    probe_deadline_ms: AtomicU64,
 }
 
 impl Limiter {
@@ -112,6 +115,8 @@ impl Limiter {
             baseline_us: AtomicU64::new(0),
             last_p50_us: AtomicU64::new(0),
             overload_signals: AtomicU64::new(0),
+            probes: AtomicU64::new(0),
+            probe_deadline_ms: AtomicU64::new(0),
         };
         l.recompute_limit();
         l
@@ -147,6 +152,7 @@ impl Limiter {
     /// Admit one request or refuse it. With `adaptive` off it never refuses.
     pub fn admit(self: &Arc<Self>, now_ms: u64) -> Result<Ticket, Overload> {
         if self.adaptive.load(Ordering::Relaxed) {
+            self.window.start_if_unset(now_ms);
             let limit = self.limit.load(Ordering::Relaxed);
             let mut cur = self.in_flight.load(Ordering::Relaxed);
             loop {
@@ -178,11 +184,14 @@ impl Limiter {
         })
     }
 
-    /// Close the window if it is ready, or drop it if it is too old. Cheap
-    /// checks first; the rule runs under `try_lock`, re-checked there, so a
-    /// window closes once. A request that loses the lock skips.
+    /// Close the window if it is ready, or drop it if it is too old, and end
+    /// a probe past its deadline. Cheap checks first; the rule runs under
+    /// `try_lock`, re-checked there, so a window closes once. A request that
+    /// loses the lock skips.
     fn run_window(&self, now_ms: u64) {
-        if !self.window.ready(now_ms) && !self.window.expired(now_ms) {
+        let deadline = self.probe_deadline_ms.load(Ordering::Relaxed);
+        let probe_due = deadline != 0 && now_ms >= deadline;
+        if !probe_due && !self.window.ready(now_ms) && !self.window.expired(now_ms) {
             return;
         }
         let mut state = match self.state.try_lock() {
@@ -192,19 +201,24 @@ impl Limiter {
             Err(TryLockError::WouldBlock) => return,
         };
         let limit = self.limit.load(Ordering::Relaxed);
-        let next = if self.window.ready(now_ms) {
+        let rule_limit = self.rule_limit.load(Ordering::Relaxed);
+        let mut next = if self.window.ready(now_ms) {
             let closed = self.window.take(now_ms, self.in_flight());
-            let next = state.on_close(now_ms, limit, &closed);
+            let next = state.on_close(now_ms, limit, rule_limit, &closed);
             if let Some(p50) = state.last_p50_us() {
                 self.window.set_min_age_ms(min_age_for(p50));
             }
             next
         } else if self.window.expired(now_ms) {
             let dropped = self.window.take(now_ms, self.in_flight());
-            state.on_drop(limit, &dropped)
+            state.on_drop(now_ms, limit, &dropped)
         } else {
-            return;
+            None
         };
+        // The window first: one that ends the probe learns from it.
+        if let Some(n) = state.end_probe_if_due(now_ms) {
+            next = Some(n);
+        }
         if let Some(n) = next {
             self.rule_limit.store(n, Ordering::Relaxed);
             self.recompute_limit();
@@ -214,6 +228,9 @@ impl Limiter {
             .store(state.baseline_us().unwrap_or(0), Ordering::Relaxed);
         self.last_p50_us
             .store(state.last_p50_us().unwrap_or(0), Ordering::Relaxed);
+        self.probes.store(state.probes(), Ordering::Relaxed);
+        self.probe_deadline_ms
+            .store(state.probe_deadline_ms().unwrap_or(0), Ordering::Relaxed);
     }
 
     /// Called by the connector at the start and at the end of every dial.
@@ -291,7 +308,7 @@ impl Limiter {
             state: Phase::name(self.phase.load(Ordering::Relaxed)),
             refused_overload: self.refused_total.load(Ordering::Relaxed),
             overload_signals: self.overload_signals.load(Ordering::Relaxed),
-            probes: 0,
+            probes: self.probes.load(Ordering::Relaxed),
         }
     }
 }
@@ -316,6 +333,7 @@ impl Ticket {
         if !l.adaptive.load(Ordering::Relaxed) {
             return;
         }
+        l.window.start_if_unset(now_ms);
         let dialed = self.epoch != l.dial_epoch.load(Ordering::Acquire);
         match outcome {
             Outcome::Answered { ready_ms } if !dialed => {
