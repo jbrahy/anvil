@@ -8,7 +8,7 @@ use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
-use crate::select::{Candidate, Tier, choose};
+use crate::select::{Tier, choose};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
 use anvil_limiter::{Limiter, LimiterReport, Settings};
 use anvil_policy::{Host, upstream_client_share};
@@ -94,6 +94,9 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
+    /// Positions in `servers` of the normal servers and of the backups, in listed order.
+    normal: Box<[usize]>,
+    backups: Box<[usize]>,
     /// Whether backup servers share traffic with each other when they take it.
     all_backups: bool,
     /// Connections open to the upstream, for the connection cap (see the connector).
@@ -357,7 +360,9 @@ impl Upstreams {
                 let tier = before
                     .map(|p| p.tier.clone())
                     .unwrap_or_else(|| Arc::new(TierState::new()));
-                if !servers.iter().any(|s| s.is_backup()) {
+                let (normal, backups): (Vec<usize>, Vec<usize>) =
+                    (0..servers.len()).partition(|&i| !servers[i].is_backup());
+                if backups.is_empty() {
                     tier.on_backups.store(false, Ordering::Relaxed);
                     tier.reported.store(false, Ordering::Relaxed);
                 }
@@ -396,6 +401,8 @@ impl Upstreams {
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
                     servers,
+                    normal: normal.into(),
+                    backups: backups.into(),
                     all_backups: u.all_backups(),
                     live,
                     limiter,
@@ -565,17 +572,11 @@ impl Upstreams {
         // are simply not chosen and the others are untouched. None left: answer at once,
         // before the pool. The connector checks health only, so a request already given
         // to a server still reaches it after the operator drains it.
-        let candidates: Vec<Candidate> = pool
-            .servers
-            .iter()
-            .map(|s| Candidate {
-                usable: s.takes_new_requests(),
-                backup: s.is_backup(),
-            })
-            .collect();
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
-        let (idx, tier) =
-            choose(&candidates, start, pool.all_backups).ok_or(ProxyError::NoServer)?;
+        let (idx, tier) = choose(&pool.normal, &pool.backups, start, pool.all_backups, |i| {
+            pool.servers[i].takes_new_requests()
+        })
+        .ok_or(ProxyError::NoServer)?;
         // The tier of this choice, for `on_backups`: a load per request, a store on change.
         let on_backups = tier == Tier::Backup;
         if pool.tier.on_backups.load(Ordering::Relaxed) != on_backups {
