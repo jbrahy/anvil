@@ -6955,8 +6955,7 @@ fn servers_with_different_tls_are_not_mixed() {
     compiled(&r);
 }
 
-const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers 502 at once; \
-                       anvil's limit counts live connections including idle pooled ones";
+const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers at once, 503 while its adaptive limit (it starts at 64 or this ceiling, whichever is less, and moves under it) is full, 502 when the connections are; anvil's limit counts live connections including idle pooled ones";
 
 /// `maxconn` on every server becomes one upstream-wide limit, their sum.
 #[test]
@@ -7006,9 +7005,7 @@ fn server_maxconn_becomes_the_upstream_limit() {
     compiled(&r);
 }
 
-const MAXCONN_MIXED: &str = "servers in this backend have different maxconn; anvil applies \
-                             its default upstream limit (1024 connections, a per-client share \
-                             of an eighth) instead";
+const MAXCONN_MIXED: &str = "servers in this backend have different maxconn; anvil applies its default upstream limit (adaptive, starting at 64 requests in flight, a per-client share of an eighth) instead";
 
 /// A limit on some servers only has no upstream-wide form: every server is kept, under
 /// anvil's default limit. `maxconn 0` is unlimited, as a missing one is.

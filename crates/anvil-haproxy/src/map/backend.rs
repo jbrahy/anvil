@@ -9,7 +9,6 @@ use super::values::{duration, exact_duration, int, millis, number, string, strin
 use super::{Mapper, Proxy};
 use crate::SectionKind;
 use anvil_config::schema::{ExpectStatus, HealthHeaders};
-use anvil_policy::DEFAULT_UPSTREAM_MAX_CONNECTIONS;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use toml::{Table, Value};
@@ -69,8 +68,7 @@ const ONCE_OPTIONS: [&str; 7] = [
     "maxconn",
 ];
 
-const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers 502 at once; \
-                       anvil's limit counts live connections including idle pooled ones";
+const MAXCONN: &str = "HAProxy queues requests past maxconn; anvil answers at once, 503 while its adaptive limit (it starts at 64 or this ceiling, whichever is less, and moves under it) is full, 502 when the connections are; anvil's limit counts live connections including idle pooled ones";
 
 /// anvil's most for `max_connections`.
 const MAX_CONNECTIONS: u64 = 100_000;
@@ -335,11 +333,7 @@ impl<'a> Mapper<'a> {
             return None;
         }
         if limits.iter().any(Option::is_none) {
-            let how = format!(
-                "servers in this backend have different maxconn; anvil applies its default \
-                 upstream limit ({DEFAULT_UPSTREAM_MAX_CONNECTIONS} connections, a per-client \
-                 share of an eighth) instead"
-            );
+            let how = "servers in this backend have different maxconn; anvil applies its default upstream limit (adaptive, starting at 64 requests in flight, a per-client share of an eighth) instead".to_string();
             for s in servers.iter().filter(|s| s.maxconn.is_some()) {
                 self.report.approximate(&s.line, false, &how);
             }

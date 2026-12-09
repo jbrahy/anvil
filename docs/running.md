@@ -977,10 +977,14 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
   `max_requests_per_client` are both the sum (so no client is held to a share), at most anvil's
   100000, which a larger sum is clamped to with a note. It is an approximation: HAProxy limits
   each server and queues requests past the limit, where anvil's limit is upstream-wide, answers
-  502 at once, and counts live connections including idle pooled ones. `maxconn 0` is HAProxy's
+  at once, and counts live connections including idle pooled ones. The written `max_connections`
+  is also the ceiling of the [adaptive limit](#adaptive-upstream-limit), which starts at 64
+  requests in flight (or at the ceiling when that is less) and moves under it: a request past the live limit is a 503
+  `upstream_overload`, one past the connections a 502 `upstream_limit`. Add
+  `adaptive_limit = false` to the upstream for a fixed limit only. `maxconn 0` is HAProxy's
   unlimited, as a missing `maxconn` is. When some servers of a backend are limited and others
   are not, every server is kept and no limit is written: each `maxconn` line is an approximation,
-  since anvil applies its default upstream limit (1024 connections, a per-client share of an
+  since anvil applies its default upstream limit (adaptive, starting at 64 requests in flight, a per-client share of an
   eighth) instead.
 - TLS toward a server: `ssl verify none` with `sni req.hdr(host)` (optionally `,field(1,:)`),
   `sni str(<name>)` or no `sni`, or `ssl verify required` with `ca-file` (an absolute path, or
@@ -1108,7 +1112,7 @@ refuse less or route differently; the entry gives the full difference.
 | `ca-file` | anvil trusts the system roots as well |
 | hostname servers, other `balance` | resolved per connection; round-robin |
 | global `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
-| server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers 502 at once where HAProxy queues; idle pooled connections count; when only some servers have one, anvil's default limit applies |
+| server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers at once (503 `upstream_overload` from the adaptive limit under it, 502 `upstream_limit` past the connections) where HAProxy queues; idle pooled connections count; when only some servers have one, anvil's default limit applies |
 | `lua-load` no rule calls | the script is not run |
 | `tune.ssl.cachesize 0`, `tune.ssl.lifetime` | anvil caches the last 256 TLS sessions and resumes them with no time limit |
 | `tune.ssl.ocsp-update.*` | anvil staples no OCSP responses |
