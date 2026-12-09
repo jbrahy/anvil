@@ -784,7 +784,8 @@ impl Class {
 /// 6585, so one client's 429s must not cut the limit for everyone), every other 5xx and
 /// every other failure are neither; any other answer is a sample. `body_done` says the
 /// whole request went out (it had no body, or its last frame was sent): a timeout before
-/// that is the client's slow upload, not the upstream's, and is neither.
+/// that is the client's slow upload, not the upstream's, and an answer before that (an
+/// early answer) would time the upload too; both are neither.
 pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) -> Class {
     match result {
         Ok(StatusCode::SERVICE_UNAVAILABLE) => Class::Overload,
@@ -795,7 +796,10 @@ pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) 
         {
             Class::Neither
         }
-        Ok(_) => Class::Answered,
+        Ok(_) if body_done => Class::Answered,
+        // An early answer while the client is still uploading: timed from admission, the
+        // sample would hold the client's upload time.
+        Ok(_) => Class::Neither,
         Err(ProxyError::Timeout) if body_done => Class::Overload,
         Err(_) => Class::Neither,
     }
@@ -960,13 +964,15 @@ mod tests {
     /// 429s, or a client that uploads slower than the timeout, cut the limit for everyone.
     #[test]
     fn classify_every_outcome() {
-        // An answer means the body was sent (or the upstream answered early): `body_done`
-        // does not change how an answer counts.
+        // An answer once the request was all sent is a sample; an early answer while the
+        // client is still uploading is neither, since timing it from admission would count
+        // the upload. Signals and the rest do not depend on `body_done`.
+        for s in [200, 201, 204, 301, 304, 400, 404, 451, 499] {
+            let status = StatusCode::from_u16(s).unwrap();
+            assert_eq!(classify(Ok(status), true), Class::Answered, "{s}");
+            assert_eq!(classify(Ok(status), false), Class::Neither, "{s} early");
+        }
         for body_done in [true, false] {
-            for s in [200, 201, 204, 301, 304, 400, 404, 451, 499] {
-                let status = StatusCode::from_u16(s).unwrap();
-                assert_eq!(classify(Ok(status), body_done), Class::Answered, "{s}");
-            }
             let status = StatusCode::SERVICE_UNAVAILABLE;
             assert_eq!(classify(Ok(status), body_done), Class::Overload);
             // A 429 is about one client (RFC 6585), not the upstream's queue.

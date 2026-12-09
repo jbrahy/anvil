@@ -279,6 +279,48 @@ async fn slow_upload_gives_a_sample_from_the_end_of_the_body() {
     }
 }
 
+/// Regression caught (M2): an upstream that answers while the client is still uploading
+/// gives a sample timed from admission, so the client's upload time is learned as
+/// upstream latency. A GET on the same pooled connection still gives one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_during_an_upload_gives_no_sample() {
+    // A request with a body is answered at once, without reading it, and the
+    // connection closed; a GET is answered on a kept-alive connection.
+    let up = upstream_with(false, |req| {
+        if req.request_line().starts_with("POST") {
+            vec![
+                Step::Write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nearly"
+                        .to_vec(),
+                ),
+                Step::Close,
+            ]
+        } else {
+            ok("hello")
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let anvil = start(&wire_config(up.addr, &dir, "")).await;
+    // The first GET dials (no sample); the second reuses the connection.
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    assert_eq!(anvil.roundtrip(GET).await.status, 200);
+    let before = report(&anvil, "app").samples;
+    assert_eq!(before, 1, "a pooled GET gives a sample");
+    // 3 of 100 body bytes, then the client stalls; the upstream answers on the pooled
+    // connection at once.
+    let mut slow = anvil.connect().await;
+    slow.stream
+        .write_all(b"POST /early HTTP/1.1\r\nHost: example.test\r\nContent-Length: 100\r\n\r\nabc")
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut slow, false).await.unwrap().status, 200);
+    in_flight_becomes(&anvil, 0).await;
+    let r = report(&anvil, "app");
+    assert_eq!(r.samples, before, "the early answer gave a sample: {r:?}");
+    assert_eq!(r.overload_signals, 0, "{r:?}");
+}
+
 /// Sends `path` one request at a time, about every 10 ms, for `d`; every status must be
 /// `want`. A connection is reused until anvil closes it, so the test does not run the
 /// host out of ephemeral ports.
