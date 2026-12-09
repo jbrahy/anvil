@@ -954,28 +954,29 @@ struct Seen {
 
 #[tokio::test]
 async fn queue_overflow_resyncs() {
-    const KEYS: usize = 100_000;
-    const QUEUE: usize = 65_536;
+    // The queue bound is lowered for the test so the overflow does not
+    // depend on how fast this machine inserts keys: all KEYS changes are
+    // made without yielding, so one batch takes them all and queues them in
+    // one synchronous pass, past QUEUE whatever the writer has drained.
+    const KEYS: usize = 10_000;
+    const QUEUE: usize = 2_000;
     let logs = Logs::capture();
     let pki = Pki::new();
     let lb = bind().await;
     let ab = lb.local_addr().unwrap();
     let dead = dead_addr().await;
-    let tb = table_with(fixed(), 2, 120_000, WINDOW);
-    let b = Mesh::start(
-        lb,
-        config(
-            "edge-b",
-            2,
-            pki.tls("edge-b"),
-            nodes(&[("edge-a", dead)]),
-            one_table(&tb),
-            fixed(),
-        ),
+    let tb = table_with(fixed(), 2, 20_000, WINDOW);
+    let mut cfg = config(
+        "edge-b",
+        2,
+        pki.tls("edge-b"),
+        nodes(&[("edge-a", dead)]),
+        one_table(&tb),
+        fixed(),
     );
-    // A peer that reads every frame and keeps pinging. B's writer sends at
-    // most 100 frames a second (about 51,200 updates), so 100,000 changes
-    // taken by the pump within a few batches overflow its queue.
+    cfg.queue_max = QUEUE;
+    let b = Mesh::start(lb, cfg);
+    // A peer that reads every frame and keeps pinging.
     let raw = raw_peer(ab, "edge-b", &pki, &pki.node("edge-a"), "edge-a").await;
     eventually(10, "b up with the peer", || is_up(&b, "edge-a")).await;
     let Raw { s, buf } = raw;
@@ -1025,10 +1026,6 @@ async fn queue_overflow_resyncs() {
     let mut most = 0;
     for i in 0..KEYS {
         tb.track(&key(&format!("key-{i}")));
-        if i % 1_000 == 0 {
-            most = most.max(peer(&b, "edge-a").queue);
-            tokio::task::yield_now().await;
-        }
     }
     eventually(10, "the queue overflowed", || {
         most = most.max(peer(&b, "edge-a").queue);
@@ -1044,7 +1041,6 @@ async fn queue_overflow_resyncs() {
     })
     .await;
     assert!(most <= QUEUE, "queue reached {most}");
-    assert!(most > 1_000, "the queue never filled ({most})");
     let after = peer(&b, "edge-a");
     assert!(after.resyncs > before.resyncs, "{after:?}");
     assert_eq!(
@@ -1057,8 +1053,36 @@ async fn queue_overflow_resyncs() {
     b.shutdown().await;
 }
 
+/// Whether a `[::]` listener takes both 127.0.0.1 and ::1 here.
+async fn dual_stack() -> bool {
+    let Ok(l) = TcpListener::bind("[::]:0").await else {
+        return false;
+    };
+    let Ok(addr) = l.local_addr() else {
+        return false;
+    };
+    let port = addr.port();
+    let quick = |a: SocketAddr| async move {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(a)).await,
+            Ok(Ok(_))
+        )
+    };
+    quick(SocketAddr::from(([127, 0, 0, 1], port))).await
+        && quick(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))).await
+}
+
 #[tokio::test]
 async fn strangers_cannot_block_a_node() {
+    // Strangers and the node must come from different addresses. Loopback
+    // gives two only on a dual-stack host (127.0.0.1 and ::1). Elsewhere
+    // (IPv6 off, or bindv6only) this test proves nothing and is skipped; the
+    // admission rule itself is proven by the unit test
+    // `mesh::tests::strangers_never_take_a_nodes_handshake_slots`.
+    if !dual_stack().await {
+        eprintln!("skipping strangers_cannot_block_a_node: no dual-stack loopback on this host");
+        return;
+    }
     let pki = Pki::new();
     // B listens on both families. Node a is configured at ::1; strangers
     // come from 127.0.0.1, so they are not a configured node's address.
@@ -1448,32 +1472,39 @@ async fn simultaneous_dials_keep_one_connection() {
     let (la, lb) = (bind().await, bind().await);
     let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
     // a's first dial to b is held past the fallback delay, so b (the higher
-    // name, no link for 3 s) dials a as well: one connection each way for the
-    // same pair of processes.
+    // name, no link for that long) dials a as well: one connection each way
+    // for the same pair of processes. The test shortens the fallback delay to
+    // 300 ms and lengthens the handshake timeout to 20 s, so the 4 s hold is
+    // far from both whatever the machine's load.
     let to_a = proxy(aa, Duration::ZERO).await;
-    let to_b = proxy(ab, Duration::from_millis(3_800)).await;
+    let to_b = proxy(ab, Duration::from_millis(4_000)).await;
     let (ta, tb) = (table(1), table(2));
+    let quick = |mut cfg: MeshConfig| {
+        cfg.fallback_dial_after = Duration::from_millis(300);
+        cfg.handshake_timeout = Duration::from_secs(20);
+        cfg
+    };
     let b = Mesh::start(
         lb,
-        config(
+        quick(config(
             "edge-b",
             2,
             pki.tls("edge-b"),
             nodes(&[("edge-a", to_a.addr)]),
             one_table(&tb),
             fixed(),
-        ),
+        )),
     );
     let a = Mesh::start(
         la,
-        config(
+        quick(config(
             "edge-a",
             1,
             pki.tls("edge-a"),
             nodes(&[("edge-b", to_b.addr)]),
             one_table(&ta),
             fixed(),
-        ),
+        )),
     );
     eventually(10, "b's fallback dial reached a", || {
         to_a.total.load(Ordering::SeqCst) == 1 && is_up(&a, "edge-b") && is_up(&b, "edge-a")

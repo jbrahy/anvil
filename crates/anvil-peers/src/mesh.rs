@@ -80,6 +80,16 @@ pub struct MeshConfig {
     /// The clock for the hello's time and the offset; [`WallClock`] from
     /// [`MeshConfig::new`]. Tests inject another.
     pub clock: Arc<dyn Clock>,
+    /// Most updates queued per link; 65,536 from [`MeshConfig::new`]. Tests
+    /// lower it; production keeps the default.
+    pub queue_max: usize,
+    /// How long a higher-named process waits without a link before it dials;
+    /// 3 s from [`MeshConfig::new`]. Tests shorten it; production keeps the
+    /// default.
+    pub fallback_dial_after: Duration,
+    /// TLS handshake plus hello, either side; 5 s from [`MeshConfig::new`].
+    /// Tests lengthen it; production keeps the default.
+    pub handshake_timeout: Duration,
 }
 
 impl MeshConfig {
@@ -98,6 +108,9 @@ impl MeshConfig {
             nodes,
             tables,
             clock: Arc::new(WallClock),
+            queue_max: QUEUE_MAX,
+            fallback_dial_after: FALLBACK_DIAL_AFTER,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
         }
     }
 }
@@ -275,12 +288,12 @@ impl LinkCtl {
         chunk.generation == self.generation && self.agreed.contains(&chunk.table)
     }
 
-    /// Queues a chunk. Past [`QUEUE_MAX`] the queue is dropped and the link
-    /// marked for a full resync; returns true then.
-    fn push(&self, chunk: Chunk) -> bool {
+    /// Queues a chunk. Past `max` updates (the mesh's `queue_max`) the queue
+    /// is dropped and the link marked for a full resync; returns true then.
+    fn push(&self, chunk: Chunk, max: usize) -> bool {
         let mut q = lock(&self.queue);
         let n = chunk.updates.len();
-        if q.len.saturating_add(n) > QUEUE_MAX {
+        if q.len.saturating_add(n) > max {
             q.chunks.clear();
             q.len = 0;
             self.resync.store(true, Ordering::Release);
@@ -345,6 +358,9 @@ pub(crate) struct Inner {
     pub(crate) me: Arc<str>,
     pub(crate) incarnation: u64,
     pub(crate) clock: Arc<dyn Clock>,
+    queue_max: usize,
+    fallback_dial_after: Duration,
+    handshake_timeout: Duration,
     pub(crate) tls: PeerTls,
     pub(crate) logs: LogLimiter,
     state: Mutex<State>,
@@ -625,7 +641,7 @@ impl Inner {
                     backoff = BACKOFF_FIRST;
                 } else {
                     let since = *lonely_since.get_or_insert_with(Instant::now);
-                    if first || since.elapsed() >= FALLBACK_DIAL_AFTER {
+                    if first || since.elapsed() >= self.fallback_dial_after {
                         break;
                     }
                 }
@@ -636,7 +652,8 @@ impl Inner {
                 }
             }
             stats.set_dialing(true);
-            let attempt = tokio::time::timeout(HANDSHAKE_TIMEOUT, link::dial(&self, &name, addr));
+            let attempt =
+                tokio::time::timeout(self.handshake_timeout, link::dial(&self, &name, addr));
             let res = tokio::select! {
                 r = attempt => r.unwrap_or(Err(LinkError::Timeout)),
                 () = stop.notified() => return,
@@ -713,7 +730,7 @@ impl Inner {
     async fn incoming(self: Arc<Self>, tcp: TcpStream, permit: Slot) {
         let mut shutdown = self.stop_rx();
         let res = tokio::select! {
-            r = tokio::time::timeout(HANDSHAKE_TIMEOUT, link::accept(&self, tcp)) => {
+            r = tokio::time::timeout(self.handshake_timeout, link::accept(&self, tcp)) => {
                 r.unwrap_or(Err(LinkError::Timeout))
             }
             _ = shutdown.wait_for(|s| *s) => return,
@@ -786,14 +803,17 @@ impl Inner {
             for l in &links {
                 let mut overflowed = false;
                 for c in chunks.iter().filter(|c| l.agrees(c)) {
-                    overflowed |= l.push(Chunk {
-                        table: c.table.clone(),
-                        generation: c.generation,
-                        updates: c.updates.clone(),
-                    });
+                    overflowed |= l.push(
+                        Chunk {
+                            table: c.table.clone(),
+                            generation: c.generation,
+                            updates: c.updates.clone(),
+                        },
+                        self.queue_max,
+                    );
                 }
                 if overflowed && self.logs.allow(&l.peer, Kind::Overflow) {
-                    tracing::warn!(node = %self.me, peer = %l.peer, limit = QUEUE_MAX,
+                    tracing::warn!(node = %self.me, peer = %l.peer, limit = self.queue_max,
                         "peer send queue overflow: queue dropped, full resync");
                 }
                 l.wake.notify_one();
@@ -904,6 +924,9 @@ impl Mesh {
             me: Arc::from(cfg.me),
             incarnation: cfg.incarnation,
             clock: cfg.clock,
+            queue_max: cfg.queue_max,
+            fallback_dial_after: cfg.fallback_dial_after,
+            handshake_timeout: cfg.handshake_timeout,
             tls: cfg.tls,
             logs: LogLimiter(Mutex::new(HashMap::new())),
             state: Mutex::new(State {
