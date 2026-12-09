@@ -5,8 +5,12 @@
 //! No key is ever printed: `Key`'s `Debug` shows only its length.
 
 mod clock;
+mod shared;
 mod table;
 mod window;
 
-pub use clock::{Clock, FakeClock, SystemClock};
+pub use clock::{Clock, FakeClock, SystemClock, WallClock};
+pub use shared::{
+    MAX_ORIGINS, Merge, NodeId, Origin, SharedCounter, SharedStats, SnapshotCursor, Update,
+};
 pub use table::{Counter, CounterSpec, Key, Table, TableSpec, TableStats};

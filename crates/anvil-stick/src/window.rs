@@ -36,9 +36,124 @@ impl Window {
 
     pub(crate) fn rate(&self, now: u64, window_ms: u64) -> u64 {
         let (cur, prev) = self.view(now, window_ms);
-        let elapsed = now % window_ms;
-        let weighted = u128::from(prev) * u128::from(window_ms - elapsed) / u128::from(window_ms);
-        cur.saturating_add(u64::try_from(weighted).unwrap_or(u64::MAX))
+        estimate(cur, prev, now, window_ms)
+    }
+}
+
+/// The two-bucket estimate: `cur` plus the share of `prev` still inside the window.
+pub(crate) fn estimate(cur: u64, prev: u64, now: u64, window_ms: u64) -> u64 {
+    let elapsed = now % window_ms;
+    let weighted = u128::from(prev) * u128::from(window_ms - elapsed) / u128::from(window_ms);
+    cur.saturating_add(u64::try_from(weighted).unwrap_or(u64::MAX))
+}
+
+/// One origin's window in a shared table, on wall-clock buckets.
+///
+/// It holds the counts of three consecutive buckets: `cur` for `bucket`,
+/// `prev` for `bucket - 1` and `older` for `bucket - 2`. `older` never crosses
+/// the wire; it lets a window that a peer moved one bucket ahead of local time
+/// still read what it read before, so a merge never lowers a read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedWindow {
+    pub(crate) bucket: u64,
+    pub(crate) cur: u64,
+    pub(crate) prev: u64,
+    older: u64,
+}
+
+impl SharedWindow {
+    /// The count this window holds for bucket `k`.
+    fn count_at(&self, k: u64) -> u64 {
+        match self.bucket.checked_sub(k) {
+            Some(0) => self.cur,
+            Some(1) => self.prev,
+            Some(2) => self.older,
+            _ => 0,
+        }
+    }
+
+    /// More than one bucket ahead of local time: a backwards clock step.
+    fn far_ahead(&self, nb: u64) -> bool {
+        self.bucket > nb.saturating_add(1)
+    }
+
+    /// The wall-clock rules beside [`Window::view`]: `(cur, prev)` for the
+    /// buckets `now` falls in and the one before. A window more than one
+    /// bucket ahead of `now` reads empty; [`SharedWindow::normalize`] resets it.
+    pub(crate) fn view_shared(&self, now: u64, window_ms: u64) -> (u64, u64) {
+        let nb = now / window_ms;
+        if self.far_ahead(nb) {
+            return (0, 0);
+        }
+        (
+            self.count_at(nb),
+            nb.checked_sub(1).map_or(0, |k| self.count_at(k)),
+        )
+    }
+
+    /// Resets a window found more than one bucket ahead of local time. True
+    /// when it did: the one case where a count goes down.
+    pub(crate) fn normalize(&mut self, now: u64, window_ms: u64) -> bool {
+        let nb = now / window_ms;
+        if !self.far_ahead(nb) {
+            return false;
+        }
+        // Empty everywhere, so any update a read could still see is taken.
+        *self = SharedWindow::default();
+        true
+    }
+
+    /// Moves to bucket `b` (not behind the current one), keeping the counts
+    /// of the two buckets before it.
+    fn advance_to(&mut self, b: u64) {
+        if b > self.bucket {
+            *self = SharedWindow {
+                bucket: b,
+                cur: self.count_at(b),
+                prev: b.checked_sub(1).map_or(0, |k| self.count_at(k)),
+                older: b.checked_sub(2).map_or(0, |k| self.count_at(k)),
+            };
+        }
+    }
+
+    /// Counts one event at `now`. Call [`SharedWindow::normalize`] first.
+    pub(crate) fn add(&mut self, now: u64, window_ms: u64) {
+        let nb = now / window_ms;
+        if nb.saturating_add(1) == self.bucket {
+            // Local time is one bucket behind the window: the event belongs to `prev`.
+            self.prev = self.prev.saturating_add(1);
+        } else {
+            self.advance_to(nb);
+            self.cur = self.cur.saturating_add(1);
+        }
+    }
+
+    /// Merges another copy of this origin's window: per bucket, the larger
+    /// count. An older bucket is ignored. True when anything rose.
+    pub(crate) fn merge(&mut self, bucket: u64, cur: u64, prev: u64) -> bool {
+        if bucket < self.bucket {
+            return false;
+        }
+        let before = *self;
+        self.advance_to(bucket);
+        self.cur = self.cur.max(cur);
+        self.prev = self.prev.max(prev);
+        *self != before
+    }
+
+    /// Nothing left that a read at `now` or later could see. A window more
+    /// than one bucket ahead counts as aged: it is reset when next found.
+    pub(crate) fn aged(&self, now: u64, window_ms: u64) -> bool {
+        let nb = now / window_ms;
+        if self.far_ahead(nb) {
+            return true;
+        }
+        (nb.saturating_sub(1)..=self.bucket).all(|k| self.count_at(k) == 0)
+    }
+
+    /// Nothing worth sending.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cur == 0 && self.prev == 0
     }
 }
 

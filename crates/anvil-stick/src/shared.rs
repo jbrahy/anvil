@@ -1,0 +1,942 @@
+//! Shared tables: one window per counter per origin, merged from peers.
+//!
+//! An origin is one running process (a node plus an incarnation). This
+//! process only raises its own origin; a peer's update is stored for its
+//! origin when it is newer, per bucket the larger count, so duplicates and
+//! reordering change nothing and nothing received lowers a read. The one
+//! exception is a stored window found more than one bucket ahead of local
+//! time (a backwards clock step), which is reset and counted.
+//!
+//! The table never sees node names: the caller assigns each node a
+//! [`NodeId`], and `NodeId(0)` is this node.
+use crate::Clock;
+use crate::table::{Counter, Key, Table, TableSpec};
+use crate::window::{SharedWindow, estimate};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// Most origins one entry holds, this process's own included.
+pub const MAX_ORIGINS: usize = 16;
+
+/// A node, as an index into the caller's node list; `NodeId(0)` is this node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NodeId(pub u8);
+
+/// One running process: its node and the Unix milliseconds it started at.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Origin {
+    pub node: NodeId,
+    pub incarnation: u64,
+}
+
+/// A counter that is shared: rates and gpcs, never conn_cur.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SharedCounter {
+    Req,
+    Err,
+    Gpc(u8),
+}
+
+/// One origin's window for one counter of one key, as sent on the wire.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Update {
+    pub key: Key,
+    pub origin: Origin,
+    pub counter: SharedCounter,
+    pub bucket: u64,
+    pub cur: u64,
+    pub prev: u64,
+}
+
+/// What [`Table::merge`] did with an update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Merge {
+    /// Stored: something rose (or the window moved to a newer bucket).
+    Stored,
+    /// Not stored and nothing changed: older or equal to what is held, empty,
+    /// fully aged, or a shard full of open connections had no room.
+    Stale,
+    /// More than one bucket ahead of local time; ignored and counted.
+    TooFarAhead,
+    /// The entry already holds [`MAX_ORIGINS`] origins and none has aged out;
+    /// refused and counted.
+    OriginsFull,
+    /// The table does not store this counter, or is not shared.
+    UnknownCounter,
+}
+
+/// Where a [`Table::snapshot`] continues. Start from `SnapshotCursor::default()`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCursor {
+    shard: usize,
+    slot: usize,
+    /// Updates of the entry at `slot` already returned.
+    skip: usize,
+}
+
+/// Shared-table events since the table was made. Numbers only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SharedStats {
+    /// Updates refused because an entry held [`MAX_ORIGINS`] live origins.
+    pub origins_full: u64,
+    /// Updates ignored for being more than one bucket ahead of local time.
+    pub too_far_ahead: u64,
+    /// Stored windows reset for being more than one bucket ahead of local time.
+    pub resets: u64,
+    /// Entries changed by this process and not yet taken by `take_changed`.
+    pub changed_pending: usize,
+}
+
+/// Which window index each shared counter uses, fixed at construction.
+pub(crate) struct SharedLayout {
+    /// Window length per window index.
+    wms: Box<[u64]>,
+    req: Option<usize>,
+    err: Option<usize>,
+    gpc0: usize,
+    gpc_n: usize,
+}
+
+impl SharedLayout {
+    fn index(&self, c: SharedCounter) -> Option<usize> {
+        match c {
+            SharedCounter::Req => self.req,
+            SharedCounter::Err => self.err,
+            SharedCounter::Gpc(g) => {
+                let g = usize::from(g);
+                (g < self.gpc_n).then_some(self.gpc0 + g)
+            }
+        }
+    }
+
+    fn counter(&self, idx: usize) -> SharedCounter {
+        if Some(idx) == self.req {
+            SharedCounter::Req
+        } else if Some(idx) == self.err {
+            SharedCounter::Err
+        } else {
+            SharedCounter::Gpc(u8::try_from(idx - self.gpc0).unwrap_or(u8::MAX))
+        }
+    }
+}
+
+/// One origin's windows for one entry.
+struct Contribution {
+    origin: Origin,
+    w: Box<[SharedWindow]>,
+}
+
+impl Contribution {
+    fn new(origin: Origin, n: usize) -> Self {
+        Contribution {
+            origin,
+            w: vec![SharedWindow::default(); n].into_boxed_slice(),
+        }
+    }
+}
+
+/// One entry's origins. `origins[0]` is this process; empty when the slot is free.
+#[derive(Default)]
+struct Slot {
+    origins: Vec<Contribution>,
+    /// In the shard's changed list (at most once).
+    in_list: bool,
+    /// Changed by this process since last taken; cleared when the entry goes.
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct SharedTally {
+    origins_full: u64,
+    too_far_ahead: u64,
+    resets: u64,
+    pending: usize,
+}
+
+/// A shard's shared state, by node index, under the shard's lock.
+pub(crate) struct SideShard {
+    me: Origin,
+    windows: usize,
+    slots: Vec<Slot>,
+    /// Node indexes changed by this process; each at most once.
+    changed: VecDeque<usize>,
+    tally: SharedTally,
+}
+
+impl SideShard {
+    fn new(me: Origin, windows: usize) -> Self {
+        SideShard {
+            me,
+            windows,
+            slots: Vec::new(),
+            changed: VecDeque::new(),
+            tally: SharedTally::default(),
+        }
+    }
+
+    /// A new entry at node index `i`: only this process's origin, empty.
+    pub(crate) fn init(&mut self, i: usize) {
+        if self.slots.len() <= i {
+            self.slots.resize_with(i + 1, Slot::default);
+        }
+        let slot = &mut self.slots[i];
+        slot.origins = vec![Contribution::new(self.me, self.windows)];
+        slot.dirty = false;
+    }
+
+    /// The entry at `i` is gone, with all its origins. It stays in the
+    /// changed list if it is there (so the list never holds an index twice)
+    /// but is no longer dirty, so it is skipped.
+    pub(crate) fn clear(&mut self, i: usize) {
+        if let Some(slot) = self.slots.get_mut(i) {
+            slot.origins = Vec::new();
+            if slot.dirty {
+                slot.dirty = false;
+                self.tally.pending = self.tally.pending.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl Table {
+    /// A table whose rates and gpcs are shared with peers. `clock` should be
+    /// a [`crate::WallClock`] so nodes agree on bucket numbers; `me` is this
+    /// process's origin.
+    pub fn new_shared(spec: TableSpec, clock: Arc<dyn Clock>, me: Origin) -> Table {
+        let mut t = Table::new(spec, clock);
+        let l = t.layout;
+        let mut wms = Vec::new();
+        let mut slot = |w: u64| {
+            wms.push(w);
+            wms.len() - 1
+        };
+        let req = l.req.map(&mut slot);
+        let err = l.err.map(&mut slot);
+        let gpc0 = wms.len();
+        wms.extend(std::iter::repeat_n(l.gpc_w, l.gpc_n));
+        let windows = wms.len();
+        for shard in &mut t.shards {
+            shard.get_mut().side = Some(Box::new(SideShard::new(me, windows)));
+        }
+        t.shared = Some(SharedLayout {
+            wms: wms.into_boxed_slice(),
+            req,
+            err,
+            gpc0,
+            gpc_n: l.gpc_n,
+        });
+        t
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Applies a received update. Never lowers what a read returns, except the reset in `view_shared`.
+    ///
+    /// The table cannot tell who sent an update: that a peer sends only its
+    /// own origins and this node's is the caller's rule to enforce.
+    pub fn merge(&self, u: &Update) -> Merge {
+        let Some(sl) = &self.shared else {
+            return Merge::UnknownCounter;
+        };
+        let Some(idx) = sl.index(u.counter) else {
+            return Merge::UnknownCounter;
+        };
+        let wms = sl.wms[idx];
+        let (now, expire) = (self.clock.now_ms(), self.expire());
+        let nb = now / wms;
+        let mut s = self.shard(&u.key).lock();
+        let shard = &mut *s;
+        let Some(side) = shard.side.as_deref_mut() else {
+            return Merge::UnknownCounter;
+        };
+        if u.bucket > nb.saturating_add(1) {
+            side.tally.too_far_ahead = side.tally.too_far_ahead.saturating_add(1);
+            return Merge::TooFarAhead;
+        }
+        // Nothing a read at `now` or later could see: never worth an entry.
+        if (u.cur == 0 && u.prev == 0) || u.bucket.saturating_add(1) < nb {
+            return Merge::Stale;
+        }
+        s.sweep(now, expire);
+        let Some(i) = s.find_or_insert(&u.key, now, expire, &self.layout) else {
+            return Merge::Stale;
+        };
+        let shard = &mut *s;
+        let Some(side) = shard.side.as_deref_mut() else {
+            return Merge::UnknownCounter;
+        };
+        let origins = &mut side.slots[i].origins;
+        let j = match origins.iter().position(|c| c.origin == u.origin) {
+            Some(j) => j,
+            None if origins.len() < MAX_ORIGINS => {
+                origins.push(Contribution::new(u.origin, side.windows));
+                origins.len() - 1
+            }
+            None => {
+                // Never this process's own (index 0).
+                let aged = origins.iter().skip(1).position(|c| {
+                    c.w.iter()
+                        .zip(sl.wms.iter())
+                        .all(|(w, &ms)| w.aged(now, ms))
+                });
+                let Some(j) = aged.map(|j| j + 1) else {
+                    side.tally.origins_full = side.tally.origins_full.saturating_add(1);
+                    return Merge::OriginsFull;
+                };
+                origins[j] = Contribution::new(u.origin, side.windows);
+                j
+            }
+        };
+        let w = &mut origins[j].w[idx];
+        if w.normalize(now, wms) {
+            side.tally.resets = side.tally.resets.saturating_add(1);
+        }
+        if !w.merge(u.bucket, u.cur, u.prev) {
+            return Merge::Stale;
+        }
+        s.touch(i, now);
+        Merge::Stored
+    }
+
+    /// Up to `max` updates for entries this process changed since the last call (its own origin only).
+    ///
+    /// An entry's updates (one per shared counter it has counted) are never
+    /// split: an entry that does not fit waits for the next call, so `max`
+    /// must be at least the table's number of shared counters for every entry
+    /// to be taken. Locks one shard at a time and looks at no more than `max`
+    /// entries of the changed lists.
+    pub fn take_changed(&self, max: usize, out: &mut Vec<Update>) {
+        let Some(sl) = &self.shared else {
+            return;
+        };
+        let now = self.clock.now_ms();
+        let n = self.shards.len();
+        let start = self.take_from.fetch_add(1, Ordering::Relaxed) % n;
+        let (limit, mut budget) = (out.len().saturating_add(max), max);
+        for k in 0..n {
+            let mut s = self.shards[(start + k) % n].lock();
+            let shard = &mut *s;
+            let Some(side) = shard.side.as_deref_mut() else {
+                return;
+            };
+            while let Some(&i) = side.changed.front() {
+                if budget == 0 {
+                    return;
+                }
+                let slot = &mut side.slots[i];
+                if !slot.dirty {
+                    // The entry went after it changed.
+                    side.changed.pop_front();
+                    slot.in_list = false;
+                    budget -= 1;
+                    continue;
+                }
+                let mine = &mut slot.origins[0];
+                for (w, &ms) in mine.w.iter_mut().zip(sl.wms.iter()) {
+                    if w.normalize(now, ms) {
+                        side.tally.resets = side.tally.resets.saturating_add(1);
+                    }
+                }
+                let live = |w: &SharedWindow, ms: u64| !w.is_empty() && !w.aged(now, ms);
+                let count = mine
+                    .w
+                    .iter()
+                    .zip(sl.wms.iter())
+                    .filter(|&(w, &ms)| live(w, ms))
+                    .count();
+                if out.len() + count > limit {
+                    return;
+                }
+                side.changed.pop_front();
+                slot.in_list = false;
+                slot.dirty = false;
+                side.tally.pending = side.tally.pending.saturating_sub(1);
+                budget -= 1;
+                let key = Key::from(&*shard.nodes[i].key);
+                for (idx, (w, &ms)) in mine.w.iter().zip(sl.wms.iter()).enumerate() {
+                    if live(w, ms) {
+                        out.push(update(sl, &key, mine.origin, idx, w));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Full contents for a resync: this process's origin and every origin of `for_node`, from `cursor`.
+    ///
+    /// Returns true when the walk is done, false while more remains. Adds at
+    /// most `max` updates and looks at no more than `max` entries (at least
+    /// one) per call, locking one shard at a time; an entry larger than `max`
+    /// is continued on the next call. Entries made or removed during the walk
+    /// may be missed or sent twice; both are harmless.
+    pub fn snapshot(
+        &self,
+        for_node: NodeId,
+        cursor: &mut SnapshotCursor,
+        max: usize,
+        out: &mut Vec<Update>,
+    ) -> bool {
+        let Some(sl) = &self.shared else {
+            return true;
+        };
+        let now = self.clock.now_ms();
+        let limit = out.len().saturating_add(max);
+        let mut visits = max.max(1);
+        while cursor.shard < self.shards.len() {
+            let mut s = self.shards[cursor.shard].lock();
+            let shard = &mut *s;
+            let Some(side) = shard.side.as_deref_mut() else {
+                return true;
+            };
+            while cursor.slot < side.slots.len() {
+                if visits == 0 {
+                    return false;
+                }
+                visits -= 1;
+                let slot = &mut side.slots[cursor.slot];
+                let mut key = None;
+                let mut n = 0;
+                for (j, c) in slot.origins.iter_mut().enumerate() {
+                    if j != 0 && c.origin.node != for_node {
+                        continue;
+                    }
+                    for (idx, (w, &ms)) in c.w.iter_mut().zip(sl.wms.iter()).enumerate() {
+                        // Positions count every window looked at, sent or
+                        // not, so one emptying between calls shifts nothing.
+                        n += 1;
+                        if n <= cursor.skip {
+                            continue;
+                        }
+                        if w.normalize(now, ms) {
+                            side.tally.resets = side.tally.resets.saturating_add(1);
+                        }
+                        if w.is_empty() || w.aged(now, ms) {
+                            continue;
+                        }
+                        if out.len() >= limit {
+                            cursor.skip = n - 1;
+                            return false;
+                        }
+                        let key =
+                            key.get_or_insert_with(|| Key::from(&*shard.nodes[cursor.slot].key));
+                        out.push(update(sl, key, c.origin, idx, w));
+                    }
+                }
+                cursor.slot += 1;
+                cursor.skip = 0;
+            }
+            drop(s);
+            cursor.shard += 1;
+            cursor.slot = 0;
+        }
+        true
+    }
+
+    pub fn shared_stats(&self) -> SharedStats {
+        let mut out = SharedStats::default();
+        for shard in &self.shards {
+            let s = shard.lock();
+            if let Some(side) = s.side.as_deref() {
+                let t = &side.tally;
+                out.origins_full = out.origins_full.saturating_add(t.origins_full);
+                out.too_far_ahead = out.too_far_ahead.saturating_add(t.too_far_ahead);
+                out.resets = out.resets.saturating_add(t.resets);
+                out.changed_pending += t.pending;
+            }
+        }
+        out
+    }
+
+    /// Counts one event for this process's origin.
+    pub(crate) fn add_own(&self, key: &Key, c: SharedCounter) {
+        let Some(sl) = &self.shared else {
+            return;
+        };
+        let (now, expire) = (self.clock.now_ms(), self.expire());
+        let mut s = self.shard(key).lock();
+        s.sweep(now, expire);
+        let Some(i) = s.find_or_insert(key, now, expire, &self.layout) else {
+            return;
+        };
+        if let Some(idx) = sl.index(c) {
+            let shard = &mut *s;
+            let Some(side) = shard.side.as_deref_mut() else {
+                return;
+            };
+            let slot = &mut side.slots[i];
+            let (w, ms) = (&mut slot.origins[0].w[idx], sl.wms[idx]);
+            if w.normalize(now, ms) {
+                side.tally.resets = side.tally.resets.saturating_add(1);
+            }
+            w.add(now, ms);
+            if !slot.dirty {
+                slot.dirty = true;
+                side.tally.pending += 1;
+                if !slot.in_list {
+                    slot.in_list = true;
+                    side.changed.push_back(i);
+                }
+            }
+            let t = &mut shard.tally;
+            match c {
+                SharedCounter::Req => t.req = t.req.saturating_add(1),
+                SharedCounter::Err => t.err = t.err.saturating_add(1),
+                SharedCounter::Gpc(g) => {
+                    let g = usize::from(g);
+                    if t.gpc.len() <= g {
+                        t.gpc.resize(g + 1, 0);
+                    }
+                    t.gpc[g] = t.gpc[g].saturating_add(1);
+                }
+            }
+        }
+        s.touch(i, now);
+    }
+
+    /// Reads a counter: the sum over every origin, then the two-bucket estimate.
+    pub(crate) fn read_shared(&self, key: &Key, counter: Counter) -> u64 {
+        let Some(sl) = &self.shared else {
+            return 0;
+        };
+        let (now, expire) = (self.clock.now_ms(), self.expire());
+        let mut s = self.shard(key).lock();
+        let Some(&i) = s.map.get(key.as_bytes()) else {
+            return 0;
+        };
+        if s.expired(i, now, expire) {
+            return 0;
+        }
+        let idx = match counter {
+            Counter::ConnCur => return s.nodes[i].entry.conn,
+            Counter::ReqRate => sl.req,
+            Counter::ErrRate => sl.err,
+            Counter::Gpc(n) => u8::try_from(n)
+                .ok()
+                .and_then(|g| sl.index(SharedCounter::Gpc(g))),
+        };
+        let Some(idx) = idx else {
+            return 0;
+        };
+        let ms = sl.wms[idx];
+        let Some(side) = s.side.as_deref_mut() else {
+            return 0;
+        };
+        let (mut cur, mut prev) = (0u64, 0u64);
+        for c in &mut side.slots[i].origins {
+            let w = &mut c.w[idx];
+            if w.normalize(now, ms) {
+                side.tally.resets = side.tally.resets.saturating_add(1);
+            }
+            let (c, p) = w.view_shared(now, ms);
+            cur = cur.saturating_add(c);
+            prev = prev.saturating_add(p);
+        }
+        estimate(cur, prev, now, ms)
+    }
+}
+
+fn update(sl: &SharedLayout, key: &Key, origin: Origin, idx: usize, w: &SharedWindow) -> Update {
+    Update {
+        key: key.clone(),
+        origin,
+        counter: sl.counter(idx),
+        bucket: w.bucket,
+        cur: w.cur,
+        prev: w.prev,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CounterSpec, FakeClock};
+
+    const MIN: u64 = 60_000;
+    /// The start of a bucket, so reads at it weigh `prev` fully.
+    const T0: u64 = 1_000_000 * MIN;
+    const B0: u64 = T0 / MIN;
+    const ME: Origin = Origin {
+        node: NodeId(0),
+        incarnation: 2,
+    };
+    const EDGE_B: NodeId = NodeId(1);
+    const EDGE_C: NodeId = NodeId(2);
+
+    fn b(incarnation: u64) -> Origin {
+        Origin {
+            node: EDGE_B,
+            incarnation,
+        }
+    }
+
+    fn spec(size: usize, expire_ms: u64) -> TableSpec {
+        TableSpec {
+            size,
+            expire_ms,
+            counters: vec![
+                CounterSpec::ReqRate { window_ms: MIN },
+                CounterSpec::ErrRate { window_ms: MIN },
+                CounterSpec::ConnCur,
+                CounterSpec::Gpc {
+                    n: 2,
+                    window_ms: MIN,
+                },
+            ],
+        }
+    }
+
+    fn shared(size: usize) -> (Table, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new(T0));
+        (
+            Table::new_shared(spec(size, 10 * MIN), clock.clone(), ME),
+            clock,
+        )
+    }
+
+    fn key(n: u64) -> Key {
+        Key::from(n.to_be_bytes().to_vec())
+    }
+
+    fn up(k: u64, origin: Origin, bucket: u64, cur: u64, prev: u64) -> Update {
+        Update {
+            key: key(k),
+            origin,
+            counter: SharedCounter::Req,
+            bucket,
+            cur,
+            prev,
+        }
+    }
+
+    fn req(t: &Table, k: u64) -> u64 {
+        t.read(&key(k), Counter::ReqRate)
+    }
+
+    #[test]
+    fn read_sums_every_origin() {
+        let (t, _) = shared(100);
+        assert!(t.is_shared());
+        for _ in 0..30 {
+            t.track(&key(1));
+        }
+        assert_eq!(t.merge(&up(1, b(5), B0, 50, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(4), B0, 20, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 100);
+        // An unshared table is not shared and refuses merges.
+        let plain = Table::new(spec(10, MIN), Arc::new(FakeClock::new(T0)));
+        assert!(!plain.is_shared());
+        assert_eq!(plain.merge(&up(1, b(5), B0, 1, 0)), Merge::UnknownCounter);
+    }
+
+    #[test]
+    fn merge_keeps_the_newer_window() {
+        let (t, c) = shared(100);
+        assert_eq!(t.merge(&up(1, b(1), B0, 10, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 10);
+        // Same bucket, higher cur wins.
+        assert_eq!(t.merge(&up(1, b(1), B0, 12, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 12);
+        // Higher bucket wins.
+        c.set(T0 + MIN);
+        assert_eq!(t.merge(&up(1, b(1), B0 + 1, 3, 12)), Merge::Stored);
+        assert_eq!(req(&t, 1), 15);
+    }
+
+    #[test]
+    fn duplicate_and_reordered_updates_change_nothing() {
+        let ups = [
+            up(1, b(1), B0, 5, 0),
+            up(1, b(1), B0, 8, 0),
+            up(1, b(1), B0 + 1, 2, 8),
+        ];
+        let (fwd, c1) = shared(100);
+        let (rev, c2) = shared(100);
+        c1.set(T0 + MIN);
+        c2.set(T0 + MIN);
+        for u in &ups {
+            fwd.merge(u);
+        }
+        for u in ups.iter().rev().chain(ups.iter()).chain(ups.iter().rev()) {
+            rev.merge(u);
+        }
+        assert_eq!(req(&fwd, 1), 10);
+        assert_eq!(req(&rev, 1), 10);
+        for u in &ups {
+            assert_eq!(fwd.merge(u), Merge::Stale);
+            assert_eq!(rev.merge(u), Merge::Stale);
+        }
+        assert_eq!(req(&fwd, 1), 10);
+    }
+
+    #[test]
+    fn a_peer_cannot_lower_a_count() {
+        let (t, _) = shared(100);
+        assert_eq!(t.merge(&up(1, b(1), B0, 10, 4)), Merge::Stored);
+        assert_eq!(req(&t, 1), 14);
+        assert_eq!(t.merge(&up(1, b(1), B0, 7, 4)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, b(1), B0, 10, 0)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, b(1), B0 - 1, 100, 0)), Merge::Stale);
+        assert_eq!(req(&t, 1), 14);
+        // A newer bucket carrying a smaller prev keeps the larger count.
+        assert_eq!(t.merge(&up(1, b(1), B0 + 1, 0, 3)), Merge::Stored);
+        assert_eq!(req(&t, 1), 14);
+    }
+
+    #[test]
+    fn update_two_buckets_ahead_is_ignored() {
+        let (t, _) = shared(100);
+        assert_eq!(t.merge(&up(1, b(1), B0 + 2, 9, 0)), Merge::TooFarAhead);
+        assert_eq!(req(&t, 1), 0);
+        assert!(t.is_empty(), "a refused update made an entry");
+        assert_eq!(t.shared_stats().too_far_ahead, 1);
+    }
+
+    #[test]
+    fn update_one_bucket_ahead_is_stored() {
+        let (t, c) = shared(100);
+        // Halfway through bucket B0: prev weighs one half.
+        c.set(T0 + MIN / 2);
+        assert_eq!(t.merge(&up(1, b(1), B0, 100, 50)), Merge::Stored);
+        assert_eq!(req(&t, 1), 125);
+        // The sender's clock is a little ahead: its window is at B0 + 1.
+        assert_eq!(t.merge(&up(1, b(1), B0 + 1, 1, 100)), Merge::Stored);
+        assert_eq!(req(&t, 1), 125, "a merge one bucket ahead lowered the read");
+        c.set(T0 + MIN);
+        assert_eq!(req(&t, 1), 101);
+        assert_eq!(t.shared_stats().too_far_ahead, 0);
+    }
+
+    #[test]
+    fn window_found_two_buckets_ahead_of_local_time_is_reset() {
+        let (t, c) = shared(100);
+        for _ in 0..5 {
+            t.track(&key(1));
+        }
+        assert_eq!(t.merge(&up(1, b(1), B0, 40, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 45);
+        // One bucket back is not a reset: the counts come back with the clock.
+        c.set(T0 - MIN);
+        assert_eq!(req(&t, 1), 0);
+        c.set(T0);
+        assert_eq!(req(&t, 1), 45);
+        assert_eq!(t.shared_stats().resets, 0);
+        // Two buckets back: both windows (mine and edge-b's) are reset.
+        c.set(T0 - 2 * MIN);
+        assert_eq!(req(&t, 1), 0);
+        assert_eq!(t.shared_stats().resets, 2);
+        // A reset window takes an update for the bucket before local time.
+        assert_eq!(t.merge(&up(1, b(1), B0 - 3, 5, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 5);
+        c.set(T0);
+        assert_eq!(req(&t, 1), 0, "a reset window came back");
+        // And counting starts again.
+        t.track(&key(1));
+        assert_eq!(req(&t, 1), 1);
+    }
+
+    #[test]
+    fn seventeenth_origin_evicts_a_fully_aged_one_first() {
+        let (t, c) = shared(100);
+        // Mine is one of the sixteen; fourteen of edge-b's at B0, one at B0 + 1.
+        for inc in 1..=14 {
+            assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
+        }
+        c.set(T0 + MIN);
+        assert_eq!(t.merge(&up(1, b(15), B0 + 1, 1, 0)), Merge::Stored);
+        // At B0 + 2 the fourteen have aged out; the fifteenth has not.
+        c.set(T0 + 2 * MIN);
+        assert_eq!(t.merge(&up(1, b(16), B0 + 2, 1, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(17), B0 + 2, 1, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 3);
+        // The live one is still held: a duplicate of it is Stale.
+        assert_eq!(t.merge(&up(1, b(15), B0 + 1, 1, 0)), Merge::Stale);
+        assert_eq!(t.shared_stats().origins_full, 0);
+    }
+
+    #[test]
+    fn seventeenth_origin_is_refused_when_none_has_aged() {
+        let (t, _) = shared(100);
+        for inc in 1..=15 {
+            assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
+        }
+        assert_eq!(t.merge(&up(1, b(16), B0, 1, 0)), Merge::OriginsFull);
+        assert_eq!(req(&t, 1), 15);
+        assert_eq!(t.shared_stats().origins_full, 1);
+        // My own origin always has its place.
+        t.track(&key(1));
+        assert_eq!(req(&t, 1), 16);
+    }
+
+    #[test]
+    fn restart_is_a_new_origin_beside_the_old() {
+        let (t, _) = shared(100);
+        for _ in 0..3 {
+            t.track(&key(1));
+        }
+        let older_me = Origin {
+            node: NodeId(0),
+            incarnation: 1,
+        };
+        assert_eq!(t.merge(&up(1, older_me, B0, 7, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 10, "read is the sum, not the max");
+    }
+
+    #[test]
+    fn conn_cur_is_local_only() {
+        // `SharedCounter` has no conn_cur variant: a merge cannot name it.
+        let (t, _) = shared(100);
+        assert!(t.conn_open(&key(1)));
+        let mut out = Vec::new();
+        t.take_changed(512, &mut out);
+        assert!(out.is_empty());
+        let mut cur = SnapshotCursor::default();
+        assert!(t.snapshot(EDGE_B, &mut cur, 512, &mut out));
+        assert!(out.is_empty());
+        assert_eq!(t.read(&key(1), Counter::ConnCur), 1);
+        assert_eq!(t.shared_stats().changed_pending, 0);
+    }
+
+    #[test]
+    fn unknown_counter_is_refused() {
+        let (t, _) = shared(100);
+        let mut u = up(1, b(1), B0, 1, 0);
+        u.counter = SharedCounter::Gpc(2);
+        assert_eq!(t.merge(&u), Merge::UnknownCounter);
+        u.counter = SharedCounter::Gpc(1);
+        assert_eq!(t.merge(&u), Merge::Stored);
+        assert_eq!(t.read(&key(1), Counter::Gpc(1)), 1);
+        assert_eq!(t.read(&key(1), Counter::ReqRate), 0);
+    }
+
+    #[test]
+    fn a_merged_entry_counts_toward_size_and_can_evict() {
+        let (t, _) = shared(1);
+        t.track(&key(1));
+        assert_eq!(t.merge(&up(2, b(1), B0, 9, 0)), Merge::Stored);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.stats().evictions, 1);
+        assert_eq!(req(&t, 1), 0);
+        assert_eq!(req(&t, 2), 9);
+        // The evicted entry's change is not sent.
+        let mut out = Vec::new();
+        t.take_changed(512, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(t.shared_stats().changed_pending, 0);
+    }
+
+    #[test]
+    fn take_changed_returns_each_change_once_and_only_my_origin() {
+        let (t, _) = shared(100);
+        for _ in 0..3 {
+            t.track(&key(1));
+        }
+        t.err(&key(1));
+        t.track(&key(2));
+        t.inc_gpc(&key(2), 1);
+        assert_eq!(t.merge(&up(1, b(1), B0, 50, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(3, b(1), B0, 50, 0)), Merge::Stored);
+        assert_eq!(t.shared_stats().changed_pending, 2);
+        let mut out = Vec::new();
+        t.take_changed(512, &mut out);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|u| u.origin == ME && u.bucket == B0));
+        let find = |k: u64, c: SharedCounter| {
+            out.iter()
+                .find(|u| u.key == key(k) && u.counter == c)
+                .map(|u| u.cur)
+        };
+        assert_eq!(find(1, SharedCounter::Req), Some(3));
+        assert_eq!(find(1, SharedCounter::Err), Some(1));
+        assert_eq!(find(2, SharedCounter::Req), Some(1));
+        assert_eq!(find(2, SharedCounter::Gpc(1)), Some(1));
+        assert_eq!(t.shared_stats().changed_pending, 0);
+        out.clear();
+        t.take_changed(512, &mut out);
+        assert!(out.is_empty(), "a change was returned twice");
+        t.track(&key(1));
+        t.take_changed(512, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(find_cur(&out, SharedCounter::Req), Some(4));
+        // `max` is never exceeded; what does not fit waits for the next call.
+        for k in 10..13 {
+            t.track(&key(k));
+        }
+        out.clear();
+        t.take_changed(1, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(t.shared_stats().changed_pending, 2);
+        t.take_changed(512, &mut out);
+        assert_eq!(out.len(), 3);
+    }
+
+    fn find_cur(out: &[Update], c: SharedCounter) -> Option<u64> {
+        out.iter().find(|u| u.counter == c).map(|u| u.cur)
+    }
+
+    #[test]
+    fn snapshot_returns_my_origin_and_the_asking_nodes_origins_only() {
+        let (t, _) = shared(100);
+        t.track(&key(1));
+        let c = Origin {
+            node: EDGE_C,
+            incarnation: 1,
+        };
+        assert_eq!(t.merge(&up(1, b(1), B0, 5, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, c, B0, 7, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(2, c, B0, 7, 0)), Merge::Stored);
+        // One update per call: `false` while more remains, `true` when done.
+        let mut cur = SnapshotCursor::default();
+        let mut out = Vec::new();
+        let mut calls = 0;
+        loop {
+            let before = out.len();
+            let done = t.snapshot(EDGE_B, &mut cur, 1, &mut out);
+            assert!(out.len() - before <= 1);
+            calls += 1;
+            assert!(calls < 1_000);
+            if done {
+                break;
+            }
+        }
+        assert!(calls > 2);
+        let mut origins: Vec<Origin> = out.iter().map(|u| u.origin).collect();
+        origins.sort_by_key(|o| o.node.0);
+        assert_eq!(origins, vec![ME, b(1)]);
+        assert!(out.iter().all(|u| u.key == key(1)));
+        // A finished cursor stays finished.
+        assert!(t.snapshot(EDGE_B, &mut cur, 512, &mut out));
+        // Edge-c sees its own origins and mine, never edge-b's.
+        out.clear();
+        let mut cur = SnapshotCursor::default();
+        assert!(t.snapshot(EDGE_C, &mut cur, 512, &mut out));
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|u| u.origin == ME || u.origin == c));
+    }
+
+    #[test]
+    fn expiry_drops_an_entry_with_all_its_origins() {
+        let clock = Arc::new(FakeClock::new(T0));
+        let t = Table::new_shared(spec(100, MIN / 2), clock.clone(), ME);
+        for _ in 0..5 {
+            t.track(&key(1));
+        }
+        assert_eq!(t.merge(&up(1, b(1), B0, 40, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 45);
+        // Still inside bucket B0, but past expiry.
+        clock.advance(MIN / 2 + 1);
+        assert_eq!(req(&t, 1), 0);
+        let c = Origin {
+            node: EDGE_C,
+            incarnation: 1,
+        };
+        assert_eq!(t.merge(&up(1, c, B0, 1, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 1, "an expired entry kept an origin");
+        let mut out = Vec::new();
+        let mut cur = SnapshotCursor::default();
+        assert!(t.snapshot(EDGE_B, &mut cur, 512, &mut out));
+        assert!(out.is_empty());
+    }
+}

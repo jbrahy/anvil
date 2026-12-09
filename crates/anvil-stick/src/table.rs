@@ -1,5 +1,6 @@
 //! The sharded table: a mutex over an LRU map per shard.
 use crate::clock::Clock;
+use crate::shared::{SharedCounter, SharedLayout, SideShard};
 use crate::window::Window;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -7,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_SHARDS: usize = 64;
 const SWEEP_EVERY_MS: u64 = 1_000;
@@ -77,18 +78,20 @@ pub enum Counter {
     Gpc(usize),
 }
 
+/// One key's counters. In a shared table only `last_touch` and `conn` are
+/// used here; the windows live per origin in the shard's [`SideShard`].
 #[derive(Default)]
-struct Entry {
-    last_touch: u64,
+pub(crate) struct Entry {
+    pub(crate) last_touch: u64,
     req: Window,
     err: Window,
-    conn: u64,
+    pub(crate) conn: u64,
     gpc: Box<[Window]>,
 }
 
-struct Node {
-    key: Arc<[u8]>,
-    entry: Entry,
+pub(crate) struct Node {
+    pub(crate) key: Arc<[u8]>,
+    pub(crate) entry: Entry,
     prev: usize,
     next: usize,
     /// In the LRU list. Entries with an open connection are kept off it, so
@@ -98,13 +101,13 @@ struct Node {
 
 /// Events counted since the table was made, kept per shard under its lock.
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     evicted: u64,
-    req: u64,
-    err: u64,
+    pub(crate) req: u64,
+    pub(crate) err: u64,
     /// Connections open now: the sum of every entry's `conn`.
     conn: u64,
-    gpc: Vec<u64>,
+    pub(crate) gpc: Vec<u64>,
 }
 
 /// What a table holds and has counted. Numbers only: nothing here can hold a key.
@@ -128,23 +131,25 @@ pub struct TableStats {
 
 /// Window lengths and presence of each counter, fixed at construction.
 #[derive(Clone, Copy)]
-struct Layout {
-    req: Option<u64>,
-    err: Option<u64>,
+pub(crate) struct Layout {
+    pub(crate) req: Option<u64>,
+    pub(crate) err: Option<u64>,
     conn: bool,
-    gpc_n: usize,
-    gpc_w: u64,
+    pub(crate) gpc_n: usize,
+    pub(crate) gpc_w: u64,
 }
 
-struct Shard {
+pub(crate) struct Shard {
     cap: usize,
-    map: HashMap<Arc<[u8]>, usize>,
-    nodes: Vec<Node>,
+    pub(crate) map: HashMap<Arc<[u8]>, usize>,
+    pub(crate) nodes: Vec<Node>,
     free: Vec<usize>,
     head: usize, // most recently touched
     tail: usize, // least recently touched
     last_sweep: u64,
-    tally: Tally,
+    pub(crate) tally: Tally,
+    /// Per-origin windows of a shared table, by node index; None when unshared.
+    pub(crate) side: Option<Box<SideShard>>,
 }
 
 impl Shard {
@@ -158,6 +163,7 @@ impl Shard {
             tail: NIL,
             last_sweep: 0,
             tally: Tally::default(),
+            side: None,
         }
     }
 
@@ -196,16 +202,19 @@ impl Shard {
         let key = std::mem::replace(&mut self.nodes[i].key, Arc::from(&[][..]));
         self.map.remove(&key);
         self.nodes[i].entry = Entry::default();
+        if let Some(side) = &mut self.side {
+            side.clear(i);
+        }
         self.free.push(i);
     }
 
-    fn expired(&self, i: usize, now: u64, expire: u64) -> bool {
+    pub(crate) fn expired(&self, i: usize, now: u64, expire: u64) -> bool {
         let e = &self.nodes[i].entry;
         e.conn == 0 && now.saturating_sub(e.last_touch) >= expire
     }
 
     /// Drops expired entries from the cold end, at most once a second.
-    fn sweep(&mut self, now: u64, expire: u64) {
+    pub(crate) fn sweep(&mut self, now: u64, expire: u64) {
         if now.saturating_sub(self.last_sweep) < SWEEP_EVERY_MS {
             return;
         }
@@ -226,7 +235,7 @@ impl Shard {
     }
 
     /// The live node for `key`, or None. An expired node is dropped.
-    fn find(&mut self, key: &[u8], now: u64, expire: u64) -> Option<usize> {
+    pub(crate) fn find(&mut self, key: &[u8], now: u64, expire: u64) -> Option<usize> {
         let i = *self.map.get(key)?;
         if self.expired(i, now, expire) {
             self.remove(i);
@@ -237,7 +246,13 @@ impl Shard {
 
     /// The live node for `key`, inserting (and evicting the coldest closed
     /// entry) when absent. None when the shard is full of open connections.
-    fn find_or_insert(&mut self, key: &Key, now: u64, expire: u64, lay: &Layout) -> Option<usize> {
+    pub(crate) fn find_or_insert(
+        &mut self,
+        key: &Key,
+        now: u64,
+        expire: u64,
+        lay: &Layout,
+    ) -> Option<usize> {
         if let Some(i) = self.find(key.as_bytes(), now, expire) {
             return Some(i);
         }
@@ -254,9 +269,11 @@ impl Shard {
             self.tally.evicted = self.tally.evicted.saturating_add(1);
         }
         let k: Arc<[u8]> = Arc::from(key.as_bytes());
+        // A shared entry keeps its gpc windows per origin, not here.
+        let gpc_n = if self.side.is_some() { 0 } else { lay.gpc_n };
         let entry = Entry {
             last_touch: now,
-            gpc: vec![Window::default(); lay.gpc_n].into_boxed_slice(),
+            gpc: vec![Window::default(); gpc_n].into_boxed_slice(),
             ..Entry::default()
         };
         let node = Node {
@@ -274,12 +291,15 @@ impl Shard {
             self.nodes.len() - 1
         };
         self.map.insert(k, i);
+        if let Some(side) = &mut self.side {
+            side.init(i);
+        }
         Some(i)
     }
 
     /// Records a touch and puts the node where its state says: at the head
     /// of the list when closed, off the list while a connection is open.
-    fn touch(&mut self, i: usize, now: u64) {
+    pub(crate) fn touch(&mut self, i: usize, now: u64) {
         self.nodes[i].entry.last_touch = now;
         if self.nodes[i].linked && (self.head != i || self.nodes[i].entry.conn > 0) {
             self.unlink(i);
@@ -292,11 +312,15 @@ impl Shard {
 
 /// A sharded table of per-key counters, bounded to `spec.size` entries.
 pub struct Table {
-    shards: Vec<Mutex<Shard>>,
+    pub(crate) shards: Vec<Mutex<Shard>>,
     hasher: RandomState,
-    layout: Layout,
+    pub(crate) layout: Layout,
     expire_ms: AtomicU64,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
+    /// Set by `new_shared`; None for `new`.
+    pub(crate) shared: Option<SharedLayout>,
+    /// Shard where the next `take_changed` starts, so no shard starves.
+    pub(crate) take_from: AtomicUsize,
 }
 
 impl fmt::Debug for Table {
@@ -346,16 +370,18 @@ impl Table {
             layout,
             expire_ms: AtomicU64::new(spec.expire_ms),
             clock,
+            shared: None,
+            take_from: AtomicUsize::new(0),
         }
     }
 
-    fn shard(&self, key: &Key) -> &Mutex<Shard> {
+    pub(crate) fn shard(&self, key: &Key) -> &Mutex<Shard> {
         let h = self.hasher.hash_one(key.as_bytes());
         let n = u64::try_from(self.shards.len()).unwrap_or(1);
         &self.shards[usize::try_from(h % n).unwrap_or(0)]
     }
 
-    fn expire(&self) -> u64 {
+    pub(crate) fn expire(&self) -> u64 {
         self.expire_ms.load(Ordering::Relaxed)
     }
 
@@ -381,6 +407,9 @@ impl Table {
 
     /// Raises the request rate, creating the entry.
     pub fn track(&self, key: &Key) {
+        if self.shared.is_some() {
+            return self.add_own(key, SharedCounter::Req);
+        }
         self.update(key, |e, t, now, l| {
             if let Some(w) = l.req {
                 e.req.add(now, w);
@@ -391,6 +420,9 @@ impl Table {
 
     /// Raises the error rate, creating the entry.
     pub fn err(&self, key: &Key) {
+        if self.shared.is_some() {
+            return self.add_own(key, SharedCounter::Err);
+        }
         self.update(key, |e, t, now, l| {
             if let Some(w) = l.err {
                 e.err.add(now, w);
@@ -429,6 +461,12 @@ impl Table {
         if i >= self.layout.gpc_n {
             return;
         }
+        if self.shared.is_some() {
+            if let Ok(g) = u8::try_from(i) {
+                self.add_own(key, SharedCounter::Gpc(g));
+            }
+            return;
+        }
         self.update(key, |e, t, now, l| {
             e.gpc[i].add(now, l.gpc_w);
             if t.gpc.len() <= i {
@@ -440,6 +478,9 @@ impl Table {
 
     /// Reads a counter. Never creates an entry and never touches one.
     pub fn read(&self, key: &Key, counter: Counter) -> u64 {
+        if self.shared.is_some() {
+            return self.read_shared(key, counter);
+        }
         let (now, expire) = (self.clock.now_ms(), self.expire());
         let s = self.shard(key).lock();
         let Some(&i) = s.map.get(key.as_bytes()) else {
@@ -571,6 +612,14 @@ mod tests {
         assert!(s.map.len() == 200 - SWEEP_BUDGET);
         s.sweep(21_000, 10_000);
         assert!(s.map.len() == 200 - 2 * SWEEP_BUDGET);
+    }
+
+    // Regression that fails it: shared tables growing the unshared entry. Their
+    // per-origin windows live beside the shard, never in `Entry` or `Node`.
+    #[test]
+    fn unshared_entry_does_not_grow() {
+        assert_eq!(std::mem::size_of::<Entry>(), 80);
+        assert_eq!(std::mem::size_of::<Node>(), 120);
     }
 
     // Regression that fails it: conn_close leaving the entry off the list, so
