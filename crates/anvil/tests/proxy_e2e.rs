@@ -403,10 +403,14 @@ async fn upstream_cap_logs_upstream_limit() {
         s
     })
     .await;
-    // Loopback is a trusted proxy, so the per-client share does not refuse first.
+    // Loopback is a trusted proxy, so the per-client share does not refuse first. With
+    // the live limit on, `max_connections = 1` also caps it at 1, and the second request
+    // would be refused as `upstream_overload` before any dial.
     let dir = tempfile::tempdir().unwrap();
-    let cfg = config(up.addr, "5s", &trusted_loopback(&dir), "")
-        .replace("timeout = \"5s\"", "timeout = \"5s\"\nmax_connections = 1");
+    let cfg = config(up.addr, "5s", &trusted_loopback(&dir), "").replace(
+        "timeout = \"5s\"",
+        "timeout = \"5s\"\nmax_connections = 1\nadaptive_limit = false",
+    );
     let anvil = start(&cfg).await;
     let mut a = anvil.connect().await;
     a.stream.write_all(GET.as_bytes()).await.unwrap();

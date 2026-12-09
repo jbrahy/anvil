@@ -10,8 +10,8 @@ use anvil_handlers::{Failure, HandlerRequest, Runner};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
-    ClientSlot, PendingUpgrade, ProxyBody, ProxyError, accept_upgrade, apply_response_ops,
-    check_upstream_response, is_upgrade_request, upstream_request_headers,
+    ClientSlot, PendingUpgrade, ProxyBody, ProxyError, UpstreamTicket, Upstreams, accept_upgrade,
+    apply_response_ops, check_upstream_response, is_upgrade_request, upstream_request_headers,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -23,10 +23,10 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) struct Shared {
     /// The config snapshot. A request loads it once (`load_full`) at its start and uses
@@ -662,15 +662,36 @@ pub(crate) async fn send_upstream(
                 .map_err(UpstreamError::Proxy)?,
         )
     };
+    // Then the upstream's live limit, before anything is dialed. The ticket counts the
+    // request in flight until it is finished at the response head below; every early
+    // return, and a cancelled exchange, drops it, which gives no sample and no signal.
+    let ticket = match rt.upstreams.admit(upstream) {
+        Ok(t) => t,
+        Err(e) => {
+            if e == ProxyError::Overload {
+                log_overload_refusals(&rt.upstreams);
+            }
+            return Err(UpstreamError::Proxy(e));
+        }
+    };
+    let admitted = Instant::now();
+    let (body, body_end) = ReadyAt::wrap(body);
     let mut request = Request::new(body);
     *request.method_mut() = method.clone();
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    let mut resp = rt
-        .upstreams
-        .send(upstream, &host, request)
-        .await
-        .map_err(UpstreamError::Proxy)?;
+    let sent = rt.upstreams.send(upstream, &host, request).await;
+    // Ready on the upstream connection: admitted, or the request body's end if later.
+    let ready = body_end
+        .and_then(|at| at.get().copied())
+        .map_or(admitted, |end| end.max(admitted));
+    let mut resp = match sent {
+        Ok(resp) => resp,
+        Err(e) => {
+            classify(Err(e)).finish(ticket, ready);
+            return Err(UpstreamError::Proxy(e));
+        }
+    };
     // An error drops the response, and with it the connection of a 101 nobody asked for.
     let upgrade = if upgrade && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         Some(accept_upgrade(&mut resp, facts.headers).map_err(UpstreamError::Proxy)?)
@@ -678,6 +699,8 @@ pub(crate) async fn send_upstream(
         check_upstream_response(&mut resp).map_err(UpstreamError::Proxy)?;
         None
     };
+    // The head is here: the response body is not counted.
+    classify(Ok(resp.status())).finish(ticket, ready);
     let (parts, incoming) = resp.into_parts();
     let status = parts.status;
     let mut headers = parts.headers;
@@ -731,6 +754,106 @@ pub(crate) async fn send_upstream(
         progress,
         upgrade,
     })
+}
+
+/// What an upstream exchange tells the upstream's live limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// A latency sample.
+    Answered,
+    /// An overload signal.
+    Overload,
+    /// Neither: it says nothing about queueing at the upstream.
+    Neither,
+}
+
+impl Class {
+    fn finish(self, ticket: UpstreamTicket, ready: Instant) {
+        match self {
+            Class::Answered => ticket.finish_answered(ready),
+            Class::Overload => ticket.finish_overload(),
+            Class::Neither => ticket.finish_neither(),
+        }
+    }
+}
+
+/// The upstream's answer (its status) or the failure, as the live limit counts it: 503
+/// and 429 and anvil's own timeout are overload signals; a 101 and every other 5xx, and
+/// every other failure, are neither; any other answer is a sample.
+pub(crate) fn classify(result: Result<StatusCode, ProxyError>) -> Class {
+    match result {
+        Ok(StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS) => Class::Overload,
+        Ok(s) if s == StatusCode::SWITCHING_PROTOCOLS || s.is_server_error() => Class::Neither,
+        Ok(_) => Class::Answered,
+        Err(ProxyError::Timeout) => Class::Overload,
+        Err(_) => Class::Neither,
+    }
+}
+
+/// Logs the overload refusals of each upstream due a report: at most once a second per
+/// upstream, from the refusal path itself (as phase 1 logs refused connections).
+fn log_overload_refusals(upstreams: &Upstreams) {
+    for (name, n) in upstreams.take_refused_reports() {
+        tracing::warn!("upstream {name}: requests refused: {n} since the last report (overload)");
+    }
+}
+
+/// A request body that records when its last frame was yielded: the request is ready on
+/// the upstream connection then, so the client's upload time is not in the sample.
+pub(crate) struct ReadyAt {
+    inner: ProxyBody,
+    at: Arc<OnceLock<Instant>>,
+}
+
+impl ReadyAt {
+    /// Wraps `body`, with the slot its end is stamped in; a body already at its end is
+    /// returned as it is, with none.
+    pub(crate) fn wrap(body: ProxyBody) -> (ProxyBody, Option<Arc<OnceLock<Instant>>>) {
+        if body.is_end_stream() {
+            return (body, None);
+        }
+        let at = Arc::new(OnceLock::new());
+        let wrapped = ReadyAt {
+            inner: body,
+            at: Arc::clone(&at),
+        };
+        (wrapped.boxed(), Some(at))
+    }
+
+    fn stamp(&self) {
+        self.at.get_or_init(Instant::now);
+    }
+}
+
+impl Body for ReadyAt {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(None) => this.stamp(),
+            Poll::Ready(Some(Ok(_))) if this.inner.is_end_stream() => this.stamp(),
+            _ => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let end = self.inner.is_end_stream();
+        if end {
+            self.stamp();
+        }
+        end
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// Fails the body when the next frame takes longer than `gap` to arrive, so an upstream
@@ -819,6 +942,82 @@ mod tests {
     use super::*;
     use anvil_policy::{Host, NormalizedPath, Template};
     use http::HeaderName;
+
+    /// Regression caught: an upstream 503 or 429 (or anvil's own timeout) is taken as a
+    /// fast answer, so a shedding upstream gets more traffic; or another 5xx, a 101 or a
+    /// failure that never reached the upstream's queue moves the limit.
+    #[test]
+    fn classify_every_outcome() {
+        for s in [200, 201, 204, 301, 304, 400, 404, 451, 499] {
+            let status = StatusCode::from_u16(s).unwrap();
+            assert_eq!(classify(Ok(status)), Class::Answered, "{s}");
+        }
+        for s in [429, 503] {
+            let status = StatusCode::from_u16(s).unwrap();
+            assert_eq!(classify(Ok(status)), Class::Overload, "{s}");
+        }
+        for s in [101, 500, 501, 502, 504, 599] {
+            let status = StatusCode::from_u16(s).unwrap();
+            assert_eq!(classify(Ok(status)), Class::Neither, "{s}");
+        }
+        assert_eq!(classify(Err(ProxyError::Timeout)), Class::Overload);
+        for e in [
+            ProxyError::Connect,
+            ProxyError::Protocol,
+            ProxyError::NoServer,
+            ProxyError::Limit,
+            ProxyError::ClientLimit,
+            ProxyError::Overload,
+        ] {
+            assert_eq!(classify(Err(e)), Class::Neither, "{e:?}");
+        }
+    }
+
+    /// One frame, then the end, which it reports only by yielding `None`.
+    struct LateEnd(Option<Bytes>);
+
+    impl Body for LateEnd {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.get_mut().0.take().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    /// Regression caught: the upload's end is not stamped (the sample then includes the
+    /// client's upload time), it is stamped before the last frame, or a body with nothing
+    /// to send is wrapped at all.
+    #[tokio::test]
+    async fn ready_at_stamps_the_last_frame() {
+        let empty = http_body_util::Empty::<Bytes>::new()
+            .map_err(Into::into)
+            .boxed();
+        assert!(ReadyAt::wrap(empty).1.is_none());
+
+        // The end is known as the last frame is yielded.
+        let full = http_body_util::Full::new(Bytes::from_static(b"abc"))
+            .map_err(Into::into)
+            .boxed();
+        let (mut body, at) = ReadyAt::wrap(full);
+        let at = at.expect("a body to send is wrapped");
+        assert!(at.get().is_none());
+        let before = Instant::now();
+        assert!(body.frame().await.unwrap().is_ok());
+        assert!(*at.get().expect("stamped") >= before);
+
+        // The end is known only from `None`.
+        let late = LateEnd(Some(Bytes::from_static(b"abc"))).boxed();
+        let (mut body, at) = ReadyAt::wrap(late);
+        let at = at.unwrap();
+        assert!(body.frame().await.unwrap().is_ok());
+        assert!(at.get().is_none(), "stamped before the last frame");
+        assert!(body.frame().await.is_none());
+        assert!(at.get().is_some());
+    }
 
     /// Regression caught: a request the live limit refused is logged as another error, or
     /// answered with something other than 503.

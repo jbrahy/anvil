@@ -720,6 +720,18 @@ impl ReloadHandle {
         self.inner.capacity.store(capacity);
     }
 
+    /// Every upstream's live limit state, by name. Read only; for tests.
+    #[doc(hidden)]
+    pub fn upstream_limiters(&self) -> Vec<(String, anvil_proxy::LimiterReport)> {
+        self.inner
+            .runtime
+            .load()
+            .upstreams
+            .limiter_report()
+            .map(|(name, report, _)| (name.to_owned(), report))
+            .collect()
+    }
+
     /// The slot the accept loops read the admission check from.
     pub(crate) fn capacity_slot(&self) -> Arc<ArcSwap<Capacity>> {
         self.inner.capacity.clone()
