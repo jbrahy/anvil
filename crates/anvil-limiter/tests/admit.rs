@@ -145,3 +145,18 @@ fn refusal_report_is_once_per_second() {
     assert_eq!(l.take_refused_report(5000), None);
     assert_eq!(l.report().refused_overload, 1002);
 }
+
+#[test]
+fn samples_counts_answers_that_gave_a_sample() {
+    let l = adaptive(None);
+    l.admit(0)
+        .unwrap()
+        .finish(5, Outcome::Answered { ready_ms: 0 });
+    assert_eq!(l.report().samples, 1);
+    let dialed = l.admit(5).unwrap();
+    l.note_dial();
+    dialed.finish(9, Outcome::Answered { ready_ms: 6 });
+    l.admit(9).unwrap().finish(10, Outcome::Overload);
+    l.admit(10).unwrap().finish(11, Outcome::Neither);
+    assert_eq!(l.report().samples, 1);
+}

@@ -67,6 +67,8 @@ pub struct LimiterReport {
     pub refused_overload: u64,
     pub overload_signals: u64,
     pub probes: u64,
+    /// Answers that gave a latency sample, since start.
+    pub samples: u64,
 }
 
 /// The limiter for one upstream.
@@ -93,6 +95,7 @@ pub struct Limiter {
     last_p50_us: AtomicU64,
     overload_signals: AtomicU64,
     probes: AtomicU64,
+    samples: AtomicU64,
     /// The running probe's deadline; 0 means no probe.
     probe_deadline_ms: AtomicU64,
 }
@@ -116,6 +119,7 @@ impl Limiter {
             last_p50_us: AtomicU64::new(0),
             overload_signals: AtomicU64::new(0),
             probes: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
             probe_deadline_ms: AtomicU64::new(0),
         };
         l.recompute_limit();
@@ -309,6 +313,7 @@ impl Limiter {
             refused_overload: self.refused_total.load(Ordering::Relaxed),
             overload_signals: self.overload_signals.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
+            samples: self.samples.load(Ordering::Relaxed),
         }
     }
 }
@@ -339,6 +344,7 @@ impl Ticket {
             Outcome::Answered { ready_ms } if !dialed => {
                 l.window
                     .record_sample(now_ms.saturating_sub(ready_ms).saturating_mul(1_000));
+                l.samples.fetch_add(1, Ordering::Relaxed);
             }
             Outcome::Overload if !dialed => {
                 l.window.record_overload();
