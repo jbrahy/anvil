@@ -1143,10 +1143,10 @@ async fn upstream_without_backups_never_reports_a_tier() {
     assert_eq!(ups.take_tier_changes(), vec![]);
 }
 
-/// Regression caught: a flip to the backups and back inside one window is reported as a
+/// Regression caught: a flip to the backups and back before any report is reported as a
 /// change, though the state last reported is the state now.
 #[tokio::test]
-async fn tier_flip_back_inside_the_window_reports_nothing() {
+async fn tier_flip_and_back_before_a_report_reports_nothing() {
     let a = origin(200).await;
     let b = origin(200).await;
     let ups = Upstreams::from_config(&with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]));
@@ -1200,4 +1200,58 @@ async fn server_status_says_which_is_a_backup() {
         roles,
         vec![(a.addr.to_string(), false), (b.addr.to_string(), true)]
     );
+}
+
+/// Regression caught: a change inside the one-second window of the last report is reported
+/// at once (two lines a second), or is lost instead of delivered after the window. The
+/// report time uses std time, so the window is waited out.
+#[tokio::test]
+async fn tier_change_inside_the_window_waits_for_it() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]));
+    let a_addr = a.addr.to_string();
+    ups.set_admin_state("u", &a_addr, AdminState::Drain)
+        .unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.take_tier_change("u"), Some(true));
+    ups.set_admin_state("u", &a_addr, AdminState::Up).unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(
+        ups.take_tier_change("u"),
+        None,
+        "reported inside the window"
+    );
+    assert_eq!(ups.take_tier_changes(), vec![]);
+    assert_eq!(ups.take_tier_change("nope"), None);
+    tokio::time::sleep(Std::from_millis(1100)).await;
+    assert_eq!(ups.take_tier_change("u"), Some(false));
+    assert_eq!(ups.take_tier_change("u"), None);
+}
+
+/// Regression caught: a change held by the window on the old generation is stranded by a
+/// reload, because the new generation never sees it.
+#[tokio::test]
+async fn tier_change_held_by_the_window_survives_a_reload() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let conf = with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]);
+    let a_addr = a.addr.to_string();
+    let first = Upstreams::from_config(&conf);
+    first
+        .set_admin_state("u", &a_addr, AdminState::Drain)
+        .unwrap();
+    assert_eq!(get(&first).await, Ok(200));
+    assert_eq!(first.take_tier_changes(), vec![("u".to_string(), true)]);
+    first.set_admin_state("u", &a_addr, AdminState::Up).unwrap();
+    assert_eq!(get(&first).await, Ok(200));
+    assert_eq!(
+        first.take_tier_changes(),
+        vec![],
+        "reported inside the window"
+    );
+    let second = Upstreams::replacing(&conf, Some(&first));
+    assert_eq!(second.take_tier_changes(), vec![]);
+    tokio::time::sleep(Std::from_millis(1100)).await;
+    assert_eq!(second.take_tier_changes(), vec![("u".to_string(), false)]);
 }

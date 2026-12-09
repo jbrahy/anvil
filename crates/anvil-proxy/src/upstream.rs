@@ -135,9 +135,24 @@ impl TierState {
         }
     }
 
-    /// A change not reported yet.
-    fn pending(&self) -> bool {
-        self.on_backups.load(Ordering::Relaxed) != self.reported.load(Ordering::Relaxed)
+    /// If the tier differs from the state last reported and a second has passed since
+    /// that report, claims the report and returns the tier now. The report time is
+    /// claimed first (compare_exchange from the value read), so two callers cannot report
+    /// within one second of each other, and only one gets a given report.
+    fn claim(&self, now: u64) -> Option<bool> {
+        let current = self.on_backups.load(Ordering::Relaxed);
+        if current == self.reported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let last = self.reported_at_ms.load(Ordering::Relaxed);
+        if last != TierState::NEVER && now.saturating_sub(last) < 1000 {
+            return None;
+        }
+        self.reported_at_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        self.reported.store(current, Ordering::Relaxed);
+        Some(current)
     }
 }
 
@@ -193,9 +208,6 @@ pub struct Upstreams {
     pools: BTreeMap<String, Pool>,
     /// Dropping `Upstreams` stops every active check (a reload relies on this).
     _checks: Vec<Checks>,
-    /// Set when a pool's tier changes; `take_tier_changes` clears it once nothing is
-    /// pending, so the per-request check is one load.
-    tier_dirty: AtomicBool,
     /// Shared with the `Upstreams` a reload builds from this one.
     dns: Arc<ResolverCache>,
     /// The cached hosts this config uses, with its settings for them.
@@ -398,11 +410,9 @@ impl Upstreams {
                 (name.clone(), pool)
             })
             .collect();
-        let tier_dirty = AtomicBool::new(pools.values().any(|p| p.tier.pending()));
         Upstreams {
             pools,
             _checks: checks,
-            tier_dirty,
             dns,
             hosts: hosts.into_values().collect(),
         }
@@ -482,50 +492,34 @@ impl Upstreams {
             .collect()
     }
 
-    /// Whether upstream `upstream`'s last request was given to a backup server. Observed
-    /// per request, not polled: it says nothing of an upstream that has taken none since
-    /// its servers changed. `None` for an unknown upstream; `Some(false)` for one with no
-    /// backup servers.
+    /// Whether upstream `upstream`'s last request was given to a backup server. The
+    /// state is observed by requests, not polled: it says nothing of an upstream that has
+    /// taken none since its servers changed. `None` for an unknown upstream;
+    /// `Some(false)` for one with no backup servers.
     pub fn on_backups(&self, upstream: &str) -> Option<bool> {
         let pool = self.pools.get(upstream)?;
         Some(pool.tier.on_backups.load(Ordering::Relaxed))
     }
 
-    /// For each upstream whose tier differs from the one last reported, its name and
-    /// whether it is now on its backups, at most once a second per upstream. A change
-    /// held back by that limit comes with a later call; one that was undone before it was
-    /// reported is not reported.
+    /// If upstream `upstream`'s tier differs from the one last reported and a second has
+    /// passed since that report, returns whether it is now on its backups, once per
+    /// change. The state is observed by requests, not polled: a change held back by the
+    /// one-second window is delivered by the next call after it, so a caller that calls
+    /// per request logs it with the next request to that upstream. A change undone before
+    /// it was reported is not reported. `None` otherwise, and for an unknown upstream.
+    /// The state is shared across reloads. No lock, no allocation.
+    pub fn take_tier_change(&self, upstream: &str) -> Option<bool> {
+        self.pools.get(upstream)?.tier.claim(now_ms())
+    }
+
+    /// `take_tier_change` for every upstream, by name. Same observation rule: a held
+    /// change is delivered by the first call after the window.
     pub fn take_tier_changes(&self) -> Vec<(String, bool)> {
-        if !self.tier_dirty.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        self.tier_dirty.store(false, Ordering::Relaxed);
         let now = now_ms();
-        let mut held = false;
-        let mut changes = Vec::new();
-        for (name, pool) in &self.pools {
-            let t = &pool.tier;
-            let current = t.on_backups.load(Ordering::Relaxed);
-            let last = t.reported_at_ms.load(Ordering::Relaxed);
-            if current == t.reported.load(Ordering::Relaxed) {
-                continue;
-            }
-            if last != TierState::NEVER && now.saturating_sub(last) < 1000 {
-                held = true;
-                continue;
-            }
-            if t.reported
-                .compare_exchange(!current, current, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                t.reported_at_ms.store(now, Ordering::Relaxed);
-                changes.push((name.clone(), current));
-            }
-        }
-        if held {
-            self.tier_dirty.store(true, Ordering::Relaxed);
-        }
-        changes
+        self.pools
+            .iter()
+            .filter_map(|(name, pool)| Some((name.clone(), pool.tier.claim(now)?)))
+            .collect()
     }
 
     #[cfg(test)]
@@ -586,7 +580,6 @@ impl Upstreams {
         let on_backups = tier == Tier::Backup;
         if pool.tier.on_backups.load(Ordering::Relaxed) != on_backups {
             pool.tier.on_backups.store(on_backups, Ordering::Relaxed);
-            self.tier_dirty.store(true, Ordering::Relaxed);
         }
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;

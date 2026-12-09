@@ -681,7 +681,7 @@ pub(crate) async fn send_upstream(
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
     let sent = rt.upstreams.send(upstream, &host, request).await;
-    log_tier_changes(&rt.upstreams);
+    log_tier_change(&rt.upstreams, upstream);
     // When the request body ended; `None` when it had none to send.
     let body_end = body_end.map(|at| at.get().copied());
     // Every byte of the request went out: no body, or its end was stamped.
@@ -814,17 +814,18 @@ fn log_overload_refusals(upstreams: &Upstreams) {
     }
 }
 
-/// Logs each upstream that went to its backup servers or came back, once per change and at
-/// most once a second per upstream, from the request path (one load when nothing changed).
-fn log_tier_changes(upstreams: &Upstreams) {
-    for (name, on_backups) in upstreams.take_tier_changes() {
-        if on_backups {
-            tracing::warn!("upstream \"{name}\": no normal server is usable, using backup servers");
-        } else {
-            tracing::warn!(
-                "upstream \"{name}\": a normal server is usable again, backup servers idle"
-            );
-        }
+/// Logs that `upstream` went to its backup servers or came back, once per change and at
+/// most once a second. Called per request to `upstream`: a change held back by the window is
+/// logged with the next request to it.
+fn log_tier_change(upstreams: &Upstreams, upstream: &str) {
+    match upstreams.take_tier_change(upstream) {
+        Some(true) => tracing::warn!(
+            "upstream \"{upstream}\": no normal server is usable, using backup servers"
+        ),
+        Some(false) => tracing::warn!(
+            "upstream \"{upstream}\": a normal server is usable again, backup servers idle"
+        ),
+        None => {}
     }
 }
 
