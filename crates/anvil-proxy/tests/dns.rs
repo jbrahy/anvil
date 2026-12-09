@@ -359,6 +359,45 @@ async fn address_change_moves_pooled_connections() {
     );
 }
 
+/// Regression caught: a backup written as a name takes its index from the wrong place
+/// (the position among backups or among names), so the request is dialed at another
+/// server's address. The backup is first, in the middle and last of the list while the
+/// normal servers, plain addresses, are down.
+#[tokio::test]
+async fn backup_hostname_with_dns_ttl_dials_its_own_address() {
+    for position in 0..3 {
+        let dns = Arc::new(MemResolver::default());
+        dns.set("backup.test", &["127.0.0.1"]);
+        let (backup, backup_port) = origin().await;
+        let (n1, p1) = origin().await;
+        let (n2, p2) = origin().await;
+        let mut servers = vec![
+            ServerSpec::from(format!("127.0.0.1:{p1}")),
+            ServerSpec::from(format!("127.0.0.1:{p2}")),
+        ];
+        let mut spec = named(&format!("backup.test:{backup_port}"), Std::from_secs(5));
+        spec.backup = true;
+        servers.insert(position, spec);
+        let cfg = config(vec![("u", upstream(servers))]);
+        let ups = ready(Upstreams::with_resolver(&cfg, dns)).await;
+        assert_eq!(send(&ups, "u").await, Ok(200));
+        assert_eq!(
+            backup.total(),
+            0,
+            "backup at {position}: used while normals are up"
+        );
+        for p in [p1, p2] {
+            ups.set_admin_state("u", &format!("127.0.0.1:{p}"), AdminState::Down)
+                .unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(send(&ups, "u").await, Ok(200), "backup at {position}");
+        }
+        assert_eq!(backup.total(), 3, "backup at {position}");
+        assert_eq!(n1.total() + n2.total(), 1, "backup at {position}");
+    }
+}
+
 /// Regression caught: replacing the client on an address change cuts a response still
 /// arriving from the old address.
 #[tokio::test]

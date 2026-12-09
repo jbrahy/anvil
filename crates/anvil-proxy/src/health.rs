@@ -85,6 +85,8 @@ pub(crate) struct ServerState {
     /// it every connection resolves `addr` itself.
     pub(crate) dns: Option<(Arc<DnsHost>, u16)>,
     pub(crate) operator: Arc<Operator>,
+    /// A backup server takes requests only while no normal server of its upstream can.
+    backup: bool,
     up: AtomicBool,
     /// Consecutive failed connects, reset by a successful one.
     connect_failures: AtomicU32,
@@ -101,12 +103,23 @@ impl ServerState {
             addr,
             dns: None,
             operator: Arc::default(),
+            backup: false,
             up: AtomicBool::new(true),
             connect_failures: AtomicU32::new(0),
             passive_expiry: !has_check,
             base: Instant::now(),
             down_until_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Sets the server's role from its config entry.
+    pub(crate) fn with_backup(mut self, backup: bool) -> ServerState {
+        self.backup = backup;
+        self
+    }
+
+    pub(crate) fn is_backup(&self) -> bool {
+        self.backup
     }
 
     /// Opens a TCP connection to the server: for the connector and the checks alike.

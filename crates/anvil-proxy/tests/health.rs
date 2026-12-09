@@ -5,7 +5,7 @@
 use anvil_config::Duration;
 use anvil_config::schema::{HealthCheck, HealthHeaders, HealthKind, Upstream, UpstreamTls};
 use anvil_policy::Host;
-use anvil_proxy::{ProxyBody, ProxyError, Upstreams};
+use anvil_proxy::{AdminState, ProxyBody, ProxyError, Upstreams};
 use bytes::Bytes;
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
@@ -35,9 +35,22 @@ struct Origin {
     req_conns: Arc<AtomicUsize>,
     /// (request line, Host header, SNI) of every request.
     seen: Seen,
+    /// The accept loop; it owns the listener.
+    accept: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Origin {
+    /// Closes the listener, and returns once the port refuses connections. Connections
+    /// already accepted stay open.
+    async fn stop(&self) {
+        self.accept.as_ref().expect("an accept task").abort();
+        let deadline = Instant::now() + Std::from_secs(5);
+        while tokio::net::TcpStream::connect(self.addr).await.is_ok() {
+            assert!(Instant::now() < deadline, "the listener never closed");
+            tokio::time::sleep(Std::from_millis(5)).await;
+        }
+    }
+
     fn checks(&self) -> Vec<Req> {
         self.seen
             .lock()
@@ -69,12 +82,13 @@ async fn origin_with(
     keep: bool,
 ) -> Origin {
     let l = TcpListener::bind(bind).await.unwrap();
-    let o = Origin {
+    let mut o = Origin {
         addr: l.local_addr().unwrap(),
         status: Arc::new(AtomicU16::new(status)),
         accepted: Arc::default(),
         req_conns: Arc::default(),
         seen: Arc::default(),
+        accept: None,
     };
     let (st, acc, seen, rc) = (
         o.status.clone(),
@@ -82,7 +96,7 @@ async fn origin_with(
         o.seen.clone(),
         o.req_conns.clone(),
     );
-    tokio::spawn(async move {
+    o.accept = Some(tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else { return };
             acc.fetch_add(1, Ordering::SeqCst);
@@ -101,7 +115,7 @@ async fn origin_with(
                 }
             });
         }
-    });
+    }));
     o
 }
 
@@ -923,4 +937,159 @@ async fn status_line_without_reason_phrase_stays_up() {
     let ups = Upstreams::from_config(&cfg(&[addr], Some(health(ms(60))), None));
     tokio::time::sleep(Std::from_millis(500)).await;
     assert_eq!(get(&ups).await, Ok(200));
+}
+
+/// Marks the servers at `backups` as backups in upstream `u` of `cfg`.
+fn with_backups(
+    mut cfg: BTreeMap<String, Upstream>,
+    backups: &[SocketAddr],
+) -> BTreeMap<String, Upstream> {
+    for spec in &mut cfg.get_mut("u").unwrap().servers {
+        spec.backup = backups.iter().any(|b| spec.addr.as_str() == b.to_string());
+    }
+    cfg
+}
+
+/// Whether the server at `addr` is healthy, as `servers()` reports it.
+fn server_healthy(ups: &Upstreams, addr: SocketAddr) -> bool {
+    let addr = addr.to_string();
+    ups.servers().find(|s| s.address == addr).unwrap().healthy
+}
+
+/// Regression caught: a backup takes requests while a normal server is up, is not used
+/// when the normal server is down, or is still used after the normal server is back.
+#[tokio::test]
+async fn backup_takes_requests_only_while_normal_is_down() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let cfg = with_backups(
+        cfg(&[a.addr, b.addr], Some(health(ms(30))), None),
+        &[b.addr],
+    );
+    let ups = Upstreams::from_config(&cfg);
+    for _ in 0..6 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!((a.non_checks(), b.non_checks()), (6, 0));
+
+    a.stop().await;
+    until(|| !server_healthy(&ups, a.addr)).await;
+    for _ in 0..6 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!((a.non_checks(), b.non_checks()), (6, 6));
+
+    let a = origin_on(&a.addr.to_string(), 200, None).await;
+    until(|| server_healthy(&ups, a.addr)).await;
+    for _ in 0..6 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(
+        a.non_checks(),
+        6,
+        "the normal server did not take its traffic back"
+    );
+    assert_eq!(b.non_checks(), 6, "the backup kept taking requests");
+}
+
+/// Regression caught: a drained normal server counts as usable for the choice, so new
+/// requests find no server instead of the backup.
+#[tokio::test]
+async fn operator_drain_moves_new_requests_to_backup() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let cfg = with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]);
+    let ups = Upstreams::from_config(&cfg);
+    assert_eq!(get(&ups).await, Ok(200));
+    ups.set_admin_state("u", &a.addr.to_string(), AdminState::Drain)
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!((a.non_checks(), b.non_checks()), (1, 3));
+    ups.set_admin_state("u", &a.addr.to_string(), AdminState::Up)
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!((a.non_checks(), b.non_checks()), (4, 3));
+}
+
+/// Regression caught: backups are checked only once they are needed, so a dead backup is
+/// found out by the request that was meant to be saved by it.
+#[tokio::test]
+async fn a_dead_backup_is_known_before_it_is_needed() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let cfg = with_backups(
+        cfg(&[a.addr, b.addr], Some(health(ms(30))), None),
+        &[b.addr],
+    );
+    let ups = Upstreams::from_config(&cfg);
+    until(|| !b.checks().is_empty()).await;
+    b.stop().await;
+    until(|| !server_healthy(&ups, b.addr)).await;
+    assert!(server_healthy(&ups, a.addr));
+    assert_eq!(
+        (a.non_checks(), b.non_checks()),
+        (0, 0),
+        "a request was sent"
+    );
+}
+
+/// Regression caught: with the normal server and the backup both down the request is
+/// dialed anyway (a slow connect error instead of the immediate 503).
+#[tokio::test]
+async fn all_down_is_503_without_a_dial() {
+    let a = origin(500).await;
+    let b = origin(500).await;
+    let mut h = health(Duration(Std::from_secs(3600)));
+    h.fall = 1;
+    let cfg = with_backups(cfg(&[a.addr, b.addr], Some(h), None), &[b.addr]);
+    let ups = Upstreams::from_config(&cfg);
+    until(|| !server_healthy(&ups, a.addr) && !server_healthy(&ups, b.addr)).await;
+    let (conns_a, conns_b) = (
+        a.accepted.load(Ordering::SeqCst),
+        b.accepted.load(Ordering::SeqCst),
+    );
+    for _ in 0..10 {
+        assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+    }
+    assert_eq!(a.accepted.load(Ordering::SeqCst), conns_a, "a was dialed");
+    assert_eq!(b.accepted.load(Ordering::SeqCst), conns_b, "b was dialed");
+}
+
+/// Regression caught: a passive mark that expires does not give the normal server its
+/// place back, so the backup keeps the traffic after the 10 s are over. Paused time, so
+/// both servers refuse connections (an origin that answers cannot be used: while a socket
+/// is polled the paused clock jumps to the connect timeout). The clock also jumps by up
+/// to the connect timeout per refused connect, so the steps allow for that drift and the
+/// expiry boundary itself is left to `passive_down_expires_without_active_check`. Who was
+/// tried is read from which server the failures landed on.
+#[tokio::test(start_paused = true)]
+async fn passive_mark_expiry_returns_to_normal() {
+    let refused = || async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let (a, b) = (refused().await, refused().await);
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a, b], None, None), &[b]));
+    // The normal server takes the three failures that mark it down; the backup is next.
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert!(!server_healthy(&ups, a) && server_healthy(&ups, b));
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert!(!server_healthy(&ups, b));
+    assert_eq!(get(&ups).await, Err(ProxyError::NoServer));
+    // Past both marks the servers are tried again, the normal server first: after three
+    // failures it is the one marked down, and the backup was not touched.
+    tokio::time::advance(Std::from_secs(11)).await;
+    for _ in 0..3 {
+        assert_eq!(get(&ups).await, Err(ProxyError::Connect));
+    }
+    assert!(!server_healthy(&ups, a), "the normal server was not tried");
+    assert!(server_healthy(&ups, b), "the backup took the requests");
 }

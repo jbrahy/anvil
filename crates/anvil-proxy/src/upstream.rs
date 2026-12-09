@@ -8,6 +8,7 @@ use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
+use crate::select::{Candidate, choose};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
 use anvil_limiter::{Limiter, LimiterReport, Settings};
 use anvil_policy::{Host, upstream_client_share};
@@ -93,6 +94,8 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
+    /// Whether backup servers share traffic with each other when they take it.
+    all_backups: bool,
     /// Connections open to the upstream, for the connection cap (see the connector).
     live: Arc<AtomicUsize>,
     /// The live limit and connection cap, shared across reloads.
@@ -287,7 +290,8 @@ impl Upstreams {
                     .iter()
                     .map(|spec| {
                         let a = spec.addr.as_str();
-                        let mut server = ServerState::new(a.to_string(), u.health.is_some());
+                        let mut server = ServerState::new(a.to_string(), u.health.is_some())
+                            .with_backup(spec.backup);
                         server.operator = operators.entry(a).or_default().clone();
                         server.dns = spec.addr.host_port().and_then(|(host, port)| {
                             let (entry, _) = hosts.get(&host_key(host))?;
@@ -338,6 +342,7 @@ impl Upstreams {
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
                     servers,
+                    all_backups: u.all_backups(),
                     live,
                     limiter,
                     clients,
@@ -473,12 +478,17 @@ impl Upstreams {
         // are simply not chosen and the others are untouched. None left: answer at once,
         // before the pool. The connector checks health only, so a request already given
         // to a server still reaches it after the operator drains it.
-        let n = pool.servers.len();
+        let candidates: Vec<Candidate> = pool
+            .servers
+            .iter()
+            .map(|s| Candidate {
+                usable: s.takes_new_requests(),
+                backup: s.is_backup(),
+            })
+            .collect();
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
-        let idx = (0..n)
-            .map(|k| start.wrapping_add(k) % n)
-            .find(|&i| pool.servers[i].takes_new_requests())
-            .ok_or(ProxyError::NoServer)?;
+        let (idx, _tier) =
+            choose(&candidates, start, pool.all_backups).ok_or(ProxyError::NoServer)?;
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;
         let uri: Uri = if pool.tls {

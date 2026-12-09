@@ -8,6 +8,7 @@ mod dns;
 mod headers;
 mod health;
 mod outbound;
+mod select;
 pub mod tunnel;
 mod upstream;
 
