@@ -2788,7 +2788,7 @@ Idle keep-alive connections that close without a request are not logged.
 
 Changes an operator can notice after an upgrade, newest first.
 
-- **Each upstream has an adaptive limit on requests in flight (unreleased).** See
+- **Each upstream has an adaptive limit on requests in flight (0.8.0).** See
   [Adaptive upstream limit](#adaptive-upstream-limit). What you can notice:
   - **Connection cap.** Unset `max_connections` now means `max(1024, 4 x the live limit)`, never
     below the old 1024, so nothing to do.
