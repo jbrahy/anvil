@@ -1015,6 +1015,55 @@ async fn operator_drain_moves_new_requests_to_backup() {
     assert_eq!((a.non_checks(), b.non_checks()), (4, 3));
 }
 
+/// Regression caught: `all_backups` is not passed to the choice, so with the normal server
+/// drained every request goes to the first backup.
+#[tokio::test]
+async fn all_backups_spreads_requests_over_the_backups() {
+    let a = origin(200).await;
+    let b1 = origin(200).await;
+    let b2 = origin(200).await;
+    let mut conf = with_backups(
+        cfg(&[a.addr, b1.addr, b2.addr], None, None),
+        &[b1.addr, b2.addr],
+    );
+    conf.get_mut("u").unwrap().all_backups = Some(true);
+    let ups = Upstreams::from_config(&conf);
+    ups.set_admin_state("u", &a.addr.to_string(), AdminState::Drain)
+        .unwrap();
+    for _ in 0..6 {
+        assert_eq!(get(&ups).await, Ok(200));
+    }
+    assert_eq!(a.non_checks(), 0);
+    assert!(
+        b1.non_checks() > 0 && b2.non_checks() > 0,
+        "only one backup took requests: {} and {}",
+        b1.non_checks(),
+        b2.non_checks()
+    );
+}
+
+/// Regression caught: without `[health]`, a dead normal server's connect failures do not
+/// move requests to the backup. Real time: the first three requests fail on the normal
+/// server (502, no retry elsewhere), the fourth is answered by the backup.
+#[tokio::test]
+async fn passive_failover_reaches_the_backup() {
+    let a = refused().await;
+    let b = origin(200).await;
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a, b.addr], None, None), &[b.addr]));
+    for _ in 0..3 {
+        let r = get(&ups).await;
+        assert_eq!(r, Err(ProxyError::Connect));
+        assert_eq!(r.unwrap_err().status().as_u16(), 502);
+    }
+    assert_eq!(
+        b.non_checks(),
+        0,
+        "a failed request was retried on the backup"
+    );
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(b.non_checks(), 1);
+}
+
 /// Regression caught: backups are checked only once they are needed, so a dead backup is
 /// found out by the request that was meant to be saved by it.
 #[tokio::test]
@@ -1279,9 +1328,12 @@ async fn server_status_says_which_is_a_backup() {
     );
 }
 
+/// A time on the tier report clock, far from its start, for `take_tier_change_at`.
+const T: u64 = 1_000_000;
+
 /// Regression caught: a change inside the one-second window of the last report is reported
 /// at once (two lines a second), or is lost instead of delivered after the window. The
-/// report time uses std time, so the window is waited out.
+/// report times are given, so nothing depends on real time passing.
 #[tokio::test]
 async fn tier_change_inside_the_window_waits_for_it() {
     let a = origin(200).await;
@@ -1291,23 +1343,21 @@ async fn tier_change_inside_the_window_waits_for_it() {
     ups.set_admin_state("u", &a_addr, AdminState::Drain)
         .unwrap();
     assert_eq!(get(&ups).await, Ok(200));
-    assert_eq!(ups.take_tier_change("u"), Some(true));
+    assert_eq!(ups.take_tier_change_at("u", T), Some(true));
     ups.set_admin_state("u", &a_addr, AdminState::Up).unwrap();
     assert_eq!(get(&ups).await, Ok(200));
     assert_eq!(
-        ups.take_tier_change("u"),
+        ups.take_tier_change_at("u", T + 999),
         None,
         "reported inside the window"
     );
-    assert_eq!(ups.take_tier_changes(), vec![]);
-    assert_eq!(ups.take_tier_change("nope"), None);
-    tokio::time::sleep(Std::from_millis(1100)).await;
-    assert_eq!(ups.take_tier_change("u"), Some(false));
-    assert_eq!(ups.take_tier_change("u"), None);
+    assert_eq!(ups.take_tier_change_at("nope", T + 1000), None);
+    assert_eq!(ups.take_tier_change_at("u", T + 1000), Some(false));
+    assert_eq!(ups.take_tier_change_at("u", T + 5000), None);
 }
 
 /// Regression caught: a change held by the window on the old generation is stranded by a
-/// reload, because the new generation never sees it.
+/// reload, because the new generation never sees it. Report times are given.
 #[tokio::test]
 async fn tier_change_held_by_the_window_survives_a_reload() {
     let a = origin(200).await;
@@ -1319,16 +1369,15 @@ async fn tier_change_held_by_the_window_survives_a_reload() {
         .set_admin_state("u", &a_addr, AdminState::Drain)
         .unwrap();
     assert_eq!(get(&first).await, Ok(200));
-    assert_eq!(first.take_tier_changes(), vec![("u".to_string(), true)]);
+    assert_eq!(first.take_tier_change_at("u", T), Some(true));
     first.set_admin_state("u", &a_addr, AdminState::Up).unwrap();
     assert_eq!(get(&first).await, Ok(200));
     assert_eq!(
-        first.take_tier_changes(),
-        vec![],
+        first.take_tier_change_at("u", T + 500),
+        None,
         "reported inside the window"
     );
     let second = Upstreams::replacing(&conf, Some(&first));
-    assert_eq!(second.take_tier_changes(), vec![]);
-    tokio::time::sleep(Std::from_millis(1100)).await;
-    assert_eq!(second.take_tier_changes(), vec![("u".to_string(), false)]);
+    assert_eq!(second.take_tier_change_at("u", T + 999), None);
+    assert_eq!(second.take_tier_change_at("u", T + 1000), Some(false));
 }

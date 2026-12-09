@@ -143,12 +143,14 @@ impl TierState {
     /// If the tier differs from the state last reported and a second has passed since
     /// that report, claims the report and returns the tier now. The report time is
     /// claimed first (compare_exchange from the value read), so two callers cannot report
-    /// within one second of each other, and only one gets a given report.
-    fn claim(&self, now: u64) -> Option<bool> {
+    /// within one second of each other, and only one gets a given report. `now` (in
+    /// `now_ms`) is called only when the tier differs from the state last reported.
+    fn claim(&self, now: impl FnOnce() -> u64) -> Option<bool> {
         let current = self.on_backups.load(Ordering::Relaxed);
         if current == self.reported.load(Ordering::Relaxed) {
             return None;
         }
+        let now = now();
         let last = self.reported_at_ms.load(Ordering::Relaxed);
         if last != TierState::NEVER && now.saturating_sub(last) < 1000 {
             return None;
@@ -522,17 +524,23 @@ impl Upstreams {
     /// otherwise, and for an unknown upstream. The state is shared across reloads. No
     /// lock, no allocation.
     pub fn take_tier_change(&self, upstream: &str) -> Option<bool> {
-        self.pools.get(upstream)?.tier.claim(now_ms())
+        self.pools.get(upstream)?.tier.claim(now_ms)
+    }
+
+    /// `take_tier_change` at `now_ms`, a time on the clock the one-second window is kept
+    /// on, for tests that must not depend on real time passing.
+    #[doc(hidden)]
+    pub fn take_tier_change_at(&self, upstream: &str, now_ms: u64) -> Option<bool> {
+        self.pools.get(upstream)?.tier.claim(|| now_ms)
     }
 
     /// `take_tier_change` for every upstream, by name. Same rules: on the backups as
     /// `on_backups` says, and a held change is delivered by the first call after the
     /// window.
     pub fn take_tier_changes(&self) -> Vec<(String, bool)> {
-        let now = now_ms();
         self.pools
             .iter()
-            .filter_map(|(name, pool)| Some((name.clone(), pool.tier.claim(now)?)))
+            .filter_map(|(name, pool)| Some((name.clone(), pool.tier.claim(now_ms)?)))
             .collect()
     }
 

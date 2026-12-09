@@ -833,7 +833,8 @@ fn show_server_lists_every_server() {
 }
 
 /// Regression caught: `show-server` does not say which server is a backup, or
-/// `show-upstreams` does not say whether an upstream is on its backups.
+/// `show-upstreams` does not say whether an upstream is on its backups (false before any
+/// request, true once a request was given to a backup).
 #[test]
 fn show_server_and_upstreams_report_backups() {
     let rest = "[upstreams.app]\nservers = [\"127.0.0.1:9\", { addr = \"127.0.0.1:10\", backup = true }]\n\n\
@@ -841,7 +842,7 @@ fn show_server_and_upstreams_report_backups() {
                 [sites.app]\nupstream = \"app\"\n\n\
                 [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n";
     let rig = Rig::new("", rest);
-    let (_anvil, _) = rig.start();
+    let (_anvil, addr) = rig.start();
     let r = ok(&rig.socket, "show-server");
     let roles: Vec<(String, String)> = r["servers"]
         .as_array()
@@ -863,10 +864,42 @@ fn show_server_and_upstreams_report_backups() {
         roles,
         want.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()
     );
-    let r = ok(&rig.socket, "show-upstreams");
-    for e in r["upstreams"].as_array().expect("upstreams is a list") {
-        assert_eq!(e["on_backups"], false, "{e}");
-    }
+    let on_backups = || -> Vec<(String, Value)> {
+        let r = ok(&rig.socket, "show-upstreams");
+        r["upstreams"]
+            .as_array()
+            .expect("upstreams is a list")
+            .iter()
+            .map(|e| {
+                (
+                    e["name"].as_str().unwrap().to_string(),
+                    e["on_backups"].clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        on_backups(),
+        vec![
+            ("app".to_string(), json!(false)),
+            ("plain".to_string(), json!(false))
+        ]
+    );
+    // The normal server drained: the next request is given to the backup. Nothing listens
+    // there, which does not matter: being given the request is what puts `app` on it.
+    let r = ask(
+        &rig.socket,
+        json!({ "cmd": "set-server", "upstream": "app", "addr": "127.0.0.1:9", "state": "drain" }),
+    );
+    assert_eq!(r["ok"], true);
+    assert!(http_get(&addr, "").starts_with("HTTP/1.1 "));
+    assert_eq!(
+        on_backups(),
+        vec![
+            ("app".to_string(), json!(true)),
+            ("plain".to_string(), json!(false))
+        ]
+    );
 }
 
 #[derive(Deserialize)]
