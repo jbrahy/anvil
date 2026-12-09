@@ -1095,3 +1095,109 @@ async fn passive_mark_expiry_returns_to_normal() {
     assert!(!server_healthy(&ups, a), "the normal server was not tried");
     assert!(server_healthy(&ups, b), "the backup took the requests");
 }
+
+/// Regression caught: the tier is never remembered, is reported on every request instead
+/// of once per change, or the return to the normal servers is not reported.
+#[tokio::test]
+async fn tier_change_is_reported_once_each_way() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let cfg = with_backups(
+        cfg(&[a.addr, b.addr], Some(health(ms(30))), None),
+        &[b.addr],
+    );
+    let ups = Upstreams::from_config(&cfg);
+    until_result(&ups, Ok(200)).await;
+    assert_eq!(ups.on_backups("u"), Some(false));
+    assert_eq!(ups.take_tier_changes(), vec![]);
+
+    a.stop().await;
+    until(|| !server_healthy(&ups, a.addr)).await;
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.on_backups("u"), Some(true));
+    assert_eq!(ups.take_tier_changes(), vec![("u".to_string(), true)]);
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.take_tier_changes(), vec![], "reported twice");
+
+    let a = origin_on(&a.addr.to_string(), 200, None).await;
+    until(|| server_healthy(&ups, a.addr)).await;
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.on_backups("u"), Some(false));
+    // At most one report a second per upstream: the return waits out the window.
+    tokio::time::sleep(Std::from_millis(1100)).await;
+    assert_eq!(ups.take_tier_changes(), vec![("u".to_string(), false)]);
+    assert_eq!(ups.take_tier_changes(), vec![]);
+}
+
+/// Regression caught: an upstream without backups is reported as on its backups, or an
+/// unknown upstream is answered as if it were known.
+#[tokio::test]
+async fn upstream_without_backups_never_reports_a_tier() {
+    let a = origin(200).await;
+    let ups = Upstreams::from_config(&cfg(&[a.addr], None, None));
+    assert_eq!(get(&ups).await, Ok(200));
+    a.stop().await;
+    let _ = get(&ups).await;
+    assert_eq!(ups.on_backups("u"), Some(false));
+    assert_eq!(ups.on_backups("nope"), None);
+    assert_eq!(ups.take_tier_changes(), vec![]);
+}
+
+/// Regression caught: a flip to the backups and back inside one window is reported as a
+/// change, though the state last reported is the state now.
+#[tokio::test]
+async fn tier_flip_back_inside_the_window_reports_nothing() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]));
+    let a_addr = a.addr.to_string();
+    ups.set_admin_state("u", &a_addr, AdminState::Drain)
+        .unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    ups.set_admin_state("u", &a_addr, AdminState::Up).unwrap();
+    assert_eq!(get(&ups).await, Ok(200));
+    assert_eq!(ups.take_tier_changes(), vec![]);
+}
+
+/// Regression caught: a reload starts the tier over, so it reports a change that did not
+/// happen, or loses one that was not yet reported.
+#[tokio::test]
+async fn tier_state_survives_a_reload() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let cfg = with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]);
+    let a_addr = a.addr.to_string();
+    let first = Upstreams::from_config(&cfg);
+    first
+        .set_admin_state("u", &a_addr, AdminState::Drain)
+        .unwrap();
+    assert_eq!(get(&first).await, Ok(200));
+    // Not yet reported when the reload comes: the new generation reports it.
+    let second = Upstreams::replacing(&cfg, Some(&first));
+    assert_eq!(second.on_backups("u"), Some(true));
+    assert_eq!(second.take_tier_changes(), vec![("u".to_string(), true)]);
+    // Reported, then a reload: nothing is reported again.
+    let third = Upstreams::replacing(&cfg, Some(&second));
+    assert_eq!(third.on_backups("u"), Some(true));
+    assert_eq!(third.take_tier_changes(), vec![]);
+    // The reload takes the backups away: no longer on them, and nothing to say.
+    let none = Upstreams::replacing(&self::cfg(&[a.addr, b.addr], None, None), Some(&third));
+    assert_eq!(none.on_backups("u"), Some(false));
+    assert_eq!(none.take_tier_changes(), vec![]);
+}
+
+/// Regression caught: `servers()` does not say which server is a backup.
+#[tokio::test]
+async fn server_status_says_which_is_a_backup() {
+    let a = origin(200).await;
+    let b = origin(200).await;
+    let ups = Upstreams::from_config(&with_backups(cfg(&[a.addr, b.addr], None, None), &[b.addr]));
+    let roles: Vec<(String, bool)> = ups
+        .servers()
+        .map(|s| (s.address.to_string(), s.backup))
+        .collect();
+    assert_eq!(
+        roles,
+        vec![(a.addr.to_string(), false), (b.addr.to_string(), true)]
+    );
+}

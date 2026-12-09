@@ -8,7 +8,7 @@ use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
-use crate::select::{Candidate, choose};
+use crate::select::{Candidate, Tier, choose};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
 use anvil_limiter::{Limiter, LimiterReport, Settings};
 use anvil_policy::{Host, upstream_client_share};
@@ -25,7 +25,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
@@ -106,11 +106,39 @@ struct Pool {
     client_share: Option<usize>,
     /// Refusals for `ClientLimit` and `Limit`, shared across reloads.
     refused: Arc<Refused>,
+    /// The tier of the last choice and what was last reported of it, shared across reloads.
+    tier: Arc<TierState>,
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
     /// Per server: its own client when its address is resolved through the cache.
     moving: Vec<Option<MovingClient>>,
+}
+
+/// Which tier an upstream's last choice came from, as observed per request (not polled),
+/// and the state last handed to `take_tier_changes`.
+struct TierState {
+    on_backups: AtomicBool,
+    reported: AtomicBool,
+    /// When the last change was reported, in `now_ms`; `NEVER` before the first.
+    reported_at_ms: AtomicU64,
+}
+
+impl TierState {
+    const NEVER: u64 = u64::MAX;
+
+    fn new() -> TierState {
+        TierState {
+            on_backups: AtomicBool::new(false),
+            reported: AtomicBool::new(false),
+            reported_at_ms: AtomicU64::new(TierState::NEVER),
+        }
+    }
+
+    /// A change not reported yet.
+    fn pending(&self) -> bool {
+        self.on_backups.load(Ordering::Relaxed) != self.reported.load(Ordering::Relaxed)
+    }
 }
 
 type PoolClient = Client<UpstreamConnector, ProxyBody>;
@@ -165,6 +193,9 @@ pub struct Upstreams {
     pools: BTreeMap<String, Pool>,
     /// Dropping `Upstreams` stops every active check (a reload relies on this).
     _checks: Vec<Checks>,
+    /// Set when a pool's tier changes; `take_tier_changes` clears it once nothing is
+    /// pending, so the per-request check is one load.
+    tier_dirty: AtomicBool,
     /// Shared with the `Upstreams` a reload builds from this one.
     dns: Arc<ResolverCache>,
     /// The cached hosts this config uses, with its settings for them.
@@ -183,6 +214,8 @@ pub struct ServerStatus<'a> {
     /// Connections open to it now, pooled idle ones included, whichever generation of
     /// `Upstreams` opened them.
     pub open_connections: usize,
+    /// Whether it is a backup server (`backup = true`).
+    pub backup: bool,
 }
 
 /// Why `set_admin_state` changed nothing.
@@ -266,7 +299,7 @@ impl Upstreams {
             .any(|u| u.tls.as_ref().is_some_and(|t| t.verify))
             .then(system_roots);
         let mut checks = Vec::new();
-        let pools = upstreams
+        let pools: BTreeMap<String, Pool> = upstreams
             .iter()
             .map(|(name, u)| {
                 let connect_timeout = u.connect_timeout.map_or(DEFAULT_CONNECT, |d| d.0);
@@ -307,6 +340,15 @@ impl Upstreams {
                 let live = before.map(|p| p.live.clone()).unwrap_or_default();
                 let clients = before.map(|p| p.clients.clone()).unwrap_or_default();
                 let refused = before.map(|p| p.refused.clone()).unwrap_or_default();
+                // The tier carries over: a reload that changes nothing says nothing. An
+                // upstream left without backup servers is simply not on them.
+                let tier = before
+                    .map(|p| p.tier.clone())
+                    .unwrap_or_else(|| Arc::new(TierState::new()));
+                if !servers.iter().any(|s| s.is_backup()) {
+                    tier.on_backups.store(false, Ordering::Relaxed);
+                    tier.reported.store(false, Ordering::Relaxed);
+                }
                 let settings = Settings {
                     adaptive: u.adaptive_limit.unwrap_or(true),
                     ceiling: u.max_connections.map(|n| n as usize),
@@ -348,6 +390,7 @@ impl Upstreams {
                     clients,
                     client_share: upstream_client_share(u),
                     refused,
+                    tier,
                     next: AtomicUsize::new(0),
                     client,
                     moving,
@@ -355,9 +398,11 @@ impl Upstreams {
                 (name.clone(), pool)
             })
             .collect();
+        let tier_dirty = AtomicBool::new(pools.values().any(|p| p.tier.pending()));
         Upstreams {
             pools,
             _checks: checks,
+            tier_dirty,
             dns,
             hosts: hosts.into_values().collect(),
         }
@@ -372,6 +417,7 @@ impl Upstreams {
                 healthy: s.looks_up(),
                 admin: s.operator.state(),
                 open_connections: s.operator.open(),
+                backup: s.is_backup(),
             })
         })
     }
@@ -436,6 +482,52 @@ impl Upstreams {
             .collect()
     }
 
+    /// Whether upstream `upstream`'s last request was given to a backup server. Observed
+    /// per request, not polled: it says nothing of an upstream that has taken none since
+    /// its servers changed. `None` for an unknown upstream; `Some(false)` for one with no
+    /// backup servers.
+    pub fn on_backups(&self, upstream: &str) -> Option<bool> {
+        let pool = self.pools.get(upstream)?;
+        Some(pool.tier.on_backups.load(Ordering::Relaxed))
+    }
+
+    /// For each upstream whose tier differs from the one last reported, its name and
+    /// whether it is now on its backups, at most once a second per upstream. A change
+    /// held back by that limit comes with a later call; one that was undone before it was
+    /// reported is not reported.
+    pub fn take_tier_changes(&self) -> Vec<(String, bool)> {
+        if !self.tier_dirty.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.tier_dirty.store(false, Ordering::Relaxed);
+        let now = now_ms();
+        let mut held = false;
+        let mut changes = Vec::new();
+        for (name, pool) in &self.pools {
+            let t = &pool.tier;
+            let current = t.on_backups.load(Ordering::Relaxed);
+            let last = t.reported_at_ms.load(Ordering::Relaxed);
+            if current == t.reported.load(Ordering::Relaxed) {
+                continue;
+            }
+            if last != TierState::NEVER && now.saturating_sub(last) < 1000 {
+                held = true;
+                continue;
+            }
+            if t.reported
+                .compare_exchange(!current, current, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                t.reported_at_ms.store(now, Ordering::Relaxed);
+                changes.push((name.clone(), current));
+            }
+        }
+        if held {
+            self.tier_dirty.store(true, Ordering::Relaxed);
+        }
+        changes
+    }
+
     #[cfg(test)]
     pub(crate) fn limiter(&self, upstream: &str) -> Arc<Limiter> {
         self.pools[upstream].limiter.clone()
@@ -488,8 +580,14 @@ impl Upstreams {
             })
             .collect();
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
-        let (idx, _tier) =
+        let (idx, tier) =
             choose(&candidates, start, pool.all_backups).ok_or(ProxyError::NoServer)?;
+        // The tier of this choice, for `on_backups`: a load per request, a store on change.
+        let on_backups = tier == Tier::Backup;
+        if pool.tier.on_backups.load(Ordering::Relaxed) != on_backups {
+            pool.tier.on_backups.store(on_backups, Ordering::Relaxed);
+            self.tier_dirty.store(true, Ordering::Relaxed);
+        }
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;
         let uri: Uri = if pool.tls {

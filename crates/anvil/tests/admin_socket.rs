@@ -823,13 +823,50 @@ fn show_server_lists_every_server() {
         r["servers"],
         json!([
             { "upstream": "app", "address": "127.0.0.1:9", "state": "up",
-              "admin_state": "up", "open_connections": 0 },
+              "admin_state": "up", "open_connections": 0, "role": "normal" },
             { "upstream": "app", "address": "127.0.0.1:10", "state": "up",
-              "admin_state": "up", "open_connections": 0 },
+              "admin_state": "up", "open_connections": 0, "role": "normal" },
             { "upstream": "other", "address": "127.0.0.1:11", "state": "up",
-              "admin_state": "up", "open_connections": 0 },
+              "admin_state": "up", "open_connections": 0, "role": "normal" },
         ])
     );
+}
+
+/// Regression caught: `show-server` does not say which server is a backup, or
+/// `show-upstreams` does not say whether an upstream is on its backups.
+#[test]
+fn show_server_and_upstreams_report_backups() {
+    let rest = "[upstreams.app]\nservers = [\"127.0.0.1:9\", { addr = \"127.0.0.1:10\", backup = true }]\n\n\
+                [upstreams.plain]\nservers = [\"127.0.0.1:11\"]\n\n\
+                [sites.app]\nupstream = \"app\"\n\n\
+                [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n";
+    let rig = Rig::new("", rest);
+    let (_anvil, _) = rig.start();
+    let r = ok(&rig.socket, "show-server");
+    let roles: Vec<(String, String)> = r["servers"]
+        .as_array()
+        .expect("servers is a list")
+        .iter()
+        .map(|e| {
+            (
+                e["address"].as_str().unwrap().to_string(),
+                e["role"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want = [
+        ("127.0.0.1:9", "normal"),
+        ("127.0.0.1:10", "backup"),
+        ("127.0.0.1:11", "normal"),
+    ];
+    assert_eq!(
+        roles,
+        want.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()
+    );
+    let r = ok(&rig.socket, "show-upstreams");
+    for e in r["upstreams"].as_array().expect("upstreams is a list") {
+        assert_eq!(e["on_backups"], false, "{e}");
+    }
 }
 
 #[derive(Deserialize)]
