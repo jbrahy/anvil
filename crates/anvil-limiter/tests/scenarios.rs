@@ -109,10 +109,14 @@ fn overload_150_percent_keeps_p50_near_baseline() {
             r.p50_ms(0.0, 60.0),
             r.refused_in(10.0, 30.0)
         );
+        // At equilibrium under overload g = 1 - 1/sqrt(limit), so the p50
+        // sits near 1.7 to 1.8 x the baseline by construction. 2.2 x still
+        // fails a fixed 1024 (p50 about 400 ms) by a factor of about 15.
         assert!(
-            over < 2.0 * normal,
+            over < 2.2 * normal,
             "seed {seed}: p50 {over:.1} ms against {normal:.1}"
         );
+        assert!(cv < 0.25, "seed {seed}: limit cv {cv:.3}");
     }
 }
 
@@ -282,6 +286,23 @@ fn shallow_backlog_503s_cut_and_recover() {
             r.p50_ms(10.0, 30.0)
         );
         assert!(r.overloads > 0, "seed {seed}: no overload signal counted");
+        // The first window that closed after a 503 was cut to 0.9 x: a
+        // latency cut is smoothed to more than 0.9 x, so this is the signal.
+        let first = r
+            .limit_changes
+            .iter()
+            .find(|c| c.signals > 0)
+            .expect("a window closed after a signal");
+        println!(
+            "  first close after a signal at {:.3} s: limit {} -> {}",
+            first.t, first.before, first.after
+        );
+        assert!(
+            first.after * 10 <= first.before * 9,
+            "seed {seed}: limit {} -> {} after a 503",
+            first.before,
+            first.after
+        );
         assert!(
             during < before,
             "seed {seed}: limit {during:.0} during, {before:.0} before"

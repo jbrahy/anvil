@@ -169,6 +169,16 @@ pub struct Point {
 }
 
 /// What a run produced.
+/// A change of the live limit seen at a finish.
+pub struct LimitChange {
+    pub t: f64,
+    pub before: usize,
+    pub after: usize,
+    /// `report().overload_signals` right after the change (a request that
+    /// dialed gives no signal, so this can be below the 503s sent).
+    pub signals: u64,
+}
+
 pub struct Run {
     /// Arrival times, seconds.
     pub arrivals: Vec<f64>,
@@ -182,6 +192,8 @@ pub struct Run {
     pub overloads: u64,
     pub final_limit: usize,
     pub probes: u64,
+    /// Live-limit changes made by a finish (window closes and drops).
+    pub limit_changes: Vec<LimitChange>,
 }
 
 fn us(s: f64) -> u64 {
@@ -222,6 +234,9 @@ impl Sim {
         self.now / 1_000
     }
 
+    /// Schedule the next arrival. The gap is drawn at the rate in force at
+    /// the previous arrival, so the first arrival after a rate change (the
+    /// start of a burst) still comes at the old rate.
     fn next_arrival(&mut self) {
         let mut t = secs(self.now);
         loop {
@@ -306,7 +321,7 @@ impl Sim {
         }
         if self.down {
             // A refused connect: health's job, neither a sample nor a signal.
-            self.finish(id, Outcome::Neither);
+            self.finish(id, Outcome::Neither, false);
             return;
         }
         self.reqs[id].conn = Some(self.conn_gen);
@@ -348,7 +363,7 @@ impl Sim {
                 ready_ms: req.ready_us / 1_000,
             }
         };
-        self.finish(id, outcome);
+        self.finish(id, outcome, true);
         self.off_upstream(id);
         while self.busy < self.sc.workers {
             let Some(next) = self.queue.pop_front() else {
@@ -363,7 +378,9 @@ impl Sim {
         }
     }
 
-    fn finish(&mut self, id: usize, outcome: Outcome) {
+    /// End a request. `keep_conn`: its connection goes back to the pool (an
+    /// answer or a 503); a timed-out one is closed.
+    fn finish(&mut self, id: usize, outcome: Outcome, keep_conn: bool) {
         let req = &mut self.reqs[id];
         if req.done {
             return;
@@ -372,11 +389,21 @@ impl Sim {
         let ticket = req.ticket.take().expect("an open request has a ticket");
         let (client, conn) = (req.client, req.conn);
         self.per_client[client] -= 1;
-        // A connection from before an outage is dead; a timed-out one is closed.
-        if conn == Some(self.conn_gen) && !matches!(outcome, Outcome::Overload) {
+        // A connection from before an outage is dead.
+        if keep_conn && conn == Some(self.conn_gen) {
             self.idle_conns += 1;
         }
+        let before = self.limiter.limit();
         ticket.finish(self.ms(), outcome);
+        let after = self.limiter.limit();
+        if after != before {
+            self.run.limit_changes.push(LimitChange {
+                t: secs(self.now),
+                before,
+                after,
+                signals: self.limiter.report().overload_signals,
+            });
+        }
     }
 
     /// The upstream is done with a request. Its slot is reused once both its
@@ -397,13 +424,13 @@ impl Sim {
             Event::Expire(id) => {
                 self.reqs[id].expired = true;
                 if !self.reqs[id].done {
-                    self.finish(id, Outcome::Overload);
+                    self.finish(id, Outcome::Overload, false);
                 }
                 if !self.reqs[id].on_upstream {
                     self.free.push(id);
                 }
             }
-            Event::FastFail(id, Fail::Busy) => self.finish(id, Outcome::Overload),
+            Event::FastFail(id, Fail::Busy) => self.finish(id, Outcome::Overload, true),
             Event::Change(i) => match self.sc.changes[i].1 {
                 Change::Slowdown(f) => self.slowdown = f,
                 Change::Down(d) => {
@@ -459,6 +486,7 @@ pub fn run(sc: Scenario) -> Run {
             overloads: 0,
             final_limit: 0,
             probes: 0,
+            limit_changes: Vec::new(),
         },
         answers: 0,
     };

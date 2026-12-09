@@ -494,3 +494,49 @@ fn a_clean_window_resets_the_streak() {
     close_window(&l, &mut now, 16, 20);
     assert_eq!(l.report().probes, 1);
 }
+
+/// Ten windows above tolerance, then the one that starts a probe, then a
+/// window at the baseline latency under the probe limit that ends it by
+/// learning a p50 within tolerance: the baseline is confirmed.
+fn confirmed_by_a_probe(l: &Arc<Limiter>, now: &mut u64) {
+    for _ in 0..10 {
+        above_tolerance_not_a_cut(l, now);
+    }
+    close_window(l, now, 16, 20);
+    assert_eq!(l.report().state, "probing");
+    close_window(l, now, 5, 10);
+    let r = l.report();
+    assert_eq!(r.state, "slow_start");
+    assert_eq!(r.baseline_us, Some(P50_10MS));
+    assert_eq!(r.limit, 16);
+    assert_eq!(r.probes, 1);
+}
+
+#[test]
+fn a_confirmed_baseline_stops_latency_only_probes() {
+    let mut now = 0;
+    let l = at_16_learned_10ms(&mut now);
+    confirmed_by_a_probe(&l, &mut now);
+    for _ in 0..15 {
+        above_tolerance_not_a_cut(&l, &mut now);
+        assert_eq!(l.report().probes, 1);
+        assert_ne!(l.report().state, "probing");
+    }
+}
+
+#[test]
+fn a_clean_window_clears_the_confirmation() {
+    let mut now = 0;
+    let l = at_16_learned_10ms(&mut now);
+    confirmed_by_a_probe(&l, &mut now);
+    for _ in 0..3 {
+        above_tolerance_not_a_cut(&l, &mut now);
+    }
+    close_window(&l, &mut now, 5, 10);
+    for _ in 0..10 {
+        above_tolerance_not_a_cut(&l, &mut now);
+        assert_eq!(l.report().probes, 1);
+    }
+    close_window(&l, &mut now, 16, 20);
+    assert_eq!(l.report().probes, 2);
+}

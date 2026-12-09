@@ -47,7 +47,9 @@ pub(crate) struct State {
     /// tolerance (spec, "Probe": 10 cut windows in a row). At a small limit
     /// the `sqrt(limit)` growth can offset a cut, so latency above tolerance
     /// counts too: either way latency did not come back, and the baseline
-    /// may be stale.
+    /// may be stale. Unless `confirmed`: under steady overload the p50 sits
+    /// near 1.7 x baseline by construction, and a probe that just found the
+    /// baseline right must not repeat every 10 windows.
     cut_streak: usize,
     /// Closed windows in a row that ran with the limit at the floor.
     floor_streak: usize,
@@ -55,6 +57,11 @@ pub(crate) struct State {
     /// candidate (a probe that learns sets one), by 30 s without a closed
     /// window and by a probe's deadline.
     aged_out: bool,
+    /// The last probe re-measured a p50 within tolerance of the baseline it
+    /// replaced: the baseline is not stale, so latency above tolerance alone
+    /// no longer counts toward `cut_streak` (only real cuts do). Cleared by a
+    /// clean window.
+    confirmed: bool,
     /// When the last window closed.
     last_close_ms: Option<u64>,
     /// Peak in-flight of each closed or dropped window: (ended at, peak),
@@ -91,6 +98,7 @@ impl State {
             cut_streak: 0,
             floor_streak: 0,
             aged_out: false,
+            confirmed: false,
             last_close_ms: None,
             peaks: VecDeque::new(),
             probe: None,
@@ -179,6 +187,9 @@ impl State {
                 return None;
             }
             if let Some(p50) = w.p50_us {
+                self.confirmed = self
+                    .baseline_us()
+                    .is_some_and(|b| p50 as f64 <= tuning::TOLERANCE * b as f64);
                 self.candidates.clear();
                 self.candidates.push_back((now_ms, p50.max(1)));
                 self.aged_out = false;
@@ -199,6 +210,9 @@ impl State {
         // Clean first: a clean window with samples holds even if it also saw
         // an overload signal (step 1 comes before step 3).
         let clean = (w.peak as f64) < limit as f64 * tuning::CLEAN_PEAK_FRACTION;
+        if clean {
+            self.confirmed = false;
+        }
         if let (true, Some(p50)) = (clean, w.p50_us) {
             self.candidates.push_back((now_ms, p50.max(1)));
             self.aged_out = false;
@@ -230,7 +244,7 @@ impl State {
             .clamp(tuning::G_MIN, tuning::G_MAX);
         let (next, cut) = self.step(limit, g);
         // g < 1 means p50 above TOLERANCE x baseline.
-        self.cut_streak = if cut || g < tuning::G_MAX {
+        self.cut_streak = if cut || (g < tuning::G_MAX && !self.confirmed) {
             self.cut_streak.saturating_add(1)
         } else {
             0
