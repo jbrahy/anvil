@@ -245,6 +245,8 @@ facilitator = "{facilitator}"
 [upstreams.app]
 servers = ["{up}"]
 timeout = "5s"
+# One client holds more requests than the default share (live limit / 8): the 0.5.0 limits.
+adaptive_limit = false
 
 [sites.app]
 upstream = "app"

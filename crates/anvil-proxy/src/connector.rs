@@ -12,6 +12,7 @@
 use crate::health::{Open, ServerState};
 use crate::upstream::{BoxError, ProxyError};
 use anvil_capacity::Held;
+use anvil_limiter::Limiter;
 use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -42,11 +43,14 @@ pub(crate) enum Sni {
 pub(crate) struct UpstreamConnector {
     servers: Arc<[Arc<ServerState>]>,
     connect_timeout: Duration,
-    /// Live connections to the upstream, capped at `max_connections` so client-chosen
-    /// pool keys cannot pile up connections without bound. Shared with the connectors a
-    /// reload builds for the same upstream: a connection opened before it still counts.
+    /// The upstream's limiter: its connection cap (read on every dial, so a reload's
+    /// value holds at once), and it is told of every dial.
+    limiter: Arc<Limiter>,
+    /// Live connections to the upstream, capped at the limiter's connection cap so
+    /// client-chosen pool keys cannot pile up connections without bound. Shared with the
+    /// connectors a reload builds for the same upstream: a connection opened before it
+    /// still counts.
     live: Arc<AtomicUsize>,
-    max_connections: usize,
     /// `None` is cleartext.
     tls: Option<(TlsConnector, Sni)>,
 }
@@ -55,15 +59,15 @@ impl UpstreamConnector {
     pub(crate) fn new(
         servers: Vec<Arc<ServerState>>,
         connect_timeout: Duration,
-        max_connections: usize,
+        limiter: Arc<Limiter>,
         live: Arc<AtomicUsize>,
         tls: Option<(TlsConnector, Sni)>,
     ) -> Self {
         Self {
             servers: servers.into(),
             connect_timeout,
+            limiter,
             live,
-            max_connections,
             tls,
         }
     }
@@ -123,12 +127,16 @@ impl Service<Uri> for UpstreamConnector {
             let server = this.server_for(&uri)?;
             // Held by the returned `Conn`, so it is released when the connection is
             // dropped. Never waits: a full upstream is a fast 502.
-            let permit = Permit::take(&this.live, this.max_connections).ok_or(ProxyError::Limit)?;
+            let cap = this.limiter.connection_cap();
+            let permit = Permit::take(&this.live, cap).ok_or(ProxyError::Limit)?;
             let name = match &this.tls {
                 None => None,
                 Some((_, Sni::Fixed(n))) => Some(n.clone()),
                 Some((_, Sni::FromUri)) => Some(server_name(uri.host().unwrap_or_default())?),
             };
+            // The limiter is told now and when this scope ends, however it ends: a
+            // request in flight across a dial gives no latency sample.
+            let _dialing = Dialing::start(&this.limiter);
             // Only a failed or timed-out TCP connect counts against the server; a TLS
             // failure is a certificate or protocol problem, not a dead server. The
             // timeout bounds TCP and handshake together.
@@ -214,7 +222,23 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// One of the upstream's `max_connections`, given back when dropped.
+/// Marks a dial (TCP connect and handshake) to the limiter at its start and at its end.
+struct Dialing(Arc<Limiter>);
+
+impl Dialing {
+    fn start(limiter: &Arc<Limiter>) -> Dialing {
+        limiter.note_dial();
+        Dialing(limiter.clone())
+    }
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        self.0.note_dial();
+    }
+}
+
+/// One of the upstream's connections under its cap, given back when dropped.
 struct Permit(Arc<AtomicUsize>);
 
 impl Permit {
@@ -280,6 +304,7 @@ impl Connection for Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_limiter::{Outcome, Settings};
 
     /// Regression caught: every connect error counts, so anvil running out of file
     /// descriptors or ports marks healthy servers down and turns its own fault into 503s.
@@ -315,8 +340,80 @@ mod tests {
         s
     }
 
+    fn limiter(ceiling: Option<usize>) -> Arc<Limiter> {
+        Arc::new(Limiter::new(Settings {
+            adaptive: true,
+            ceiling,
+        }))
+    }
+
     fn connector(servers: Vec<Arc<ServerState>>) -> UpstreamConnector {
-        UpstreamConnector::new(servers, Duration::from_secs(1), 10, Arc::default(), None)
+        let l = limiter(Some(10));
+        UpstreamConnector::new(servers, Duration::from_secs(1), l, Arc::default(), None)
+    }
+
+    /// Regression caught: the connector keeps a cap fixed at build time, so the limiter's
+    /// connection cap (and a reload that changes it) is not what refuses a new connection;
+    /// or a request in flight while a dial happens still gives a latency sample.
+    #[tokio::test]
+    async fn connector_cap_follows_the_limiter() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let lim = limiter(Some(1));
+        let mut c = UpstreamConnector::new(
+            vec![state(&addr, true)],
+            Duration::from_secs(1),
+            lim.clone(),
+            Arc::default(),
+            None,
+        );
+        let uri: Uri = "http://upstream.invalid:1/".parse().unwrap();
+        let ticket = lim.admit(0).unwrap();
+        let first = c.call(uri.clone()).await.unwrap();
+        // The ticket saw a dial: no sample.
+        ticket.finish(5, Outcome::Answered { ready_ms: 0 });
+        assert_eq!(lim.report().samples, 0);
+        let err = c.call(uri.clone()).await.err().unwrap();
+        assert_eq!(
+            *err.downcast_ref::<ProxyError>().unwrap(),
+            ProxyError::Limit
+        );
+        // A reload raises the ceiling: read on the next dial.
+        lim.configure(Settings {
+            adaptive: true,
+            ceiling: Some(2),
+        });
+        let second = c.call(uri.clone()).await.unwrap();
+        assert!(c.call(uri).await.is_err());
+        drop((first, second));
+    }
+
+    /// Regression caught: a failed dial does not mark the limiter's dial epoch, so a
+    /// request that waited on it gives a sample.
+    #[tokio::test]
+    async fn a_failed_dial_still_counts_as_a_dial() {
+        let lim = limiter(None);
+        let mut c = UpstreamConnector::new(
+            vec![state("127.0.0.1:1", true)],
+            Duration::from_secs(1),
+            lim.clone(),
+            Arc::default(),
+            None,
+        );
+        let ticket = lim.admit(0).unwrap();
+        assert!(
+            c.call("http://upstream.invalid:1/".parse().unwrap())
+                .await
+                .is_err()
+        );
+        ticket.finish(5, Outcome::Answered { ready_ms: 0 });
+        assert_eq!(lim.report().samples, 0);
     }
 
     /// Regression caught: the connector picks a server itself (or follows a stale choice

@@ -3,12 +3,14 @@
 //! only as pool keys. A server resolved through `dns.rs` has a client of its own, which
 //! is replaced when its address changes.
 
+use crate::adaptive::{Refused, UpstreamCounters, UpstreamTicket, now_ms};
 use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
-use anvil_policy::{DEFAULT_UPSTREAM_MAX_CONNECTIONS, Host, upstream_client_share};
+use anvil_limiter::{Limiter, LimiterReport, Settings};
+use anvil_policy::{Host, upstream_client_share};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -45,10 +47,13 @@ pub enum ProxyError {
     /// No server of the upstream takes new requests (each is unhealthy, or set down or
     /// draining). Nothing was dialed.
     NoServer,
-    /// The upstream's `max_connections` cap is reached. Nothing was dialed.
+    /// The upstream's connection cap (`max_connections`, or the limiter's when unset) is
+    /// reached. Nothing was dialed.
     Limit,
     /// The client address already holds the upstream's per-client share of requests.
     ClientLimit,
+    /// The upstream's live limit is full. Nothing was dialed.
+    Overload,
 }
 
 impl std::fmt::Display for ProxyError {
@@ -60,6 +65,7 @@ impl std::fmt::Display for ProxyError {
             ProxyError::NoServer => "no upstream server is up",
             ProxyError::Limit => "upstream connection limit reached",
             ProxyError::ClientLimit => "upstream client share reached",
+            ProxyError::Overload => "upstream overloaded",
         })
     }
 }
@@ -73,7 +79,9 @@ impl ProxyError {
                 StatusCode::BAD_GATEWAY
             }
             ProxyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            ProxyError::NoServer | ProxyError::ClientLimit => StatusCode::SERVICE_UNAVAILABLE,
+            ProxyError::NoServer | ProxyError::ClientLimit | ProxyError::Overload => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 }
@@ -85,12 +93,16 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
-    /// Connections open to the upstream, for `max_connections` (see the connector).
+    /// Connections open to the upstream, for the connection cap (see the connector).
     live: Arc<AtomicUsize>,
+    /// The live limit and connection cap, shared across reloads.
+    limiter: Arc<Limiter>,
     /// Requests each client holds of the upstream, shared across reloads.
     clients: ClientCounts,
-    /// Requests one client may hold at once, from the config that built this pool.
-    client_share: usize,
+    /// A set `max_requests_per_client`; `None` follows the limiter's default share.
+    client_share: Option<usize>,
+    /// Refusals for `ClientLimit` and `Limit`, shared across reloads.
+    refused: Arc<Refused>,
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
@@ -195,7 +207,8 @@ impl Upstreams {
     /// Like `from_config`, for a reload: a server that `previous` also has, by upstream
     /// name and address, keeps its admin state and open connection count (shared, so a
     /// later change reaches both). Others start `Up`. An upstream that `previous` also
-    /// has, by name, keeps its count against `max_connections`.
+    /// has, by name, keeps its open connections, client counts, refusal counters and
+    /// limiter state; this config's settings apply to them from now on.
     ///
     /// A host with `dns_ttl` that is still in use keeps its address, failure state and
     /// refresh task; this config's TTL for it applies from `commit_dns`.
@@ -286,19 +299,25 @@ impl Upstreams {
                 if let Some(hc) = &u.health {
                     checks.push(spawn_checks(&servers, hc, tls.clone()));
                 }
-                let live = previous
-                    .and_then(|p| p.pools.get(name))
-                    .map(|p| p.live.clone())
-                    .unwrap_or_default();
-                let clients = previous
-                    .and_then(|p| p.pools.get(name))
-                    .map(|p| p.clients.clone())
-                    .unwrap_or_default();
+                let before = previous.and_then(|p| p.pools.get(name));
+                let live = before.map(|p| p.live.clone()).unwrap_or_default();
+                let clients = before.map(|p| p.clients.clone()).unwrap_or_default();
+                let refused = before.map(|p| p.refused.clone()).unwrap_or_default();
+                let settings = Settings {
+                    adaptive: u.adaptive_limit.unwrap_or(true),
+                    ceiling: u.max_connections.map(|n| n as usize),
+                };
+                let limiter = match before {
+                    Some(p) => {
+                        p.limiter.configure(settings);
+                        p.limiter.clone()
+                    }
+                    None => Arc::new(Limiter::new(settings)),
+                };
                 let conn = UpstreamConnector::new(
                     servers.clone(),
                     connect_timeout,
-                    u.max_connections
-                        .map_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS as usize, |n| n as usize),
+                    limiter.clone(),
                     live.clone(),
                     tls,
                 );
@@ -320,14 +339,10 @@ impl Upstreams {
                     tls: u.tls.is_some(),
                     servers,
                     live,
+                    limiter,
                     clients,
-                    client_share: upstream_client_share(u).unwrap_or_else(|| {
-                        // Task 7 replaces this with the limiter's default share.
-                        let max = u
-                            .max_connections
-                            .unwrap_or(DEFAULT_UPSTREAM_MAX_CONNECTIONS);
-                        (max / 8).max(1) as usize
-                    }),
+                    client_share: upstream_client_share(u),
+                    refused,
                     next: AtomicUsize::new(0),
                     client,
                     moving,
@@ -365,9 +380,55 @@ impl Upstreams {
         client: std::net::IpAddr,
     ) -> Result<ClientSlot, ProxyError> {
         let pool = self.pools.get(upstream).ok_or(ProxyError::Connect)?;
-        pool.clients
-            .take(client, pool.client_share)
-            .ok_or(ProxyError::ClientLimit)
+        let share = pool
+            .client_share
+            .unwrap_or_else(|| pool.limiter.default_client_share());
+        pool.clients.take(client, share).ok_or_else(|| {
+            pool.refused.client.fetch_add(1, Ordering::Relaxed);
+            ProxyError::ClientLimit
+        })
+    }
+
+    /// Admits one request to upstream `upstream` under its live limit, counted in flight
+    /// until the ticket is finished or dropped. `Err(Overload)` when the limit is full
+    /// (never with `adaptive_limit = false`); an unknown upstream is `Err(Connect)`, as
+    /// in `send`. Called after `client_slot` and before `send`.
+    pub fn admit(&self, upstream: &str) -> Result<UpstreamTicket, ProxyError> {
+        let pool = self.pools.get(upstream).ok_or(ProxyError::Connect)?;
+        pool.limiter
+            .admit(now_ms())
+            .map(UpstreamTicket::new)
+            .map_err(|_| ProxyError::Overload)
+    }
+
+    /// Every upstream's limiter state and counters, by name. Reading changes nothing.
+    pub fn limiter_report(&self) -> impl Iterator<Item = (&str, LimiterReport, UpstreamCounters)> {
+        self.pools.iter().map(|(name, pool)| {
+            let counters = UpstreamCounters {
+                connections: pool.live.load(Ordering::Relaxed),
+                refused_client: pool.refused.client.load(Ordering::Relaxed),
+                refused_connections: pool.refused.connections.load(Ordering::Relaxed),
+            };
+            (name.as_str(), pool.limiter.report(), counters)
+        })
+    }
+
+    /// For each upstream with requests refused for overload since its last report, the
+    /// count, at most once a second per upstream.
+    pub fn take_refused_reports(&self) -> Vec<(String, u64)> {
+        let now = now_ms();
+        self.pools
+            .iter()
+            .filter_map(|(name, pool)| {
+                let n = pool.limiter.take_refused_report(now)?;
+                Some((name.clone(), n))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limiter(&self, upstream: &str) -> Arc<Limiter> {
+        self.pools[upstream].limiter.clone()
     }
 
     /// Sets the admin state of server `address` (as written in the config) of
@@ -429,7 +490,13 @@ impl Upstreams {
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(e)) if e.is_connect() => Err(connect_error(&e)),
+            Ok(Err(e)) if e.is_connect() => {
+                let err = connect_error(&e);
+                if err == ProxyError::Limit {
+                    pool.refused.connections.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err)
+            }
             Ok(Err(_)) => Err(ProxyError::Protocol),
         }
     }

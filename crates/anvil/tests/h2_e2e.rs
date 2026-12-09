@@ -403,7 +403,8 @@ async fn h2_post_body_forwarded_upstream_as_h1() {
 /// connection all succeed and each gets its own log line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h2_many_streams_one_connection() {
-    let t = start_h2(hello().await, "", "").await;
+    // One client holds more requests than the default share (live limit / 8): the 0.5.0 limits.
+    let t = start_h2_with(hello().await, "", "", "adaptive_limit = false").await;
     let (sr, _conn) = connect(&t).await;
     let mut tasks = Vec::new();
     for i in 0..50 {

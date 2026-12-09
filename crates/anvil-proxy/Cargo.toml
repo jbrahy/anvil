@@ -18,6 +18,7 @@ test-seam = []
 [dependencies]
 anvil-capacity = { path = "../anvil-capacity" }
 anvil-config = { path = "../anvil-config" }
+anvil-limiter = { path = "../anvil-limiter" }
 anvil-message = { path = "../anvil-message" }
 anvil-policy = { path = "../anvil-policy" }
 arc-swap = "1.9.5"

@@ -214,10 +214,10 @@ impl Rig {
     }
 }
 
-/// Upstream `pool` on `backend`, and its site.
+/// Upstream `pool` on `backend`, and its site. One client holds more requests than the default share (live limit / 8): the 0.5.0 limits.
 fn site(backend: u16) -> String {
     format!(
-        "[upstreams.pool]\nservers = [\"127.0.0.1:{backend}\"]\n\n\
+        "[upstreams.pool]\nservers = [\"127.0.0.1:{backend}\"]\nadaptive_limit = false\n\n\
          [sites.pool]\nupstream = \"pool\"\n\n"
     )
 }

@@ -473,10 +473,16 @@ async fn start_h2(up: &Upstream, extra: &str) -> (Anvil, Ca, tempfile::TempDir) 
         "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n{PER_IP}",
         certs.display()
     );
-    let cfg = config(up.addr, "5s", &global, extra).replace(
-        "bind = [\"127.0.0.1:0\"]",
-        "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
-    );
+    // One client holds more requests than the default share (live limit / 8): the 0.5.0 limits.
+    let cfg = config(up.addr, "5s", &global, extra)
+        .replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+        .replace(
+            "timeout = \"5s\"",
+            "timeout = \"5s\"\nadaptive_limit = false",
+        );
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
     let anvil = start_with_tls(&cfg, access, log, Some(server_tls(&certs, Some("a")))).await;

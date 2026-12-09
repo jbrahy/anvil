@@ -505,6 +505,7 @@ pub(crate) fn proxy_term(e: ProxyError) -> Term {
         ProxyError::NoServer => Term::NoServer,
         ProxyError::Limit => Term::UpstreamLimit,
         ProxyError::ClientLimit => Term::UpstreamClientLimit,
+        ProxyError::Overload => Term::UpstreamOverload,
     }
 }
 
@@ -818,6 +819,21 @@ mod tests {
     use super::*;
     use anvil_policy::{Host, NormalizedPath, Template};
     use http::HeaderName;
+
+    /// Regression caught: a request the live limit refused is logged as another error, or
+    /// answered with something other than 503.
+    #[test]
+    fn overload_status_and_term() {
+        assert_eq!(
+            ProxyError::Overload.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(proxy_term(ProxyError::Overload), Term::UpstreamOverload);
+        assert_eq!(
+            serde_json::to_value(Term::UpstreamOverload).unwrap(),
+            "upstream_overload"
+        );
+    }
 
     /// Regression caught: a payment-gated request is tunneled (the payment is settled
     /// against a response status, which a tunnel never gives), or a request that cannot

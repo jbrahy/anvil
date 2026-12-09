@@ -379,3 +379,86 @@ fn a_lowered_share_refuses_until_the_client_is_under_it() {
     drop(s2);
     assert!(second.client_slot("u", a).is_ok());
 }
+
+/// Regression caught: with `max_requests_per_client` unset the share is still derived from
+/// `max_connections` (1024 / 8 = 128) instead of following the live limit (64 / 8 = 8).
+#[test]
+fn unset_client_share_follows_the_limit() {
+    let ups = Upstreams::from_config(&cfg(vec!["127.0.0.1:1".into()], 100, 1000));
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let held: Vec<_> = (0..8).map(|_| ups.client_slot("u", a).unwrap()).collect();
+    assert!(matches!(
+        ups.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    let (name, report, _) = ups.limiter_report().next().unwrap();
+    assert_eq!((name, report.limit, report.client_share), ("u", 64, 8));
+    drop(held);
+}
+
+/// Regression caught: the live limit refuses nothing (or queues), or a refusal is not
+/// counted where the status output reads it.
+#[test]
+fn admit_refuses_with_overload_when_full() {
+    let mut c = cfg(vec!["127.0.0.1:1".into()], 100, 1000);
+    // The ceiling bounds the live limit: one request at a time.
+    c.get_mut("u").unwrap().max_connections = Some(1);
+    let ups = Upstreams::from_config(&c);
+    let first = ups.admit("u").unwrap();
+    assert!(matches!(ups.admit("u"), Err(ProxyError::Overload)));
+    assert!(matches!(ups.admit("nope"), Err(ProxyError::Connect)));
+    let (_, report, _) = ups.limiter_report().next().unwrap();
+    assert_eq!((report.in_flight, report.refused_overload), (1, 1));
+    assert_eq!(ups.take_refused_reports(), vec![("u".to_string(), 1)]);
+    assert_eq!(ups.take_refused_reports(), vec![]);
+    first.finish_neither();
+    assert!(ups.admit("u").is_ok());
+    assert_eq!(ProxyError::Overload.to_string(), "upstream overloaded");
+    assert_eq!(
+        ProxyError::Overload.status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+/// Regression caught: with `adaptive_limit = false` admission still refuses at the
+/// adaptive limit.
+#[test]
+fn adaptive_off_never_refuses() {
+    let mut c = cfg(vec!["127.0.0.1:1".into()], 100, 1000);
+    c.get_mut("u").unwrap().adaptive_limit = Some(false);
+    let ups = Upstreams::from_config(&c);
+    let held: Vec<_> = (0..200).map(|_| ups.admit("u").unwrap()).collect();
+    let (_, report, _) = ups.limiter_report().next().unwrap();
+    assert_eq!((report.limit, report.connection_cap), (1024, 1024));
+    assert_eq!(report.in_flight, 200);
+    drop(held);
+}
+
+/// Regression caught: `ClientLimit` and `Limit` refusals are not counted per upstream, so
+/// the status output cannot tell them apart from overload.
+#[tokio::test]
+async fn client_limit_and_limit_errors_count_in_the_pool_counters() {
+    let (addr, _) = fake(StdDuration::from_millis(300), vec![]).await;
+    let mut c = cfg(vec![addr], 1000, 5000);
+    c.get_mut("u").unwrap().max_connections = Some(1);
+    c.get_mut("u").unwrap().max_requests_per_client = Some(1);
+    let ups = Upstreams::from_config(&c);
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let _slot = ups.client_slot("u", a).unwrap();
+    assert!(matches!(
+        ups.client_slot("u", a),
+        Err(ProxyError::ClientLimit)
+    ));
+    // One connection is busy, so the second request needs a new one: `Limit`.
+    let h = host();
+    let (r1, r2) = tokio::join!(ups.send("u", &h, req(Method::GET, "/", &[], "")), async {
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        ups.send("u", &h, req(Method::GET, "/", &[], "")).await
+    },);
+    assert!(r1.is_ok());
+    assert!(matches!(r2, Err(ProxyError::Limit)));
+    let (_, _, counters) = ups.limiter_report().next().unwrap();
+    assert_eq!(counters.refused_client, 1);
+    assert_eq!(counters.refused_connections, 1);
+    assert_eq!(counters.connections, 1);
+}

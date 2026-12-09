@@ -1892,6 +1892,8 @@ then = [{ site = "a" }]
         let handle = ReloadHandle::new(&loaded, Policy::compile(&loaded).unwrap(), None).unwrap();
         let before = handle.runtime().load_full();
         let tables = handle.tables().load_full();
+        // The live limit's state (here, one admitted request) carries over.
+        let _admitted = before.upstreams.admit("up").unwrap();
         std::fs::write(&map, "a.test s\nb.test s\n").unwrap();
         assert_eq!(
             handle
@@ -1905,6 +1907,8 @@ then = [{ site = "a" }]
         assert!(!Arc::ptr_eq(&before, &after));
         assert_eq!(after.policy.summary().map_entries, 2);
         assert!(Arc::ptr_eq(&before.upstreams, &after.upstreams));
+        let (_, report, _) = after.upstreams.limiter_report().next().unwrap();
+        assert_eq!(report.in_flight, 1);
         assert!(Arc::ptr_eq(&tables, &handle.tables().load_full()));
         // A bad file: nothing is swapped.
         std::fs::write(&map, "a.test\n").unwrap();
