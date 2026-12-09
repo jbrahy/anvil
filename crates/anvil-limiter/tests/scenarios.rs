@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::{CAPACITY, Change, Dials, Run, SVC_S, Scenario, run};
+use common::{CAPACITY, Change, Dials, Run, SVC_S, Scenario, WORKERS, run};
 
 const SEEDS: [u64; 5] = [7, 1, 2, 3, 11];
 
@@ -356,6 +356,56 @@ fn restart_under_load_refuses_under_5_percent_and_only_early() {
         );
         assert!(last < 2.0, "seed {seed}: last refusal at {last:.3} s");
     }
+}
+
+/// A 200 ms upstream with 50 workers (250 requests/s) at 150% from `from`
+/// s, and at 50% before.
+fn overload_at_200ms(from: f64) -> Scenario {
+    let capacity = WORKERS as f64 / 0.2;
+    Scenario {
+        request: Box::new(|rng, _| (rng.below(common::CLIENTS), 0.2)),
+        ..Scenario::deep(
+            60.0,
+            Box::new(move |t| if t < from { 0.5 } else { 1.5 } * capacity),
+        )
+    }
+}
+
+/// Median of an exponential 200 ms service time: the p50 of the model with
+/// no queueing.
+const NORMAL_P50_200MS: f64 = 200.0 * std::f64::consts::LN_2;
+
+/// Regression caught (C1): with no cut yet, every dial voids the samples of
+/// everything in flight, windows drop with refusals, and a dropped window
+/// doubled the limit in slow start: 64 ran to 8,192 and the p50 to 10 s.
+fn does_not_run_away(name: &str, from: f64) {
+    for (seed, r) in each_seed(|| overload_at_200ms(from)) {
+        show(name, seed, &r);
+        let max = r
+            .trace
+            .iter()
+            .map(|p| p.limit)
+            .chain(r.limit_changes.iter().map(|c| c.after))
+            .max()
+            .unwrap_or(0);
+        let late = r.p50_ms(40.0, 60.0);
+        println!("  max limit {max}, p50 last third {late:.1} ms");
+        assert!(max < 400, "{name} seed {seed}: limit reached {max}");
+        assert!(
+            late < 3.0 * NORMAL_P50_200MS,
+            "{name} seed {seed}: p50 {late:.1} ms in the last third"
+        );
+    }
+}
+
+#[test]
+fn cold_start_at_200ms_service_does_not_run_away() {
+    does_not_run_away("cold start at 150%, 200 ms service", 0.0);
+}
+
+#[test]
+fn warm_then_overload_at_200ms_service_does_not_run_away() {
+    does_not_run_away("10 s at 50%, then 150%, 200 ms service", 10.0);
 }
 
 #[test]

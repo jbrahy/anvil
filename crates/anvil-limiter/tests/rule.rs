@@ -317,12 +317,53 @@ fn a_dropped_window_with_refusals_grows_the_limit() {
     assert!(l.admit(500).is_err());
     assert_eq!(l.limit(), 64);
     // max(1 s, 2 x 100 ms): the refusal at 1 s drops the window and grows the
-    // limit as a loaded window within tolerance would: slow start, 128.
+    // limit by sqrt only, never doubling: 64 + 8 = 72.
     assert!(l.admit(1_000).is_err());
-    assert_eq!(l.limit(), 128);
+    assert_eq!(l.limit(), 72);
     assert_eq!(l.report().state, "warmup");
     drop(held);
     drop(refill);
+}
+
+/// Regression caught (C1): in slow start a dropped window doubled the limit,
+/// so dials that void samples ran the limit away; or a drop ended slow start.
+#[test]
+fn a_dropped_window_in_slow_start_grows_by_sqrt_and_keeps_slow_start() {
+    let l = adaptive(None);
+    let mut now = 0;
+    learned_10ms(&l, &mut now);
+    let held: Vec<_> = (0..64).map(|_| l.admit(now).unwrap()).collect();
+    assert!(l.admit(now + 999).is_err());
+    assert_eq!(l.limit(), 64);
+    now += 1_000;
+    assert!(l.admit(now).is_err());
+    assert_eq!(l.limit(), 72);
+    assert_eq!(l.report().state, "slow_start");
+    for t in held {
+        t.finish(now, Outcome::Neither);
+    }
+    // Slow start still holds for a closed loaded window: 2 x 72.
+    close_window(&l, &mut now, 72, 10, 100);
+    assert_eq!(l.limit(), 144);
+}
+
+/// A window is dropped at `max(1 s, 2 x its minimum age)`: past 1 s when the
+/// last p50 makes the minimum age over 500 ms.
+#[test]
+fn a_window_drops_at_twice_a_long_minimum_age() {
+    let l = adaptive(None);
+    // Warm-up: 50 answers of 600 ms, so the next minimum age is about 1.2 s.
+    answer_at(&l, 50, 0, 600);
+    let min_age = 2 * l.report().last_p50_us.unwrap() / 1_000;
+    let drop_at = 600 + 2 * min_age;
+    assert!(drop_at > 2_000, "drop at {drop_at}");
+    let held: Vec<_> = (0..64).map(|_| l.admit(600).unwrap()).collect();
+    assert!(l.admit(1_600).is_err());
+    assert!(l.admit(drop_at - 1).is_err());
+    assert_eq!(l.limit(), 64);
+    assert!(l.admit(drop_at).is_err());
+    assert_eq!(l.limit(), 72);
+    drop(held);
 }
 
 #[test]

@@ -252,15 +252,19 @@ impl State {
         Some(next)
     }
 
-    /// A window dropped for age: with refusals for the limit it grows as a
-    /// loaded window within tolerance would; otherwise nothing changes. A
+    /// A window dropped for age: with refusals for the limit it grows by
+    /// `sqrt(limit)`; otherwise nothing changes. It never doubles, and it
+    /// neither ends nor resumes slow start: a dropped window learned nothing,
+    /// and dials that void samples drop windows exactly when demand outruns
+    /// the limit, so doubling here ran the limit away before any cut. A
     /// probe refuses by design, so during one a drop changes nothing.
     pub fn on_drop(&mut self, now_ms: u64, limit: usize, w: &Closed) -> Option<usize> {
         self.note_peak(now_ms, w.peak);
         if w.refused == 0 || self.probe.is_some() {
             return None;
         }
-        Some(self.step(limit, tuning::G_MAX).0)
+        let l = limit as f64;
+        Some(self.bound(to_count(l + l.sqrt())))
     }
 
     /// End a probe that reached its deadline, without learning. Returns the
