@@ -16,7 +16,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Exact, suffix, map, list, regex, header, query, method, source-IP, variable, and bot matchers, composable with `all`, `any`, and `not`.
 - Exact and longest-suffix host maps loaded from external files.
 - Trusted-proxy client IP extraction guarded by a source CIDR list.
-- Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, active health checks, and passive connect-failure handling.
+- Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, [backup servers](docs/running.md#backup-servers), active health checks, and passive connect-failure handling.
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
