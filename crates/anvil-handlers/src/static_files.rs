@@ -27,11 +27,12 @@
 //! here.
 
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
-use anvil_config::schema::StaticFiles;
+use anvil_config::schema::{Precompressed, StaticFiles};
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE, LOCATION};
 use http::{HeaderValue, Method, StatusCode};
 use rustix::fs::{Mode, OFlags};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -48,6 +49,42 @@ pub struct StaticFilesConfig {
     /// The root directory, opened once at build time; every request is opened beneath it.
     root_fd: Arc<OwnedFd>,
     fallback: Option<String>,
+    // The fields below are validated and stored by Task 1; serving uses them from the
+    // later tasks named in each reason.
+    #[expect(dead_code, reason = "used by the index task")]
+    index: Vec<String>,
+    #[expect(dead_code, reason = "used by the try_files task")]
+    try_files: Vec<String>,
+    #[expect(dead_code, reason = "used by the precompressed task")]
+    precompressed: Vec<Precompressed>,
+    /// Status to the page's bytes, opened and checked at build.
+    #[expect(dead_code, reason = "used by the error pages task")]
+    error_pages: BTreeMap<u16, Bytes>,
+    #[expect(dead_code, reason = "used by the deny task")]
+    deny: Vec<String>,
+}
+
+/// A plain file name for `index`: not empty, no `/` or NUL, not hidden or a backup, no
+/// invisible character.
+fn plain_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && !n.contains(['/', '\0'])
+        && !has_hidden_segment(n)
+        && !n.chars().any(is_default_ignorable)
+}
+
+/// `{path}` alone, or `{path}` plus a literal suffix of at most 32 characters from
+/// `[A-Za-z0-9._/-]`, with no `..` and no `//`.
+fn try_files_ok(t: &str) -> bool {
+    let Some(suffix) = t.strip_prefix("{path}") else {
+        return false;
+    };
+    suffix.len() <= 32
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && !suffix.contains("..")
+        && !suffix.contains("//")
 }
 
 impl StaticFilesConfig {
@@ -96,9 +133,96 @@ impl StaticFilesConfig {
                  name, or holds an invisible character, so it is never served"
             ));
         }
+        let key = |k: &str, why: String| format!("[handlers.static_files.{name}] {k} {why}");
+        if s.index.is_empty() || s.index.len() > 8 {
+            return Err(key("index", "must hold 1 to 8 file names".to_owned()));
+        }
+        if let Some(bad) = s.index.iter().find(|n| !plain_name_ok(n)) {
+            return Err(key(
+                "index",
+                format!("entry {bad:?} must be a plain, non-hidden file name"),
+            ));
+        }
+        if s.try_files.len() > 8 {
+            return Err(key("try_files", "must hold at most 8 entries".to_owned()));
+        }
+        if let Some(bad) = s.try_files.iter().find(|t| !try_files_ok(t)) {
+            return Err(key(
+                "try_files",
+                format!(
+                    "entry {bad:?} must be {{path}} or {{path}} plus a literal suffix of at \
+                     most 32 characters from A-Z a-z 0-9 . _ / - without \"..\" or \"//\""
+                ),
+            ));
+        }
+        for (i, p) in s.precompressed.iter().enumerate() {
+            if s.precompressed[..i].contains(p) {
+                return Err(key("precompressed", format!("lists {p:?} twice")));
+            }
+        }
+        if s.deny.len() > 16 {
+            return Err(key("deny", "must hold at most 16 entries".to_owned()));
+        }
+        if let Some(bad) = s.deny.iter().find(|d| {
+            d.is_empty()
+                || d.len() > 32
+                || !d
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+        }) {
+            return Err(key(
+                "deny",
+                format!("entry {bad:?} must be 1 to 32 characters from A-Z a-z 0-9 . _ ~ -"),
+            ));
+        }
+        let mut error_pages = BTreeMap::new();
+        for (status, rel) in &s.error_pages {
+            let k = format!("error_pages {status}");
+            if !matches!(status, 404 | 405 | 500) {
+                return Err(key(
+                    "error_pages",
+                    format!("key {status} must be 404, 405 or 500"),
+                ));
+            }
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains('\0')
+                || rel.split('/').any(|seg| seg == ".." || seg == ".")
+                || rel.chars().any(is_default_ignorable)
+            {
+                return Err(key(
+                    &k,
+                    format!("{rel:?} must be a plain relative path without \"..\""),
+                ));
+            }
+            match open_beneath(&root_fd, rel) {
+                Opened::File(file, len) => match serve(file, len, rel) {
+                    Resolved::File { body, .. } => {
+                        error_pages.insert(*status, body);
+                    }
+                    _ => {
+                        return Err(key(
+                            &k,
+                            format!("{rel:?} is unreadable or larger than {MAX_FILE_LEN} bytes"),
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(key(
+                        &k,
+                        format!("{rel:?} is missing or not a regular file beneath the root"),
+                    ));
+                }
+            }
+        }
         Ok(StaticFilesConfig {
             root_fd: Arc::new(root_fd),
             fallback: s.fallback.clone(),
+            index: s.index.clone(),
+            try_files: s.try_files.clone(),
+            precompressed: s.precompressed.clone(),
+            error_pages,
+            deny: s.deny.clone(),
         })
     }
 }
@@ -478,12 +602,21 @@ mod tests {
         TempDir::new().unwrap()
     }
 
-    fn config(root: &Path, fallback: Option<&str>) -> StaticFilesConfig {
-        let schema = StaticFiles {
+    /// The two-key config of before: the new keys at their defaults.
+    fn schema(root: &Path, fallback: Option<&str>) -> StaticFiles {
+        StaticFiles {
             root: root.to_path_buf(),
             fallback: fallback.map(str::to_owned),
-        };
-        StaticFilesConfig::from_schema("t", &schema).unwrap()
+            index: vec!["index.html".to_owned()],
+            try_files: Vec::new(),
+            precompressed: Vec::new(),
+            error_pages: std::collections::BTreeMap::new(),
+            deny: Vec::new(),
+        }
+    }
+
+    fn config(root: &Path, fallback: Option<&str>) -> StaticFilesConfig {
+        StaticFilesConfig::from_schema("t", &schema(root, fallback)).unwrap()
     }
 
     fn request(method: Method, path: &str) -> HandlerRequest {
@@ -644,19 +777,13 @@ mod tests {
     #[test]
     fn a_fallback_that_is_not_a_plain_name_is_refused() {
         let dir = tempdir();
-        let schema = StaticFiles {
-            root: dir.path().to_path_buf(),
-            fallback: Some("/etc/passwd".to_owned()),
-        };
+        let schema = schema(dir.path(), Some("/etc/passwd"));
         assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
     }
 
     #[test]
     fn a_missing_root_is_refused() {
-        let schema = StaticFiles {
-            root: std::path::PathBuf::from("/does/not/exist/anvil-test"),
-            fallback: None,
-        };
+        let schema = schema(Path::new("/does/not/exist/anvil-test"), None);
         assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
     }
 
@@ -742,10 +869,7 @@ mod tests {
     fn a_hidden_or_backup_fallback_is_refused() {
         let dir = tempdir();
         for fb in [".env", "index.html~", "index.html.bak"] {
-            let schema = StaticFiles {
-                root: dir.path().to_path_buf(),
-                fallback: Some(fb.to_owned()),
-            };
+            let schema = schema(dir.path(), Some(fb));
             assert!(
                 StaticFilesConfig::from_schema("t", &schema).is_err(),
                 "{fb}"
@@ -907,10 +1031,7 @@ mod tests {
                 assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path:?} {fallback:?}");
             }
         }
-        let schema = StaticFiles {
-            root: dir.path().to_path_buf(),
-            fallback: Some("index\u{200b}.html".to_owned()),
-        };
+        let schema = schema(dir.path(), Some("index\u{200b}.html"));
         assert!(StaticFilesConfig::from_schema("t", &schema).is_err());
         for c in [
             'a',
@@ -1112,5 +1233,172 @@ mod tests {
         assert!(same_directory(&held, &real(a.path())).unwrap());
         assert!(!same_directory(&held, &real(b.path())).unwrap());
         assert!(same_directory(&held, &a.path().join("missing")).is_err());
+    }
+
+    /// The error text for a config that must be refused, or a panic if it built.
+    fn refused(s: &StaticFiles) -> String {
+        StaticFilesConfig::from_schema("t", s).expect_err("must be refused")
+    }
+
+    // Regression caught: an `index` entry naming a dotfile or a path (`.env`, `a/b`) is
+    // accepted, so a directory request could serve a hidden or nested file.
+    #[test]
+    fn index_entry_that_is_hidden_or_has_a_slash_is_refused() {
+        let dir = tempdir();
+        for bad in [".env", "a/b", "/x", "x.bak", "", "a\u{200b}b", "a\0b"] {
+            let mut s = schema(dir.path(), None);
+            s.index = vec![bad.to_owned()];
+            assert!(refused(&s).contains("index"), "{bad:?}");
+        }
+        for bad in [Vec::new(), vec!["a.html".to_owned(); 9]] {
+            let mut s = schema(dir.path(), None);
+            s.index = bad;
+            assert!(refused(&s).contains("index"));
+        }
+        let mut s = schema(dir.path(), None);
+        s.index = vec!["home.html".to_owned(), "index.htm".to_owned()];
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: a `try_files` entry with a placeholder other than `{path}` (or a
+    // second one) is accepted, so a later task would expand request data into a template.
+    #[test]
+    fn try_files_entry_with_unknown_placeholder_is_refused() {
+        let dir = tempdir();
+        for bad in [
+            "{host}.html",
+            "{path}{path}",
+            "x{path}",
+            "{path}{",
+            "{path}}",
+            "html",
+            "",
+        ] {
+            let mut s = schema(dir.path(), None);
+            s.try_files = vec![bad.to_owned()];
+            assert!(refused(&s).contains("try_files"), "{bad:?}");
+        }
+        let mut s = schema(dir.path(), None);
+        s.try_files = vec!["{path}".to_owned(); 9];
+        assert!(refused(&s).contains("try_files"));
+        let mut s = schema(dir.path(), None);
+        s.try_files = vec![
+            "{path}".to_owned(),
+            "{path}.html".to_owned(),
+            "{path}/index.html".to_owned(),
+        ];
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: `..`, a leading `//`, a long suffix or a character outside
+    // `[A-Za-z0-9._/-]` in a `try_files` suffix is accepted.
+    #[test]
+    fn try_files_entry_with_dotdot_is_refused() {
+        let dir = tempdir();
+        let long = format!("{{path}}{}", "a".repeat(33));
+        for bad in [
+            "{path}/../x",
+            "{path}..",
+            "{path}//x",
+            "{path}.html?x",
+            "{path} x",
+            "{path}\\x",
+            long.as_str(),
+        ] {
+            let mut s = schema(dir.path(), None);
+            s.try_files = vec![bad.to_owned()];
+            assert!(refused(&s).contains("try_files"), "{bad:?}");
+        }
+        let ok = format!("{{path}}{}", "a".repeat(32));
+        let mut s = schema(dir.path(), None);
+        s.try_files = vec![ok];
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: an `error_pages` key other than 404, 405 or 500 is accepted.
+    #[test]
+    fn error_page_key_outside_404_405_500_is_refused() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("e.html"), "e").unwrap();
+        for key in [200u16, 403, 502, 0] {
+            let mut s = schema(dir.path(), None);
+            s.error_pages.insert(key, "e.html".to_owned());
+            assert!(refused(&s).contains("error_pages"), "{key}");
+        }
+        let mut s = schema(dir.path(), None);
+        for key in [404u16, 405, 500] {
+            s.error_pages.insert(key, "e.html".to_owned());
+        }
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: an error page that is missing, a directory, a link, escapes the
+    // root with `..`, or is over MAX_FILE_LEN is accepted at build and fails only at
+    // request time.
+    #[test]
+    fn error_page_that_is_missing_or_not_a_regular_file_is_refused_at_build() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", p.join("link.html")).unwrap();
+        let big = std::fs::File::create(p.join("big.html")).unwrap();
+        big.set_len(MAX_FILE_LEN + 1).unwrap();
+        for bad in [
+            "missing.html",
+            "d",
+            "link.html",
+            "big.html",
+            "../x.html",
+            "d/../e.html",
+            "/etc/hosts",
+            "",
+        ] {
+            let mut s = schema(p, None);
+            s.error_pages.insert(404, bad.to_owned());
+            let e = refused(&s);
+            assert!(e.contains("error_pages"), "{bad:?}: {e}");
+        }
+    }
+
+    // Regression caught: a repeated `precompressed` entry is accepted.
+    #[test]
+    fn precompressed_duplicate_is_refused() {
+        use anvil_config::schema::Precompressed::{Br, Gz};
+        let dir = tempdir();
+        let mut s = schema(dir.path(), None);
+        s.precompressed = vec![Br, Gz, Br];
+        assert!(refused(&s).contains("precompressed"));
+        s.precompressed = vec![Br, Gz];
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: a `deny` entry holding a slash (or other character outside
+    // `[A-Za-z0-9._~-]`, or too long, or too many) is accepted.
+    #[test]
+    fn deny_entry_with_a_slash_is_refused() {
+        let dir = tempdir();
+        for bad in ["a/b", "/x", "", "a b", "a*", &"a".repeat(33)] {
+            let mut s = schema(dir.path(), None);
+            s.deny = vec![bad.to_owned()];
+            assert!(refused(&s).contains("deny"), "{bad:?}");
+        }
+        let mut s = schema(dir.path(), None);
+        s.deny = vec!["x".to_owned(); 17];
+        assert!(refused(&s).contains("deny"));
+        s.deny = vec![".map".to_owned(), "~".to_owned()];
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: the default `index` changed, so an old two-key config stops
+    // serving `index.html` for `/`.
+    #[tokio::test]
+    async fn defaults_keep_todays_behaviour() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("index.html"), "home").unwrap();
+        // The parsed two-key default is pinned in anvil-config's tests/data.rs.
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        let r = h.run(&request(Method::GET, "/")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body(r).await, b"home");
     }
 }
