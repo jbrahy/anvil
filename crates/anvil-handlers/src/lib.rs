@@ -7,6 +7,7 @@
 
 pub mod click_redirect;
 mod client;
+mod http_cache;
 pub mod static_files;
 
 #[doc(hidden)]

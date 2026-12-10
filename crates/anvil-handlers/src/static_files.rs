@@ -26,10 +26,11 @@
 //! directory was expected. The checks run on the decoded path, so `/%2eenv` is `/.env`
 //! here.
 
+use crate::http_cache::{self, Conditional};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::{Precompressed, StaticFiles};
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_TYPE, LOCATION};
+use http::header::{ALLOW, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION};
 use http::{HeaderValue, Method, StatusCode};
 use rustix::fs::{Mode, OFlags};
 use std::collections::BTreeMap;
@@ -37,6 +38,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The largest file served; matches the handler response cap (`MAX_RESPONSE_BODY`), so a
 /// larger file is refused here with a clear reason instead of read in full and then
@@ -210,7 +212,7 @@ impl StaticFilesConfig {
                 ));
             }
             match open_beneath(&root_fd, rel) {
-                Opened::File(file, len) => match serve(file, len, rel) {
+                Opened::File(file, meta) => match serve(file, meta, rel) {
                     Resolved::File { body, .. } => {
                         error_pages.insert(*status, body);
                     }
@@ -254,6 +256,17 @@ pub struct StaticFilesHandler {
     /// work the way a hung filesystem would.
     #[cfg(test)]
     before_open: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: run on the blocking pool after the file is opened and before it is read,
+    /// to change the path under an open handle.
+    #[cfg(test)]
+    after_open: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The running request's `after_open` seam, set on the blocking thread that serves it.
+    static AFTER_OPEN: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl StaticFilesHandler {
@@ -262,6 +275,8 @@ impl StaticFilesHandler {
             config,
             #[cfg(test)]
             before_open: None,
+            #[cfg(test)]
+            after_open: None,
         }
     }
 }
@@ -311,6 +326,9 @@ enum Resolved {
     File {
         content_type: &'static str,
         body: Bytes,
+        /// Weak, from the open handle's length and mtime.
+        etag: String,
+        last_modified: SystemTime,
     },
     /// A directory, reached without a trailing `/`: redirect to the request's path with
     /// one added (see [`directory_location`]).
@@ -330,15 +348,33 @@ impl StaticFilesHandler {
             return r;
         }
         match self.resolve(request).await {
-            Resolved::File { content_type, body } => {
-                let body = if *request.method() == Method::HEAD {
+            Resolved::File {
+                content_type,
+                body,
+                etag,
+                last_modified,
+            } => {
+                let not_modified = http_cache::evaluate(request.headers(), &etag, last_modified)
+                    == Conditional::NotModified;
+                let body = if not_modified || *request.method() == Method::HEAD {
                     Bytes::new()
                 } else {
                     body
                 };
                 let mut r = http::Response::new(body);
-                r.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                if not_modified {
+                    *r.status_mut() = StatusCode::NOT_MODIFIED;
+                }
+                let h = r.headers_mut();
+                h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                // Both values are ASCII by construction; were one not, the header is left
+                // off rather than a panic.
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    h.insert(ETAG, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&http_cache::http_date(last_modified)) {
+                    h.insert(LAST_MODIFIED, v);
+                }
                 r
             }
             Resolved::Redirect => {
@@ -368,12 +404,16 @@ impl StaticFilesHandler {
         let slot = request.slot();
         #[cfg(test)]
         let before_open = self.before_open.clone();
+        #[cfg(test)]
+        let after_open = self.after_open.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             #[cfg(test)]
             if let Some(hold) = before_open {
                 hold();
             }
+            #[cfg(test)]
+            AFTER_OPEN.with(|a| *a.borrow_mut() = after_open);
             resolve_beneath(&root, fallback.as_deref(), &path)
         })
         .await
@@ -395,10 +435,10 @@ fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolv
         Opened::Refused => Resolved::NotFound,
         // `/file/`: a file is not a directory, and is served at one URL only.
         Opened::File(..) if path.ends_with('/') => Resolved::NotFound,
-        Opened::File(file, len) => serve(file, len, rel),
+        Opened::File(file, meta) => serve(file, meta, rel),
         Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect,
         Opened::Dir(dir) => match open_beneath(&dir, "index.html") {
-            Opened::File(file, len) => serve(file, len, "index.html"),
+            Opened::File(file, meta) => serve(file, meta, "index.html"),
             Opened::Refused => Resolved::NotFound,
             Opened::Dir(_) | Opened::Missing => fall_back(root, fallback),
         },
@@ -411,7 +451,7 @@ fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolv
 fn fall_back(root: &OwnedFd, fallback: Option<&str>) -> Resolved {
     match fallback {
         Some(fb) => match open_beneath(root, fb) {
-            Opened::File(file, len) => serve(file, len, fb),
+            Opened::File(file, meta) => serve(file, meta, fb),
             Opened::Dir(_) | Opened::Refused | Opened::Missing => Resolved::NotFound,
         },
         None => Resolved::NotFound,
@@ -421,17 +461,31 @@ fn fall_back(root: &OwnedFd, fallback: Option<&str>) -> Resolved {
 /// An opened regular file read in full, refused past [`MAX_FILE_LEN`]: first on the
 /// length `fstat` gave, then on the bytes actually read, so a file that grows while it is
 /// read is refused rather than read past the cap.
-fn serve(file: std::fs::File, len: u64, name: &str) -> Resolved {
-    if len > MAX_FILE_LEN {
+fn serve(file: std::fs::File, meta: FileMeta, name: &str) -> Resolved {
+    if meta.len > MAX_FILE_LEN {
         return Resolved::TooBig;
+    }
+    #[cfg(test)]
+    if let Some(seam) = AFTER_OPEN.with(|a| a.borrow().clone()) {
+        seam();
     }
     match read_capped(file, MAX_FILE_LEN) {
         Ok(Some(body)) => Resolved::File {
             content_type: content_type(Path::new(name)),
             body: Bytes::from(body),
+            etag: http_cache::weak_etag(meta.len, mtime_nanos(meta.mtime), None),
+            last_modified: meta.mtime,
         },
         Ok(None) => Resolved::TooBig,
         Err(_) => Resolved::NotFound,
+    }
+}
+
+/// Nanoseconds since the epoch, negative before it.
+fn mtime_nanos(t: SystemTime) -> i128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+        Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
     }
 }
 
@@ -447,10 +501,17 @@ fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// What the `fstat` of an opened regular file said: the one source of the length checked
+/// against the cap and of the validators, so they describe the handle that is read.
+struct FileMeta {
+    len: u64,
+    mtime: SystemTime,
+}
+
 /// What opening a relative path beneath a directory found.
 enum Opened {
-    /// A regular file, and its length when opened.
-    File(std::fs::File, u64),
+    /// A regular file, and its metadata taken from the open handle.
+    File(std::fs::File, FileMeta),
     Dir(OwnedFd),
     /// Something that must not be served: a link, a FIFO, socket or device, a file where
     /// a directory was expected, or anything else the open refused. A 404 with no
@@ -493,7 +554,16 @@ fn open_beneath(dir: &OwnedFd, rel: &str) -> Opened {
         Err(e) => return refused_or_missing(e),
     };
     match file.metadata() {
-        Ok(m) if m.is_file() => Opened::File(file, m.len()),
+        Ok(m) if m.is_file() => match m.modified() {
+            Ok(mtime) => Opened::File(
+                file,
+                FileMeta {
+                    len: m.len(),
+                    mtime,
+                },
+            ),
+            Err(_) => Opened::Refused,
+        },
         Ok(m) if m.is_dir() => Opened::Dir(file.into()),
         _ => Opened::Refused,
     }
@@ -606,8 +676,10 @@ fn status(code: StatusCode) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_cache;
     use anvil_config::schema::StaticFiles;
     use http::HeaderMap;
+    use http::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
     use std::net::{IpAddr, Ipv4Addr};
 
     use tempfile::TempDir;
@@ -1460,5 +1532,240 @@ mod tests {
         let r = h.run(&request(Method::GET, "/")).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(body(r).await, b"home");
+    }
+
+    fn conditional(
+        method: Method,
+        path: &str,
+        headers: &[(http::HeaderName, &str)],
+    ) -> HandlerRequest {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            map.append(k.clone(), HeaderValue::from_str(v).unwrap());
+        }
+        HandlerRequest::new(
+            method,
+            path.to_owned(),
+            map,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+    }
+
+    /// A root holding `a.txt` with a fixed mtime, and the handler over it.
+    fn validated() -> (TempDir, StaticFilesHandler) {
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        set_mtime(&path, 1_000_000_000);
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        (dir, h)
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn header(r: &Response, name: http::HeaderName) -> String {
+        r.headers().get(name).unwrap().to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_200_carries_a_weak_etag_and_last_modified() {
+        let (_dir, h) = validated();
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, ETAG), "W/\"5-de0b6b3a7640000\"");
+        assert_eq!(header(&r, LAST_MODIFIED), "Sun, 09 Sep 2001 01:46:40 GMT");
+    }
+
+    // Regression caught: the handler ignores `If-None-Match`, so a client holding the
+    // current copy is sent the whole body again.
+    #[tokio::test]
+    async fn a_matching_etag_answers_304_with_validators_and_no_body() {
+        let (_dir, h) = validated();
+        let etag = header(&h.run(&request(Method::GET, "/a.txt")).await, ETAG);
+        for method in [Method::GET, Method::HEAD] {
+            let r = h
+                .run(&conditional(method, "/a.txt", &[(IF_NONE_MATCH, &etag)]))
+                .await;
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(header(&r, ETAG), etag);
+            assert!(body(r).await.is_empty());
+        }
+    }
+
+    // Regression caught: a 304 built without the validators (a cache then cannot refresh
+    // its stored copy), or with a body. Covers the conditional shapes: `*`, a list of weak
+    // and strong tags, a date, a future date, both validators, a garbage date.
+    #[tokio::test]
+    async fn not_modified_carries_etag_and_last_modified() {
+        let (_dir, h) = validated();
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
+        let list = format!("\"zzz\", {etag}");
+        let strong = etag.trim_start_matches("W/").to_owned();
+        let future = "Fri, 01 Jan 2100 00:00:00 GMT";
+        for (inm, ims, want) in [
+            (Some("*"), None, StatusCode::NOT_MODIFIED),
+            (Some(list.as_str()), None, StatusCode::NOT_MODIFIED),
+            (Some(strong.as_str()), None, StatusCode::NOT_MODIFIED),
+            (Some("\"other\""), None, StatusCode::OK),
+            (None, Some(date.as_str()), StatusCode::NOT_MODIFIED),
+            (None, Some(future), StatusCode::NOT_MODIFIED),
+            (None, Some("Sat, 01 Jan 2000 00:00:00 GMT"), StatusCode::OK),
+            (None, Some("not a date"), StatusCode::OK),
+            // Both present: `If-None-Match` decides, the date is not consulted.
+            (Some("\"other\""), Some(date.as_str()), StatusCode::OK),
+            (
+                Some(etag.as_str()),
+                Some("not a date"),
+                StatusCode::NOT_MODIFIED,
+            ),
+        ] {
+            let mut hs = Vec::new();
+            if let Some(v) = inm {
+                hs.push((IF_NONE_MATCH, v));
+            }
+            if let Some(v) = ims {
+                hs.push((IF_MODIFIED_SINCE, v));
+            }
+            let r = h.run(&conditional(Method::GET, "/a.txt", &hs)).await;
+            assert_eq!(r.status(), want, "{inm:?} {ims:?}");
+            assert_eq!(header(&r, ETAG), etag, "{inm:?} {ims:?}");
+            assert_eq!(header(&r, LAST_MODIFIED), date, "{inm:?} {ims:?}");
+            let b = body(r).await;
+            assert_eq!(b.is_empty(), want == StatusCode::NOT_MODIFIED);
+        }
+    }
+
+    // Regression caught: a changed file is answered 304 because the validators are not
+    // taken from the file as it is now (a cached etag, or only the length compared).
+    #[tokio::test]
+    async fn a_changed_file_never_answers_304() {
+        let (dir, h) = validated();
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
+        // Same length, newer mtime.
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"HELLO").unwrap();
+        set_mtime(&path, 1_000_000_100);
+        for hs in [
+            vec![(IF_NONE_MATCH, etag.as_str())],
+            vec![(IF_MODIFIED_SINCE, date.as_str())],
+            vec![
+                (IF_NONE_MATCH, etag.as_str()),
+                (IF_MODIFIED_SINCE, date.as_str()),
+            ],
+        ] {
+            let r = h.run(&conditional(Method::GET, "/a.txt", &hs)).await;
+            assert_eq!(r.status(), StatusCode::OK, "{hs:?}");
+            assert_ne!(header(&r, ETAG), etag);
+            assert_eq!(body(r).await, b"HELLO");
+        }
+        // Longer, same mtime: only the etag tells.
+        std::fs::write(&path, b"HELLO!").unwrap();
+        set_mtime(&path, 1_000_000_000);
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.txt",
+                &[(IF_NONE_MATCH, &etag)],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body(r).await, b"HELLO!");
+    }
+
+    #[tokio::test]
+    async fn head_and_get_carry_the_same_validators() {
+        let (_dir, h) = validated();
+        let g = h.run(&request(Method::GET, "/a.txt")).await;
+        let hd = h.run(&request(Method::HEAD, "/a.txt")).await;
+        assert_eq!(hd.status(), StatusCode::OK);
+        for name in [ETAG, LAST_MODIFIED, CONTENT_TYPE] {
+            assert_eq!(header(&g, name.clone()), header(&hd, name));
+        }
+        assert!(body(hd).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn conditionals_do_not_turn_a_method_error_into_304() {
+        let (_dir, h) = validated();
+        let r = h
+            .run(&conditional(
+                Method::POST,
+                "/a.txt",
+                &[(IF_NONE_MATCH, "*")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    // Regression caught: the cap check moves after the conditional, so a too-big file
+    // answers 304 (or HEAD answers 200) where GET answers 500.
+    #[tokio::test]
+    async fn a_file_over_the_cap_is_still_a_server_error_for_conditional_and_head_requests() {
+        let dir = tempdir();
+        let f = std::fs::File::create(dir.path().join("big.bin")).unwrap();
+        f.set_len(MAX_FILE_LEN + 1).unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        for (method, hs) in [
+            (Method::HEAD, vec![]),
+            (Method::GET, vec![(IF_NONE_MATCH, "*")]),
+            (Method::HEAD, vec![(IF_NONE_MATCH, "*")]),
+            (
+                Method::GET,
+                vec![(IF_MODIFIED_SINCE, "Fri, 01 Jan 2100 00:00:00 GMT")],
+            ),
+        ] {
+            let r = h.run(&conditional(method.clone(), "/big.bin", &hs)).await;
+            assert_eq!(
+                r.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{method} {hs:?}"
+            );
+            assert!(body(r).await.is_empty());
+        }
+    }
+
+    // Regression caught: validators taken from a second `stat` of the path instead of the
+    // open handle, so a file replaced between the open and the read is answered with the
+    // new file's ETag and Last-Modified over the old file's bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_replaced_after_open_keeps_etag_and_length_of_the_open_handle() {
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"old bytes").unwrap();
+        set_mtime(&path, 1_000_000_000);
+        let (old_len, old_mtime) = {
+            let m = std::fs::metadata(&path).unwrap();
+            (m.len(), m.modified().unwrap())
+        };
+        let mut h = StaticFilesHandler::new(config(dir.path(), None));
+        h.after_open = Some({
+            let (dir, path) = (dir.path().to_owned(), path.clone());
+            Arc::new(move || {
+                let new = dir.join("new.tmp");
+                std::fs::write(&new, b"a different, longer replacement").unwrap();
+                set_mtime(&new, 1_500_000_000);
+                std::fs::rename(&new, &path).unwrap();
+            })
+        });
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            header(&r, ETAG),
+            http_cache::weak_etag(old_len, mtime_nanos(old_mtime), None)
+        );
+        assert_eq!(header(&r, LAST_MODIFIED), http_cache::http_date(old_mtime));
+        assert_eq!(body(r).await, b"old bytes");
+        // The replacement is what the next request sees.
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(body(r).await, b"a different, longer replacement");
     }
 }
