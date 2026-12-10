@@ -157,7 +157,17 @@ impl StaticFilesConfig {
         }
         for (i, p) in s.precompressed.iter().enumerate() {
             if s.precompressed[..i].contains(p) {
-                return Err(key("precompressed", format!("lists {p:?} twice")));
+                return Err(key(
+                    "precompressed",
+                    format!(
+                        "lists {:?} twice",
+                        match p {
+                            Precompressed::Br => "br",
+                            Precompressed::Zst => "zst",
+                            Precompressed::Gz => "gz",
+                        }
+                    ),
+                ));
             }
         }
         if s.deny.len() > 16 {
@@ -188,11 +198,15 @@ impl StaticFilesConfig {
                 || rel.starts_with('/')
                 || rel.contains('\0')
                 || rel.split('/').any(|seg| seg == ".." || seg == ".")
+                || has_hidden_segment(rel)
                 || rel.chars().any(is_default_ignorable)
             {
                 return Err(key(
                     &k,
-                    format!("{rel:?} must be a plain relative path without \"..\""),
+                    format!(
+                        "{rel:?} must be a plain relative path without \"..\" and with no \
+                         hidden or backup name"
+                    ),
                 ));
             }
             match open_beneath(&root_fd, rel) {
@@ -1332,32 +1346,77 @@ mod tests {
         assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
     }
 
-    // Regression caught: an error page that is missing, a directory, a link, escapes the
-    // root with `..`, or is over MAX_FILE_LEN is accepted at build and fails only at
-    // request time.
+    // Regression caught: an error page value that is not a plain relative path (empty,
+    // absolute, NUL, `.` or `..` segment, hidden or backup name, invisible character) is
+    // accepted. `e.html` and a real `d` exist, so `d/../e.html` would open if the `..`
+    // check were dropped; each case is asserted on the syntactic message, which the
+    // build-time open check never produces.
+    #[test]
+    fn error_page_value_that_is_not_a_plain_relative_path_is_refused() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::create_dir(p.join("d/.git")).unwrap();
+        for f in ["e.html", ".env", "e.html~", "d/.git/x", "a\u{200b}b.html"] {
+            std::fs::write(p.join(f), "x").unwrap();
+        }
+        for bad in [
+            "",
+            "/e.html",
+            "d/../e.html",
+            "../e.html",
+            "./e.html",
+            "e.html\0",
+            "a\u{200b}b.html",
+            ".env",
+            "d/.git/x",
+            "e.html~",
+        ] {
+            let mut s = schema(p, None);
+            s.error_pages.insert(404, bad.to_owned());
+            let e = refused(&s);
+            assert!(e.contains("plain relative path"), "{bad:?}: {e}");
+        }
+    }
+
+    // Regression caught: an error page that is missing, a directory, a link or a FIFO is
+    // accepted at build and fails only at request time (a FIFO must not block the build);
+    // one over MAX_FILE_LEN is accepted.
     #[test]
     fn error_page_that_is_missing_or_not_a_regular_file_is_refused_at_build() {
         let dir = tempdir();
         let p = dir.path();
         std::fs::create_dir(p.join("d")).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", p.join("link.html")).unwrap();
-        let big = std::fs::File::create(p.join("big.html")).unwrap();
-        big.set_len(MAX_FILE_LEN + 1).unwrap();
-        for bad in [
-            "missing.html",
-            "d",
-            "link.html",
-            "big.html",
-            "../x.html",
-            "d/../e.html",
-            "/etc/hosts",
-            "",
-        ] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(p.join("fifo.html"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for bad in ["missing.html", "d", "link.html", "fifo.html"] {
             let mut s = schema(p, None);
             s.error_pages.insert(404, bad.to_owned());
             let e = refused(&s);
-            assert!(e.contains("error_pages"), "{bad:?}: {e}");
+            assert!(e.contains("missing or not a regular file"), "{bad:?}: {e}");
         }
+        let big = std::fs::File::create(p.join("big.html")).unwrap();
+        big.set_len(MAX_FILE_LEN + 1).unwrap();
+        let mut s = schema(p, None);
+        s.error_pages.insert(404, "big.html".to_owned());
+        assert!(refused(&s).contains("larger than"));
+    }
+
+    // Regression caught: a limit is off by one, so a config exactly at the maximum is
+    // refused.
+    #[test]
+    fn configs_at_the_documented_maximum_are_accepted() {
+        let dir = tempdir();
+        let mut s = schema(dir.path(), None);
+        s.index = (0..8).map(|i| format!("i{i}.html")).collect();
+        s.try_files = vec!["{path}".to_owned(); 8];
+        s.deny = (0..16).map(|i| format!("d{i}")).collect();
+        s.deny[0] = "a".repeat(32);
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
     }
 
     // Regression caught: a repeated `precompressed` entry is accepted.
@@ -1367,7 +1426,8 @@ mod tests {
         let dir = tempdir();
         let mut s = schema(dir.path(), None);
         s.precompressed = vec![Br, Gz, Br];
-        assert!(refused(&s).contains("precompressed"));
+        let e = refused(&s);
+        assert!(e.contains("precompressed") && e.contains("\"br\""), "{e}");
         s.precompressed = vec![Br, Gz];
         assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
     }
