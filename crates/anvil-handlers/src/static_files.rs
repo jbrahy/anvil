@@ -25,6 +25,14 @@
 //! point; and when opening it meets a link, a FIFO, a socket, a device, or a file where a
 //! directory was expected. The checks run on the decoded path, so `/%2eenv` is `/.env`
 //! here.
+//!
+//! Validators: a weak `ETag` and a `Last-Modified`, both taken from the open handle. A file
+//! whose mtime `Last-Modified` cannot name (before 1970 or after year 9999) is served
+//! without one, `ETag` only. A pre-1970 mtime enters the `ETag` as the two's complement
+//! of its negative nanosecond count in hex, not as a signed hex number. A request with
+//! only `If-Modified-Since` compares whole seconds, so a file changed within the same
+//! second as the date it was last served is answered 304; that is inherent to the header,
+//! and `If-None-Match` (which also carries the length) is the exact check.
 
 use crate::http_cache::{self, Conditional};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
@@ -366,13 +374,19 @@ impl StaticFilesHandler {
                     *r.status_mut() = StatusCode::NOT_MODIFIED;
                 }
                 let h = r.headers_mut();
-                h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                // A 304 describes no body, so it names no media type.
+                if !not_modified {
+                    h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                }
                 // Both values are ASCII by construction; were one not, the header is left
                 // off rather than a panic.
                 if let Ok(v) = HeaderValue::from_str(&etag) {
                     h.insert(ETAG, v);
                 }
-                if let Ok(v) = HeaderValue::from_str(&http_cache::http_date(last_modified)) {
+                // An mtime outside the date range (see `http_date`) is served without one.
+                if let Some(v) = http_cache::http_date(last_modified)
+                    .and_then(|d| HeaderValue::from_str(&d).ok())
+                {
                     h.insert(LAST_MODIFIED, v);
                 }
                 r
@@ -1636,6 +1650,9 @@ mod tests {
             }
             let r = h.run(&conditional(Method::GET, "/a.txt", &hs)).await;
             assert_eq!(r.status(), want, "{inm:?} {ims:?}");
+            if want == StatusCode::NOT_MODIFIED {
+                assert!(r.headers().get(CONTENT_TYPE).is_none(), "{inm:?} {ims:?}");
+            }
             assert_eq!(header(&r, ETAG), etag, "{inm:?} {ims:?}");
             assert_eq!(header(&r, LAST_MODIFIED), date, "{inm:?} {ims:?}");
             let b = body(r).await;
@@ -1733,6 +1750,49 @@ mod tests {
         }
     }
 
+    // Regression caught: `http_date` panics for a time before 1970 or after year 9999
+    // (httpdate 1.0.3), so such a file answered 500 on every GET and HEAD, and an SPA
+    // fallback with such an mtime made every missing path a panic.
+    #[tokio::test]
+    async fn an_mtime_outside_the_http_date_range_still_serves_without_last_modified() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("index.html"), b"shell").unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), Some("index.html")));
+        let before_1970 = UNIX_EPOCH - std::time::Duration::from_secs(1_000_000_000);
+        let after_9999 = UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800 + 86_400);
+        for (name, mtime) in [("old.txt", before_1970), ("far.txt", after_9999)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            if f.set_modified(mtime).is_err()
+                || std::fs::metadata(&path).unwrap().modified().unwrap() != mtime
+            {
+                // The filesystem cannot hold this time: nothing to test here.
+                continue;
+            }
+            let url = format!("/{name}");
+            for method in [Method::GET, Method::HEAD] {
+                let r = h.run(&request(method, &url)).await;
+                assert_eq!(r.status(), StatusCode::OK, "{name}");
+                assert!(r.headers().get(LAST_MODIFIED).is_none(), "{name}");
+                let etag = header(&r, ETAG);
+                let r = h
+                    .run(&conditional(Method::GET, &url, &[(IF_NONE_MATCH, &etag)]))
+                    .await;
+                assert_eq!(r.status(), StatusCode::NOT_MODIFIED, "{name}");
+                assert_eq!(header(&r, ETAG), etag);
+                assert!(r.headers().get(LAST_MODIFIED).is_none(), "{name}");
+            }
+        }
+        // As a fallback: every missing path is the shell, not a panic.
+        let index = dir.path().join("index.html");
+        let f = std::fs::File::options().write(true).open(&index).unwrap();
+        if f.set_modified(before_1970).is_ok() {
+            let r = h.run(&request(Method::GET, "/missing/route")).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    }
+
     // Regression caught: validators taken from a second `stat` of the path instead of the
     // open handle, so a file replaced between the open and the read is answered with the
     // new file's ETag and Last-Modified over the old file's bytes.
@@ -1762,7 +1822,10 @@ mod tests {
             header(&r, ETAG),
             http_cache::weak_etag(old_len, mtime_nanos(old_mtime), None)
         );
-        assert_eq!(header(&r, LAST_MODIFIED), http_cache::http_date(old_mtime));
+        assert_eq!(
+            header(&r, LAST_MODIFIED),
+            http_cache::http_date(old_mtime).unwrap()
+        );
         assert_eq!(body(r).await, b"old bytes");
         // The replacement is what the next request sees.
         let r = h.run(&request(Method::GET, "/a.txt")).await;

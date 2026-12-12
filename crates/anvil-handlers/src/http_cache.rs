@@ -25,9 +25,14 @@ pub(crate) fn weak_etag(len: u64, mtime_ns: i128, tag: Option<&str>) -> String {
     }
 }
 
-/// `t` as an IMF-fixdate in UTC (`Sun, 06 Nov 1994 08:49:37 GMT`).
-pub(crate) fn http_date(t: SystemTime) -> String {
-    httpdate::fmt_http_date(t)
+/// The last second an IMF-fixdate can name: `9999-12-31T23:59:59Z`.
+const MAX_HTTP_DATE_SECS: u64 = 253_402_300_799;
+
+/// `t` as an IMF-fixdate in UTC (`Sun, 06 Nov 1994 08:49:37 GMT`); `None` for a time
+/// before 1970 or after year 9999, which `httpdate` would panic on.
+pub(crate) fn http_date(t: SystemTime) -> Option<String> {
+    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (secs <= MAX_HTTP_DATE_SECS).then(|| httpdate::fmt_http_date(t))
 }
 
 /// `If-None-Match` first (weak comparison, `*` matches anything), and only when it is
@@ -106,9 +111,20 @@ mod tests {
         assert_ne!(e, weak_etag(255, 4097, None));
         assert_eq!(weak_etag(255, 4096, Some("br")), "W/\"ff-1000-br\"");
         assert_eq!(
-            http_date(at(784_111_777, 0)),
+            http_date(at(784_111_777, 0)).unwrap(),
             "Sun, 06 Nov 1994 08:49:37 GMT"
         );
+    }
+
+    #[test]
+    fn a_time_httpdate_cannot_format_has_no_date() {
+        assert_eq!(
+            http_date(at(MAX_HTTP_DATE_SECS, 999_999_999)).as_deref(),
+            Some("Fri, 31 Dec 9999 23:59:59 GMT")
+        );
+        assert_eq!(http_date(at(MAX_HTTP_DATE_SECS + 1, 0)), None);
+        assert_eq!(http_date(UNIX_EPOCH - Duration::from_secs(1)), None);
+        assert!(http_date(UNIX_EPOCH).is_some());
     }
 
     #[test]
@@ -145,7 +161,7 @@ mod tests {
     // and does not match, so a changed file (new etag) is answered 304 on its old date.
     #[test]
     fn if_none_match_wins_over_if_modified_since() {
-        let late = http_date(at(2_000_000_000, 0));
+        let late = http_date(at(2_000_000_000, 0)).unwrap();
         let h = headers(&[(&IF_NONE_MATCH, "\"other\""), (&IF_MODIFIED_SINCE, &late)]);
         assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed);
         let h = headers(&[
@@ -171,7 +187,7 @@ mod tests {
             assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed, "{v:?}");
         }
         // Two dates: ambiguous, ignored.
-        let d = http_date(at(2_000_000_000, 0));
+        let d = http_date(at(2_000_000_000, 0)).unwrap();
         let h = headers(&[(&IF_MODIFIED_SINCE, &d), (&IF_MODIFIED_SINCE, &d)]);
         assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed);
     }
@@ -179,10 +195,10 @@ mod tests {
     // Regression caught: a file newer than the client's date is answered 304.
     #[test]
     fn future_if_modified_since_is_not_modified_only_when_not_newer() {
-        let future = http_date(at(4_000_000_000, 0));
+        let future = http_date(at(4_000_000_000, 0)).unwrap();
         let h = headers(&[(&IF_MODIFIED_SINCE, &future)]);
         assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::NotModified);
-        let past = http_date(at(100, 0));
+        let past = http_date(at(100, 0)).unwrap();
         let h = headers(&[(&IF_MODIFIED_SINCE, &past)]);
         assert_eq!(evaluate(&h, ETAG, at(101, 0)), Conditional::Proceed);
         assert_eq!(evaluate(&h, ETAG, at(100, 0)), Conditional::NotModified);
@@ -192,7 +208,7 @@ mod tests {
     // at 100.5 s never matches the date `100 s` its own `Last-Modified` carried.
     #[test]
     fn mtime_is_compared_at_second_resolution() {
-        let d = http_date(at(100, 500_000_000));
+        let d = http_date(at(100, 500_000_000)).unwrap();
         let h = headers(&[(&IF_MODIFIED_SINCE, &d)]);
         assert_eq!(
             evaluate(&h, ETAG, at(100, 500_000_000)),
