@@ -95,14 +95,9 @@ pub(crate) enum RangeOutcome {
 /// end is cut to the last byte, and a suffix longer than the file is the whole file.
 ///
 /// `If-Range` matches only an entity tag equal to `etag` character for character (the
-/// weak tag we send, as we sent it) or an HTTP date equal to `mtime` cut to whole
-/// seconds. It is checked before satisfiability, so a stale client is never sent a 416.
-pub(crate) fn parse_range(
-    headers: &HeaderMap,
-    len: u64,
-    etag: &str,
-    mtime: SystemTime,
-) -> RangeOutcome {
+/// weak tag we send, as we sent it). A date never matches: it is one second wide, so a
+/// same-length rewrite inside that second would be spliced onto older bytes. It is checked before satisfiability, so a stale client is never sent a 416.
+pub(crate) fn parse_range(headers: &HeaderMap, len: u64, etag: &str) -> RangeOutcome {
     let mut ranges = headers.get_all(RANGE).iter();
     let (Some(value), None) = (ranges.next(), ranges.next()) else {
         return RangeOutcome::Ignore;
@@ -110,7 +105,7 @@ pub(crate) fn parse_range(
     let Some(spec) = value.to_str().ok().and_then(parse_spec) else {
         return RangeOutcome::Ignore;
     };
-    if headers.contains_key(IF_RANGE) && !if_range_matches(headers, etag, mtime) {
+    if headers.contains_key(IF_RANGE) && !if_range_matches(headers, etag) {
         return RangeOutcome::Ignore;
     }
     match spec {
@@ -168,7 +163,7 @@ fn number(s: &str) -> Option<Option<u64>> {
 }
 
 /// Whether the single `If-Range` header names this exact representation.
-fn if_range_matches(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
+fn if_range_matches(headers: &HeaderMap, etag: &str) -> bool {
     let mut it = headers.get_all(IF_RANGE).iter();
     let (Some(v), None) = (it.next(), it.next()) else {
         return false;
@@ -176,14 +171,10 @@ fn if_range_matches(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool 
     let Ok(v) = v.to_str() else {
         return false;
     };
-    let v = v.trim_matches([' ', '\t']);
-    if v.starts_with('"') || v.starts_with("W/") {
-        return v == etag;
-    }
-    match (httpdate::parse_http_date(v).ok(), whole_seconds(mtime)) {
-        (Some(date), Some(m)) => whole_seconds(date) == Some(m),
-        _ => false,
-    }
+    // Only an entity tag can name this exact representation. A date is one second wide: a
+    // file rewritten to the same length inside that second would be spliced onto the
+    // client's older bytes, so a date validator always gets the whole file (RFC 9110 13.1.5).
+    v.trim_matches([' ', '\t']) == etag
 }
 
 /// An entity tag without its weakness prefix, for weak comparison.
@@ -333,7 +324,7 @@ mod tests {
     }
 
     fn range_of(len: u64, pairs: &[(&http::HeaderName, &str)]) -> RangeOutcome {
-        parse_range(&headers(pairs), len, ETAG, at(100, 0))
+        parse_range(&headers(pairs), len, ETAG)
     }
 
     fn part(start: u64, end_inclusive: u64) -> RangeOutcome {
@@ -443,7 +434,7 @@ mod tests {
             assert_eq!(range_of(10, &[(&RANGE, v)]), RangeOutcome::Ignore, "{v:?}");
         }
         let h = HeaderMap::from_iter([(RANGE, HeaderValue::from_bytes(b"bytes=0-\xe9").unwrap())]);
-        assert_eq!(parse_range(&h, 10, ETAG, at(100, 0)), RangeOutcome::Ignore);
+        assert_eq!(parse_range(&h, 10, ETAG), RangeOutcome::Ignore);
     }
 
     #[test]
@@ -508,19 +499,12 @@ mod tests {
     }
 
     #[test]
-    fn if_range_with_matching_date_applies_the_range() {
-        // mtime 100.0 s; the date is compared at second resolution, exactly.
-        let d = http_date(at(100, 0)).unwrap();
-        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, &d)];
-        assert_eq!(range_of(10, &h), part(0, 1));
-        let h = headers(&h);
-        assert_eq!(
-            parse_range(&h, 10, ETAG, at(100, 900_000_000)),
-            part(0, 1),
-            "the sub-second part is what Last-Modified cut off"
-        );
-        // A different date, earlier or later, means the client's copy is not this one.
-        for t in [99, 101, 4_000_000_000] {
+    fn if_range_with_a_date_never_applies_the_range() {
+        // A date is a second wide: a file rewritten to the same length within the same
+        // second as the client's copy would be spliced onto the old bytes. RFC 9110
+        // 13.1.5 wants a strong comparison, which a date cannot give, so a date
+        // validator always gets the whole file, matching or not.
+        for t in [99, 100, 101, 4_000_000_000] {
             let d = http_date(at(t, 0)).unwrap();
             let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, &d)];
             assert_eq!(range_of(10, &h), RangeOutcome::Ignore, "{t}");
@@ -556,7 +540,7 @@ mod tests {
                         if let RangeOutcome::Partial {
                             start,
                             end_inclusive,
-                        } = parse_range(&h, len, ETAG, at(100, 0))
+                        } = parse_range(&h, len, ETAG)
                         {
                             assert!(start <= end_inclusive && end_inclusive < len, "{len} {v}");
                         }

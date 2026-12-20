@@ -4,7 +4,6 @@
 use http::header::{IF_RANGE, RANGE};
 use http::{HeaderMap, HeaderValue};
 use libfuzzer_sys::fuzz_target;
-use std::time::{Duration, UNIX_EPOCH};
 
 // The handler crate keeps `http_cache` private on purpose: compile the one file here
 // instead of widening its public API for a fuzz target.
@@ -15,8 +14,9 @@ mod http_cache;
 const ETAG: &str = "W/\"5-1\"";
 
 fuzz_target!(|data: &[u8]| {
-    // Layout: 8 bytes of length, 1 selector byte, then `Range` bytes, a 0x00, and
-    // `If-Range` bytes. The selector also tries small lengths, where the edges are.
+    // Layout: 8 bytes of length, 1 selector byte (bit 0: small lengths, where the edges
+    // are; bit 1: send our own tag as `If-Range`), then `Range` bytes, a 0x00, and
+    // `If-Range` bytes.
     let Some((head, rest)) = data.split_at_checked(9) else {
         return;
     };
@@ -30,14 +30,16 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(v) = HeaderValue::from_bytes(range) {
         headers.insert(RANGE, v);
     }
-    if let Some(v) = if_range.and_then(|b| HeaderValue::from_bytes(b).ok()) {
+    // Selector bit 1 sends our own tag, so the matching branch runs, not just the refusals.
+    if head[8] & 2 != 0 {
+        headers.insert(IF_RANGE, HeaderValue::from_static(ETAG));
+    } else if let Some(v) = if_range.and_then(|b| HeaderValue::from_bytes(b).ok()) {
         headers.insert(IF_RANGE, v);
     }
-    let mtime = UNIX_EPOCH + Duration::from_secs(100);
     if let http_cache::RangeOutcome::Partial {
         start,
         end_inclusive,
-    } = http_cache::parse_range(&headers, len, ETAG, mtime)
+    } = http_cache::parse_range(&headers, len, ETAG)
     {
         assert!(start <= end_inclusive && end_inclusive < len);
     }

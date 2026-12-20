@@ -372,12 +372,7 @@ impl StaticFilesHandler {
                 let range = if not_modified {
                     RangeOutcome::Ignore
                 } else {
-                    http_cache::parse_range(
-                        request.headers(),
-                        body.len() as u64,
-                        &etag,
-                        last_modified,
-                    )
+                    http_cache::parse_range(request.headers(), body.len() as u64, &etag)
                 };
                 let len = body.len();
                 let (status_code, content_range, body) = match range {
@@ -412,11 +407,11 @@ impl StaticFilesHandler {
                 let mut r = http::Response::new(body);
                 *r.status_mut() = status_code;
                 let h = r.headers_mut();
-                // A 304 and a 416 describe no body, so they name no media type.
+                // A 304 and a 416 describe no body, so they name no media type and no ranges.
                 if matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
                 }
-                if status_code != StatusCode::NOT_MODIFIED {
+                if matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 }
                 // Digits and ASCII only; were it not, the header is left off.
@@ -1919,6 +1914,10 @@ mod tests {
             let r = h.run(&ranged(Method::GET, range, &[])).await;
             assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
             assert_eq!(header(&r, CONTENT_RANGE), "bytes */5", "{range}");
+            assert!(
+                r.headers().get(ACCEPT_RANGES).is_none(),
+                "{range}: the plan puts Accept-Ranges on 200 and 206 only"
+            );
             assert!(body(r).await.is_empty());
         }
     }
@@ -2013,7 +2012,9 @@ mod tests {
         let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
         for (v, status, want) in [
             (etag.as_str(), StatusCode::PARTIAL_CONTENT, &b"el"[..]),
-            (date.as_str(), StatusCode::PARTIAL_CONTENT, b"el"),
+            // A date is one second wide and cannot be compared strongly (RFC 9110
+            // 13.1.5): even the file's own Last-Modified gets the whole file.
+            (date.as_str(), StatusCode::OK, b"hello"),
             ("W/\"1-1\"", StatusCode::OK, b"hello"),
             ("Sun, 09 Sep 2001 01:46:41 GMT", StatusCode::OK, b"hello"),
             ("not a validator", StatusCode::OK, b"hello"),
