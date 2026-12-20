@@ -3,7 +3,7 @@
 //! checks a GET or HEAD answers with 304. Pure: no file is touched here.
 
 use http::HeaderMap;
-use http::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH};
+use http::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// What a request's conditional headers say to do.
@@ -68,6 +68,121 @@ pub(crate) fn evaluate(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> Co
     match (whole_seconds(mtime), whole_seconds(date)) {
         (Some(m), Some(d)) if m <= d => Conditional::NotModified,
         _ => Conditional::Proceed,
+    }
+}
+
+/// What a request's `Range` and `If-Range` headers say to do.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RangeOutcome {
+    /// Answer 200 with the whole body: no usable `Range`, or `If-Range` did not match.
+    Ignore,
+    /// Answer 206 with bytes `start..=end_inclusive` (`start <= end_inclusive < len`).
+    Partial { start: u64, end_inclusive: u64 },
+    /// Answer 416 with `Content-Range: bytes */len`.
+    Unsatisfiable,
+}
+
+/// `Range` and `If-Range` (RFC 9110 section 14 and 13.1.5) for a representation of `len`
+/// bytes whose validators are `etag` and `mtime`.
+///
+/// Only one range of the `bytes` unit is honoured. Everything else that is not a
+/// plain, well-formed single range gets the whole body ([`RangeOutcome::Ignore`]), which
+/// RFC 9110 allows and which can never serve the wrong bytes: no `Range` header, more
+/// than one `Range` header, another unit, several ranges, a spec that does not parse,
+/// a number that does not fit a `u64`, a first position after the last, or an
+/// `If-Range` that is repeated or does not match. An empty file, a start at or past the
+/// end, and a zero-length suffix are [`RangeOutcome::Unsatisfiable`]. An end past the
+/// end is cut to the last byte, and a suffix longer than the file is the whole file.
+///
+/// `If-Range` matches only an entity tag equal to `etag` character for character (the
+/// weak tag we send, as we sent it) or an HTTP date equal to `mtime` cut to whole
+/// seconds. It is checked before satisfiability, so a stale client is never sent a 416.
+pub(crate) fn parse_range(
+    headers: &HeaderMap,
+    len: u64,
+    etag: &str,
+    mtime: SystemTime,
+) -> RangeOutcome {
+    let mut ranges = headers.get_all(RANGE).iter();
+    let (Some(value), None) = (ranges.next(), ranges.next()) else {
+        return RangeOutcome::Ignore;
+    };
+    let Some(spec) = value.to_str().ok().and_then(parse_spec) else {
+        return RangeOutcome::Ignore;
+    };
+    if headers.contains_key(IF_RANGE) && !if_range_matches(headers, etag, mtime) {
+        return RangeOutcome::Ignore;
+    }
+    match spec {
+        Spec::Suffix(0) => RangeOutcome::Unsatisfiable,
+        _ if len == 0 => RangeOutcome::Unsatisfiable,
+        Spec::Suffix(n) => RangeOutcome::Partial {
+            start: len.saturating_sub(n),
+            end_inclusive: len - 1,
+        },
+        Spec::From { start, .. } if start >= len => RangeOutcome::Unsatisfiable,
+        Spec::From { start, end } => RangeOutcome::Partial {
+            start,
+            end_inclusive: end.map_or(len - 1, |e| e.min(len - 1)),
+        },
+    }
+}
+
+/// One syntactically valid byte-range-spec.
+enum Spec {
+    /// `-N`: the last N bytes.
+    Suffix(u64),
+    /// `S-` or `S-E`, with `S <= E` already checked.
+    From { start: u64, end: Option<u64> },
+}
+
+/// The one range of a `bytes=` header value, or `None` for anything else.
+fn parse_spec(value: &str) -> Option<Spec> {
+    let value = value.trim_matches([' ', '\t']);
+    let (unit, rest) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (first, last) = rest.split_once('-')?;
+    match (number(first), number(last)) {
+        (Some(None), Some(Some(n))) => Some(Spec::Suffix(n)),
+        (Some(Some(start)), Some(None)) => Some(Spec::From { start, end: None }),
+        (Some(Some(start)), Some(Some(end))) if start <= end => Some(Spec::From {
+            start,
+            end: Some(end),
+        }),
+        _ => None,
+    }
+}
+
+/// `Some(None)` for an empty position, `Some(Some(n))` for ASCII digits that fit a
+/// `u64`, and `None` for anything else (a sign, a space, a letter, an overflow).
+fn number(s: &str) -> Option<Option<u64>> {
+    if s.is_empty() {
+        return Some(None);
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().map(Some)
+}
+
+/// Whether the single `If-Range` header names this exact representation.
+fn if_range_matches(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> bool {
+    let mut it = headers.get_all(IF_RANGE).iter();
+    let (Some(v), None) = (it.next(), it.next()) else {
+        return false;
+    };
+    let Ok(v) = v.to_str() else {
+        return false;
+    };
+    let v = v.trim_matches([' ', '\t']);
+    if v.starts_with('"') || v.starts_with("W/") {
+        return v == etag;
+    }
+    match (httpdate::parse_http_date(v).ok(), whole_seconds(mtime)) {
+        (Some(date), Some(m)) => whole_seconds(date) == Some(m),
+        _ => false,
     }
 }
 
@@ -215,5 +330,239 @@ mod tests {
             Conditional::NotModified
         );
         assert_eq!(evaluate(&h, ETAG, at(101, 0)), Conditional::Proceed);
+    }
+
+    fn range_of(len: u64, pairs: &[(&http::HeaderName, &str)]) -> RangeOutcome {
+        parse_range(&headers(pairs), len, ETAG, at(100, 0))
+    }
+
+    fn part(start: u64, end_inclusive: u64) -> RangeOutcome {
+        RangeOutcome::Partial {
+            start,
+            end_inclusive,
+        }
+    }
+
+    #[test]
+    fn a_single_range_is_a_slice() {
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=2-5")]), part(2, 5));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=0-0")]), part(0, 0));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=9-9")]), part(9, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=4-")]), part(4, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=-3")]), part(7, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "  bytes=2-5 ")]), part(2, 5));
+        assert_eq!(range_of(10, &[]), RangeOutcome::Ignore);
+    }
+
+    #[test]
+    fn two_ranges_are_ignored() {
+        for v in [
+            "bytes=0-1,3-4",
+            "bytes=0-1, 3-4",
+            "bytes=0-1,",
+            "bytes=,0-1",
+        ] {
+            assert_eq!(range_of(10, &[(&RANGE, v)]), RangeOutcome::Ignore, "{v}");
+        }
+    }
+
+    #[test]
+    fn suffix_zero_is_unsatisfiable() {
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=-0")]),
+            RangeOutcome::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn start_after_end_is_ignored() {
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=9-2")]), RangeOutcome::Ignore);
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=50-2")]),
+            RangeOutcome::Ignore
+        );
+    }
+
+    #[test]
+    fn huge_numbers_are_ignored() {
+        for v in [
+            "bytes=0-99999999999999999999",
+            "bytes=99999999999999999999-",
+            "bytes=-99999999999999999999",
+            "bytes=18446744073709551616-18446744073709551617",
+        ] {
+            assert_eq!(range_of(10, &[(&RANGE, v)]), RangeOutcome::Ignore, "{v}");
+        }
+        // The largest u64 is a number, not garbage: past the end, so 416.
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=18446744073709551615-")]),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=0-18446744073709551615")]),
+            part(0, 9)
+        );
+    }
+
+    #[test]
+    fn unit_name_is_case_insensitive() {
+        for v in ["Bytes=0-1", "BYTES=0-1", "bYtEs=0-1"] {
+            assert_eq!(range_of(10, &[(&RANGE, v)]), part(0, 1), "{v}");
+        }
+    }
+
+    #[test]
+    fn two_range_headers_are_ignored() {
+        let h = [(&RANGE, "bytes=0-1"), (&RANGE, "bytes=3-4")];
+        assert_eq!(range_of(10, &h), RangeOutcome::Ignore);
+    }
+
+    #[test]
+    fn other_unit_is_ignored() {
+        for v in ["items=0-1", "byte=0-1", "bytes 0-1", "=0-1", "0-1"] {
+            assert_eq!(range_of(10, &[(&RANGE, v)]), RangeOutcome::Ignore, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_spec_is_ignored() {
+        for v in [
+            "",
+            "bytes",
+            "bytes=",
+            "bytes=-",
+            "bytes=a-b",
+            "bytes=1-2-3",
+            "bytes=+1-2",
+            "bytes=0x1-2",
+            "bytes= 0-1",
+            "bytes=0 -1",
+            "bytes=1",
+            "bytes=--1",
+        ] {
+            assert_eq!(range_of(10, &[(&RANGE, v)]), RangeOutcome::Ignore, "{v:?}");
+        }
+        let h = HeaderMap::from_iter([(RANGE, HeaderValue::from_bytes(b"bytes=0-\xe9").unwrap())]);
+        assert_eq!(parse_range(&h, 10, ETAG, at(100, 0)), RangeOutcome::Ignore);
+    }
+
+    #[test]
+    fn range_on_empty_file_is_unsatisfiable() {
+        for v in ["bytes=0-0", "bytes=0-", "bytes=-1", "bytes=5-9"] {
+            assert_eq!(
+                range_of(0, &[(&RANGE, v)]),
+                RangeOutcome::Unsatisfiable,
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn suffix_longer_than_file_is_the_whole_file() {
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=-100")]), part(0, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=-10")]), part(0, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=-9")]), part(1, 9));
+    }
+
+    #[test]
+    fn end_past_length_is_clamped() {
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=5-100")]), part(5, 9));
+        assert_eq!(range_of(10, &[(&RANGE, "bytes=0-")]), part(0, 9));
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=10-")]),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            range_of(10, &[(&RANGE, "bytes=10-20")]),
+            RangeOutcome::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn if_range_with_a_different_etag_ignores_the_range() {
+        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, "W/\"5-2\"")];
+        assert_eq!(range_of(10, &h), RangeOutcome::Ignore);
+        // An unsatisfiable range is not reported while If-Range says the copy is stale.
+        let h = [(&RANGE, "bytes=50-"), (&IF_RANGE, "W/\"5-2\"")];
+        assert_eq!(range_of(10, &h), RangeOutcome::Ignore);
+        // Strong comparison: our tag is weak, so the same opaque tag sent as strong
+        // never matches, and neither does a prefix or a different case.
+        for v in [
+            "\"5-1\"",
+            "W/\"5-1",
+            "w/\"5-1\"",
+            "W/\"5-1\", W/\"5-1\"",
+            "",
+        ] {
+            let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, v)];
+            assert_eq!(range_of(10, &h), RangeOutcome::Ignore, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn if_range_with_a_matching_etag_applies_the_range() {
+        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, "W/\"5-1\"")];
+        assert_eq!(range_of(10, &h), part(0, 1));
+        let h = [(&RANGE, "bytes=50-"), (&IF_RANGE, "W/\"5-1\"")];
+        assert_eq!(range_of(10, &h), RangeOutcome::Unsatisfiable);
+    }
+
+    #[test]
+    fn if_range_with_matching_date_applies_the_range() {
+        // mtime 100.0 s; the date is compared at second resolution, exactly.
+        let d = http_date(at(100, 0)).unwrap();
+        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, &d)];
+        assert_eq!(range_of(10, &h), part(0, 1));
+        let h = headers(&h);
+        assert_eq!(
+            parse_range(&h, 10, ETAG, at(100, 900_000_000)),
+            part(0, 1),
+            "the sub-second part is what Last-Modified cut off"
+        );
+        // A different date, earlier or later, means the client's copy is not this one.
+        for t in [99, 101, 4_000_000_000] {
+            let d = http_date(at(t, 0)).unwrap();
+            let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, &d)];
+            assert_eq!(range_of(10, &h), RangeOutcome::Ignore, "{t}");
+        }
+    }
+
+    #[test]
+    fn if_range_that_is_garbage_or_repeated_ignores_the_range() {
+        for v in ["yesterday", "0", "Sun, 32 Nov 1994 08:49:37 GMT", "*"] {
+            let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, v)];
+            assert_eq!(range_of(10, &h), RangeOutcome::Ignore, "{v:?}");
+        }
+        let d = http_date(at(100, 0)).unwrap();
+        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, &d), (&IF_RANGE, &d)];
+        assert_eq!(range_of(10, &h), RangeOutcome::Ignore);
+        // If-Range without Range changes nothing.
+        assert_eq!(range_of(10, &[(&IF_RANGE, &d)]), RangeOutcome::Ignore);
+    }
+
+    // Property: for every length and every shape, a Partial is inside the file.
+    #[test]
+    fn a_partial_always_lies_inside_the_file() {
+        let numbers = ["0", "1", "2", "9", "10", "11", "18446744073709551615"];
+        for len in [0u64, 1, 2, 9, 10, 11] {
+            for a in numbers {
+                for b in numbers {
+                    for v in [
+                        format!("bytes={a}-{b}"),
+                        format!("bytes={a}-"),
+                        format!("bytes=-{b}"),
+                    ] {
+                        let h = headers(&[(&RANGE, &v)]);
+                        if let RangeOutcome::Partial {
+                            start,
+                            end_inclusive,
+                        } = parse_range(&h, len, ETAG, at(100, 0))
+                        {
+                            assert!(start <= end_inclusive && end_inclusive < len, "{len} {v}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

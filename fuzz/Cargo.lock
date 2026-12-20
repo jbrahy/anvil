@@ -12,9 +12,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "anvil-config"
-version = "0.2.0"
+name = "anvil-capacity"
+version = "0.10.0"
 dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
+name = "anvil-config"
+version = "0.10.0"
+dependencies = [
+ "rustix",
  "serde",
  "thiserror",
  "toml",
@@ -32,12 +41,13 @@ dependencies = [
  "bytes",
  "http",
  "httparse",
+ "httpdate",
  "libfuzzer-sys",
 ]
 
 [[package]]
 name = "anvil-h1"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "anvil-message",
  "bytes",
@@ -50,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-message"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "anvil-policy",
  "http",
@@ -58,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-policy"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "anvil-config",
  "anvil-stick",
@@ -66,6 +76,7 @@ dependencies = [
  "http",
  "ipnet",
  "maxminddb",
+ "memchr",
  "nix",
  "parking_lot",
  "regex",
@@ -76,15 +87,16 @@ dependencies = [
 
 [[package]]
 name = "anvil-stick"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "anvil-x402"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
+ "anvil-capacity",
  "base64",
  "bytes",
  "ed25519-dalek",
@@ -305,6 +317,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -422,6 +444,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -523,6 +551,12 @@ dependencies = [
  "arbitrary",
  "cc",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lock_api"
@@ -709,6 +743,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1030,7 +1077,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

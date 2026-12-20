@@ -17,6 +17,7 @@ anvil-message = { path = "../crates/anvil-message" }
 anvil-x402 = { path = "../crates/anvil-x402" }
 http = "1.5.0"
 httparse = "1.10.1"
+httpdate = "1.0.3"
 
 [workspace]
 
@@ -58,6 +59,13 @@ bench = false
 [[bin]]
 name = "x402_decode"
 path = "fuzz_targets/x402_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range_header"
+path = "fuzz_targets/range_header.rs"
 test = false
 doc = false
 bench = false

@@ -34,11 +34,13 @@
 //! second as the date it was last served is answered 304; that is inherent to the header,
 //! and `If-None-Match` (which also carries the length) is the exact check.
 
-use crate::http_cache::{self, Conditional};
+use crate::http_cache::{self, Conditional, RangeOutcome};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::{Precompressed, StaticFiles};
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION};
+use http::header::{
+    ACCEPT_RANGES, ALLOW, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION,
+};
 use http::{HeaderValue, Method, StatusCode};
 use rustix::fs::{Mode, OFlags};
 use std::collections::BTreeMap;
@@ -362,21 +364,64 @@ impl StaticFilesHandler {
                 etag,
                 last_modified,
             } => {
+                // Order is RFC 9110 13.2.2: the conditional first, then `Range`. The slice
+                // is cut from the bytes of the open handle, never from a second look at
+                // the path, so `Content-Range` always describes the body it came with.
                 let not_modified = http_cache::evaluate(request.headers(), &etag, last_modified)
                     == Conditional::NotModified;
-                let body = if not_modified || *request.method() == Method::HEAD {
+                let range = if not_modified {
+                    RangeOutcome::Ignore
+                } else {
+                    http_cache::parse_range(
+                        request.headers(),
+                        body.len() as u64,
+                        &etag,
+                        last_modified,
+                    )
+                };
+                let len = body.len();
+                let (status_code, content_range, body) = match range {
+                    RangeOutcome::Partial {
+                        start,
+                        end_inclusive,
+                    } => {
+                        // `parse_range` keeps `start <= end_inclusive < len`; both fit usize
+                        // because `body` is in memory.
+                        let (s, e) = (start as usize, end_inclusive as usize);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            Some(format!("bytes {start}-{end_inclusive}/{len}")),
+                            body.slice(s..=e),
+                        )
+                    }
+                    RangeOutcome::Unsatisfiable => (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        Some(format!("bytes */{len}")),
+                        Bytes::new(),
+                    ),
+                    RangeOutcome::Ignore if not_modified => {
+                        (StatusCode::NOT_MODIFIED, None, Bytes::new())
+                    }
+                    RangeOutcome::Ignore => (StatusCode::OK, None, body),
+                };
+                let body = if *request.method() == Method::HEAD {
                     Bytes::new()
                 } else {
                     body
                 };
                 let mut r = http::Response::new(body);
-                if not_modified {
-                    *r.status_mut() = StatusCode::NOT_MODIFIED;
-                }
+                *r.status_mut() = status_code;
                 let h = r.headers_mut();
-                // A 304 describes no body, so it names no media type.
-                if !not_modified {
+                // A 304 and a 416 describe no body, so they name no media type.
+                if matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                }
+                if status_code != StatusCode::NOT_MODIFIED {
+                    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                }
+                // Digits and ASCII only; were it not, the header is left off.
+                if let Some(v) = content_range.and_then(|c| HeaderValue::from_str(&c).ok()) {
+                    h.insert(CONTENT_RANGE, v);
                 }
                 // Both values are ASCII by construction; were one not, the header is left
                 // off rather than a panic.
@@ -693,7 +738,10 @@ mod tests {
     use crate::http_cache;
     use anvil_config::schema::StaticFiles;
     use http::HeaderMap;
-    use http::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+    use http::header::{
+        ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+        LAST_MODIFIED, RANGE,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     use tempfile::TempDir;
@@ -1830,5 +1878,223 @@ mod tests {
         // The replacement is what the next request sees.
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         assert_eq!(body(r).await, b"a different, longer replacement");
+    }
+
+    fn ranged(method: Method, range: &str, more: &[(http::HeaderName, &str)]) -> HandlerRequest {
+        let mut hs = vec![(RANGE, range)];
+        hs.extend_from_slice(more);
+        conditional(method, "/a.txt", &hs)
+    }
+
+    // Regression caught: the handler ignores `Range` and sends all of the file, so a
+    // resuming download or a media seek re-fetches everything.
+    #[tokio::test]
+    async fn partial_answer_is_206_with_content_range_and_the_slice() {
+        let (_dir, h) = validated();
+        let full = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&full, ETAG), header(&full, LAST_MODIFIED));
+        for (range, want, cr) in [
+            ("bytes=1-3", &b"ell"[..], "bytes 1-3/5"),
+            ("bytes=3-", b"lo", "bytes 3-4/5"),
+            ("bytes=-2", b"lo", "bytes 3-4/5"),
+            ("bytes=0-0", b"h", "bytes 0-0/5"),
+            ("bytes=2-99", b"llo", "bytes 2-4/5"),
+            ("bytes=-99", b"hello", "bytes 0-4/5"),
+        ] {
+            let r = h.run(&ranged(Method::GET, range, &[])).await;
+            assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(header(&r, CONTENT_RANGE), cr, "{range}");
+            assert_eq!(header(&r, ETAG), etag);
+            assert_eq!(header(&r, LAST_MODIFIED), date);
+            assert_eq!(header(&r, CONTENT_TYPE), "text/plain; charset=utf-8");
+            assert_eq!(header(&r, ACCEPT_RANGES), "bytes");
+            assert_eq!(body(r).await, want, "{range}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsatisfiable_is_416_with_content_range_star_over_len() {
+        let (_dir, h) = validated();
+        for range in ["bytes=5-", "bytes=9-12", "bytes=-0"] {
+            let r = h.run(&ranged(Method::GET, range, &[])).await;
+            assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+            assert_eq!(header(&r, CONTENT_RANGE), "bytes */5", "{range}");
+            assert!(body(r).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_answers_416_to_any_range_and_200_to_none() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        let r = h.run(&ranged(Method::GET, "bytes=0-", &[])).await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes */0");
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn head_with_range_has_headers_and_no_body() {
+        let (_dir, h) = validated();
+        let r = h.run(&ranged(Method::HEAD, "bytes=1-3", &[])).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes 1-3/5");
+        assert!(body(r).await.is_empty());
+        let r = h.run(&ranged(Method::HEAD, "bytes=7-", &[])).await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes */5");
+    }
+
+    #[tokio::test]
+    async fn accept_ranges_bytes_is_sent_on_200() {
+        let (_dir, h) = validated();
+        for method in [Method::GET, Method::HEAD] {
+            let r = h.run(&request(method, "/a.txt")).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(header(&r, ACCEPT_RANGES), "bytes");
+            assert!(r.headers().get(CONTENT_RANGE).is_none());
+        }
+    }
+
+    // Regression caught: the cap check moves after the range logic, so a too-big file
+    // answers 206 or 416 where GET answers 500: a half-state where a big file works for
+    // some request shapes only.
+    #[tokio::test]
+    async fn range_on_a_file_over_the_cap_is_still_a_server_error() {
+        let dir = tempdir();
+        let f = std::fs::File::create(dir.path().join("a.txt")).unwrap();
+        f.set_len(MAX_FILE_LEN + 1).unwrap();
+        let h = StaticFilesHandler::new(config(dir.path(), None));
+        for method in [Method::GET, Method::HEAD] {
+            for range in ["bytes=0-9", "bytes=-5", "bytes=0-", "bytes=99999999-"] {
+                let r = h.run(&ranged(method.clone(), range, &[])).await;
+                assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR, "{range}");
+                assert!(body(r).await.is_empty());
+            }
+        }
+    }
+
+    // Regression caught: a range the server cannot honor (two ranges, a bad unit, a
+    // malformed spec) answered with an error or a multipart body instead of the plain 200.
+    #[tokio::test]
+    async fn a_range_it_will_not_honor_is_a_plain_200() {
+        let (_dir, h) = validated();
+        for range in [
+            "bytes=0-1,3-4",
+            "items=0-1",
+            "bytes=4-1",
+            "bytes=",
+            "bytes=a-b",
+        ] {
+            let r = h.run(&ranged(Method::GET, range, &[])).await;
+            assert_eq!(r.status(), StatusCode::OK, "{range}");
+            assert!(r.headers().get(CONTENT_RANGE).is_none());
+            assert_eq!(body(r).await, b"hello", "{range}");
+        }
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.txt",
+                &[(RANGE, "bytes=0-1"), (RANGE, "bytes=2-3")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body(r).await, b"hello");
+    }
+
+    // Regression caught: a stale `If-Range` validator still gets a slice, which a client
+    // then splices onto bytes of the older file.
+    #[tokio::test]
+    async fn if_range_decides_between_206_and_the_whole_file() {
+        let (_dir, h) = validated();
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
+        for (v, status, want) in [
+            (etag.as_str(), StatusCode::PARTIAL_CONTENT, &b"el"[..]),
+            (date.as_str(), StatusCode::PARTIAL_CONTENT, b"el"),
+            ("W/\"1-1\"", StatusCode::OK, b"hello"),
+            ("Sun, 09 Sep 2001 01:46:41 GMT", StatusCode::OK, b"hello"),
+            ("not a validator", StatusCode::OK, b"hello"),
+        ] {
+            let r = h
+                .run(&ranged(Method::GET, "bytes=1-2", &[(IF_RANGE, v)]))
+                .await;
+            assert_eq!(r.status(), status, "{v}");
+            assert_eq!(body(r).await, want, "{v}");
+        }
+    }
+
+    // Regression caught: the range is evaluated before the conditional, so a client with
+    // the current copy is sent bytes instead of 304 (RFC 9110 13.2.2: Range comes last).
+    #[tokio::test]
+    async fn a_current_copy_answers_304_even_with_a_range_and_a_stale_one_a_slice() {
+        let (_dir, h) = validated();
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
+        for method in [Method::GET, Method::HEAD] {
+            let r = h
+                .run(&ranged(
+                    method.clone(),
+                    "bytes=1-2",
+                    &[(IF_NONE_MATCH, &etag)],
+                ))
+                .await;
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED, "{method}");
+            assert!(r.headers().get(CONTENT_RANGE).is_none());
+            assert_eq!(header(&r, ETAG), etag);
+            assert!(body(r).await.is_empty());
+            let r = h
+                .run(&ranged(method, "bytes=1-2", &[(IF_MODIFIED_SINCE, &date)]))
+                .await;
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+        }
+        // A conditional that does not match leaves the range to apply.
+        let r = h
+            .run(&ranged(
+                Method::GET,
+                "bytes=1-2",
+                &[(IF_NONE_MATCH, "W/\"1-1\"")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body(r).await, b"el");
+        // A range that cannot be satisfied does not hide a 304 either.
+        let r = h
+            .run(&ranged(Method::GET, "bytes=50-", &[(IF_NONE_MATCH, &etag)]))
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn a_range_on_a_post_is_still_405() {
+        let (_dir, h) = validated();
+        let r = h.run(&ranged(Method::POST, "bytes=0-1", &[])).await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    // Regression caught: the slice and `Content-Range` computed from a second look at the
+    // path, so a file replaced between open and read is sliced by the new file's length.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_range_on_a_file_replaced_after_open_describes_the_open_handle() {
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"old bytes").unwrap();
+        set_mtime(&path, 1_000_000_000);
+        let mut h = StaticFilesHandler::new(config(dir.path(), None));
+        h.after_open = Some({
+            let (dir, path) = (dir.path().to_owned(), path.clone());
+            Arc::new(move || {
+                let new = dir.join("new.tmp");
+                std::fs::write(&new, b"a different, longer replacement").unwrap();
+                set_mtime(&new, 1_500_000_000);
+                std::fs::rename(&new, &path).unwrap();
+            })
+        });
+        let r = h.run(&ranged(Method::GET, "bytes=-5", &[])).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes 4-8/9");
+        assert_eq!(body(r).await, b"bytes");
     }
 }
