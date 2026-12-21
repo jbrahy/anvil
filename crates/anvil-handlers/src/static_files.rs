@@ -2011,7 +2011,9 @@ mod tests {
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
         for (v, status, want) in [
-            (etag.as_str(), StatusCode::PARTIAL_CONTENT, &b"el"[..]),
+            // Strong comparison (RFC 9110 13.1.5): our tag is weak, so even it, returned
+            // verbatim, gets the whole file.
+            (etag.as_str(), StatusCode::OK, &b"hello"[..]),
             // A date is one second wide and cannot be compared strongly (RFC 9110
             // 13.1.5): even the file's own Last-Modified gets the whole file.
             (date.as_str(), StatusCode::OK, b"hello"),

@@ -94,9 +94,11 @@ pub(crate) enum RangeOutcome {
 /// end, and a zero-length suffix are [`RangeOutcome::Unsatisfiable`]. An end past the
 /// end is cut to the last byte, and a suffix longer than the file is the whole file.
 ///
-/// `If-Range` matches only an entity tag equal to `etag` character for character (the
-/// weak tag we send, as we sent it). A date never matches: it is one second wide, so a
-/// same-length rewrite inside that second would be spliced onto older bytes. It is checked before satisfiability, so a stale client is never sent a 416.
+/// `If-Range` matches only a strong entity tag equal to `etag` character for character
+/// (RFC 9110 13.1.5). Every tag `static_files` sends is weak, so today it never matches.
+/// A date never matches either: it is one second wide, so a same-length rewrite inside
+/// that second would be spliced onto older bytes. `If-Range` is checked before
+/// satisfiability, so a stale client is never sent a 416.
 pub(crate) fn parse_range(headers: &HeaderMap, len: u64, etag: &str) -> RangeOutcome {
     let mut ranges = headers.get_all(RANGE).iter();
     let (Some(value), None) = (ranges.next(), ranges.next()) else {
@@ -174,7 +176,10 @@ fn if_range_matches(headers: &HeaderMap, etag: &str) -> bool {
     // Only an entity tag can name this exact representation. A date is one second wide: a
     // file rewritten to the same length inside that second would be spliced onto the
     // client's older bytes, so a date validator always gets the whole file (RFC 9110 13.1.5).
-    v.trim_matches([' ', '\t']) == etag
+    // Strong comparison (RFC 9110 13.1.5): both tags strong and identical. A weak tag, ours
+    // included, never matches, because it does not promise the same bytes.
+    let v = v.trim_matches([' ', '\t']);
+    !etag.starts_with("W/") && !v.starts_with("W/") && v == etag
 }
 
 /// An entity tag without its weakness prefix, for weak comparison.
@@ -491,11 +496,30 @@ mod tests {
     }
 
     #[test]
-    fn if_range_with_a_matching_etag_applies_the_range() {
-        let h = [(&RANGE, "bytes=0-1"), (&IF_RANGE, "W/\"5-1\"")];
-        assert_eq!(range_of(10, &h), part(0, 1));
-        let h = [(&RANGE, "bytes=50-"), (&IF_RANGE, "W/\"5-1\"")];
-        assert_eq!(range_of(10, &h), RangeOutcome::Unsatisfiable);
+    fn if_range_compares_strongly_so_a_weak_tag_never_applies_the_range() {
+        // RFC 9110 13.1.5: both tags must be strong and identical. Every tag we send is
+        // weak (it encodes length and mtime, not content), so our own tag, returned
+        // verbatim, still gets the whole file.
+        for r in ["bytes=0-1", "bytes=50-"] {
+            let h = [(&RANGE, r), (&IF_RANGE, "W/\"5-1\"")];
+            assert_eq!(range_of(10, &h), RangeOutcome::Ignore, "{r}");
+        }
+    }
+
+    #[test]
+    fn if_range_with_an_identical_strong_tag_applies_the_range() {
+        // Not reachable from `static_files` today; the rule is the RFC's, and holds the
+        // day a strong tag is sent.
+        let strong = "\"5-1\"";
+        let h = headers(&[(&RANGE, "bytes=0-1"), (&IF_RANGE, strong)]);
+        assert_eq!(parse_range(&h, 10, strong), part(0, 1));
+        let h = headers(&[(&RANGE, "bytes=50-"), (&IF_RANGE, strong)]);
+        assert_eq!(parse_range(&h, 10, strong), RangeOutcome::Unsatisfiable);
+        // A weak tag never equals a strong one, whatever its opaque part.
+        let h = headers(&[(&RANGE, "bytes=0-1"), (&IF_RANGE, "W/\"5-1\"")]);
+        assert_eq!(parse_range(&h, 10, strong), RangeOutcome::Ignore);
+        let h = headers(&[(&RANGE, "bytes=0-1"), (&IF_RANGE, strong)]);
+        assert_eq!(parse_range(&h, 10, "\"5-2\""), RangeOutcome::Ignore);
     }
 
     #[test]

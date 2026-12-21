@@ -11,7 +11,7 @@ use libfuzzer_sys::fuzz_target;
 #[path = "../../crates/anvil-handlers/src/http_cache.rs"]
 mod http_cache;
 
-const ETAG: &str = "W/\"5-1\"";
+const ETAG: &str = "\"5-1\"";
 
 fuzz_target!(|data: &[u8]| {
     // Layout: 8 bytes of length, 1 selector byte (bit 0: small lengths, where the edges
@@ -30,7 +30,8 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(v) = HeaderValue::from_bytes(range) {
         headers.insert(RANGE, v);
     }
-    // Selector bit 1 sends our own tag, so the matching branch runs, not just the refusals.
+    // Selector bit 1 sends the tag itself, so the matching branch runs, not just the
+    // refusals. The tag is strong here: only a strong tag can match.
     if head[8] & 2 != 0 {
         headers.insert(IF_RANGE, HeaderValue::from_static(ETAG));
     } else if let Some(v) = if_range.and_then(|b| HeaderValue::from_bytes(b).ok()) {
