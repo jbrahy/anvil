@@ -83,7 +83,7 @@ pub(crate) enum RangeOutcome {
 }
 
 /// `Range` and `If-Range` (RFC 9110 section 14 and 13.1.5) for a representation of `len`
-/// bytes whose validators are `etag` and `mtime`.
+/// bytes whose validator is `etag`.
 ///
 /// Only one range of the `bytes` unit is honoured. Everything else that is not a
 /// plain, well-formed single range gets the whole body ([`RangeOutcome::Ignore`]), which
