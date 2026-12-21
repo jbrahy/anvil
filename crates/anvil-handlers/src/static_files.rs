@@ -22,8 +22,8 @@
 //!
 //! A path is refused, a 404 that never falls back, when any segment is [hidden or a
 //! backup](is_hidden) (a dotfile or dot directory such as `.env` or `.git/config`, except
-//! a segment that is exactly `.well-known`; an editor or backup copy, ending in `~`,
-//! `.swp`, `.bak` or `.orig`), or holds a [default-ignorable](is_default_ignorable) code
+//! a segment that is exactly `.well-known`; an editor or backup copy, ending in `~` or in one of
+//! [`BACKUP_SUFFIXES`]), or holds a [default-ignorable](is_default_ignorable) code
 //! point; and when opening it meets a link, a FIFO, a socket, a device, or a file where a
 //! directory was expected. The checks run on the decoded path, so `/%2eenv` is `/.env`
 //! here.
@@ -732,9 +732,13 @@ fn is_default_ignorable(c: char) -> bool {
     )
 }
 
+/// Suffixes of an editor, deploy or hand-made copy, never served (compared folded, see
+/// [`is_hidden`]). A segment ending in `~` is the same kind of name.
+const BACKUP_SUFFIXES: [&str; 7] = [".swp", ".swo", ".bak", ".orig", ".old", ".tmp", ".save"];
+
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
 /// (except exactly `.well-known`, RFC 8615), or an editor or backup copy (ending in `~`, or
-/// in `.swp`, `.bak` or `.orig` in any letter case or case folding, since a
+/// in one of [`BACKUP_SUFFIXES`] in any letter case or case folding, since a
 /// case-insensitive filesystem serves `a.BAK` and `a.\u{17f}wp` as `a.bak` and `a.swp`).
 fn is_hidden(segment: &str) -> bool {
     if segment.starts_with('.') {
@@ -747,9 +751,7 @@ fn is_hidden(segment: &str) -> bool {
     // long s (U+017F) and Kelvin sign (U+212A), the two non-ASCII letters that fold to
     // ASCII ones, so `a.\u{17f}wp` is `a.swp` here as it is on disk.
     let folded = segment.to_lowercase().replace('\u{17f}', "s");
-    [".swp", ".bak", ".orig"]
-        .iter()
-        .any(|s| folded.ends_with(s))
+    BACKUP_SUFFIXES.iter().any(|s| folded.ends_with(s))
 }
 
 /// Whether any segment of `path` (split on `/`) [is hidden](is_hidden).
@@ -2343,6 +2345,52 @@ mod tests {
         assert_eq!(get(&h, "/nope").await.0, StatusCode::NOT_FOUND);
         let h = lookup_handler(p, Some("fbdir"), &["index.html"], &["{path}.html"]);
         assert_eq!(get(&h, "/nope").await.0, StatusCode::NOT_FOUND);
+    }
+
+    // Regression caught: copies an editor, a deploy script or a person leaves behind
+    // (`.old`, `.tmp`, `.save`, `.swo`) were served, source and credentials included.
+    #[tokio::test]
+    async fn more_backup_suffixes_are_404_in_any_case_with_and_without_a_fallback() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("index.html"), b"shell").unwrap();
+        for name in [
+            "a.old",
+            "a.OLD",
+            "a.tmp",
+            "a.Tmp",
+            "a.save",
+            "a.SAVE",
+            "a.\u{17f}ave",
+            "a.swo",
+            "a.SWO",
+        ] {
+            std::fs::write(p.join(name), b"secret").unwrap();
+        }
+        for fallback in [None, Some("index.html")] {
+            let h = StaticFilesHandler::new(config(p, fallback));
+            for path in [
+                "/a.old",
+                "/a.OLD",
+                "/a.tmp",
+                "/a.Tmp",
+                "/a.save",
+                "/a.SAVE",
+                "/a.\u{17f}ave",
+                "/a.swo",
+                "/a.SWO",
+            ] {
+                let (status, b) = get(&h, path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path} {fallback:?}");
+                assert!(b.is_empty(), "{path} {fallback:?}");
+            }
+        }
+        // A name that merely contains one is still served.
+        std::fs::write(p.join("told.txt"), b"fine").unwrap();
+        std::fs::write(p.join("tmp.html"), b"fine").unwrap();
+        let h = StaticFilesHandler::new(config(p, None));
+        assert_eq!(get(&h, "/told.txt").await.0, StatusCode::OK);
+        assert_eq!(get(&h, "/tmp.html").await.0, StatusCode::OK);
     }
 
     #[tokio::test]

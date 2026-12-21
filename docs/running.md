@@ -3054,8 +3054,8 @@ then = [{ handler = "docs" }]
   file is opened the same way; a `fallback` that is missing, a directory or a link is a 404.
 - Hidden and backup files are never served: a request path with a segment that starts
   with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
-  `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
-  case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
+  `.well-known`, or a segment that ends in `~`, `.swp`, `.swo`, `.bak`, `.orig`, `.old`, `.tmp` or `.save`
+  (in any letter case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
   so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
   way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
   long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
