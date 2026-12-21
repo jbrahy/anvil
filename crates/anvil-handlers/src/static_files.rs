@@ -12,9 +12,11 @@
 //!
 //! A path without a trailing `/` that names a directory redirects to add one (matching
 //! every web server's own default), percent-encoded, with the query string kept; a path
-//! with a trailing `/` that names a directory serves that directory's own `index.html`,
-//! and one that names a regular file is a 404 that never falls back. A path that names nothing falls back to the
-//! configured `fallback` name (opened the same way, without a second fallback or
+//! with a trailing `/` that names a directory serves the first of that directory's
+//! [`index`](StaticFilesConfig) names (default `index.html`) that is a regular file, and one
+//! that names a regular file is a 404 that never falls back. With `try_files` set the lookup is
+//! [`try_files`] instead: no redirect, no `index`, each template tried in order. A path that
+//! names nothing falls back to the configured `fallback` name (opened the same way, without a second fallback or
 //! redirect) when one is set. Only a regular file is served, and only up to
 //! [`MAX_FILE_LEN`] bytes, counted as they are read.
 //!
@@ -61,12 +63,13 @@ pub struct StaticFilesConfig {
     /// The root directory, opened once at build time; every request is opened beneath it.
     root_fd: Arc<OwnedFd>,
     fallback: Option<String>,
+    /// Names tried, in order, for a directory named with a trailing `/`.
+    index: Arc<[String]>,
+    /// Templates tried in order for a request path; empty keeps the directory redirect
+    /// and `index`.
+    try_files: Arc<[String]>,
     // The fields below are validated and stored by Task 1; serving uses them from the
     // later tasks named in each reason.
-    #[expect(dead_code, reason = "used by the index task")]
-    index: Vec<String>,
-    #[expect(dead_code, reason = "used by the try_files task")]
-    try_files: Vec<String>,
     #[expect(dead_code, reason = "used by the precompressed task")]
     precompressed: Vec<Precompressed>,
     /// Status to the page's bytes, opened and checked at build.
@@ -244,8 +247,8 @@ impl StaticFilesConfig {
         Ok(StaticFilesConfig {
             root_fd: Arc::new(root_fd),
             fallback: s.fallback.clone(),
-            index: s.index.clone(),
-            try_files: s.try_files.clone(),
+            index: s.index.clone().into(),
+            try_files: s.try_files.clone().into(),
             precompressed: s.precompressed.clone(),
             error_pages,
             deny: s.deny.clone(),
@@ -454,6 +457,8 @@ impl StaticFilesHandler {
     async fn resolve(&self, request: &HandlerRequest) -> Resolved {
         let root = Arc::clone(&self.config.root_fd);
         let fallback = self.config.fallback.clone();
+        let index = Arc::clone(&self.config.index);
+        let try_files = Arc::clone(&self.config.try_files);
         let path = request.path().to_owned();
         let slot = request.slot();
         #[cfg(test)]
@@ -468,21 +473,40 @@ impl StaticFilesHandler {
             }
             #[cfg(test)]
             AFTER_OPEN.with(|a| *a.borrow_mut() = after_open);
-            resolve_beneath(&root, fallback.as_deref(), &path)
+            let lookup = Lookup {
+                fallback: fallback.as_deref(),
+                index: &index,
+                try_files: &try_files,
+            };
+            resolve_beneath(&root, &lookup, &path)
         })
         .await
         .unwrap_or(Resolved::Failed)
     }
 }
 
+/// How a request path is turned into a file: the `fallback`, the `index` names and the
+/// `try_files` templates of one `static_files` handler.
+struct Lookup<'a> {
+    fallback: Option<&'a str>,
+    index: &'a [String],
+    try_files: &'a [String],
+}
+
 /// `path` (decoded, no `.`/`..` segment, always starting with `/`) opened beneath `root`;
-/// a miss falls back to `fallback`, when set, opened the same way and only once (a
+/// a miss falls back to `lookup.fallback`, when set, opened the same way and only once (a
 /// fallback that is a directory or missing is a plain 404, never a second fallback or
 /// redirect). A path that is [refused](Opened::Refused), or that names a regular file with
 /// a trailing `/`, is a 404 and never falls back.
-fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolved {
+///
+/// With `try_files` set the lookup is [`try_files`] alone: no directory redirect, no
+/// `index`, and a trailing `/` is trimmed rather than refused.
+fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
     if has_hidden_segment(path) || path.chars().any(is_default_ignorable) {
         return Resolved::NotFound;
+    }
+    if !lookup.try_files.is_empty() {
+        return try_files(root, lookup, path);
     }
     let rel = path.trim_start_matches('/');
     match open_beneath(root, rel) {
@@ -491,13 +515,54 @@ fn resolve_beneath(root: &OwnedFd, fallback: Option<&str>, path: &str) -> Resolv
         Opened::File(..) if path.ends_with('/') => Resolved::NotFound,
         Opened::File(file, meta) => serve(file, meta, rel),
         Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect,
-        Opened::Dir(dir) => match open_beneath(&dir, "index.html") {
-            Opened::File(file, meta) => serve(file, meta, "index.html"),
-            Opened::Refused => Resolved::NotFound,
-            Opened::Dir(_) | Opened::Missing => fall_back(root, fallback),
-        },
-        Opened::Missing => fall_back(root, fallback),
+        Opened::Dir(dir) => {
+            index_of(&dir, lookup.index).unwrap_or_else(|| fall_back(root, lookup.fallback))
+        }
+        Opened::Missing => fall_back(root, lookup.fallback),
     }
+}
+
+/// The first of `index` that opens in `dir` as a regular file. A name that is a directory
+/// or missing passes to the next; one that is refused (a link, a FIFO) is a 404 at once,
+/// so a refused name never lets a later one answer in its place. `None` when no name
+/// served: the fallback may answer.
+fn index_of(dir: &OwnedFd, index: &[String]) -> Option<Resolved> {
+    for name in index {
+        match open_beneath(dir, name) {
+            Opened::File(file, meta) => return Some(serve(file, meta, name)),
+            Opened::Refused => return Some(Resolved::NotFound),
+            Opened::Dir(_) | Opened::Missing => {}
+        }
+    }
+    None
+}
+
+/// `try_files`: each template with `{path}` replaced by the typed path (its trailing `/`
+/// trimmed), in order; the first that opens as a regular file is served, with its media
+/// type taken from the name it expanded to. A candidate is checked for a hidden, backup
+/// or invisible-character name after expansion, so a template cannot reach a file the
+/// typed path could not. A candidate that fails the check is skipped, never opened (the
+/// root `/` expands `{path}.html` to `.html`), so the next entry or the fallback answers
+/// as for any miss; a typed path that is itself hidden never gets this far. A
+/// candidate that is a directory or missing passes to the next; one that is refused (a
+/// link, a FIFO, a file where a directory was expected) is a 404 at once. When none
+/// serves, the `fallback` answers, else a 404.
+fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
+    let typed = path.trim_end_matches('/');
+    for template in lookup.try_files {
+        // The schema guarantees every template starts with `{path}`.
+        let candidate = template.replacen("{path}", typed, 1);
+        if has_hidden_segment(&candidate) || candidate.chars().any(is_default_ignorable) {
+            continue;
+        }
+        let rel = candidate.trim_start_matches('/');
+        match open_beneath(root, rel) {
+            Opened::File(file, meta) => return serve(file, meta, rel),
+            Opened::Refused => return Resolved::NotFound,
+            Opened::Dir(_) | Opened::Missing => {}
+        }
+    }
+    fall_back(root, lookup.fallback)
 }
 
 /// The fallback file, when one is set and it opens beneath `root` as a regular file; a
@@ -2068,6 +2133,216 @@ mod tests {
             .run(&ranged(Method::GET, "bytes=50-", &[(IF_NONE_MATCH, &etag)]))
             .await;
         assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    /// A handler over `dir` with these `index` and `try_files` and the other keys at their
+    /// defaults.
+    fn lookup_handler(
+        dir: &Path,
+        fallback: Option<&str>,
+        index: &[&str],
+        try_files: &[&str],
+    ) -> StaticFilesHandler {
+        let mut s = schema(dir, fallback);
+        s.index = index.iter().map(|s| (*s).to_owned()).collect();
+        s.try_files = try_files.iter().map(|s| (*s).to_owned()).collect();
+        StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap())
+    }
+
+    async fn get(h: &StaticFilesHandler, path: &str) -> (StatusCode, Vec<u8>) {
+        let r = h.run(&request(Method::GET, path)).await;
+        (r.status(), body(r).await)
+    }
+
+    #[tokio::test]
+    async fn index_list_tries_entries_in_order_for_a_directory() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("both")).unwrap();
+        std::fs::create_dir_all(p.join("second")).unwrap();
+        std::fs::create_dir_all(p.join("dirfirst/index.htm")).unwrap();
+        std::fs::create_dir_all(p.join("none")).unwrap();
+        std::fs::write(p.join("both/index.htm"), b"htm").unwrap();
+        std::fs::write(p.join("both/index.html"), b"html").unwrap();
+        std::fs::write(p.join("second/index.html"), b"html").unwrap();
+        std::fs::write(p.join("dirfirst/index.html"), b"html").unwrap();
+        let h = lookup_handler(p, None, &["index.htm", "index.html"], &[]);
+        // The first entry that is a regular file wins; a later one is the next try.
+        assert_eq!(get(&h, "/both/").await, (StatusCode::OK, b"htm".to_vec()));
+        assert_eq!(
+            get(&h, "/second/").await,
+            (StatusCode::OK, b"html".to_vec())
+        );
+        // An entry that is a directory is passed over, not served and not an error.
+        assert_eq!(
+            get(&h, "/dirfirst/").await,
+            (StatusCode::OK, b"html".to_vec())
+        );
+        assert_eq!(get(&h, "/none/").await.0, StatusCode::NOT_FOUND);
+        // The default list is still `index.html` alone.
+        let h = lookup_handler(p, None, &["index.html"], &[]);
+        assert_eq!(get(&h, "/both/").await, (StatusCode::OK, b"html".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn an_index_entry_that_is_a_link_is_a_404_and_does_not_pass_to_the_next() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::write(p.join("d/real.html"), b"real").unwrap();
+        std::fs::write(p.join("d/index.html"), b"html").unwrap();
+        std::os::unix::fs::symlink("real.html", p.join("d/index.htm")).unwrap();
+        let h = lookup_handler(p, Some("index.html"), &["index.htm", "index.html"], &[]);
+        assert_eq!(get(&h, "/d/").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn try_files_tries_candidates_in_order_and_stops_at_the_first_regular_file() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("a"), b"plain").unwrap();
+        std::fs::write(p.join("a.html"), b"html").unwrap();
+        std::fs::write(p.join("b.html"), b"b-html").unwrap();
+        std::fs::create_dir(p.join("c")).unwrap();
+        std::fs::write(p.join("c/index.html"), b"c-index").unwrap();
+        let h = lookup_handler(p, None, &["index.html"], &["{path}", "{path}.html"]);
+        assert_eq!(get(&h, "/a").await, (StatusCode::OK, b"plain".to_vec()));
+        assert_eq!(get(&h, "/b").await, (StatusCode::OK, b"b-html".to_vec()));
+        let h = lookup_handler(p, None, &["index.html"], &["{path}.html", "{path}"]);
+        assert_eq!(get(&h, "/a").await, (StatusCode::OK, b"html".to_vec()));
+        // A directory is passed over to the next entry, which may name its index.
+        let h = lookup_handler(p, None, &["index.html"], &["{path}", "{path}/index.html"]);
+        assert_eq!(get(&h, "/c").await, (StatusCode::OK, b"c-index".to_vec()));
+        assert_eq!(get(&h, "/c/").await, (StatusCode::OK, b"c-index".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn try_files_path_html_serves_about_for_slash_about() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("about.html"), b"about").unwrap();
+        std::fs::write(p.join("index.html"), b"home").unwrap();
+        let h = lookup_handler(
+            p,
+            None,
+            &["index.html"],
+            &["{path}.html", "{path}/index.html"],
+        );
+        let r = h.run(&request(Method::GET, "/about")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        // The type comes from the file served, not from the typed path.
+        assert_eq!(
+            r.headers().get(CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(body(r).await, b"about");
+        // The trailing slash is trimmed before expansion.
+        assert_eq!(
+            get(&h, "/about/").await,
+            (StatusCode::OK, b"about".to_vec())
+        );
+        // The root expands to `/index.html` through the second entry.
+        assert_eq!(get(&h, "/").await, (StatusCode::OK, b"home".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn try_files_never_serves_a_directory_or_a_link() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("dir")).unwrap();
+        std::fs::write(p.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink("secret.txt", p.join("link")).unwrap();
+        std::os::unix::fs::symlink("secret.txt", p.join("l2.html")).unwrap();
+        std::fs::write(p.join("l2"), b"plain l2").unwrap();
+        let h = lookup_handler(p, None, &["index.html"], &["{path}", "{path}.html"]);
+        // A directory with nothing after it is a 404, not a listing and not a redirect.
+        assert_eq!(get(&h, "/dir").await.0, StatusCode::NOT_FOUND);
+        // A link is refused where it is met, and the next entry is not tried.
+        assert_eq!(get(&h, "/link").await.0, StatusCode::NOT_FOUND);
+        let h = lookup_handler(p, None, &["index.html"], &["{path}.html", "{path}"]);
+        assert_eq!(get(&h, "/l2").await.0, StatusCode::NOT_FOUND);
+        // A file where a directory was expected is refused too.
+        assert_eq!(get(&h, "/secret.txt/x").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn try_files_candidates_are_checked_for_hidden_names_after_expansion() {
+        let dir = tempdir();
+        let p = dir.path();
+        // Files a candidate would reach if only the typed path were checked.
+        std::fs::write(p.join(".env.html"), b"secret").unwrap();
+        std::fs::write(p.join(".html"), b"secret").unwrap();
+        std::fs::write(p.join("x.bak"), b"secret").unwrap();
+        std::fs::write(p.join("x.swp"), b"secret").unwrap();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::write(p.join("d/.hid"), b"secret").unwrap();
+        for (path, entry) in [
+            ("/.env", "{path}.html"),
+            // `/` trims to nothing, so `{path}.html` would be the file `.html`.
+            ("/", "{path}.html"),
+            ("/x", "{path}.bak"),
+            ("/x", "{path}.swp"),
+            ("/d", "{path}/.hid"),
+        ] {
+            let h = lookup_handler(dir.path(), None, &["index.html"], &[entry]);
+            let (status, b) = get(&h, path).await;
+            assert_eq!(
+                (status, b.as_slice()),
+                (StatusCode::NOT_FOUND, &b""[..]),
+                "{path} {entry}"
+            );
+        }
+        // A hidden candidate is skipped, never opened: the fallback answers, not `x.bak`.
+        std::fs::write(p.join("shell.html"), b"shell").unwrap();
+        let h = lookup_handler(p, Some("shell.html"), &["index.html"], &["{path}.bak"]);
+        assert_eq!(get(&h, "/x").await, (StatusCode::OK, b"shell".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn try_files_unset_keeps_the_directory_redirect() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("sub")).unwrap();
+        std::fs::write(p.join("sub/index.html"), b"nested").unwrap();
+        let h = lookup_handler(p, None, &["index.html"], &[]);
+        let r = h.run(&request(Method::GET, "/sub")).await;
+        assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r.headers().get(LOCATION).unwrap(), "/sub/");
+        // And a regular file named with a trailing slash is still a 404.
+        std::fs::write(p.join("f"), b"f").unwrap();
+        assert_eq!(get(&h, "/f/").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn try_files_set_disables_the_redirect() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("sub")).unwrap();
+        std::fs::write(p.join("sub/index.html"), b"nested").unwrap();
+        let h = lookup_handler(p, None, &["index.html"], &["{path}.html"]);
+        let r = h.run(&request(Method::GET, "/sub")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert!(r.headers().get(LOCATION).is_none());
+        // The operator opts into the index by naming it.
+        let h = lookup_handler(p, None, &["index.html"], &["{path}/index.html"]);
+        assert_eq!(get(&h, "/sub").await, (StatusCode::OK, b"nested".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn try_files_ends_in_fallback_then_404() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("app.html"), b"shell").unwrap();
+        std::fs::write(p.join("hit.html"), b"hit").unwrap();
+        std::fs::create_dir(p.join("fbdir")).unwrap();
+        let h = lookup_handler(p, Some("app.html"), &["index.html"], &["{path}.html"]);
+        assert_eq!(get(&h, "/hit").await, (StatusCode::OK, b"hit".to_vec()));
+        assert_eq!(get(&h, "/nope").await, (StatusCode::OK, b"shell".to_vec()));
+        // No fallback, or one that is not a regular file: a plain 404.
+        let h = lookup_handler(p, None, &["index.html"], &["{path}.html"]);
+        assert_eq!(get(&h, "/nope").await.0, StatusCode::NOT_FOUND);
+        let h = lookup_handler(p, Some("fbdir"), &["index.html"], &["{path}.html"]);
+        assert_eq!(get(&h, "/nope").await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
