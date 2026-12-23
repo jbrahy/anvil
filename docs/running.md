@@ -3282,8 +3282,11 @@ error_pages = { 404 = "errors/404.html", 500 = "errors/500.html" }
 - The page is read again on each request that sends it, so an edited page shows without a
   reload. If the page cannot be sent at that moment (removed, replaced by a link, grown
   past 1 MiB, unreadable, or changing under both of the two reads anvil gives it) the
-  answer is the bare status with an empty body. Nothing is
-  logged for that; a missing page shows only as the empty body.
+  answer is the bare status with an empty body. A warning
+  is logged when that starts, naming the handler, the status and the page
+  (`static_files error page cannot be sent ... handler="docs" status=404
+  page="errors/404.html"`), and not again for each answer without it: the next line for
+  that status comes only after the page has been sent again and then failed again.
 - The status is always the error's own, never 200, and one status never borrows another's
   page. The media type is taken from the page's name. A 405 keeps `Allow: GET, HEAD`.
 - The page is the body of an error, not a file being served: it carries no `ETag`,

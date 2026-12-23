@@ -68,7 +68,7 @@
 //! Error pages: a 404, 405 or 500 from this handler is sent with the file `error_pages`
 //! names for that status as its body ([`error_page`]), opened beneath the root when the
 //! error is answered. A page that cannot be sent then leaves the status with an empty
-//! body. No other status has a page, and a page is never revalidated, ranged or swapped
+//! body, and a warning in the log when that starts. No other status has a page, and a page is never revalidated, ranged or swapped
 //! for a sidecar. HEAD opens the page and checks its length, twice, but does not read it.
 //!
 //! HEAD: `Range` is ignored (it is defined for GET alone), the answer holds no body, and states the length of the body a GET of the same
@@ -90,6 +90,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The largest file served; matches the handler response cap (`MAX_RESPONSE_BODY`), so a
@@ -100,6 +101,8 @@ const MAX_FILE_LEN: u64 = crate::MAX_RESPONSE_BODY as u64;
 /// A validated `[handlers.static_files.<name>]`.
 #[derive(Debug, Clone)]
 pub struct StaticFilesConfig {
+    /// The `<name>` of `[handlers.static_files.<name>]`, for log lines.
+    name: String,
     /// The root directory, opened once at build time; every request is opened beneath it.
     root_fd: Arc<OwnedFd>,
     fallback: Option<String>,
@@ -309,6 +312,7 @@ impl StaticFilesConfig {
             }
         }
         Ok(StaticFilesConfig {
+            name: name.to_owned(),
             root_fd: Arc::new(root_fd),
             fallback: s.fallback.clone(),
             index: s.index.clone().into(),
@@ -329,6 +333,9 @@ fn same_directory(held: &OwnedFd, path: &Path) -> rustix::io::Result<bool> {
 
 pub struct StaticFilesHandler {
     config: StaticFilesConfig,
+    /// One flag for each status with an error page: set while that page last could not
+    /// be sent, so its failure is logged when it starts and not for every answer after.
+    page_failing: BTreeMap<u16, AtomicBool>,
     /// Test seam: run on the blocking pool before the path is opened, to hold the blocking
     /// work the way a hung filesystem would.
     #[cfg(test)]
@@ -354,8 +361,14 @@ thread_local! {
 
 impl StaticFilesHandler {
     pub fn new(config: StaticFilesConfig) -> Self {
+        let page_failing = config
+            .error_pages
+            .keys()
+            .map(|status| (*status, AtomicBool::new(false)))
+            .collect();
         StaticFilesHandler {
             config,
+            page_failing,
             #[cfg(test)]
             before_open: None,
             #[cfg(test)]
@@ -568,7 +581,7 @@ impl StaticFilesHandler {
     /// page for it and [`error_page`] can read it now, that page as the body with its own
     /// media type (for HEAD the media type and no body, the page opened but not read). The status is always `code`: a
     /// page that cannot be sent never changes it and never brings in another status's
-    /// page. Nothing of the request but its method is looked at, so the page is never
+    /// page; it is logged once, as a warning, each time it stops being sendable. Nothing of the request but its method is looked at, so the page is never
     /// answered 304 or 206, and it carries no validators.
     ///
     /// The read is on the blocking pool with the request's [slot](crate::Slot), as in
@@ -584,15 +597,34 @@ impl StaticFilesHandler {
         let read = *request.method() != Method::HEAD;
         #[cfg(test)]
         let after_page_open = self.after_page_open.clone();
-        let page = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            #[cfg(test)]
-            AFTER_OPEN.with(|a| *a.borrow_mut() = after_page_open);
-            error_page(&root, &rel, &deny, read)
+        let page = tokio::task::spawn_blocking({
+            let rel = rel.clone();
+            move || {
+                let _slot = slot;
+                #[cfg(test)]
+                AFTER_OPEN.with(|a| *a.borrow_mut() = after_page_open);
+                error_page(&root, &rel, &deny, read)
+            }
         })
         .await
         .ok()
         .flatten();
+        // Logged when a page stops being sendable, not for each answer without it: a
+        // scan of missing paths is one line, and a page that came back and broke again
+        // is another.
+        if let Some(failing) = self.page_failing.get(&code.as_u16()) {
+            let was_failing = failing.swap(page.is_none(), Ordering::Relaxed);
+            if page.is_none() && !was_failing {
+                tracing::warn!(
+                    handler = self.config.name,
+                    status = code.as_u16(),
+                    page = rel,
+                    "static_files error page cannot be sent (missing, not a regular file, \
+                     over 1 MiB, unreadable or changing); answering with an empty body \
+                     until it can"
+                );
+            }
+        }
         if let Some((content_type, body, len)) = page {
             r.headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -4462,6 +4494,112 @@ mod tests {
             ))
             .await;
         assert_original(r, "the original is not later than its own date").await;
+    }
+
+    thread_local! {
+        /// What `tracing` wrote on this thread since [`capture_logs`] was called on it.
+        static LOG_LINES: std::cell::RefCell<Option<Vec<u8>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Starts keeping what `tracing` writes on this thread; [`logged`] reads it.
+    ///
+    /// The subscriber is the process's one global default, set once, and writes to the
+    /// thread it is called on. A default scoped to one thread would not do: `tracing`
+    /// caches whether a call site is enabled when a thread first reaches it, and another
+    /// test's thread, with no subscriber, can be the first.
+    fn capture_logs() {
+        struct Sink;
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                LOG_LINES.with(|l| {
+                    if let Some(lines) = l.borrow_mut().as_mut() {
+                        lines.extend_from_slice(b);
+                    }
+                });
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(|| Sink)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+            tracing::callsite::rebuild_interest_cache();
+        });
+        LOG_LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The lines captured on this thread that hold `part`.
+    fn logged(part: &str) -> Vec<String> {
+        let text = LOG_LINES.with(|l| l.borrow().clone()).unwrap_or_default();
+        String::from_utf8(text)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(part))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // Regression caught (branch review I3): an error page that can no longer be sent
+    // leaves no trace, so the operator learns of it from a blank 404; or every such 404
+    // writes a line, and a scan of missing paths floods the log.
+    // Current-thread runtime: the line is written on this thread, where the capture is.
+    #[tokio::test]
+    async fn an_error_page_that_cannot_be_sent_is_logged_once_per_change_of_state() {
+        let dir = pages_root();
+        let p = dir.path();
+        let h = pages_handler(p, &ALL_PAGES, &[]);
+        capture_logs();
+        let lines = |part: &str| logged(part).len();
+        let page = p.join("errors/404.html");
+        for _ in 0..3 {
+            h.run(&request(Method::GET, "/missing")).await;
+        }
+        assert_eq!(lines("error page"), 0, "a page that is sent is not logged");
+        // The page goes: one line for a flood of 404s, GET and HEAD.
+        std::fs::remove_file(&page).unwrap();
+        for method in [Method::GET, Method::HEAD, Method::GET, Method::GET] {
+            let r = h.run(&request(method, "/missing")).await;
+            assert_bare(r, StatusCode::NOT_FOUND, "gone").await;
+        }
+        assert_eq!(lines("error page"), 1);
+        // It names the handler, the status and the configured path, and is a warning.
+        let line = logged("error page").remove(0);
+        for part in [
+            "WARN",
+            "handler=\"t\"",
+            "status=404",
+            "page=\"errors/404.html\"",
+        ] {
+            assert!(line.contains(part), "{part} not in {line}");
+        }
+        // Each status has its own state.
+        let r = h.run(&request(Method::POST, "/a.txt")).await;
+        assert_eq!(body(r).await, b"no such method");
+        assert_eq!(lines("error page"), 1);
+        std::fs::remove_file(p.join("errors/405.txt")).unwrap();
+        for _ in 0..2 {
+            h.run(&request(Method::POST, "/a.txt")).await;
+        }
+        assert_eq!(lines("status=405"), 1);
+        assert_eq!(lines("error page"), 2);
+        // Back, sent, and gone again: a change of state, so one more line.
+        std::fs::write(&page, b"<h1>gone</h1>").unwrap();
+        let r = h.run(&request(Method::GET, "/missing")).await;
+        assert_eq!(body(r).await, b"<h1>gone</h1>");
+        assert_eq!(lines("status=404"), 1);
+        std::fs::remove_file(&page).unwrap();
+        for _ in 0..3 {
+            h.run(&request(Method::GET, "/missing")).await;
+        }
+        assert_eq!(lines("status=404"), 2);
+        assert_eq!(lines("error page"), 3);
     }
 
     // ---- A file that changes while it is read ----
