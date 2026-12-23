@@ -741,12 +741,16 @@ impl ReloadHandle {
             .config
             .cert_store()
             .map(|(dir, default)| (dir, default.map(str::to_owned)));
-        // Last: the accept loop and the dial loops start here, and nothing after this
-        // fails, so links that started are never dropped by an error in this function.
+        // Last: the peers socket starts listening and the accept and dial loops start
+        // here, and nothing after `Mesh::start` fails, so links that started are never
+        // dropped by an error in this function.
         let (mesh, peers_addr) = match (peers, &loaded.config.peers) {
             (Some(opened), Some(p)) => {
                 let bind = |e: io::Error| format!("[peers] bind {}: {e}", p.bind);
-                let listener = tokio::net::TcpListener::from_std(opened.listener).map_err(bind)?;
+                // Listening starts here and not in `open`: see `listen_peers`.
+                let listener = crate::server::listen_peers(opened.socket)
+                    .and_then(tokio::net::TcpListener::from_std)
+                    .map_err(bind)?;
                 let addr = listener.local_addr().map_err(bind)?;
                 let config = anvil_peers::MeshConfig::new(
                     p.name.clone(),

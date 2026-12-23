@@ -782,10 +782,13 @@ pub struct Opened {
 }
 
 /// What `open` set up for `[peers]`, all of it before the process is confined (the
-/// sandbox grants neither the files nor the port): the peers listener, bound; the TLS
-/// configs built from `cert`, `key` and `ca`; and this process's incarnation.
+/// sandbox grants neither the files nor the port): the peers socket, bound and not yet
+/// listening; the TLS configs built from `cert`, `key` and `ca`; and this process's
+/// incarnation.
 pub(crate) struct PeersOpened {
-    pub(crate) listener: std::net::TcpListener,
+    /// Bound by `bind_peers`. `listen_peers` makes it a listener, just before the mesh
+    /// that accepts on it starts.
+    pub(crate) socket: std::os::fd::OwnedFd,
     pub(crate) tls: anvil_peers::PeerTls,
     /// Unix milliseconds at process start. Never taken again: a reload keeps it.
     pub(crate) incarnation: u64,
@@ -863,9 +866,10 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
     })
 }
 
-/// `[peers]`, when the config has one: the three files read (the key's bytes are zeroed
-/// once the TLS configs are built) and the listener bound. An error names the setting and
-/// the file, never a file's content.
+/// `[peers]`, when the config has one: the three files read and the peers address bound.
+/// The buffers the files were read into are zeroed when this returns; the parsed key that
+/// the TLS configs hold for the life of the process is not. An error names the setting
+/// and the file, never a file's content.
 fn open_peers(loaded: &LoadedConfig) -> io::Result<Option<PeersOpened>> {
     use anvil_peers::PeerTlsError as E;
     let Some(p) = &loaded.config.peers else {
@@ -902,7 +906,7 @@ fn open_peers(loaded: &LoadedConfig) -> io::Result<Option<PeersOpened>> {
         .parse()
         .map_err(|_| bind(io::Error::other("must be an IP address and port")))?;
     Ok(Some(PeersOpened {
-        listener: listen_peers(addr).map_err(bind)?,
+        socket: bind_peers(addr).map_err(bind)?,
         tls,
         incarnation: crate::runtime::unix_ms(),
     }))
@@ -1335,12 +1339,14 @@ fn listen_on(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
 /// it (each twice while it upgrades), and the mesh caps the handshakes it runs at once.
 const PEERS_BACKLOG: i32 = 64;
 
-/// Binds the peers listener: as `listen_on`, and with `SO_REUSEPORT`. The peers listener
-/// is never handed over in a binary upgrade (the old process keeps its links, and its
-/// origin, until it exits), so the new process binds the same address while the old one
-/// still listens on it, which takes this option on both sockets. The kernel lets only
-/// processes of the same user share the address.
-fn listen_peers(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+/// Binds the peers address, as `listen_on` does and with `SO_REUSEPORT`, and does not
+/// listen yet. The peers listener is never handed over in a binary upgrade (the old
+/// process keeps its links, and its origin, until it exits), so the new process binds the
+/// same address while the old one still listens on it, which takes this option on both
+/// sockets. On Linux the kernel lets only processes of the same effective user share the
+/// address; other systems (the BSDs, macOS) do not check the user. An address that cannot
+/// be bound stops the start here, before the process is confined.
+fn bind_peers(addr: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::net::{AddressFamily, SocketType, sockopt};
     let family = if addr.is_ipv4() {
         AddressFamily::INET
@@ -1351,8 +1357,19 @@ fn listen_peers(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     sockopt::set_socket_reuseaddr(&fd, true)?;
     sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &addr)?;
-    rustix::net::listen(&fd, PEERS_BACKLOG)?;
-    Ok(std::net::TcpListener::from(fd))
+    Ok(fd)
+}
+
+/// Makes the socket `bind_peers` bound a listener. Called just before the mesh starts
+/// accepting, and not in `open`: between the two a new process loads its certificates and
+/// (in a binary upgrade) takes the client listeners over, and a listening socket would
+/// take peer connections in that time that nothing answers, each stalling its dialer
+/// until the handshake timeout. Until here Linux refuses a dial, or gives it to the old
+/// process, which still listens on the address (macOS drops it instead, and the dialer's
+/// own retry lands once this socket listens).
+pub(crate) fn listen_peers(socket: std::os::fd::OwnedFd) -> io::Result<std::net::TcpListener> {
+    rustix::net::listen(&socket, PEERS_BACKLOG)?;
+    Ok(std::net::TcpListener::from(socket))
 }
 
 /// A non-blocking, close-on-exec socket.
@@ -1925,11 +1942,13 @@ mod tests {
         anvil_config::load(&path).unwrap()
     }
 
-    /// Regression that fails it: a config without `[peers]` opens a peers listener or
-    /// reads a file for it; or with `[peers]` the listener is not bound by `open` (so it
-    /// would be bound after the sandbox applies), or the incarnation is not this start's.
+    /// Regression that fails it: a config without `[peers]` opens a peers socket or reads
+    /// a file for it; with `[peers]` the address is not bound by `open` (so it would be
+    /// bound after the sandbox applies, and a taken address would not stop the start), or
+    /// it listens already (so peer connections are taken before the mesh can answer them,
+    /// and stall); or the incarnation is not this start's.
     #[test]
-    fn open_binds_the_peers_listener_only_with_a_peers_section() {
+    fn open_binds_the_peers_address_and_does_not_listen() {
         let dir = tempfile::tempdir().unwrap();
         let keys = peer_files(dir.path(), "edge-a");
         assert!(
@@ -1940,12 +1959,41 @@ mod tests {
         let before = crate::runtime::unix_ms();
         let opened = open_peers(&peers_config(dir.path(), &keys, true))
             .unwrap()
-            .expect("[peers] opens a listener");
+            .expect("[peers] binds its address");
         assert!((before..=crate::runtime::unix_ms()).contains(&opened.incarnation));
-        let addr = opened.listener.local_addr().unwrap();
-        assert!(addr.ip().is_loopback() && addr.port() != 0);
-        // Listening already: a connect completes before anything accepts.
-        assert!(std::net::TcpStream::connect(addr).is_ok());
+        let bound: SocketAddr = rustix::net::getsockname(&opened.socket)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(bound.ip().is_loopback() && bound.port() != 0);
+        // Bound and not listening: no connection is taken. Linux refuses the dial at
+        // once; macOS drops it, and the dialer's retry lands once the socket listens.
+        let short = std::time::Duration::from_millis(300);
+        let not_taken = std::net::TcpStream::connect_timeout(&bound, short).unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert_eq!(not_taken.kind(), io::ErrorKind::ConnectionRefused);
+        }
+        // Listening, once the mesh is about to start: a connect completes.
+        let listener = listen_peers(opened.socket).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), bound);
+        assert!(std::net::TcpStream::connect(bound).is_ok());
+
+        // An address something else holds stops the start in `open`, naming the setting.
+        let taken = listen_on(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = taken.local_addr().unwrap();
+        let path = dir.path().join("anvil.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let moved = text.replacen("bind = \"127.0.0.1:0\"", &format!("bind = \"{addr}\""), 1);
+        assert_ne!(moved, text);
+        std::fs::write(&path, moved).unwrap();
+        let Err(e) = open_peers(&anvil_config::load(&path).unwrap()) else {
+            panic!("a taken peers address was bound")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            e.to_string().starts_with(&format!("[peers] bind {addr}: ")),
+            "{e}"
+        );
     }
 
     /// Security. Regression that fails it: a peers certificate for another node, a key
@@ -2000,9 +2048,10 @@ mod tests {
     #[test]
     fn the_peers_address_can_be_bound_beside_a_running_anvil() {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let old = listen_peers(any).unwrap();
+        let old = listen_peers(bind_peers(any).unwrap()).unwrap();
         let addr = old.local_addr().unwrap();
-        let new = listen_peers(addr).expect("the new process binds the same address");
+        let new = bind_peers(addr).expect("the new process binds the same address");
+        let new = listen_peers(new).unwrap();
         assert_eq!(new.local_addr().unwrap(), addr);
         let client = listen_on(any).unwrap();
         let taken = listen_on(client.local_addr().unwrap());
