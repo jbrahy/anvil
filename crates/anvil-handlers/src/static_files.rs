@@ -44,6 +44,17 @@
 //! `Content-Encoding` and the media type of the original's name. Its validators, length
 //! and any range are its own: they describe the handle that was read. Every answer about
 //! such a file carries `Vary: Accept-Encoding`, whichever representation was sent.
+//!
+//! `deny` adds name endings to the refusals above and can take none of them away: a path
+//! with a segment ending in an entry ([`is_denied`], same folding as the backup suffixes)
+//! is a 404 that never falls back, on every way to a file: the typed path, an `index`
+//! name, a `try_files` candidate, the `fallback`, a sidecar and an error page.
+//!
+//! Error pages: a 404, 405 or 500 from this handler is sent with the file `error_pages`
+//! names for that status as its body ([`error_page`]), opened beneath the root when the
+//! error is answered. A page that cannot be sent then leaves the status with an empty
+//! body. No other status has a page, and a page is never revalidated, ranged or swapped
+//! for a sidecar.
 
 use crate::http_cache::{self, Conditional, RangeOutcome};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
@@ -80,13 +91,11 @@ pub struct StaticFilesConfig {
     try_files: Arc<[String]>,
     /// Sidecar codings looked for, in order of preference; empty for none.
     precompressed: Arc<[Precompressed]>,
-    // The fields below are validated and stored by Task 1; serving uses them from the
-    // later tasks named in each reason.
-    /// Status to the page's bytes, opened and checked at build.
-    #[expect(dead_code, reason = "used by the error pages task")]
-    error_pages: BTreeMap<u16, Bytes>,
-    #[expect(dead_code, reason = "used by the deny task")]
-    deny: Vec<String>,
+    /// Status to the page's path beneath the root. Each was opened and checked at build
+    /// and is opened again for every answer that sends it (see [`error_page`]).
+    error_pages: BTreeMap<u16, String>,
+    /// Extra name endings never served, folded to lowercase (see [`is_denied`]).
+    deny: Arc<[String]>,
 }
 
 /// A plain file name for `index`: not empty, no `/` or NUL, not hidden or a backup, no
@@ -159,6 +168,33 @@ impl StaticFilesConfig {
             ));
         }
         let key = |k: &str, why: String| format!("[handlers.static_files.{name}] {k} {why}");
+        if s.deny.len() > 16 {
+            return Err(key("deny", "must hold at most 16 entries".to_owned()));
+        }
+        if let Some(bad) = s.deny.iter().find(|d| {
+            d.is_empty()
+                || d.len() > 32
+                || !d
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+        }) {
+            return Err(key(
+                "deny",
+                format!("entry {bad:?} must be 1 to 32 characters from A-Z a-z 0-9 . _ ~ -"),
+            ));
+        }
+        // ASCII only (checked above), so lowercase is the whole folding of an entry.
+        let deny: Arc<[String]> = s.deny.iter().map(|d| d.to_ascii_lowercase()).collect();
+        // An `index` name that `deny` covers is not refused here (the default
+        // `index.html` would make `deny = [".html"]` an error); it is skipped per request.
+        if let Some(fb) = &s.fallback
+            && is_denied(fb, &deny)
+        {
+            return Err(key(
+                "fallback",
+                format!("{fb:?} ends in a deny entry, so it is never served"),
+            ));
+        }
         if s.index.is_empty() || s.index.len() > 8 {
             return Err(key("index", "must hold 1 to 8 file names".to_owned()));
         }
@@ -195,21 +231,6 @@ impl StaticFilesConfig {
                 ));
             }
         }
-        if s.deny.len() > 16 {
-            return Err(key("deny", "must hold at most 16 entries".to_owned()));
-        }
-        if let Some(bad) = s.deny.iter().find(|d| {
-            d.is_empty()
-                || d.len() > 32
-                || !d
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
-        }) {
-            return Err(key(
-                "deny",
-                format!("entry {bad:?} must be 1 to 32 characters from A-Z a-z 0-9 . _ ~ -"),
-            ));
-        }
         let mut error_pages = BTreeMap::new();
         for (status, rel) in &s.error_pages {
             let k = format!("error_pages {status}");
@@ -234,10 +255,18 @@ impl StaticFilesConfig {
                     ),
                 ));
             }
+            if is_denied(rel, &deny) {
+                return Err(key(
+                    &k,
+                    format!("{rel:?} ends in a deny entry, so it is never served"),
+                ));
+            }
+            // Checked here so a wrong name is found at `validate`; the bytes are read
+            // again for each answer, never kept.
             match open_beneath(&root_fd, rel) {
                 Opened::File(file, meta) => match serve(file, meta, rel) {
-                    Resolved::File { body, .. } => {
-                        error_pages.insert(*status, body);
+                    Resolved::File { .. } => {
+                        error_pages.insert(*status, rel.clone());
                     }
                     _ => {
                         return Err(key(
@@ -261,7 +290,7 @@ impl StaticFilesConfig {
             try_files: s.try_files.clone().into(),
             precompressed: s.precompressed.clone().into(),
             error_pages,
-            deny: s.deny.clone(),
+            deny,
         })
     }
 }
@@ -367,7 +396,7 @@ enum Resolved {
 impl StaticFilesHandler {
     async fn run(&self, request: &HandlerRequest) -> Response {
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
-            let mut r = status(StatusCode::METHOD_NOT_ALLOWED);
+            let mut r = self.error(request, StatusCode::METHOD_NOT_ALLOWED).await;
             r.headers_mut()
                 .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
             return r;
@@ -472,12 +501,48 @@ impl StaticFilesHandler {
                         r.headers_mut().insert(LOCATION, v);
                         r
                     }
-                    Err(_) => status(StatusCode::NOT_FOUND),
+                    Err(_) => self.error(request, StatusCode::NOT_FOUND).await,
                 }
             }
-            Resolved::NotFound => status(StatusCode::NOT_FOUND),
-            Resolved::TooBig | Resolved::Failed => status(StatusCode::INTERNAL_SERVER_ERROR),
+            Resolved::NotFound => self.error(request, StatusCode::NOT_FOUND).await,
+            Resolved::TooBig | Resolved::Failed => {
+                self.error(request, StatusCode::INTERNAL_SERVER_ERROR).await
+            }
         }
+    }
+
+    /// The answer for an error `code`: the status alone, or, when `error_pages` names a
+    /// page for it and [`error_page`] can read it now, that page as the body with its own
+    /// media type (for HEAD the media type and no body). The status is always `code`: a
+    /// page that cannot be sent never changes it and never brings in another status's
+    /// page. Nothing of the request but its method is looked at, so the page is never
+    /// answered 304 or 206, and it carries no validators.
+    ///
+    /// The read is on the blocking pool with the request's [slot](crate::Slot), as in
+    /// [`resolve`](Self::resolve).
+    async fn error(&self, request: &HandlerRequest, code: StatusCode) -> Response {
+        let mut r = status(code);
+        let Some(rel) = self.config.error_pages.get(&code.as_u16()).cloned() else {
+            return r;
+        };
+        let root = Arc::clone(&self.config.root_fd);
+        let deny = Arc::clone(&self.config.deny);
+        let slot = request.slot();
+        let page = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            error_page(&root, &rel, &deny)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((content_type, body)) = page {
+            r.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if *request.method() != Method::HEAD {
+                *r.body_mut() = body;
+            }
+        }
+        r
     }
 
     /// [`resolve_beneath`] on the blocking pool: opening and reading a file are blocking
@@ -488,6 +553,7 @@ impl StaticFilesHandler {
         let fallback = self.config.fallback.clone();
         let index = Arc::clone(&self.config.index);
         let try_files = Arc::clone(&self.config.try_files);
+        let deny = Arc::clone(&self.config.deny);
         let encodings = encoding_order(request.headers(), &self.config.precompressed);
         let path = request.path().to_owned();
         let slot = request.slot();
@@ -508,6 +574,7 @@ impl StaticFilesHandler {
                 index: &index,
                 try_files: &try_files,
                 encodings: &encodings,
+                deny: &deny,
             };
             resolve_beneath(&root, &lookup, &path)
         })
@@ -525,6 +592,27 @@ struct Lookup<'a> {
     /// The sidecar codings this request may be answered with, best first (see
     /// [`encoding_order`]); empty for none.
     encodings: &'a [Precompressed],
+    /// The handler's folded `deny` entries (see [`is_denied`]).
+    deny: &'a [String],
+}
+
+/// The body and media type of the error page `rel`, opened beneath `root` now, or `None`
+/// when it cannot be sent: its name is one never served ([`never_served`]), it is not a
+/// regular file any more (gone, a link, a directory, a FIFO), it cannot be opened or
+/// read, or it holds more than [`MAX_FILE_LEN`] bytes. Opened by [`open_beneath`] like
+/// every other file; no sidecar is looked for.
+fn error_page(root: &OwnedFd, rel: &str, deny: &[String]) -> Option<(&'static str, Bytes)> {
+    if never_served(rel, deny) {
+        return None;
+    }
+    let Opened::File(file, meta) = open_beneath(root, rel) else {
+        return None;
+    };
+    if meta.len > MAX_FILE_LEN {
+        return None;
+    }
+    let body = read_capped(file, MAX_FILE_LEN).ok()??;
+    Some((content_type(Path::new(rel)), Bytes::from(body)))
 }
 
 /// The configured sidecar codings the request's `Accept-Encoding` allows, in the order
@@ -548,13 +636,13 @@ fn encoding_order(headers: &http::HeaderMap, configured: &[Precompressed]) -> Ve
 /// `path` (decoded, no `.`/`..` segment, always starting with `/`) opened beneath `root`;
 /// a miss falls back to `lookup.fallback`, when set, opened the same way and only once (a
 /// fallback that is a directory or missing is a plain 404, never a second fallback or
-/// redirect). A path that is [refused](Opened::Refused), or that names a regular file with
-/// a trailing `/`, is a 404 and never falls back.
+/// redirect). A path that is [never served](never_served) or [refused](Opened::Refused),
+/// or that names a regular file with a trailing `/`, is a 404 and never falls back.
 ///
 /// With `try_files` set the lookup is [`try_files`] alone: no directory redirect, no
 /// `index`, and a trailing `/` is trimmed rather than refused.
 fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
-    if has_hidden_segment(path) || path.chars().any(is_default_ignorable) {
+    if never_served(path, lookup.deny) {
         return Resolved::NotFound;
     }
     if !lookup.try_files.is_empty() {
@@ -565,7 +653,7 @@ fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved 
         Opened::Refused => Resolved::NotFound,
         // `/file/`: a file is not a directory, and is served at one URL only.
         Opened::File(..) if path.ends_with('/') => Resolved::NotFound,
-        Opened::File(file, meta) => serve_negotiated(root, rel, file, meta, lookup.encodings),
+        Opened::File(file, meta) => serve_negotiated(root, rel, file, meta, lookup),
         Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect,
         Opened::Dir(dir) => index_of(&dir, lookup).unwrap_or_else(|| fall_back(root, lookup)),
         Opened::Missing => fall_back(root, lookup),
@@ -574,13 +662,17 @@ fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved 
 
 /// The first of `index` that opens in `dir` as a regular file. A name that is a directory
 /// or missing passes to the next; one that is refused (a link, a FIFO) is a 404 at once,
-/// so a refused name never lets a later one answer in its place. `None` when no name
-/// served: the fallback may answer.
+/// so a refused name never lets a later one answer in its place. A name `deny` covers is
+/// skipped, never opened, as a `try_files` candidate is. `None` when no name served: the
+/// fallback may answer.
 fn index_of(dir: &OwnedFd, lookup: &Lookup<'_>) -> Option<Resolved> {
     for name in lookup.index {
+        if is_denied(name, lookup.deny) {
+            continue;
+        }
         match open_beneath(dir, name) {
             Opened::File(file, meta) => {
-                return Some(serve_negotiated(dir, name, file, meta, lookup.encodings));
+                return Some(serve_negotiated(dir, name, file, meta, lookup));
             }
             Opened::Refused => return Some(Resolved::NotFound),
             Opened::Dir(_) | Opened::Missing => {}
@@ -591,8 +683,8 @@ fn index_of(dir: &OwnedFd, lookup: &Lookup<'_>) -> Option<Resolved> {
 
 /// `try_files`: each template with `{path}` replaced by the typed path (its trailing `/`
 /// trimmed), in order; the first that opens as a regular file is served, with its media
-/// type taken from the name it expanded to. A candidate is checked for a hidden, backup
-/// or invisible-character name after expansion, so a template cannot reach a file the
+/// type taken from the name it expanded to. A candidate is checked for a hidden, backup,
+/// denied or invisible-character name after expansion, so a template cannot reach a file the
 /// typed path could not. A candidate that fails the check is skipped, never opened (the
 /// root `/` expands `{path}.html` to `.html`), so the next entry or the fallback answers
 /// as for any miss; a typed path that is itself hidden never gets this far. A
@@ -604,13 +696,13 @@ fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
     for template in lookup.try_files {
         // The schema guarantees every template starts with `{path}`.
         let candidate = template.replacen("{path}", typed, 1);
-        if has_hidden_segment(&candidate) || candidate.chars().any(is_default_ignorable) {
+        if never_served(&candidate, lookup.deny) {
             continue;
         }
         let rel = candidate.trim_start_matches('/');
         match open_beneath(root, rel) {
             Opened::File(file, meta) => {
-                return serve_negotiated(root, rel, file, meta, lookup.encodings);
+                return serve_negotiated(root, rel, file, meta, lookup);
             }
             Opened::Refused => return Resolved::NotFound,
             Opened::Dir(_) | Opened::Missing => {}
@@ -620,19 +712,23 @@ fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
 }
 
 /// The fallback file, when one is set and it opens beneath `root` as a regular file; a
-/// 404 otherwise.
+/// 404 otherwise. A fallback `deny` covers is refused when the config is built; the check
+/// here keeps that true of this function on its own.
 fn fall_back(root: &OwnedFd, lookup: &Lookup<'_>) -> Resolved {
     match lookup.fallback {
+        Some(fb) if is_denied(fb, lookup.deny) => Resolved::NotFound,
         Some(fb) => match open_beneath(root, fb) {
-            Opened::File(file, meta) => serve_negotiated(root, fb, file, meta, lookup.encodings),
+            Opened::File(file, meta) => serve_negotiated(root, fb, file, meta, lookup),
             Opened::Dir(_) | Opened::Refused | Opened::Missing => Resolved::NotFound,
         },
         None => Resolved::NotFound,
     }
 }
 
-/// The answer for an opened regular file `rel` beneath `dir`: the first of `encodings`
-/// that has a usable [`sidecar`], else the file itself ([`serve`]).
+/// The answer for an opened regular file `rel` beneath `dir`: the first of the request's
+/// codings (`lookup.encodings`) that has a usable [`sidecar`], else the file itself
+/// ([`serve`]). When a sidecar answers, the original's body is not read: only its open
+/// handle's metadata is used.
 ///
 /// The file's own length is checked first, so a file over [`MAX_FILE_LEN`] is the same
 /// server error whatever the request accepts; a small sidecar never makes it servable
@@ -642,14 +738,15 @@ fn serve_negotiated(
     rel: &str,
     file: std::fs::File,
     meta: FileMeta,
-    encodings: &[Precompressed],
+    lookup: &Lookup<'_>,
 ) -> Resolved {
     if meta.len > MAX_FILE_LEN {
         return Resolved::TooBig;
     }
-    encodings
+    lookup
+        .encodings
         .iter()
-        .find_map(|encoding| sidecar(dir, rel, &meta, *encoding))
+        .find_map(|encoding| sidecar(dir, rel, &meta, *encoding, lookup.deny))
         .unwrap_or_else(|| serve(file, meta, rel))
 }
 
@@ -668,8 +765,9 @@ fn sidecar_suffix(encoding: Precompressed) -> &'static str {
 /// from the same `dir`, so a link, a FIFO, a socket, a device or a directory under that
 /// name is not used. It is used only when it is:
 ///
-/// - a name that could be requested itself (the hidden, backup and invisible-character
-///   refusals, which the original's name has passed already);
+/// - a name that could be requested itself (the hidden, backup, `deny` and
+///   invisible-character refusals, which the original's name has passed already); one
+///   that could not is never opened;
 /// - not older than the original (`original` is the open original's metadata), so one
 ///   left from an earlier version of the file is not sent in its place;
 /// - not empty (no coding encodes anything as zero bytes; an empty one is a write that
@@ -684,10 +782,11 @@ fn sidecar(
     rel: &str,
     original: &FileMeta,
     encoding: Precompressed,
+    deny: &[String],
 ) -> Option<Resolved> {
     let suffix = sidecar_suffix(encoding);
     let name = format!("{rel}.{suffix}");
-    if has_hidden_segment(&name) || name.chars().any(is_default_ignorable) {
+    if never_served(&name, deny) {
         return None;
     }
     let Opened::File(file, meta) = open_beneath(dir, &name) else {
@@ -885,16 +984,48 @@ fn is_hidden(segment: &str) -> bool {
     if segment.ends_with('~') {
         return true;
     }
-    // Folded the way a case-insensitive filesystem may (APFS, NTFS): letter case, and the
-    // long s (U+017F) and Kelvin sign (U+212A), the two non-ASCII letters that fold to
-    // ASCII ones, so `a.\u{17f}wp` is `a.swp` here as it is on disk.
-    let folded = segment.to_lowercase().replace('\u{17f}', "s");
+    let folded = fold(segment);
     BACKUP_SUFFIXES.iter().any(|s| folded.ends_with(s))
+}
+
+/// `segment` folded the way a case-insensitive filesystem may (APFS, NTFS): letter case,
+/// and the long s (U+017F) and Kelvin sign (U+212A), the two non-ASCII letters that fold
+/// to ASCII ones, so `a.\u{17f}wp` is `a.swp` here as it is on disk.
+fn fold(segment: &str) -> String {
+    segment.to_lowercase().replace('\u{17f}', "s")
 }
 
 /// Whether any segment of `path` (split on `/`) [is hidden](is_hidden).
 fn has_hidden_segment(path: &str) -> bool {
     path.split('/').any(is_hidden)
+}
+
+/// Whether a handler's `deny` list covers `path`: some segment (split on `/`, so a
+/// directory's name counts as a file's does), [folded](fold) as the backup suffixes are,
+/// ends in one of the entries, or does once a sidecar ending (`.br`, `.zst`, `.gz`) is
+/// taken off it. The second form keeps a compressed copy of a denied file (`dump.sql.gz`
+/// with `deny = [".sql"]`) from being fetched under its own name. `deny` holds the entries
+/// already lowercased (see [`StaticFilesConfig::from_schema`]).
+fn is_denied(path: &str, deny: &[String]) -> bool {
+    if deny.is_empty() {
+        return false;
+    }
+    path.split('/').any(|segment| {
+        let folded = fold(segment);
+        let bare = [Precompressed::Br, Precompressed::Zst, Precompressed::Gz]
+            .into_iter()
+            .find_map(|e| folded.strip_suffix(sidecar_suffix(e))?.strip_suffix('.'));
+        deny.iter()
+            .any(|d| folded.ends_with(d.as_str()) || bare.is_some_and(|b| b.ends_with(d.as_str())))
+    })
+}
+
+/// Whether `path` names something no request may reach: a [hidden or backup](is_hidden)
+/// segment, a [default-ignorable](is_default_ignorable) code point, or a name the
+/// handler's `deny` list [covers](is_denied). The one check every route to a file runs,
+/// so `deny` only ever adds to the built-in refusals.
+fn never_served(path: &str, deny: &[String]) -> bool {
+    has_hidden_segment(path) || path.chars().any(is_default_ignorable) || is_denied(path, deny)
 }
 
 /// By extension, lowercase, matched exactly; `application/octet-stream` otherwise.
@@ -2809,7 +2940,9 @@ mod tests {
     }
 
     // Regression caught: a sidecar name that is a FIFO blocks the worker waiting for a
-    // writer, or one that is a directory turns a good file into an error.
+    // writer, or one that is a directory turns a good file into an error. `open_beneath`
+    // refuses both; were a FIFO ever to get past it, the empty-sidecar check would catch
+    // it too (a FIFO's length is 0), before any read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(unix)]
     async fn a_sidecar_that_is_a_directory_or_fifo_is_ignored() {
@@ -3077,5 +3210,494 @@ mod tests {
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
             assert!(body(r).await.is_empty(), "{path}");
         }
+    }
+
+    /// A handler over `dir` with these `error_pages` and `deny` entries and the other keys
+    /// at their defaults.
+    fn pages_handler(dir: &Path, pages: &[(u16, &str)], deny: &[&str]) -> StaticFilesHandler {
+        let mut s = schema(dir, None);
+        s.error_pages = pages.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+        s.deny = deny.iter().map(|d| (*d).to_owned()).collect();
+        StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap())
+    }
+
+    /// A root holding `a.txt`, a directory `d` and one page per status under `errors/`.
+    fn pages_root() -> TempDir {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("a.txt"), b"hello").unwrap();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::create_dir(p.join("errors")).unwrap();
+        std::fs::write(p.join("errors/404.html"), b"<h1>gone</h1>").unwrap();
+        std::fs::write(p.join("errors/405.txt"), b"no such method").unwrap();
+        std::fs::write(p.join("errors/500.html"), b"<h1>broken</h1>").unwrap();
+        dir
+    }
+
+    const ALL_PAGES: [(u16, &str); 3] = [
+        (404, "errors/404.html"),
+        (405, "errors/405.txt"),
+        (500, "errors/500.html"),
+    ];
+
+    /// Asserts `r` has this status, no body and none of the headers a page would add.
+    async fn assert_bare(r: Response, code: StatusCode, why: &str) {
+        assert_eq!(r.status(), code, "{why}");
+        assert!(r.headers().get(CONTENT_TYPE).is_none(), "{why}");
+        assert!(body(r).await.is_empty(), "{why}");
+    }
+
+    // Regression caught: `error_pages` is parsed and checked but never used, so a 404 has
+    // an empty body; or the page is sent with status 200.
+    #[tokio::test]
+    async fn a_404_sends_the_configured_page_with_status_404() {
+        let dir = pages_root();
+        let p = dir.path();
+        std::fs::write(p.join(".env"), b"SECRET=1").unwrap();
+        let h = pages_handler(p, &[(404, "errors/404.html")], &[]);
+        // A missing file, a refused name and a file with a trailing slash: one answer.
+        for path in ["/missing", "/.env", "/a.txt/", "/d/"] {
+            let r = h.run(&request(Method::GET, path)).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+            assert_eq!(body(r).await, b"<h1>gone</h1>", "{path}");
+        }
+        // HEAD: the page's headers, no body.
+        let r = h.run(&request(Method::HEAD, "/missing")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+        assert!(body(r).await.is_empty());
+        // The page is itself a file under the root, served as any other at its own URL.
+        let r = h.run(&request(Method::GET, "/errors/404.html")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // Regression caught: only 404 has a page; or the 405 page drops the `Allow` header a
+    // 405 must carry; or a status with no page configured borrows another's.
+    #[tokio::test]
+    async fn a_405_and_a_500_use_their_pages() {
+        let dir = pages_root();
+        let p = dir.path();
+        let big = std::fs::File::create(p.join("big.bin")).unwrap();
+        big.set_len(MAX_FILE_LEN + 1).unwrap();
+        let h = pages_handler(p, &ALL_PAGES, &[]);
+        let r = h.run(&request(Method::POST, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header(&r, ALLOW), "GET, HEAD");
+        assert_eq!(header(&r, CONTENT_TYPE), "text/plain; charset=utf-8");
+        assert_eq!(body(r).await, b"no such method");
+        let r = h.run(&request(Method::GET, "/big.bin")).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+        assert_eq!(body(r).await, b"<h1>broken</h1>");
+        let r = h.run(&request(Method::HEAD, "/big.bin")).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+        assert!(body(r).await.is_empty());
+        // Only 404 configured: a 405 and a 500 keep the empty body, and `Allow`.
+        let h = pages_handler(p, &[(404, "errors/404.html")], &[]);
+        let r = h.run(&request(Method::POST, "/a.txt")).await;
+        assert_eq!(header(&r, ALLOW), "GET, HEAD");
+        assert_bare(r, StatusCode::METHOD_NOT_ALLOWED, "405").await;
+        let r = h.run(&request(Method::GET, "/big.bin")).await;
+        assert_bare(r, StatusCode::INTERNAL_SERVER_ERROR, "500").await;
+    }
+
+    // Regression caught: the error page goes through the file path, so `If-None-Match: *`
+    // turns a 404 into a 304, a `Range` into a 206 slice of the page, or a `.br` beside
+    // the page is sent with `Content-Encoding`.
+    #[tokio::test]
+    async fn an_error_page_is_never_conditional_or_ranged() {
+        let dir = pages_root();
+        let p = dir.path();
+        set_mtime(&p.join("errors/404.html"), 1_000_000_000);
+        put(p, "errors/404.html.br", b"BR:page", 1_000_000_060);
+        let mut s = schema(p, None);
+        s.error_pages.insert(404, "errors/404.html".to_owned());
+        s.precompressed = vec![Br];
+        let h = StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap());
+        let etag = http_cache::weak_etag(13, 1_000_000_000_000_000_000, None);
+        let shapes: [&[(http::HeaderName, &str)]; 5] = [
+            &[],
+            &[(IF_NONE_MATCH, "*")],
+            &[(IF_NONE_MATCH, etag.as_str())],
+            &[(IF_MODIFIED_SINCE, "Fri, 01 Jan 2100 00:00:00 GMT")],
+            &[
+                (RANGE, "bytes=0-1"),
+                (ACCEPT_ENCODING, "br"),
+                (IF_RANGE, etag.as_str()),
+            ],
+        ];
+        for headers in shapes {
+            let r = h.run(&conditional(Method::GET, "/missing", headers)).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{headers:?}");
+            for name in [
+                ETAG,
+                LAST_MODIFIED,
+                ACCEPT_RANGES,
+                CONTENT_RANGE,
+                CONTENT_ENCODING,
+            ] {
+                assert!(r.headers().get(&name).is_none(), "{name} {headers:?}");
+            }
+            assert_eq!(body(r).await, b"<h1>gone</h1>", "{headers:?}");
+        }
+    }
+
+    // Regression caught: a page that is gone, swapped for a link, a directory or a FIFO,
+    // unreadable or grown past the cap after the handler was built turns the 404 into a
+    // 500, serves another status's page in its place, follows the link, or blocks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(unix)]
+    async fn an_error_page_that_disappears_after_build_falls_back_to_an_empty_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = pages_root();
+        let p = dir.path();
+        std::fs::write(p.join("secret.html"), b"SECRET").unwrap();
+        let h = pages_handler(p, &ALL_PAGES, &[]);
+        let page = p.join("errors/404.html");
+        let run = |why: &'static str| {
+            let h = &h;
+            async move {
+                let r = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    h.run(&request(Method::GET, "/missing")),
+                )
+                .await
+                .expect("the error page blocked the request");
+                assert_bare(r, StatusCode::NOT_FOUND, why).await;
+            }
+        };
+        std::fs::remove_file(&page).unwrap();
+        run("gone").await;
+        std::os::unix::fs::symlink("../secret.html", &page).unwrap();
+        run("a link").await;
+        std::fs::remove_file(&page).unwrap();
+        std::fs::create_dir(&page).unwrap();
+        run("a directory").await;
+        std::fs::remove_dir(&page).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&page)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        run("a FIFO").await;
+        std::fs::remove_file(&page).unwrap();
+        // At the cap the page is still sent; one byte over, it is not.
+        let f = std::fs::File::create(&page).unwrap();
+        f.set_len(MAX_FILE_LEN).unwrap();
+        let r = h.run(&request(Method::GET, "/missing")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body(r).await.len() as u64, MAX_FILE_LEN);
+        f.set_len(MAX_FILE_LEN + 1).unwrap();
+        run("over the cap").await;
+        drop(f);
+        std::fs::write(&page, b"<h1>gone</h1>").unwrap();
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode 000 file, so this case proves nothing there.
+        if std::fs::read(&page).is_err() {
+            run("unreadable").await;
+        }
+        // The other statuses are untouched by a broken 404 page.
+        let r = h.run(&request(Method::POST, "/a.txt")).await;
+        assert_eq!(body(r).await, b"no such method");
+    }
+
+    // Regression caught: an error page replaces the body of an answer that is not an
+    // error it is configured for (a 200, 206, 301, 304 or 416), or a 416 loses its
+    // `Content-Range`.
+    #[tokio::test]
+    async fn error_page_is_not_used_for_a_redirect_or_a_200() {
+        let dir = pages_root();
+        let p = dir.path();
+        set_mtime(&p.join("a.txt"), 1_000_000_000);
+        let h = pages_handler(p, &ALL_PAGES, &[]);
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let etag = header(&r, ETAG);
+        assert_eq!(body(r).await, b"hello");
+        let r = h.run(&request(Method::GET, "/d")).await;
+        assert_eq!(r.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(header(&r, LOCATION), "/d/");
+        assert_bare(r, StatusCode::MOVED_PERMANENTLY, "301").await;
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.txt",
+                &[(IF_NONE_MATCH, etag.as_str())],
+            ))
+            .await;
+        assert_bare(r, StatusCode::NOT_MODIFIED, "304").await;
+        let r = h.run(&ranged(Method::GET, "bytes=1-2", &[])).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body(r).await, b"el");
+        let r = h.run(&ranged(Method::GET, "bytes=99-", &[])).await;
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes */5");
+        assert_bare(r, StatusCode::RANGE_NOT_SATISFIABLE, "416").await;
+    }
+
+    /// A root holding a database dump, a directory named like one, and a plain file.
+    fn dump_root() -> TempDir {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "dump.sql", b"SECRET=1", 1_000_000_000);
+        put(p, "a.txt", b"hello", 1_000_000_000);
+        put(p, "shell.html", b"shell", 1_000_000_000);
+        std::fs::create_dir(p.join("old.sql")).unwrap();
+        put(p, "old.sql/x.txt", b"SECRET=2", 1_000_000_000);
+        dir
+    }
+
+    /// A handler over `dir` with these `deny` entries; the rest as given.
+    fn deny_handler(
+        dir: &Path,
+        deny: &[&str],
+        fallback: Option<&str>,
+        edit: impl FnOnce(&mut StaticFiles),
+    ) -> StaticFilesHandler {
+        let mut s = schema(dir, fallback);
+        s.deny = deny.iter().map(|d| (*d).to_owned()).collect();
+        edit(&mut s);
+        StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap())
+    }
+
+    // Regression caught: `deny` is parsed and checked but never applied, so a denied file
+    // is served; or it is compared without folding, so `/dump.SQL` (which a
+    // case-insensitive filesystem opens as `dump.sql`) is served; or a denied path falls
+    // back to the shell, so the answer tells a denied name from a missing one.
+    #[tokio::test]
+    async fn deny_suffix_makes_matching_files_404_with_no_fallback() {
+        let dir = dump_root();
+        let p = dir.path();
+        // The same names as a case-sensitive filesystem holds them.
+        for name in ["dump.SQL", "Dump.Sql", "dump.\u{17f}ql"] {
+            put(p, name, b"SECRET=1", 1_000_000_000);
+        }
+        // An entry is folded too: `.SQL` in the config denies `dump.sql`.
+        for entry in [".sql", ".SQL", "sql", "dump.sql"] {
+            let h = deny_handler(p, &[entry], Some("shell.html"), |_| {});
+            for path in [
+                "/dump.sql",
+                "/dump.SQL",
+                "/Dump.Sql",
+                "/dump.\u{17f}ql",
+                "/old.sql/x.txt",
+                "/old.SQL/x.txt",
+            ] {
+                if entry == "dump.sql" && path.starts_with("/old") {
+                    continue;
+                }
+                for method in [Method::GET, Method::HEAD] {
+                    let r = h.run(&request(method, path)).await;
+                    assert_bare(r, StatusCode::NOT_FOUND, &format!("{entry} {path}")).await;
+                }
+            }
+            // A miss still falls back: only a denied name does not.
+            assert_eq!(get(&h, "/nothing").await.1, b"shell", "{entry}");
+        }
+    }
+
+    // Regression caught: `deny` is applied to the typed path only, so a denied file is
+    // reached as a directory's `index`, as a `try_files` candidate the template built, or
+    // a denied name stops the lookup where a missing one would have passed on.
+    #[tokio::test]
+    async fn deny_holds_on_index_and_try_files_candidates() {
+        let dir = dump_root();
+        let p = dir.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        put(p, "d/index.sql", b"SECRET=3", 1_000_000_000);
+        put(p, "d/index.txt", b"listing", 1_000_000_000);
+        // `index`: the denied name is skipped, never opened; the next name answers.
+        let h = deny_handler(p, &[".sql"], None, |s| {
+            s.index = vec!["index.sql".to_owned(), "index.txt".to_owned()];
+        });
+        assert_eq!(get(&h, "/d/").await, (StatusCode::OK, b"listing".to_vec()));
+        let h = deny_handler(p, &[".sql"], None, |s| {
+            s.index = vec!["index.sql".to_owned()];
+        });
+        assert_eq!(get(&h, "/d/").await, (StatusCode::NOT_FOUND, Vec::new()));
+        // With the default `index`, a deny entry that covers it turns the listing off.
+        put(p, "d/index.html", b"home", 1_000_000_000);
+        let h = deny_handler(p, &[".html"], None, |_| {});
+        assert_eq!(get(&h, "/d/").await, (StatusCode::NOT_FOUND, Vec::new()));
+        // `try_files`: `/dump` expands to `dump.sql`, in any case the template spells.
+        for template in ["{path}.sql", "{path}.SQL", "{path}.sql.gz"] {
+            let h = deny_handler(p, &[".sql"], None, |s| {
+                s.try_files = vec![template.to_owned()];
+            });
+            put(p, "dump.sql.gz", b"GZ:secret", 1_000_000_001);
+            assert_eq!(
+                get(&h, "/dump").await,
+                (StatusCode::NOT_FOUND, Vec::new()),
+                "{template}"
+            );
+            // The typed path is checked before any template is.
+            assert_eq!(get(&h, "/dump.sql").await.0, StatusCode::NOT_FOUND);
+        }
+        // A denied candidate is skipped: the next entry, then the fallback, answer.
+        let h = deny_handler(p, &[".sql"], Some("shell.html"), |s| {
+            s.try_files = vec!["{path}.sql".to_owned(), "{path}.txt".to_owned()];
+        });
+        put(p, "dump.txt", b"notes", 1_000_000_000);
+        assert_eq!(get(&h, "/dump").await, (StatusCode::OK, b"notes".to_vec()));
+        assert_eq!(
+            get(&h, "/old").await,
+            (StatusCode::OK, b"shell".to_vec()),
+            "/old expands to the directory old.sql, then old.txt: a miss"
+        );
+    }
+
+    // Regression caught: a `fallback` or error page that `deny` covers is accepted, so
+    // the config names a file that can never be sent and says nothing.
+    #[test]
+    fn a_denied_fallback_or_error_page_is_refused_at_build() {
+        let dir = pages_root();
+        let p = dir.path();
+        std::fs::write(p.join("shell.html"), b"shell").unwrap();
+        for entry in [".html", ".HTML", "l"] {
+            let mut s = schema(p, Some("shell.html"));
+            s.deny = vec![entry.to_owned()];
+            let e = refused(&s);
+            assert!(e.contains("fallback") && e.contains("deny"), "{entry}: {e}");
+            let mut s = schema(p, None);
+            s.deny = vec![entry.to_owned()];
+            s.error_pages.insert(404, "errors/404.html".to_owned());
+            let e = refused(&s);
+            assert!(e.contains("error_pages 404") && e.contains("deny"), "{e}");
+        }
+        // A deny entry on the directory the page is in covers the page too.
+        let mut s = schema(p, None);
+        s.deny = vec!["rrors".to_owned()];
+        s.error_pages.insert(500, "errors/500.html".to_owned());
+        assert!(refused(&s).contains("error_pages 500"));
+        // Entries that cover neither are fine.
+        let mut s = schema(p, Some("shell.html"));
+        s.deny = vec![".sql".to_owned(), ".txt".to_owned()];
+        s.error_pages.insert(404, "errors/404.html".to_owned());
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: the per-request code trusts the build-time refusal, so a
+    // fallback or error page whose name is denied, hidden or a backup is opened and sent
+    // whenever a config reaches it by another way (a later key, a reload path, a caller
+    // that builds its own lookup).
+    #[test]
+    fn a_denied_fallback_or_error_page_is_not_sent_at_request_time() {
+        let dir = pages_root();
+        let p = dir.path();
+        for name in ["shell.html", ".env", "page.bak", "a\u{200b}b.html"] {
+            std::fs::write(p.join(name), b"shell").unwrap();
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root = rustix::fs::open(p, flags, Mode::empty()).unwrap();
+        let lookup = |deny| Lookup {
+            fallback: Some("shell.html"),
+            index: &[],
+            try_files: &[],
+            encodings: &[],
+            deny,
+        };
+        let deny = [".html".to_owned()];
+        assert!(matches!(
+            fall_back(&root, &lookup(&deny)),
+            Resolved::NotFound
+        ));
+        assert!(error_page(&root, "errors/404.html", &deny).is_none());
+        assert!(error_page(&root, "errors/404.HTML", &deny).is_none());
+        for name in [".env", "page.bak", "a\u{200b}b.html"] {
+            assert!(error_page(&root, name, &[]).is_none(), "{name:?}");
+        }
+        // Without the entry both are read, so the refusals above are the checks' doing.
+        assert!(matches!(
+            fall_back(&root, &lookup(&[])),
+            Resolved::File { .. }
+        ));
+        let (media, bytes) = error_page(&root, "errors/404.html", &[]).unwrap();
+        assert_eq!(
+            (media, &bytes[..]),
+            ("text/html; charset=utf-8", &b"<h1>gone</h1>"[..])
+        );
+    }
+
+    // Regression caught: a denied file is sent through its pre-compressed sibling, either
+    // by negotiation or by asking for the sibling's own name; or a sibling whose name is
+    // denied is opened and sent.
+    #[tokio::test]
+    async fn deny_holds_on_sidecars_in_both_directions() {
+        let dir = dump_root();
+        let p = dir.path();
+        put(p, "dump.sql.br", b"BR:secret", 1_000_000_001);
+        put(p, "dump.sql.gz", b"GZ:secret", 1_000_000_001);
+        put(p, "dump.SQL.GZ", b"GZ:secret", 1_000_000_001);
+        put(p, "dump.sql.zst", b"ZSTD:secret", 1_000_000_001);
+        put(p, "a.css", CSS, 1_000_000_000);
+        put(p, "a.css.br", CSS_BR, 1_000_000_060);
+        put(p, "a.css.gz", CSS_GZ, 1_000_000_062);
+        // A denied original: not by negotiation, and not at its compressed copies' own
+        // names, whether or not this handler looks for sidecars.
+        for precompressed in [vec![Br, Zst, Gz], Vec::new()] {
+            let h = deny_handler(p, &[".sql"], None, |s| s.precompressed = precompressed);
+            for path in [
+                "/dump.sql",
+                "/dump.sql.br",
+                "/dump.sql.gz",
+                "/dump.SQL.GZ",
+                "/dump.sql.zst",
+            ] {
+                let r = h.run(&accepting(Method::GET, path, "br, zstd, gzip")).await;
+                assert_bare(r, StatusCode::NOT_FOUND, path).await;
+            }
+            // Other files keep their sidecars.
+            if !h.config.precompressed.is_empty() {
+                let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+                assert_eq!(header(&r, CONTENT_ENCODING), "br");
+                assert_eq!(body(r).await, CSS_BR);
+            }
+        }
+        // A denied sidecar name is never opened: the next coding, or the file, answers.
+        for entry in [".br", ".css.br", ".CSS.BR", "r"] {
+            let h = deny_handler(p, &[entry], None, |s| s.precompressed = vec![Br, Gz]);
+            let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+            assert_original(r, entry).await;
+            let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+            assert_eq!(header(&r, CONTENT_ENCODING), "gzip", "{entry}");
+            assert_eq!(body(r).await, CSS_GZ, "{entry}");
+            let r = h.run(&accepting(Method::GET, "/a.css.br", "br")).await;
+            assert_bare(r, StatusCode::NOT_FOUND, entry).await;
+        }
+    }
+
+    // Regression caught: `deny` matches anywhere in a name instead of at its end, is
+    // shared between handlers, or replaces the built-in refusals instead of adding to them.
+    #[tokio::test]
+    async fn deny_does_not_affect_other_files() {
+        let dir = dump_root();
+        let p = dir.path();
+        for name in ["sql", "dump.sql.txt", "sqlx", "a.br", ".env", "x.bak"] {
+            put(p, name, b"plain", 1_000_000_000);
+        }
+        let h = deny_handler(p, &[".sql"], None, |_| {});
+        for path in ["/a.txt", "/sql", "/dump.sql.txt", "/sqlx", "/a.br"] {
+            assert_eq!(get(&h, path).await.0, StatusCode::OK, "{path}");
+        }
+        // The built-in refusals hold whatever `deny` lists.
+        for path in ["/.env", "/x.bak"] {
+            assert_eq!(get(&h, path).await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+        // Another handler over the same root, without the entry, serves the file.
+        let h = deny_handler(p, &[], None, |_| {});
+        assert_eq!(
+            get(&h, "/dump.sql").await,
+            (StatusCode::OK, b"SECRET=1".to_vec())
+        );
+        // At the documented maximum (16 entries of 32 characters) every entry is applied.
+        let mut entries: Vec<String> = (0..15).map(|i| format!("{i:x>32}")).collect();
+        entries.push(format!("{:y>28}.sql", ""));
+        put(p, &format!("{:y>28}.sql", ""), b"SECRET", 1_000_000_000);
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let h = deny_handler(p, &refs, None, |_| {});
+        let last = format!("/{:y>28}.sql", "");
+        assert_eq!(get(&h, &last).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&h, "/dump.sql").await.0, StatusCode::OK);
     }
 }
