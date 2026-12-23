@@ -264,16 +264,6 @@ impl Table {
             return Merge::Stale;
         }
         s.sweep(now, expire);
-        // Counts only for the bucket before `now`, too few and too old to
-        // read as one event alone. They can still add up with another
-        // origin's, so an entry that exists takes them; they never make one.
-        let (cur, prev) = sent.view_shared(now, wms);
-        if u.bucket <= nb
-            && estimate(cur, prev, now, wms) == 0
-            && s.find(u.key.as_bytes(), now, expire).is_none()
-        {
-            return Merge::Stale;
-        }
         let Some(i) = s.find_or_insert(&u.key, now, expire, &self.layout) else {
             return Merge::Stale;
         };
@@ -874,11 +864,10 @@ mod tests {
             // Only a count for the bucket two before local time.
             up(2, b(1), B0 - 1, 0, 7),
             up(2, b(1), B0 - 1, 0, u64::MAX),
-            // One event in the bucket before, half aged: reads as zero alone.
-            up(2, b(1), B0 - 1, 1, 0),
-            up(2, b(1), B0 - 1, 1, u64::MAX),
-            up(2, b(1), B0, 0, 1),
             up(2, b(1), B0 - 2, u64::MAX, u64::MAX),
+            // Nothing at all.
+            up(2, b(1), B0, 0, 0),
+            up(2, b(1), B0 + 1, 0, 0),
         ];
         for u in &invisible {
             assert_eq!(
@@ -935,7 +924,9 @@ mod tests {
                         // the next bucket (the most any later read returns).
                         let read_now = held(&u, B0) + held(&u, B0 - 1) * (MIN - elapsed) / MIN;
                         let read_next = held(&u, B0 + 1) + held(&u, B0);
-                        let seen = read_now > 0 || read_next > 0;
+                        // Seen alone or in a sum across origins: any count
+                        // held for a bucket a read still weighs.
+                        let seen = (B0 - 1..=B0 + 1).any(|k| held(&u, k) > 0);
                         let want = if seen { Merge::Stored } else { Merge::Stale };
                         assert_eq!(got, want, "{what}");
                         assert_eq!(t.is_empty(), !seen, "{what}");
@@ -1005,13 +996,76 @@ mod tests {
         assert_eq!(t.merge(&up(1, b(3), B0 - 1, 0, 99)), Merge::Stale);
         assert_eq!(t.merge(&up(1, b(1), B0 - 1, 0, 99)), Merge::Stale);
         assert_eq!(req(&t, 1), 2);
-        // An expired entry does not count as one that exists.
+        // An expired entry is replaced, and its counts do not come back.
         let clock = Arc::new(FakeClock::new(T0));
         let t = Table::new_shared(roomy_spec(MIN / 4), clock.clone(), ME);
         t.track(&key(1));
         clock.set(T0 + MIN / 2);
-        assert_eq!(t.merge(&up(1, b(1), B0, 0, 1)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, b(1), B0, 0, 1)), Merge::Stored);
         assert_eq!(req(&t, 1), 0);
+        assert_eq!(t.merge(&up(1, b(2), B0, 0, 1)), Merge::Stored);
+        assert_eq!(req(&t, 1), 1);
+    }
+
+    #[test]
+    fn counts_below_one_event_alone_add_up_in_any_order() {
+        // 54 s into a 60 s bucket, a count for the bucket before weighs one
+        // tenth: 9 events read as 0 alone, 15 origins' 135 read as 13.
+        let ups: Vec<Update> = (1..=15).map(|inc| up(1, b(inc), B0 - 1, 9, 0)).collect();
+        let fwd: Vec<&Update> = ups.iter().collect();
+        let rev: Vec<&Update> = ups.iter().rev().collect();
+        // A resync sends everything again after the first pass.
+        let resync: Vec<&Update> = ups.iter().chain(ups.iter().rev()).collect();
+        let odd_first: Vec<&Update> = ups
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .chain(ups.iter().step_by(2))
+            .collect();
+        for (name, order) in [
+            ("forward", &fwd),
+            ("reverse", &rev),
+            ("resync", &resync),
+            ("odd first", &odd_first),
+        ] {
+            // No entry for the key when the first update arrives.
+            let (t, c) = roomy();
+            c.set(T0 + 54_000);
+            for u in order {
+                t.merge(u);
+            }
+            assert_eq!(req(&t, 1), 13, "{name}, remote only");
+            // The same with one local request, before, between and after.
+            for local_at in [0, 7, order.len()] {
+                let (t, c) = roomy();
+                c.set(T0 + 54_000);
+                for (n, u) in order.iter().enumerate() {
+                    if n == local_at {
+                        t.track(&key(1));
+                    }
+                    t.merge(u);
+                }
+                if local_at == order.len() {
+                    t.track(&key(1));
+                }
+                assert_eq!(req(&t, 1), 14, "{name}, local request at {local_at}");
+            }
+        }
+        // Three origins are enough: 4 events each, 12 together, one tenth is 1.
+        let (t, c) = roomy();
+        c.set(T0 + 54_000);
+        for inc in 1..=3 {
+            assert_eq!(req(&t, 1), 0);
+            assert_eq!(t.merge(&up(1, b(inc), B0 - 1, 4, 0)), Merge::Stored);
+        }
+        assert_eq!(req(&t, 1), 1);
+        // The other shape that holds a count for the bucket before.
+        let (t, c) = roomy();
+        c.set(T0 + 54_000);
+        for inc in 1..=3 {
+            assert_eq!(t.merge(&up(1, b(inc), B0, 0, 4)), Merge::Stored);
+        }
+        assert_eq!(req(&t, 1), 1);
     }
 
     #[test]
