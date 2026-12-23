@@ -306,6 +306,9 @@ struct Proxy {
     total: Arc<AtomicUsize>,
     /// Connections still open.
     active: Arc<AtomicUsize>,
+    /// The cut switch: while true, every connection through the proxy is
+    /// closed and a new one is closed as soon as it is accepted.
+    cut: tokio::sync::watch::Sender<bool>,
 }
 
 /// A TCP forwarder that waits `hold` before connecting each connection on.
@@ -314,15 +317,33 @@ async fn proxy(target: SocketAddr, hold: Duration) -> Proxy {
     let addr = l.local_addr().unwrap();
     let (total, active) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (t, a) = (total.clone(), active.clone());
+    let (cut, is_cut) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         while let Ok((mut inbound, _)) = l.accept().await {
             t.fetch_add(1, Ordering::SeqCst);
+            if *is_cut.borrow() {
+                continue;
+            }
             a.fetch_add(1, Ordering::SeqCst);
             let a = a.clone();
+            let mut is_cut = is_cut.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(hold).await;
-                if let Ok(mut out) = TcpStream::connect(target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                let forward = async {
+                    tokio::time::sleep(hold).await;
+                    if let Ok(mut out) = TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                };
+                // A proxy whose switch was dropped can never be cut.
+                let cut = async {
+                    if is_cut.wait_for(|cut| *cut).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                // Dropping `forward` closes both of its sockets.
+                tokio::select! {
+                    () = forward => {}
+                    () = cut => {}
                 }
                 a.fetch_sub(1, Ordering::SeqCst);
             });
@@ -332,6 +353,7 @@ async fn proxy(target: SocketAddr, hold: Duration) -> Proxy {
         addr,
         total,
         active,
+        cut,
     }
 }
 
@@ -1252,6 +1274,94 @@ async fn a_rolling_restart_after_two_restarts_reads_the_same_everywhere() {
     b.shutdown().await;
 }
 
+/// Regression (I3): nothing tested a partition. Both nodes count while
+/// they cannot reach each other; when the link returns, each reads the sum
+/// of both, exactly: nothing lost, nothing counted twice by the resync.
+#[tokio::test]
+async fn a_partition_heals_to_the_exact_sum() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    // Each node reaches the other only through a proxy with a cut switch.
+    let to_a = proxy(la.local_addr().unwrap(), Duration::ZERO).await;
+    let to_b = proxy(lb.local_addr().unwrap(), Duration::ZERO).await;
+    let (a, ta) = node(&pki, "edge-a", 1, la, &[("edge-b", to_b.addr)]);
+    let (b, tb) = node(&pki, "edge-b", 2, lb, &[("edge-a", to_a.addr)]);
+    let both_up = || is_up(&a, "edge-b") && is_up(&b, "edge-a");
+    eventually(10, "a and b up", both_up).await;
+    track(&ta, "client", 10);
+    track(&tb, "client", 20);
+    eventually(10, "both read 30", || {
+        read(&ta, "client") == 30 && read(&tb, "client") == 30
+    })
+    .await;
+    let resyncs = (peer(&a, "edge-b").resyncs, peer(&b, "edge-a").resyncs);
+
+    // The cut: every connection between them is closed and none gets through.
+    for p in [&to_a, &to_b] {
+        p.cut.send_replace(true);
+    }
+    eventually(10, "both see the link down", || {
+        !is_up(&a, "edge-b") && !is_up(&b, "edge-a")
+    })
+    .await;
+    eventually(10, "no connection is left open", || {
+        to_a.active.load(Ordering::SeqCst) + to_b.active.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    // Both count during the cut, on a key they share and on one of their own.
+    track(&ta, "client", 7);
+    track(&tb, "client", 9);
+    track(&ta, "only-a", 4);
+    track(&tb, "only-b", 6);
+    // Each enforces on its own count plus the last it received.
+    assert_eq!(read(&ta, "client"), 37);
+    assert_eq!(read(&tb, "client"), 39);
+    // A batch interval passes with the link down: the changes are taken
+    // and have no link to go to, so only the resync can carry them.
+    let attempts = to_a.total.load(Ordering::SeqCst) + to_b.total.load(Ordering::SeqCst);
+    eventually(20, "a redial was refused during the cut", || {
+        to_a.total.load(Ordering::SeqCst) + to_b.total.load(Ordering::SeqCst) > attempts
+    })
+    .await;
+    assert_eq!(
+        (ta.shared_stats().changed_pending, read(&tb, "only-a")),
+        (0, 0)
+    );
+    assert_eq!(read(&ta, "only-b"), 0);
+    assert!(!is_up(&a, "edge-b") && !is_up(&b, "edge-a"));
+
+    // The heal.
+    for p in [&to_a, &to_b] {
+        p.cut.send_replace(false);
+    }
+    eventually(30, "a and b up again", both_up).await;
+    eventually(10, "both read the exact sum", || {
+        read(&ta, "client") == 46 && read(&tb, "client") == 46
+    })
+    .await;
+    for t in [&ta, &tb] {
+        assert_eq!((read(t, "only-a"), read(t, "only-b")), (4, 6));
+    }
+    assert!(peer(&a, "edge-b").resyncs > resyncs.0);
+    assert!(peer(&b, "edge-a").resyncs > resyncs.1);
+    // And no more: after a later batch each way, the sums have not moved.
+    track(&ta, "after-a", 1);
+    track(&tb, "after-b", 1);
+    eventually(10, "a later batch arrived each way", || {
+        read(&tb, "after-a") == 1 && read(&ta, "after-b") == 1
+    })
+    .await;
+    for t in [&ta, &tb] {
+        assert_eq!(read(t, "client"), 46);
+        assert_eq!((read(t, "only-a"), read(t, "only-b")), (4, 6));
+        assert_eq!(t.shared_stats().folds, 0);
+    }
+    assert_eq!(peer(&a, "edge-b").updates_ignored, 0);
+    assert_eq!(peer(&b, "edge-a").updates_ignored, 0);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// What a raw peer has read from the mesh.
 #[derive(Default)]
 struct Seen {
@@ -1739,9 +1849,43 @@ async fn reconfigure_removes_a_node_and_keeps_the_other_link() {
         ),
     );
     eventually(10, "full mesh up", || {
-        is_up(&a, "edge-b") && is_up(&a, "edge-c") && is_up(&b, "edge-c")
+        [(&a, "edge-b"), (&a, "edge-c"), (&b, "edge-a")]
+            .into_iter()
+            .chain([(&b, "edge-c"), (&c, "edge-a"), (&c, "edge-b")])
+            .all(|(m, other)| is_up(m, other))
     })
     .await;
+    // Three nodes count one key: each reads the sum of all three, exactly.
+    // No node relays, so a sum above it would be a count taken twice.
+    let all = [&ta, &tb, &tc];
+    track(&ta, "sum", 3);
+    track(&tb, "sum", 5);
+    track(&tc, "sum", 11);
+    eventually(10, "every node reads 3 + 5 + 11", || {
+        all.iter().all(|t| read(t, "sum") == 19)
+    })
+    .await;
+    // And it stays the sum once every node has sent a later batch.
+    for (n, t) in all.iter().enumerate() {
+        track(t, &format!("later-{n}"), 1);
+    }
+    eventually(10, "a later batch from every node arrived", || {
+        all.iter()
+            .all(|t| (0..3).all(|n| read(t, &format!("later-{n}")) == 1))
+    })
+    .await;
+    for t in all {
+        assert_eq!(read(t, "sum"), 19);
+    }
+    for (m, others) in [
+        (&a, ["edge-b", "edge-c"]),
+        (&b, ["edge-a", "edge-c"]),
+        (&c, ["edge-a", "edge-b"]),
+    ] {
+        for other in others {
+            assert_eq!(peer(m, other).updates_ignored, 0);
+        }
+    }
     let before = peer(&a, "edge-b").disconnects;
 
     a.reconfigure(nodes(&[("edge-b", ab)]), one_table(&ta));

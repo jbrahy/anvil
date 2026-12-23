@@ -314,3 +314,180 @@ fn incarnations_of_one_node_read_the_same_in_any_order() {
         "folded {folded}, below the sum {below_sum}: the test checks nothing"
     );
 }
+
+/// Node `g` of three as node `x` numbers it: itself 0, the others 1 and 2.
+fn local(x: usize, g: usize) -> NodeId {
+    NodeId(u8::try_from((g + 3 - x) % 3).unwrap())
+}
+
+/// What the Mesh does on the link from node `from` to node `to`: only
+/// origins of the two ends cross, renumbered for the receiver. A third
+/// node's origin is never relayed.
+fn across(from: usize, to: usize, mut u: Update) -> Option<Update> {
+    let g = (from + usize::from(u.origin.node.0)) % 3;
+    if g != from && g != to {
+        return None;
+    }
+    u.origin.node = local(to, g);
+    Some(u)
+}
+
+/// A whole resync from `from` to `to`, as on a link that just connected.
+fn resync(tables: &[Table; 3], from: usize, to: usize) {
+    let mut cur = SnapshotCursor::default();
+    let mut out = Vec::new();
+    loop {
+        out.clear();
+        let done = tables[from].snapshot(local(from, to), &mut cur, 7, &mut out);
+        for u in out.drain(..) {
+            let u = across(from, to, u).expect("a snapshot held a third node's origin");
+            tables[to].merge(&u);
+        }
+        if done {
+            return;
+        }
+    }
+}
+
+/// Three nodes in a full mesh: random counting, batches that are delayed,
+/// reordered, duplicated and lost, and a rolling restart of two of them
+/// inside the window. After a resync on every link, all three read the same
+/// for every key and counter, and that is the two-bucket estimate over
+/// every event counted anywhere: nothing lost to a restart, nothing counted
+/// twice, no node relaying another's counts.
+#[test]
+fn three_tables_converge_through_loss_and_a_rolling_restart() {
+    // From 20 s into a bucket, for about 70 s: the run ends in the next
+    // bucket, where what the first processes counted still weighs.
+    let start = 1_000_000 * MIN + 20_000;
+    let clock = Arc::new(FakeClock::new(start));
+    let new = |incarnation| {
+        let me = Origin {
+            node: NodeId(0),
+            incarnation,
+        };
+        Table::new_shared(spec(), clock.clone(), me)
+    };
+    let mut tables = [new(100), new(200), new(300)];
+    // In flight from node i to node j: `wire[i][j]`.
+    let mut wire: [[Vec<Update>; 3]; 3] = Default::default();
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let (mut stored, mut dropped, mut duplicated) = (0, 0, 0);
+    let mut events: Vec<(u64, usize, u64)> = Vec::new();
+    for step in 0..2_400 {
+        // Node 0 restarts a third of the way in, node 1 at two thirds.
+        if step == 800 || step == 1_600 {
+            let x = step / 800 - 1;
+            // Its last counts reach both peers before it exits (a process
+            // that exits mid-batch loses them, which is documented).
+            for to in (0..3).filter(|&to| to != x) {
+                resync(&tables, x, to);
+            }
+            tables[x] = new(1_000 + step as u64);
+            // Its links come up: a resync each way, on each.
+            for other in (0..3).filter(|&o| o != x) {
+                resync(&tables, other, x);
+                resync(&tables, x, other);
+            }
+        }
+        let side = usize::try_from(rng.below(3)).unwrap();
+        let t = &tables[side];
+        match rng.below(10) {
+            0..=3 => {
+                let n = rng.below(KEYS);
+                let k = key(n);
+                let c = match rng.below(4) {
+                    0 | 1 => {
+                        t.track(&k);
+                        0
+                    }
+                    2 => {
+                        t.err(&k);
+                        1
+                    }
+                    _ => {
+                        let g = usize::try_from(rng.below(2)).unwrap();
+                        t.inc_gpc(&k, g);
+                        2 + g
+                    }
+                };
+                events.push((n, c, clock.now_ms()));
+            }
+            4 | 5 => {
+                // One batch, fanned out to both links.
+                let mut out = Vec::new();
+                t.take_changed(usize::try_from(1 + rng.below(8)).unwrap(), &mut out);
+                for to in (0..3).filter(|&to| to != side) {
+                    let sent = out.iter().cloned().filter_map(|u| across(side, to, u));
+                    wire[side][to].extend(sent);
+                }
+            }
+            6..=8 => {
+                let to = (side + 1 + usize::try_from(rng.below(2)).unwrap()) % 3;
+                let q = &mut wire[side][to];
+                if q.is_empty() {
+                    continue;
+                }
+                let i = usize::try_from(rng.below(q.len() as u64)).unwrap();
+                match rng.below(6) {
+                    0 => {
+                        q.swap_remove(i);
+                        dropped += 1;
+                    }
+                    1 => {
+                        duplicated += 1;
+                        stored += usize::from(tables[to].merge(&q[i]) == Merge::Stored);
+                    }
+                    _ => {
+                        stored += usize::from(tables[to].merge(&q.swap_remove(i)) == Merge::Stored);
+                    }
+                }
+            }
+            _ => clock.advance(rng.below(600)),
+        }
+    }
+    assert!(
+        stored > 100 && dropped > 30 && duplicated > 30,
+        "stored {stored}, dropped {dropped}, duplicated {duplicated}"
+    );
+    assert_eq!(
+        clock.now_ms() / MIN,
+        start / MIN + 1,
+        "the run must end in the bucket after the one it began in"
+    );
+    // Whatever is still in flight is lost; one resync on every link.
+    for from in 0..3 {
+        for to in (0..3).filter(|&to| to != from) {
+            resync(&tables, from, to);
+        }
+    }
+    let now = clock.now_ms();
+    let nb = now / MIN;
+    let mut nonzero = 0;
+    for k in 0..KEYS {
+        for (ci, c) in COUNTERS.into_iter().enumerate() {
+            let in_bucket = |bucket: u64| {
+                let n = events
+                    .iter()
+                    .filter(|&&(ek, ec, t)| ek == k && ec == ci && t / MIN == bucket)
+                    .count();
+                u64::try_from(n).unwrap()
+            };
+            let (cur, prev) = (in_bucket(nb), in_bucket(nb - 1));
+            let want = cur + prev * (MIN - now % MIN) / MIN;
+            for (n, t) in tables.iter().enumerate() {
+                assert_eq!(
+                    t.read(&key(k), c),
+                    want,
+                    "key #{k} counter {c:?} on node {n} is not the sum of all three"
+                );
+            }
+            nonzero += usize::from(want > 0);
+        }
+    }
+    assert!(nonzero > 20, "the final reads are mostly zero ({nonzero})");
+    for t in &tables {
+        let s = t.shared_stats();
+        assert_eq!((s.folds, s.origins_full, s.resets), (0, 0, 0));
+    }
+}
