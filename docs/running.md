@@ -3101,15 +3101,17 @@ Every file is answered with validators, and conditional and range requests are h
   and an ext4 or f2fs directory with casefolding, do not: there `/MEMBERS/report.pdf`
   opens `members/report.pdf`, while a rule that matches `/members/` (a `deny`, a payment
   or rate-limit rule, a route to another handler) does not match that spelling. The
-  hidden, backup and [`deny`](#deny) refusals of this handler fold names and do hold; a
-  path rule does not. `anvil validate` warns when it can tell (`warning:
+  hidden, backup and [`deny`](#deny) refusals of this handler allow for letter case and
+  for dots and spaces at the end of a name, and for nothing else: where a file also has an
+  8.3 short name (vfat, an SMB share of a volume that keeps them), `/GIT~1/config` opens
+  `.git/config` and is not refused. A path rule allows for none of these. `anvil validate` warns when it can tell (`warning:
   [handlers.static_files.<name>] root ... is on a filesystem that ignores letter case
   ...`): it reads at most 64 entries of the root, takes the first whose name has an ASCII
   letter, looks that name up again with the case of its letters swapped, and warns when
   the same file answers. It writes nothing, looks at the root directory only (not at a
   directory beneath it that has a casefold flag of its own), and says nothing when it
-  cannot tell (an empty root, no name with a letter). Serve files that a path rule guards
-  from a filesystem that keeps case, as Linux filesystems do unless set up otherwise.
+  cannot tell (an empty root, no name with a letter). Serve from a filesystem that keeps
+  names exactly as they are written, as Linux filesystems do unless set up otherwise.
 - **Dots and spaces at the end of a name.** Some filesystems drop them when they open a
   name (vfat, many SMB shares): there `/dump.sql.` and `/site.bak%20` open `dump.sql` and
   `site.bak`. The hidden, backup and [`deny`](#deny) refusals leave the dots and spaces at
@@ -3119,7 +3121,10 @@ Every file is answered with validators, and conditional and range requests are h
   serves the file named `report.pdf.` where it is a name of its own, and `report.pdf` where
   the filesystem drops the dot. Path rules in the config are not folded this way: on such a
   filesystem a rule on `/report.pdf` does not match `/report.pdf.`, which opens the same
-  file. Keep document roots on a filesystem that keeps names exactly as they are written.
+  file. Short names are not covered: where a file also has an 8.3 short name, that name
+  (`/DUMP~1.SQL` for `dump.sqlite`, `/GIT~1/` for `.git/`) is judged as it was sent and
+  can get past a refusal. Keep document roots on a filesystem that keeps names exactly as
+  they are written.
 - A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
   a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
   character and the like) is a 404 that never falls back, because a case-insensitive
@@ -3365,7 +3370,9 @@ root = "/srv/www/site"
 deny = [".sql", ".map", ".tfstate"]
 ```
 
-- At most 16 entries, each 1 to 32 characters from `A-Z a-z 0-9 . _ ~ -`.
+- At most 16 entries, each 1 to 32 characters from `A-Z a-z 0-9 . _ ~ -`. Dots at the
+  end of an entry are dropped (`".sql."` is `".sql"`), as they are from the name it is
+  compared with; an entry of dots alone is refused.
 - An entry is a suffix of a path segment, any segment: `/dump.sql` is refused, and so is
   everything beneath a directory named `old.sql/`. Write the dot. `"sql"` would also
   refuse `/mysql/setup.html` and `/nosql`.

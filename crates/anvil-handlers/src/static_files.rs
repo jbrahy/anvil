@@ -231,8 +231,21 @@ impl StaticFilesConfig {
                 format!("entry {bad:?} must be 1 to 32 characters from A-Z a-z 0-9 . _ ~ -"),
             ));
         }
+        // A segment is judged [without its trailing dots and spaces](without_trailing), so
+        // an entry is kept the same way: `.sql.` stays the refusal of `/dump.sql.`. An
+        // entry of dots alone would be left empty, which every name ends in.
+        if let Some(bad) = s.deny.iter().find(|d| without_trailing(d).is_empty()) {
+            return Err(key(
+                "deny",
+                format!("entry {bad:?} holds only dots, so it names no ending"),
+            ));
+        }
         // ASCII only (checked above), so lowercase is the whole folding of an entry.
-        let deny: Arc<[String]> = s.deny.iter().map(|d| d.to_ascii_lowercase()).collect();
+        let deny: Arc<[String]> = s
+            .deny
+            .iter()
+            .map(|d| without_trailing(d).to_ascii_lowercase())
+            .collect();
         // An `index` name that `deny` covers is not refused here (the default
         // `index.html` would make `deny = [".html"]` an error); it is skipped per request.
         if let Some(fb) = &s.fallback
@@ -1486,9 +1499,11 @@ pub fn case_insensitive_root_warning(name: &str, root: &Path) -> Option<String> 
             "[handlers.static_files.{name}] root {root:?} is on a filesystem that ignores \
              letter case, so path rules do not protect the files under it: a rule that \
              matches `/members/` does not match `/MEMBERS/`, which opens the same files. \
-             The hidden, backup and deny refusals of static_files do hold there. Serve \
-             from a filesystem that keeps case, or do not rely on a path rule to guard \
-             these files"
+             The hidden, backup and deny refusals of static_files allow for letter case \
+             and for dots and spaces at the end of a name, and for nothing else: where a \
+             file also has an 8.3 short name (vfat, an SMB share of a volume that keeps \
+             them), `/GIT~1/config` opens `.git/config` and is not refused. Serve from a \
+             filesystem that keeps names exactly as they are written"
         )
     })
 }
@@ -5145,6 +5160,32 @@ mod tests {
         assert_eq!(get(&h, "/dump.s").await.0, StatusCode::NOT_FOUND);
     }
 
+    // Regression caught (third re-review): the segment loses its trailing dots before
+    // `deny` judges it, so an entry that itself ends in a dot (`.sql.`) matches nothing
+    // any more and `/dump.sql.` is served; or an entry of dots alone becomes the empty
+    // entry, which every name ends in.
+    #[tokio::test]
+    async fn a_deny_entry_ending_in_a_dot_still_refuses() {
+        let dir = tempdir();
+        let p = dir.path();
+        for name in ["dump.sql.", "dump.sql", "DUMP2.SQL..", "ok.txt"] {
+            put(p, name, b"SECRET=1", 1_000_000_000);
+        }
+        let h = deny_handler(p, &[".sql.", ".Map..."], None, |_| {});
+        assert_eq!(&*h.config.deny, [".sql".to_owned(), ".map".to_owned()]);
+        for path in ["/dump.sql.", "/dump.sql", "/DUMP2.SQL.."] {
+            let r = h.run(&request(Method::GET, path)).await;
+            assert_bare(r, StatusCode::NOT_FOUND, path).await;
+        }
+        assert_eq!(get(&h, "/ok.txt").await.0, StatusCode::OK);
+        for bad in [".", "...", ""] {
+            let mut s = schema(p, None);
+            s.deny = vec![bad.to_owned()];
+            let e = refused(&s);
+            assert!(e.contains("deny") && e.contains(&format!("{bad:?}")), "{e}");
+        }
+    }
+
     // Regression caught: `fold` leaves U+0149 alone, so on APFS a name spelled with it
     // opens the file spelled with U+02BC and `n`, past a `deny` entry that covers it.
     #[test]
@@ -5294,6 +5335,12 @@ mod tests {
         if let Some(w) = w {
             assert!(w.starts_with("[handlers.static_files.t] root "), "{w}");
             assert!(w.contains("letter case") && w.contains("path rule"), "{w}");
+            // It promises no more than the refusals keep.
+            assert!(
+                !w.contains("do hold") && w.contains("8.3 short name"),
+                "{w}"
+            );
+            assert!(w.contains("`/GIT~1/config` opens `.git/config`"), "{w}");
         }
         // Nothing was written.
         let after: Vec<_> = std::fs::read_dir(p)
