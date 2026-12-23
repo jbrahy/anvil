@@ -3026,16 +3026,24 @@ Each running process counts under its own *origin*: the node's name plus the tim
 (`incarnation` in `show-peers`, in Unix milliseconds). A read sums every origin an entry holds.
 
 **Restart.** A restarted process is a new origin and starts with empty tables. As soon as a link connects,
-each side sends its whole shared tables, including what it holds *for the other node*: that is how the
-node gets its own earlier counts back, and why **a restart does not reset a limit** while another node is
-up. The old origin stays beside the new one and ages out with its windows.
+each side sends its whole shared tables: what this process counted, what the node's earlier processes
+counted, and what it holds *for the other node*. That is how the node gets its own earlier counts back,
+how a node restarted after it learns them too, and why **a restart does not reset a limit** while another
+node is up, nor does restarting the nodes one after another. The old origin stays beside the new one and
+ages out with its windows.
+
+- **Restart one node at a time, and wait until its links are `up` in `show-peers` and the tables have had
+  time to arrive (see the pace below) before the next.** A node passes on its earlier counts as it holds
+  them when a link connects. Two nodes restarted at the same
+  moment can each miss what the other counted before, even with a third node up (the third still has it
+  all, and enforces on it).
 
 - Until its first link is up, the restarted node enforces on what it has counted since the start alone. A
   lower-named node dials at once; a higher-named one is dialed by its peers on their next attempt (up to 10
   seconds apart by then) or dials itself after 3 seconds.
 - The tables arrive at the pace of a link, about 51,000 updates a second: a table with a million live keys
-  and one shared counter takes 20 seconds or more. More, because a resync carries the sender's own counts
-  and every origin it holds for the receiving node, each an update of its own.
+  and one shared counter takes 20 seconds or more. More, because a resync carries the sender's own counts,
+  its earlier processes' and every origin it holds for the receiving node, each an update of its own.
 - **A process that exits does not send its last batch**: up to 100 ms of its counts, and whatever was still
   queued, are lost to the other nodes.
 - Counts live in memory only. If every node is down at the same time, they are gone.

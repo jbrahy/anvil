@@ -579,8 +579,9 @@ impl Link<'_> {
         }
     }
 
-    /// Streams every agreed table: this node's origin and every origin of the
-    /// peer, 512 updates a frame, at most one frame per 10 ms, then `ResyncDone`.
+    /// Streams every agreed table: this node's origins (this process's and
+    /// its earlier incarnations) and every origin of the peer, 512 updates a
+    /// frame, at most one frame per 10 ms, then `ResyncDone`.
     async fn resync<W: AsyncWrite + Unpin>(
         &self,
         w: &mut Writer,

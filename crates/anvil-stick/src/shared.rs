@@ -523,7 +523,13 @@ impl Table {
         }
     }
 
-    /// Full contents for a resync: this process's origin and every origin of `for_node`, from `cursor`.
+    /// Full contents for a resync, from `cursor`: this process's origin, this node's earlier
+    /// incarnations, and every origin of `for_node`.
+    ///
+    /// The earlier incarnations are what this node counted before a restart,
+    /// which it only holds because a peer returned them. A node that
+    /// restarted since can learn them from nobody else: no node relays
+    /// another's counts.
     ///
     /// Returns true when the walk is done, false while more remains. Adds at
     /// most `max` updates and looks at no more than `max` entries (at least
@@ -558,7 +564,8 @@ impl Table {
                 let mut key = None;
                 let mut n = 0;
                 for (j, c) in slot.origins.iter_mut().enumerate() {
-                    if j != 0 && c.node != for_node {
+                    let mine = c.node == side.me.node && c.incarnation < side.me.incarnation;
+                    if j != 0 && c.node != for_node && !mine {
                         continue;
                     }
                     let origin = c.origin();
@@ -1570,6 +1577,39 @@ mod tests {
         assert!(t.snapshot(EDGE_C, &mut cur, 512, &mut out));
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|u| u.origin == ME || u.origin == c));
+    }
+
+    /// Regression (I1): only this process's origin was sent, so a node that
+    /// restarted after this one never learned what this node counted before
+    /// its own restart.
+    #[test]
+    fn snapshot_returns_this_nodes_earlier_incarnations_to_every_node() {
+        let (t, _) = roomy();
+        t.track(&key(1));
+        // What this node counted before its restart, back from a peer.
+        let earlier = of(0, ME.incarnation - 1);
+        assert_eq!(t.merge(&up(1, earlier, B0, 90, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(1), B0, 5, 0)), Merge::Stored);
+        for (node, others) in [(EDGE_B, vec![b(1)]), (EDGE_C, vec![])] {
+            let mut out = Vec::new();
+            let mut cur = SnapshotCursor::default();
+            assert!(t.snapshot(node, &mut cur, 512, &mut out));
+            let mut got: Vec<(Origin, u64)> = out.iter().map(|u| (u.origin, u.cur)).collect();
+            got.sort_by_key(|(o, _)| (o.node.0, o.incarnation));
+            let mut want = vec![(earlier, 90), (ME, 1)];
+            want.extend(others.into_iter().map(|o| (o, 5)));
+            assert_eq!(got, want, "for node {node:?}");
+        }
+        // Never a later incarnation of this node: no link accepts one, and
+        // a table that somehow holds one does not pass it on.
+        let (t, _) = roomy();
+        t.track(&key(1));
+        let later = of(0, ME.incarnation + 1);
+        assert_eq!(t.merge(&up(1, later, B0, 90, 0)), Merge::Stored);
+        let mut out = Vec::new();
+        assert!(t.snapshot(EDGE_B, &mut SnapshotCursor::default(), 512, &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].origin, ME);
     }
 
     #[test]

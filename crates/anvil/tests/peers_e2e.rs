@@ -520,6 +520,38 @@ fn restart_does_not_reset_the_limit() {
     assert!(b.seen(85));
 }
 
+/// Regression caught (I1): a node sends its peer what it counted in this run and what it
+/// holds for the peer, never what it counted itself before its own restart. Restarting
+/// edge-a and then edge-b inside one window then leaves edge-b without edge-a's earlier
+/// count, and a client limited everywhere gets a new allowance on edge-b.
+#[test]
+fn a_rolling_restart_does_not_reset_the_limit() {
+    let _t = Timed::start("a_rolling_restart_does_not_reset_the_limit");
+    let ca = Ca::new();
+    let (a, b, mut pa, mut pb) = pair(&ca);
+    assert_eq!(a.send(90), 0);
+    until("edge-b counts edge-a's 90", || b.seen(85));
+    pa.stop();
+    drop(pa);
+    let _pa = a.start(true);
+    until("the restarted edge-a has its count back", || a.seen(70));
+    // Now edge-b: every request was counted by edge-a's first run, which is gone, so only
+    // the restarted edge-a can tell the restarted edge-b.
+    pb.stop();
+    drop(pb);
+    let _pb = b.start(true);
+    until(
+        "the restarted edge-b has the count of edge-a's first run",
+        || b.seen(70),
+    );
+    let refused = b.send(40);
+    assert!(
+        refused >= 10,
+        "90 before both restarts and 40 after, limit {LIMIT}: only {refused} refused on edge-b"
+    );
+    assert!(a.seen(70), "edge-a still enforces it too");
+}
+
 /// Regression caught: a table whose `shared` flips on reload keeps its entries (wall-clock
 /// buckets read on the process clock freeze), or the mesh keeps exchanging a table the
 /// config no longer shares.

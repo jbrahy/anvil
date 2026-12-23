@@ -1132,6 +1132,126 @@ async fn restart_gets_its_counts_back() {
     b.shutdown().await;
 }
 
+/// A mesh for `name` on `listener` with one fresh table, its peers `others`.
+fn node(
+    pki: &Pki,
+    name: &str,
+    incarnation: u64,
+    listener: TcpListener,
+    others: &[(&str, SocketAddr)],
+) -> (Mesh, Arc<Table>) {
+    let t = table(incarnation);
+    let m = Mesh::start(
+        listener,
+        config(
+            name,
+            incarnation,
+            pki.tls(name),
+            nodes(others),
+            one_table(&t),
+            fixed(),
+        ),
+    );
+    (m, t)
+}
+
+/// A listener on `addr` again, once the process that held it has gone.
+async fn rebind(addr: SocketAddr) -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(l) => return l,
+            Err(e) => assert!(Instant::now() < deadline, "cannot bind {addr} again: {e}"),
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Regression (I1): a resync carried this process's origin and the
+/// receiver's, never this node's own earlier incarnations. Restarting
+/// edge-a and then edge-b inside one window lost what edge-a had counted
+/// before its restart: edge-b read 5 where the truth was 95.
+#[tokio::test]
+async fn a_rolling_restart_keeps_the_first_nodes_earlier_counts() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    let (a, ta) = node(&pki, "edge-a", 1, la, &[("edge-b", ab)]);
+    let (b, tb) = node(&pki, "edge-b", 2, lb, &[("edge-a", aa)]);
+    track(&ta, "client", 90);
+    eventually(10, "b holds a's 90", || read(&tb, "client") == 90).await;
+
+    // Edge-a restarts and has its 90 back from edge-b.
+    a.shutdown().await;
+    drop(ta);
+    let (a, ta) = node(&pki, "edge-a", 1_000, rebind(aa).await, &[("edge-b", ab)]);
+    eventually(10, "a reads its 90 again", || read(&ta, "client") == 90).await;
+    track(&ta, "client", 5);
+    eventually(10, "b reads 95", || read(&tb, "client") == 95).await;
+
+    // Then edge-b restarts, inside the same window: only edge-a can tell it.
+    b.shutdown().await;
+    drop(tb);
+    let (b, tb) = node(&pki, "edge-b", 2_000, rebind(ab).await, &[("edge-a", aa)]);
+    eventually(10, "the restarted b reads all 95", || {
+        read(&tb, "client") == 95
+    })
+    .await;
+    assert_eq!(read(&ta, "client"), 95);
+    assert_eq!(peer(&b, "edge-a").updates_ignored, 0);
+    assert_eq!(peer(&a, "edge-b").updates_ignored, 0);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// The quota and the rolling restart together: edge-a restarts twice and
+/// then edge-b once, all inside one window. Edge-a's two earlier runs are
+/// kept as the larger of the two (90, not 110), and every process, however
+/// it learned of them, reads the same.
+#[tokio::test]
+async fn a_rolling_restart_after_two_restarts_reads_the_same_everywhere() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    let (mut a, mut ta) = node(&pki, "edge-a", 1, la, &[("edge-b", ab)]);
+    let (b, tb) = node(&pki, "edge-b", 2, lb, &[("edge-a", aa)]);
+    track(&ta, "client", 90);
+    eventually(10, "b holds a's 90", || read(&tb, "client") == 90).await;
+    // The second run counts 20 (b reads the sum, 110), the third 5.
+    for (incarnation, more, on_a, on_b) in [(1_000, 20, 110, 110), (2_000, 5, 95, 95)] {
+        a.shutdown().await;
+        drop(ta);
+        (a, ta) = node(
+            &pki,
+            "edge-a",
+            incarnation,
+            rebind(aa).await,
+            &[("edge-b", ab)],
+        );
+        track(&ta, "client", more);
+        eventually(10, "a has its earlier runs back", || {
+            read(&ta, "client") == on_a
+        })
+        .await;
+        eventually(10, "b has a's new run", || read(&tb, "client") == on_b).await;
+    }
+    assert_eq!(tb.shared_stats().folds, 1);
+    b.shutdown().await;
+    drop(tb);
+    let (b, tb) = node(&pki, "edge-b", 3_000, rebind(ab).await, &[("edge-a", aa)]);
+    eventually(10, "the restarted b reads what a reads", || {
+        read(&tb, "client") == 95
+    })
+    .await;
+    assert_eq!(read(&ta, "client"), 95);
+    // Counting goes on from there on both.
+    track(&tb, "client", 3);
+    eventually(10, "a reads b's 3", || read(&ta, "client") == 98).await;
+    assert_eq!(read(&tb, "client"), 98);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// What a raw peer has read from the mesh.
 #[derive(Default)]
 struct Seen {
