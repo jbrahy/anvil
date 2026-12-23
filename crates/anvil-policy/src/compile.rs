@@ -748,8 +748,9 @@ impl Compiler<'_> {
     /// A site's `access_log`: its file as written and its `skip` prefixes, each a valid
     /// request path compared decoded, as a rule's `path = { prefix }` is. `skip` needs
     /// `file`, holds at most [`MAX_SKIP`] prefixes, none over [`MAX_SKIP_PREFIX`] bytes as
-    /// written and none holding `;`, which no path could match in every view. Whether the file may be written is the
-    /// config loader's check (`anvil_config::paths::access_log_problems`), not this one.
+    /// written and none holding `;`, which no path could match in every view. Whether the
+    /// file may be written is the config loader's check
+    /// (`anvil_config::paths::access_log_problems`), not this one.
     fn access_log(
         &mut self,
         owner: &str,

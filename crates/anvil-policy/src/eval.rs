@@ -804,3 +804,40 @@ fn not_found() -> Outcome {
         body: String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site_skipping(decoded: &str) -> CompiledSite {
+        CompiledSite {
+            upstream: None,
+            rules: Vec::new(),
+            response: Vec::new(),
+            log_file: Some("/var/log/anvil/a.log".into()),
+            skip: vec![SkipPrefix {
+                written: decoded.to_owned(),
+                decoded: decoded.to_owned(),
+            }],
+        }
+    }
+
+    /// The compiler refuses a `skip` prefix holding `;`, so only a hand-built site can
+    /// carry one. Should one ever get through, the every-view loop still decides: the
+    /// path without its parameters is `/healthz/x`, which is not under `/healthz;a`.
+    #[test]
+    fn a_skip_prefix_with_parameters_does_not_skip_on_one_view() {
+        let site = site_skipping("/healthz;a");
+        let path = NormalizedPath::parse("/healthz;a/x").unwrap();
+        assert_eq!(path.decoded(), "/healthz;a/x");
+        assert_eq!(path.unparamed(), Some("/healthz/x"));
+        assert!(site.skip_prefix(&path).is_none());
+        // The same site does skip a path that is under the prefix in its only view.
+        let plain = site_skipping("/healthz");
+        let under = NormalizedPath::parse("/healthz/x").unwrap();
+        assert_eq!(
+            plain.skip_prefix(&under).map(|p| p.decoded.as_str()),
+            Some("/healthz")
+        );
+    }
+}
