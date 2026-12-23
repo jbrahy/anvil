@@ -33,6 +33,14 @@ fn validate_kitchen_sink_example_ok() {
     for dir in ["admin", "extra", "www"] {
         std::fs::create_dir_all(run.join(dir)).unwrap();
     }
+    // The log directory the example's `access_log` names: made for the logs, mode 0750.
+    let logs = run.join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
     let config = root.join(example).join("anvil.toml");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text.replace(RUN_DIR, run.to_str().unwrap())).unwrap();
