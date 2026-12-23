@@ -1064,39 +1064,122 @@ fn bodiless(r: &Resp, len: usize, what: &str) {
 /// sent a 304 with `Content-Length: 0`, whatever the file's length, because the handler
 /// leaves the body out and anvil wrote the length of what it was handed. RFC 9110 section
 /// 8.6 forbids a length there that is not the GET's or the 200's (a cache may store it,
-/// or drop its copy). A handler's HEAD or 304 answer without a body now names no length,
-/// on both protocols; one that hands over its body keeps the true length
-/// (`http1_framing_is_that_of_a_local_answer`).
+/// or drop its copy), and section 9.3.2 asks a HEAD for the headers of the GET.
+///
+/// A HEAD now carries exactly the `Content-Length` of the GET of the same request, on
+/// both protocols: for a file, an empty file, a precompressed copy and an error page. A
+/// 304 carries none. The access log counts no body bytes for either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_handler_head_or_304_without_a_body_names_no_length() {
+async fn a_static_head_names_the_length_of_the_get_and_a_304_names_none() {
     let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
     let p = www.path();
-    std::fs::write(p.join("a.txt"), "hello static").unwrap();
-    std::fs::write(p.join("404.html"), "<h1>no such page</h1>").unwrap();
+    for (name, data, secs) in [
+        ("a.txt", "hello static", 60),
+        ("empty.txt", "", 60),
+        ("app.js", "console.log('the original script');", 60),
+        ("app.js.br", "BR-BYTES", 30),
+        ("404.html", "<h1>no such page</h1>", 60),
+    ] {
+        std::fs::write(p.join(name), data).unwrap();
+        age(&p.join(name), secs);
+    }
     for proto in PROTOS {
-        let s = start_static(proto, p, "error_pages = { 404 = \"404.html\" }").await;
-        let full = s.get(proto, "/a.txt").await;
-        assert_eq!(full.header("content-length"), Some("12"), "{proto:?}");
-        let etag = full.header("etag").unwrap().to_owned();
-        let current = ("if-none-match", etag.as_str());
-        for (method, path, header, status) in [
-            ("HEAD", "/a.txt", None, 200),
-            ("HEAD", "/a.txt", Some(("range", "bytes=2-5")), 206),
-            ("GET", "/a.txt", Some(current), 304),
-            ("HEAD", "/a.txt", Some(current), 304),
-            ("HEAD", "/missing", None, 404),
+        let keys = "error_pages = { 404 = \"404.html\" }\nprecompressed = [\"br\"]";
+        let s = start_static(proto, p, keys).await;
+        let mut lines = 0;
+        for (path, header, status, len) in [
+            ("/a.txt", None, 200, "12"),
+            ("/empty.txt", None, 200, "0"),
+            ("/app.js", None, 200, "35"),
+            ("/app.js", Some(("accept-encoding", "br")), 200, "8"),
+            ("/a.txt", Some(("range", "bytes=2-5")), 206, "4"),
+            ("/missing", None, 404, "21"),
         ] {
-            let what = format!("{proto:?} {method} {path} {header:?}");
+            let what = format!("{proto:?} {path} {header:?}");
             let headers: Vec<_> = header.into_iter().collect();
-            let r = s.send(proto, method, path, &headers).await;
-            assert_eq!(r.status, status, "{what}");
+            let get = s.send(proto, "GET", path, &headers).await;
+            assert_eq!(get.status, status, "{what}");
+            assert_eq!(get.header("content-length"), Some(len), "{what}");
+            assert_eq!(get.body.len().to_string(), len, "{what}");
+            let head = s.send(proto, "HEAD", path, &headers).await;
+            assert_eq!(head.status, status, "{what}");
+            assert_eq!(head.body, "", "{what}");
+            assert_eq!(head.header("content-length"), Some(len), "{what}");
+            lines += 2;
+            // The log: the GET's bytes, and none for the HEAD.
+            let line = s.line(lines).await;
+            assert_eq!(line["method"], "HEAD", "{what}: {line}");
+            assert_eq!(line["outcome"], "handler", "{what}: {line}");
+            assert_eq!(line["status"], status, "{what}: {line}");
+            assert_eq!(line["bytes"], 0, "{what}: {line}");
+            let line = s.line(lines - 1).await;
+            assert_eq!(line["bytes"].to_string(), len, "{what}: {line}");
+        }
+        let etag = s
+            .get(proto, "/a.txt")
+            .await
+            .header("etag")
+            .unwrap()
+            .to_owned();
+        lines += 1;
+        for method in ["GET", "HEAD"] {
+            let what = format!("{proto:?} {method} 304");
+            let current = [("if-none-match", etag.as_str())];
+            let r = s.send(proto, method, "/a.txt", &current).await;
+            assert_eq!(r.status, 304, "{what}");
             assert_eq!(r.body, "", "{what}");
             assert_eq!(r.header("content-length"), None, "{what}");
+            lines += 1;
+            let line = s.line(lines).await;
+            assert_eq!(line["outcome"], "handler", "{what}: {line}");
+            assert_eq!(line["status"], 304, "{what}: {line}");
+            assert_eq!(line["bytes"], 0, "{what}: {line}");
         }
-        // The bodies themselves keep their lengths.
-        let r = s.get(proto, "/missing").await;
-        assert_eq!(r.header("content-length"), Some("21"), "{proto:?}");
     }
+}
+
+/// HEAD, a 304 and a plain GET on one HTTP/1 connection: a HEAD answer names a length and
+/// a 304 names none, and neither is followed by a body, so each next answer starts where
+/// it should and the connection stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_head_and_304_keep_an_http1_connection_in_step() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::write(www.path().join("a.txt"), "hello static").unwrap();
+    let s = start_static(Proto::H1, www.path(), "").await;
+    let mut c = Reader::new(TcpStream::connect(s.addr).await.unwrap());
+
+    c.stream
+        .write_all(b"HEAD /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_response(&mut c, true).await.expect("the HEAD answer");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length").as_deref(), Some("12"));
+    assert_eq!(head.header("connection"), None);
+    let etag = head.header("etag").expect("an ETag");
+
+    let conditional =
+        format!("GET /a.txt HTTP/1.1\r\nHost: a.test\r\nIf-None-Match: {etag}\r\n\r\n");
+    c.stream.write_all(conditional.as_bytes()).await.unwrap();
+    let r = read_response(&mut c, false).await.expect("the 304");
+    assert_eq!(r.status, 304);
+    assert_eq!(r.header("content-length"), None);
+    assert_eq!(r.header("etag"), Some(etag));
+    assert_eq!(r.header("connection"), None);
+
+    c.stream.write_all(get("/a.txt").as_bytes()).await.unwrap();
+    let r = read_response(&mut c, false).await.expect("the GET answer");
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"hello static"[..]));
+    assert_eq!(r.header("content-length").as_deref(), Some("12"));
+
+    // Nothing was left over, and nothing more comes.
+    c.stream
+        .write_all(b"GET /a.txt HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.expect("the last answer");
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"hello static"[..]));
+    assert!(c.closed().await, "nothing follows the last answer");
 }
 
 /// 4a-1 Task 2 through the server: a file is answered with a weak `ETag` and a

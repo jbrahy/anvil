@@ -3133,8 +3133,8 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
   resumes a download with `If-Range` therefore starts again from the first byte; one that
   sends `Range` alone gets the range.
 - The condition is judged before the range: a request with both that matches is a 304.
-- HEAD gets the status and headers of the GET, without a body. A HEAD answer and a 304
-  carry no `Content-Length`; every answer with a body carries its length.
+- HEAD gets the status and headers of the GET, without a body. Its `Content-Length` is
+  the length of the body the GET is sent. A 304 carries no `Content-Length`.
 
 #### index and try_files
 
@@ -3254,8 +3254,8 @@ error_pages = { 404 = "errors/404.html", 500 = "errors/500.html" }
   page. The media type is taken from the page's name. A 405 keeps `Allow: GET, HEAD`.
 - The page is the body of an error, not a file being served: it carries no `ETag`,
   `Last-Modified`, `Accept-Ranges` or `Vary`, is never answered 304 or 206, and no
-  precompressed copy is sent in its place. A HEAD gets the status and `Content-Type`
-  without a body.
+  precompressed copy is sent in its place. A HEAD gets the status, `Content-Type` and
+  the page's `Content-Length` without a body.
 - Only this handler's 404, 405 and 500 have a page. Its 301 and 416, and the errors anvil
   answers for a handler (503 over the in-flight limit, 504 past the time limit, 500 when
   the handler fails), do not.

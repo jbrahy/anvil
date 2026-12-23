@@ -59,9 +59,13 @@
 //! error is answered. A page that cannot be sent then leaves the status with an empty
 //! body. No other status has a page, and a page is never revalidated, ranged or swapped
 //! for a sidecar. HEAD opens the page and checks its length but does not read it.
+//!
+//! HEAD: the answer holds no body, and states the length of the body a GET of the same
+//! request gets as a [`HeadLength`] (the file's, the sidecar's or the error page's, from
+//! the handle that was opened), which anvil sends as `Content-Length`. A 304 states none.
 
 use crate::http_cache::{self, Conditional, RangeOutcome};
-use crate::{Handler, HandlerFuture, HandlerRequest, Response};
+use crate::{Handler, HandlerFuture, HandlerRequest, HeadLength, Response};
 use anvil_config::schema::{Precompressed, StaticFiles};
 use bytes::Bytes;
 use http::header::{
@@ -450,6 +454,11 @@ impl StaticFilesHandler {
                     }
                     RangeOutcome::Ignore => (StatusCode::OK, None, body),
                 };
+                // A HEAD is sent no body, so the length of the one a GET gets is stated
+                // apart. A 304 has no length to state.
+                let head_length = (*request.method() == Method::HEAD
+                    && status_code != StatusCode::NOT_MODIFIED)
+                    .then(|| HeadLength(body.len() as u64));
                 let body = if *request.method() == Method::HEAD {
                     Bytes::new()
                 } else {
@@ -457,6 +466,9 @@ impl StaticFilesHandler {
                 };
                 let mut r = http::Response::new(body);
                 *r.status_mut() = status_code;
+                if let Some(length) = head_length {
+                    r.extensions_mut().insert(length);
+                }
                 let h = r.headers_mut();
                 // A 304 and a 416 describe no body, so they name no media type and no ranges.
                 if matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
@@ -542,10 +554,13 @@ impl StaticFilesHandler {
         .await
         .ok()
         .flatten();
-        if let Some((content_type, body)) = page {
+        if let Some((content_type, body, len)) = page {
             r.headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
             *r.body_mut() = body;
+            if !read {
+                r.extensions_mut().insert(HeadLength(len));
+            }
         }
         r
     }
@@ -610,12 +625,15 @@ struct Lookup<'a> {
 /// With `read` false (a HEAD) every check but the read is made and the body is empty, so
 /// the status and headers are GET's without a megabyte read to discard. The two differ
 /// only for a page that opens and then fails to read or grows past the cap while read.
+///
+/// The last value is the page's length: of the bytes read, or with `read` false the
+/// length its open handle's `fstat` gave.
 fn error_page(
     root: &OwnedFd,
     rel: &str,
     deny: &[String],
     read: bool,
-) -> Option<(&'static str, Bytes)> {
+) -> Option<(&'static str, Bytes, u64)> {
     if never_served(rel, deny) {
         return None;
     }
@@ -627,12 +645,13 @@ fn error_page(
     }
     let media = content_type(Path::new(rel));
     if !read {
-        return Some((media, Bytes::new()));
+        return Some((media, Bytes::new(), meta.len));
     }
     #[cfg(test)]
     ERROR_PAGE_READS.with(|n| n.set(n.get() + 1));
     let body = read_capped(file, MAX_FILE_LEN).ok()??;
-    Some((media, Bytes::from(body)))
+    let len = body.len() as u64;
+    Some((media, Bytes::from(body), len))
 }
 
 /// The configured sidecar codings the request's `Accept-Encoding` allows, in the order
@@ -2328,6 +2347,49 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
     }
 
+    // Regression caught: a HEAD answer does not say how long the body it left out is, so
+    // anvil can send no `Content-Length` (or sends 0); or a 304 or a GET states one.
+    #[tokio::test]
+    async fn a_head_answer_states_the_length_of_the_body_a_get_is_sent() {
+        let stated = |r: &Response| r.extensions().get::<HeadLength>().copied();
+        let (dir, h) = validated();
+        let r = h.run(&request(Method::HEAD, "/a.txt")).await;
+        assert_eq!(stated(&r), Some(HeadLength(5)));
+        assert!(body(r).await.is_empty());
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(stated(&r), None, "a GET hands over the body itself");
+        for method in [Method::GET, Method::HEAD] {
+            let r = h
+                .run(&conditional(method, "/a.txt", &[(IF_NONE_MATCH, "*")]))
+                .await;
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(stated(&r), None, "a 304 has no length");
+        }
+        // No page for this 404: nothing is known, nothing is stated.
+        let r = h.run(&request(Method::HEAD, "/missing")).await;
+        assert_eq!(stated(&r), None);
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let r = h.run(&request(Method::HEAD, "/a.txt")).await;
+        assert_eq!(stated(&r), Some(HeadLength(0)), "an empty file");
+
+        // A sidecar: its own length, not the original's.
+        let dir = css_root();
+        let h = sidecar_handler(dir.path(), &[Br, Zst, Gz]);
+        let r = h.run(&accepting(Method::HEAD, "/a.css", "br")).await;
+        assert_eq!(stated(&r), Some(HeadLength(CSS_BR.len() as u64)));
+        let r = h.run(&request(Method::HEAD, "/a.css")).await;
+        assert_ne!(stated(&r), Some(HeadLength(CSS_BR.len() as u64)));
+        assert!(stated(&r).is_some());
+
+        // An error page: the length its handle gave, though the page is not read.
+        let dir = pages_root();
+        let h = pages_handler(dir.path(), &[(404, "errors/404.html")], &[]);
+        let r = h.run(&request(Method::HEAD, "/missing")).await;
+        assert_eq!(stated(&r), Some(HeadLength(b"<h1>gone</h1>".len() as u64)));
+        let r = h.run(&request(Method::GET, "/missing")).await;
+        assert_eq!(stated(&r), None);
+    }
+
     #[tokio::test]
     async fn head_with_range_has_headers_and_no_body() {
         let (_dir, h) = validated();
@@ -3670,7 +3732,7 @@ mod tests {
             fall_back(&root, &lookup(&[])),
             Resolved::File { .. }
         ));
-        let (media, bytes) = error_page(&root, "errors/404.html", &[], true).unwrap();
+        let (media, bytes, _) = error_page(&root, "errors/404.html", &[], true).unwrap();
         assert_eq!(
             (media, &bytes[..]),
             ("text/html; charset=utf-8", &b"<h1>gone</h1>"[..])
@@ -4094,10 +4156,10 @@ mod tests {
         let root = rustix::fs::open(p, flags, Mode::empty()).unwrap();
         let reads = || ERROR_PAGE_READS.with(std::cell::Cell::get);
         let before = reads();
-        let (media, bytes) = error_page(&root, "errors/404.html", &[], false).unwrap();
+        let (media, bytes, _) = error_page(&root, "errors/404.html", &[], false).unwrap();
         assert_eq!((media, bytes.len()), ("text/html; charset=utf-8", 0));
         assert_eq!(reads(), before, "HEAD read the page");
-        let (media, bytes) = error_page(&root, "errors/404.html", &[], true).unwrap();
+        let (media, bytes, _) = error_page(&root, "errors/404.html", &[], true).unwrap();
         assert_eq!((media, bytes.len()), ("text/html; charset=utf-8", 5));
         assert_eq!(reads(), before + 1);
     }

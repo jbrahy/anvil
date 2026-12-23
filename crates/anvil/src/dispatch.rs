@@ -546,12 +546,13 @@ async fn send_parts<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     close: bool,
     entry: &mut Entry<'_>,
 ) -> bool {
-    let cl = parts.content_length(&head.method).map(|n| n as u64);
+    let cl = parts.content_length(&head.method);
     let LocalParts {
         status,
         headers,
         body,
         outcome,
+        ..
     } = parts;
     entry.outcome = outcome;
     let len = body.len() as u64;
