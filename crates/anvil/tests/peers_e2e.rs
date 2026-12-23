@@ -395,6 +395,16 @@ impl Node {
             .unwrap_or(Value::Null)
     }
 
+    /// The `shared` object of table `table` in `show-stick`: null for an unshared table.
+    fn shared_events(&self, table: &str) -> Value {
+        let r = self.admin("show-stick");
+        r["tables"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["table"] == table))
+            .expect("no such table")["shared"]
+            .clone()
+    }
+
     /// Entries in table `table`, from `show-stick`.
     fn entries(&self, table: &str) -> u64 {
         let r = self.admin("show-stick");
@@ -462,6 +472,12 @@ fn limit_holds_across_two_nodes() {
     // The link carried counts and nothing else: no update was refused on either side.
     assert_eq!(a.peer(&b)["updates_ignored"], 0);
     assert_eq!(b.peer(&a)["updates_ignored"], 0);
+    // A shared table shows what its merges did, as numbers and nothing else (I4).
+    let quiet = json!({ "resets": 0, "too_far_ahead": 0, "origins_full": 0, "folds": 0 });
+    for n in [&a, &b] {
+        assert_eq!(n.shared_events("per_ip"), quiet);
+        assert_eq!(n.shared_events("per_token"), quiet);
+    }
 
     // The same two nodes with `shared = false`: each counts alone.
     let (c, d) = (Node::new(&ca, "edge-a"), Node::new(&ca, "edge-b"));
@@ -480,6 +496,11 @@ fn limit_holds_across_two_nodes() {
     let (mut pc, _pd) = (c.start(true), d.start(true));
     linked(&c, &d, 0);
     assert_eq!(c.send(60) + d.send(60), 0, "an unshared table was shared");
+    assert_eq!(
+        c.shared_events("per_ip"),
+        Value::Null,
+        "an unshared table's row is as before"
+    );
     assert!(c.seen(56) && d.seen(56), "each node counted its own 60");
     assert!(
         pc.stderr()

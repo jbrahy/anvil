@@ -18,7 +18,7 @@ use anvil_acme::scheduler::Activity;
 use anvil_peers::{LinkState, PeerStatus};
 use anvil_policy::DataFile;
 use anvil_proxy::{AdminState, UnknownServer};
-use anvil_stick::TableStats;
+use anvil_stick::{SharedStats, TableStats};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, renameat};
 use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
@@ -837,6 +837,23 @@ struct StickTableReport {
     entries: usize,
     evictions: u64,
     totals: StickTotals,
+    /// Only for a `shared` table, so an unshared table's row is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<StickShared>,
+}
+
+/// What a shared table's merges did since the table was made. Numbers only.
+#[derive(Serialize)]
+struct StickShared {
+    /// Windows dropped for being more than one ahead of this clock (the
+    /// clock was stepped back): the one way a shared count is lost.
+    resets: u64,
+    /// Counts ignored for being more than one window ahead of this clock.
+    too_far_ahead: u64,
+    /// Counts refused by an entry already holding 16 live origins.
+    origins_full: u64,
+    /// Times a node's third origin made its two oldest share one place.
+    folds: u64,
 }
 
 /// Per stored counter; a counter the table does not store is left out.
@@ -853,7 +870,23 @@ struct StickTotals {
 }
 
 impl StickTableReport {
-    fn new(table: String, stats: TableStats) -> StickTableReport {
+    fn new(table: String, stats: TableStats, shared: Option<SharedStats>) -> StickTableReport {
+        // Taken apart without `..`: a field added to `SharedStats` does not
+        // compile until someone has decided whether it may be shown.
+        let shared = shared.map(
+            |SharedStats {
+                 origins_full,
+                 too_far_ahead,
+                 resets,
+                 folds,
+                 changed_pending: _,
+             }| StickShared {
+                resets,
+                too_far_ahead,
+                origins_full,
+                folds,
+            },
+        );
         StickTableReport {
             table,
             size: stats.capacity,
@@ -865,6 +898,7 @@ impl StickTableReport {
                 conn_cur: stats.conn_cur,
                 gpc: stats.gpc,
             },
+            shared,
         }
     }
 }
@@ -879,7 +913,10 @@ fn show_stick(handle: &ReloadHandle) -> AdminResponse {
         .tables()
         .load()
         .iter()
-        .map(|(name, table)| StickTableReport::new(name.clone(), table.stats()))
+        .map(|(name, table)| {
+            let shared = table.is_shared().then(|| table.shared_stats());
+            StickTableReport::new(name.clone(), table.stats(), shared)
+        })
         .collect();
     AdminResponse::success(&StickReport { tables })
 }
@@ -1154,13 +1191,44 @@ mod tests {
             conn_cur: _,
             gpc: _,
         } = stats.clone();
+        let unshared = StickTableReport::new("plain".to_string(), stats.clone(), None);
+        assert!(
+            unshared.shared.is_none(),
+            "an unshared table's row is as before"
+        );
+        let events = SharedStats {
+            origins_full: 8,
+            too_far_ahead: 9,
+            resets: 10,
+            folds: 11,
+            changed_pending: 12,
+        };
+        let SharedStats {
+            origins_full: _,
+            too_far_ahead: _,
+            resets: _,
+            folds: _,
+            changed_pending: _,
+        } = events.clone();
         let StickTableReport {
             table,
             size,
             entries,
             evictions,
             totals,
-        } = StickTableReport::new("configured".to_string(), stats);
+            shared,
+        } = StickTableReport::new("configured".to_string(), stats, Some(events));
+        let Some(StickShared {
+            resets,
+            too_far_ahead,
+            origins_full,
+            folds,
+        }) = shared
+        else {
+            panic!("a shared table's row has no shared events");
+        };
+        let events: [u64; 4] = [resets, too_far_ahead, origins_full, folds];
+        assert_eq!(events, [10, 9, 8, 11]);
         let StickTotals {
             http_req,
             http_err,

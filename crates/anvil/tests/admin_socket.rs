@@ -917,6 +917,18 @@ struct StickRow {
     entries: u64,
     evictions: u64,
     totals: StickCounts,
+    /// Only for a `shared` table.
+    shared: Option<StickShared>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct StickShared {
+    resets: u64,
+    too_far_ahead: u64,
+    origins_full: u64,
+    folds: u64,
 }
 
 #[derive(Deserialize)]
@@ -984,6 +996,10 @@ fn show_stick_never_contains_raw_key() {
         panic!("expected two tables")
     };
     assert_eq!(ip.table, "per_ip");
+    assert!(
+        ip.shared.is_none() && token.shared.is_none(),
+        "an unshared table's row has no shared events"
+    );
     assert_eq!((ip.size, ip.entries, ip.evictions), (100, 1, 0));
     assert_eq!(ip.totals.http_req, Some(3));
     assert_eq!(ip.totals.http_err, Some(0));

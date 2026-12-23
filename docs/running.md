@@ -1875,7 +1875,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-config` | none | `config`, `loaded_at`, the counts `validate` prints, `policy_hash`, `drain` (`serving`, `draining`, `drained`), `client_connections`, `upgrade` (`none`, `under_way`, `committed`), `instance` (a random id of the process). |
 | `show-certs` | none | The certificate plan (`acme`, `names`, `planned`, `issuable`, `unissuable`) and `certificates`: `name`, `status` (`valid`, `renewing`, `error`), `not_after`, `last_attempt`. |
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
-| `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
+| `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`, and for a [`shared`](#peers) table `shared`: the counts `resets`, `too_far_ahead`, `origins_full`, `folds` (see [Clocks](#clocks) and [Restart, reload and upgrade](#restart-reload-and-upgrade)). Never a key. |
 | `show-peers` | none | This node's `node` name and `incarnation`, and `peers`: `node`, `state` (`up`, `connecting`, `down`), `since_last_message_ms`, `clock_offset_ms`, `queue`, `resyncs`, `tables_agreed`, `tables_refused`, `updates_ignored`, `disconnects`. Node names and numbers only; without `[peers]`, an empty `peers`. See [`show-peers`](#show-peers). |
 | `show-server` | none | `servers`: `upstream`, `address`, `role` (`normal` or `backup`), `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
 | `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server that is still usable answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
@@ -2981,6 +2981,9 @@ does not use the wall clock at all.
   clock (the clock was stepped back) is dropped: the one case in which a shared count goes down. So nodes
   whose clocks are two windows or more apart stop sharing in effect: each enforces on its own count, and
   `updates_ignored` rises on the node that is behind.
+- `show-stick` counts both for each shared table, since the table was made: `too_far_ahead` for the counts
+  ignored, and `resets` for the windows dropped. **A `resets` that rises means this node's clock was
+  stepped back and limited clients were given a new allowance**; neither should move on a healthy cluster.
 - **A shared table needs windows of at least 10 seconds.** Ordinary clock error is a large part of a
   shorter window, so `validate` refuses it (`is shared and has a window under 10 seconds`). A short-window
   limit stays per node, in an unshared table. A `gpc` counter uses the table's longest window.
@@ -3061,10 +3064,11 @@ ages out with its windows.
   smaller of the two, for that node's counts only, until they age out; it is never under the largest of
   them, and the other nodes' counts are not touched. The node itself keeps its own running count and one
   place for all its earlier runs, by the same rule. Wait two windows between restarts of one node where an
-  exact count matters.
+  exact count matters. `show-stick` counts each time it happens under `folds`.
 - The 16 can only be passed when reloads have replaced nodes within two windows (a removed node's
   origins stay until they age out). Then an aged origin is dropped for the new one; if none has aged, the
-  new origin's counts for that entry are refused and counted in `updates_ignored`.
+  new origin's counts for that entry are refused and counted in `updates_ignored`, and in `show-stick`
+  under `origins_full`.
 
 **Reload.** A reload can add and remove `[peers.nodes]` and change an `addr`. Links to the nodes that stay
 are not touched unless a shared table was added, removed or replaced.
