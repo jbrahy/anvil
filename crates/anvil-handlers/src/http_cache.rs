@@ -1,12 +1,16 @@
 //! Validators and conditional requests (RFC 9110 section 8.8 and 13.1 to 13.2): a weak
-//! `ETag`, an IMF-fixdate `Last-Modified`, and the `If-None-Match` and `If-Modified-Since`
-//! checks a GET or HEAD answers with 304; `Range` and `If-Range` (section 14); and which
+//! `ETag`, an IMF-fixdate `Last-Modified`, the `If-Match` and `If-Unmodified-Since`
+//! preconditions a GET or HEAD answers with 412, and the `If-None-Match` and
+//! `If-Modified-Since` checks it answers with 304; `Range` and `If-Range` (section 14); and which
 //! content coding an `Accept-Encoding` allows (section 12.5.3). Pure: no file is touched
 //! here.
 
 use anvil_config::schema::Precompressed;
 use http::HeaderMap;
-use http::header::{ACCEPT_ENCODING, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
+use http::header::{
+    ACCEPT_ENCODING, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
+    RANGE,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// What a request's conditional headers say to do.
@@ -16,6 +20,9 @@ pub(crate) enum Conditional {
     Proceed,
     /// Answer 304: the client's copy is current.
     NotModified,
+    /// Answer 412: the file is not the one the client's `If-Match` or
+    /// `If-Unmodified-Since` asked for.
+    PreconditionFailed,
 }
 
 /// `W/"<len hex>-<mtime nanos hex>"`, with `-<tag>` appended when a tag is given (a
@@ -38,10 +45,34 @@ pub(crate) fn http_date(t: SystemTime) -> Option<String> {
     (secs <= MAX_HTTP_DATE_SECS).then(|| httpdate::fmt_http_date(t))
 }
 
-/// `If-None-Match` first (weak comparison, `*` matches anything), and only when it is
-/// absent `If-Modified-Since`: not modified when the file's mtime, cut to whole seconds,
-/// is not after the date. A date that does not parse, or a header repeated, is ignored.
+/// The conditional headers of a GET or HEAD, in the order of RFC 9110 section 13.2.2:
+///
+/// 1. `If-Match`: the request goes on only when the whole value is `*`, or a listed tag
+///    is the representation's by strong comparison (both tags strong and identical). A
+///    weak `etag` therefore matches no tag at all, its own included. Otherwise
+///    [`Conditional::PreconditionFailed`]. Several lines are one list. A value that is
+///    not text fails.
+/// 2. `If-Unmodified-Since`, read only when there is no `If-Match`: fails when the file's
+///    mtime, cut to whole seconds, is after the date. A date that does not parse, or a
+///    header repeated, is ignored.
+/// 3. `If-None-Match` (weak comparison, `*` matches anything), and
+/// 4. only when it is absent `If-Modified-Since`: not modified when the file's mtime, cut
+///    to whole seconds, is not after the date. A date that does not parse, or a header
+///    repeated, is ignored.
+///
+/// `Range` and `If-Range` (step 5) are [`parse_range`], which the caller runs only on
+/// [`Conditional::Proceed`].
 pub(crate) fn evaluate(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> Conditional {
+    if headers.contains_key(IF_MATCH) {
+        if !if_match_holds(headers, etag) {
+            return Conditional::PreconditionFailed;
+        }
+    } else if let Some(date) = single_date(headers, &IF_UNMODIFIED_SINCE)
+        && let (Some(m), Some(d)) = (whole_seconds(mtime), whole_seconds(date))
+        && m > d
+    {
+        return Conditional::PreconditionFailed;
+    }
     if headers.contains_key(IF_NONE_MATCH) {
         let mine = opaque(etag);
         let hit = headers
@@ -57,21 +88,44 @@ pub(crate) fn evaluate(headers: &HeaderMap, etag: &str, mtime: SystemTime) -> Co
             Conditional::Proceed
         };
     }
-    let mut since = headers.get_all(IF_MODIFIED_SINCE).iter();
-    let (Some(v), None) = (since.next(), since.next()) else {
-        return Conditional::Proceed;
-    };
-    let Some(date) = v
-        .to_str()
-        .ok()
-        .and_then(|s| httpdate::parse_http_date(s).ok())
-    else {
+    let Some(date) = single_date(headers, &IF_MODIFIED_SINCE) else {
         return Conditional::Proceed;
     };
     match (whole_seconds(mtime), whole_seconds(date)) {
         (Some(m), Some(d)) if m <= d => Conditional::NotModified,
         _ => Conditional::Proceed,
     }
+}
+
+/// Whether `If-Match` (present) lets the request go on: the whole value is `*`, or one of
+/// its tags is `etag` by strong comparison.
+fn if_match_holds(headers: &HeaderMap, etag: &str) -> bool {
+    let mut lines = headers.get_all(IF_MATCH).iter();
+    // `*` is the whole field or it is not `*`: in a list, or on two lines, it names nothing.
+    if let (Some(only), None) = (lines.next(), lines.next())
+        && only
+            .to_str()
+            .is_ok_and(|v| v.trim_matches([' ', '\t']) == "*")
+    {
+        return true;
+    }
+    !etag.starts_with("W/")
+        && headers
+            .get_all(IF_MATCH)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|t| t.trim_matches([' ', '\t']))
+            .any(|t| t == etag)
+}
+
+/// The date of the header `name` when it is sent once and parses as an HTTP date.
+fn single_date(headers: &HeaderMap, name: &http::HeaderName) -> Option<SystemTime> {
+    let mut values = headers.get_all(name).iter();
+    let (Some(v), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    httpdate::parse_http_date(v.to_str().ok()?).ok()
 }
 
 /// What a request's `Range` and `If-Range` headers say to do.
@@ -462,6 +516,159 @@ mod tests {
             Conditional::NotModified
         );
         assert_eq!(evaluate(&h, ETAG, at(101, 0)), Conditional::Proceed);
+    }
+
+    // Regression caught: `If-Match` is not read, so a request guarded by it is answered
+    // from a file that is not the one the client named.
+    #[test]
+    fn if_match_star_passes_and_any_tag_fails() {
+        let h = headers(&[(&IF_MATCH, "*")]);
+        assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed);
+        let h = headers(&[(&IF_MATCH, " * ")]);
+        assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed);
+        // Strong comparison: the file's own weak tag does not match itself, with or
+        // without its prefix, alone or in a list.
+        for v in [
+            "W/\"5-1\"",
+            "\"5-1\"",
+            "\"a\", W/\"5-1\", \"5-1\"",
+            "\"other\"",
+            "",
+            "garbage",
+            // `*` is the whole value or it is not `*`.
+            "*, \"5-1\"",
+            "\"5-1\", *",
+        ] {
+            let h = headers(&[(&IF_MATCH, v)]);
+            assert_eq!(
+                evaluate(&h, ETAG, at(10, 0)),
+                Conditional::PreconditionFailed,
+                "{v:?}"
+            );
+        }
+        // Two lines are one list, and `*` in a list is not `*`.
+        let h = headers(&[(&IF_MATCH, "*"), (&IF_MATCH, "*")]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(10, 0)),
+            Conditional::PreconditionFailed
+        );
+        // Bytes that are not text cannot name the file.
+        let h = HeaderMap::from_iter([(IF_MATCH, HeaderValue::from_bytes(b"\xe9").unwrap())]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(10, 0)),
+            Conditional::PreconditionFailed
+        );
+        // A strong tag of the representation would match, were one ever made.
+        let h = headers(&[(&IF_MATCH, "\"a\", \"5-1\"")]);
+        assert_eq!(evaluate(&h, "\"5-1\"", at(10, 0)), Conditional::Proceed);
+        let h = headers(&[(&IF_MATCH, "W/\"5-1\"")]);
+        assert_eq!(
+            evaluate(&h, "\"5-1\"", at(10, 0)),
+            Conditional::PreconditionFailed
+        );
+    }
+
+    // Regression caught: the order of RFC 9110 section 13.2.2 is not kept, so a failed
+    // `If-Match` is answered 304 by an `If-None-Match` that matches, or a passed one
+    // skips the checks after it.
+    #[test]
+    fn if_match_is_judged_before_if_none_match() {
+        let h = headers(&[(&IF_MATCH, "\"x\""), (&IF_NONE_MATCH, "W/\"5-1\"")]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(10, 0)),
+            Conditional::PreconditionFailed
+        );
+        let h = headers(&[(&IF_MATCH, "\"x\""), (&IF_NONE_MATCH, "*")]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(10, 0)),
+            Conditional::PreconditionFailed
+        );
+        let h = headers(&[(&IF_MATCH, "*"), (&IF_NONE_MATCH, "W/\"5-1\"")]);
+        assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::NotModified);
+        let h = headers(&[(&IF_MATCH, "*"), (&IF_NONE_MATCH, "\"other\"")]);
+        assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::Proceed);
+        let late = http_date(at(2_000_000_000, 0)).unwrap();
+        let h = headers(&[(&IF_MATCH, "*"), (&IF_MODIFIED_SINCE, &late)]);
+        assert_eq!(evaluate(&h, ETAG, at(10, 0)), Conditional::NotModified);
+    }
+
+    // Regression caught: `If-Unmodified-Since` is not read, or is read although
+    // `If-Match` is present, or compares the sub-second part of the mtime.
+    #[test]
+    fn if_unmodified_since_fails_only_when_the_file_is_later_and_if_match_is_absent() {
+        let d = http_date(at(100, 0)).unwrap();
+        let h = headers(&[(&IF_UNMODIFIED_SINCE, &d)]);
+        assert_eq!(evaluate(&h, ETAG, at(99, 0)), Conditional::Proceed);
+        assert_eq!(evaluate(&h, ETAG, at(100, 0)), Conditional::Proceed);
+        // Whole seconds: the file's own `Last-Modified` always passes.
+        assert_eq!(
+            evaluate(&h, ETAG, at(100, 999_999_999)),
+            Conditional::Proceed
+        );
+        assert_eq!(
+            evaluate(&h, ETAG, at(101, 0)),
+            Conditional::PreconditionFailed
+        );
+        // A file from before 1970 is later than no date a header can hold.
+        assert_eq!(
+            evaluate(&h, ETAG, UNIX_EPOCH - Duration::from_secs(5)),
+            Conditional::Proceed
+        );
+        // With `If-Match` the date is not read at all.
+        let h = headers(&[(&IF_MATCH, "*"), (&IF_UNMODIFIED_SINCE, &d)]);
+        assert_eq!(evaluate(&h, ETAG, at(101, 0)), Conditional::Proceed);
+        // It is judged before `If-None-Match` and `If-Modified-Since`.
+        let h = headers(&[(&IF_UNMODIFIED_SINCE, &d), (&IF_NONE_MATCH, "*")]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(101, 0)),
+            Conditional::PreconditionFailed
+        );
+        assert_eq!(evaluate(&h, ETAG, at(100, 0)), Conditional::NotModified);
+        let h = headers(&[(&IF_UNMODIFIED_SINCE, &d), (&IF_MODIFIED_SINCE, &d)]);
+        assert_eq!(
+            evaluate(&h, ETAG, at(101, 0)),
+            Conditional::PreconditionFailed
+        );
+    }
+
+    #[test]
+    fn an_if_unmodified_since_that_is_garbage_or_repeated_is_ignored() {
+        for v in [
+            "",
+            "yesterday",
+            "0",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
+            "\u{e9}",
+        ] {
+            let h = HeaderMap::from_iter([(
+                IF_UNMODIFIED_SINCE,
+                HeaderValue::from_bytes(v.as_bytes()).unwrap(),
+            )]);
+            assert_eq!(
+                evaluate(&h, ETAG, at(4_000_000_000, 0)),
+                Conditional::Proceed,
+                "{v:?}"
+            );
+        }
+        let d = http_date(at(100, 0)).unwrap();
+        let h = headers(&[(&IF_UNMODIFIED_SINCE, &d), (&IF_UNMODIFIED_SINCE, &d)]);
+        assert_eq!(evaluate(&h, ETAG, at(101, 0)), Conditional::Proceed);
+    }
+
+    // Without the two precondition headers nothing is ever a 412.
+    #[test]
+    fn no_precondition_header_never_fails_a_precondition() {
+        for h in [
+            headers(&[]),
+            headers(&[(&IF_NONE_MATCH, "\"x\"")]),
+            headers(&[(&IF_MODIFIED_SINCE, "garbage")]),
+            headers(&[(&IF_RANGE, "\"x\""), (&RANGE, "bytes=0-1")]),
+        ] {
+            assert_ne!(
+                evaluate(&h, ETAG, at(4_000_000_000, 0)),
+                Conditional::PreconditionFailed
+            );
+        }
     }
 
     fn range_of(len: u64, pairs: &[(&http::HeaderName, &str)]) -> RangeOutcome {

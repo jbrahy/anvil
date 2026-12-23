@@ -3127,6 +3127,17 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
   modification time (to the nanosecond) of the file handle that is read. It is not a hash
   of the bytes: a rewrite that keeps both the length and the mtime keeps the tag. A file
   whose mtime is before 1970 or after the year 9999 is sent without `Last-Modified`.
+- `If-Match` and `If-Unmodified-Since` are preconditions, judged first, in the order of
+  RFC 9110 section 13.2.2. One that fails is a 412 with `ETag` and `Last-Modified`, no
+  body and no [error page](#error-pages), for GET and HEAD; one that holds changes
+  nothing, and the checks below go on as if it were not there.
+  - `If-Match: *` holds for any file. `If-Match` with a tag never holds: it compares
+    strongly, and every tag anvil sends is weak, so even the tag just received is a 412.
+    A client that has to guard a request against a changed file can use
+    `If-Unmodified-Since`.
+  - `If-Unmodified-Since` is read only when the request has no `If-Match`. It fails when
+    the file's mtime, cut to whole seconds, is later than the date. A date that does not
+    parse, or the header sent twice, is ignored.
 - `If-None-Match` is compared weakly, and `*` matches any file. A match is a 304 with
   `ETag` and `Last-Modified` and no body, for GET and HEAD.
 - `If-Modified-Since` is read only when the request has no `If-None-Match`. It is a 304
@@ -3146,7 +3157,8 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
   anvil has none to give: its tags are weak, and a date is one second wide. A client that
   resumes a download with `If-Range` therefore starts again from the first byte; one that
   sends `Range` alone gets the range.
-- The condition is judged before the range: a request with both that matches is a 304.
+- The condition is judged before the range: a request with both that matches is a 304,
+  and a `Range` behind a precondition that fails is a 412, never a slice.
 - HEAD gets the status and headers of the GET, without a body. Its `Content-Length` is
   the length of the body the GET is sent. A 304 carries no `Content-Length`.
 - `Range` is ignored on a HEAD, as HTTP requires for every method but GET: the answer is
@@ -3243,7 +3255,7 @@ precompressed = ["br", "zst", "gz"]
   sidecar's own `ETag` (ending in `-br`, `-zst` or `-gz`), `Last-Modified` and length. A
   conditional or range request is judged against the sidecar: `Range: bytes=0-99` with
   `Accept-Encoding: br` is the first 100 bytes of `app.js.br`.
-- Every 200, 206, 304 and 416 from a handler with `precompressed` set carries
+- Every 200, 206, 304, 412 and 416 from a handler with `precompressed` set carries
   `Vary: Accept-Encoding`, whether or not that file has a sidecar, so a cache keeps the
   variants apart.
 - The 1 MiB limit is judged on the original first: a file over it is a 500 even when a
@@ -3278,9 +3290,9 @@ error_pages = { 404 = "errors/404.html", 500 = "errors/500.html" }
   `Last-Modified`, `Accept-Ranges` or `Vary`, is never answered 304 or 206, and no
   precompressed copy is sent in its place. A HEAD gets the status, `Content-Type` and
   the page's `Content-Length` without a body.
-- Only this handler's 404, 405 and 500 have a page. Its 301 and 416, and the errors anvil
-  answers for a handler (503 over the in-flight limit, 504 past the time limit, 500 when
-  the handler fails), do not.
+- Only this handler's 404, 405 and 500 have a page. Its 301, 412 and 416, and the errors
+  anvil answers for a handler (503 over the in-flight limit, 504 past the time limit, 500
+  when the handler fails), do not.
 - The page is also an ordinary file at its own URL (`/errors/404.html` is a 200).
 - A 404 page is not a `fallback`: `fallback` answers a missing path with a 200, and with
   both set the page is sent only where `fallback` does not answer (a hidden, backup or

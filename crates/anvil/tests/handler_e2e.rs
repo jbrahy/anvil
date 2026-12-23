@@ -1271,6 +1271,99 @@ async fn static_304_over_http1_and_http2() {
     }
 }
 
+/// Fix wave B through the server: `If-Match` and `If-Unmodified-Since` are judged before
+/// `If-None-Match` and before `Range` (RFC 9110 section 13.2.2). A precondition that fails
+/// is a 412 with the validators and no body, on both protocols and for GET and HEAD; one
+/// that holds leaves the 200, 206 and 304 as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_412_over_http1_and_http2() {
+    const EPOCH: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    for proto in PROTOS {
+        std::fs::write(p.join("a.txt"), "hello static").unwrap();
+        age(&p.join("a.txt"), 60);
+        let s = start_static(proto, p, "").await;
+        let full = s.get(proto, "/a.txt").await;
+        assert_eq!(full.status, 200, "{proto:?}");
+        let etag = full.header("etag").expect("an ETag").to_owned();
+        let modified = full.header("last-modified").expect("a date").to_owned();
+
+        for method in ["GET", "HEAD"] {
+            for headers in [
+                // Every tag anvil sends is weak, and `If-Match` compares strongly.
+                vec![("if-match", etag.as_str())],
+                vec![("if-match", "\"x\"")],
+                vec![("if-match", etag.as_str()), ("range", "bytes=0-4")],
+                vec![("if-match", "\"x\""), ("if-none-match", "*")],
+                vec![("if-unmodified-since", EPOCH)],
+                vec![("if-unmodified-since", EPOCH), ("range", "bytes=0-4")],
+                vec![("if-unmodified-since", EPOCH), ("if-none-match", "*")],
+            ] {
+                let what = format!("{proto:?} {method} {headers:?}");
+                let r = s.send(proto, method, "/a.txt", &headers).await;
+                assert_eq!(r.status, 412, "{what}");
+                bodiless(&r, 0, &what);
+                assert_eq!(r.header("content-length"), Some("0"), "{what}");
+                assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+                assert_eq!(r.header("last-modified"), Some(modified.as_str()), "{what}");
+                for name in ["content-type", "accept-ranges", "content-range", "vary"] {
+                    assert_eq!(r.header(name), None, "{what} {name}");
+                }
+            }
+        }
+
+        for (headers, status, body) in [
+            (vec![("if-match", "*")], 200, "hello static"),
+            (
+                vec![("if-match", "*"), ("range", "bytes=0-4")],
+                206,
+                "hello",
+            ),
+            (vec![("if-match", "*"), ("if-none-match", "*")], 304, ""),
+            (
+                vec![("if-match", "*"), ("if-unmodified-since", EPOCH)],
+                200,
+                "hello static",
+            ),
+            (
+                vec![("if-unmodified-since", modified.as_str())],
+                200,
+                "hello static",
+            ),
+            (
+                vec![
+                    ("if-unmodified-since", modified.as_str()),
+                    ("range", "bytes=0-4"),
+                ],
+                206,
+                "hello",
+            ),
+            (
+                vec![("if-unmodified-since", "yesterday")],
+                200,
+                "hello static",
+            ),
+        ] {
+            let r = s.send(proto, "GET", "/a.txt", &headers).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (status, body),
+                "{proto:?} {headers:?}"
+            );
+        }
+
+        // The file changes: a range guarded by the old date gets no slice of the new file.
+        std::fs::write(p.join("a.txt"), "HELLO AGAIN, STATIC").unwrap();
+        let guarded = [
+            ("if-unmodified-since", modified.as_str()),
+            ("range", "bytes=0-4"),
+        ];
+        let r = s.send(proto, "GET", "/a.txt", &guarded).await;
+        assert_eq!((r.status, r.body.as_str()), (412, ""), "{proto:?}");
+    }
+}
+
 /// 4a-1 Task 3 through the server: one `bytes` range is a 206 whose body is exactly the
 /// slice `Content-Range` names; a start past the end is a 416 with `bytes */len` and no
 /// body; several ranges, and any `Range` sent with `If-Range`, get the whole file; the

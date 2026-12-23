@@ -43,6 +43,10 @@
 //! 500 without validators. A sidecar that changed is passed over for the file itself, and
 //! an error page that changed twice is left out. Files are to be replaced by rename.
 //!
+//! Preconditions: `If-Match` and, without it, `If-Unmodified-Since` are judged first
+//! (RFC 9110 section 13.2.2), and one that fails is a 412 with the validators and no body.
+//! Every `ETag` here is weak and `If-Match` compares strongly, so only `If-Match: *` holds.
+//!
 //! Pre-compressed sidecars: with `precompressed` set, a file that resolved (directly, as
 //! an `index`, through `try_files` or as the `fallback`) may be answered with a sibling
 //! named after it plus `.br`, `.zst` or `.gz`, when the request's `Accept-Encoding`
@@ -441,24 +445,34 @@ impl StaticFilesHandler {
                 last_modified,
                 encoding,
             } => {
-                // Order is RFC 9110 13.2.2: the conditional first, then `Range`. The slice
-                // is cut from the bytes of the open handle, never from a second look at
-                // the path, so `Content-Range` always describes the body it came with.
-                let not_modified = http_cache::evaluate(request.headers(), &etag, last_modified)
-                    == Conditional::NotModified;
+                // Order is RFC 9110 13.2.2: the preconditions, then the conditional, then
+                // `Range`. The slice is cut from the bytes of the open handle, never from
+                // a second look at the path, so `Content-Range` always describes the body
+                // it came with.
+                let conditional = http_cache::evaluate(request.headers(), &etag, last_modified);
                 // `Range` is defined for GET alone and must be ignored on any other method
                 // (RFC 9110 section 14.2): a HEAD describes the whole representation.
-                let range = if not_modified || *request.method() != Method::GET {
-                    RangeOutcome::Ignore
-                } else {
-                    http_cache::parse_range(request.headers(), body.len() as u64, &etag)
-                };
+                let range =
+                    if conditional != Conditional::Proceed || *request.method() != Method::GET {
+                        RangeOutcome::Ignore
+                    } else {
+                        http_cache::parse_range(request.headers(), body.len() as u64, &etag)
+                    };
                 let len = body.len();
-                let (status_code, content_range, body) = match range {
-                    RangeOutcome::Partial {
-                        start,
-                        end_inclusive,
-                    } => {
+                let (status_code, content_range, body) = match (conditional, range) {
+                    // A 412 is this file's answer, not an error of the handler: the
+                    // validators and no body, never an error page.
+                    (Conditional::PreconditionFailed, _) => {
+                        (StatusCode::PRECONDITION_FAILED, None, Bytes::new())
+                    }
+                    (Conditional::NotModified, _) => (StatusCode::NOT_MODIFIED, None, Bytes::new()),
+                    (
+                        Conditional::Proceed,
+                        RangeOutcome::Partial {
+                            start,
+                            end_inclusive,
+                        },
+                    ) => {
                         // `parse_range` keeps `start <= end_inclusive < len`; both fit usize
                         // because `body` is in memory.
                         let (s, e) = (start as usize, end_inclusive as usize);
@@ -468,15 +482,12 @@ impl StaticFilesHandler {
                             body.slice(s..=e),
                         )
                     }
-                    RangeOutcome::Unsatisfiable => (
+                    (Conditional::Proceed, RangeOutcome::Unsatisfiable) => (
                         StatusCode::RANGE_NOT_SATISFIABLE,
                         Some(format!("bytes */{len}")),
                         Bytes::new(),
                     ),
-                    RangeOutcome::Ignore if not_modified => {
-                        (StatusCode::NOT_MODIFIED, None, Bytes::new())
-                    }
-                    RangeOutcome::Ignore => (StatusCode::OK, None, body),
+                    (Conditional::Proceed, RangeOutcome::Ignore) => (StatusCode::OK, None, body),
                 };
                 // A HEAD is sent no body, so the length of the one a GET gets is stated
                 // apart. A 304 has no length to state.
@@ -4336,6 +4347,121 @@ mod tests {
         }));
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         assert_bare(r, StatusCode::INTERNAL_SERVER_ERROR, "no page").await;
+    }
+
+    // Regression caught (branch review I1): `If-Match` and `If-Unmodified-Since` are
+    // ignored, so a range request guarded by one is sent a slice of a file that is not the
+    // one the client holds the rest of. Or the 412 carries a body, an error page, a media
+    // type or a range.
+    #[tokio::test]
+    async fn a_failed_precondition_is_a_412_with_validators_and_no_body() {
+        use http::header::{IF_MATCH, IF_UNMODIFIED_SINCE};
+        let (dir, h) = validated();
+        std::fs::create_dir(dir.path().join("errors")).unwrap();
+        std::fs::write(dir.path().join("errors/e.html"), b"<h1>page</h1>").unwrap();
+        let mut s = schema(dir.path(), None);
+        s.error_pages = [404, 405, 500]
+            .into_iter()
+            .map(|code| (code, "errors/e.html".to_owned()))
+            .collect();
+        let paged = StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap());
+        let full = h.run(&request(Method::GET, "/a.txt")).await;
+        let (etag, date) = (header(&full, ETAG), header(&full, LAST_MODIFIED));
+        const EPOCH: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+        let failing: [&[(http::HeaderName, &str)]; 6] = [
+            &[(IF_MATCH, &etag)],
+            &[(IF_MATCH, "\"5-de0b6b3a7640000\"")],
+            &[(IF_MATCH, &etag), (RANGE, "bytes=0-1")],
+            &[(IF_MATCH, "\"x\""), (IF_NONE_MATCH, "*")],
+            &[(IF_UNMODIFIED_SINCE, EPOCH)],
+            &[(IF_UNMODIFIED_SINCE, EPOCH), (RANGE, "bytes=0-1")],
+        ];
+        for h in [&h, &paged] {
+            for method in [Method::GET, Method::HEAD] {
+                for headers in failing {
+                    let what = format!("{method} {headers:?}");
+                    let r = h.run(&conditional(method.clone(), "/a.txt", headers)).await;
+                    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED, "{what}");
+                    assert_eq!(header(&r, ETAG), etag, "{what}");
+                    assert_eq!(header(&r, LAST_MODIFIED), date, "{what}");
+                    for name in [CONTENT_TYPE, ACCEPT_RANGES, CONTENT_RANGE, VARY] {
+                        assert!(r.headers().get(&name).is_none(), "{what} {name}");
+                    }
+                    let head = r.extensions().get::<HeadLength>().copied();
+                    assert_eq!(
+                        head,
+                        (method == Method::HEAD).then_some(HeadLength(0)),
+                        "{what}"
+                    );
+                    assert!(body(r).await.is_empty(), "{what}");
+                }
+            }
+        }
+        // A precondition that holds changes nothing: the range is cut, the 304 is a 304.
+        let passing: [(&[(http::HeaderName, &str)], StatusCode); 6] = [
+            (&[(IF_MATCH, "*")], StatusCode::OK),
+            (
+                &[(IF_MATCH, "*"), (RANGE, "bytes=0-1")],
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (
+                &[(IF_MATCH, "*"), (IF_NONE_MATCH, &etag)],
+                StatusCode::NOT_MODIFIED,
+            ),
+            (&[(IF_UNMODIFIED_SINCE, &date)], StatusCode::OK),
+            (
+                &[(IF_UNMODIFIED_SINCE, &date), (RANGE, "bytes=0-1")],
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (&[(IF_UNMODIFIED_SINCE, "yesterday")], StatusCode::OK),
+        ];
+        for (headers, want) in passing {
+            let r = h.run(&conditional(Method::GET, "/a.txt", headers)).await;
+            assert_eq!(r.status(), want, "{headers:?}");
+        }
+        // The file the client's date named has been replaced by a later one: no slice.
+        set_mtime(&dir.path().join("a.txt"), 1_000_000_001);
+        let guarded = [(IF_UNMODIFIED_SINCE, date.as_str()), (RANGE, "bytes=0-1")];
+        let r = h.run(&conditional(Method::GET, "/a.txt", &guarded)).await;
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(body(r).await.is_empty());
+        // A missing file is a 404 whatever the precondition says.
+        let r = h
+            .run(&conditional(Method::GET, "/nope", &[(IF_MATCH, "*")]))
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Regression caught: a 412 from a handler with `precompressed` set carries no `Vary`,
+    // so a cache reuses it for a request with another `Accept-Encoding`; or the
+    // precondition is judged against the original when a sidecar answers.
+    #[tokio::test]
+    async fn a_412_carries_vary_when_precompressed_is_set_and_judges_the_sidecar() {
+        use http::header::IF_UNMODIFIED_SINCE;
+        let dir = css_root();
+        let h = sidecar_handler(dir.path(), &[Br]);
+        // The original's own date: the sidecar that answers `br` is a minute later.
+        let date = "Sun, 09 Sep 2001 01:46:40 GMT";
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.css",
+                &[(IF_UNMODIFIED_SINCE, date), (ACCEPT_ENCODING, "br")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        assert_eq!(header(&r, LAST_MODIFIED), "Sun, 09 Sep 2001 01:47:40 GMT");
+        assert!(r.headers().get(CONTENT_ENCODING).is_none());
+        assert!(body(r).await.is_empty());
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.css",
+                &[(IF_UNMODIFIED_SINCE, date)],
+            ))
+            .await;
+        assert_original(r, "the original is not later than its own date").await;
     }
 
     // ---- A file that changes while it is read ----
