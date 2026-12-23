@@ -7,7 +7,7 @@ use crate::core::{
     fail, handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream,
     tarpit_delay,
 };
-use crate::forward_auth::{self, AuthAnswer, AuthGate};
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -280,6 +280,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts: &facts,
         decision: &decision,
         paid: paid.as_ref(),
+        auth: None,
         force_close: held,
     };
     let after = match &decision.outcome {
@@ -471,6 +472,9 @@ struct Req<'a, 'f, IO> {
     decision: &'a Decision,
     /// A verified payment, settled before the response head is written.
     paid: Option<&'a Verified>,
+    /// What the `forward_auth` gate allowed: applied to the headers the upstream or the
+    /// handler gets.
+    auth: Option<&'a Allowed>,
     /// Close after the answer whatever the request asked (a tarpit answer).
     force_close: bool,
 }
@@ -500,6 +504,7 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         decision,
         paid,
         force_close,
+        ..
     } = req;
     let mut parts = match local_parts(decision, facts) {
         Ok(p) => p,
@@ -534,11 +539,12 @@ async fn handled<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        auth,
         force_close,
     } = req;
     let answer = tokio::select! {
         biased;
-        answer = handler_parts(&shared.handlers, rt, name, decision, facts) => Some(answer),
+        answer = handler_parts(&shared.handlers, rt, name, decision, facts, auth) => Some(answer),
         // Dropping the call cancels the handler. What a client still here sends meanwhile
         // is kept for its next request.
         () = conn.peer_closed() => None,
@@ -639,6 +645,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        auth,
         ..
     } = req;
     let upstream_req = match UpstreamReq::new(
@@ -647,6 +654,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         decision,
         scheme,
         head.version == Version::HTTP_11 && !unread_body(head),
+        auth,
     ) {
         Ok(r) => r,
         Err(e) => {

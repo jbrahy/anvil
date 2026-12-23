@@ -128,7 +128,6 @@ fn sensitive(value: &HeaderValue) -> HeaderValue {
 }
 
 /// The headers an allowed request carries to the app. `Debug` prints the names only.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 pub(crate) struct Allowed {
     /// Every `copy_response` name, whether or not the auth answer had it.
     names: Vec<HeaderName>,
@@ -138,10 +137,10 @@ pub(crate) struct Allowed {
 
 impl Allowed {
     /// Removes every header a `copy_response` name covers, then sets what the auth
-    /// service stated, by `insert`: no name reaches the app with two values. A name the auth answer lacked therefore reaches the app absent,
-    /// whatever the client or a rule put there. `_` in a header's name counts as `-`:
-    /// `X_User` and `X-User` are one name to a CGI-style app.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from Task 7"))]
+    /// service stated, by `insert`: no name reaches the app with two values. A name the
+    /// auth answer lacked therefore reaches the app absent, whatever the client or a rule
+    /// put there. `_` in a header's name counts as `-`: `X_User` and `X-User` are one name
+    /// to a CGI-style app.
     pub(crate) fn apply(&self, headers: &mut HeaderMap) {
         let covered: Vec<HeaderName> = headers
             .keys()

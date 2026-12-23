@@ -34,6 +34,51 @@ pub fn upstream_request_headers(
     scheme: &'static str,
     upgrade: bool,
 ) -> Result<HeaderMap, Reject> {
+    let mut h = sanitized(client, valid, decision.client_ip, scheme, upgrade);
+    for op in &decision.request_ops {
+        match op {
+            HeaderOp::Set(name, tpl) => {
+                let v = HeaderValue::from_str(tpl.as_str()).map_err(|_| Reject {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    reason: "request header render",
+                })?;
+                h.insert(name.clone(), v);
+            }
+            HeaderOp::Del(name) => {
+                h.remove(name);
+            }
+        }
+    }
+    if !h.contains_key(HOST) {
+        h.insert(HOST, valid.host_header.clone());
+    }
+    Ok(h)
+}
+
+/// The client's headers as anvil forwards them, before any rule's header operation: what
+/// `upstream_request_headers` starts from, with no upgrade pass-through. A `forward_auth`
+/// question is built from this, so a rule's `set_header` (a service token, say) is never
+/// in it.
+pub fn forwarded_client_headers(
+    client: &HeaderMap,
+    valid: &ValidRequest,
+    client_ip: IpAddr,
+    scheme: &'static str,
+) -> HeaderMap {
+    sanitized(client, valid, client_ip, scheme, false)
+}
+
+/// The sanitizing both views share: the client's headers without names that contain `_`,
+/// hop-by-hop fields, framing, `Forwarded` and the `CLIENT_FORWARDING_HEADERS`, with
+/// `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP` and Host as anvil states them.
+/// With `upgrade` the client's `Connection` and `Upgrade` are kept as sent.
+fn sanitized(
+    client: &HeaderMap,
+    valid: &ValidRequest,
+    client_ip: IpAddr,
+    scheme: &'static str,
+    upgrade: bool,
+) -> HeaderMap {
     let mut h = HeaderMap::with_capacity(client.len() + 3);
     for (name, value) in client {
         if !name.as_str().contains('_') {
@@ -54,7 +99,7 @@ pub fn upstream_request_headers(
     for n in CLIENT_FORWARDING_HEADERS {
         h.remove(n);
     }
-    let xff = HeaderValue::from_str(&decision.client_ip.to_string())
+    let xff = HeaderValue::from_str(&client_ip.to_string())
         .expect("an IP address is a valid header value");
     h.insert(HeaderName::from_static("x-forwarded-for"), xff);
     h.insert(
@@ -63,28 +108,11 @@ pub fn upstream_request_headers(
     );
     h.insert(
         HeaderName::from_static("x-real-ip"),
-        HeaderValue::from_str(&decision.client_ip.to_string())
+        HeaderValue::from_str(&client_ip.to_string())
             .expect("an IP address is a valid header value"),
     );
     h.insert(HOST, valid.host_header.clone());
-    for op in &decision.request_ops {
-        match op {
-            HeaderOp::Set(name, tpl) => {
-                let v = HeaderValue::from_str(tpl.as_str()).map_err(|_| Reject {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    reason: "request header render",
-                })?;
-                h.insert(name.clone(), v);
-            }
-            HeaderOp::Del(name) => {
-                h.remove(name);
-            }
-        }
-    }
-    if !h.contains_key(HOST) {
-        h.insert(HOST, valid.host_header.clone());
-    }
-    Ok(h)
+    h
 }
 
 /// Applies response ops in order. An invalid rendered or replaced value keeps
@@ -576,6 +604,165 @@ mod tests {
             .unwrap_err();
         assert_eq!(r.status, http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(r.reason, "request header render");
+    }
+
+    /// Every header as an ordered `name: value` list: `HeaderMap` equality ignores order.
+    fn ordered(h: &HeaderMap) -> Vec<String> {
+        h.iter()
+            .map(|(n, v)| format!("{n}: {}", v.to_str().unwrap()))
+            .collect()
+    }
+
+    /// A request with every kind of header the sanitizing treats: named by `Connection`,
+    /// hop-by-hop, `_` in the name, framing, `Forwarded`, override, and plain ones.
+    fn mixed_client() -> HeaderMap {
+        hm(&[
+            ("host", "a.test"),
+            ("x-first", "1"),
+            ("connection", "x-secret, upgrade"),
+            ("upgrade", "websocket"),
+            ("x-secret", "1"),
+            ("keep-alive", "5"),
+            ("x_user", "mallory"),
+            ("content-length", "5"),
+            ("transfer-encoding", "chunked"),
+            ("forwarded", "for=1.2.3.4"),
+            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-proto", "https"),
+            ("x-real-ip", "6.6.6.6"),
+            ("x-forwarded-host", "evil.test"),
+            ("x-original-url", "/admin"),
+            ("authorization", "Bearer client"),
+            ("cookie", "a=1"),
+            ("cookie", "b=2"),
+            ("x-last", "2"),
+        ])
+    }
+
+    /// Regression caught: the split of the sanitizing out of `upstream_request_headers`
+    /// changes a header, a value or the order of what goes upstream. The expected lists
+    /// are what the code before the split gave (the order is the map's, not the client's).
+    #[test]
+    fn upstream_request_headers_order_is_pinned() {
+        let ops = vec![
+            HeaderOp::Set(
+                HeaderName::from_static("x-rule"),
+                Template::parse("r").unwrap(),
+            ),
+            HeaderOp::Del(HeaderName::from_static("x-last")),
+        ];
+        let h = upstream_request_headers(
+            &mixed_client(),
+            &valid("a.test"),
+            &decision(ops.clone()),
+            "http",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ordered(&h),
+            [
+                "host: a.test",
+                "x-first: 1",
+                "authorization: Bearer client",
+                "cookie: a=1",
+                "cookie: b=2",
+                "x-rule: r",
+                "x-forwarded-proto: http",
+                "x-forwarded-for: 203.0.113.9",
+                "x-real-ip: 203.0.113.9",
+            ]
+        );
+        let h = upstream_request_headers(
+            &mixed_client(),
+            &valid("a.test"),
+            &decision(ops),
+            "https",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            ordered(&h),
+            [
+                "host: a.test",
+                "x-first: 1",
+                "authorization: Bearer client",
+                "cookie: a=1",
+                "cookie: b=2",
+                "x-rule: r",
+                "x-forwarded-for: 203.0.113.9",
+                "upgrade: websocket",
+                "x-forwarded-proto: https",
+                "connection: x-secret, upgrade",
+                "x-real-ip: 203.0.113.9",
+            ]
+        );
+    }
+
+    /// With no rule op the two views are one: same headers, same values, same order.
+    #[test]
+    fn forwarded_client_headers_is_the_proxy_view_without_ops() {
+        let c = mixed_client();
+        let d = decision(vec![]);
+        let proxy = upstream_request_headers(&c, &valid("a.test"), &d, "http", false).unwrap();
+        let forwarded = forwarded_client_headers(&c, &valid("a.test"), d.client_ip, "http");
+        assert_eq!(forwarded, proxy);
+        assert_eq!(ordered(&forwarded), ordered(&proxy));
+        for n in [
+            "connection",
+            "upgrade",
+            "x-secret",
+            "keep-alive",
+            "x_user",
+            "content-length",
+            "transfer-encoding",
+            "forwarded",
+            "x-forwarded-host",
+            "x-original-url",
+        ] {
+            assert!(forwarded.get(n).is_none(), "{n}");
+        }
+        assert_eq!(forwarded["x-forwarded-for"], "203.0.113.9");
+        assert_eq!(forwarded["x-real-ip"], "203.0.113.9");
+        assert_eq!(forwarded["x-forwarded-proto"], "http");
+        assert_eq!(forwarded["host"], "a.test");
+    }
+
+    /// Regression caught: a rule's header operation shows in the view the auth service is
+    /// asked with, so a rule's service credential is sent there for every client (and
+    /// every client is allowed), or a rule's `del_header` hides the client's own.
+    #[test]
+    fn forwarded_client_headers_has_no_rule_ops() {
+        let ops = vec![
+            HeaderOp::Set(
+                HeaderName::from_static("authorization"),
+                Template::parse("Bearer service").unwrap(),
+            ),
+            HeaderOp::Del(HeaderName::from_static("cookie")),
+        ];
+        let c = hm(&[("authorization", "Bearer client"), ("cookie", "a=1")]);
+        let d = decision(ops);
+        let proxy = upstream_request_headers(&c, &valid("a.test"), &d, "http", false).unwrap();
+        assert_eq!(
+            proxy.get_all("authorization").iter().collect::<Vec<_>>(),
+            vec!["Bearer service"]
+        );
+        assert!(proxy.get("cookie").is_none());
+        let forwarded = forwarded_client_headers(&c, &valid("a.test"), d.client_ip, "http");
+        assert_eq!(
+            forwarded
+                .get_all("authorization")
+                .iter()
+                .collect::<Vec<_>>(),
+            vec!["Bearer client"]
+        );
+        assert_eq!(
+            forwarded.get_all("cookie").iter().collect::<Vec<_>>(),
+            vec!["a=1"]
+        );
+        // A client that sent neither has neither: the rule's credential is not there.
+        let bare = forwarded_client_headers(&hm(&[]), &valid("a.test"), d.client_ip, "http");
+        assert!(bare.get("authorization").is_none());
     }
 
     struct Ctx {

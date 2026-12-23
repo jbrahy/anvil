@@ -10,7 +10,7 @@ use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
     send_upstream, tarpit_delay,
 };
-use crate::forward_auth::{self, AuthAnswer, AuthGate};
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -545,13 +545,14 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 decision: &decision,
                 upstream,
                 paid: paid.as_ref(),
+                auth: None,
             };
             proxy(&ctx.shared, &rt, req, body, log).await
         }
         // A reset stream or a closed connection makes hyper drop this future, which
         // cancels the handler.
         Outcome::Handler { name } => {
-            match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts).await {
+            match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts, None).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
                         let (settled, x402, payer) =
@@ -706,6 +707,8 @@ struct Proxied<'a, 'f> {
     upstream: &'a str,
     /// A verified payment, settled before the response head is handed to hyper.
     paid: Option<&'a Verified>,
+    /// What the `forward_auth` gate allowed: applied to the headers the upstream gets.
+    auth: Option<&'a Allowed>,
 }
 
 /// Sends the stream upstream as HTTP/1.1. The client body is limited by `max_body` (413,
@@ -726,6 +729,7 @@ async fn proxy(
         decision,
         upstream,
         paid,
+        auth,
     } = req;
     let method = facts.method;
     let limits = &shared.limits;
@@ -738,7 +742,7 @@ async fn proxy(
         )
     };
     // Header rewrite errors come from here; `send_upstream` itself only fails as a proxy.
-    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https", false) {
+    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https", false, auth) {
         Ok(r) => r,
         Err(e) => {
             log.fail(e.term());
