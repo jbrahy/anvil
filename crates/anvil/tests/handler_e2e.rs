@@ -1092,7 +1092,6 @@ async fn a_static_head_names_the_length_of_the_get_and_a_304_names_none() {
             ("/empty.txt", None, 200, "0"),
             ("/app.js", None, 200, "35"),
             ("/app.js", Some(("accept-encoding", "br")), 200, "8"),
-            ("/a.txt", Some(("range", "bytes=2-5")), 206, "4"),
             ("/missing", None, 404, "21"),
         ] {
             let what = format!("{proto:?} {path} {header:?}");
@@ -1319,13 +1318,17 @@ async fn static_206_over_http1_and_http2() {
             );
         }
 
-        // HEAD with a range: the 206 head and no body on the wire.
-        let r = s
-            .send(proto, "HEAD", "/d.txt", &[("range", "bytes=2-5")])
-            .await;
-        assert_eq!(r.status, 206, "{proto:?}");
-        assert_eq!(r.header("content-range"), Some("bytes 2-5/20"), "{proto:?}");
-        bodiless(&r, 4, "HEAD with a range");
+        // `Range` is for GET alone (RFC 9110 section 14.2): a HEAD describes the whole
+        // file, whether the range could be satisfied or not.
+        for range in ["bytes=2-5", "bytes=20-", "bytes=-0"] {
+            let what = format!("{proto:?} HEAD {range}");
+            let r = s.send(proto, "HEAD", "/d.txt", &[("range", range)]).await;
+            assert_eq!(r.status, 200, "{what}");
+            assert_eq!(r.header("content-range"), None, "{what}");
+            assert_eq!(r.header("content-length"), Some("20"), "{what}");
+            assert_eq!(r.header("accept-ranges"), Some("bytes"), "{what}");
+            assert_eq!(r.body, "", "{what}");
+        }
 
         // Not satisfiable: no body, and the length a client needs to ask again.
         for (path, range, content_range) in [
@@ -1493,6 +1496,10 @@ async fn static_sidecar_over_http1_and_http2() {
         assert_eq!(r.header("content-range"), Some("bytes 3-7/8"), "{proto:?}");
         assert_eq!(r.header("content-encoding"), Some("br"), "{proto:?}");
         assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{proto:?}");
+        let r = s.send(proto, "HEAD", "/app.js", &headers).await;
+        assert_eq!(r.status, 200, "{proto:?}: a HEAD ignores the range");
+        assert_eq!(r.header("content-length"), Some("8"), "{proto:?}");
+        assert_eq!(r.header("content-range"), None, "{proto:?}");
         let headers = [("accept-encoding", "br"), ("range", "bytes=8-")];
         let r = s.send(proto, "GET", "/app.js", &headers).await;
         assert_eq!(r.status, 416, "{proto:?}");
@@ -1645,7 +1652,8 @@ async fn static_error_page_over_http1() {
 /// `about.html` and `/blog/` by `blog/index.html`, with the media type of the file found;
 /// a directory is not redirected; for `/` the candidate `.html` is a hidden name and is
 /// skipped, so `index.html` under the directory template answers; a path no template
-/// finds gets the `fallback` with a 200; and a hidden path is a 404 before any template.
+/// finds is a 404 with the `error_pages` page; and a hidden path is a 404 before any
+/// template.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_try_files_over_http1_and_http2() {
     let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
@@ -1657,7 +1665,7 @@ async fn static_try_files_over_http1_and_http2() {
         ("blog/index.html", "blog"),
         ("index.html", "home"),
         ("style.css", "css"),
-        ("lost.html", "lost"),
+        ("404.html", "lost"),
         (".html", "hidden"),
         (".env.html", "hidden"),
     ] {
@@ -1668,7 +1676,7 @@ async fn static_try_files_over_http1_and_http2() {
             proto,
             p,
             "try_files = [\"{path}\", \"{path}.html\", \"{path}/index.html\"]\n\
-             fallback = \"lost.html\"\n",
+             error_pages = { 404 = \"404.html\" }\n",
         )
         .await;
         for (path, body, media) in [
@@ -1678,17 +1686,22 @@ async fn static_try_files_over_http1_and_http2() {
             ("/blog/", "blog", "text/html; charset=utf-8"),
             ("/blog", "blog", "text/html; charset=utf-8"),
             ("/", "home", "text/html; charset=utf-8"),
-            ("/empty/", "lost", "text/html; charset=utf-8"),
-            ("/no/such/page", "lost", "text/html; charset=utf-8"),
         ] {
             let r = s.get(proto, path).await;
             assert_eq!((r.status, r.body.as_str()), (200, body), "{proto:?} {path}");
             assert_eq!(r.header("content-type"), Some(media), "{proto:?} {path}");
             assert_eq!(r.header("location"), None, "{proto:?} {path}");
         }
-        // `/.env` would expand to `.env.html`, which exists: refused before any template.
-        let r = s.get(proto, "/.env").await;
-        assert_eq!((r.status, r.body.as_str()), (404, ""), "{proto:?}");
+        // No template finds a file: the 404, with its page. `/.env` would expand to
+        // `.env.html`, which exists: refused before any template.
+        for path in ["/empty/", "/no/such/page", "/.env"] {
+            let r = s.get(proto, path).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (404, "lost"),
+                "{proto:?} {path}"
+            );
+        }
     }
 }
 

@@ -60,7 +60,7 @@
 //! body. No other status has a page, and a page is never revalidated, ranged or swapped
 //! for a sidecar. HEAD opens the page and checks its length but does not read it.
 //!
-//! HEAD: the answer holds no body, and states the length of the body a GET of the same
+//! HEAD: `Range` is ignored (it is defined for GET alone), the answer holds no body, and states the length of the body a GET of the same
 //! request gets as a [`HeadLength`] (the file's, the sidecar's or the error page's, from
 //! the handle that was opened), which anvil sends as `Content-Length`. A 304 states none.
 
@@ -424,7 +424,9 @@ impl StaticFilesHandler {
                 // the path, so `Content-Range` always describes the body it came with.
                 let not_modified = http_cache::evaluate(request.headers(), &etag, last_modified)
                     == Conditional::NotModified;
-                let range = if not_modified {
+                // `Range` is defined for GET alone and must be ignored on any other method
+                // (RFC 9110 section 14.2): a HEAD describes the whole representation.
+                let range = if not_modified || *request.method() != Method::GET {
                     RangeOutcome::Ignore
                 } else {
                     http_cache::parse_range(request.headers(), body.len() as u64, &etag)
@@ -2390,16 +2392,35 @@ mod tests {
         assert_eq!(stated(&r), None);
     }
 
+    // Regression caught: a HEAD with `Range` is answered 206 or 416. RFC 9110 section
+    // 14.2: `Range` is defined for GET only and must be ignored on any other method, so a
+    // HEAD describes the whole file whatever range it names.
     #[tokio::test]
-    async fn head_with_range_has_headers_and_no_body() {
+    async fn head_ignores_range() {
         let (_dir, h) = validated();
-        let r = h.run(&ranged(Method::HEAD, "bytes=1-3", &[])).await;
+        for range in ["bytes=1-3", "bytes=7-", "bytes=-0", "bytes=0-0"] {
+            let r = h.run(&ranged(Method::HEAD, range, &[])).await;
+            assert_eq!(r.status(), StatusCode::OK, "{range}");
+            assert!(r.headers().get(CONTENT_RANGE).is_none(), "{range}");
+            assert_eq!(header(&r, ACCEPT_RANGES), "bytes", "{range}");
+            assert_eq!(
+                r.extensions().get::<HeadLength>(),
+                Some(&HeadLength(5)),
+                "{range}"
+            );
+            assert!(body(r).await.is_empty(), "{range}");
+        }
+        // The conditional still applies to a HEAD.
+        let r = h
+            .run(&ranged(Method::HEAD, "bytes=1-3", &[(IF_NONE_MATCH, "*")]))
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+        // GET is unchanged.
+        let r = h.run(&ranged(Method::GET, "bytes=1-3", &[])).await;
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header(&r, CONTENT_RANGE), "bytes 1-3/5");
-        assert!(body(r).await.is_empty());
-        let r = h.run(&ranged(Method::HEAD, "bytes=7-", &[])).await;
+        let r = h.run(&ranged(Method::GET, "bytes=7-", &[])).await;
         assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(header(&r, CONTENT_RANGE), "bytes */5");
     }
 
     #[tokio::test]

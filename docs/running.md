@@ -3120,7 +3120,7 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
   date is one second wide, a file changed again within the second of its last change is
   still answered 304; `If-None-Match` is the exact check. A date that does not parse, or the header
   sent twice, is ignored.
-- `Range` is honoured for one range of bytes (`bytes=0-99`, `bytes=100-`, `bytes=-50`):
+- `Range` is honoured on a GET for one range of bytes (`bytes=0-99`, `bytes=100-`, `bytes=-50`):
   a 206 with `Content-Range: bytes <first>-<last>/<length>`. An end past the last byte is
   cut to it. A start at or past the end, a suffix of zero bytes, and any range of an empty
   file are a 416 with `Content-Range: bytes */<length>`.
@@ -3135,6 +3135,10 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
 - The condition is judged before the range: a request with both that matches is a 304.
 - HEAD gets the status and headers of the GET, without a body. Its `Content-Length` is
   the length of the body the GET is sent. A 304 carries no `Content-Length`.
+- `Range` is ignored on a HEAD, as HTTP requires for every method but GET: the answer is
+  the 200 of the whole file with its full `Content-Length`, never a 206 or a 416, whether
+  the range could be satisfied or not. `Accept-Ranges: bytes` on that answer says a GET
+  may ask for a range.
 
 #### index and try_files
 
@@ -3158,7 +3162,7 @@ index = ["index.html", "index.htm"]
 [handlers.static_files.site]
 root = "/srv/www/site"
 try_files = ["{path}", "{path}.html", "{path}/index.html"]
-fallback = "404.html"
+error_pages = { 404 = "404.html" }
 ```
 
 - 0 to 8 entries. Each is `{path}` alone, or `{path}` followed by a literal suffix of at
@@ -3178,7 +3182,9 @@ fallback = "404.html"
   `{path}.html` expands to `.html`, a hidden name, and is skipped.) A request path that
   is itself hidden, a backup or denied is a 404 before any template is tried.
 - When no template serves, `fallback` answers if set, else a 404. The status of a
-  `fallback` answer is 200.
+  `fallback` answer is 200, which suits the shell of a single-page app and not a
+  "not found" page: give that to [`error_pages`](#error-pages), as above, so it is sent
+  with the 404.
 
 #### Precompressed files
 
