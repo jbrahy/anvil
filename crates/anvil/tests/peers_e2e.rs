@@ -114,6 +114,14 @@ impl Proc {
         }
     }
 
+    /// A stderr line containing `needle`: one already read, or else the next one.
+    fn line(&mut self, needle: &str) -> String {
+        match self.seen.iter().find(|l| l.contains(needle)) {
+            Some(l) => l.clone(),
+            None => self.wait_err(needle),
+        }
+    }
+
     /// Everything written to stderr so far; all of it once the process has exited.
     fn stderr(&mut self) -> String {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -503,12 +511,13 @@ fn reload_flipping_shared_starts_the_table_empty() {
 }
 
 /// Regression caught: a node removed from `[peers]` on reload keeps its link (and keeps
-/// feeding counts), or a node added on reload is never dialed.
+/// feeding counts), is let back in when it dials (it does, once it has had no link for
+/// the fallback time of 3 seconds), or a node added on reload is never dialed.
 #[test]
 fn reload_removing_a_node_closes_its_link() {
     let _t = Timed::start("reload_removing_a_node_closes_its_link");
     let ca = Ca::new();
-    let (a, b, _pa, _pb) = pair(&ca);
+    let (a, b, mut pa, _pb) = pair(&ca);
     let before = b.peer(&a)["disconnects"].as_u64().unwrap();
 
     a.write(Opts {
@@ -523,9 +532,20 @@ fn reload_removing_a_node_closes_its_link() {
         let p = b.peer(&a);
         p["state"] != "up" && p["disconnects"].as_u64().unwrap() > before
     });
-    // Counts no longer cross.
     assert_eq!(a.send(30), 0);
     assert!(a.seen(25));
+    // The removed node has no link now, so after its fallback time it dials edge-a
+    // itself, which refuses a node it no longer names. That is past 3 seconds on.
+    let begun = Instant::now();
+    let refusal = pa.wait_err("peer refused");
+    assert!(refusal.contains("not a configured node"), "{refusal}");
+    assert!(
+        begun.elapsed() > Duration::from_secs(2),
+        "refused before the fallback dial: {refusal}"
+    );
+    assert_eq!(a.admin("show-peers")["peers"], json!([]));
+    assert_ne!(b.peer(&a)["state"], "up", "the removed node got a link");
+    // Counts did not cross in all that time, where a link carries them in under a second.
     assert!(!b.seen(1), "a removed node still received counts");
 
     // Added back: the link returns and so do the counts.
@@ -578,18 +598,31 @@ fn no_peers_section_opens_no_extra_socket() {
     let err = p.stderr();
     assert!(!err.contains("peers"), "{err}");
     let peers_addr = SocketAddr::from(([127, 0, 0, 1], n.peers));
-    match TcpStream::connect_timeout(&peers_addr, Duration::from_secs(2)) {
+    let refuses = || match TcpStream::connect_timeout(&peers_addr, Duration::from_secs(2)) {
         Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionRefused),
         Ok(_) => panic!("something listens on the peers port"),
-    }
-    let without = listening(p.child.id());
-    drop(p);
+    };
+    refuses();
 
-    // The same node with `[peers]`: one more listening socket, the peers listener.
+    // A reload cannot add `[peers]`: it is refused, and still nothing listens for peers.
     n.write(Opts {
         nodes: Some(&[&other]),
         ..plain
     });
+    let r = n.reload();
+    assert_eq!(r["ok"], false, "a reload added [peers]");
+    assert!(
+        r["diagnostics"]
+            .to_string()
+            .contains("[peers] was added; a peers listener change takes a restart"),
+        "{r}"
+    );
+    assert_eq!(n.admin("show-peers"), json!({ "ok": true, "peers": [] }));
+    refuses();
+    let without = listening(p.child.id());
+    drop(p);
+
+    // The same node started with `[peers]`: one more listening socket, the peers listener.
     let p = n.start(true);
     let with = listening(p.child.id());
     match (without, with) {
@@ -636,16 +669,29 @@ fn a_reload_that_changes_no_shared_table_keeps_the_links() {
 
     // Refused reloads: each fixed `[peers]` setting, and a removed section. Nothing changes.
     let good = std::fs::read_to_string(&a.config).unwrap();
-    let key = a.dir.path().join("keys/edge-a.key");
-    let copy = a.dir.path().join("keys/copy.key");
-    std::fs::copy(&key, &copy).unwrap();
+    let keys = a.dir.path().join("keys");
+    for (from, to) in [
+        ("edge-a.key", "copy.key"),
+        ("edge-a.crt", "copy.crt"),
+        ("ca.crt", "copy-ca.pem"),
+    ] {
+        std::fs::copy(keys.join(from), keys.join(to)).unwrap();
+    }
     let moved_bind = good.replace(
         &format!("bind = \"{}\"", a.peers_addr()),
         &format!("bind = \"127.0.0.1:{}\"", free_port()),
     );
     let moved_key = good.replace("edge-a.key", "copy.key");
+    let moved_cert = good.replace("edge-a.crt", "copy.crt");
+    let moved_ca = good.replace("ca.crt", "copy-ca.pem");
     let renamed = good.replace("name = \"edge-a\"", "name = \"edge-c\"");
-    for (what, text) in [("bind", moved_bind), ("key", moved_key), ("name", renamed)] {
+    for (what, text) in [
+        ("bind", moved_bind),
+        ("key", moved_key),
+        ("cert", moved_cert),
+        ("ca", moved_ca),
+        ("name", renamed),
+    ] {
         assert_ne!(text, good, "{what}");
         std::fs::write(&a.config, text).unwrap();
         let r = a.reload();
@@ -691,7 +737,10 @@ fn shutdown_does_not_wait_for_peer_links() {
     });
     let mut pa = a.start(true);
     assert_eq!(a.send(5), 0);
-    until("edge-a has tried edge-b", || a.peer(&b)["state"] != "up");
+    // edge-a, the lower name, has dialed and failed: its dial loop is in its backoff.
+    let failed = pa.line("peer dial failed");
+    assert!(failed.contains("edge-b"), "{failed}");
+    assert_ne!(a.peer(&b)["state"], "up");
     let took = pa.stop();
     assert!(
         took < Duration::from_secs(4),
@@ -700,8 +749,9 @@ fn shutdown_does_not_wait_for_peer_links() {
 }
 
 /// Regression caught: the new process of a binary upgrade cannot bind the peers address
-/// the old one still listens on (the upgrade fails), takes it over by descriptor, or the
-/// old process does not exit because of its peer link.
+/// the old one still listens on (the upgrade fails), the old process offers its peers
+/// listener in the handoff (the new one would take it over by descriptor), or the old
+/// process does not exit because of its peer link.
 #[test]
 fn an_upgrade_binds_its_own_peers_listener() {
     let _t = Timed::start("an_upgrade_binds_its_own_peers_listener");
@@ -710,6 +760,23 @@ fn an_upgrade_binds_its_own_peers_listener() {
     assert_eq!(a.send(30), 0);
     until("edge-b counts edge-a's 30", || b.seen(25));
     let first = a.admin("show-peers")["incarnation"].as_u64().unwrap();
+
+    // What the old process hands over: its one client listener, and not the peers one.
+    // Asked as a new process would, then left: a handoff that is not completed changes
+    // nothing.
+    let offer: Value = {
+        let mut s = ports::locked(|| UnixStream::connect(&a.socket)).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.write_all(b"{\"cmd\":\"upgrade-handoff\"}\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("not JSON")
+    };
+    assert_eq!(
+        (&offer["ok"], &offer["listeners"]),
+        (&json!(true), &json!(1))
+    );
+    old.wait_err("anvil: upgrade handoff failed");
 
     let mut new = Proc::spawn(
         Command::new(BIN)
