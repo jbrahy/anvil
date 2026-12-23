@@ -536,6 +536,11 @@ fn log_dir_rivals(
 /// static root, the directory of a map, list, `[asn]`, `[x402]` or CA file, an `extra_read`
 /// or `extra_read_write` path). What already exists at a file's path is a regular file, never
 /// a link. A problem with the directory is reported once, for the first site that uses it.
+///
+/// A log file whose `lstat` is refused with permission denied passes here (`validate` is
+/// often run by a user who cannot search the log directory): what is at its path is then
+/// not looked at, and the open at start, as the user anvil runs as, is the check that
+/// binds.
 pub fn access_log_problems(
     config: &Config,
     config_path: &Path,
