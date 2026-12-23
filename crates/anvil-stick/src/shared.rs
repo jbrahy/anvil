@@ -609,6 +609,29 @@ mod tests {
         )
     }
 
+    /// Entries for a table that must never evict in a test: every shard
+    /// holds more keys than any test here uses. Keys land in shards by a
+    /// per-table random hash, so in a smaller table two keys can meet in a
+    /// shard with room for one and the second evicts the first.
+    const ROOMY: usize = 64 * 64;
+    /// Most keys one test may put in a roomy table.
+    const ROOMY_KEYS: usize = 64;
+
+    fn roomy_spec(expire_ms: u64) -> TableSpec {
+        spec(ROOMY, expire_ms)
+    }
+
+    /// A shared table none of whose shards can fill, for every test that is
+    /// not about eviction.
+    fn roomy() -> (Table, Arc<FakeClock>) {
+        let (t, clock) = shared(ROOMY);
+        assert!(
+            t.stats().capacity / t.shards.len() >= ROOMY_KEYS,
+            "a shard could fill and evict a test key"
+        );
+        (t, clock)
+    }
+
     fn key(n: u64) -> Key {
         Key::from(n.to_be_bytes().to_vec())
     }
@@ -630,7 +653,7 @@ mod tests {
 
     #[test]
     fn read_sums_every_origin() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         assert!(t.is_shared());
         for _ in 0..30 {
             t.track(&key(1));
@@ -646,7 +669,7 @@ mod tests {
 
     #[test]
     fn merge_keeps_the_newer_window() {
-        let (t, c) = shared(100);
+        let (t, c) = roomy();
         assert_eq!(t.merge(&up(1, b(1), B0, 10, 0)), Merge::Stored);
         assert_eq!(req(&t, 1), 10);
         // Same bucket, higher cur wins.
@@ -665,8 +688,8 @@ mod tests {
             up(1, b(1), B0, 8, 0),
             up(1, b(1), B0 + 1, 2, 8),
         ];
-        let (fwd, c1) = shared(100);
-        let (rev, c2) = shared(100);
+        let (fwd, c1) = roomy();
+        let (rev, c2) = roomy();
         c1.set(T0 + MIN);
         c2.set(T0 + MIN);
         for u in &ups {
@@ -686,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_peer_cannot_lower_a_count() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         assert_eq!(t.merge(&up(1, b(1), B0, 10, 4)), Merge::Stored);
         assert_eq!(req(&t, 1), 14);
         assert_eq!(t.merge(&up(1, b(1), B0, 7, 4)), Merge::Stale);
@@ -700,7 +723,7 @@ mod tests {
 
     #[test]
     fn update_two_buckets_ahead_is_ignored() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         assert_eq!(t.merge(&up(1, b(1), B0 + 2, 9, 0)), Merge::TooFarAhead);
         assert_eq!(req(&t, 1), 0);
         assert!(t.is_empty(), "a refused update made an entry");
@@ -709,7 +732,7 @@ mod tests {
 
     #[test]
     fn update_one_bucket_ahead_is_stored() {
-        let (t, c) = shared(100);
+        let (t, c) = roomy();
         // Halfway through bucket B0: prev weighs one half.
         c.set(T0 + MIN / 2);
         assert_eq!(t.merge(&up(1, b(1), B0, 100, 50)), Merge::Stored);
@@ -724,7 +747,7 @@ mod tests {
 
     #[test]
     fn window_found_two_buckets_ahead_of_local_time_is_reset() {
-        let (t, c) = shared(100);
+        let (t, c) = roomy();
         for _ in 0..5 {
             t.track(&key(1));
         }
@@ -752,7 +775,7 @@ mod tests {
 
     #[test]
     fn seventeenth_origin_evicts_a_fully_aged_one_first() {
-        let (t, c) = shared(100);
+        let (t, c) = roomy();
         // Mine is one of the sixteen; fourteen of edge-b's at B0, one at B0 + 1.
         for inc in 1..=14 {
             assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
@@ -771,7 +794,7 @@ mod tests {
 
     #[test]
     fn seventeenth_origin_is_refused_when_none_has_aged() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         for inc in 1..=15 {
             assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
         }
@@ -785,7 +808,7 @@ mod tests {
 
     #[test]
     fn restart_is_a_new_origin_beside_the_old() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         for _ in 0..3 {
             t.track(&key(1));
         }
@@ -800,7 +823,7 @@ mod tests {
     #[test]
     fn conn_cur_is_local_only() {
         // `SharedCounter` has no conn_cur variant: a merge cannot name it.
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         assert!(t.conn_open(&key(1)));
         let mut out = Vec::new();
         t.take_changed(512, &mut out);
@@ -814,7 +837,7 @@ mod tests {
 
     #[test]
     fn unknown_counter_is_refused() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         let mut u = up(1, b(1), B0, 1, 0);
         u.counter = SharedCounter::Gpc(2);
         assert_eq!(t.merge(&u), Merge::UnknownCounter);
@@ -894,7 +917,7 @@ mod tests {
             for bucket in B0 - 2..=B0 + 2 {
                 for cur in [0, 1, 10] {
                     for prev in [0, 1, 10] {
-                        let (t, c) = shared(100);
+                        let (t, c) = roomy();
                         let now = T0 + elapsed;
                         c.set(now);
                         let u = up(1, b(1), bucket, cur, prev);
@@ -953,7 +976,7 @@ mod tests {
             (B0 - 2, 0, 0, Stale, 0, 0),
         ];
         for (bucket, cur, prev, want, now_read, next_read) in rows {
-            let (t, c) = shared(100);
+            let (t, c) = roomy();
             c.set(T0 + MIN / 2);
             let what = format!(
                 "bucket B0{:+} cur {cur} prev {prev}",
@@ -969,7 +992,7 @@ mod tests {
 
     #[test]
     fn a_count_seen_only_in_a_sum_is_kept_for_an_entry_that_exists() {
-        let (t, c) = shared(100);
+        let (t, c) = roomy();
         c.set(T0 + MIN / 2);
         t.track(&key(1));
         assert_eq!(req(&t, 1), 1);
@@ -984,7 +1007,7 @@ mod tests {
         assert_eq!(req(&t, 1), 2);
         // An expired entry does not count as one that exists.
         let clock = Arc::new(FakeClock::new(T0));
-        let t = Table::new_shared(spec(100, MIN / 4), clock.clone(), ME);
+        let t = Table::new_shared(roomy_spec(MIN / 4), clock.clone(), ME);
         t.track(&key(1));
         clock.set(T0 + MIN / 2);
         assert_eq!(t.merge(&up(1, b(1), B0, 0, 1)), Merge::Stale);
@@ -998,7 +1021,7 @@ mod tests {
                 for bucket in B0 - 2..=B0 + 2 {
                     for cur in [0, 1, 10, 1_000] {
                         for prev in [0, 1, 10, 1_000] {
-                            let (t, c) = shared(100);
+                            let (t, c) = roomy();
                             c.set(T0 + elapsed);
                             t.track(&key(1));
                             t.merge(&up(1, b(1), held_bucket, 10, 4));
@@ -1026,7 +1049,7 @@ mod tests {
 
     #[test]
     fn take_changed_returns_each_change_once_and_only_my_origin() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         for _ in 0..3 {
             t.track(&key(1));
         }
@@ -1075,7 +1098,7 @@ mod tests {
 
     #[test]
     fn snapshot_returns_my_origin_and_the_asking_nodes_origins_only() {
-        let (t, _) = shared(100);
+        let (t, _) = roomy();
         t.track(&key(1));
         let c = Origin {
             node: EDGE_C,
@@ -1116,7 +1139,7 @@ mod tests {
     #[test]
     fn expiry_drops_an_entry_with_all_its_origins() {
         let clock = Arc::new(FakeClock::new(T0));
-        let t = Table::new_shared(spec(100, MIN / 2), clock.clone(), ME);
+        let t = Table::new_shared(roomy_spec(MIN / 2), clock.clone(), ME);
         for _ in 0..5 {
             t.track(&key(1));
         }
