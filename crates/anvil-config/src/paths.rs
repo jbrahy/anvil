@@ -347,6 +347,20 @@ pub const SYSTEM_TREES: &[&str] = &[
 /// it is judged as one beneath `/var` is, not as part of `/usr`.
 const LOCAL_STATE_DIR: &str = "/usr/local/var";
 
+/// The forms of [`LOCAL_STATE_DIR`] a log directory may lie beneath without counting as
+/// part of `/usr`: the directory as written, and `resolved` (where it leads on this host)
+/// only when that differs, is not `/` and lies outside every one of `trees` (the forms of
+/// the [`SYSTEM_TREES`] entries). A link from it into `/usr/lib` or `/etc` excuses nothing.
+fn local_state_forms(resolved: Option<&Path>, trees: &[PathBuf]) -> Vec<PathBuf> {
+    let written = PathBuf::from(LOCAL_STATE_DIR);
+    let honoured = resolved
+        .filter(|r| *r != written && r.parent().is_some())
+        .filter(|r| !trees.iter().any(|t| r.starts_with(t)));
+    let mut out = vec![written.clone()];
+    out.extend(honoured.map(Path::to_path_buf));
+    out
+}
+
 /// Why `dir` (absolute, as written or resolved) cannot be the log directory for being a
 /// system directory: one of [`SHARED_LOG_DIRS`] itself, or one of [`SYSTEM_TREES`] or
 /// inside one. Each list entry counts as written and as it resolves on this host (`/etc`
@@ -375,8 +389,18 @@ pub fn log_dir_system_problem(dir: &Path) -> Option<String> {
             return Some(format!("is the shared system directory {}", f.display()));
         }
     }
+    // What excuses a directory from `/usr` is narrower than what is refused above: where
+    // the local state directory leads counts only outside every system tree.
+    let trees: Vec<PathBuf> = SYSTEM_TREES
+        .iter()
+        .flat_map(|t| forms(Path::new(t)))
+        .collect();
+    let excused = local_state_forms(
+        std::fs::canonicalize(LOCAL_STATE_DIR).ok().as_deref(),
+        &trees,
+    );
     for t in SYSTEM_TREES.iter().map(Path::new) {
-        if t == Path::new("/usr") && local.iter().any(|l| dir.starts_with(l) && dir != l) {
+        if t == Path::new("/usr") && excused.iter().any(|l| dir.starts_with(l) && dir != l) {
             continue;
         }
         if let Some(f) = forms(t).into_iter().find(|f| dir.starts_with(f)) {
@@ -1446,6 +1470,33 @@ mod tests {
         for d in ["/usr/local", "/usr/local/bin/x", "/usr/local/variable"] {
             assert!(problem(d).is_some(), "{d}");
         }
+        // Where the local state directory leads is honoured only outside every system
+        // tree: a link from it into `/usr/lib` or `/etc` excuses nothing.
+        let trees: Vec<PathBuf> = ["/usr", "/etc", "/private/etc"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let forms =
+            |resolved: Option<&str>| super::local_state_forms(resolved.map(Path::new), &trees);
+        let written = PathBuf::from("/usr/local/var");
+        let only = std::slice::from_ref(&written);
+        assert_eq!(forms(None), only);
+        assert_eq!(forms(Some("/usr/local/var")), only);
+        assert_eq!(
+            forms(Some("/data/var")),
+            [written.clone(), PathBuf::from("/data/var")]
+        );
+        for inside in [
+            "/usr/lib/anvil",
+            "/usr",
+            "/etc/anvil",
+            "/private/etc/x",
+            "/",
+        ] {
+            assert_eq!(forms(Some(inside)), only, "{inside}");
+        }
+        // A name that only starts like a tree is outside it.
+        assert_eq!(forms(Some("/usrlocal/var")).len(), 2);
         // The lists' resolved forms count too (`/etc` is `/private/etc` on macOS).
         for d in ["/etc", "/var/log"] {
             let Ok(real) = fs::canonicalize(d) else {

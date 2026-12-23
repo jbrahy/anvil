@@ -112,9 +112,12 @@ fn dedicated_socket_dirs(envelope: &SandboxEnvelope, shared: &[PathBuf]) -> io::
 /// (`anvil_config::paths::access_log_problems`); this also sees the system paths, the
 /// environment's and an upgrade's old admin socket, which only `run` knows. `unresolved`
 /// is those of them that do not resolve now, as written: they have no rule, but a log
-/// directory holding the place one appears in later could make files there.
+/// directory holding the place one appears in later could make files there. Each is
+/// compared as written and as far as it does resolve ([`resolve_missing`]): the part of it
+/// that exists may be a link into the log directory.
 fn separate_log_dirs(envelope: &SandboxEnvelope, unresolved: &[PathBuf]) -> io::Result<()> {
     for d in &envelope.log_dirs {
+        let overlaps = |p: &Path| p.starts_with(d) || d.starts_with(p);
         let rival = envelope
             .read_only
             .iter()
@@ -122,14 +125,24 @@ fn separate_log_dirs(envelope: &SandboxEnvelope, unresolved: &[PathBuf]) -> io::
             .chain(&envelope.socket_dirs)
             .chain(&envelope.connect_sockets)
             .chain(unresolved)
-            .find(|p| p.starts_with(d) || d.starts_with(p));
-        if let Some(p) = rival {
+            .find(|p| overlaps(p))
+            .map(|p| p.display().to_string())
+            .or_else(|| {
+                unresolved.iter().find_map(|p| {
+                    let leads = resolve_missing(p).ok().filter(|r| overlaps(r))?;
+                    Some(format!(
+                        "{} (which leads to {})",
+                        p.display(),
+                        leads.display()
+                    ))
+                })
+            });
+        if let Some(rival) = rival {
             return Err(io::Error::other(format!(
-                "sandbox: [sites] access_log directory {} also holds or is inside {}, which \
-                 anvil reads or writes: give the log files a directory of their own, such as \
-                 /var/log/anvil",
-                d.display(),
-                p.display()
+                "sandbox: [sites] access_log directory {} also holds or is inside {rival}, \
+                 which anvil reads or writes: give the log files a directory of their own, \
+                 such as /var/log/anvil",
+                d.display()
             )));
         }
     }
@@ -143,7 +156,8 @@ fn separate_log_dirs(envelope: &SandboxEnvelope, unresolved: &[PathBuf]) -> io::
 /// another path or of a directory above it, or a directory above the log directory has the
 /// identity of another path. Only a match with an envelope path itself counts: a parent
 /// both merely share (`/`, `/var`) is nothing. A path without a recorded identity is not
-/// compared. `stat` gives the identity of a directory above a path.
+/// compared. `stat` gives the identity of a directory above a path, a link not followed
+/// ([`own_id`]).
 fn log_dir_identities_apart(
     envelope: &SandboxEnvelope,
     stat: &dyn Fn(&Path) -> Option<FileId>,
@@ -409,8 +423,12 @@ impl Grants<'_> {
         Ok(r)
     }
 
-    /// The log directory resolved: never `/`, never a system directory other programs use
-    /// (as written or resolved), never broad or holding a broad directory.
+    /// The log directory resolved: never `/`, never a system directory other programs
+    /// use, never broad or holding a broad directory. What is judged here is the resolved
+    /// path: `path` is the directory as `anvil_config::paths::log_files` resolved it (as
+    /// written only when it no longer resolves), judged as given and as it resolves now.
+    /// The path as the config writes it is judged when the config loads
+    /// (`anvil_config::paths::access_log_problems`).
     fn log_dir(&self, what: &str, path: &Path) -> io::Result<PathBuf> {
         const OWN: &str = "give the log files a directory of their own, such as /var/log/anvil";
         let system = |p: &Path| {
@@ -728,7 +746,7 @@ fn startup_plan(
         separate_log_dirs(&plan.envelope, &plan.unresolved)?;
     }
     plan.envelope = with_identities(plan.envelope)?;
-    log_dir_identities_apart(&plan.envelope, &file_id)?;
+    log_dir_identities_apart(&plan.envelope, &own_id)?;
     if confines(loaded.config.global.sandbox.mode, support) {
         if let Some(why) = plan.broad_links.first() {
             return Err(io::Error::other(why.clone()));
@@ -1079,6 +1097,15 @@ fn replaced_dir(what: &str, path: &Path, dir: &Path) -> String {
 
 fn file_id(path: &Path) -> Option<FileId> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The identity of what `path` itself names, a link not followed (as `with_identities`
+/// reads the envelope's paths): for the directories above a resolved path, where a link
+/// that appeared since must not stand for the directory it leads to.
+fn own_id(path: &Path) -> Option<FileId> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
 }
 
 /// `envelope` with the identity of each of its paths as it is now, right after they were
@@ -2399,6 +2426,58 @@ mod tests {
                 .unwrap(),
             &old,
         );
+    }
+
+    /// Regression (Task 4 re-review): a path that does not resolve compared only as
+    /// written, so one behind a linked prefix (`SSL_CERT_FILE=/etc/ssl/certs/new.pem` where
+    /// `/etc/ssl` leads into the log directory) passed as apart from the log directory.
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_path_behind_a_linked_prefix_is_held_by_the_log_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let base = plan_with(&loaded, &[], false).unwrap().envelope;
+        // `ssl` leads into the log directory; `other` leads elsewhere.
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(&logs, dir.join("ssl")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("other")).unwrap();
+        let written = dir.join("ssl/certs/new.pem");
+        assert!(!overlaps(&written, &logs), "apart as written");
+        let why = separate_log_dirs(&base, std::slice::from_ref(&written))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            why,
+            format!(
+                "sandbox: [sites] access_log directory {} also holds or is inside {} (which \
+                 leads to {}), which anvil reads or writes: give the log files a directory \
+                 of their own, such as /var/log/anvil",
+                logs.display(),
+                written.display(),
+                logs.join("certs/new.pem").display()
+            )
+        );
+        // A linked prefix that leads elsewhere is still apart.
+        let apart = dir.join("other/certs/new.pem");
+        assert!(separate_log_dirs(&base, std::slice::from_ref(&apart)).is_ok());
+    }
+
+    /// The identity of a directory above the log directory is read without following a
+    /// link, as `with_identities` reads the envelope's own: a link's identity is the
+    /// link's, never that of the directory it leads to.
+    #[cfg(unix)]
+    #[test]
+    fn own_id_does_not_follow_a_link() {
+        let (_tmp, dir) = canonical_tempdir();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        assert!(own_id(&real).is_some());
+        assert_eq!(own_id(&real), file_id(&real));
+        assert_eq!(file_id(&dir.join("link")), file_id(&real));
+        assert!(own_id(&dir.join("link")).is_some());
+        assert_ne!(own_id(&dir.join("link")), file_id(&real));
+        assert_eq!(own_id(&dir.join("missing")), None);
     }
 
     /// Regression (fix round 1): a system path that does not resolve at startup dropped
