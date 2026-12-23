@@ -154,6 +154,49 @@ fn peers_fixed(p: &anvil_config::schema::Peers) -> PeersFixed {
     )
 }
 
+/// A file's length and modification time: enough to tell that a file read at start was
+/// replaced since, without opening it (the sandbox may not let a reload read it).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn new(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Which of `[peers]` `cert`, `key` and `ca` no longer look like the files `open` read
+/// (`stamps`, in that order): a reload does not load them again, so it says so. A file
+/// that cannot be examined counts as changed. Names the settings only.
+fn peers_files_warning(fixed: &PeersFixed, stamps: &[FileStamp; 3]) -> Option<String> {
+    let (_, _, cert, key, ca) = fixed;
+    let changed: Vec<&str> = [("cert", cert), ("key", key), ("ca", ca)]
+        .into_iter()
+        .zip(stamps)
+        .filter(|((_, path), stamp)| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| FileStamp::new(&m))
+                .as_ref()
+                != Some(stamp)
+        })
+        .map(|((name, _), _)| name)
+        .collect();
+    (!changed.is_empty()).then(|| {
+        format!(
+            "[peers] {} changed on disk since anvil started; this process keeps what it \
+             read then, and the new files take effect after a restart (or a binary upgrade)",
+            changed.join(", ")
+        )
+    })
+}
+
 /// The other nodes and their peers listeners. Compiling checked each `addr`.
 fn peer_nodes(p: &anvil_config::schema::Peers) -> BTreeMap<String, SocketAddr> {
     p.nodes
@@ -523,6 +566,8 @@ struct Inner {
     seed: crate::stick::Seed,
     /// `[peers]` as started; changing it takes a restart.
     peers: Option<PeersFixed>,
+    /// The `cert`, `key` and `ca` files as `open` read them, for the reload warning.
+    peers_files: Option<[FileStamp; 3]>,
     /// The peer links, when `anvil run` opened a peers listener; taken out at shutdown. A
     /// reload reconfigures it under this lock, which is never held across an await and
     /// which no link task takes.
@@ -744,6 +789,7 @@ impl ReloadHandle {
         // Last: the peers socket starts listening and the accept and dial loops start
         // here, and nothing after `Mesh::start` fails, so links that started are never
         // dropped by an error in this function.
+        let peers_files = peers.as_ref().map(|p| p.files.clone());
         let (mesh, peers_addr) = match (peers, &loaded.config.peers) {
             (Some(opened), Some(p)) => {
                 let bind = |e: io::Error| format!("[peers] bind {}: {e}", p.bind);
@@ -784,6 +830,7 @@ impl ReloadHandle {
                 drain: Drain::new(),
                 seed,
                 peers: loaded.config.peers.as_ref().map(peers_fixed),
+                peers_files,
                 mesh: Mutex::new(mesh),
                 peers_addr,
                 resolver,
@@ -1643,6 +1690,12 @@ impl Inner {
                 "[peers] {what}; a peers listener change takes a restart (or a binary upgrade)"
             ));
         }
+        // The same paths with other files behind them (a renewed certificate): the reload
+        // goes through and does not load them, so it must not look as if it had.
+        let peers_files = match (&self.peers, &self.peers_files, peers_change) {
+            (Some(fixed), Some(stamps), None) => peers_files_warning(fixed, stamps),
+            _ => None,
+        };
         let peer_nodes = loaded
             .config
             .peers
@@ -1707,6 +1760,7 @@ impl Inner {
             .trusted_proxy_warnings()
             .into_iter()
             .chain(anvil_policy::peers_warnings(&loaded.config))
+            .chain(peers_files)
         {
             tracing::warn!("{w}");
             diagnostics.push(format!("warning: {w}"));

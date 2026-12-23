@@ -792,6 +792,8 @@ pub(crate) struct PeersOpened {
     pub(crate) tls: anvil_peers::PeerTls,
     /// Unix milliseconds at process start. Never taken again: a reload keeps it.
     pub(crate) incarnation: u64,
+    /// `cert`, `key` and `ca` as they were when read, so a reload can tell they changed.
+    pub(crate) files: [crate::runtime::FileStamp; 3],
 }
 
 impl Opened {
@@ -875,14 +877,21 @@ fn open_peers(loaded: &LoadedConfig) -> io::Result<Option<PeersOpened>> {
     let Some(p) = &loaded.config.peers else {
         return Ok(None);
     };
+    // The stamp is taken from the open file, so it is of the very bytes read.
     let read = |field: &str, path: &Path| {
-        std::fs::read(path)
-            .map(zeroize::Zeroizing::new)
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        std::fs::File::open(path)
+            .and_then(|mut f| {
+                let stamp = crate::runtime::FileStamp::new(&f.metadata()?);
+                io::Read::read_to_end(&mut f, &mut bytes)?;
+                Ok(stamp)
+            })
+            .map(|stamp| (bytes, stamp))
             .map_err(|e| {
                 io::Error::new(e.kind(), format!("[peers] {field} {}: {e}", path.display()))
             })
     };
-    let (cert, key, ca) = (
+    let ((cert, cert_stamp), (key, key_stamp), (ca, ca_stamp)) = (
         read("cert", &p.cert)?,
         read("key", &p.key)?,
         read("ca", &p.ca)?,
@@ -909,6 +918,7 @@ fn open_peers(loaded: &LoadedConfig) -> io::Result<Option<PeersOpened>> {
         socket: bind_peers(addr).map_err(bind)?,
         tls,
         incarnation: crate::runtime::unix_ms(),
+        files: [cert_stamp, key_stamp, ca_stamp],
     }))
 }
 

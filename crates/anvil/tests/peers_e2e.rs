@@ -1,7 +1,7 @@
 //! Stick-table peers between real `anvil run` processes on loopback: a limit shared by
-//! two nodes, restart, reload, shutdown, a binary upgrade's own peers listener, and a
-//! config without `[peers]`. Certificates are generated at run time; temporary
-//! directories only.
+//! two nodes, restart, reload, shutdown, a binary upgrade's own peers listener, renewed
+//! peers files, and a config without `[peers]`. Certificates are generated at run time;
+//! temporary directories only.
 //!
 //! Every wait is on a condition (a stderr line, `show-peers`, or a probe route that reads
 //! a count without raising it), never a fixed sleep. Counts live in one-minute wall-clock
@@ -721,6 +721,62 @@ fn a_reload_that_changes_no_shared_table_keeps_the_links() {
     assert_eq!(a.send(30), 0);
     until("edge-b counts more than edge-a's first 30", || b.seen(40));
     assert_eq!((counters(&a, &b), counters(&b, &a)), before);
+}
+
+/// Regression caught: a peers certificate, key or CA replaced at the same path looks
+/// loaded after a reload that went through (it is not: the files are read once, at
+/// start); the reload is refused; or the warning shows a path or what a file holds.
+#[test]
+fn a_renewed_peers_certificate_is_reported_and_not_loaded() {
+    let _t = Timed::start("a_renewed_peers_certificate_is_reported_and_not_loaded");
+    let ca = Ca::new();
+    let (a, b, mut pa, _pb) = pair(&ca);
+    let counters = |x: &Node, y: &Node| {
+        let p = x.peer(y);
+        assert_eq!(p["state"], "up");
+        (p["resyncs"].clone(), p["disconnects"].clone())
+    };
+    let before = (counters(&a, &b), counters(&b, &a));
+    let changed = "changed on disk since anvil started";
+    // The files as read: a reload says nothing.
+    let r = a.reload();
+    assert_eq!(r["ok"], true);
+    assert!(!r.to_string().contains(changed), "{r}");
+
+    // A new certificate and key for the node, written over the old ones. The CA stays.
+    let keys = a.dir.path().join("keys");
+    let renewed = tempfile::tempdir().unwrap();
+    ca.write_peer(renewed.path(), "edge-a");
+    for f in ["edge-a.crt", "edge-a.key"] {
+        std::fs::write(keys.join(f), std::fs::read(renewed.path().join(f)).unwrap()).unwrap();
+    }
+    let warning = format!(
+        "[peers] cert, key {changed}; this process keeps what it read then, and the new \
+         files take effect after a restart (or a binary upgrade)"
+    );
+    // Every reload says so, for as long as it is true; each still goes through.
+    for _ in 0..2 {
+        let r = a.reload();
+        assert_eq!(r["ok"], true, "{r}");
+        let said = r["diagnostics"].as_array().unwrap();
+        assert!(said.contains(&json!(format!("warning: {warning}"))), "{r}");
+        let logged = pa.wait_err(changed);
+        assert!(logged.ends_with(&warning), "{logged}");
+        assert!(!logged.contains(keys.to_str().unwrap()), "{logged}");
+    }
+    // The links were not touched, and still carry counts.
+    assert_eq!(a.send(30), 0);
+    until("edge-b counts edge-a's 30", || b.seen(25));
+    assert_eq!((counters(&a, &b), counters(&b, &a)), before);
+
+    // A restart loads the new files, and has nothing left to say.
+    assert!(pa.stop() < Duration::from_secs(4));
+    drop(pa);
+    let _pa = a.start(true);
+    linked(&a, &b, 2);
+    let r = a.reload();
+    assert_eq!(r["ok"], true);
+    assert!(!r.to_string().contains(changed), "{r}");
 }
 
 /// Regression caught: shutdown waits for a link that never comes up (a dial in its
