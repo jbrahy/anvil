@@ -32,7 +32,7 @@ const LIMIT: u32 = 100;
 /// The counts the probe routes can be asked about: `/seen/<n>` answers `yes` once the
 /// client's request rate is at least `n`. `/token/<n>` asks the same of `per_token`.
 const PROBES: [u32; 6] = [1, 25, 40, 56, 70, 85];
-const TOKEN_PROBES: [u32; 3] = [20, 56, 85];
+const TOKEN_PROBES: [u32; 4] = [20, 56, 75, 120];
 /// A header value used as a table key; it must never reach a log line or an admin answer.
 const TOKEN: &str = "peer-key-4f9c2e71ab";
 
@@ -906,12 +906,17 @@ const DURING: u32 = 40;
 ///
 /// The old process keeps `HELD` connections and one more across the handoff, so it lives
 /// (and counts) until the test has used each once more. The one more is used last, once
-/// the other node has the counts: a process that ends does not send its last batch. Counts are told apart with the token table,
-/// which only this test's requests raise: `HELD` by the old process before the upgrade,
-/// `DURING` by the new one, `HELD` more by the old one while it drains. The node that
-/// stays reads their sum only if it holds the two processes as two origins, and keeps a
-/// link to each: as one origin it reads the larger of the two at most (70), and with the
-/// old process's link dropped for the new one's it never hears of the drain's (70 again).
+/// the other node has the counts: a process that ends does not send its last batch.
+///
+/// Counts are told apart with the token table, which only this test's requests raise:
+/// `HELD` and one by the old process before the upgrade (31), `DURING` by the new one
+/// (40), `HELD` more by the old one while it drains (30), and one at the very end: 101,
+/// then 102. The node that stays reads the sum only if it holds the two processes as two
+/// origins and keeps a link to each: as one origin it reads the larger of the two at most
+/// (61), and with the old process's link dropped for the new one's it never hears of the
+/// drain's (71). Hence the probe at 75, which also leaves a quarter of the count for a
+/// minute boundary to age away. And no node may read more than was sent: the probe at 120
+/// is never reached, where an origin counted twice reads 142 or more.
 fn upgrade_keeps_shared_counts(upgraded: &'static str) {
     let ca = Ca::new();
     let (a, b, pa, pb) = pair(&ca);
@@ -1004,7 +1009,7 @@ fn upgrade_keeps_shared_counts(upgraded: &'static str) {
     // Two origins for the upgraded node: the sum of what its two processes counted.
     until(
         "the other node counts both processes of the upgraded node",
-        || stay.token_seen(85),
+        || stay.token_seen(75),
     );
     // Its last connection answered, the old process has nothing left to wait for.
     drained(&mut last);
@@ -1033,6 +1038,18 @@ fn upgrade_keeps_shared_counts(upgraded: &'static str) {
         stay.get("/", "").0,
         429,
         "the other node lets the client in"
+    );
+    // And neither counts more than was sent (102): no origin is held, or summed, twice.
+    // Asked last, after every count has arrived, and with the old process's origin still
+    // within its window on both nodes.
+    assert!(stay.token_seen(75), "the other node forgot the token");
+    assert!(
+        !stay.token_seen(120),
+        "the other node counts more than the 102 requests sent"
+    );
+    assert!(
+        !up.token_seen(120),
+        "the upgraded node counts more than the 102 requests sent"
     );
     // Nothing either side sent was refused: no origin was taken for a third node's.
     assert_eq!(stay.peer(&up)["updates_ignored"], 0);
