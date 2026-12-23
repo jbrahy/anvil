@@ -1036,7 +1036,7 @@ enum ReadError {
 /// clock; files are to be replaced by rename, never written in place.
 fn read_stable(file: &std::fs::File, meta: &FileMeta) -> Result<Option<Vec<u8>>, ReadError> {
     after_open_seam();
-    let Some(body) = read_capped(file, MAX_FILE_LEN).map_err(|_| ReadError::Io)? else {
+    let Some(body) = read_capped(file, meta.len, MAX_FILE_LEN).map_err(|_| ReadError::Io)? else {
         return Ok(None);
     };
     let same_length = u64::try_from(body.len()).ok() == Some(meta.len);
@@ -1066,9 +1066,47 @@ fn mtime_nanos(t: SystemTime) -> i128 {
 
 /// All of `r` when it holds at most `cap` bytes; `None` when it holds more (reading stops
 /// one byte past the cap, so an endless or growing source costs at most `cap + 1` bytes).
-fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let mut body = Vec::new();
-    r.take(cap.saturating_add(1)).read_to_end(&mut body)?;
+///
+/// `expected` is the length the caller's `fstat` gave. The buffer is made that size at
+/// once (never more than `cap`), so a file of the length it was said to have is held in
+/// exactly its length: a buffer grown as it fills doubles, and would leave a file at the
+/// cap in twice the cap. Only a source that holds more than `expected` makes the buffer
+/// grow (to at most twice the `cap + 1` bytes read), and the caller then drops it: those
+/// bytes are not the file it opened ([`read_stable`]).
+fn read_capped(mut r: impl Read, expected: u64, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind::Interrupted;
+    // A length that does not fit the address space starts empty and grows as it is read.
+    let want = usize::try_from(expected.min(cap)).unwrap_or(0);
+    let mut body = vec![0; want];
+    let mut filled = 0;
+    while filled < want {
+        match r.read(&mut body[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    body.truncate(filled);
+    if filled < want {
+        // The end came early: all of it is here, and it is within the cap.
+        return Ok(Some(body));
+    }
+    // Exactly what was expected so far. One more byte tells whether that is all, without
+    // growing the buffer to find out.
+    let mut probe = [0u8; 1];
+    loop {
+        match r.read(&mut probe) {
+            Ok(0) => return Ok(Some(body)),
+            Ok(_) => break,
+            Err(e) if e.kind() == Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    body.push(probe[0]);
+    let read = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    r.take(cap.saturating_add(1).saturating_sub(read))
+        .read_to_end(&mut body)?;
     if u64::try_from(body.len()).map_or(true, |n| n > cap) {
         Ok(None)
     } else {
@@ -1853,13 +1891,75 @@ mod tests {
     #[test]
     fn a_read_past_the_cap_is_refused() {
         use std::io::Read;
-        assert_eq!(read_capped(&b"abc"[..], 16).unwrap(), Some(b"abc".to_vec()));
-        assert_eq!(read_capped(&[7u8; 16][..], 16).unwrap(), Some(vec![7; 16]));
-        assert_eq!(
-            read_capped(std::io::repeat(7).take(1000), 16).unwrap(),
-            None
-        );
-        assert_eq!(read_capped(std::io::repeat(7), 16).unwrap(), None);
+        // Whatever length the caller expects: right, too small or too large.
+        for expected in [0, 3, 16, 17, u64::MAX] {
+            assert_eq!(
+                read_capped(&b"abc"[..], expected, 16).unwrap(),
+                Some(b"abc".to_vec())
+            );
+            assert_eq!(
+                read_capped(&[7u8; 16][..], expected, 16).unwrap(),
+                Some(vec![7; 16])
+            );
+            assert_eq!(
+                read_capped(std::io::repeat(7).take(17), expected, 16).unwrap(),
+                None
+            );
+            assert_eq!(
+                read_capped(std::io::repeat(7).take(1000), expected, 16).unwrap(),
+                None
+            );
+            assert_eq!(read_capped(std::io::repeat(7), expected, 16).unwrap(), None);
+        }
+    }
+
+    // Regression caught (attacker): the buffer grows by doubling, so a file of exactly
+    // the cap is left in an allocation of twice the cap, held for as long as the body is
+    // queued: twice the 1 MiB `largest_body` states to the admission accounting.
+    #[test]
+    fn a_read_holds_no_more_than_the_length_it_was_told() {
+        use std::io::Read;
+        let cap = MAX_FILE_LEN;
+        let body = read_capped(std::io::repeat(7).take(cap), cap, cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.len() as u64, cap);
+        assert_eq!(body.capacity() as u64, cap, "a file at the cap");
+        for len in [0u64, 1, 31, 32, 33, 4096, 100_000] {
+            let body = read_capped(std::io::repeat(7).take(len), len, cap)
+                .unwrap()
+                .unwrap();
+            assert_eq!((body.len() as u64, body.capacity() as u64), (len, len));
+        }
+        // A length over the cap (never passed today) is not trusted for the allocation.
+        let body = read_capped(&b"abc"[..], u64::MAX, 16).unwrap().unwrap();
+        assert!(body.capacity() <= 16, "{}", body.capacity());
+        // A file that is not the length told is still read whole, within the cap, for
+        // the caller to refuse; the allocation stays within the cap plus the one byte
+        // that shows it went over.
+        let body = read_capped(std::io::repeat(7).take(cap), 5, cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.len() as u64, cap);
+        assert!(body.capacity() as u64 <= 2 * cap);
+        // Through the handler: the body of a file at the cap is one allocation of the cap.
+        let dir = tempdir();
+        let f = std::fs::File::create(dir.path().join("cap.bin")).unwrap();
+        f.set_len(cap).unwrap();
+        let (file, meta) = match open_beneath(
+            &rustix::fs::open(
+                dir.path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+            "cap.bin",
+        ) {
+            Opened::File(file, meta) => (file, meta),
+            _ => panic!("not opened"),
+        };
+        let body = read_stable(&file, &meta).ok().flatten().unwrap();
+        assert_eq!((body.len() as u64, body.capacity() as u64), (cap, cap));
     }
 
     /// Fix round 2: a request segment holding a Unicode default-ignorable code point (a
