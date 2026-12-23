@@ -5,9 +5,9 @@
 use anvil_config::{DataSet, LoadedConfig, RawEntry, RawFile, parse_str};
 use anvil_policy::{
     Counters, Decision, Host, KeyKind, NoCounters, NormalizedPath, Outcome, Policy, RequestFacts,
-    TrackKind,
+    StickSpec, TrackKind,
 };
-use anvil_stick::{Counter, Key};
+use anvil_stick::{Counter, CounterSpec, Key, TableSpec};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -783,10 +783,62 @@ fn estimated_bytes_is_a_conservative_fixed_per_entry_figure() {
     // + 3 x 24 gpc). Regression caught: the old 128-byte base underestimated real use
     // (about 246 allocator bytes per entry measured at 100k entries for one rate counter
     // and a 4-byte key), so the figure must stay above that.
-    assert_eq!(a.estimated_bytes(), 1000 * 480);
-    assert!(a.estimated_bytes() / 1000 > 246);
+    assert_eq!(a.estimated_bytes(1), 1000 * 480);
+    assert!(a.estimated_bytes(1) / 1000 > 246);
     // by_key keys can be 256 bytes: 100 x (320 + 16 + 256 + 24 req + 24 gpc).
-    assert_eq!(b.estimated_bytes(), 100 * 640);
+    assert_eq!(b.estimated_bytes(1), 100 * 640);
+    // An unshared table has no origins: the count it is asked at changes nothing.
+    assert_eq!(a.estimated_bytes(8), 1000 * 480);
+    assert_eq!(b.estimated_bytes(16), 100 * 640);
+}
+
+/// A shared table keeps, per entry, one set of windows per origin (a running process of
+/// a node). Regression caught: `validate -v` prints a shared table at the unshared
+/// figure, which leaves out most of what it holds; the figure does not grow with the
+/// node count; `conn_cur`, which is never shared, is costed per origin; or an origin
+/// count outside 1 to 16 (what one entry can hold) gives a figure no table can reach.
+#[test]
+fn a_shared_table_is_costed_per_origin() {
+    let spec = |shared: bool| StickSpec {
+        table: TableSpec {
+            size: 1000,
+            expire_ms: 120_000,
+            counters: vec![
+                CounterSpec::ReqRate { window_ms: 60_000 },
+                CounterSpec::ConnCur,
+                CounterSpec::Gpc {
+                    n: 2,
+                    window_ms: 60_000,
+                },
+            ],
+        },
+        key: KeyKind::SrcIp,
+        ipv6_prefix: 64,
+        shared,
+    };
+    // 320 base + 16 key header + 16 key + 24 req + 8 conn + 2 x 24 gpc.
+    let unshared = 1000 * 432;
+    assert_eq!(spec(false).estimated_bytes(2), unshared);
+    let at = |origins: usize| spec(true).estimated_bytes(origins);
+    // On top, per entry: 80 for its list of origins and its place among the changed
+    // entries, and per origin 80 plus 32 for each shared window (three here: the request
+    // rate and two gpc; never conn_cur).
+    assert_eq!(at(1), unshared + 1000 * (80 + 176));
+    assert_eq!(at(2), unshared + 1000 * (80 + 2 * 176));
+    assert_eq!(at(8), unshared + 1000 * (80 + 8 * 176));
+    assert!(at(1) > unshared, "a shared table costs more than unshared");
+    for origins in 1..anvil_stick::MAX_ORIGINS {
+        assert!(at(origins + 1) > at(origins), "{origins}");
+    }
+    // The limit: an entry holds at least this process's origin and at most 16.
+    assert_eq!(at(16), unshared + 1000 * (80 + 16 * 176));
+    assert_eq!(at(17), at(16));
+    assert_eq!(at(usize::MAX), at(16));
+    assert_eq!(at(0), at(1));
+    // The largest table at the largest count does not overflow.
+    let mut big = spec(true);
+    big.table.size = 10_000_000;
+    assert_eq!(big.estimated_bytes(16), 10_000_000 * (432 + 80 + 16 * 176));
 }
 
 #[test]

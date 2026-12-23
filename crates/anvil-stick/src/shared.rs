@@ -568,6 +568,18 @@ mod tests {
     const EDGE_B: NodeId = NodeId(1);
     const EDGE_C: NodeId = NodeId(2);
 
+    /// The sizes `validate -v` costs a shared entry from (`anvil_policy`'s
+    /// `SHARED_ENTRY_BYTES`, `ORIGIN_BYTES` and `SHARED_WINDOW_BYTES`).
+    /// Regression caught: a field added to one of these makes that estimate
+    /// too low with nothing to show for it.
+    #[test]
+    fn the_layout_the_memory_estimate_assumes() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<SharedWindow>(), 32);
+        assert_eq!(size_of::<Contribution>(), 32);
+        assert_eq!(size_of::<Slot>(), 32);
+    }
+
     fn b(incarnation: u64) -> Origin {
         Origin {
             node: EDGE_B,

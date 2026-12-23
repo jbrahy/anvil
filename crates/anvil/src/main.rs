@@ -607,12 +607,31 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 s.listeners, s.sites, s.upstreams, s.maps, s.map_entries, s.lists, s.list_entries
             );
             if verbose {
+                // This node and the others: in the steady state, one origin each.
+                let nodes = loaded
+                    .config
+                    .peers
+                    .as_ref()
+                    .map_or(1, |p| p.nodes.len() + 1);
                 for (name, spec) in policy.stick_tables() {
-                    println!(
+                    let about = format!(
                         "table {name}: up to {} entries, about {} bytes",
                         spec.table.size,
-                        spec.estimated_bytes()
+                        spec.estimated_bytes(nodes)
                     );
+                    if spec.shared {
+                        // A restart or an upgrade adds an origin for a while; an entry
+                        // never holds more than `MAX_ORIGINS`.
+                        let most = anvil_stick::MAX_ORIGINS;
+                        let s = if nodes == 1 { "" } else { "s" };
+                        println!(
+                            "{about} (shared by {nodes} node{s}; at most {} bytes with {most} \
+                             origins an entry)",
+                            spec.estimated_bytes(most)
+                        );
+                    } else {
+                        println!("{about}");
+                    }
                 }
             }
             if policy.has_acme() {

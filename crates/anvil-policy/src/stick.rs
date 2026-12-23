@@ -40,6 +40,18 @@ const ENTRY_BASE_BYTES: u64 = 320;
 const KEY_HEADER_BYTES: u64 = 16;
 const WINDOW_BYTES: u64 = 24;
 const CONN_BYTES: u64 = 8;
+/// What a `shared` table's entry costs on top, whatever it holds, from
+/// `anvil_stick`'s layout (crates/anvil-stick/src/shared.rs, where a test holds the
+/// three sizes): its slot of 32 bytes (the list of its origins and two flags) in a
+/// `Vec` that grows by doubling, so up to 64, and its place in the list of changed
+/// entries, up to 16.
+const SHARED_ENTRY_BYTES: u64 = 80;
+/// What each origin of a shared entry costs before its windows: 32 bytes (the origin
+/// and the pointer to its windows) in a `Vec` that grows by doubling, so up to 64, and
+/// the allocation header of the windows, 16.
+const ORIGIN_BYTES: u64 = 80;
+/// One shared window: the bucket number and three counts.
+const SHARED_WINDOW_BYTES: u64 = 32;
 
 /// A read-only view of live counters. `anvil explain` and `validate` use
 /// [`NoCounters`]; the server supplies a view over its tables.
@@ -255,7 +267,14 @@ impl StickSpec {
 
     /// Estimated memory of the full table from a fixed, conservative per-entry figure
     /// (see `ENTRY_BASE_BYTES`); an estimate, not a measurement.
-    pub fn estimated_bytes(&self) -> u64 {
+    ///
+    /// A `shared` table keeps one set of windows per origin (a running process of a
+    /// node) in every entry, so it is costed with `origins` of them, taken as at least 1
+    /// and at most `anvil_stick::MAX_ORIGINS`, which is all one entry holds. The
+    /// configured node count gives the steady figure; a restart or a binary upgrade adds
+    /// an origin until the old one's windows have aged out. `conn_cur` is never shared
+    /// and has no window per origin. An unshared table ignores `origins`.
+    pub fn estimated_bytes(&self, origins: usize) -> u64 {
         let key = KEY_HEADER_BYTES
             + match self.key {
                 KeyKind::SrcIp => 16,
@@ -271,7 +290,23 @@ impl StickSpec {
                 CounterSpec::Gpc { n, .. } => n as u64 * WINDOW_BYTES,
             })
             .sum();
-        (self.table.size as u64).saturating_mul(ENTRY_BASE_BYTES + key + counters)
+        let shared = if self.shared {
+            let windows: u64 = self
+                .table
+                .counters
+                .iter()
+                .map(|c| match *c {
+                    CounterSpec::ReqRate { .. } | CounterSpec::ErrRate { .. } => 1,
+                    CounterSpec::ConnCur => 0,
+                    CounterSpec::Gpc { n, .. } => n as u64,
+                })
+                .sum();
+            let origins = origins.clamp(1, anvil_stick::MAX_ORIGINS) as u64;
+            SHARED_ENTRY_BYTES + origins * (ORIGIN_BYTES + windows * SHARED_WINDOW_BYTES)
+        } else {
+            0
+        };
+        (self.table.size as u64).saturating_mul(ENTRY_BASE_BYTES + key + counters + shared)
     }
 
     /// This request's key, or `None` when it cannot be computed (missing header,
