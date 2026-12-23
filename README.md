@@ -21,7 +21,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
 - [WebSocket and HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) pass-through, and optional [`dns_ttl` re-resolution](docs/running.md#hostname-servers-and-dns_ttl) of hostname upstreams.
-- Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links, with validators, 304 and single-range 206 answers, precompressed copies, error pages and a deny list; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
+- Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links, with validators, 304, 412 and single-range 206 answers, precompressed copies, error pages and a deny list; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
 - On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
@@ -695,7 +695,7 @@ PATH="$HOME/.cargo/bin:$PATH" ./scripts/check.sh
 
 The test suites cover configuration and policy evaluation, HTTP/1 framing and request smuggling, HTTP/2 abuse and end-to-end proxying, TLS, upstream health and TLS, live reload, signals, CLI behavior, and stalled access logs.
 
-Six optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, and x402 payment-header decoding. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
+Eight optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, x402 payment-header decoding, and the `Range`, conditional and `Accept-Encoding` headers of `static_files`. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
 
 ### Workspace layout
 

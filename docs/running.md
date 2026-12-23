@@ -3130,7 +3130,9 @@ Every file is answered with validators, and conditional and range requests are h
   its length, modification time or change time moved. The file is then opened and read
   once more, as itself (no precompressed copy). If it changed again the answer is a 500
   without `ETag` or `Last-Modified`, which no cache keeps; a request after the writer is
-  done succeeds. A rename is seen whole: a request in flight gets the old file or the new
+  done succeeds. A warning naming the handler is logged when that 500 is first
+  answered (`static_files: a file kept changing while it was read, twice ...`), and
+  again only after a file has been served in between. A rename is seen whole: a request in flight gets the old file or the new
   one. Unlinking or renaming over a file also moves its change time, so a request that
   was reading the old file reads the new one instead. What the check cannot see is a
   rewrite to the same length inside one tick of the filesystem's clock, which is why
@@ -3218,6 +3220,10 @@ error_pages = { 404 = "404.html" }
 - 0 to 8 entries. Each is `{path}` alone, or `{path}` followed by a literal suffix of at
   most 32 characters from `A-Z a-z 0-9 . _ / -`, without `..` or `//`. No other placeholder
   exists, and `{path}` cannot stand anywhere but first.
+- A suffix may not end in `/`, and may not be made of `/` and `.` alone (`{path}/`,
+  `{path}.`): such an entry adds no file name of its own and would open the file the
+  path itself names. `validate`, startup and reload refuse it, naming `try_files`. Use
+  `{path}/index.html` to answer a directory.
 - `{path}` is the request path without its trailing `/`. Templates are tried in order and
   the first that names a regular file is served, with the media type of the name it
   expanded to. So `/about` is answered by `about.html` above, and `/blog/` by
