@@ -138,7 +138,7 @@ pub(crate) struct Allowed {
 
 impl Allowed {
     /// Removes every header a `copy_response` name covers, then sets what the auth
-    /// service stated. A name the auth answer lacked therefore reaches the app absent,
+    /// service stated, by `insert`: no name reaches the app with two values. A name the auth answer lacked therefore reaches the app absent,
     /// whatever the client or a rule put there. `_` in a header's name counts as `-`:
     /// `X_User` and `X-User` are one name to a CGI-style app.
     #[cfg_attr(not(test), expect(dead_code, reason = "called from Task 7"))]
@@ -152,7 +152,7 @@ impl Allowed {
             headers.remove(name);
         }
         for (name, value) in &self.set {
-            headers.append(name.clone(), value.clone());
+            headers.insert(name.clone(), value.clone());
         }
     }
 
@@ -234,9 +234,12 @@ fn accepted(status: StatusCode) -> bool {
 /// too, so a caller's mistake refuses the request. Only a 2xx is ever `Allow`.
 ///
 /// The hop-by-hop fields go first: a header the auth answer names in its own `Connection`
-/// field is not part of the answer.
+/// field is not part of the answer. One thing is read before they go: a refusal's
+/// `Content-Encoding`. Its body is coded whether or not `Connection` names the header, and
+/// anvil relays no coding header, so such a refusal is bad.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn judge(fa: &ForwardAuth, status: StatusCode, mut headers: HeaderMap, body: Bytes) -> Verdict {
+    let coded = headers.contains_key(CONTENT_ENCODING);
     strip_hop_by_hop(&mut headers);
     if body.len() > MAX_AUTH_BODY {
         return Verdict::Bad;
@@ -244,6 +247,9 @@ fn judge(fa: &ForwardAuth, status: StatusCode, mut headers: HeaderMap, body: Byt
     if status.is_success() {
         allow(fa, &headers)
     } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        if coded {
+            return Verdict::Bad;
+        }
         deny(status, &headers, body)
     } else {
         Verdict::Bad
@@ -276,11 +282,8 @@ fn allow(fa: &ForwardAuth, headers: &HeaderMap) -> Verdict {
 }
 
 /// A 401 or 403: the challenge, the cookies and the first type of the body are kept for
-/// the client. A coded body is bad, since its `Content-Encoding` is not relayed.
+/// the client. `judge` has already refused a coded body.
 fn deny(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Verdict {
-    if headers.contains_key(CONTENT_ENCODING) {
-        return Verdict::Bad;
-    }
     let mut relay = HeaderMap::new();
     let mut bytes = 0usize;
     let mut take = |name: HeaderName, value: &HeaderValue, value_out: HeaderValue| {
@@ -315,6 +318,9 @@ fn deny(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Verdict {
 /// same name. `Respond` sends the auth service's status, relayed headers and body, never
 /// cached and never without a type. `Redirect` sends a 302 to the configured target and
 /// nothing of the auth answer.
+///
+/// Only a 401 or a 403 is a refusal. Any other status is a caller's mistake and is
+/// answered 503 with nothing of the auth answer, never relayed and never redirected.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn deny_parts(
     fa: &ForwardAuth,
@@ -324,6 +330,10 @@ fn deny_parts(
     decision: &Decision,
     facts: &RequestFacts<'_>,
 ) -> (LocalParts, AuthLog) {
+    if status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN {
+        let parts = error_parts(StatusCode::SERVICE_UNAVAILABLE, Some(decision), Some(facts));
+        return (parts, AuthLog::Error);
+    }
     let no_store = HeaderValue::from_static("no-store");
     match &fa.on_deny {
         AuthDeny::Respond => {
@@ -762,6 +772,8 @@ mod tests {
     fn apply_folds_underscores() {
         let mut h = HeaderMap::new();
         h.append("x_user", HeaderValue::from_static("mallory"));
+        // `X_USER` parses to the same name as `x_user`: a second value of it, not a
+        // second name.
         h.append(
             HeaderName::from_bytes(b"X_USER").unwrap(),
             HeaderValue::from_static("mallory2"),
@@ -985,6 +997,16 @@ mod tests {
                 judge(&fa, status, answer, Bytes::from_static(b"\x1f\x8b")),
                 Verdict::Bad
             ));
+            // Named hop-by-hop by the answer itself: the body is coded all the same.
+            let answer = headers(&[
+                ("connection", "content-encoding"),
+                ("content-encoding", "gzip"),
+                ("content-type", "text/html"),
+            ]);
+            assert!(matches!(
+                judge(&fa, status, answer, Bytes::from_static(b"\x1f\x8b")),
+                Verdict::Bad
+            ));
             let answer = headers(&[("content-type", "text/html")]);
             deny(judge(&fa, status, answer, Bytes::from_static(b"page")));
         }
@@ -1132,6 +1154,44 @@ replace_header = { name = "Set-Cookie", regex = "sid", replace = "changed" }
         assert_eq!(all(h, "location"), [target]);
         assert_eq!(all(h, "cache-control"), ["no-store"]);
         assert!(!h.contains_key("set-cookie"));
+    }
+
+    /// [S] Regression caught: an `Allowed` that holds a name twice hands the app two
+    /// values of a header only the auth service may set.
+    #[test]
+    fn apply_never_sets_a_name_twice() {
+        let mut h = headers(&[("x-user", "mallory")]);
+        Allowed::for_tests(&["x-user"], &[("x-user", "alice"), ("x-user", "root")]).apply(&mut h);
+        assert_eq!(h.get_all("x-user").iter().count(), 1, "{h:?}");
+        assert_eq!(h.len(), 1, "{h:?}");
+    }
+
+    /// [S] Regression caught: `deny_parts` is handed a status that is no refusal (a 2xx,
+    /// a redirect, a 5xx) and sends it to the client with the auth service's headers and
+    /// body, or as the configured redirect.
+    #[test]
+    fn deny_parts_answer_503_for_a_status_that_is_no_refusal() {
+        let target = HeaderValue::from_static("/login");
+        for on_deny in [AuthDeny::Respond, AuthDeny::Redirect(target)] {
+            let fa = fa(&[], &[], on_deny);
+            for code in (100..=599u16).filter(|c| ![401, 403].contains(c)) {
+                let valid = valid("a.test", "/p", None);
+                let raw = HeaderMap::new();
+                let (parts, log) = deny_parts(
+                    &fa,
+                    StatusCode::from_u16(code).unwrap(),
+                    headers(&[("set-cookie", "sid=1"), ("content-type", "text/html")]),
+                    Bytes::from_static(b"page"),
+                    &plain_decision(),
+                    &facts(&Method::GET, &valid, &raw),
+                );
+                assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE, "{code}");
+                assert_eq!(parts.outcome, OutcomeKind::Error, "{code}");
+                assert_eq!(log, AuthLog::Error, "{code}");
+                assert!(parts.body.is_empty(), "{code}");
+                assert_eq!(keys(&parts.headers), ["date"], "{code}");
+            }
+        }
     }
 
     /// Regression caught: a status other than 2xx, 401 and 403 is taken as a verdict.
