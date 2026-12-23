@@ -368,7 +368,8 @@ fn redirect(target: &str) -> String {
 #[test]
 fn err_redirect_shape() {
     const FORM: &str = "must be a path that starts with one \"/\"";
-    const HOST: &str = "needs a host";
+    const HOST: &str =
+        "needs a host after the scheme: a DNS name, an IPv4 address or a bracketed IPv6 address";
     const PORT: &str = "port";
     // Each value with the rule it breaks: the message names that rule.
     for (target, why) in [

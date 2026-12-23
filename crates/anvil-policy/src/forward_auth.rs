@@ -279,13 +279,15 @@ fn redirect(src: &str) -> Result<HeaderValue, String> {
 }
 
 /// The authority of a redirect URL: a host (a DNS name, an IPv4 address or a bracketed
-/// IPv6 address), then nothing or `:` and a port from 1 to 65535. No user name: `https://login@other/` reads as one host and goes to another.
-/// The error is the end of a sentence about the whole value.
+/// IPv6 address), then nothing or `:` and a port from 1 to 65535. No user name:
+/// `https://login@other/` reads as one host and goes to another. The error is the end of
+/// a sentence about the whole value.
 fn authority(a: &str) -> Result<(), &'static str> {
     if a.contains('@') {
         return Err("has a user name before \"@\", which is not allowed");
     }
-    const HOST: &str = "needs a host after the scheme";
+    const HOST: &str = "needs a host after the scheme: a DNS name, an IPv4 address or a \
+                        bracketed IPv6 address";
     let (host, after) = match a.strip_prefix('[') {
         // An IPv6 literal: everything to the closing bracket.
         Some(v6) => {
