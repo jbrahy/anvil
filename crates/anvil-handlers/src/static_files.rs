@@ -988,11 +988,39 @@ fn is_hidden(segment: &str) -> bool {
     BACKUP_SUFFIXES.iter().any(|s| folded.ends_with(s))
 }
 
-/// `segment` folded the way a case-insensitive filesystem may (APFS, NTFS): letter case,
-/// and the long s (U+017F) and Kelvin sign (U+212A), the two non-ASCII letters that fold
-/// to ASCII ones, so `a.\u{17f}wp` is `a.swp` here as it is on disk.
+/// `segment` folded to the one spelling every name a case-insensitive filesystem treats
+/// as equal to it shares, as far as ASCII goes: letter case, and each non-ASCII code
+/// point that such a filesystem compares equal to ASCII text, written as that text. So
+/// `a.\u{17f}wp` is `a.swp` and `t.tf\u{fb06}ate` is `t.tfstate` here, as on disk.
+///
+/// The table is every code point whose canonical decomposition and full case folding
+/// (what APFS and ext4 casefolding compare by) is ASCII alone: the sharp s, small and
+/// capital (`ss`), the long s, the Kelvin sign, the Latin ligatures U+FB00 to U+FB06, and
+/// the two canonical singletons that are punctuation (the Greek question mark for `;`,
+/// the Greek varia for a backtick). The dotted capital and dotless small i are added
+/// because a filesystem that compares in upper case (NTFS) or by Turkic rules folds them
+/// to `i`. Folding more than a given filesystem does only refuses more; nothing is
+/// refused for holding one of these, so `stra\u{df}e.html` is served as it always was.
 fn fold(segment: &str) -> String {
-    segment.to_lowercase().replace('\u{17f}', "s")
+    let mut out = String::with_capacity(segment.len());
+    for c in segment.chars() {
+        match c {
+            '\u{df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{17f}' => out.push('s'),
+            '\u{212a}' => out.push('k'),
+            '\u{130}' | '\u{131}' => out.push('i'),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            '\u{37e}' => out.push(';'),
+            '\u{1fef}' => out.push('`'),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
 }
 
 /// Whether any segment of `path` (split on `/`) [is hidden](is_hidden).
@@ -3699,5 +3727,158 @@ mod tests {
         let last = format!("/{:y>28}.sql", "");
         assert_eq!(get(&h, &last).await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&h, "/dump.sql").await.0, StatusCode::OK);
+    }
+
+    /// Every non-ASCII spelling a case-folding filesystem may accept for an ASCII name:
+    /// the deny entry, the name on disk, and the same name as a request may spell it.
+    /// From a probe of every code point on APFS plus the Unicode full case folding and
+    /// canonical decomposition tables (see `fold`).
+    const FOLDED_SPELLINGS: [(&str, &str, &str); 14] = [
+        (".tfstate", "t.tfstate", "t.tf\u{fb06}ate"),
+        (".tfstate", "t.tfstate", "t.tf\u{fb05}ate"),
+        (".class", "a.class", "a.cla\u{df}"),
+        (".class", "a.class", "a.CLA\u{1e9e}"),
+        (".diff", "a.diff", "a.di\u{fb00}"),
+        (".config", "a.config", "a.con\u{fb01}g"),
+        (".flac", "a.flac", "a.\u{fb02}ac"),
+        (".office", "a.office", "a.o\u{fb03}ce"),
+        (".raffle", "a.raffle", "a.ra\u{fb04}e"),
+        (".sql", "a.sql", "a.\u{17f}ql"),
+        (".pkcs", "a.pkcs", "a.p\u{212a}cs"),
+        (".ini", "a.ini", "a.\u{131}n\u{131}"),
+        (".ini", "a.ini", "a.\u{130}N\u{130}"),
+        // A whole-name entry, and the spelling in a directory's name.
+        ("staff", "staff", "sta\u{fb00}"),
+    ];
+
+    // Regression caught: `deny` folds letter case, the long s and the Kelvin sign only,
+    // so on a case-folding filesystem `/t.tf%EF%AC%86ate` (U+FB06, the st ligature) opens
+    // `t.tfstate` past `deny = [".tfstate"]`; the same for a sharp s (`ss`), the ff, fi,
+    // fl, ffi and ffl ligatures and a dotless or dotted i.
+    #[tokio::test]
+    async fn deny_holds_for_every_spelling_a_case_folding_filesystem_accepts() {
+        for (entry, on_disk, spelled) in FOLDED_SPELLINGS {
+            let dir = tempdir();
+            let p = dir.path();
+            // On a case-sensitive filesystem these are two files; on a folding one, one.
+            put(p, on_disk, b"SECRET=1", 1_000_000_000);
+            put(p, spelled, b"SECRET=1", 1_000_000_000);
+            std::fs::create_dir(p.join("d")).unwrap();
+            put(p, "shell.html", b"shell", 1_000_000_000);
+            // Without the entry the spelling reaches the file: the 404s below are `deny`'s.
+            let h = deny_handler(p, &[], None, |_| {});
+            assert_eq!(
+                get(&h, &format!("/{spelled}")).await,
+                (StatusCode::OK, b"SECRET=1".to_vec()),
+                "{spelled:?}"
+            );
+            let h = deny_handler(p, &[entry], Some("shell.html"), |s| {
+                s.precompressed = vec![Gz];
+            });
+            for path in [
+                format!("/{spelled}"),
+                format!("/{on_disk}"),
+                format!("/{spelled}.gz"),
+            ] {
+                let r = h.run(&request(Method::GET, &path)).await;
+                assert_bare(r, StatusCode::NOT_FOUND, &format!("{entry} {path:?}")).await;
+            }
+            // The same through a template and as a directory's index name.
+            let h = deny_handler(p, &[entry], None, |s| {
+                s.try_files = vec!["{path}".to_owned()];
+            });
+            let (status, _) = get(&h, &format!("/{spelled}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "try_files {spelled:?}");
+            put(p, &format!("d/{on_disk}"), b"SECRET=2", 1_000_000_000);
+            put(p, &format!("d/{spelled}"), b"SECRET=2", 1_000_000_000);
+            let h = deny_handler(p, &[entry], None, |s| s.index = vec![spelled.to_owned()]);
+            let (status, _) = get(&h, "/d/").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "index {spelled:?}");
+            // And a fallback or error page spelled that way is refused at build.
+            let mut s = schema(p, Some(spelled));
+            s.deny = vec![entry.to_owned()];
+            assert!(refused(&s).contains("fallback"), "{spelled:?}");
+            let mut s = schema(p, None);
+            s.deny = vec![entry.to_owned()];
+            s.error_pages.insert(404, spelled.to_owned());
+            assert!(refused(&s).contains("error_pages 404"), "{spelled:?}");
+        }
+    }
+
+    // Regression caught: the built-in backup suffixes miss a spelling the filesystem
+    // folds to one (`a.or\u{131}g` for `a.orig` where case is compared in upper case,
+    // `a.ba\u{212a}` for `a.bak`); or the folding is done by refusing the code points, so
+    // an ordinary name with a sharp s or a ligature is no longer served.
+    #[tokio::test]
+    async fn folding_refuses_backup_spellings_and_still_serves_ordinary_names() {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "shell.html", b"shell", 1_000_000_000);
+        for name in ["a.orig", "a.bak", "a.save"] {
+            put(p, name, b"SECRET", 1_000_000_000);
+        }
+        let spelled = [
+            "a.or\u{131}g",
+            "a.OR\u{130}G",
+            "a.ba\u{212a}",
+            "a.\u{17f}ave",
+        ];
+        for name in spelled {
+            put(p, name, b"SECRET", 1_000_000_000);
+        }
+        let ordinary = [
+            "stra\u{df}e.html",
+            "GRO\u{1e9e}.txt",
+            "Fu\u{df}",
+            "\u{fb01}sh.css",
+            "o\u{fb03}ce.txt",
+            "\u{131}\u{15f}\u{131}k.txt",
+            "\u{130}stanbul.txt",
+            "1\u{212a}.txt",
+        ];
+        for name in ordinary {
+            put(p, name, b"fine", 1_000_000_000);
+        }
+        for deny in [&[][..], &[".sql", ".tfstate"][..]] {
+            let h = deny_handler(p, deny, Some("shell.html"), |_| {});
+            for name in spelled {
+                let r = h.run(&request(Method::GET, &format!("/{name}"))).await;
+                assert_bare(r, StatusCode::NOT_FOUND, name).await;
+            }
+            for name in ordinary {
+                assert_eq!(
+                    get(&h, &format!("/{name}")).await,
+                    (StatusCode::OK, b"fine".to_vec()),
+                    "{name:?}"
+                );
+            }
+        }
+    }
+
+    // Regression caught: `fold` maps a code point to the wrong ASCII text, or leaves one
+    // of the probed code points alone.
+    #[test]
+    fn fold_maps_every_probed_code_point_to_its_ascii_form() {
+        for (from, to) in [
+            ("\u{df}", "ss"),
+            ("\u{1e9e}", "ss"),
+            ("\u{17f}", "s"),
+            ("\u{212a}", "k"),
+            ("\u{130}", "i"),
+            ("\u{131}", "i"),
+            ("\u{fb00}", "ff"),
+            ("\u{fb01}", "fi"),
+            ("\u{fb02}", "fl"),
+            ("\u{fb03}", "ffi"),
+            ("\u{fb04}", "ffl"),
+            ("\u{fb05}", "st"),
+            ("\u{fb06}", "st"),
+            ("\u{37e}", ";"),
+            ("\u{1fef}", "`"),
+            ("A.Bak", "a.bak"),
+            ("\u{c4}\u{d6}", "\u{e4}\u{f6}"),
+        ] {
+            assert_eq!(fold(from), to, "{from:?}");
+        }
     }
 }
