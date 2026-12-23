@@ -16,6 +16,7 @@ anvil-h1 = { path = "../anvil-h1" }
 anvil-handlers = { path = "../anvil-handlers" }
 anvil-haproxy = { path = "../anvil-haproxy" }
 anvil-message = { path = "../anvil-message" }
+anvil-peers = { path = "../anvil-peers" }
 anvil-policy = { path = "../anvil-policy" }
 anvil-proxy = { path = "../anvil-proxy" }
 anvil-sandbox = { path = "../anvil-sandbox" }

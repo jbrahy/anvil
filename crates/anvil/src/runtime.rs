@@ -19,6 +19,7 @@ use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -138,6 +139,44 @@ fn read_credentials(path: &Path) -> Result<FacilitatorAuth, String> {
 }
 
 /// `[global] admin_socket` and `admin_group`.
+/// The `[peers]` settings fixed for the life of the process: this node's name, the
+/// listener address and the three files. They are bound and read once, before the sandbox
+/// applies, so a reload that changes one is refused.
+type PeersFixed = (String, String, PathBuf, PathBuf, PathBuf);
+
+fn peers_fixed(p: &anvil_config::schema::Peers) -> PeersFixed {
+    (
+        p.name.clone(),
+        p.bind.clone(),
+        p.cert.clone(),
+        p.key.clone(),
+        p.ca.clone(),
+    )
+}
+
+/// The other nodes and their peers listeners. Compiling checked each `addr`.
+fn peer_nodes(p: &anvil_config::schema::Peers) -> BTreeMap<String, SocketAddr> {
+    p.nodes
+        .iter()
+        .filter_map(|(name, n)| Some((name.clone(), n.addr.parse().ok()?)))
+        .collect()
+}
+
+/// Unix milliseconds now.
+pub(crate) fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// What `show-peers` reports besides the peers: this node's name and this process's
+/// incarnation.
+pub(crate) struct PeersReport {
+    pub(crate) node: String,
+    pub(crate) incarnation: u64,
+    pub(crate) peers: Vec<anvil_peers::PeerStatus>,
+}
+
 fn admin_settings(config: &anvil_config::Config) -> (Option<PathBuf>, Option<String>) {
     let g = &config.global;
     (g.admin_socket.clone(), g.admin_group.clone())
@@ -480,8 +519,16 @@ struct Inner {
     handler_runner: Arc<Runner>,
     /// The process drain: whether it began, and the connections it waits for.
     drain: Arc<Drain>,
-    /// The clock every table counts with.
-    clock: Arc<dyn anvil_stick::Clock>,
+    /// What every table is built with: the process clock and this process's incarnation.
+    seed: crate::stick::Seed,
+    /// `[peers]` as started; changing it takes a restart.
+    peers: Option<PeersFixed>,
+    /// The peer links, when `anvil run` opened a peers listener; taken out at shutdown. A
+    /// reload reconfigures it under this lock, which is never held across an await and
+    /// which no link task takes.
+    mesh: Mutex<Option<anvil_peers::Mesh>>,
+    /// The peers listener's address, for the startup line.
+    peers_addr: Option<SocketAddr>,
     /// The TLS listeners' certificate resolver; `None` when no listener serves TLS.
     resolver: Option<Arc<SniResolver>>,
     /// Trust roots for the x402 facilitator; `None` means the system roots.
@@ -587,14 +634,20 @@ impl ReloadHandle {
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(
-            loaded,
-            policy,
-            resolver,
-            None,
-            None,
-            HandlerSetup::default(),
-        )
+        ReloadHandle::with_peers(loaded, policy, resolver, None)
+    }
+
+    /// Like `new`, and with `peers` (what `open` bound and read for `[peers]`) starts the
+    /// peer links over the shared tables. Without it a `shared` table still counts as one
+    /// (wall-clock buckets, this process's origin) but is exchanged with no one.
+    pub(crate) fn with_peers(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        peers: Option<crate::server::PeersOpened>,
+    ) -> Result<ReloadHandle, String> {
+        let handlers = HandlerSetup::default();
+        ReloadHandle::build(loaded, policy, resolver, None, None, handlers, peers)
     }
 
     /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
@@ -607,7 +660,7 @@ impl ReloadHandle {
         roots: RootCertStore,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, Some(roots), None, handlers)
+        ReloadHandle::build(loaded, policy, resolver, Some(roots), None, handlers, None)
     }
 
     /// Like `new`, but hosts with `dns_ttl` are looked up through `dns`, at startup and
@@ -620,7 +673,7 @@ impl ReloadHandle {
         dns: Arc<dyn Resolve>,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, None, Some(dns), handlers)
+        ReloadHandle::build(loaded, policy, resolver, None, Some(dns), handlers, None)
     }
 
     /// Like `new`, but with `handlers` in place of the built-in ones, their cap and time
@@ -633,7 +686,15 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
         handlers: HandlerSetup,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, facilitator_roots, None, handlers)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            facilitator_roots,
+            None,
+            handlers,
+            None,
+        )
     }
 
     fn build(
@@ -643,6 +704,7 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
         dns: Option<Arc<dyn Resolve>>,
         handlers: HandlerSetup,
+        peers: Option<crate::server::PeersOpened>,
     ) -> Result<ReloadHandle, String> {
         let registry = (handlers.build)(&loaded.config).map_err(|e| format!("handlers: {e}"))?;
         // A policy compiled against other names must not start: its requests would fail.
@@ -657,8 +719,13 @@ impl ReloadHandle {
         }
         let limits = policy.limits().clone();
         let max_tarpit = limits.max_tarpit;
-        let clock: Arc<dyn anvil_stick::Clock> = Arc::new(anvil_stick::SystemClock::new());
-        let tables = crate::stick::build(policy.stick_tables(), &clock);
+        let seed = crate::stick::Seed {
+            process: Arc::new(anvil_stick::SystemClock::new()),
+            // Taken once per process, by `open` when it set up `[peers]`.
+            incarnation: peers.as_ref().map_or_else(unix_ms, |p| p.incarnation),
+        };
+        let tables = crate::stick::build(policy.stick_tables(), &seed);
+        let shared = crate::stick::shared(policy.stick_tables(), &tables);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
         let replay = Arc::new(ReplaySet::default());
         let runtime = Runtime::new(
@@ -674,6 +741,24 @@ impl ReloadHandle {
             .config
             .cert_store()
             .map(|(dir, default)| (dir, default.map(str::to_owned)));
+        // Last: the accept loop and the dial loops start here, and nothing after this
+        // fails, so links that started are never dropped by an error in this function.
+        let (mesh, peers_addr) = match (peers, &loaded.config.peers) {
+            (Some(opened), Some(p)) => {
+                let bind = |e: io::Error| format!("[peers] bind {}: {e}", p.bind);
+                let listener = tokio::net::TcpListener::from_std(opened.listener).map_err(bind)?;
+                let addr = listener.local_addr().map_err(bind)?;
+                let config = anvil_peers::MeshConfig::new(
+                    p.name.clone(),
+                    opened.incarnation,
+                    opened.tls,
+                    peer_nodes(p),
+                    shared,
+                );
+                (Some(anvil_peers::Mesh::start(listener, config)), Some(addr))
+            }
+            _ => (None, None),
+        };
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
@@ -693,7 +778,10 @@ impl ReloadHandle {
                 handler_build: handlers.build,
                 handler_runner: Arc::new(Runner::new(handlers.max_in_flight, handlers.time_limit)),
                 drain: Drain::new(),
-                clock,
+                seed,
+                peers: loaded.config.peers.as_ref().map(peers_fixed),
+                mesh: Mutex::new(mesh),
+                peers_addr,
                 resolver,
                 facilitator_roots,
                 facilitator_permits,
@@ -749,6 +837,37 @@ impl ReloadHandle {
 
     pub(crate) fn tables(&self) -> crate::stick::LiveTables {
         self.inner.tables.clone()
+    }
+
+    /// The address the peers listener is bound to, when there is one.
+    pub(crate) fn peers_addr(&self) -> Option<SocketAddr> {
+        self.inner.peers_addr
+    }
+
+    /// What `show-peers` reports: `None` without `[peers]`. Node names and numbers only.
+    pub(crate) fn peers_report(&self) -> Option<PeersReport> {
+        let (node, ..) = self.inner.peers.as_ref()?;
+        let mesh = self.inner.mesh.lock().unwrap_or_else(|p| p.into_inner());
+        Some(PeersReport {
+            node: node.clone(),
+            incarnation: self.inner.seed.incarnation,
+            peers: mesh.as_ref().map(|m| m.status()).unwrap_or_default(),
+        })
+    }
+
+    /// Ends the peer links and closes the peers listener. `run` calls it once the drain
+    /// is over, so a draining process (an upgraded one too) keeps its links and its origin
+    /// until it exits. Bounded: the mesh aborts what has not stopped after 5 seconds.
+    pub(crate) async fn shutdown_peers(&self) {
+        let mesh = self
+            .inner
+            .mesh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(mesh) = mesh {
+            mesh.shutdown().await;
+        }
     }
 
     pub(crate) fn tarpit(&self) -> Arc<crate::tarpit::Tarpit> {
@@ -1281,6 +1400,7 @@ impl ReloadHandle {
             source,
             dns,
             listeners,
+            peer_nodes,
             diagnostics,
         } = next;
         let (outcome, closed) = {
@@ -1327,9 +1447,17 @@ impl ReloadHandle {
                 &self.inner.tables.load(),
                 old_runtime.policy.stick_tables(),
                 runtime.policy.stick_tables(),
-                &self.inner.clock,
+                &self.inner.seed,
             );
+            let shared = crate::stick::shared(runtime.policy.stick_tables(), &tables);
             self.inner.tables.store(Arc::new(tables));
+            // The peer links follow, here in the commit and never before it: a reload that
+            // failed has not touched them. Tables that did not change are the same `Arc`s
+            // as before, so the links stay up unless a shared table was added, removed or
+            // replaced.
+            if let Some(mesh) = &*self.inner.mesh.lock().unwrap_or_else(|p| p.into_inner()) {
+                mesh.reconfigure(peer_nodes, shared);
+            }
             runtime.upstreams.commit_dns();
             self.inner.runtime.store(runtime);
             *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
@@ -1415,6 +1543,8 @@ struct Next {
     source: Option<(PathBuf, Option<String>)>,
     dns: Dns,
     listeners: Vec<ListenerKey>,
+    /// `[peers.nodes]`, for the peer links.
+    peer_nodes: BTreeMap<String, SocketAddr>,
     /// Warnings, already written to stderr.
     diagnostics: Vec<String>,
 }
@@ -1496,6 +1626,25 @@ impl Inner {
         if loaded.config.acme != self.acme_config {
             errors.push("[acme] changed; an [acme] change takes a restart".to_string());
         }
+        // The peers listener is bound, and the three files read, once, before the sandbox.
+        let peers_change = match (&self.peers, loaded.config.peers.as_ref().map(peers_fixed)) {
+            (None, None) => None,
+            (Some(old), Some(new)) if *old == new => None,
+            (Some(_), Some(_)) => Some("name, bind, cert, key or ca changed"),
+            (None, Some(_)) => Some("was added"),
+            (Some(_), None) => Some("was removed"),
+        };
+        if let Some(what) = peers_change {
+            errors.push(format!(
+                "[peers] {what}; a peers listener change takes a restart (or a binary upgrade)"
+            ));
+        }
+        let peer_nodes = loaded
+            .config
+            .peers
+            .as_ref()
+            .map(peer_nodes)
+            .unwrap_or_default();
         let source = loaded
             .config
             .cert_store()
@@ -1550,7 +1699,11 @@ impl Inner {
                 return Err(errors);
             }
         };
-        for w in policy.trusted_proxy_warnings() {
+        for w in policy
+            .trusted_proxy_warnings()
+            .into_iter()
+            .chain(anvil_policy::peers_warnings(&loaded.config))
+        {
             tracing::warn!("{w}");
             diagnostics.push(format!("warning: {w}"));
         }
@@ -1561,6 +1714,7 @@ impl Inner {
                 source,
                 dns,
                 listeners,
+                peer_nodes,
                 diagnostics,
             };
             Ok((next, policy, handlers))

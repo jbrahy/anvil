@@ -41,7 +41,7 @@ enum Command {
     /// Exits 0 when the response says ok, else 1.
     Admin {
         /// show-config, show-certs, show-maps, show-stick, show-server, show-capacity,
-        /// show-upstreams, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
+        /// show-upstreams, show-peers, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
         /// `anvil run --upgrade-from`, not by this command.)
         cmd: String,
         /// The command's fields, as `--field value` pairs.
@@ -199,6 +199,10 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         tracing::warn!("{w}");
     }
     for w in policy.trusted_proxy_warnings() {
+        tracing::warn!("{w}");
+    }
+    // `[peers]` with nothing shared still opens its listener and dials every node.
+    for w in anvil_policy::peers_warnings(&loaded.config) {
         tracing::warn!("{w}");
     }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.

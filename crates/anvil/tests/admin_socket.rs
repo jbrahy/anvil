@@ -996,6 +996,137 @@ fn show_stick_never_contains_raw_key() {
     assert_eq!(token.totals.conn_cur, None);
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeersResponse {
+    ok: bool,
+    node: String,
+    incarnation: u64,
+    peers: Vec<PeerRow>,
+}
+
+/// One node name, one of three states, and numbers: nothing here can hold a table key, an
+/// address or a path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerRow {
+    node: String,
+    state: PeerState,
+    since_last_message_ms: Option<u64>,
+    clock_offset_ms: Option<i64>,
+    queue: u64,
+    resyncs: u64,
+    tables_agreed: u64,
+    tables_refused: u64,
+    updates_ignored: u64,
+    disconnects: u64,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum PeerState {
+    Connecting,
+    Up,
+    Down,
+}
+
+fn unix_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(now.unwrap().as_millis()).unwrap()
+}
+
+/// Regression that fails it: without `[peers]`, `show-peers` is an unknown command, names
+/// a node or an incarnation, or takes fields.
+#[test]
+fn show_peers_without_a_peers_section_is_empty() {
+    let rig = Rig::new("", LISTENER);
+    let (_anvil, _) = rig.start();
+    assert_eq!(
+        ok(&rig.socket, "show-peers"),
+        json!({ "ok": true, "peers": [] })
+    );
+    assert_refused(&ask(
+        &rig.socket,
+        json!({ "cmd": "show-peers", "node": "edge-b" }),
+    ));
+    let out = cli(&[
+        "admin",
+        "show-peers",
+        "--socket",
+        rig.socket.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown, json!({ "ok": true, "peers": [] }));
+}
+
+/// Security. Regression that fails it: `show-peers` gains a field that can hold a table
+/// key, a peer's address or a file path (it answers with node names and numbers only), or
+/// the incarnation changes on reload.
+#[test]
+fn show_peers_reports_node_names_and_numbers_only() {
+    let ca = common::Ca::new();
+    let keys = tempfile::tempdir().unwrap();
+    ca.write_peer(keys.path(), "edge-a");
+    // Nothing listens at edge-b's address: its link never comes up.
+    let (bind, other) = (ports::free_port(), ports::free_port());
+    let nodes = [("edge-b", format!("127.0.0.1:{other}"))];
+    let peers =
+        common::Ca::peers_section(keys.path(), "edge-a", &format!("127.0.0.1:{bind}"), &nodes);
+    let table = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+                 size = 100\nexpire = \"2m\"\nshared = true\n";
+    let rig = Rig::new("", &format!("{peers}\n{table}\n{LISTENER}"));
+    let before = unix_ms();
+    let (mut anvil, addr) = rig.start();
+    let after = unix_ms();
+    assert!(http_get(&addr, "").starts_with("HTTP/1.1 200"));
+
+    let mut s = connect(&rig.socket);
+    s.write_all(b"{\"cmd\":\"show-peers\"}\n").unwrap();
+    let text = read_all(&mut s);
+    let keys_dir = keys.path().display().to_string();
+    for secret in ["127.0.0.1", "edge-a.key", &keys_dir] {
+        assert!(
+            !text.contains(secret),
+            "show-peers holds an address or a path"
+        );
+    }
+    // A field outside these types fails to parse.
+    let Ok(r) = serde_json::from_str::<PeersResponse>(&text) else {
+        panic!("show-peers has an unexpected shape")
+    };
+    assert!(r.ok);
+    assert_eq!(r.node, "edge-a");
+    assert!(
+        (before..=after).contains(&r.incarnation),
+        "the incarnation is not the Unix milliseconds of this start"
+    );
+    let [p] = &r.peers[..] else {
+        panic!("expected one peer")
+    };
+    assert_eq!(p.node, "edge-b");
+    assert_ne!(p.state, PeerState::Up);
+    assert_eq!((p.since_last_message_ms, p.clock_offset_ms), (None, None));
+    assert_eq!((p.queue, p.resyncs, p.disconnects), (0, 0, 0));
+    assert_eq!(
+        (p.tables_agreed, p.tables_refused, p.updates_ignored),
+        (0, 0, 0)
+    );
+
+    // The incarnation is this process's, not the config's: a reload keeps it.
+    let pid = anvil.child.id().to_string();
+    assert!(
+        ports::status(Command::new("kill").args(["-HUP", &pid]))
+            .unwrap()
+            .success()
+    );
+    anvil.wait_err("anvil: reloaded");
+    let again: PeersResponse =
+        serde_json::from_value(ok(&rig.socket, "show-peers")).expect("unexpected shape");
+    assert_eq!(again.incarnation, r.incarnation);
+    assert_eq!(again.peers.len(), 1);
+}
+
 /// Port 9 answers nothing, so the ACME account load only ever retries: no order, no DNS
 /// query. The `[acme.dns]` provider makes every name issuable by dns-01.
 fn acme_rig() -> Rig {

@@ -480,6 +480,7 @@ pub fn trusted_loopback(dir: &tempfile::TempDir) -> String {
 pub struct Ca {
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     der: rustls::pki_types::CertificateDer<'static>,
+    pem: String,
 }
 
 impl Ca {
@@ -488,11 +489,55 @@ impl Ca {
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
         let key = rcgen::KeyPair::generate().unwrap();
-        let der = params.self_signed(&key).unwrap().der().clone();
+        let cert = params.self_signed(&key).unwrap();
+        let (der, pem) = (cert.der().clone(), cert.pem());
         Ca {
             issuer: rcgen::Issuer::new(params, key),
             der,
+            pem,
         }
+    }
+
+    /// Writes what `[peers]` on node `node` names into `dir` (created if absent):
+    /// `<node>.crt` with `node` as its DNS SAN, `<node>.key` (mode 0600) and `ca.crt`,
+    /// this CA.
+    pub fn write_peer(&self, dir: &std::path::Path, node: &str) {
+        let mut params = rcgen::CertificateParams::new(vec![node.to_string()]).unwrap();
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{node}.crt")), cert.pem()).unwrap();
+        std::fs::write(dir.join("ca.crt"), &self.pem).unwrap();
+        let key_path = dir.join(format!("{node}.key"));
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// The `[peers]` section for node `node` listening on `bind`, with the files
+    /// `write_peer` put in `dir`, and one `[peers.nodes.<name>]` per `(name, addr)`.
+    pub fn peers_section(
+        dir: &std::path::Path,
+        node: &str,
+        bind: &str,
+        nodes: &[(&str, String)],
+    ) -> String {
+        let d = dir.display();
+        let mut out = format!(
+            "[peers]\nname = \"{node}\"\nbind = \"{bind}\"\ncert = \"{d}/{node}.crt\"\n\
+             key = \"{d}/{node}.key\"\nca = \"{d}/ca.crt\"\n"
+        );
+        for (name, addr) in nodes {
+            out.push_str(&format!("\n[peers.nodes.{name}]\naddr = \"{addr}\"\n"));
+        }
+        out
     }
 
     /// Writes `<root>/<dir>/fullchain.pem` and `privkey.pem` (mode 0600) for a leaf valid for

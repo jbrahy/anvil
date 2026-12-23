@@ -789,6 +789,78 @@ fn serve_tunnel(mut s: TcpStream, health: &AtomicUsize) {
     }
 }
 
+/// Stick-table peers in a confined `anvil run` (on Linux: Landlock, then seccomp, in
+/// enforce): two nodes link up over mutual TLS and stay linked across a reload, then end
+/// normally on SIGTERM. Nothing in the sandbox is granted for `[peers]`: the three files
+/// are read and the listener bound before confinement.
+/// Regression: the peers listener bound (or the key read) after confinement, which
+/// Landlock refuses; a system call of the link missing from the allowlist, which kills the
+/// process; or a reload refused because the peers files are outside the envelope.
+#[test]
+fn peers_link_up_confined() {
+    let ca = common::Ca::new();
+    let ports = [free_port(), free_port()];
+    let names = ["edge-a", "edge-b"];
+    let mut nodes = Vec::new();
+    for i in 0..2 {
+        let (dir, path, admin) = scratch();
+        let keys = dir.path().join("peers");
+        ca.write_peer(&keys, names[i]);
+        let other = [(names[1 - i], format!("127.0.0.1:{}", ports[1 - i]))];
+        let bind = format!("127.0.0.1:{}", ports[i]);
+        let peers = common::Ca::peers_section(&keys, names[i], &bind, &other);
+        let text = |expire: &str| {
+            format!(
+                "{}\n{peers}\n[stick_tables.per_ip]\nkey = \"src_ip\"\n\
+                 store = [\"http_req_rate(1m)\"]\nsize = 100\nexpire = \"{expire}\"\n\
+                 shared = true\n",
+                config(&admin, names[i], "")
+            )
+        };
+        std::fs::write(&path, text("2m")).unwrap();
+        let mut p = Proc::spawn(&path);
+        if cfg!(target_os = "linux") {
+            p.wait_err("sandbox: Landlock applied");
+        }
+        let addr = p.addr();
+        assert_eq!(get(&addr), names[i]);
+        let later = text("3m");
+        nodes.push((dir, path, admin, p, later));
+    }
+    let up = |admin: &Path| {
+        let (code, out) = admin_cmd(admin, &["show-peers"]);
+        assert_eq!(code, 0, "{out}");
+        out.contains("\"state\": \"up\"") && out.contains("\"tables_agreed\": 1")
+    };
+    let linked = |nodes: &[(tempfile::TempDir, PathBuf, PathBuf, Proc, String)]| {
+        let end = Instant::now() + WAIT;
+        while !nodes.iter().all(|n| up(&n.2)) {
+            assert!(Instant::now() < end, "the peer link did not come up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    linked(&nodes);
+    // A reload: the config (and the peers files it names) is checked again, confined.
+    std::fs::write(&nodes[0].1, &nodes[0].4).unwrap();
+    let (code, out, err) = reload(&nodes[0].2);
+    assert_eq!(code, 0, "{out}{err}");
+    linked(&nodes);
+    for (_dir, _path, _admin, p, _) in &mut nodes {
+        let pid = nix::unistd::Pid::from_raw(p.child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let end = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = p.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < end, "anvil did not exit after SIGTERM");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        p.drain();
+        assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    }
+}
+
 /// `anvil admin <cmd> [fields] --socket admin`: (exit code, stdout and stderr).
 fn admin_cmd(admin: &Path, cmd: &[&str]) -> (i32, String) {
     let out = ports::output(
