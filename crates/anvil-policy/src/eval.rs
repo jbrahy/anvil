@@ -333,6 +333,32 @@ impl Policy {
         &self.handlers
     }
 
+    /// Every compiled `forward_auth` action with the rule that holds it, labelled as a load
+    /// error labels a rule (`listener "web" rule 2`, `site "app" rule 1`): listeners by
+    /// name, then sites by name, each in rule order. One entry per action, so a rule
+    /// that names the action twice is listed twice. For `validate -v`; no request reads it.
+    pub fn forward_auths(&self) -> Vec<(String, Arc<ForwardAuth>)> {
+        let listeners = self
+            .listeners
+            .iter()
+            .map(|(name, l)| (format!("listener {name:?}"), &l.rules));
+        let sites = self
+            .sites
+            .iter()
+            .map(|(name, s)| (format!("site {name:?}"), &s.rules));
+        let mut out = Vec::new();
+        for (owner, rules) in listeners.chain(sites) {
+            for (i, rule) in rules.iter().enumerate() {
+                for action in &rule.actions {
+                    if let CompiledAction::ForwardAuth(a) = action {
+                        out.push((format!("{owner} rule {}", i + 1), Arc::clone(a)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The compiled `[stick_tables]`.
     pub fn stick_tables(&self) -> &BTreeMap<String, StickSpec> {
         &self.data.tables

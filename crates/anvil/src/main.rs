@@ -1,7 +1,9 @@
 //! The `anvil` command line: validate a config, explain a routing decision, or run the server.
 
 use anvil_config::LoadedConfig;
-use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{
+    AuthDeny, AuthPlan, HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp,
+};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use std::io::{Read, Write};
@@ -592,6 +594,39 @@ fn ceiling_warning(max_connections: Option<usize>) -> Option<String> {
     })
 }
 
+/// A `forward_auth` timeout as a config writes it: whole seconds as `2s`, anything else in
+/// milliseconds (`750ms`). The loaded range is 100 ms to 30 s.
+fn timeout_text(d: std::time::Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// `validate -v`: one line per `forward_auth` action. The header lists are counted, never
+/// named: which headers carry a credential is nobody's business in a terminal or a CI log.
+fn print_forward_auths(policy: &Policy) {
+    for (rule, fa) in policy.forward_auths() {
+        let on_deny = match &fa.on_deny {
+            AuthDeny::Respond => "respond".to_owned(),
+            // Fixed text from the config, visible ASCII by the load-time rules.
+            AuthDeny::Redirect(target) => {
+                format!("redirect to {}", String::from_utf8_lossy(target.as_bytes()))
+            }
+        };
+        println!(
+            "forward_auth {rule}: GET {} on upstream {:?}, timeout {}, copies {} request and {} \
+             response headers, on deny: {on_deny}",
+            fa.uri,
+            fa.upstream,
+            timeout_text(fa.timeout),
+            fa.copy_request.len(),
+            fa.copy_response.len(),
+        );
+    }
+}
+
 /// `anvil validate`: the summary on stdout and warnings on stderr, exit 0; or each
 /// diagnostic on stderr, exit 1.
 fn validate(config: &Path, verbose: bool) -> ExitCode {
@@ -610,6 +645,7 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                         spec.estimated_bytes()
                     );
                 }
+                print_forward_auths(&policy);
             }
             if policy.has_acme() {
                 print_cert_summary(&policy, verbose);
@@ -760,6 +796,24 @@ fn main() -> ExitCode {
                         replace,
                     } => println!("response: replace {name} {regex} -> {replace}"),
                 }
+            }
+            // Printed only when the gate applies to this request: no `auth:` line means
+            // nothing asks an auth service before this request is answered.
+            match &decision.auth {
+                Some(AuthPlan::Gate(fa)) => println!(
+                    "auth: forward_auth upstream={} uri={} timeout={} on_deny={}",
+                    fa.upstream,
+                    fa.uri,
+                    timeout_text(fa.timeout),
+                    match fa.on_deny {
+                        AuthDeny::Respond => "respond",
+                        AuthDeny::Redirect(_) => "redirect",
+                    }
+                ),
+                Some(AuthPlan::Conflict) => println!(
+                    "auth: conflict (two different forward_auth actions matched): refused with 503"
+                ),
+                None => {}
             }
             if let Some(pay) = &decision.payment {
                 println!("payment: x402 {} USD", pay.price);

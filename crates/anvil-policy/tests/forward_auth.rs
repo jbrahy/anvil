@@ -1393,3 +1393,45 @@ fn a_rate_matched_gate_is_not_a_limit() {
         ("per_ip", "http_req_rate")
     );
 }
+
+/// `Policy::forward_auths` has one entry per `forward_auth` action, labelled as the
+/// compiler labels the rule, listeners before sites and rules in order. Regression caught:
+/// `validate -v` leaving a gate out, or naming the wrong rule for it.
+#[test]
+fn forward_auths_lists_every_action_with_its_rule_label() {
+    // None in the config: nothing listed.
+    let p = compile(&both(&["then = [{ deny = 403 }]"], &[])).unwrap();
+    assert!(p.forward_auths().is_empty());
+
+    let p = compile(&both(
+        &[
+            "match = { path = \"/x\" }\nthen = [{ set_header = { name = \"X-A\", value = \"1\" } }]",
+            &format!("then = [{GATE}]"),
+        ],
+        &[
+            &format!("match = {{ path = \"/a\" }}\nthen = [{OTHER}]"),
+            // Twice in one rule: two actions, two entries.
+            &format!("match = {{ path = \"/b\" }}\nthen = [{GATE}, {GATE}]"),
+        ],
+    ))
+    .unwrap();
+    let got: Vec<(String, String)> = p
+        .forward_auths()
+        .into_iter()
+        .map(|(label, fa)| (label, fa.uri.to_string()))
+        .collect();
+    let want = [
+        ("listener \"https\" rule 2", "/verify"),
+        ("site \"a\" rule 1", "/other"),
+        ("site \"a\" rule 2", "/verify"),
+        ("site \"a\" rule 2", "/verify"),
+    ]
+    .map(|(l, u)| (l.to_owned(), u.to_owned()));
+    assert_eq!(got, want);
+    // The entry is the compiled action itself, the one a decision carries.
+    let d = decide(&p, "/account");
+    let Some(AuthPlan::Gate(marked)) = d.auth else {
+        panic!("not gated");
+    };
+    assert!(Arc::ptr_eq(&marked, &p.forward_auths()[0].1));
+}
