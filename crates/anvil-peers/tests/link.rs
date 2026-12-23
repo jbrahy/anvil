@@ -837,6 +837,189 @@ async fn third_node_origin_is_ignored() {
     d.shutdown().await;
 }
 
+/// `wire_update` for another incarnation.
+fn minted(k: &str, origin: &str, incarnation: u64, cur: u64) -> WireUpdate {
+    WireUpdate {
+        incarnation,
+        ..wire_update(k, origin, cur)
+    }
+}
+
+/// Security (AT1): edge-b, with its valid certificate, sends incarnations
+/// of itself and of the receiver for one key until an entry would be full.
+/// Break-and-prove: with `ORIGINS_PER_NODE` in anvil-stick raised to 16 (no
+/// quota), edge-c's real 500 is refused and the read stays 15.
+#[tokio::test]
+async fn minted_incarnations_do_not_crowd_out_a_third_node() {
+    let pki = Pki::new();
+    let (d, t, addr) = acceptor(&pki).await;
+    let cert = pki.node("edge-b");
+    let mut bad = raw_peer_as(
+        addr,
+        "edge-d",
+        &pki,
+        &cert,
+        "edge-b",
+        100,
+        vec![offer("t", 1)],
+    )
+    .await;
+    eventually(10, "d up with b", || is_up(&d, "edge-b")).await;
+    // Twelve runs of itself and three earlier runs of edge-d (which is 4).
+    let mut updates: Vec<WireUpdate> = (1..=12)
+        .map(|inc| minted("victim", "edge-b", inc, 1))
+        .collect();
+    updates.extend((1..=3).map(|inc| minted("victim", "edge-d", inc, 1)));
+    updates.push(minted("sent", "edge-b", 100, 1));
+    bad.send(&Frame::Updates { table: 0, updates }).await;
+    eventually(10, "the minted origins applied", || read(&t, "sent") == 1).await;
+    // Edge-b's twelve hold two places (1 + 1), edge-d's three hold one.
+    assert_eq!(read(&t, "victim"), 3);
+
+    let mut c = raw_peer(addr, "edge-d", &pki, &pki.node("edge-c"), "edge-c").await;
+    eventually(10, "d up with c", || is_up(&d, "edge-c")).await;
+    c.send(&Frame::Updates {
+        table: 0,
+        updates: vec![wire_update("victim", "edge-c", 500)],
+    })
+    .await;
+    eventually(10, "c's 500 is counted", || read(&t, "victim") == 503).await;
+    assert_eq!(t.shared_stats().origins_full, 0);
+    assert_eq!(peer(&d, "edge-c").updates_ignored, 0);
+    d.shutdown().await;
+}
+
+/// The same attack spread over reconnects: a bound kept per link would
+/// start again with each one. Break-and-prove: as the test above.
+#[tokio::test]
+async fn minting_across_reconnects_does_not_crowd_out_a_third_node() {
+    let pki = Pki::new();
+    let (d, t, addr) = acceptor(&pki).await;
+    let cert = pki.node("edge-b");
+    for round in 0..5u64 {
+        let run = 100 + round;
+        let mut bad = raw_peer_as(
+            addr,
+            "edge-d",
+            &pki,
+            &cert,
+            "edge-b",
+            run,
+            vec![offer("t", 1)],
+        )
+        .await;
+        eventually(10, "d up with b", || is_up(&d, "edge-b")).await;
+        let sent = format!("sent-{round}");
+        let mut updates: Vec<WireUpdate> = (1..=3)
+            .map(|n| minted("victim", "edge-b", 10 * round + n, 1))
+            .collect();
+        updates.push(minted("victim", "edge-d", round % 4, 1));
+        updates.push(minted(&sent, "edge-b", run, 1));
+        bad.send(&Frame::Updates { table: 0, updates }).await;
+        eventually(10, "the round applied", || read(&t, &sent) == 1).await;
+        drop(bad);
+        eventually(10, "the link ended", || {
+            peer(&d, "edge-b").disconnects == round + 1
+        })
+        .await;
+    }
+    // Twenty minted origins in all, read as three places.
+    assert_eq!(read(&t, "victim"), 3);
+    let mut c = raw_peer(addr, "edge-d", &pki, &pki.node("edge-c"), "edge-c").await;
+    eventually(10, "d up with c", || is_up(&d, "edge-c")).await;
+    c.send(&Frame::Updates {
+        table: 0,
+        updates: vec![wire_update("victim", "edge-c", 500)],
+    })
+    .await;
+    eventually(10, "c's 500 is counted", || read(&t, "victim") == 503).await;
+    assert_eq!(t.shared_stats().origins_full, 0);
+    d.shutdown().await;
+}
+
+/// Security: a peer may return this node's own counts, of this process or
+/// an earlier one, never of a later one: no such process sent them here.
+/// Break-and-prove: without the incarnation check on this node's own name
+/// in `apply`, "later" reads 9 and nothing is counted as ignored.
+#[tokio::test]
+async fn an_update_for_a_later_run_of_this_node_is_refused() {
+    let pki = Pki::new();
+    let (d, t, addr) = acceptor(&pki).await;
+    let mut raw = raw_peer(addr, "edge-d", &pki, &pki.node("edge-b"), "edge-b").await;
+    eventually(10, "d up with b", || is_up(&d, "edge-b")).await;
+    // Edge-d runs as incarnation 4.
+    raw.send(&Frame::Updates {
+        table: 0,
+        updates: vec![
+            minted("later", "edge-d", 5, 9),
+            minted("later", "edge-d", u64::MAX, 9),
+            minted("earlier", "edge-d", 3, 7),
+            minted("now", "edge-d", 4, 6),
+        ],
+    })
+    .await;
+    eventually(10, "this process's own count applied", || {
+        read(&t, "now") == 6
+    })
+    .await;
+    assert_eq!(read(&t, "earlier"), 7);
+    assert_eq!(read(&t, "later"), 0);
+    assert_eq!(peer(&d, "edge-b").updates_ignored, 2);
+    assert!(
+        is_up(&d, "edge-b"),
+        "a refused update does not drop the link"
+    );
+    d.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_upgrades_two_processes_are_counted_apart() {
+    let pki = Pki::new();
+    let (d, t, addr) = acceptor(&pki).await;
+    let cert = pki.node("edge-b");
+    let mut old = raw_peer_as(
+        addr,
+        "edge-d",
+        &pki,
+        &cert,
+        "edge-b",
+        7,
+        vec![offer("t", 1)],
+    )
+    .await;
+    eventually(10, "the old process is up", || is_up(&d, "edge-b")).await;
+    let mut new = raw_peer_as(
+        addr,
+        "edge-d",
+        &pki,
+        &cert,
+        "edge-b",
+        8,
+        vec![offer("t", 1)],
+    )
+    .await;
+    for (old_n, new_n) in [(30, 40), (31, 45), (60, 46)] {
+        old.send(&Frame::Updates {
+            table: 0,
+            updates: vec![minted("client", "edge-b", 7, old_n)],
+        })
+        .await;
+        new.send(&Frame::Updates {
+            table: 0,
+            updates: vec![minted("client", "edge-b", 8, new_n)],
+        })
+        .await;
+        eventually(10, "both processes' counts, summed", || {
+            read(&t, "client") == old_n + new_n
+        })
+        .await;
+    }
+    let s = t.shared_stats();
+    assert_eq!((s.folds, s.origins_full), (0, 0));
+    assert_eq!(peer(&d, "edge-b").disconnects, 0);
+    d.shutdown().await;
+}
+
 #[tokio::test]
 async fn mismatched_table_is_not_exchanged() {
     let pki = Pki::new();

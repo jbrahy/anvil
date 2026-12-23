@@ -185,3 +185,132 @@ fn two_tables_converge_after_random_exchange_and_a_snapshot() {
         clock.now_ms() - 1_000_000 * MIN
     );
 }
+
+/// Every update `runs` real processes of one node sent while counting, in
+/// the order sent, with the origin as another node holds it (node 1).
+fn updates_of_runs(rng: &mut Rng, clock: &Arc<FakeClock>, runs: u64) -> Vec<Update> {
+    let tables: Vec<Table> = (0..runs)
+        .map(|i| {
+            let me = Origin {
+                node: NodeId(0),
+                incarnation: 100 + i,
+            };
+            Table::new_shared(spec(), clock.clone(), me)
+        })
+        .collect();
+    let mut sent = Vec::new();
+    let mut take = |t: &Table, max: usize| {
+        let mut out = Vec::new();
+        t.take_changed(max, &mut out);
+        sent.extend(out.into_iter().map(remap));
+    };
+    for _ in 0..400 {
+        let t = &tables[usize::try_from(rng.below(runs)).unwrap()];
+        match rng.below(10) {
+            0..=5 => {
+                let k = key(rng.below(4));
+                match rng.below(3) {
+                    0 => t.track(&k),
+                    1 => t.err(&k),
+                    _ => t.inc_gpc(&k, usize::try_from(rng.below(2)).unwrap()),
+                }
+            }
+            6..=8 => take(t, usize::try_from(1 + rng.below(8)).unwrap()),
+            // About 100 s in all: the counts span two or three buckets.
+            _ => clock.advance(rng.below(5_000)),
+        }
+    }
+    for t in &tables {
+        take(t, 512);
+    }
+    sent
+}
+
+/// A fresh receiver that merged `updates` in this order. Its own origin
+/// counts nothing.
+fn received<'a>(clock: &Arc<FakeClock>, updates: impl Iterator<Item = &'a Update>) -> Table {
+    let me = Origin {
+        node: NodeId(0),
+        incarnation: 1,
+    };
+    let t = Table::new_shared(spec(), clock.clone(), me);
+    for u in updates {
+        t.merge(u);
+    }
+    t
+}
+
+/// The per-node quota: more incarnations of one node than an entry keeps
+/// apart. Whatever order their updates arrive in, and however often, every
+/// receiver reads the same; never less than the largest incarnation alone
+/// and never more than their sum. Up to the quota it is the sum exactly.
+#[test]
+fn incarnations_of_one_node_read_the_same_in_any_order() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let (mut folded, mut below_sum) = (0, 0);
+    for round in 0..40 {
+        let runs = 1 + rng.below(5);
+        let clock = Arc::new(FakeClock::new(1_000_000 * MIN + rng.below(MIN)));
+        let sent = updates_of_runs(&mut rng, &clock, runs);
+        assert!(sent.len() > 20, "round {round}: {} updates", sent.len());
+        // Each incarnation alone, and all of them in the order sent.
+        let alone: Vec<Table> = (0..runs)
+            .map(|i| {
+                received(
+                    &clock,
+                    sent.iter().filter(|u| u.origin.incarnation == 100 + i),
+                )
+            })
+            .collect();
+        let in_order = received(&clock, sent.iter());
+        // Shuffled, with about one in three sent twice.
+        let shuffled: Vec<Table> = (0..4)
+            .map(|_| {
+                let mut order: Vec<&Update> = sent.iter().collect();
+                for u in &sent {
+                    if rng.below(3) == 0 {
+                        order.push(u);
+                    }
+                }
+                for i in (1..order.len()).rev() {
+                    let j = usize::try_from(rng.below(i as u64 + 1)).unwrap();
+                    order.swap(i, j);
+                }
+                received(&clock, order.into_iter())
+            })
+            .collect();
+        folded += in_order.shared_stats().folds;
+        for k in 0..4 {
+            for c in COUNTERS {
+                let want = in_order.read(&key(k), c);
+                for (n, t) in shuffled.iter().enumerate() {
+                    assert_eq!(
+                        t.read(&key(k), c),
+                        want,
+                        "round {round} key #{k} {c:?} shuffle {n}"
+                    );
+                }
+                let parts: Vec<u64> = alone.iter().map(|t| t.read(&key(k), c)).collect();
+                let (largest, sum) = (parts.iter().copied().max().unwrap(), parts.iter().sum());
+                assert!(
+                    want >= largest,
+                    "round {round} key #{k} {c:?}: under a part"
+                );
+                // Each part rounds its own share of the bucket before down.
+                assert!(
+                    want <= sum + runs,
+                    "round {round} key #{k} {c:?}: {want} over the sum {sum}"
+                );
+                if runs <= 2 {
+                    assert!(want >= sum, "round {round} key #{k} {c:?}: not the sum");
+                } else {
+                    below_sum += u64::from(want < sum);
+                }
+            }
+        }
+    }
+    assert!(
+        folded > 50 && below_sum > 50,
+        "folded {folded}, below the sum {below_sum}: the test checks nothing"
+    );
+}

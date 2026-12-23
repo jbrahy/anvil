@@ -11,6 +11,7 @@ mod window;
 
 pub use clock::{Clock, FakeClock, SystemClock, WallClock};
 pub use shared::{
-    MAX_ORIGINS, Merge, NodeId, Origin, SharedCounter, SharedStats, SnapshotCursor, Update,
+    MAX_ORIGINS, Merge, NodeId, ORIGINS_PER_NODE, Origin, SharedCounter, SharedStats,
+    SnapshotCursor, Update,
 };
 pub use table::{Counter, CounterSpec, Key, Table, TableSpec, TableStats};

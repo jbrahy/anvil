@@ -172,8 +172,10 @@ pub struct PeerStatus {
     pub tables_agreed: usize,
     /// Tables both name with different definitions, at the last hello.
     pub tables_refused: usize,
-    /// Updates received and not applied: a third node's origin, an unknown
-    /// counter, too far ahead, or no room for another origin.
+    /// Updates received and not applied: a third node's origin, a later
+    /// incarnation of the sender than the one on the link or of this node
+    /// than this process, an unknown counter, too far ahead, or no room for
+    /// another origin.
     pub updates_ignored: u64,
     /// Links to the node that ended.
     pub disconnects: u64,

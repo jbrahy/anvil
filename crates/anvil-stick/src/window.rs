@@ -151,6 +151,23 @@ impl SharedWindow {
         *self != before
     }
 
+    /// Folds in another incarnation's window: per bucket, the larger count,
+    /// whichever of the two is at the newer bucket. True when anything
+    /// changed. Neither may be far ahead: call [`SharedWindow::normalize`]
+    /// on both first.
+    pub(crate) fn fold(&mut self, other: &SharedWindow) -> bool {
+        let before = *self;
+        let b = self.bucket.max(other.bucket);
+        let at = |k: Option<u64>| k.map_or(0, |k| before.count_at(k).max(other.count_at(k)));
+        *self = SharedWindow {
+            bucket: b,
+            cur: at(Some(b)),
+            prev: at(b.checked_sub(1)),
+            older: at(b.checked_sub(2)),
+        };
+        *self != before
+    }
+
     /// Nothing left that a read at `now` or later could see. A window more
     /// than one bucket ahead counts as aged: it is reset when next found.
     pub(crate) fn aged(&self, now: u64, window_ms: u64) -> bool {

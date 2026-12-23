@@ -476,9 +476,12 @@ impl Link<'_> {
     /// Merges a peer's updates. Only origins naming the peer or this node are
     /// taken; anything else is ignored and counted. An origin naming the peer
     /// must not be newer than the process on this link: a peer never holds
-    /// counts for a later run of itself. Origins naming this node are not
-    /// limited, because during a binary upgrade the old process gets the new
-    /// one's counts back from a peer.
+    /// counts for a later run of itself. An origin naming this node must not
+    /// be newer than this process, for the same reason seen from here: no
+    /// later run of this node gave the peer counts while this one links as
+    /// the newest. The one honest case is a binary upgrade, where the old
+    /// process is sent the new one's counts; it ignores them, and enforces
+    /// on its own count and the other nodes' until it exits.
     fn apply(&self, table: &anvil_stick::Table, updates: Vec<WireUpdate>) {
         let mut ignored = 0u64;
         for u in updates {
@@ -489,6 +492,10 @@ impl Link<'_> {
                 }
                 self.peer_id
             } else if *u.origin_node == *self.inner.me {
+                if u.incarnation > self.inner.incarnation {
+                    ignored += 1;
+                    continue;
+                }
                 NodeId(0)
             } else {
                 ignored += 1;

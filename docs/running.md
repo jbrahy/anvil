@@ -2684,7 +2684,8 @@ table per_ip: up to 100000 entries, about 68800000 bytes (shared by 2 nodes; at 
 
 The first figure is the steady state. A restart or a binary upgrade of a node adds an origin to the
 entries it counted. The old origin stops counting toward a read once its windows have aged out, but its
-memory stays with the entry until the entry expires or is evicted, or until a 17th origin takes its place.
+memory stays with the entry until the entry expires or is evicted, or until another origin takes its place.
+An entry keeps at most 2 origins of one node, so 16 is 8 nodes with 2 each.
 Size the host for the first figure with room toward the second. An unshared table's line and figure are the same with or without `[peers]`.
 
 ### Reload
@@ -3017,7 +3018,7 @@ Fixed limits, none configurable:
 | TLS handshake and hello | 5 seconds |
 | Handshakes under way at once | 2 from each configured node's address; 4 from all other addresses together |
 | Redial delay | 250 ms, doubling to 10 seconds, each shortened at random by up to half |
-| Origins in one entry | 16 (see [Restart, reload and upgrade](#restart-reload-and-upgrade)) |
+| Origins in one entry | 2 of each node, 16 in all (see [Restart, reload and upgrade](#restart-reload-and-upgrade)) |
 
 ### Restart, reload and upgrade
 
@@ -3038,12 +3039,20 @@ up. The old origin stays beside the new one and ages out with its windows.
 - **A process that exits does not send its last batch**: up to 100 ms of its counts, and whatever was still
   queued, are lost to the other nodes.
 - Counts live in memory only. If every node is down at the same time, they are gone.
-- An entry holds at most 16 origins. Each restart or upgrade of a node adds one to the entries it
-  counts, and the old one has aged out up to two windows later. An aged origin adds nothing to a read but
-  keeps its place in the entry until the entry expires or is evicted. Eight nodes use 8 in the steady
-  state, which leaves room for 8 restarts or upgrades within two windows. When a 17th origin appears, one
-  that has aged out is dropped for it; if none has, the new origin's counts for that entry are refused
-  and counted in `updates_ignored`.
+- An entry holds at most 2 origins of one node, and 16 in all (8 nodes with 2 each), so no node can use
+  up another node's room, whatever it sends. Two is what a restart needs (the new process and the one
+  before it) and what a binary upgrade needs (the old process and the new one). The old origin has aged
+  out up to two windows later; it then adds nothing to a read, and the node's next origin takes its place.
+- **A node restarted or upgraded twice or more within two windows is counted low for that time.** When a
+  third origin of one node arrives while two are still live, the node's two oldest are kept as one, which
+  holds for each window the larger of their counts instead of the sum. The read is then short by the
+  smaller of the two, for that node's counts only, until they age out; it is never under the largest of
+  them, and the other nodes' counts are not touched. The node itself keeps its own running count and one
+  place for all its earlier runs, by the same rule. Wait two windows between restarts of one node where an
+  exact count matters.
+- The 16 can only be passed when reloads have replaced nodes within two windows (a removed node's
+  origins stay until they age out). Then an aged origin is dropped for the new one; if none has aged, the
+  new origin's counts for that entry are refused and counted in `updates_ignored`.
 
 **Reload.** A reload can add and remove `[peers.nodes]` and change an `addr`. Links to the nodes that stay
 are not touched unless a shared table was added, removed or replaced.
@@ -3121,7 +3130,7 @@ Without `[peers]` the answer is `{"ok":true,"peers":[]}`.
 | `resyncs` | Times this node began sending its whole tables to the node: once for each link that connected, and once for each queue overflow. |
 | `tables_agreed` | Shared tables exchanged with the node. It should equal the number of tables both share. |
 | `tables_refused` | Tables both nodes share under one name with different definitions. Anything but 0 is a config error. |
-| `updates_ignored` | Counts received and not taken: for a third node's origin, for a later process of the sender than the one on the link, for an unknown counter, for a window more than one ahead of this clock, or for an entry with no room for another origin. 0 on a healthy cluster. |
+| `updates_ignored` | Counts received and not taken: for a third node's origin, for a later process of the sender than the one on the link, for a later process of this node than this one, for an unknown counter, for a window more than one ahead of this clock, or for an entry with no room for another origin. 0 on a healthy cluster; the old process of a binary upgrade may count the new one's here while it drains. |
 | `disconnects` | Links to the node that ended. |
 
 With two links to a node (it is being upgraded), `clock_offset_ms`, `tables_agreed` and `tables_refused`

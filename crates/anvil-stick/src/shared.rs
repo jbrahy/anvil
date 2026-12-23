@@ -7,6 +7,14 @@
 //! exception is a stored window found more than one bucket ahead of local
 //! time (a backwards clock step), which is reset and counted.
 //!
+//! An entry holds at most [`ORIGINS_PER_NODE`] origins of one node, so no
+//! node can take another's room. When a node's next incarnation arrives at
+//! that quota, an aged one goes first; otherwise the node's two lowest
+//! incarnations are folded into one place, per bucket the larger count. That
+//! place reads at least what the larger of its parts read, and at most their
+//! sum: a node restarted more often than its quota inside one window is
+//! undercounted by the smaller part, and only that node's counts are touched.
+//!
 //! The table never sees node names: the caller assigns each node a
 //! [`NodeId`], and `NodeId(0)` is this node.
 use crate::Clock;
@@ -16,8 +24,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Most origins one entry holds, this process's own included.
+/// Most origins one entry holds, this process's own included: 8 nodes with
+/// [`ORIGINS_PER_NODE`] each.
 pub const MAX_ORIGINS: usize = 16;
+
+/// Most origins of one node in one entry: two processes of it during a
+/// binary upgrade, or the running one and the one before a restart. For this
+/// node that is this process's own origin, which nothing replaces, and one
+/// earlier incarnation.
+pub const ORIGINS_PER_NODE: usize = 2;
 
 /// A node, as an index into the caller's node list; `NodeId(0)` is this node.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -61,7 +76,8 @@ pub enum Merge {
     /// More than one bucket ahead of local time; ignored and counted.
     TooFarAhead,
     /// The entry already holds [`MAX_ORIGINS`] origins and none has aged out;
-    /// refused and counted.
+    /// refused and counted. Not reachable while at most 8 node ids are
+    /// alive in an entry, because each holds at most [`ORIGINS_PER_NODE`].
     OriginsFull,
     /// The table does not store this counter, or is not shared.
     UnknownCounter,
@@ -79,12 +95,17 @@ pub struct SnapshotCursor {
 /// Shared-table events since the table was made. Numbers only.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SharedStats {
-    /// Updates refused because an entry held [`MAX_ORIGINS`] live origins.
+    /// Updates refused because an entry held [`MAX_ORIGINS`] live origins
+    /// (more than 8 node ids alive in one entry; a node's own quota folds
+    /// instead of refusing).
     pub origins_full: u64,
     /// Updates ignored for being more than one bucket ahead of local time.
     pub too_far_ahead: u64,
     /// Stored windows reset for being more than one bucket ahead of local time.
     pub resets: u64,
+    /// Times an origin lost its own place to its node's quota and was
+    /// folded into another incarnation's, by the larger count per bucket.
+    pub folds: u64,
     /// Entries changed by this process and not yet taken by `take_changed`.
     pub changed_pending: usize,
 }
@@ -124,15 +145,142 @@ impl SharedLayout {
 
 /// One origin's windows for one entry.
 struct Contribution {
-    origin: Origin,
+    node: NodeId,
+    /// Holds more than one incarnation of `node`: every one seen at or
+    /// below `incarnation` since the fold, per bucket the larger count.
+    folded: bool,
+    incarnation: u64,
     w: Box<[SharedWindow]>,
 }
 
 impl Contribution {
     fn new(origin: Origin, n: usize) -> Self {
         Contribution {
-            origin,
+            node: origin.node,
+            folded: false,
+            incarnation: origin.incarnation,
             w: vec![SharedWindow::default(); n].into_boxed_slice(),
+        }
+    }
+
+    fn origin(&self) -> Origin {
+        Origin {
+            node: self.node,
+            incarnation: self.incarnation,
+        }
+    }
+
+    fn aged(&self, now: u64, wms: &[u64]) -> bool {
+        self.w.iter().zip(wms).all(|(w, &ms)| w.aged(now, ms))
+    }
+}
+
+/// Where an update's origin lives in its entry.
+enum Place {
+    /// A place of its own: its window takes the update when it is newer.
+    Own(usize),
+    /// A place shared with other incarnations of its node: per bucket, the
+    /// larger count.
+    Folded(usize),
+    /// The entry holds [`MAX_ORIGINS`] live origins.
+    Full,
+}
+
+/// Finds or makes the place for `o` in an entry's origins (never empty:
+/// index 0 is this process's own, and is never folded, replaced or moved).
+///
+/// A node holds at most [`ORIGINS_PER_NODE`] places; index 0 counts as one
+/// of this node's. Past that, an aged place of the node is reused, and
+/// otherwise the node's two lowest incarnations (the new one included)
+/// share one place. A folded place holds every incarnation at or below its
+/// own, so a lower one always goes there and is never counted twice.
+fn place(
+    origins: &mut Vec<Contribution>,
+    o: Origin,
+    windows: usize,
+    now: u64,
+    wms: &[u64],
+    tally: &mut SharedTally,
+) -> Place {
+    if origins.first().is_some_and(|c| c.origin() == o) {
+        return Place::Own(0);
+    }
+    let mut held = [0usize; ORIGINS_PER_NODE];
+    let mut n = 0;
+    for (j, c) in origins.iter().enumerate().skip(1) {
+        if c.node != o.node {
+            continue;
+        }
+        if c.incarnation == o.incarnation {
+            return if c.folded {
+                Place::Folded(j)
+            } else {
+                Place::Own(j)
+            };
+        }
+        if c.folded && o.incarnation < c.incarnation {
+            return Place::Folded(j);
+        }
+        if n < held.len() {
+            held[n] = j;
+            n += 1;
+        }
+    }
+    let own = usize::from(origins.first().is_some_and(|c| c.node == o.node));
+    if n + own < ORIGINS_PER_NODE {
+        if origins.len() < MAX_ORIGINS {
+            origins.push(Contribution::new(o, windows));
+            return Place::Own(origins.len() - 1);
+        }
+        // More than 8 node ids alive in one entry. Never this process's own.
+        let aged = origins.iter().skip(1).position(|c| c.aged(now, wms));
+        let Some(j) = aged.map(|j| j + 1) else {
+            tally.origins_full = tally.origins_full.saturating_add(1);
+            return Place::Full;
+        };
+        origins[j] = Contribution::new(o, windows);
+        return Place::Own(j);
+    }
+    let held = &held[..n];
+    if let Some(&j) = held.iter().find(|&&j| origins[j].aged(now, wms)) {
+        origins[j] = Contribution::new(o, windows);
+        return Place::Own(j);
+    }
+    let Some(&low) = held.iter().min_by_key(|&&j| origins[j].incarnation) else {
+        // Not reachable: the quota is at least one place beside index 0.
+        tally.origins_full = tally.origins_full.saturating_add(1);
+        return Place::Full;
+    };
+    tally.folds = tally.folds.saturating_add(1);
+    let high = held.iter().copied().find(|&j| j != low);
+    match high {
+        // Above both: the two held share the lower one's place, and the
+        // new incarnation takes the other.
+        Some(high) if o.incarnation > origins[high].incarnation => {
+            let moved = std::mem::replace(&mut origins[high], Contribution::new(o, windows));
+            let into = &mut origins[low];
+            for ((w, m), &ms) in into.w.iter_mut().zip(moved.w.iter()).zip(wms) {
+                let mut m = *m;
+                // A window a backwards clock step left far ahead would
+                // carry the other's counts out of sight with it.
+                for x in [&mut *w, &mut m] {
+                    if x.normalize(now, ms) {
+                        tally.resets = tally.resets.saturating_add(1);
+                    }
+                }
+                w.fold(&m);
+            }
+            into.incarnation = moved.incarnation;
+            into.folded = true;
+            Place::Own(high)
+        }
+        // Otherwise the new one shares the lowest place, named for the
+        // higher of the two.
+        _ => {
+            let into = &mut origins[low];
+            into.incarnation = into.incarnation.max(o.incarnation);
+            into.folded = true;
+            Place::Folded(low)
         }
     }
 }
@@ -152,6 +300,7 @@ struct SharedTally {
     origins_full: u64,
     too_far_ahead: u64,
     resets: u64,
+    folds: u64,
     pending: usize,
 }
 
@@ -234,7 +383,15 @@ impl Table {
         self.shared.is_some()
     }
 
-    /// Applies a received update. Never lowers what a read returns, except the reset in `view_shared`.
+    /// Applies a received update. Never lowers what a read returns, except the reset in `view_shared`
+    /// and a fold.
+    ///
+    /// A fold (see [`ORIGINS_PER_NODE`]) replaces the sum of two incarnations
+    /// of the update's own node by the larger count per bucket. It happens
+    /// only when that node's own update names an incarnation above both it
+    /// holds, so a node can make only its own counts read less, and never
+    /// less than the largest of them. This node's earlier incarnations have
+    /// one place from the start, so nothing received lowers them.
     ///
     /// The table cannot tell who sent an update: that a peer sends only its
     /// own origins and this node's is the caller's rule to enforce.
@@ -272,32 +429,30 @@ impl Table {
             return Merge::UnknownCounter;
         };
         let origins = &mut side.slots[i].origins;
-        let j = match origins.iter().position(|c| c.origin == u.origin) {
-            Some(j) => j,
-            None if origins.len() < MAX_ORIGINS => {
-                origins.push(Contribution::new(u.origin, side.windows));
-                origins.len() - 1
-            }
-            None => {
-                // Never this process's own (index 0).
-                let aged = origins.iter().skip(1).position(|c| {
-                    c.w.iter()
-                        .zip(sl.wms.iter())
-                        .all(|(w, &ms)| w.aged(now, ms))
-                });
-                let Some(j) = aged.map(|j| j + 1) else {
-                    side.tally.origins_full = side.tally.origins_full.saturating_add(1);
-                    return Merge::OriginsFull;
-                };
-                origins[j] = Contribution::new(u.origin, side.windows);
-                j
-            }
+        let (j, folded) = match place(
+            origins,
+            u.origin,
+            side.windows,
+            now,
+            &sl.wms,
+            &mut side.tally,
+        ) {
+            Place::Own(j) => (j, false),
+            Place::Folded(j) => (j, true),
+            Place::Full => return Merge::OriginsFull,
         };
         let w = &mut origins[j].w[idx];
         if w.normalize(now, wms) {
             side.tally.resets = side.tally.resets.saturating_add(1);
         }
-        if !w.merge(u.bucket, u.cur, u.prev) {
+        let rose = if folded {
+            // Several incarnations' windows move apart, so an older bucket
+            // is not stale here as it is for one origin.
+            w.fold(&sent)
+        } else {
+            w.merge(u.bucket, u.cur, u.prev)
+        };
+        if !rose {
             return Merge::Stale;
         }
         s.touch(i, now);
@@ -361,7 +516,7 @@ impl Table {
                 let key = Key::from(&*shard.nodes[i].key);
                 for (idx, (w, &ms)) in mine.w.iter().zip(sl.wms.iter()).enumerate() {
                     if live(w, ms) {
-                        out.push(update(sl, &key, mine.origin, idx, w));
+                        out.push(update(sl, &key, mine.origin(), idx, w));
                     }
                 }
             }
@@ -403,9 +558,10 @@ impl Table {
                 let mut key = None;
                 let mut n = 0;
                 for (j, c) in slot.origins.iter_mut().enumerate() {
-                    if j != 0 && c.origin.node != for_node {
+                    if j != 0 && c.node != for_node {
                         continue;
                     }
+                    let origin = c.origin();
                     for (idx, (w, &ms)) in c.w.iter_mut().zip(sl.wms.iter()).enumerate() {
                         // Positions count every window looked at, sent or
                         // not, so one emptying between calls shifts nothing.
@@ -425,7 +581,7 @@ impl Table {
                         }
                         let key =
                             key.get_or_insert_with(|| Key::from(&*shard.nodes[cursor.slot].key));
-                        out.push(update(sl, key, c.origin, idx, w));
+                        out.push(update(sl, key, origin, idx, w));
                     }
                 }
                 cursor.slot += 1;
@@ -447,6 +603,7 @@ impl Table {
                 out.origins_full = out.origins_full.saturating_add(t.origins_full);
                 out.too_far_ahead = out.too_far_ahead.saturating_add(t.too_far_ahead);
                 out.resets = out.resets.saturating_add(t.resets);
+                out.folds = out.folds.saturating_add(t.folds);
                 out.changed_pending += t.pending;
             }
         }
@@ -775,37 +932,250 @@ mod tests {
         assert_eq!(req(&t, 1), 1);
     }
 
+    /// The `n`th of the 16 origins that fill an entry beside nothing else:
+    /// two incarnations each of nodes 1 to 8.
+    fn nth(n: u64) -> Origin {
+        Origin {
+            node: NodeId(1 + u8::try_from(n / 2).unwrap()),
+            incarnation: 1 + n % 2,
+        }
+    }
+
+    // The entry-wide bound is a backstop: a mesh of 8 nodes cannot reach it
+    // (8 nodes x 2 origins), but node ids are never reused across reloads,
+    // so more than 8 can be alive in one entry for a window.
     #[test]
     fn seventeenth_origin_evicts_a_fully_aged_one_first() {
         let (t, c) = roomy();
-        // Mine is one of the sixteen; fourteen of edge-b's at B0, one at B0 + 1.
-        for inc in 1..=14 {
-            assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
+        // Mine is one of the sixteen; fourteen of other nodes at B0, one at B0 + 1.
+        for n in 0..14 {
+            assert_eq!(t.merge(&up(1, nth(n), B0, 1, 0)), Merge::Stored);
         }
         c.set(T0 + MIN);
-        assert_eq!(t.merge(&up(1, b(15), B0 + 1, 1, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, nth(14), B0 + 1, 1, 0)), Merge::Stored);
         // At B0 + 2 the fourteen have aged out; the fifteenth has not.
         c.set(T0 + 2 * MIN);
-        assert_eq!(t.merge(&up(1, b(16), B0 + 2, 1, 0)), Merge::Stored);
-        assert_eq!(t.merge(&up(1, b(17), B0 + 2, 1, 0)), Merge::Stored);
+        let ninth = |incarnation| Origin {
+            node: NodeId(9),
+            incarnation,
+        };
+        assert_eq!(t.merge(&up(1, ninth(1), B0 + 2, 1, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, ninth(2), B0 + 2, 1, 0)), Merge::Stored);
         assert_eq!(req(&t, 1), 3);
         // The live one is still held: a duplicate of it is Stale.
-        assert_eq!(t.merge(&up(1, b(15), B0 + 1, 1, 0)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, nth(14), B0 + 1, 1, 0)), Merge::Stale);
         assert_eq!(t.shared_stats().origins_full, 0);
     }
 
     #[test]
     fn seventeenth_origin_is_refused_when_none_has_aged() {
         let (t, _) = roomy();
-        for inc in 1..=15 {
-            assert_eq!(t.merge(&up(1, b(inc), B0, 1, 0)), Merge::Stored);
+        for n in 0..15 {
+            assert_eq!(t.merge(&up(1, nth(n), B0, 1, 0)), Merge::Stored);
         }
-        assert_eq!(t.merge(&up(1, b(16), B0, 1, 0)), Merge::OriginsFull);
+        // Node 8 is under its quota, but the entry is full.
+        assert_eq!(t.merge(&up(1, nth(15), B0, 1, 0)), Merge::OriginsFull);
         assert_eq!(req(&t, 1), 15);
         assert_eq!(t.shared_stats().origins_full, 1);
         // My own origin always has its place.
         t.track(&key(1));
         assert_eq!(req(&t, 1), 16);
+    }
+
+    fn of(node: u8, incarnation: u64) -> Origin {
+        Origin {
+            node: NodeId(node),
+            incarnation,
+        }
+    }
+
+    /// Security (AT1): a node with a valid certificate mints incarnations of
+    /// itself and of this node. Break-and-prove: without the per-node quota
+    /// in `place`, the sixteenth origin fills the entry and edge-c's real
+    /// count is refused (`OriginsFull`, the read stays 15).
+    #[test]
+    fn minted_incarnations_cannot_crowd_out_another_node() {
+        let (t, _) = roomy();
+        // Edge-b sends thirteen incarnations of itself and two of this node.
+        for inc in 1..=13 {
+            t.merge(&up(1, b(inc), B0, 1, 0));
+        }
+        for inc in 0..=1 {
+            t.merge(&up(1, of(0, inc), B0, 1, 0));
+        }
+        // Edge-c's real count has room and is counted in full.
+        assert_eq!(t.merge(&up(1, of(2, 1), B0, 500, 0)), Merge::Stored);
+        assert_eq!(t.shared_stats().origins_full, 0);
+        // Edge-b's thirteen read as two origins (1 + 1), this node's two as one.
+        assert_eq!(req(&t, 1), 500 + 2 + 1);
+        // Minting more changes nothing for edge-c.
+        for inc in 14..=40 {
+            t.merge(&up(1, b(inc), B0, 1, 0));
+        }
+        assert_eq!(req(&t, 1), 500 + 2 + 1);
+    }
+
+    #[test]
+    fn eight_nodes_with_two_origins_each_fit() {
+        let (t, _) = roomy();
+        t.track(&key(1));
+        // An earlier run of this node, then two processes of each other node.
+        assert_eq!(t.merge(&up(1, of(0, 1), B0, 10, 0)), Merge::Stored);
+        for node in 1..=7 {
+            for inc in 1..=2 {
+                assert_eq!(t.merge(&up(1, of(node, inc), B0, 10, 0)), Merge::Stored);
+            }
+        }
+        assert_eq!(req(&t, 1), 1 + 15 * 10, "sixteen origins, each counted");
+        let s = t.shared_stats();
+        assert_eq!((s.origins_full, s.folds), (0, 0));
+    }
+
+    #[test]
+    fn an_upgrades_two_processes_count_separately() {
+        let (t, _) = roomy();
+        // The old process (7) and the new one (8) both count, in turns.
+        for n in 1..=20 {
+            assert_eq!(t.merge(&up(1, b(7), B0, n, 0)), Merge::Stored);
+            assert_eq!(t.merge(&up(1, b(8), B0, 2 * n, 0)), Merge::Stored);
+            assert_eq!(req(&t, 1), 3 * n, "the sum, never the larger");
+        }
+        assert_eq!(t.shared_stats().folds, 0);
+    }
+
+    #[test]
+    fn a_third_incarnation_folds_the_two_lowest_by_the_larger_count() {
+        // A node restarted twice inside one window: 30, then 50, then 7.
+        let ups = [
+            up(1, b(1), B0, 30, 0),
+            up(1, b(2), B0, 50, 0),
+            up(1, b(3), B0, 7, 0),
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let (t, _) = roomy();
+            t.track(&key(1));
+            for (n, &i) in order.iter().enumerate() {
+                let before = req(&t, 1);
+                let did = t.merge(&ups[i]);
+                // Two are held apart; the third folds, and a fold that
+                // raises nothing (30 into 50) is stale.
+                if n < 2 {
+                    assert_eq!(did, Merge::Stored, "{order:?}");
+                    assert_eq!(req(&t, 1), before + ups[i].cur, "{order:?}");
+                }
+                // The fold may read less than the sum did (80, then 57),
+                // never less than the largest part alone.
+                let largest = order[..=n].iter().map(|&i| ups[i].cur).max();
+                assert!(req(&t, 1) > largest.unwrap_or(0), "{order:?}");
+            }
+            // The newest alone, the two before it as the larger of the two.
+            assert_eq!(req(&t, 1), 1 + 50 + 7, "{order:?}");
+            assert_eq!(t.shared_stats().folds, 1, "{order:?}");
+            // Idempotent: everything again, in any order, changes nothing.
+            for &i in order.iter().rev().chain(order.iter()) {
+                assert_eq!(t.merge(&ups[i]), Merge::Stale, "{order:?}");
+            }
+            assert_eq!(req(&t, 1), 1 + 50 + 7, "{order:?}");
+            // A fourth run: the three before it read as the largest of them.
+            assert_eq!(t.merge(&up(1, b(4), B0, 2, 0)), Merge::Stored);
+            assert_eq!(req(&t, 1), 1 + 50 + 2, "{order:?}");
+            assert_eq!(t.merge(&up(1, b(1), B0, 60, 0)), Merge::Stored);
+            assert_eq!(req(&t, 1), 1 + 60 + 2, "{order:?}");
+            assert_eq!(t.shared_stats().origins_full, 0);
+        }
+    }
+
+    #[test]
+    fn a_third_incarnation_takes_an_aged_ones_place_before_any_fold() {
+        let (t, c) = roomy();
+        assert_eq!(t.merge(&up(1, b(1), B0, 30, 0)), Merge::Stored);
+        c.set(T0 + MIN);
+        assert_eq!(t.merge(&up(1, b(2), B0 + 1, 50, 0)), Merge::Stored);
+        // At B0 + 2 the first run has aged out; the second has not.
+        c.set(T0 + 2 * MIN);
+        assert_eq!(t.merge(&up(1, b(3), B0 + 2, 7, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 57, "the two live runs are summed");
+        assert_eq!(t.shared_stats().folds, 0);
+    }
+
+    #[test]
+    fn a_fold_keeps_each_bucket_whatever_arrives_first() {
+        // Two earlier runs, one that counted in B0 and one in B0 + 1, and
+        // the current one. Read at the start of B0 + 1: `prev` weighs fully.
+        let ups = [
+            up(1, b(1), B0, 40, 0),
+            up(1, b(2), B0 + 1, 5, 9),
+            up(1, b(3), B0 + 1, 1, 0),
+        ];
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [2, 0, 1], [1, 2, 0]] {
+            let (t, c) = roomy();
+            c.set(T0 + MIN);
+            for &i in &order {
+                t.merge(&ups[i]);
+            }
+            // B0: the larger of 40 and 9. B0 + 1: 5, and the newest run's 1.
+            assert_eq!(req(&t, 1), 40 + 5 + 1, "{order:?}");
+            for &i in &order {
+                assert_eq!(t.merge(&ups[i]), Merge::Stale, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_already_folded_is_not_counted_again_in_a_place_of_its_own() {
+        let (t, c) = roomy();
+        for (inc, cur) in [(1, 5), (2, 9), (3, 1)] {
+            assert_eq!(t.merge(&up(1, b(inc), B0, cur, 0)), Merge::Stored);
+        }
+        c.set(T0 + MIN);
+        // Runs 1 and 2 (folded) both count on; run 3 does not.
+        assert_eq!(t.merge(&up(1, b(2), B0 + 1, 2, 9)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(1), B0 + 1, 4, 5)), Merge::Stored);
+        // At B0 + 2 run 3 has aged out, and run 1's update comes again.
+        c.set(T0 + 2 * MIN);
+        assert_eq!(req(&t, 1), 4);
+        assert_eq!(t.merge(&up(1, b(1), B0 + 1, 4, 5)), Merge::Stale);
+        assert_eq!(req(&t, 1), 4, "run 1 was counted twice");
+    }
+
+    #[test]
+    fn this_processs_origin_is_never_folded_or_replaced() {
+        let (t, c) = roomy();
+        for _ in 0..3 {
+            t.track(&key(1));
+        }
+        // Earlier runs of this node: one place for all of them.
+        assert_eq!(t.merge(&up(1, of(0, 1), B0, 7, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 10);
+        for (inc, cur) in [(0, 9), (1, 8)] {
+            t.merge(&up(1, of(0, inc), B0, cur, 0));
+        }
+        assert_eq!(req(&t, 1), 3 + 9, "mine, plus the largest earlier run");
+        // A count a peer returns for this process still lands on it.
+        assert_eq!(t.merge(&up(1, ME, B0, 3, 0)), Merge::Stale);
+        t.track(&key(1));
+        assert_eq!(req(&t, 1), 4 + 9);
+        let mut out = Vec::new();
+        t.take_changed(512, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].origin, out[0].cur), (ME, 4));
+        // Later runs fold into that one place too; mine is untouched.
+        c.set(T0 + MIN);
+        for inc in 3..=9 {
+            t.merge(&up(1, of(0, inc), B0 + 1, 1, 0));
+        }
+        assert_eq!(req(&t, 1), 4 + 9 + 1);
+        t.track(&key(1));
+        out.clear();
+        t.take_changed(512, &mut out);
+        assert_eq!((out[0].origin, out[0].cur, out[0].prev), (ME, 1, 4));
     }
 
     #[test]
@@ -1023,7 +1393,7 @@ mod tests {
     fn counts_below_one_event_alone_add_up_in_any_order() {
         // 54 s into a 60 s bucket, a count for the bucket before weighs one
         // tenth: 9 events read as 0 alone, 15 origins' 135 read as 13.
-        let ups: Vec<Update> = (1..=15).map(|inc| up(1, b(inc), B0 - 1, 9, 0)).collect();
+        let ups: Vec<Update> = (0..15).map(|n| up(1, nth(n), B0 - 1, 9, 0)).collect();
         let fwd: Vec<&Update> = ups.iter().collect();
         let rev: Vec<&Update> = ups.iter().rev().collect();
         // A resync sends everything again after the first pass.
@@ -1066,16 +1436,16 @@ mod tests {
         // Three origins are enough: 4 events each, 12 together, one tenth is 1.
         let (t, c) = roomy();
         c.set(T0 + 54_000);
-        for inc in 1..=3 {
+        for n in 0..3 {
             assert_eq!(req(&t, 1), 0);
-            assert_eq!(t.merge(&up(1, b(inc), B0 - 1, 4, 0)), Merge::Stored);
+            assert_eq!(t.merge(&up(1, nth(n), B0 - 1, 4, 0)), Merge::Stored);
         }
         assert_eq!(req(&t, 1), 1);
         // The other shape that holds a count for the bucket before.
         let (t, c) = roomy();
         c.set(T0 + 54_000);
-        for inc in 1..=3 {
-            assert_eq!(t.merge(&up(1, b(inc), B0, 0, 4)), Merge::Stored);
+        for n in 0..3 {
+            assert_eq!(t.merge(&up(1, nth(n), B0, 0, 4)), Merge::Stored);
         }
         assert_eq!(req(&t, 1), 1);
     }
