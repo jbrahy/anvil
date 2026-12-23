@@ -757,8 +757,11 @@ impl Compiler<'_> {
                     "stick table {name:?} is shared but there is no [peers] section"
                 ));
             }
-            if name.is_empty()
-                || name.len() > crate::stick::MAX_SHARED_TABLE_NAME
+            if name.is_empty() {
+                msgs.push(format!(
+                    "stick table {name:?} is shared and its name is empty"
+                ));
+            } else if name.len() > crate::stick::MAX_SHARED_TABLE_NAME
                 || name.chars().any(char::is_control)
             {
                 msgs.push(format!(

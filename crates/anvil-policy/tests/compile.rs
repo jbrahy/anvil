@@ -2323,6 +2323,11 @@ fn peers_shared_tables_must_fit_the_hello() {
         "stick table \"a\\tb\" is shared and its name is longer than 64 bytes or holds a \
          control character",
     );
+    // An empty name is refused by the hello too, and is told what is wrong with it.
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table("\"\"", true)),
+        "stick table \"\" is shared and its name is empty",
+    );
     let many = |n: usize| -> String { (0..n).map(|i| table(&format!("t{i}"), true)).collect() };
     assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &many(64)), FILES).is_ok());
     peers_err(
