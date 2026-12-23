@@ -448,6 +448,9 @@ mod linux {
         head: String,
         ops: BTreeMap<String, String>,
         all: String,
+        /// `log/old.log` as the child left it, read by the parent (a confined child
+        /// cannot); `None` when an unconfined child removed or renamed it.
+        old_log: Option<Vec<u8>>,
     }
 
     impl Seen {
@@ -490,7 +493,13 @@ mod linux {
             .filter_map(|l| l.split_once(' '))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        Seen { head, ops, all }
+        let old_log = std::fs::read(dir.join("log/old.log")).ok();
+        Seen {
+            head,
+            ops,
+            all,
+            old_log,
+        }
     }
 
     pub fn run(name: &str) {
@@ -558,6 +567,21 @@ mod linux {
                     // Not append-only: Landlock has no such right, so a file there can be
                     // overwritten in place. Asserted so nobody reads the grant as more.
                     s.expect("log_overwrite_at_0", OK);
+                    // Where the writes landed: "data", then "b\n" appended, then "XX"
+                    // over the first two bytes. Where truncation is not restricted (the
+                    // ABI 2 child) the later `O_TRUNC` emptied the file instead.
+                    let want: &[u8] = if s.op("log_truncate") == OK {
+                        b""
+                    } else {
+                        b"XXtab\n"
+                    };
+                    assert_eq!(
+                        s.old_log.as_deref(),
+                        Some(want),
+                        "old.log is {:?}; child said:\n{}",
+                        s.old_log.as_deref().map(String::from_utf8_lossy),
+                        s.all
+                    );
                     // A rule covers everything beneath its directory.
                     s.expect("log_create_in_subdir", OK);
                     for denied in [

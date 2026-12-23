@@ -320,6 +320,73 @@ pub fn static_root_problems(
 /// Most distinct log files one config may name (each gets a queue and a writer thread).
 pub const MAX_LOG_FILES: usize = 64;
 
+/// System directories other programs keep their files in: the log directory may not be
+/// one of them. One of its own beneath is fine (`/var/log/anvil`). None is "broad", and
+/// for an anvil run as root each passes an ownership check, so a write grant on one would
+/// cover other programs' logs and state.
+pub const SHARED_LOG_DIRS: &[&str] = &[
+    "/var/log",
+    "/var/lib",
+    "/var/cache",
+    "/var/spool",
+    "/var/tmp",
+    "/var/run",
+    "/var/db",
+    "/run",
+    "/opt",
+    "/srv",
+];
+
+/// System directories the log directory may not be or lie anywhere inside: programs,
+/// libraries, devices, kernel state and configuration.
+pub const SYSTEM_TREES: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/etc",
+];
+
+/// The local state directory inside `/usr`: what `/var` is to `/`. A log directory beneath
+/// it is judged as one beneath `/var` is, not as part of `/usr`.
+const LOCAL_STATE_DIR: &str = "/usr/local/var";
+
+/// Why `dir` (absolute, as written or resolved) cannot be the log directory for being a
+/// system directory: one of [`SHARED_LOG_DIRS`] itself, or one of [`SYSTEM_TREES`] or
+/// inside one. Each list entry counts as written and as it resolves on this host (`/etc`
+/// is `/private/etc` on macOS, `/bin` often leads to `/usr/bin`). The phrase continues
+/// "the directory <dir> ...". Only the log directory is judged by this; call it for the
+/// path as written and for the resolved one.
+pub fn log_dir_system_problem(dir: &Path) -> Option<String> {
+    // `p` and, when it leads somewhere else than `/`, where it leads.
+    let forms = |p: &Path| {
+        let mut out = vec![p.to_path_buf()];
+        if let Ok(r) = std::fs::canonicalize(p)
+            && r != p
+            && r.parent().is_some()
+        {
+            out.push(r);
+        }
+        out
+    };
+    let local = forms(Path::new(LOCAL_STATE_DIR));
+    for s in SHARED_LOG_DIRS.iter().map(Path::new) {
+        let mut all = forms(s);
+        if let Ok(rest) = s.strip_prefix("/var") {
+            all.extend(local.iter().map(|l| l.join(rest)));
+        }
+        if let Some(f) = all.iter().find(|f| *f == dir) {
+            return Some(format!("is the shared system directory {}", f.display()));
+        }
+    }
+    for t in SYSTEM_TREES.iter().map(Path::new) {
+        if t == Path::new("/usr") && local.iter().any(|l| dir.starts_with(l) && dir != l) {
+            continue;
+        }
+        if let Some(f) = forms(t).into_iter().find(|f| dir.starts_with(f)) {
+            let how = if dir == f { "is" } else { "is inside" };
+            return Some(format!("{how} the system directory {}", f.display()));
+        }
+    }
+    None
+}
+
 /// Longest log file name, in bytes: what one directory entry holds.
 const MAX_LOG_FILE_NAME: usize = 255;
 
@@ -529,7 +596,8 @@ fn log_dir_rivals(
 /// them the same name but for ASCII letter case (one file where case is ignored). The
 /// directory
 /// is not `/`, not and does not hold a [broad directory](broad_dirs), not, not inside and
-/// does not hold a [secret system directory](SECRET_DIRS), not beneath a hidden directory,
+/// does not hold a [secret system directory](SECRET_DIRS), not a system directory other
+/// programs use ([`log_dir_system_problem`]), not beneath a hidden directory,
 /// and not, not inside and does not hold anything else the config has anvil read, write
 /// or serve (the config directory, `conf.d`, the `[acme]` store, `[tls] cert_dir` and
 /// where its links lead, the admin socket's directory, a credentials file's directory, a
@@ -704,6 +772,23 @@ pub fn access_log_problems(
                     "{head} {how} the system directory {}, which anvil never writes \
                      logs in; {DEDICATED}",
                     d.display()
+                ),
+            );
+        } else if let Some((shown, why)) = log_dir_system_problem(dir)
+            .map(|why| (dir.as_path(), why))
+            .or_else(|| {
+                // As written too: the name may lead elsewhere today and not tomorrow.
+                let written = path.parent()?;
+                Some((written, log_dir_system_problem(written)?))
+            })
+        {
+            refuse(
+                site,
+                path,
+                format!(
+                    "the directory {} {why}, where other programs keep their files; give \
+                     the log files a directory of their own, such as /var/log/anvil",
+                    shown.display()
                 ),
             );
         }
@@ -1300,6 +1385,77 @@ mod tests {
         // 66 sites, three of them on one file: 64 distinct files.
         assert!(load_logs(&dir, "", &files(66, 3)).is_ok());
         log_refused(load_logs(&dir, "", &files(66, 2)), "s65", "at most 64");
+    }
+
+    /// Regression (Task 4, fix round 1): a directory other programs keep their files in
+    /// (`/var/log` itself, anything in `/usr`) taken as the log directory. It is not
+    /// "broad", and for an anvil run as root it passes the ownership check, so the write
+    /// grant would cover `auth.log` or the binaries.
+    #[test]
+    fn log_dir_refuses_shared_system_directories() {
+        const HINT: &str = "give the log files a directory of their own, such as /var/log/anvil";
+        let (_tmp, dir, logs) = scratch_logs();
+        for (file, what) in [
+            ("/var/log/a.log", "the shared system directory"),
+            ("/usr/bin/a.log", "inside the system directory"),
+        ] {
+            let r = load_logs(&dir, "", &[("a", file.to_string())]);
+            let errs = r.err().unwrap_or_else(|| panic!("{file}: accepted"));
+            assert!(
+                errs.iter()
+                    .any(|e| e.message.starts_with("site \"a\" access_log file ")
+                        && e.message.contains(what)
+                        && e.message.ends_with(HINT)),
+                "{file}: {errs:?}"
+            );
+        }
+        assert!(load_logs(&dir, "", &one(logs.join("a.log"))).is_ok());
+
+        let problem = |p: &str| super::log_dir_system_problem(Path::new(p));
+        // The directory itself; one of its own beneath it is what the hint asks for.
+        for d in super::SHARED_LOG_DIRS {
+            let why = problem(d).unwrap_or_else(|| panic!("{d}: accepted"));
+            assert_eq!(why, format!("is the shared system directory {d}"));
+            assert_eq!(problem(&format!("{d}/anvil")), None, "{d}/anvil");
+        }
+        assert_eq!(super::SHARED_LOG_DIRS.len(), 10);
+        // The directory and everything inside it.
+        for d in super::SYSTEM_TREES {
+            let why = problem(d).unwrap_or_else(|| panic!("{d}: accepted"));
+            assert_eq!(why, format!("is the system directory {d}"));
+            let why = problem(&format!("{d}/a/b")).unwrap_or_else(|| panic!("{d}/a/b: accepted"));
+            assert_eq!(why, format!("is inside the system directory {d}"));
+        }
+        assert_eq!(super::SYSTEM_TREES.len(), 10);
+        // A name that only starts like one is another directory.
+        for fine in [
+            "/var/logs",
+            "/usrlocal/logs",
+            "/etcetera",
+            "/data/var/log",
+            "/srv/logs",
+        ] {
+            assert_eq!(problem(fine), None, "{fine}");
+        }
+        // The local state directory under `/usr/local` is `/var` again: its shared
+        // directories are refused, one of the log files' own beneath them is not.
+        assert_eq!(problem("/usr/local/var/log/anvil"), None);
+        for d in ["/usr/local/var", "/usr/local/var/log", "/usr/local/var/lib"] {
+            assert!(problem(d).is_some(), "{d}");
+        }
+        for d in ["/usr/local", "/usr/local/bin/x", "/usr/local/variable"] {
+            assert!(problem(d).is_some(), "{d}");
+        }
+        // The lists' resolved forms count too (`/etc` is `/private/etc` on macOS).
+        for d in ["/etc", "/var/log"] {
+            let Ok(real) = fs::canonicalize(d) else {
+                continue;
+            };
+            assert!(super::log_dir_system_problem(&real).is_some(), "{real:?}");
+            if d == "/var/log" {
+                assert_eq!(super::log_dir_system_problem(&real.join("anvil")), None);
+            }
+        }
     }
 
     /// Regression caught: logs written straight into `/`, a broad system directory, a

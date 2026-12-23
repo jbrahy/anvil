@@ -110,8 +110,10 @@ fn dedicated_socket_dirs(envelope: &SandboxEnvelope, shared: &[PathBuf]) -> io::
 /// make the log files readable (or removable), or make a path anvil reads writable.
 /// Checked in every mode: the paths the config names are refused when it loads
 /// (`anvil_config::paths::access_log_problems`); this also sees the system paths, the
-/// environment's and an upgrade's old admin socket, which only `run` knows.
-fn separate_log_dirs(envelope: &SandboxEnvelope) -> io::Result<()> {
+/// environment's and an upgrade's old admin socket, which only `run` knows. `unresolved`
+/// is those of them that do not resolve now, as written: they have no rule, but a log
+/// directory holding the place one appears in later could make files there.
+fn separate_log_dirs(envelope: &SandboxEnvelope, unresolved: &[PathBuf]) -> io::Result<()> {
     for d in &envelope.log_dirs {
         let rival = envelope
             .read_only
@@ -119,12 +121,56 @@ fn separate_log_dirs(envelope: &SandboxEnvelope) -> io::Result<()> {
             .chain(&envelope.read_write)
             .chain(&envelope.socket_dirs)
             .chain(&envelope.connect_sockets)
+            .chain(unresolved)
             .find(|p| p.starts_with(d) || d.starts_with(p));
         if let Some(p) = rival {
             return Err(io::Error::other(format!(
                 "sandbox: [sites] access_log directory {} also holds or is inside {}, which \
                  anvil reads or writes: give the log files a directory of their own, such as \
                  /var/log/anvil",
+                d.display(),
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ok when no log directory of `envelope` is another of its paths under a second name (a
+/// bind mount, a second spelling where the volume folds case), holds one or sits inside
+/// one that way: the text of the paths is apart ([`separate_log_dirs`]), this compares
+/// what they are. Refused when the log directory's identity (device, inode) is that of
+/// another path or of a directory above it, or a directory above the log directory has the
+/// identity of another path. Only a match with an envelope path itself counts: a parent
+/// both merely share (`/`, `/var`) is nothing. A path without a recorded identity is not
+/// compared. `stat` gives the identity of a directory above a path.
+fn log_dir_identities_apart(
+    envelope: &SandboxEnvelope,
+    stat: &dyn Fn(&Path) -> Option<FileId>,
+) -> io::Result<()> {
+    for d in &envelope.log_dirs {
+        let Some(id) = envelope.identities.get(d) else {
+            continue;
+        };
+        let above: Vec<FileId> = d.ancestors().skip(1).filter_map(stat).collect();
+        let rival = envelope
+            .read_only
+            .iter()
+            .chain(&envelope.read_write)
+            .chain(&envelope.socket_dirs)
+            .chain(&envelope.connect_sockets)
+            .find(|p| {
+                envelope.identities.get(*p).is_some_and(|other| {
+                    other == id
+                        || above.contains(other)
+                        || p.ancestors().skip(1).any(|a| stat(a) == Some(*id))
+                })
+            });
+        if let Some(p) = rival {
+            return Err(io::Error::other(format!(
+                "sandbox: [sites] access_log directory {} is, holds or is inside {} under \
+                 another name (the same device and inode), which anvil reads or writes: give \
+                 the log files a directory of their own, such as /var/log/anvil",
                 d.display(),
                 p.display()
             )));
@@ -325,6 +371,9 @@ struct Plan {
     /// Why the start is refused where the sandbox confines: a `[tls] cert_dir` link that
     /// leads to a broad directory.
     broad_links: Vec<String>,
+    /// System and environment paths that do not resolve now, as written: in no rule, but
+    /// the log directory is kept apart from them too.
+    unresolved: Vec<PathBuf>,
 }
 
 /// Collects the grants while the envelope is built.
@@ -334,6 +383,7 @@ struct Grants<'a> {
     write: Vec<PathBuf>,
     sockets: Vec<PathBuf>,
     logs: Vec<PathBuf>,
+    unresolved: Vec<PathBuf>,
     warnings: Vec<String>,
     notes: BTreeMap<PathBuf, String>,
     broad_links: Vec<String>,
@@ -357,6 +407,37 @@ impl Grants<'_> {
             return Err(cannot(what, path, "/ is never granted as a directory"));
         }
         Ok(r)
+    }
+
+    /// The log directory resolved: never `/`, never a system directory other programs use
+    /// (as written or resolved), never broad or holding a broad directory.
+    fn log_dir(&self, what: &str, path: &Path) -> io::Result<PathBuf> {
+        const OWN: &str = "give the log files a directory of their own, such as /var/log/anvil";
+        let system = |p: &Path| {
+            anvil_config::paths::log_dir_system_problem(p).map(|why| {
+                cannot(
+                    what,
+                    path,
+                    format!("it {why}, where other programs keep their files: {OWN}"),
+                )
+            })
+        };
+        if let Some(e) = system(path) {
+            return Err(e);
+        }
+        let dir = self.dir(what, path)?;
+        if let Some(e) = system(&dir) {
+            return Err(e);
+        }
+        // Broad, or holding a broad directory: the grant reaches all beneath it.
+        if let Some(b) = self.broad.iter().find(|b| b.starts_with(&dir)) {
+            return Err(cannot(
+                what,
+                path,
+                format!("it is or holds {}, too broad to grant: {OWN}", b.display()),
+            ));
+        }
+        Ok(dir)
     }
 
     /// A file read after startup: its (resolved) directory, or in a broad directory the
@@ -482,19 +563,7 @@ impl Grants<'_> {
                 self.sockets.push(dir);
             }
             Use::LogDir => {
-                let dir = self.dir(&n.what, &n.path)?;
-                // Broad, or holding a broad directory: the grant reaches all beneath it.
-                if let Some(b) = self.broad.iter().find(|b| b.starts_with(&dir)) {
-                    return Err(cannot(
-                        &n.what,
-                        &n.path,
-                        format!(
-                            "it is or holds {}, too broad to grant: give the log files a \
-                             directory of their own, such as /var/log/anvil",
-                            b.display()
-                        ),
-                    ));
-                }
+                let dir = self.log_dir(&n.what, &n.path)?;
                 self.logs.push(dir);
             }
         }
@@ -511,12 +580,13 @@ impl Grants<'_> {
 /// or writes after startup (the config file and the map, list and ASN files, credential and
 /// CA files, the ACME store or `[tls] cert_dir` with where its links lead, the admin
 /// socket's directory as a socket directory only, the sites' access log directory as a log
-/// directory only, and the system files the C library and the TLS trust roots need), the Unix sockets that may be connected to (the name
-/// service's and a pathname `NOTIFY_SOCKET`; `confine` adds an upgrade's old admin
-/// socket), `[global.sandbox]` `extra_read` and `extra_read_write`, and
-/// every port a listener binds (0 included when a listener binds port 0). Paths are
-/// absolute and resolved; `/` is never a directory in it; a missing system path is left
-/// out, a missing configured one is an error.
+/// directory only, and the system files the C library and the TLS trust roots need), the
+/// Unix sockets that may be connected to (the name service's and a pathname
+/// `NOTIFY_SOCKET`; `confine` adds an upgrade's old admin socket), `[global.sandbox]`
+/// `extra_read` and `extra_read_write`, and every port a listener binds (0 included when a
+/// listener binds port 0). Paths are absolute and resolved; `/` is never a directory in
+/// it; a missing system path is left out, a missing configured one is an error. A log
+/// directory that is, holds or is inside another path of it is an error.
 pub fn build_envelope(loaded: &LoadedConfig) -> io::Result<SandboxEnvelope> {
     plan(loaded, &anvil_config::paths::broad_dirs()).map(|p| p.envelope)
 }
@@ -535,6 +605,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         write: Vec::new(),
         sockets: Vec::new(),
         logs: Vec::new(),
+        unresolved: Vec::new(),
         warnings: Vec::new(),
         notes: BTreeMap::new(),
         broad_links: Vec::new(),
@@ -553,13 +624,15 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         g.write.push(r);
     }
     for p in SYSTEM_READ.iter().chain(SYSTEM_READ_DIRS) {
-        if let Ok(r) = resolve(Path::new(p)) {
-            g.read.push(r);
+        match resolve(Path::new(p)) {
+            Ok(r) => g.read.push(r),
+            Err(_) => g.unresolved.push(PathBuf::from(p)),
         }
     }
     for p in SYSTEM_READ_WRITE {
-        if let Ok(r) = resolve(Path::new(p)) {
-            g.write.push(r);
+        match resolve(Path::new(p)) {
+            Ok(r) => g.write.push(r),
+            Err(_) => g.unresolved.push(PathBuf::from(p)),
         }
     }
     // The trust roots the environment points `rustls-native-certs` at.
@@ -568,33 +641,42 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
             continue;
         };
         for p in std::env::split_paths(&value).filter(|p| p.is_absolute()) {
-            if let Ok(r) = resolve(&p)
-                && !is_root(&r)
-            {
-                g.read.push(r);
+            match resolve(&p) {
+                Ok(r) if !is_root(&r) => g.read.push(r),
+                Ok(_) => {}
+                Err(_) => g.unresolved.push(p),
             }
         }
     }
-    let mut connect: Vec<PathBuf> = SYSTEM_CONNECT
-        .iter()
-        .filter_map(|p| resolve(Path::new(p)).ok())
-        .collect();
+    let mut connect = Vec::new();
+    for p in SYSTEM_CONNECT {
+        match resolve(Path::new(p)) {
+            Ok(r) => connect.push(r),
+            Err(_) => g.unresolved.push(PathBuf::from(p)),
+        }
+    }
     // systemd's readiness socket, when it is a path (`@name` is abstract: no file).
     if let Some(n) = std::env::var_os("NOTIFY_SOCKET").map(PathBuf::from)
         && n.is_absolute()
-        && let Ok(r) = resolve(&n)
     {
-        connect.push(r);
+        match resolve(&n) {
+            Ok(r) => connect.push(r),
+            Err(_) => g.unresolved.push(n),
+        }
     }
     let ports = ports.into_iter().map(|(_, _, port)| port).collect();
+    let envelope = SandboxEnvelope::new(g.read, g.write, ports)
+        .with_socket_dirs(g.sockets)
+        .with_log_dirs(g.logs)
+        .with_connect_sockets(connect);
+    // Here, so that no caller gets an envelope that was not checked.
+    separate_log_dirs(&envelope, &g.unresolved)?;
     Ok(Plan {
-        envelope: SandboxEnvelope::new(g.read, g.write, ports)
-            .with_socket_dirs(g.sockets)
-            .with_log_dirs(g.logs)
-            .with_connect_sockets(connect),
+        envelope,
         warnings: g.warnings,
         notes: g.notes,
         broad_links: g.broad_links,
+        unresolved: g.unresolved,
     })
 }
 
@@ -631,13 +713,22 @@ fn startup_plan(
     let mut plan = plan_with(loaded, &anvil_config::paths::broad_dirs(), preview)?;
     // An upgrade connects to the old anvil's admin socket after confinement (D7). One
     // that is not there gets no grant: connecting fails with its own error.
-    if let Some(old) = upgrade_socket.and_then(|p| resolve(p).ok()) {
-        let mut sockets = plan.envelope.connect_sockets.clone();
-        sockets.push(old);
-        plan.envelope = plan.envelope.with_connect_sockets(sockets);
+    if let Some(old) = upgrade_socket {
+        match resolve(old) {
+            Ok(old) => {
+                let mut sockets = plan.envelope.connect_sockets.clone();
+                sockets.push(old);
+                plan.envelope = plan.envelope.with_connect_sockets(sockets);
+            }
+            Err(_) => plan
+                .unresolved
+                .push(std::path::absolute(old).unwrap_or_else(|_| old.to_path_buf())),
+        }
+        // Again, with the socket: `plan_with` could not know it.
+        separate_log_dirs(&plan.envelope, &plan.unresolved)?;
     }
-    separate_log_dirs(&plan.envelope)?;
     plan.envelope = with_identities(plan.envelope)?;
+    log_dir_identities_apart(&plan.envelope, &file_id)?;
     if confines(loaded.config.global.sandbox.mode, support) {
         if let Some(why) = plan.broad_links.first() {
             return Err(io::Error::other(why.clone()));
@@ -1216,7 +1307,12 @@ impl Guard {
             // The directory itself, never one beneath it, and still the one the rule holds.
             Use::LogDir => match self.log_dirs.iter().find(|(d, _)| *d == resolved) {
                 Some((_, id)) if id.is_some() && *id == file_id(&resolved) => None,
-                Some((d, _)) => Some(replaced_dir(what, path, d)),
+                Some(_) => Some(format!(
+                    "sandbox: {what} {} was replaced by a new directory since startup, and \
+                     the sandbox holds the one it granted then: writing log files in the new \
+                     one takes a restart",
+                    path.display()
+                )),
                 None => Some(not_the_log_dir()),
             },
         }
@@ -2244,8 +2340,9 @@ mod tests {
                 } else {
                     extra.extra_read = vec![rival.clone()];
                 }
-                let p = plan_with(&loaded, &[], false).unwrap();
-                said(separate_log_dirs(&p.envelope).unwrap_err(), rival);
+                // In the shared path: `build_envelope` cannot skip it either.
+                said(plan_with(&loaded, &[], false).err().unwrap(), rival);
+                said(build_envelope(&loaded).unwrap_err(), rival);
                 // In every mode, enforced or not, and in the preview.
                 for support in [LANDLOCK_ONLY, NO_SANDBOX] {
                     said(
@@ -2267,11 +2364,32 @@ mod tests {
         }
         // A socket directory or a socket to connect to (`NOTIFY_SOCKET`) in it.
         let base = plan_with(&loaded, &[], false).unwrap().envelope;
-        assert!(separate_log_dirs(&base).is_ok());
+        assert!(separate_log_dirs(&base, &[]).is_ok());
         let e = base.clone().with_socket_dirs(vec![held.clone()]);
-        said(separate_log_dirs(&e).unwrap_err(), &held);
+        said(separate_log_dirs(&e, &[]).unwrap_err(), &held);
         let e = base.clone().with_connect_sockets(vec![logs.join("notify")]);
-        said(separate_log_dirs(&e).unwrap_err(), &logs.join("notify"));
+        said(
+            separate_log_dirs(&e, &[]).unwrap_err(),
+            &logs.join("notify"),
+        );
+        // A system or environment path that does not resolve (not there yet), as written:
+        // inside the log directory, or holding it.
+        let apart = dir.join("elsewhere/certs");
+        assert!(separate_log_dirs(&base, std::slice::from_ref(&apart)).is_ok());
+        for missing in [logs.join("not/there/yet"), logs.clone(), dir.clone()] {
+            said(
+                separate_log_dirs(&base, std::slice::from_ref(&missing)).unwrap_err(),
+                &missing,
+            );
+        }
+        // An upgrade's old admin socket that is not there (yet), in it.
+        let gone = logs.join("gone.sock");
+        said(
+            startup_plan(&loaded, NO_SANDBOX, Some(&gone), false)
+                .err()
+                .unwrap(),
+            &gone,
+        );
         // An upgrade's old admin socket in it.
         let old = logs.join("old.sock");
         std::fs::write(&old, "").unwrap();
@@ -2281,6 +2399,231 @@ mod tests {
                 .unwrap(),
             &old,
         );
+    }
+
+    /// Regression (fix round 1): a system path that does not resolve at startup dropped
+    /// without a trace, so a log directory holding the place it will appear in passed.
+    #[test]
+    fn unresolved_system_paths_are_kept_for_the_log_directory_check() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, _logs) = logs_loaded(&dir);
+        let plan = plan_with(&loaded, &[], false).unwrap();
+        let mut missing = 0;
+        for p in SYSTEM_READ
+            .iter()
+            .chain(SYSTEM_READ_DIRS)
+            .chain(SYSTEM_READ_WRITE)
+            .chain(SYSTEM_CONNECT)
+            .map(Path::new)
+        {
+            if resolve(p).is_err() {
+                missing += 1;
+                assert!(plan.unresolved.iter().any(|u| u == p), "{}", p.display());
+            }
+        }
+        // No host has every one of them (`/etc/pki` and `/etc/ca-certificates`, `/run/nscd`).
+        assert!(missing > 0);
+        // The environment's (`SSL_CERT_DIR`, `NOTIFY_SOCKET`) may add to them.
+        assert!(plan.unresolved.len() >= missing, "{:?}", plan.unresolved);
+    }
+
+    /// Regression (fix round 1): `/var/log` itself or a directory in `/usr` granted as the
+    /// log directory: not broad, and for an anvil run as root owned by the running user,
+    /// so the write grant would cover other programs' logs or the binaries. The config is
+    /// changed after it loaded, to stand for a load that did not see it.
+    #[test]
+    fn log_dir_in_a_shared_system_directory_is_refused() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, _logs) = logs_loaded(&dir);
+        for (shared, what) in [
+            ("/var/log", "it is the shared system directory "),
+            ("/usr/bin", "it is inside the system directory "),
+        ] {
+            let mut loaded = loaded.clone();
+            let site = loaded.config.sites.get_mut("a").unwrap();
+            site.access_log.as_mut().unwrap().file = Some(Path::new(shared).join("a.log"));
+            let said = |why: io::Error| {
+                let why = why.to_string();
+                assert!(
+                    why.starts_with("sandbox: [sites] access_log directory "),
+                    "{why}"
+                );
+                assert!(why.contains(what), "{why}");
+                assert!(
+                    why.ends_with(
+                        "give the log files a directory of their own, such as /var/log/anvil"
+                    ),
+                    "{why}"
+                );
+            };
+            said(plan_with(&loaded, &[], false).err().unwrap());
+            said(build_envelope(&loaded).unwrap_err());
+            for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+                said(startup_plan(&loaded, support, None, false).err().unwrap());
+            }
+            let mut off = loaded.clone();
+            off.config.global.sandbox.mode = ConfigMode::Off;
+            said(
+                startup_plan(&off, LANDLOCK_ONLY, None, false)
+                    .err()
+                    .unwrap(),
+            );
+        }
+        // The path as written counts even when it leads elsewhere: a link named like a
+        // shared directory cannot be made here, so the need is judged directly.
+        let g = Grants {
+            broad: &[],
+            read: Vec::new(),
+            write: Vec::new(),
+            sockets: Vec::new(),
+            logs: Vec::new(),
+            unresolved: Vec::new(),
+            warnings: Vec::new(),
+            notes: BTreeMap::new(),
+            broad_links: Vec::new(),
+            preview: false,
+        };
+        assert!(g.log_dir("x", Path::new("/var/log")).is_err());
+        assert_eq!(g.log_dir("x", &dir.join("logs")).unwrap(), dir.join("logs"));
+    }
+
+    /// Regression (fix round 1): a log directory that is another envelope path under a
+    /// second name (a bind mount, a second spelling on a volume that folds case), or that
+    /// holds one or sits inside one that way, passing the comparison of path text.
+    /// Identities are made up: the comparison is what is tested.
+    #[test]
+    fn log_dir_sharing_an_identity_with_an_envelope_path_is_refused() {
+        let p = |s: &str| PathBuf::from(s);
+        let envelope = |ids: &[(&str, FileId)]| {
+            SandboxEnvelope::new(
+                vec![p("/data/www"), p("/etc/hosts")],
+                vec![p("/state")],
+                vec![],
+            )
+            .with_socket_dirs(vec![p("/run/anvil")])
+            .with_connect_sockets(vec![p("/run/notify/sock")])
+            .with_log_dirs(vec![p("/mnt/logs/anvil")])
+            .with_identities(ids.iter().map(|(k, v)| (p(k), *v)).collect())
+        };
+        // What a `stat` of each ancestor would say.
+        let stat = |ids: &'static [(&'static str, FileId)]| {
+            move |path: &Path| {
+                ids.iter()
+                    .find(|(k, _)| Path::new(k) == path)
+                    .map(|(_, v)| *v)
+            }
+        };
+        const LOG: FileId = (1, 100);
+        let base = [
+            ("/mnt/logs/anvil", LOG),
+            ("/data/www", (1, 200)),
+            ("/etc/hosts", (1, 201)),
+            ("/state", (1, 202)),
+            ("/run/anvil", (2, 100)),
+            ("/run/notify/sock", (2, 300)),
+        ];
+        // Ordinary: every identity distinct, the parents (`/`, `/mnt`, `/data`) shared by
+        // nothing in the envelope. The same inode number on another device is no match.
+        const PLAIN: &[(&str, FileId)] = &[
+            ("/", (1, 2)),
+            ("/mnt", (1, 3)),
+            ("/mnt/logs", (1, 4)),
+            ("/data", (1, 5)),
+            ("/etc", (1, 6)),
+            ("/run", (2, 2)),
+            ("/run/notify", (2, 3)),
+        ];
+        assert!(log_dir_identities_apart(&envelope(&base), &stat(PLAIN)).is_ok());
+        let refused = |e: &SandboxEnvelope, ids, rival: &str| {
+            let why = log_dir_identities_apart(e, &stat(ids))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                why,
+                format!(
+                    "sandbox: [sites] access_log directory /mnt/logs/anvil is, holds or is \
+                     inside {rival} under another name (the same device and inode), which \
+                     anvil reads or writes: give the log files a directory of their own, \
+                     such as /var/log/anvil"
+                )
+            );
+        };
+        // The same object as another path, in each category.
+        for rival in ["/data/www", "/state", "/run/anvil", "/run/notify/sock"] {
+            let mut ids = base;
+            ids.iter_mut().find(|(k, _)| *k == rival).unwrap().1 = LOG;
+            refused(&envelope(&ids), PLAIN, rival);
+        }
+        // An ancestor of another path is the log directory: it holds that path.
+        const HOLDS: &[(&str, FileId)] = &[("/", (1, 2)), ("/data", LOG), ("/mnt", (1, 3))];
+        refused(&envelope(&base), HOLDS, "/data/www");
+        // An ancestor of the log directory is another path: it is inside that path.
+        const INSIDE: &[(&str, FileId)] =
+            &[("/", (1, 2)), ("/mnt", (1, 3)), ("/mnt/logs", (1, 202))];
+        refused(&envelope(&base), INSIDE, "/state");
+        // Without a recorded identity nothing is compared.
+        let unknown: Vec<_> = base
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "/mnt/logs/anvil")
+            .collect();
+        assert!(log_dir_identities_apart(&envelope(&unknown), &stat(HOLDS)).is_ok());
+        let mut ids = base;
+        ids[1].1 = LOG;
+        let partial: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "/data/www")
+            .collect();
+        assert!(log_dir_identities_apart(&envelope(&partial), &stat(PLAIN)).is_ok());
+        // A real start: distinct directories on this host pass.
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, _logs) = logs_loaded(&dir);
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            assert!(startup_plan(&loaded, support, None, false).is_ok());
+        }
+    }
+
+    /// The same on a real start, where this host has a second name for a directory: on
+    /// macOS the data volume is also reached through `/System/Volumes/Data` (a firmlink,
+    /// which resolving a path does not undo). The text of the paths is apart, so only the
+    /// identities can refuse.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn log_dir_under_a_second_name_is_refused_at_startup() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let held = logs.join("held");
+        std::fs::create_dir(&held).unwrap();
+        let alias = |p: &Path| {
+            let mut s = std::ffi::OsString::from("/System/Volumes/Data");
+            s.push(p);
+            PathBuf::from(s)
+        };
+        if std::fs::canonicalize(alias(&dir)).ok() != Some(alias(&dir)) {
+            eprintln!("skipped: no second name for {} here", dir.display());
+            return;
+        }
+        // The log directory itself, a directory in it, and the directory it is in.
+        for rival in [alias(&logs), alias(&held), alias(&dir)] {
+            let mut loaded = loaded.clone();
+            loaded.config.global.sandbox.extra_read = vec![rival.clone()];
+            // Apart as text.
+            assert!(plan_with(&loaded, &[], false).is_ok());
+            for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+                let why = startup_plan(&loaded, support, None, false)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    why.contains(&format!(
+                        "is, holds or is inside {} under another name",
+                        rival.display()
+                    )),
+                    "{why}"
+                );
+            }
+        }
     }
 
     /// Regression: `validate -v` silent about the log directory or its rights, or its
@@ -2326,6 +2669,7 @@ mod tests {
             warnings: Vec::new(),
             notes: BTreeMap::new(),
             broad_links: Vec::new(),
+            unresolved: Vec::new(),
         };
         assert_eq!(
             envelope_lines(&plan, true),
@@ -2435,13 +2779,14 @@ mod tests {
                 refused[0].starts_with("sandbox: [sites] access_log directory "),
                 "{refused:?}"
             );
-            assert!(
-                refused[0].contains("was replaced by a new one"),
-                "{refused:?}"
-            );
-            assert!(
-                refused[0].contains(&logs.display().to_string()),
-                "{refused:?}"
+            assert_eq!(
+                refused[0],
+                format!(
+                    "sandbox: [sites] access_log directory {} was replaced by a new directory \
+                     since startup, and the sandbox holds the one it granted then: writing \
+                     log files in the new one takes a restart",
+                    logs.display()
+                )
             );
             // Put back for the next round.
             std::fs::remove_dir(&logs).unwrap();
