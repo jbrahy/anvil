@@ -190,10 +190,13 @@ impl StickSpec {
     }
 
     /// True when a reload may keep this table's entries for `other`: the key, store,
-    /// `ipv6_prefix` and size match. `expire` is not part of identity (a kept table
-    /// takes the new one). The table name is compared by the caller.
+    /// `ipv6_prefix`, size and `shared` match. `expire` is not part of identity (a kept
+    /// table takes the new one). A shared table numbers its buckets from the wall clock
+    /// and an unshared one from the process clock, so entries kept across a flip would
+    /// freeze: a flipped table starts empty. The table name is compared by the caller.
     pub fn same_identity(&self, other: &StickSpec) -> bool {
         self.key == other.key
+            && self.shared == other.shared
             && self.ipv6_prefix == other.ipv6_prefix
             && self.table.size == other.table.size
             && same_counters(&self.table.counters, &other.table.counters)

@@ -2112,6 +2112,25 @@ fn peers_valid_config_compiles_and_marks_the_table_shared() {
     assert!(!p.stick_tables()["per_ip"].shared);
 }
 
+/// Regression caught: a table flipped between shared and unshared on reload keeps its
+/// entries. Its buckets are numbered from another clock on each side of the flip, so kept
+/// counts would freeze; the flip is a changed identity in both directions.
+#[test]
+fn flipping_shared_changes_the_table_identity() {
+    let case = PeersCase::new();
+    let shared = compile(&case.src(PEERS_HEAD, PEERS_NODE, SHARED_TABLE), FILES).unwrap();
+    let unshared = SHARED_TABLE.replace("shared = true", "");
+    let unshared = compile(&case.src(PEERS_HEAD, PEERS_NODE, &unshared), FILES).unwrap();
+    let (s, u) = (
+        &shared.stick_tables()["per_ip"],
+        &unshared.stick_tables()["per_ip"],
+    );
+    assert!(s.same_identity(s));
+    assert!(u.same_identity(u));
+    assert!(!s.same_identity(u), "shared to unshared kept the table");
+    assert!(!u.same_identity(s), "unshared to shared kept the table");
+}
+
 /// Regression caught: `shared = true` with no `[peers]` compiles and silently shares nothing.
 #[test]
 fn peers_shared_table_needs_a_peers_section() {
