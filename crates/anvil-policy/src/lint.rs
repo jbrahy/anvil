@@ -49,6 +49,7 @@ pub fn path_var_warnings(cfg: &Config) -> Vec<String> {
                     | Action::Respond { .. }
                     | Action::Handler(_)
                     | Action::X402(_)
+                    | Action::ForwardAuth(_)
             )
         });
         if !gates {

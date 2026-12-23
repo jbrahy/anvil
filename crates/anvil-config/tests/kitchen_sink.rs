@@ -719,6 +719,29 @@ impl Walk {
                 "action.x402"
             }
             Action::Handler(_) => "action.handler",
+            Action::ForwardAuth(ForwardAuthAction {
+                upstream: _,
+                uri: _,
+                copy_request,
+                copy_response,
+                on_deny,
+                timeout,
+            }) => {
+                self.see("action.forward_auth.copy_request", !copy_request.is_empty());
+                self.see(
+                    "action.forward_auth.copy_response",
+                    !copy_response.is_empty(),
+                );
+                self.see("action.forward_auth.timeout", timeout.is_some());
+                self.see(
+                    match on_deny {
+                        OnDeny::Respond => "action.forward_auth.on_deny=respond",
+                        OnDeny::Redirect(_) => "action.forward_auth.on_deny=redirect",
+                    },
+                    true,
+                );
+                "action.forward_auth"
+            }
         };
         self.see(label, true);
     }

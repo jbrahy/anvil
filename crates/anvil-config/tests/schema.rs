@@ -1,5 +1,8 @@
 use anvil_config::diag::Diagnostic;
-use anvil_config::schema::{Action, IpMatch, ResponseAction, SiteTarget};
+use anvil_config::duration::Duration;
+use anvil_config::schema::{
+    Action, ForwardAuthAction, IpMatch, OnDeny, ResponseAction, SiteTarget,
+};
 use std::path::Path;
 
 #[test]
@@ -324,4 +327,131 @@ fn backup_must_be_a_boolean() {
         toml::from_str::<Upstream>(r#"servers = [{ addr = "192.0.2.2:80", backup = "yes" }]"#)
             .is_err()
     );
+}
+
+/// The one `forward_auth` action of a rule whose `then` holds `action`.
+fn forward_auth(action: &str) -> ForwardAuthAction {
+    let src = format!(
+        "[[listeners]]\nname = \"a\"\nbind = []\n[[listeners.rules]]\nthen = [{{ forward_auth = {action} }}]\n"
+    );
+    let cfg = anvil_config::parse_str(&src, Path::new("t.toml")).unwrap();
+    match &cfg.listeners[0].rules[0].then[..] {
+        [Action::ForwardAuth(a)] => a.clone(),
+        other => panic!("not one forward_auth action: {other:?}"),
+    }
+}
+
+#[test]
+fn forward_auth_parses_the_spec_example() {
+    let a = forward_auth(
+        r#"{ upstream = "auth", uri = "/verify", copy_request = ["Cookie", "Authorization", "X-Forwarded-For"], copy_response = ["X-User", "X-Email"], on_deny = "respond" }"#,
+    );
+    assert_eq!(a.upstream, "auth");
+    assert_eq!(a.uri, "/verify");
+    assert_eq!(
+        a.copy_request,
+        ["Cookie", "Authorization", "X-Forwarded-For"]
+    );
+    assert_eq!(a.copy_response, ["X-User", "X-Email"]);
+    assert_eq!(a.on_deny, OnDeny::Respond);
+    assert_eq!(a.timeout, None);
+}
+
+#[test]
+fn forward_auth_defaults() {
+    let a = forward_auth(r#"{ upstream = "auth", uri = "/verify" }"#);
+    assert_eq!(
+        a,
+        ForwardAuthAction {
+            upstream: "auth".into(),
+            uri: "/verify".into(),
+            copy_request: vec![],
+            copy_response: vec![],
+            on_deny: OnDeny::Respond,
+            timeout: None,
+        }
+    );
+}
+
+#[test]
+fn forward_auth_redirect_form() {
+    let a = forward_auth(
+        r#"{ upstream = "auth", uri = "/verify", on_deny = { redirect = "https://login.example.test/" }, timeout = "500ms" }"#,
+    );
+    assert_eq!(
+        a.on_deny,
+        OnDeny::Redirect("https://login.example.test/".into())
+    );
+    assert_eq!(
+        a.timeout,
+        Some(Duration(std::time::Duration::from_millis(500)))
+    );
+}
+
+#[test]
+fn forward_auth_refuses_unknown_keys() {
+    // Each case with the text its load error must carry, so a case cannot pass for another
+    // reason (a TOML syntax slip, say).
+    for (action, needle) in [
+        (
+            r#"{ upstream = "auth", uri = "/verify", retries = 1 }"#,
+            "retries",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = "allow" }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = { redirect = "/x", status = 301 } }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = { status = 301 } }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = { redirect = "/x", redirect2 = "/y" } }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = { redirect = 302 } }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = {} }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = 1 }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = ["respond"] }"#,
+            "on_deny",
+        ),
+        (r#"{ uri = "/verify" }"#, "upstream"),
+        (r#"{ upstream = "auth" }"#, "uri"),
+        (
+            r#"{ upstream = "auth", uri = "/verify", timeout = "0s" }"#,
+            "must not be zero",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", copy_request = "Cookie" }"#,
+            "expected a sequence",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", copy_response = "X-User" }"#,
+            "expected a sequence",
+        ),
+    ] {
+        let src = format!(
+            "[[listeners]]\nname = \"a\"\nbind = []\n[[listeners.rules]]\nthen = [{{ forward_auth = {action} }}]\n"
+        );
+        let d = anvil_config::parse_str(&src, Path::new("t.toml"))
+            .expect_err(&format!("should reject: {action}"));
+        assert!(
+            d.message.contains(needle),
+            "{action}: {d:?} lacks {needle:?}"
+        );
+    }
 }

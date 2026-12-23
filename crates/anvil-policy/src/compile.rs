@@ -1191,6 +1191,13 @@ impl Compiler<'_> {
                 self.used_handlers.insert(name.clone());
                 CompiledAction::Handler(name.clone())
             }
+            Action::ForwardAuth(_) => {
+                self.err(
+                    ctx,
+                    "forward_auth is not available in this build".to_string(),
+                );
+                return None;
+            }
         })
     }
 
