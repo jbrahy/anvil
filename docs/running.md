@@ -3111,7 +3111,8 @@ peer's `disconnects` goes up by one. What to expect:
 - What the old process counts while it drains reaches the other nodes at once, but **not the new process
   of its own node**, which received the node's counts when its link connected. The upgraded node reads low
   by what the old process served on the connections it still held, until those windows age out; the other
-  nodes read the full sum.
+  nodes read the full sum. A node that is then restarted has its counts back only from what its peers hold, and
+  can be short by the same amount for the same time.
 - **The old process does not see what the new one counts either.** The two are not linked to each other,
   no other node passes counts on, and a process ignores counts for a later process of its own node (if a
   peer sends its whole tables to the old process meanwhile, they show in its `updates_ignored`). On the

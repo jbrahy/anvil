@@ -619,7 +619,9 @@ impl Table {
     /// most `max` updates and looks at no more than `max` entries (at least
     /// one) per call, locking one shard at a time; an entry larger than `max`
     /// is continued on the next call. Entries made or removed during the walk
-    /// may be missed or sent twice; both are harmless.
+    /// may be missed or sent twice; both are harmless. So is an entry whose
+    /// origins are folded together between two calls: one window can be skipped
+    /// or repeated in that pass.
     pub fn snapshot(
         &self,
         for_node: NodeId,
