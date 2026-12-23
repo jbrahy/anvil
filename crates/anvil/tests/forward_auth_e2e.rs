@@ -276,6 +276,42 @@ async fn conflict_is_503_and_logged() {
     assert_gate_line(&lines[0], "conflict", None);
 }
 
+/// [S] Regression caught: the gate guards only the proxy path, so a site rule's `respond`
+/// behind a listener gate hands its body to a client no auth service allowed. The body is
+/// the protected content here: the answer is the gate's 503 with no body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_respond_behind_the_gate_is_503_with_no_body() {
+    let t = setup(
+        |_| answer(200, &[("X-User", "ada")], b""),
+        "",
+        "[[sites.app.rules]]\nthen = [{ respond = { status = 200, body = \"secret\" } }]\n",
+    )
+    .await;
+
+    for method in ["GET", "HEAD"] {
+        let r = t
+            .anvil
+            .roundtrip(&format!(
+                "{method} /account HTTP/1.1\r\nHost: a.test\r\n\r\n"
+            ))
+            .await;
+        assert_eq!(r.status, 503, "{method}: {r:?}");
+        assert!(r.body.is_empty(), "{method}: {r:?}");
+        // Not even the length of the page is stated.
+        assert_eq!(r.header("content-length").as_deref(), Some("0"), "{r:?}");
+    }
+
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    t.auth.settle().await;
+    assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
+    let lines = t.anvil.log.lines(2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        assert_gate_line(line, "error", Some("auth"));
+    }
+}
+
 /// A gate rule reached through a `rate` matcher: the gate's 503 is logged as an auth
 /// answer, never as `limited`, and requests under the rate are not gated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

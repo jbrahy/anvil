@@ -153,7 +153,7 @@ pub(crate) enum CompiledAction {
     },
     X402(Payment),
     Handler(String),
-    ForwardAuth(std::sync::Arc<crate::forward_auth::ForwardAuth>),
+    ForwardAuth(Arc<ForwardAuth>),
 }
 
 #[derive(Debug)]

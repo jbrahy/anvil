@@ -830,6 +830,22 @@ fn deny_and_tarpit_drop_the_mark() {
             both(&[], &[&gate, "then = [{ deny = 403 }]"]),
             Some(deny.clone()),
         ),
+        // A `deny` below 400 is still a refusal: the mark is dropped and the 204 stands,
+        // with no body, as a payment mark is dropped.
+        (
+            "a later listener rule denies with 204",
+            both(&[&gate, "then = [{ deny = 204 }]"], &[]),
+            Some(Outcome::Deny {
+                status: StatusCode::NO_CONTENT,
+            }),
+        ),
+        (
+            "the same rule denies with 204",
+            both(&[&format!("then = [{GATE}, {{ deny = 204 }}]")], &[]),
+            Some(Outcome::Deny {
+                status: StatusCode::NO_CONTENT,
+            }),
+        ),
         (
             "a later listener rule tarpits",
             both(&[&gate, "then = [{ tarpit = {} }]"], &[]),
