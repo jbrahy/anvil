@@ -796,12 +796,15 @@ fn main() -> ExitCode {
             for line in trace {
                 say!("{line}");
             }
-            // There are no counters here, so a `rate` matcher is judged on an empty table.
+            // No traffic is counted here: a `rate` matcher sees only this request itself.
             // Where a gate exists, a rule that would send a busy client around it must
             // not pass unseen.
             if !policy.forward_auths().is_empty() {
                 for rule in rate_rules {
-                    say!("note: {rule} has a rate matcher; explain assumes it does not match");
+                    say!(
+                        "note: {rule} has a rate matcher; explain evaluates it with no traffic \
+                         counted, so a busy client may be handled differently"
+                    );
                 }
             }
             for op in &decision.request_ops {
@@ -832,7 +835,8 @@ fn main() -> ExitCode {
             }
             // Printed only when the gate applies: no `auth:` line means nothing asks an auth
             // service before this exact request is answered, with every `rate` matcher
-            // assumed not to match (the notes above name the rules that have one).
+            // evaluated with no traffic counted (the notes above name the rules that have
+            // one; a busy client may be handled differently there).
             match &decision.auth {
                 Some(AuthPlan::Gate(fa)) => say!(
                     "auth: forward_auth upstream={} uri={} timeout={} on_deny={}",

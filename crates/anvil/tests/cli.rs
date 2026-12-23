@@ -2031,9 +2031,9 @@ fn validate_v_escapes_control_characters_in_names() {
     assert!(out.contains("\ntable n\\nforward_auth listener "), "{out}");
 }
 
-/// Regression caught: `explain` runs with no counters, so a `rate` matcher never matches
-/// there; a rule with one that would send a busy client around the gate goes unnoticed and
-/// the path shows as gated. `explain` says which rules it assumed away.
+/// Regression caught: `explain` runs with no traffic counted, so a `rate` matcher sees
+/// only the request itself; a rule with one that would send a busy client around the gate
+/// goes unnoticed and the path shows as gated. `explain` names the rules it judged so.
 #[test]
 fn explain_notes_a_rate_matcher_it_assumed_away() {
     const TABLE: &str = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
@@ -2049,7 +2049,8 @@ fn explain_notes_a_rate_matcher_it_assumed_away() {
         "listener web rule 1: no match\n\
          listener web rule 2: matched\n\
          decision: proxy site=app upstream=app\n\
-         note: listener web rule 1 has a rate matcher; explain assumes it does not match\n\
+         note: listener web rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
          auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
          client_ip: 203.0.113.9\n"
     );
@@ -2062,6 +2063,26 @@ fn explain_notes_a_rate_matcher_it_assumed_away() {
          decision: proxy site=app upstream=app\n\
          client_ip: 203.0.113.9\n"
     );
+
+    // The request's own pending `track` counts, so a rate matcher can match here too:
+    // rule 2 matches, the path is not gated, and the note is still true.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ track = \"per_ip\" }}]\n\
+         [[listeners.rules]]\nmatch = {{ rate = {{ table = \"per_ip\", \
+         counter = \"http_req_rate\", above = 0 }} }}\nthen = [{{ site = \"app\" }}]\n\
+         [[listeners.rules]]\nthen = [{FA_GATE}]\n{TABLE}"
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        out,
+        "listener web rule 1: matched\n\
+         listener web rule 2: matched\n\
+         decision: proxy site=app upstream=app\n\
+         note: listener web rule 2 has a rate matcher; explain evaluates it with no traffic \
+         counted, so a busy client may be handled differently\n\
+         client_ip: 203.0.113.9\n"
+    );
+    assert!(auth_lines(&out).is_empty(), "{out}");
 
     // At any depth, in listener and site rules, once per rule the walk reached, in walk
     // order. A rule the walk never reached (site rule 3, behind a rule that answers) and a
@@ -2083,8 +2104,10 @@ fn explain_notes_a_rate_matcher_it_assumed_away() {
          site app rule 1: no match\n\
          site app rule 2: matched\n\
          decision: respond 200\n\
-         note: listener web rule 1 has a rate matcher; explain assumes it does not match\n\
-         note: site app rule 1 has a rate matcher; explain assumes it does not match\n\
+         note: listener web rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
+         note: site app rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
          request: set x-a: 1\n\
          auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
          client_ip: 203.0.113.9\n"
