@@ -604,8 +604,24 @@ fn timeout_text(d: std::time::Duration) -> String {
     }
 }
 
-/// `validate -v`: one line per `forward_auth` action. The header lists are counted, never
-/// named: which headers carry a credential is nobody's business in a terminal or a CI log.
+/// `s` with every control character written as an escape (`\n`, `\u{1b}`) and nothing else
+/// changed. A name in a config is a TOML key or string with no character rule, and a
+/// request value comes from the command line: printed raw, a newline in one starts a line
+/// of its own (an `auth:` line on a path nothing gates) and an ESC drives the terminal.
+fn printable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `validate -v`: one line per `forward_auth` action. The header lists are counted, not
+/// named: the line states how much is copied, and the names are in the config.
 fn print_forward_auths(policy: &Policy) {
     for (rule, fa) in policy.forward_auths() {
         let on_deny = match &fa.on_deny {
@@ -640,7 +656,8 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             if verbose {
                 for (name, spec) in policy.stick_tables() {
                     println!(
-                        "table {name}: up to {} entries, about {} bytes",
+                        "table {}: up to {} entries, about {} bytes",
+                        printable(name),
                         spec.table.size,
                         spec.estimated_bytes()
                     );
@@ -767,16 +784,32 @@ fn main() -> ExitCode {
                 headers: &map,
                 peer_ip,
             };
-            let (decision, trace) = policy.explain(&listener, &facts, &anvil_policy::NoCounters);
+            let (decision, trace, rate_rules) =
+                policy.explain_with_rate_rules(&listener, &facts, &anvil_policy::NoCounters);
+            // Every line of the answer goes through here: one line each, whatever a config
+            // name or a request value holds.
+            macro_rules! say {
+                ($($arg:tt)*) => {
+                    println!("{}", printable(&format!($($arg)*)))
+                };
+            }
             for line in trace {
-                println!("{line}");
+                say!("{line}");
+            }
+            // There are no counters here, so a `rate` matcher is judged on an empty table.
+            // Where a gate exists, a rule that would send a busy client around it must
+            // not pass unseen.
+            if !policy.forward_auths().is_empty() {
+                for rule in rate_rules {
+                    say!("note: {rule} has a rate matcher; explain assumes it does not match");
+                }
             }
             for op in &decision.request_ops {
                 match op {
                     HeaderOp::Set(name, value) => {
-                        println!("request: set {name}: {}", value.as_str())
+                        say!("request: set {name}: {}", value.as_str())
                     }
-                    HeaderOp::Del(name) => println!("request: del {name}"),
+                    HeaderOp::Del(name) => say!("request: del {name}"),
                 }
             }
             for op in &decision.response_ops {
@@ -787,20 +820,21 @@ fn main() -> ExitCode {
                         always,
                     } => {
                         let always = if *always { " (always)" } else { "" };
-                        println!("response: set {name}: {}{always}", value.as_str());
+                        say!("response: set {name}: {}{always}", value.as_str());
                     }
-                    ResponseOp::Del(name) => println!("response: del {name}"),
+                    ResponseOp::Del(name) => say!("response: del {name}"),
                     ResponseOp::Replace {
                         name,
                         regex,
                         replace,
-                    } => println!("response: replace {name} {regex} -> {replace}"),
+                    } => say!("response: replace {name} {regex} -> {replace}"),
                 }
             }
-            // Printed only when the gate applies to this request: no `auth:` line means
-            // nothing asks an auth service before this request is answered.
+            // Printed only when the gate applies: no `auth:` line means nothing asks an auth
+            // service before this exact request is answered, with every `rate` matcher
+            // assumed not to match (the notes above name the rules that have one).
             match &decision.auth {
-                Some(AuthPlan::Gate(fa)) => println!(
+                Some(AuthPlan::Gate(fa)) => say!(
                     "auth: forward_auth upstream={} uri={} timeout={} on_deny={}",
                     fa.upstream,
                     fa.uri,
@@ -810,17 +844,17 @@ fn main() -> ExitCode {
                         AuthDeny::Redirect(_) => "redirect",
                     }
                 ),
-                Some(AuthPlan::Conflict) => println!(
+                Some(AuthPlan::Conflict) => say!(
                     "auth: conflict (two different forward_auth actions matched): refused with 503"
                 ),
                 None => {}
             }
             if let Some(pay) = &decision.payment {
-                println!("payment: x402 {} USD", pay.price);
+                say!("payment: x402 {} USD", pay.price);
             }
-            println!("client_ip: {}", decision.client_ip);
+            say!("client_ip: {}", decision.client_ip);
             if let Some(cert) = policy.certificate_for(&listener, &host) {
-                println!("certificate: {cert}");
+                say!("certificate: {cert}");
             }
             ExitCode::SUCCESS
         }

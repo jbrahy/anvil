@@ -578,6 +578,12 @@ impl Matcher {
         reads_path(&self.0)
     }
 
+    /// True when a `rate` matcher appears anywhere in the matcher, so its result depends on
+    /// the stick tables' counters.
+    pub(crate) fn has_rate(&self) -> bool {
+        has_rate(&self.0)
+    }
+
     /// True when the matcher accepts every request (an empty `Match`).
     pub fn is_match_all(&self) -> bool {
         match_all(&self.0)
@@ -610,6 +616,29 @@ fn reads_state(i: &Inner) -> bool {
         | Inner::Header(..)
         | Inner::Bot(_)
         | Inner::Query(..) => false,
+    }
+}
+
+fn has_rate(i: &Inner) -> bool {
+    match i {
+        Inner::Rate(..) => true,
+        Inner::And(v) | Inner::Or(v) => v.iter().any(has_rate),
+        Inner::Not(c) => has_rate(c),
+        Inner::HostExact(_)
+        | Inner::HostList(_)
+        | Inner::HostSuffix(_)
+        | Inner::HostMap(_)
+        | Inner::PathExact(_)
+        | Inner::PathPrefix(_)
+        | Inner::PathRegex(_)
+        | Inner::Method(_)
+        | Inner::Header(..)
+        | Inner::Query(..)
+        | Inner::SrcList(_)
+        | Inner::SrcCidrs(_)
+        | Inner::Var(..)
+        | Inner::Bot(_)
+        | Inner::Asn(..) => false,
     }
 }
 

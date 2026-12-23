@@ -1435,3 +1435,116 @@ fn forward_auths_lists_every_action_with_its_rule_label() {
     };
     assert!(Arc::ptr_eq(&marked, &p.forward_auths()[0].1));
 }
+
+/// M2 of the Task 5 review: several listeners, a site no listener uses, and one gate held
+/// by a listener rule and by a site rule. Listeners come first, by name, then sites by
+/// name, whatever order the config declares them in.
+#[test]
+fn forward_auths_orders_listeners_then_sites_by_name() {
+    let listener = |name: &str, port: u16, rules: &str| {
+        format!(
+            "[[listeners]]\nname = \"{name}\"\nbind = [\"0.0.0.0:{port}\"]\n\
+             default_site = \"a\"\n{rules}\n"
+        )
+    };
+    let src = format!(
+        "{BASE}\n[sites.unused]\nupstream = \"app\"\n\
+         [[sites.unused.rules]]\nthen = [{OTHER}]\n\
+         [[sites.a.rules]]\nmatch = {{ path = \"/a\" }}\nthen = [{GATE}]\n{}{}{}",
+        listener(
+            "zeta",
+            8443,
+            &format!("[[listeners.rules]]\nthen = [{GATE}]")
+        ),
+        listener("alpha", 8080, ""),
+        listener(
+            "mid",
+            8081,
+            &format!(
+                "[[listeners.rules]]\nmatch = {{ path = \"/x\" }}\nthen = [{{ deny = 403 }}]\n\
+                 [[listeners.rules]]\nmatch = {{ path = \"/y\" }}\nthen = [{OTHER}]"
+            )
+        ),
+    );
+    let p = compile(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let all = p.forward_auths();
+    let got: Vec<(&str, String)> = all
+        .iter()
+        .map(|(label, fa)| (label.as_str(), fa.uri.to_string()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("listener \"mid\" rule 2", "/other".to_owned()),
+            ("listener \"zeta\" rule 1", "/verify".to_owned()),
+            ("site \"a\" rule 1", "/verify".to_owned()),
+            ("site \"unused\" rule 1", "/other".to_owned()),
+        ]
+    );
+    // The gate a listener rule and a site rule both hold is listed for each, and the two
+    // are equal, so a request that meets both is gated once, not refused.
+    assert_eq!(all[1].1, all[2].1);
+}
+
+/// `explain_with_rate_rules` names the rules the walk reached whose match holds a `rate`
+/// matcher at any depth, as the trace labels them, once each and in walk order.
+#[test]
+fn explain_names_the_rate_rules_the_walk_reached() {
+    const RATE: &str = "rate = { table = \"per_ip\", counter = \"http_req_rate\", above = 1 }";
+    let table = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+                 size = 1000\nexpire = \"2m\"\n";
+    let src = format!(
+        "{}\n{table}",
+        both(
+            &[
+                &format!(
+                    "match = {{ not = {{ {RATE} }} }}\nthen = [{{ set_var = {{ name = \"v\", value = \"1\" }} }}]"
+                ),
+                "match = { path = \"/nope\" }\nthen = [{ deny = 403 }]",
+                &format!(
+                    "match = {{ any = [{{ path = \"/stop\" }}, {{ {RATE} }}] }}\nthen = [{{ deny = 429 }}]"
+                ),
+                &format!("match = {{ {RATE} }}\nthen = [{{ deny = 429 }}]"),
+            ],
+            &[&format!(
+                "match = {{ all = [{{ {RATE} }}] }}\nthen = [{{ deny = 429 }}]"
+            )],
+        )
+    );
+    let p = compile(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let host = Host::parse("a.example.test").unwrap();
+    let headers = HeaderMap::new();
+    let rules = |path: &str| {
+        let path = NormalizedPath::parse(path).unwrap();
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "192.0.2.1".parse().unwrap(),
+        };
+        let (d, trace, rates) = p.explain_with_rate_rules("https", &facts, &NoCounters);
+        // The plain form is the same walk.
+        let (d2, trace2) = p.explain("https", &facts, &NoCounters);
+        assert_eq!((&d.outcome, &trace), (&d2.outcome, &trace2));
+        // Evaluation alone collects nothing and decides the same.
+        assert_eq!(p.evaluate("https", &facts, &NoCounters).outcome, d.outcome);
+        rates
+    };
+    // Every rule is reached: the four with a rate matcher, in walk order.
+    assert_eq!(
+        rules("/account"),
+        [
+            "listener https rule 1",
+            "listener https rule 3",
+            "listener https rule 4",
+            "site a rule 1"
+        ]
+    );
+    // Rule 3 answers `/stop`: the rules after it are not reached, and it is still named.
+    assert_eq!(
+        rules("/stop"),
+        ["listener https rule 1", "listener https rule 3"]
+    );
+}

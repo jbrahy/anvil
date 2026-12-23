@@ -223,6 +223,9 @@ struct Walk<'t> {
     /// See `Decision::real_ip_header`.
     real_ip_header: bool,
     trace: Option<&'t mut Vec<String>>,
+    /// With a trace: the rules the walk reached whose match holds a `rate` matcher, as
+    /// the trace labels them. Empty without one.
+    rate_rules: Vec<String>,
 }
 
 /// What a rule's actions did.
@@ -375,7 +378,7 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
     ) -> Decision {
-        self.run(listener, req, counters, None)
+        self.run(listener, req, counters, None).0
     }
 
     /// Like `evaluate`, with one trace line per rule evaluated and a final
@@ -386,9 +389,23 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
     ) -> (Decision, Vec<String>) {
-        let mut trace = Vec::new();
-        let d = self.run(listener, req, counters, Some(&mut trace));
+        let (d, trace, _) = self.explain_with_rate_rules(listener, req, counters);
         (d, trace)
+    }
+
+    /// Like `explain`, and third the rules the walk reached whose match holds a `rate`
+    /// matcher at any depth, labelled as the trace labels them (`listener web rule 1`),
+    /// once each and in walk order. A caller that explains without live counters uses it
+    /// to say which rules it could not judge.
+    pub fn explain_with_rate_rules(
+        &self,
+        listener: &str,
+        req: &RequestFacts,
+        counters: &dyn Counters,
+    ) -> (Decision, Vec<String>, Vec<String>) {
+        let mut trace = Vec::new();
+        let (d, rate_rules) = self.run(listener, req, counters, Some(&mut trace));
+        (d, trace, rate_rules)
     }
 
     fn run(
@@ -397,7 +414,7 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
         trace: Option<&mut Vec<String>>,
-    ) -> Decision {
+    ) -> (Decision, Vec<String>) {
         let mut w = Walk {
             state: EvalState {
                 client_ip: req.peer_ip,
@@ -413,6 +430,7 @@ impl Policy {
             ambiguous: false,
             real_ip_header: false,
             trace,
+            rate_rules: Vec::new(),
         };
         let Some(l) = self.listeners.get(listener) else {
             // An unknown listener name is a caller bug; answer 404 rather than panic.
@@ -421,7 +439,7 @@ impl Policy {
                 t.push(format!("listener {listener}: unknown listener"));
                 t.push(format!("decision: {outcome}"));
             }
-            return Decision {
+            let decision = Decision {
                 outcome,
                 payment: None,
                 auth: None,
@@ -433,6 +451,7 @@ impl Policy {
                 ambiguous_path: false,
                 real_ip_header: false,
             };
+            return (decision, Vec::new());
         };
 
         let label = format!("listener {listener}");
@@ -504,7 +523,7 @@ impl Policy {
             Outcome::Deny { .. } | Outcome::Tarpit { .. } => None,
             _ => w.auth,
         };
-        Decision {
+        let decision = Decision {
             outcome,
             payment,
             auth,
@@ -515,7 +534,8 @@ impl Policy {
             limited,
             ambiguous_path: w.ambiguous,
             real_ip_header: w.real_ip_header,
-        }
+        };
+        (decision, w.rate_rules)
     }
 
     /// Walk one phase's rules. Returns the terminal action, if any.
@@ -528,6 +548,10 @@ impl Policy {
         listener_phase: bool,
     ) -> Option<Terminal> {
         for (i, rule) in rules.iter().enumerate() {
+            // Noted as soon as the walk reaches the rule, whatever it then decides.
+            if w.trace.is_some() && rule.matcher.has_rate() {
+                w.rate_rules.push(format!("{label} rule {}", i + 1));
+            }
             let env = LiveRate {
                 tables: &self.data.tables,
                 counters: w.counters,

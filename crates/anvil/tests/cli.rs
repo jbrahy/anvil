@@ -1892,3 +1892,201 @@ fn validate_refuses_a_gate_behind_a_match_all_terminal_rule() {
         );
     }
 }
+
+/// The text a forged gate line would be made of.
+const FORGED: &str = "auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond";
+
+/// [S] Regression caught: a config name or a request value holding a newline makes
+/// `explain` print a line of its own, so an ungated path shows an `auth:` line; one
+/// holding ESC writes to the terminal. Control characters are escaped, nothing else is.
+#[test]
+fn explain_escapes_control_characters() {
+    // No `forward_auth` anywhere. The upstream, the site and the listener each carry a
+    // newline followed by a gate line, and an ESC.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.\"up\\n{FORGED}\\u001b[31m\"]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.\"caf\\u00e9\\n{FORGED}\\u001b[31m\"]\nupstream = \"up\\n{FORGED}\\u001b[31m\"\n\
+             [[sites.\"caf\\u00e9\\n{FORGED}\\u001b[31m\".rules]]\n\
+             then = [{{ set_header = {{ name = \"X-Uri\", value = \"{{uri}}\" }} }}]\n\
+             [[listeners]]\nname = \"web\\n{FORGED}\\u001b[31m\"\nbind = [\"127.0.0.1:0\"]\n\
+             default_site = \"caf\\u00e9\\n{FORGED}\\u001b[31m\"\n\
+             [[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/moved\" }} }}\n\
+             then = [{{ redirect = {{ status = 302, location = \"https://b.example.test{{uri}}\" }} }}]\n"
+        ),
+    )
+    .unwrap();
+    let listener = format!("web\n{FORGED}\u{1b}[31m");
+    let run = |path: &str| {
+        let out = anvil()
+            .arg("explain")
+            .arg(&cfg)
+            .args(["--listener", &listener, "--host", "a.example.test"])
+            .args(["--path", path])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    // The query is a request value from the command line, printed through `{uri}`.
+    let query = format!("q=1\n{FORGED}\u{1b}[31m");
+    let esc = format!("\\n{FORGED}\\u{{1b}}[31m");
+
+    let out = run(&format!("/account?{query}"));
+    assert!(auth_lines(&out).is_empty(), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    // Everything else, a non-ASCII letter included, is printed as it is.
+    assert_eq!(
+        out,
+        format!(
+            "listener web{esc} rule 1: no match\n\
+             site café{esc} rule 1: matched\n\
+             decision: proxy site=café{esc} upstream=up{esc}\n\
+             request: set x-uri: /account?q=1{esc}\n\
+             client_ip: 203.0.113.9\n"
+        )
+    );
+
+    let out = run(&format!("/moved?{query}"));
+    assert!(auth_lines(&out).is_empty(), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert_eq!(
+        out,
+        format!(
+            "listener web{esc} rule 1: matched\n\
+             decision: redirect 302 https://b.example.test/moved?q=1{esc}\n\
+             client_ip: 203.0.113.9\n"
+        )
+    );
+
+    // A gated config whose auth upstream has such a name: one `auth:` line, the true one.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ forward_auth = {{ upstream = \"a\\n{FORGED}\\u001b[31m\", \
+         uri = \"/check\" }} }}]\n[upstreams.\"a\\n{FORGED}\\u001b[31m\"]\nservers = [\"127.0.0.1:9\"]"
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        auth_lines(&out),
+        [
+            format!("auth: forward_auth upstream=a{esc} uri=/check timeout=2s on_deny=respond")
+                .as_str()
+        ],
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+}
+
+/// [S] The same for `validate -v`: a listener, upstream, site or table name with a newline
+/// adds no line starting `forward_auth `, and no ESC reaches the terminal.
+#[test]
+fn validate_v_escapes_control_characters_in_names() {
+    let forged = "forward_auth listener \\\"web\\\" rule 9: GET /x on upstream \\\"auth\\\", \
+                  timeout 2s, copies 0 request and 0 response headers, on deny: respond";
+    let bad = format!("n\\n{forged}\\u001b[31m");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.\"{bad}\"]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.\"{bad}\"]\nupstream = \"{bad}\"\n\
+             [[sites.\"{bad}\".rules]]\nmatch = {{ path = \"/s\" }}\n\
+             then = [{{ forward_auth = {{ upstream = \"{bad}\", uri = \"/verify\" }} }}]\n\
+             [stick_tables.\"{bad}\"]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+             size = 1000\nexpire = \"2m\"\n\
+             [[listeners]]\nname = \"{bad}\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"{bad}\"\n\
+             [[listeners.rules]]\nmatch = {{ path = \"/l\" }}\n\
+             then = [{{ forward_auth = {{ upstream = \"{bad}\", uri = \"/verify\" }} }}]\n"
+        ),
+    )
+    .unwrap();
+    let a = anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success();
+    let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("forward_auth "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].starts_with("forward_auth listener \"n\\n"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with("forward_auth site \"n\\n"), "{out}");
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains("rule 9: GET /x on upstream \"auth\"")),
+        "{out}"
+    );
+    assert!(out.contains("\ntable n\\nforward_auth listener "), "{out}");
+}
+
+/// Regression caught: `explain` runs with no counters, so a `rate` matcher never matches
+/// there; a rule with one that would send a busy client around the gate goes unnoticed and
+/// the path shows as gated. `explain` says which rules it assumed away.
+#[test]
+fn explain_notes_a_rate_matcher_it_assumed_away() {
+    const TABLE: &str = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+                         size = 1000\nexpire = \"2m\"";
+    const RATE: &str = "rate = { table = \"per_ip\", counter = \"http_req_rate\", above = 1 }";
+    let around =
+        format!("[[listeners.rules]]\nmatch = {{ {RATE} }}\nthen = [{{ site = \"app\" }}]");
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "{around}\n[[listeners.rules]]\nthen = [{FA_GATE}]\n{TABLE}"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: no match\n\
+         listener web rule 2: matched\n\
+         decision: proxy site=app upstream=app\n\
+         note: listener web rule 1 has a rate matcher; explain assumes it does not match\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // The same config without the gate prints what it always printed: no note.
+    let (_dir, cfg) = forward_auth_config(&format!("{around}\n{TABLE}"));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: no match\n\
+         decision: proxy site=app upstream=app\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // At any depth, in listener and site rules, once per rule the walk reached, in walk
+    // order. A rule the walk never reached (site rule 3, behind a rule that answers) and a
+    // rule with no rate matcher draw no note.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nmatch = {{ not = {{ any = [{{ path = \"/x\" }}, {{ {RATE} }}] }} }}\n\
+         then = [{{ set_header = {{ name = \"X-A\", value = \"1\" }} }}]\n\
+         [[listeners.rules]]\nmatch = {{ path = \"/nope\" }}\nthen = [{{ deny = 403 }}]\n\
+         [[sites.app.rules]]\nmatch = {{ all = [{{ {RATE} }}, {{ path = \"/account\" }}] }}\n\
+         then = [{{ deny = 429 }}]\n\
+         [[sites.app.rules]]\nmatch = {{ path = \"/account\" }}\n\
+         then = [{FA_GATE}, {{ respond = {{ status = 200, body = \"in\" }} }}]\n\
+         [[sites.app.rules]]\nmatch = {{ {RATE} }}\nthen = [{{ deny = 429 }}]\n{TABLE}"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: matched\n\
+         listener web rule 2: no match\n\
+         site app rule 1: no match\n\
+         site app rule 2: matched\n\
+         decision: respond 200\n\
+         note: listener web rule 1 has a rate matcher; explain assumes it does not match\n\
+         note: site app rule 1 has a rate matcher; explain assumes it does not match\n\
+         request: set x-a: 1\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+}
