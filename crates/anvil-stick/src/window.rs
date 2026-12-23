@@ -62,6 +62,16 @@ pub(crate) struct SharedWindow {
 }
 
 impl SharedWindow {
+    /// A window as a peer sent it: `cur` for `bucket`, `prev` for the one before.
+    pub(crate) fn received(bucket: u64, cur: u64, prev: u64) -> Self {
+        SharedWindow {
+            bucket,
+            cur,
+            prev,
+            older: 0,
+        }
+    }
+
     /// The count this window holds for bucket `k`.
     fn count_at(&self, k: u64) -> u64 {
         match self.bucket.checked_sub(k) {

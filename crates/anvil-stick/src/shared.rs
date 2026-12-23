@@ -55,7 +55,8 @@ pub enum Merge {
     /// Stored: something rose (or the window moved to a newer bucket).
     Stored,
     /// Not stored and nothing changed: older or equal to what is held, empty,
-    /// fully aged, or a shard full of open connections had no room.
+    /// nothing a read at local time or later could see, or a shard full of
+    /// open connections had no room.
     Stale,
     /// More than one bucket ahead of local time; ignored and counted.
     TooFarAhead,
@@ -256,11 +257,23 @@ impl Table {
             side.tally.too_far_ahead = side.tally.too_far_ahead.saturating_add(1);
             return Merge::TooFarAhead;
         }
+        // Judged by the read path's own rules, so the two cannot disagree.
+        let sent = SharedWindow::received(u.bucket, u.cur, u.prev);
         // Nothing a read at `now` or later could see: never worth an entry.
-        if (u.cur == 0 && u.prev == 0) || u.bucket.saturating_add(1) < nb {
+        if sent.aged(now, wms) {
             return Merge::Stale;
         }
         s.sweep(now, expire);
+        // Counts only for the bucket before `now`, too few and too old to
+        // read as one event alone. They can still add up with another
+        // origin's, so an entry that exists takes them; they never make one.
+        let (cur, prev) = sent.view_shared(now, wms);
+        if u.bucket <= nb
+            && estimate(cur, prev, now, wms) == 0
+            && s.find(u.key.as_bytes(), now, expire).is_none()
+        {
+            return Merge::Stale;
+        }
         let Some(i) = s.find_or_insert(&u.key, now, expire, &self.layout) else {
             return Merge::Stale;
         };
@@ -825,6 +838,190 @@ mod tests {
         t.take_changed(512, &mut out);
         assert!(out.is_empty());
         assert_eq!(t.shared_stats().changed_pending, 0);
+    }
+
+    #[test]
+    fn an_update_no_read_can_see_never_creates_or_evicts_an_entry() {
+        let (t, c) = shared(1);
+        c.set(T0 + MIN / 2);
+        for _ in 0..3 {
+            t.track(&key(1));
+        }
+        let invisible = [
+            // Only a count for the bucket two before local time.
+            up(2, b(1), B0 - 1, 0, 7),
+            up(2, b(1), B0 - 1, 0, u64::MAX),
+            // One event in the bucket before, half aged: reads as zero alone.
+            up(2, b(1), B0 - 1, 1, 0),
+            up(2, b(1), B0 - 1, 1, u64::MAX),
+            up(2, b(1), B0, 0, 1),
+            up(2, b(1), B0 - 2, u64::MAX, u64::MAX),
+        ];
+        for u in &invisible {
+            assert_eq!(
+                t.merge(u),
+                Merge::Stale,
+                "{} {} {}",
+                u.bucket,
+                u.cur,
+                u.prev
+            );
+            assert_eq!(t.len(), 1);
+            assert_eq!(t.stats().evictions, 0, "an unseen update evicted an entry");
+            assert_eq!(req(&t, 1), 3);
+            assert_eq!(req(&t, 2), 0);
+        }
+        // No later read sees them either.
+        c.set(T0 + MIN);
+        assert_eq!(req(&t, 2), 0);
+        assert_eq!(req(&t, 1), 3);
+    }
+
+    /// The count an update holds for bucket `k`.
+    fn held(u: &Update, k: u64) -> u64 {
+        if u.bucket == k {
+            u.cur
+        } else if u.bucket == k + 1 {
+            u.prev
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn an_update_makes_an_entry_exactly_when_a_read_can_see_it() {
+        for elapsed in [0, 1, MIN / 2, MIN - 1] {
+            for bucket in B0 - 2..=B0 + 2 {
+                for cur in [0, 1, 10] {
+                    for prev in [0, 1, 10] {
+                        let (t, c) = shared(100);
+                        let now = T0 + elapsed;
+                        c.set(now);
+                        let u = up(1, b(1), bucket, cur, prev);
+                        let what = format!(
+                            "elapsed {elapsed} bucket B0{:+} cur {cur} prev {prev}",
+                            bucket as i64 - B0 as i64
+                        );
+                        let got = t.merge(&u);
+                        if bucket == B0 + 2 {
+                            assert_eq!(got, Merge::TooFarAhead, "{what}");
+                            assert!(t.is_empty(), "{what}");
+                            continue;
+                        }
+                        // What the read path returns now, and at the start of
+                        // the next bucket (the most any later read returns).
+                        let read_now = held(&u, B0) + held(&u, B0 - 1) * (MIN - elapsed) / MIN;
+                        let read_next = held(&u, B0 + 1) + held(&u, B0);
+                        let seen = read_now > 0 || read_next > 0;
+                        let want = if seen { Merge::Stored } else { Merge::Stale };
+                        assert_eq!(got, want, "{what}");
+                        assert_eq!(t.is_empty(), !seen, "{what}");
+                        assert_eq!(req(&t, 1), read_now, "{what}");
+                        c.set(T0 + MIN);
+                        assert_eq!(req(&t, 1), read_next, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_shapes_at_each_bucket_boundary() {
+        use Merge::{Stale, Stored, TooFarAhead};
+        // Halfway through bucket B0, counts of 10: (bucket, cur, prev) to
+        // (outcome, read now, read at the start of bucket B0 + 1).
+        let rows = [
+            (B0 + 2, 10, 0, TooFarAhead, 0, 0),
+            (B0 + 2, 0, 10, TooFarAhead, 0, 0),
+            (B0 + 2, 10, 10, TooFarAhead, 0, 0),
+            (B0 + 2, 0, 0, TooFarAhead, 0, 0),
+            (B0 + 1, 10, 0, Stored, 0, 10),
+            (B0 + 1, 0, 10, Stored, 10, 10),
+            (B0 + 1, 10, 10, Stored, 10, 20),
+            (B0 + 1, 0, 0, Stale, 0, 0),
+            (B0, 10, 0, Stored, 10, 10),
+            (B0, 0, 10, Stored, 5, 0),
+            (B0, 10, 10, Stored, 15, 10),
+            (B0, 0, 0, Stale, 0, 0),
+            (B0 - 1, 10, 0, Stored, 5, 0),
+            (B0 - 1, 0, 10, Stale, 0, 0),
+            (B0 - 1, 10, 10, Stored, 5, 0),
+            (B0 - 1, 0, 0, Stale, 0, 0),
+            (B0 - 2, 10, 0, Stale, 0, 0),
+            (B0 - 2, 0, 10, Stale, 0, 0),
+            (B0 - 2, 10, 10, Stale, 0, 0),
+            (B0 - 2, 0, 0, Stale, 0, 0),
+        ];
+        for (bucket, cur, prev, want, now_read, next_read) in rows {
+            let (t, c) = shared(100);
+            c.set(T0 + MIN / 2);
+            let what = format!(
+                "bucket B0{:+} cur {cur} prev {prev}",
+                bucket as i64 - B0 as i64
+            );
+            assert_eq!(t.merge(&up(1, b(1), bucket, cur, prev)), want, "{what}");
+            assert_eq!(t.len(), usize::from(want == Stored), "{what}");
+            assert_eq!(req(&t, 1), now_read, "{what}");
+            c.set(T0 + MIN);
+            assert_eq!(req(&t, 1), next_read, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_count_seen_only_in_a_sum_is_kept_for_an_entry_that_exists() {
+        let (t, c) = shared(100);
+        c.set(T0 + MIN / 2);
+        t.track(&key(1));
+        assert_eq!(req(&t, 1), 1);
+        // Each is half an event now: nothing alone, one event together.
+        assert_eq!(t.merge(&up(1, b(1), B0 - 1, 1, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 1);
+        assert_eq!(t.merge(&up(1, b(2), B0, 0, 1)), Merge::Stored);
+        assert_eq!(req(&t, 1), 2);
+        // An update no read can see is stale for an entry that exists too.
+        assert_eq!(t.merge(&up(1, b(3), B0 - 1, 0, 99)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, b(1), B0 - 1, 0, 99)), Merge::Stale);
+        assert_eq!(req(&t, 1), 2);
+        // An expired entry does not count as one that exists.
+        let clock = Arc::new(FakeClock::new(T0));
+        let t = Table::new_shared(spec(100, MIN / 4), clock.clone(), ME);
+        t.track(&key(1));
+        clock.set(T0 + MIN / 2);
+        assert_eq!(t.merge(&up(1, b(1), B0, 0, 1)), Merge::Stale);
+        assert_eq!(req(&t, 1), 0);
+    }
+
+    #[test]
+    fn no_update_shape_lowers_a_read_of_an_existing_entry() {
+        for elapsed in [0, MIN / 2, MIN - 1] {
+            for held_bucket in [B0 - 1, B0, B0 + 1] {
+                for bucket in B0 - 2..=B0 + 2 {
+                    for cur in [0, 1, 10, 1_000] {
+                        for prev in [0, 1, 10, 1_000] {
+                            let (t, c) = shared(100);
+                            c.set(T0 + elapsed);
+                            t.track(&key(1));
+                            t.merge(&up(1, b(1), held_bucket, 10, 4));
+                            t.merge(&up(1, b(2), B0, 3, 2));
+                            let before = req(&t, 1);
+                            c.set(T0 + MIN);
+                            let before_next = req(&t, 1);
+                            c.set(T0 + elapsed);
+                            t.merge(&up(1, b(1), bucket, cur, prev));
+                            let what = format!(
+                                "elapsed {elapsed} held B0{:+} bucket B0{:+} cur {cur} prev {prev}",
+                                held_bucket as i64 - B0 as i64,
+                                bucket as i64 - B0 as i64
+                            );
+                            assert!(req(&t, 1) >= before, "{what}");
+                            c.set(T0 + MIN);
+                            assert!(req(&t, 1) >= before_next, "{what}");
+                            assert_eq!(t.shared_stats().resets, 0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
