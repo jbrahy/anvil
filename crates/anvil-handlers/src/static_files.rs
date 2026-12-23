@@ -144,13 +144,6 @@ fn try_files_ok(t: &str) -> bool {
         && !suffix.contains("//")
 }
 
-/// Whether the `try_files` template `t` (already [`try_files_ok`]) expands to a name
-/// that is [never served](never_served) for every request path, because of its suffix
-/// alone: a hidden segment, a backup ending or a `deny` entry. Judged on the suffix
-/// behind a character that no backup ending and no `deny` entry can hold (`@`), standing
-/// for the end of any path: a refusal found there lies in the suffix, so it holds for
-/// every path. A suffix that is refused only together with some paths (`{path}ak`,
-/// which makes `site.bak` of `/site.b`) is not: that is judged per request.
 /// Whether the `try_files` template `t` adds no name of its own to the request path:
 /// its suffix is empty or holds only `/` and `.` (`{path}`, `{path}/`, `{path}.`). Such a
 /// template opens the file the path itself names, or that name with a dot or an empty
@@ -164,6 +157,13 @@ fn adds_no_name(t: &str) -> bool {
         .is_empty()
 }
 
+/// Whether the `try_files` template `t` (already [`try_files_ok`]) expands to a name
+/// that is [never served](never_served) for every request path, because of its suffix
+/// alone: a hidden segment, a backup ending or a `deny` entry. Judged on the suffix
+/// behind a character that no backup ending and no `deny` entry can hold (`@`), standing
+/// for the end of any path: a refusal found there lies in the suffix, so it holds for
+/// every path. A suffix that is refused only together with some paths (`{path}ak`,
+/// which makes `site.bak` of `/site.b`) is not: that is judged per request.
 fn try_files_never_serves(t: &str, deny: &[String]) -> bool {
     let suffix = t.strip_prefix("{path}").unwrap_or(t);
     never_served(&format!("@{suffix}"), deny)
@@ -1298,18 +1298,29 @@ fn is_default_ignorable(c: char) -> bool {
 /// behind any compressed ending, see [`is_hidden`]). A segment ending in `~` is the same kind of name.
 const BACKUP_SUFFIXES: [&str; 7] = [".swp", ".swo", ".bak", ".orig", ".old", ".tmp", ".save"];
 
+/// A path segment without the dots and spaces at its end. Some filesystems drop them
+/// when they open a name (vfat, many SMB shares), so `dump.sql.` and `site.bak ` open
+/// `dump.sql` and `site.bak` there. [`is_hidden`] and [`is_denied`] judge this form, so
+/// such a spelling is refused on every filesystem, also on one where it is a name of its
+/// own: that only refuses more. A name whose trimmed form nothing refuses (`report.pdf.`)
+/// is opened under the name as it was sent.
+fn without_trailing(segment: &str) -> &str {
+    segment.trim_end_matches(['.', ' '])
+}
+
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
 /// (except exactly `.well-known`, RFC 8615), or an editor or backup copy (ending in `~`, or
 /// in one of [`BACKUP_SUFFIXES`] in any letter case or case folding, since a
 /// case-insensitive filesystem serves `a.BAK` and `a.\u{17f}wp` as `a.bak` and `a.swp`),
 /// or such a copy compressed, however many times (`a.bak.gz`, `a.txt~.gz.br`; see
-/// [`compressed_forms`]). The check is here, not in a caller, so the `index` and
-/// `fallback` names, which are judged by this function alone, are covered too.
+/// [`compressed_forms`]). Dots and spaces at the end of the segment are
+/// [left out](without_trailing) first. The check is here, not in a caller, so the `index`
+/// and `fallback` names, which are judged by this function alone, are covered too.
 fn is_hidden(segment: &str) -> bool {
     if segment.starts_with('.') {
         return segment != ".well-known";
     }
-    let folded = fold(segment);
+    let folded = fold(without_trailing(segment));
     compressed_forms(&folded)
         .any(|name| name.ends_with('~') || BACKUP_SUFFIXES.iter().any(|s| name.ends_with(s)))
 }
@@ -1374,14 +1385,15 @@ fn has_hidden_segment(path: &str) -> bool {
 /// directory's name counts as a file's does), [folded](fold) as the backup suffixes are,
 /// ends in one of the entries, or does in one of its [`compressed_forms`]. That keeps a
 /// compressed copy of a denied file (`dump.sql.gz`, `dump.sql.gz.br` with
-/// `deny = [".sql"]`) from being fetched under its own name. `deny` holds the entries
+/// `deny = [".sql"]`) from being fetched under its own name. Dots and spaces at the end
+/// of a segment are [left out](without_trailing) first. `deny` holds the entries
 /// already lowercased (see [`StaticFilesConfig::from_schema`]).
 fn is_denied(path: &str, deny: &[String]) -> bool {
     if deny.is_empty() {
         return false;
     }
     path.split('/').any(|segment| {
-        let folded = fold(segment);
+        let folded = fold(without_trailing(segment));
         compressed_forms(&folded).any(|name| deny.iter().any(|d| name.ends_with(d.as_str())))
     })
 }
@@ -5040,6 +5052,97 @@ mod tests {
             assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
         assert_eq!(lines().len(), 2);
+    }
+
+    // Regression caught (second re-review): a filesystem that ignores trailing dots and
+    // spaces (vfat, many SMB shares) opens `dump.sql` for `/dump.sql.`, and the name with
+    // the dot is not one `deny` or the backup refusal matches. The files with the dotted
+    // names exist here, as they can on APFS and ext4, and stand for what such a
+    // filesystem would open: none may be served.
+    #[tokio::test]
+    async fn a_trailing_dot_or_space_does_not_get_a_name_past_the_refusals() {
+        let dir = tempdir();
+        let p = dir.path();
+        let refused_names = [
+            "dump.sql.",
+            "dump.sql..",
+            "dump.sql ",
+            "dump.sql. .",
+            "DUMP2.SQL.",
+            "site.bak.",
+            "site.bak..",
+            "site.bak ",
+            "site.bak . ",
+            "notes.txt~.",
+            "site.bak.gz.",
+            "dump.sql.gz ",
+        ];
+        for name in refused_names {
+            put(p, name, b"SECRET=1", 1_000_000_000);
+        }
+        // The same for a directory in the middle of the path.
+        for d in ["old.sql.", "old.bak ", "old.sql. /deeper"] {
+            std::fs::create_dir_all(p.join(d)).unwrap();
+            put(p, &format!("{d}/x.txt"), b"SECRET=2", 1_000_000_000);
+        }
+        put(p, "shell.html", b"shell", 1_000_000_000);
+        // Names whose trimmed form is refused by nothing are served as before.
+        put(p, "report.pdf.", b"dotted", 1_000_000_000);
+        put(p, "report.pdf", b"%PDF", 1_000_000_000);
+        put(p, "notes ", b"spaced", 1_000_000_000);
+        let h = deny_handler(p, &[".sql"], Some("shell.html"), |_| {});
+        let paths = refused_names.iter().map(|n| format!("/{n}")).chain(
+            [
+                "/old.sql./x.txt",
+                "/old.bak /x.txt",
+                "/old.sql. /deeper/x.txt",
+            ]
+            .map(String::from),
+        );
+        for path in paths {
+            for method in [Method::GET, Method::HEAD] {
+                let r = h.run(&request(method, &path)).await;
+                assert_bare(r, StatusCode::NOT_FOUND, &path).await;
+            }
+        }
+        let ok = |b: &[u8]| (StatusCode::OK, b.to_vec());
+        assert_eq!(get(&h, "/report.pdf.").await, ok(b"dotted"));
+        assert_eq!(get(&h, "/report.pdf").await, ok(b"%PDF"));
+        assert_eq!(get(&h, "/notes ").await, ok(b"spaced"));
+        // A name that is missing and not refused still reaches the fallback.
+        assert_eq!(get(&h, "/missing.").await, ok(b"shell"));
+        // The functions themselves, and what is built on them.
+        for name in [
+            "a.bak.",
+            "a.bak ",
+            "a.swp. . ",
+            "a.txt~.",
+            "a.bak.gz.",
+            ".env.",
+        ] {
+            assert!(is_hidden(name), "{name:?}");
+        }
+        for name in ["a.txt.", "a. bak", "a.bak.x", "report.pdf.", ".well-known"] {
+            assert!(!is_hidden(name), "{name:?}");
+        }
+        let deny = [".sql".to_owned()];
+        assert!(is_denied("/a/dump.sql./x", &deny) && is_denied("/dump.SQL .", &deny));
+        assert!(!is_denied("/dump.sql.txt.", &deny));
+        // A template cannot build such a name, at build or per request.
+        let mut s = schema(p, None);
+        s.try_files = vec!["{path}.bak.".to_owned()];
+        assert!(refused(&s).contains("try_files"));
+        let mut s = schema(p, Some("site.bak."));
+        assert!(refused(&s).contains("fallback"));
+        s.fallback = None;
+        s.index = vec!["site.bak.".to_owned()];
+        assert!(refused(&s).contains("index"));
+        let h = lookup_handler(p, None, &["index.html"], &["{path}ak.", "{path}ql."]);
+        assert_eq!(get(&h, "/site.b").await.0, StatusCode::NOT_FOUND);
+        let h = deny_handler(p, &[".sql"], None, |s| {
+            s.try_files = vec!["{path}ql.".to_owned()];
+        });
+        assert_eq!(get(&h, "/dump.s").await.0, StatusCode::NOT_FOUND);
     }
 
     // Regression caught: `fold` leaves U+0149 alone, so on APFS a name spelled with it

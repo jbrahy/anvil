@@ -3110,6 +3110,16 @@ Every file is answered with validators, and conditional and range requests are h
   directory beneath it that has a casefold flag of its own), and says nothing when it
   cannot tell (an empty root, no name with a letter). Serve files that a path rule guards
   from a filesystem that keeps case, as Linux filesystems do unless set up otherwise.
+- **Dots and spaces at the end of a name.** Some filesystems drop them when they open a
+  name (vfat, many SMB shares): there `/dump.sql.` and `/site.bak%20` open `dump.sql` and
+  `site.bak`. The hidden, backup and [`deny`](#deny) refusals leave the dots and spaces at
+  the end of each path segment out before they judge it, on every filesystem, so those
+  requests are refused; so is a file really named `site.bak.` on a filesystem that keeps
+  the dot. A name whose trimmed form nothing refuses is opened as it was sent: `/report.pdf.`
+  serves the file named `report.pdf.` where it is a name of its own, and `report.pdf` where
+  the filesystem drops the dot. Path rules in the config are not folded this way: on such a
+  filesystem a rule on `/report.pdf` does not match `/report.pdf.`, which opens the same
+  file. Keep document roots on a filesystem that keeps names exactly as they are written.
 - A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
   a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
   character and the like) is a 404 that never falls back, because a case-insensitive

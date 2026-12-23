@@ -963,6 +963,11 @@ async fn static_files_never_serve_hidden_or_backup_files() {
             "/app.php%7E",
             "/app.php.bak",
             "/app.php.%62ak",
+            // A trailing dot or space, which some filesystems ignore when they open.
+            "/app.php.bak.",
+            "/app.php.bak%20",
+            "/app.php.bak.%20.",
+            "/app.php~%2E",
         ] {
             let r = s.get(proto, path).await;
             assert!(
