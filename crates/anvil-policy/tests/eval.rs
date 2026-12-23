@@ -1345,11 +1345,6 @@ fn skip_matches_prefix_on_every_view() {
     assert!(!skip(&p, "/x/healthz/"));
     assert!(!skip(&p, "/"));
 
-    // The other way round: under the prefix as received, not without its parameters.
-    let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/healthz;a" }] }"#;
-    let p = logged_policy(log, "");
-    assert!(!skip(&p, "/healthz;a/x"));
-
     // Several prefixes: each view may be under any one of them.
     let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/ready" }, { path_prefix = "/healthz/" }] }"#;
     let p = logged_policy(log, "");
@@ -1413,6 +1408,64 @@ fn skip_is_false_for_a_denied_request() {
         assert_eq!(d.outcome.to_string(), outcome, "{path}");
         assert!(d.skip_log, "{path}");
     }
+}
+
+/// An `[x402]` section and a site rule that gates `/healthz/paid`; the request then goes on
+/// to the upstream. `/healthz/paid-deny` is gated and then denied.
+const PAID_RULES: &str = r#"
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/paid-deny" } }
+then = [{ x402 = {} }, { deny = 403 }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/paid" } }
+then = [{ x402 = {} }]
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+facilitator = "https://facilitator.invalid"
+"#;
+
+/// Regression caught: a request the payment gate ran on is marked `skip_log` under a skip
+/// prefix, so whether a charge leaves a line rests on the server's later check alone, and
+/// `explain` says the line may be left out when it never is.
+#[test]
+fn skip_is_false_for_a_paid_request() {
+    let p = logged_policy(HEALTH_LOG, PAID_RULES);
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/paid");
+    assert_eq!(d.outcome.to_string(), "proxy site=s upstream=up");
+    assert!(d.payment.is_some());
+    assert!(!d.skip_log);
+    assert_eq!(trace.last().unwrap(), "access log: /var/log/anvil/s.log");
+    // Gated, then denied: not charged, and logged because it was denied.
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/paid-deny");
+    assert_eq!(d.outcome.to_string(), "deny 403");
+    assert!(d.payment.is_none());
+    assert!(!d.skip_log);
+    assert_eq!(trace.last().unwrap(), "access log: /var/log/anvil/s.log");
+    // Positive control: the same site, no gate on this path.
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");
+    assert!(d.payment.is_none());
+    assert!(d.skip_log);
+    assert!(
+        trace.last().unwrap().contains("not written when"),
+        "{trace:?}"
+    );
+}
+
+/// Regression caught: `explain` prints a skip prefix decoded, which is not the text the
+/// operator can find in the config.
+#[test]
+fn explain_prints_the_skip_prefix_as_written() {
+    let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/ready" }, { path_prefix = "/he%61lthz/" }] }"#;
+    let p = logged_policy(log, "");
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");
+    assert!(d.skip_log);
+    assert_eq!(
+        *trace.last().unwrap(),
+        format!(
+            "access log: /var/log/anvil/s.log; not written when {} (path_prefix \"/he%61lthz/\")",
+            anvil_policy::SKIP_WHEN
+        )
+    );
 }
 
 /// `skip_applies` at each edge of `SKIP_WHEN` (I9): only an `ok` line with a status from

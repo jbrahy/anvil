@@ -115,7 +115,8 @@ pub struct Decision {
     /// whatever the outcome; `None` when the listener's own rules decided or no site matched.
     pub site: Option<String>,
     /// Every view of the path starts with one of the site's `access_log.skip` prefixes.
-    /// Never set for a `Deny` or `Tarpit`: a refused request is always logged. Whether
+    /// Never set for a `Deny` or `Tarpit`, nor when `payment` is set: a refused request
+    /// and one the payment gate ran on are always logged. Whether
     /// the line is really left out is [`skip_applies`], once the response is known.
     pub skip_log: bool,
 }
@@ -181,16 +182,25 @@ pub(crate) struct CompiledSite {
     pub(crate) response: Vec<ResponseOp>,
     /// `access_log.file`, as written.
     pub(crate) log_file: Option<std::path::PathBuf>,
-    /// `access_log.skip`: decoded path prefixes. Empty without `log_file`.
-    pub(crate) skip: Vec<String>,
+    /// `access_log.skip`. Empty without `log_file`.
+    pub(crate) skip: Vec<SkipPrefix>,
+}
+
+/// One `access_log.skip` prefix.
+#[derive(Debug)]
+pub(crate) struct SkipPrefix {
+    /// As the config writes it, for `explain`.
+    pub(crate) written: String,
+    /// Decoded, as a request path is compared. Holds no `;`.
+    pub(crate) decoded: String,
 }
 
 impl CompiledSite {
     /// The `skip` prefix `path` is under, when every view of the path is under one: a
     /// path that reads differently with and without its `;` parameters is not left out of
     /// the log on the word of one reading. Compared like a rule's `path = { prefix }`.
-    fn skip_prefix(&self, path: &NormalizedPath) -> Option<&str> {
-        let under = |view: &str| self.skip.iter().find(|p| view.starts_with(p.as_str()));
+    fn skip_prefix(&self, path: &NormalizedPath) -> Option<&SkipPrefix> {
+        let under = |view: &str| self.skip.iter().find(|p| view.starts_with(&p.decoded));
         let first = under(path.decoded())?;
         path.views()
             .all(|view| under(view).is_some())
@@ -480,9 +490,10 @@ impl Policy {
         }
         // A denied request is always logged: `deny` takes any status from 200, so a status
         // test on the finished line could not tell a `deny 204` from a health check.
+        // So is one the payment gate ran on: a charge, or a demand for one, leaves a line.
         let denied = matches!(outcome, Outcome::Deny { .. } | Outcome::Tarpit { .. });
         let skipped_by = match &routed {
-            Some((_, site)) if !denied => site.skip_prefix(req.path),
+            Some((_, site)) if !denied && w.payment.is_none() => site.skip_prefix(req.path),
             _ => None,
         };
         if let Some(t) = w.trace.as_deref_mut() {
@@ -495,7 +506,8 @@ impl Policy {
                 t.push(match skipped_by {
                     None => format!("access log: {file}"),
                     Some(p) => format!(
-                        "access log: {file}; not written when {SKIP_WHEN} (path_prefix {p:?})"
+                        "access log: {file}; not written when {SKIP_WHEN} (path_prefix {:?})",
+                        p.written
                     ),
                 });
             }

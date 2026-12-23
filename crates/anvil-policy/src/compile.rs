@@ -5,7 +5,7 @@ use crate::admin::DataFile;
 use crate::bots::BotTokens;
 use crate::eval::{
     CompiledAction, CompiledListener, CompiledRule, CompiledSite, Payment, Policy, ResponseOp,
-    Summary,
+    SkipPrefix, Summary,
 };
 use crate::matcher::{Matcher, build_regex};
 use crate::path::NormalizedPath;
@@ -745,16 +745,16 @@ impl Compiler<'_> {
         });
     }
 
-    /// A site's `access_log`: its file as written and its `skip` prefixes, each the decoded
-    /// form of a valid request path, as a rule's `path = { prefix }` is compared. `skip`
-    /// needs `file`, holds at most [`MAX_SKIP`] prefixes and none over
-    /// [`MAX_SKIP_PREFIX`] bytes as written. Whether the file may be written is the
+    /// A site's `access_log`: its file as written and its `skip` prefixes, each a valid
+    /// request path compared decoded, as a rule's `path = { prefix }` is. `skip` needs
+    /// `file`, holds at most [`MAX_SKIP`] prefixes, none over [`MAX_SKIP_PREFIX`] bytes as
+    /// written and none holding `;`, which no path could match in every view. Whether the file may be written is the
     /// config loader's check (`anvil_config::paths::access_log_problems`), not this one.
     fn access_log(
         &mut self,
         owner: &str,
         access_log: Option<&SiteAccessLog>,
-    ) -> (Option<PathBuf>, Vec<String>) {
+    ) -> (Option<PathBuf>, Vec<SkipPrefix>) {
         let Some(log) = access_log else {
             return (None, Vec::new());
         };
@@ -793,7 +793,19 @@ impl Compiler<'_> {
                 continue;
             }
             match NormalizedPath::parse(prefix) {
-                Ok(p) => skip.push(p.decoded().to_owned()),
+                // A path under such a prefix holds `;` too, so it has a view without its
+                // parameters, which holds no `;` and is never under the prefix.
+                Ok(p) if p.decoded().contains(';') => self.err(
+                    owner,
+                    format!(
+                        "access_log: skip entry {n}: path_prefix {prefix:?} holds ';': no \
+                         path matches it once parameters are removed"
+                    ),
+                ),
+                Ok(p) => skip.push(SkipPrefix {
+                    written: prefix.clone(),
+                    decoded: p.decoded().to_owned(),
+                }),
                 Err(e) => self.err(
                     owner,
                     format!("access_log: skip entry {n}: bad path {prefix:?}: {e}"),

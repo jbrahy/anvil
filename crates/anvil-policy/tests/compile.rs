@@ -2172,3 +2172,32 @@ fn skip_prefix_must_be_a_path() {
         );
     }
 }
+
+/// Regression caught: a `skip` prefix holding `;` loads and never matches. A path under
+/// it holds `;` too, so it has a second view with the parameters removed, and that view
+/// holds no `;`: it is never under the prefix, and `skip` needs every view.
+#[test]
+fn skip_prefix_with_a_semicolon_is_refused() {
+    for prefix in ["/healthz;a", "/a;/b", "/x;", "/;"] {
+        assert_eq!(
+            access_log_errors(&format!(
+                "{{ file = \"/var/log/anvil/b.log\", skip = [{{ path_prefix = \"{prefix}\" }}] }}"
+            )),
+            [format!(
+                "site \"b\": access_log: skip entry 1: path_prefix {prefix:?} holds ';': no \
+                 path matches it once parameters are removed"
+            )],
+            "{prefix}"
+        );
+    }
+    // An encoded one is no path at all, as in a rule.
+    assert_eq!(
+        access_log_errors(
+            r#"{ file = "/var/log/anvil/b.log", skip = [{ path_prefix = "/a%3Bb" }] }"#
+        ),
+        [
+            "site \"b\": access_log: skip entry 1: bad path \"/a%3Bb\": path contains an encoded \
+          semicolon"
+        ]
+    );
+}
