@@ -14,13 +14,16 @@ All commands run from the repository root (`ca_roots_file` and upstream `tls.ca_
 to the working directory).
 
 ```bash
-mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra
+mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra \
+  /tmp/anvil-kitchen-sink/www
+echo 'not found' > /tmp/anvil-kitchen-sink/www/404.html
 cargo run -q -p anvil -- validate examples/kitchen-sink/anvil.toml       # prints "ok: ..."
 cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # tables, certificates, sandbox
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml
 ```
 
-`validate` needs the admin socket's parent and the `extra_read_write` path to exist. The directories
+`validate` needs the admin socket's parent, the `extra_read_write` path, the `static_files` root
+(`www`) and its 404 page to exist. The directories
 must belong to you and not be writable by group or others. The socket has a directory of its own
 because a sandboxed `run` on Linux refuses a socket directory that holds anything else anvil uses.
 
@@ -118,6 +121,11 @@ and is a comment.
 sending the token as both `click_id` and `token` (`token_params`). With none running the
 answer is 502. If you run one, note that anvil really fetches a public destination it
 returns, and refuses loopback and private ones.
+
+**`[handlers.static_files.docs]`**: a static root with every key set: `fallback`, an `index` list,
+`try_files` templates, `precompressed` copies, a `deny` entry and a 404 page. No rule in this file
+routes to it; add `then = [{ handler = "docs" }]` to a rule and put files in
+`/tmp/anvil-kitchen-sink/www` to try it.
 
 **`[asn]`**: the `asn` matcher against the repository's synthetic database (AS64500 is
 `192.0.2.0/24`). Use `X-Demo-Client-IP` to pretend to be such a client.

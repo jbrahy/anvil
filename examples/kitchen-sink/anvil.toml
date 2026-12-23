@@ -127,7 +127,7 @@ index = ["index.html", "index.htm"] # tried in order for a directory (default ["
 try_files = ["{path}", "{path}.html"] # templates tried in order; only {path} and a literal suffix
 precompressed = ["br", "zst", "gz"] # sibling .br/.zst/.gz files, in order of preference
 deny = [".map"]                     # extra name suffixes never served
-error_pages = { 404 = "404.html" }  # keys 404, 405, 500; opened and checked at build
+error_pages = { 404 = "404.html" }  # keys 404, 405, 500; checked at validate, read again per answer
 
 # The SYNTHETIC test database of this repository (documentation networks, private-use AS
 # numbers; AS64500 is 192.0.2.0/24).

@@ -118,7 +118,8 @@ pub struct StaticFiles {
     #[serde(default)]
     pub precompressed: Vec<Precompressed>,
     /// Page served for an error status, a path relative to `root`. Keys 404, 405 and 500
-    /// only; each file is opened and checked where the handler is built.
+    /// only; each file is opened and checked where the handler is built, and read again
+    /// on each request that sends it (never kept in memory).
     #[serde(default)]
     pub error_pages: BTreeMap<u16, String>,
     /// Extra name suffixes never served, on top of the hidden and backup names. At most

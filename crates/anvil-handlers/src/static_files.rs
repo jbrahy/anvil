@@ -3777,7 +3777,7 @@ mod tests {
         (".pkcs", "a.pkcs", "a.p\u{212a}cs"),
         (".ini", "a.ini", "a.\u{131}n\u{131}"),
         (".ini", "a.ini", "a.\u{130}N\u{130}"),
-        // A whole-name entry, and the spelling in a directory's name.
+        // A whole-name entry.
         ("staff", "staff", "sta\u{fb00}"),
     ];
 
