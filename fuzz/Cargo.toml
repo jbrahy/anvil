@@ -69,3 +69,10 @@ path = "fuzz_targets/range_header.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "http_cache_headers"
+path = "fuzz_targets/http_cache_headers.rs"
+test = false
+doc = false
+bench = false
