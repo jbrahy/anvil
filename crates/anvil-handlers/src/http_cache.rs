@@ -1,9 +1,12 @@
 //! Validators and conditional requests (RFC 9110 section 8.8 and 13.1 to 13.2): a weak
 //! `ETag`, an IMF-fixdate `Last-Modified`, and the `If-None-Match` and `If-Modified-Since`
-//! checks a GET or HEAD answers with 304. Pure: no file is touched here.
+//! checks a GET or HEAD answers with 304; `Range` and `If-Range` (section 14); and which
+//! content coding an `Accept-Encoding` allows (section 12.5.3). Pure: no file is touched
+//! here.
 
+use anvil_config::schema::Precompressed;
 use http::HeaderMap;
-use http::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
+use http::header::{ACCEPT_ENCODING, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// What a request's conditional headers say to do.
@@ -180,6 +183,139 @@ fn if_range_matches(headers: &HeaderMap, etag: &str) -> bool {
     // included, never matches, because it does not promise the same bytes.
     let v = v.trim_matches([' ', '\t']);
     !etag.starts_with("W/") && !v.starts_with("W/") && v == etag
+}
+
+/// The most `Accept-Encoding` list members read, over all of its header lines. A
+/// browser sends four or five.
+pub(crate) const MAX_ACCEPT_ENCODINGS: usize = 16;
+
+/// The content codings of `Accept-Encoding` (RFC 9110 section 12.5.3) with their weights:
+/// each name lowercased, `*` kept as itself, a member without a weight at `1.0`, in the
+/// order sent. Several header lines are one list, and empty members are skipped.
+///
+/// All or nothing: the list is empty when there is no header, and also when any member
+/// is not `token [ OWS ";" OWS "q=" qvalue ]` exactly (a weight over 1 or with more than
+/// three decimals, another parameter, a byte outside visible ASCII) or when there are
+/// more than [`MAX_ACCEPT_ENCODINGS`] members. A header that is not understood in full
+/// selects no coding, so the unencoded file answers: skipping the one bad member could
+/// drop the `q=0` that refused a coding.
+pub(crate) fn acceptable_encodings(headers: &HeaderMap) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            return Vec::new();
+        };
+        for member in value.split(',') {
+            let member = member.trim_matches([' ', '\t']);
+            if member.is_empty() {
+                continue;
+            }
+            let Some(parsed) = parse_coding(member) else {
+                return Vec::new();
+            };
+            if out.len() == MAX_ACCEPT_ENCODINGS {
+                return Vec::new();
+            }
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+/// One `Accept-Encoding` member, already trimmed: a coding name and its weight.
+fn parse_coding(member: &str) -> Option<(String, f32)> {
+    let (name, weight) = match member.split_once(';') {
+        Some((name, weight)) => (name.trim_end_matches([' ', '\t']), Some(weight)),
+        None => (member, None),
+    };
+    if name.is_empty() || !name.bytes().all(is_tchar) {
+        return None;
+    }
+    let q = match weight {
+        Some(w) => {
+            let w = w.trim_start_matches([' ', '\t']);
+            let digits = w.strip_prefix("q=").or_else(|| w.strip_prefix("Q="))?;
+            parse_qvalue(digits)?
+        }
+        None => 1.0,
+    };
+    Some((name.to_ascii_lowercase(), q))
+}
+
+/// A `token` character (RFC 9110 section 5.6.2).
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// `qvalue` (RFC 9110 section 12.4.2): `0` or `1`, then at most three decimals, which
+/// are all zero after a `1`. Nothing else: no sign, no exponent, no missing integer part.
+fn parse_qvalue(s: &str) -> Option<f32> {
+    let (whole, decimals) = match s.split_once('.') {
+        Some((whole, decimals)) => (whole, decimals),
+        None => (s, ""),
+    };
+    if decimals.len() > 3 || !decimals.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Thousandths, so `0.5` and `0.500` are the same weight exactly.
+    let thousandths = decimals
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0u16, |n, b| n * 10 + u16::from(b - b'0'));
+    match (whole, thousandths) {
+        ("0", n) => Some(f32::from(n) / 1000.0),
+        ("1", 0) => Some(1.0),
+        _ => None,
+    }
+}
+
+/// The `Accept-Encoding` and `Content-Encoding` name of a sidecar's coding.
+pub(crate) fn coding_name(encoding: Precompressed) -> &'static str {
+    match encoding {
+        Precompressed::Br => "br",
+        Precompressed::Zst => "zstd",
+        Precompressed::Gz => "gzip",
+    }
+}
+
+/// The weight the client gave `encoding`, when it accepts it at all: the lowest weight
+/// among the members that name it (so one `q=0` refuses it wherever it stands), or with
+/// none naming it the lowest `*`. `x-gzip` names `gzip` (RFC 9110 section 8.4.1.3).
+/// `None` when it is not accepted: not named and no `*`, or a weight that is not above 0.
+fn weight_of(accepted: &[(String, f32)], encoding: Precompressed) -> Option<f32> {
+    let name = coding_name(encoding);
+    let lowest = |named: &dyn Fn(&str) -> bool| {
+        accepted
+            .iter()
+            .filter(|(token, _)| named(token))
+            // A weight that is not a number refuses, like 0.
+            .map(|(_, q)| if q.is_nan() { 0.0 } else { *q })
+            .reduce(f32::min)
+    };
+    let alias = |t: &str| t == name || (encoding == Precompressed::Gz && t == "x-gzip");
+    lowest(&alias)
+        .or_else(|| lowest(&|t| t == "*"))
+        .filter(|q| *q > 0.0)
+}
+
+/// The one of `configured` to serve for what the client `accepted` (the output of
+/// [`acceptable_encodings`]): the accepted one with the highest weight, and among equal
+/// weights the one listed first in `configured`. `None` when the client accepts none of
+/// them; a coding that is not in `configured` is never picked.
+pub(crate) fn pick_encoding(
+    accepted: &[(String, f32)],
+    configured: &[Precompressed],
+) -> Option<Precompressed> {
+    let mut best: Option<(Precompressed, f32)> = None;
+    for &encoding in configured {
+        if let Some(q) = weight_of(accepted, encoding)
+            && best.is_none_or(|(_, top)| q > top)
+        {
+            best = Some((encoding, q));
+        }
+    }
+    best.map(|(encoding, _)| encoding)
 }
 
 /// An entity tag without its weakness prefix, for weak comparison.
@@ -572,5 +708,198 @@ mod tests {
                 }
             }
         }
+    }
+
+    use Precompressed::{Br, Gz, Zst};
+
+    /// What `value` as the one `Accept-Encoding` header picks from `configured`.
+    fn pick(value: &str, configured: &[Precompressed]) -> Option<Precompressed> {
+        let h = headers(&[(&ACCEPT_ENCODING, value)]);
+        pick_encoding(&acceptable_encodings(&h), configured)
+    }
+
+    #[test]
+    fn accept_encoding_is_parsed_to_lowercase_tokens_and_weights() {
+        let h = headers(&[(&ACCEPT_ENCODING, "BR;q=0.5, *, gzip ; Q=0 ,,zstd;q=1.000")]);
+        assert_eq!(
+            acceptable_encodings(&h),
+            vec![
+                ("br".to_owned(), 0.5),
+                ("*".to_owned(), 1.0),
+                ("gzip".to_owned(), 0.0),
+                ("zstd".to_owned(), 1.0),
+            ]
+        );
+        // A second header line is more of the list.
+        let h = headers(&[(&ACCEPT_ENCODING, "gzip"), (&ACCEPT_ENCODING, "br;q=0.001")]);
+        assert_eq!(
+            acceptable_encodings(&h),
+            vec![("gzip".to_owned(), 1.0), ("br".to_owned(), 0.001)]
+        );
+    }
+
+    // Regression caught: a coding the client refused with `q=0` is served anyway, so the
+    // client gets bytes it said it cannot decode.
+    #[test]
+    fn q_zero_excludes_an_encoding() {
+        assert_eq!(pick("br;q=0, gzip", &[Br, Gz]), Some(Gz));
+        assert_eq!(pick("br;q=0, gzip", &[Br]), None);
+        for zero in [
+            "gzip;q=0",
+            "gzip;q=0.",
+            "gzip;q=0.0",
+            "gzip;q=0.000",
+            "gzip; q=0",
+        ] {
+            assert_eq!(pick(zero, &[Gz]), None, "{zero}");
+        }
+        assert_eq!(pick("gzip;q=0.001", &[Gz]), Some(Gz));
+    }
+
+    #[test]
+    fn star_accepts_the_rest() {
+        assert_eq!(pick("*", &[Zst, Br]), Some(Zst));
+        // A coding named with q=0 is not rescued by the star.
+        assert_eq!(pick("br;q=0, *", &[Br, Zst, Gz]), Some(Zst));
+        assert_eq!(pick("*, br;q=0", &[Br]), None);
+        assert_eq!(pick("*;q=0", &[Br, Zst, Gz]), None);
+        assert_eq!(pick("*;q=0, gzip", &[Br, Gz]), Some(Gz));
+        // The star's own weight is the weight of each coding it stands for.
+        assert_eq!(pick("gzip;q=0.5, *", &[Gz, Br]), Some(Br));
+        assert_eq!(pick("gzip, *;q=0.5", &[Br, Gz]), Some(Gz));
+    }
+
+    #[test]
+    fn configured_order_breaks_ties() {
+        assert_eq!(pick("gzip, br, zstd", &[Br, Zst, Gz]), Some(Br));
+        assert_eq!(pick("gzip, br, zstd", &[Gz, Br, Zst]), Some(Gz));
+        assert_eq!(pick("gzip;q=0.8, br;q=0.8", &[Br, Gz]), Some(Br));
+        // Not a tie: the client's higher weight wins over the configured order.
+        assert_eq!(pick("gzip;q=0.9, br;q=0.8", &[Br, Gz]), Some(Gz));
+        // Only a configured coding is ever picked.
+        assert_eq!(pick("zstd, gzip;q=0.1", &[Gz]), Some(Gz));
+        assert_eq!(pick("zstd, br", &[Gz]), None);
+        assert_eq!(pick("gzip", &[]), None);
+    }
+
+    #[test]
+    fn no_accept_encoding_picks_nothing() {
+        assert_eq!(
+            pick_encoding(&acceptable_encodings(&HeaderMap::new()), &[Br, Zst, Gz]),
+            None
+        );
+        for v in [
+            "",
+            " ",
+            ",",
+            "identity",
+            "deflate, compress",
+            "identity;q=0",
+        ] {
+            assert_eq!(pick(v, &[Br, Zst, Gz]), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn coding_names_are_case_insensitive_and_x_gzip_is_gzip() {
+        assert_eq!(pick("GZip", &[Gz]), Some(Gz));
+        assert_eq!(pick("x-gzip", &[Gz]), Some(Gz));
+        assert_eq!(pick("X-GZIP;q=0, gzip", &[Gz]), None);
+        assert_eq!(pick("ZSTD", &[Zst]), Some(Zst));
+        assert_eq!(pick("Br", &[Br]), Some(Br));
+        // The sidecar's file extension is not a coding name.
+        assert_eq!(pick("gz, zst", &[Gz, Zst]), None);
+    }
+
+    // Regression caught: the first or the last mention of a coding wins, so
+    // `gzip, gzip;q=0` (or the reverse) serves a coding the client refused once.
+    #[test]
+    fn the_lowest_weight_wins_for_a_repeated_coding() {
+        assert_eq!(pick("gzip, gzip;q=0", &[Gz]), None);
+        assert_eq!(pick("gzip;q=0, gzip", &[Gz]), None);
+        assert_eq!(pick("*;q=0, *", &[Gz]), None);
+        assert_eq!(
+            pick("gzip;q=0.2, gzip;q=0.9, br;q=0.5", &[Gz, Br]),
+            Some(Br)
+        );
+    }
+
+    // Regression caught: a list member that does not parse is skipped, so the rest of a
+    // header we do not understand still picks a coding (`gzip;q=zero, *` would serve gzip
+    // through the star).
+    #[test]
+    fn a_malformed_accept_encoding_picks_nothing() {
+        for v in [
+            "gzip;q=zero, *",
+            "gzip;q=2",
+            "gzip;q=1.5",
+            "gzip;q=1.001",
+            "gzip;q=0.0001",
+            "gzip;q=-1",
+            "gzip;q=+1",
+            "gzip;q=",
+            "gzip;q",
+            "gzip;",
+            "gzip;level=9",
+            "gzip;q=1;q=1",
+            "gzip br",
+            ";q=1",
+            "gz ip, br",
+            "gzip;q=.5",
+            "gzip;q=1e0",
+            "gzip;q=NaN",
+            "gzip;q=inf",
+            "\"gzip\"",
+            "gzip/br",
+        ] {
+            let h = headers(&[(&ACCEPT_ENCODING, v), (&ACCEPT_ENCODING, "br")]);
+            assert_eq!(acceptable_encodings(&h), Vec::new(), "{v:?}");
+            assert_eq!(pick(v, &[Br, Zst, Gz]), None, "{v:?}");
+        }
+        // Bytes that are not visible ASCII.
+        let mut h = HeaderMap::new();
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_bytes(b"gzip, \xe9").unwrap(),
+        );
+        assert_eq!(acceptable_encodings(&h), Vec::new());
+    }
+
+    // The limit: `MAX_ACCEPT_ENCODINGS` members are read; one more and the header is not
+    // negotiated at all (the original file answers).
+    #[test]
+    fn an_accept_encoding_list_is_read_up_to_its_limit_and_no_further() {
+        let at = vec!["gzip"; MAX_ACCEPT_ENCODINGS].join(", ");
+        let h = headers(&[(&ACCEPT_ENCODING, &at)]);
+        assert_eq!(acceptable_encodings(&h).len(), MAX_ACCEPT_ENCODINGS);
+        assert_eq!(pick(&at, &[Gz]), Some(Gz));
+        let over = vec!["gzip"; MAX_ACCEPT_ENCODINGS + 1].join(", ");
+        let h = headers(&[(&ACCEPT_ENCODING, &over)]);
+        assert_eq!(acceptable_encodings(&h), Vec::new());
+        assert_eq!(pick(&over, &[Gz]), None);
+        // The limit counts across header lines, and empty members do not count.
+        let lines: Vec<_> = (0..=MAX_ACCEPT_ENCODINGS)
+            .map(|_| (&ACCEPT_ENCODING, "br"))
+            .collect();
+        assert_eq!(acceptable_encodings(&headers(&lines)), Vec::new());
+        let padded = format!("{},,,,", at);
+        assert_eq!(pick(&padded, &[Gz]), Some(Gz));
+    }
+
+    // A weight that is not a number between 0 and 1 (only a caller other than
+    // `acceptable_encodings` can pass one) never picks a coding and never panics.
+    #[test]
+    fn a_weight_out_of_range_never_picks() {
+        for q in [f32::NAN, -1.0, 0.0, -0.0, f32::NEG_INFINITY] {
+            assert_eq!(pick_encoding(&[("gzip".to_owned(), q)], &[Gz]), None);
+            assert_eq!(pick_encoding(&[("*".to_owned(), q)], &[Gz]), None);
+        }
+        assert_eq!(
+            pick_encoding(
+                &[("gzip".to_owned(), f32::NAN), ("br".to_owned(), 0.1)],
+                &[Gz, Br]
+            ),
+            Some(Br)
+        );
     }
 }

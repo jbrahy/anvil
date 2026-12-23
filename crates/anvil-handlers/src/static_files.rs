@@ -35,13 +35,23 @@
 //! only `If-Modified-Since` compares whole seconds, so a file changed within the same
 //! second as the date it was last served is answered 304; that is inherent to the header,
 //! and `If-None-Match` (which also carries the length) is the exact check.
+//!
+//! Pre-compressed sidecars: with `precompressed` set, a file that resolved (directly, as
+//! an `index`, through `try_files` or as the `fallback`) may be answered with a sibling
+//! named after it plus `.br`, `.zst` or `.gz`, when the request's `Accept-Encoding`
+//! allows that coding (see [`sidecar`] for when a sibling is used). The sibling is chosen
+//! by its name alone, its bytes are never inspected, and it is sent with
+//! `Content-Encoding` and the media type of the original's name. Its validators, length
+//! and any range are its own: they describe the handle that was read. Every answer about
+//! such a file carries `Vary: Accept-Encoding`, whichever representation was sent.
 
 use crate::http_cache::{self, Conditional, RangeOutcome};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_config::schema::{Precompressed, StaticFiles};
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_RANGES, ALLOW, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION,
+    ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
+    LOCATION, VARY,
 };
 use http::{HeaderValue, Method, StatusCode};
 use rustix::fs::{Mode, OFlags};
@@ -68,10 +78,10 @@ pub struct StaticFilesConfig {
     /// Templates tried in order for a request path; empty keeps the directory redirect
     /// and `index`.
     try_files: Arc<[String]>,
+    /// Sidecar codings looked for, in order of preference; empty for none.
+    precompressed: Arc<[Precompressed]>,
     // The fields below are validated and stored by Task 1; serving uses them from the
     // later tasks named in each reason.
-    #[expect(dead_code, reason = "used by the precompressed task")]
-    precompressed: Vec<Precompressed>,
     /// Status to the page's bytes, opened and checked at build.
     #[expect(dead_code, reason = "used by the error pages task")]
     error_pages: BTreeMap<u16, Bytes>,
@@ -249,7 +259,7 @@ impl StaticFilesConfig {
             fallback: s.fallback.clone(),
             index: s.index.clone().into(),
             try_files: s.try_files.clone().into(),
-            precompressed: s.precompressed.clone(),
+            precompressed: s.precompressed.clone().into(),
             error_pages,
             deny: s.deny.clone(),
         })
@@ -342,6 +352,8 @@ enum Resolved {
         /// Weak, from the open handle's length and mtime.
         etag: String,
         last_modified: SystemTime,
+        /// The coding of `body` when it is a sidecar's; `None` for the file itself.
+        encoding: Option<Precompressed>,
     },
     /// A directory, reached without a trailing `/`: redirect to the request's path with
     /// one added (see [`directory_location`]).
@@ -366,6 +378,7 @@ impl StaticFilesHandler {
                 body,
                 etag,
                 last_modified,
+                encoding,
             } => {
                 // Order is RFC 9110 13.2.2: the conditional first, then `Range`. The slice
                 // is cut from the bytes of the open handle, never from a second look at
@@ -417,6 +430,22 @@ impl StaticFilesHandler {
                 if matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
                     h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 }
+                // The coding of the bytes sent (or, for HEAD, that GET would send).
+                if let Some(encoding) = encoding
+                    && matches!(status_code, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+                {
+                    h.insert(
+                        CONTENT_ENCODING,
+                        HeaderValue::from_static(http_cache::coding_name(encoding)),
+                    );
+                }
+                // Which representation answers (its bytes, length, validators, and so the
+                // 304 and 416 too) depends on `Accept-Encoding` whenever a sidecar could be
+                // chosen, also when none was: a cache must not reuse this answer for a
+                // request with another `Accept-Encoding`.
+                if !self.config.precompressed.is_empty() {
+                    h.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
                 // Digits and ASCII only; were it not, the header is left off.
                 if let Some(v) = content_range.and_then(|c| HeaderValue::from_str(&c).ok()) {
                     h.insert(CONTENT_RANGE, v);
@@ -459,6 +488,7 @@ impl StaticFilesHandler {
         let fallback = self.config.fallback.clone();
         let index = Arc::clone(&self.config.index);
         let try_files = Arc::clone(&self.config.try_files);
+        let encodings = encoding_order(request.headers(), &self.config.precompressed);
         let path = request.path().to_owned();
         let slot = request.slot();
         #[cfg(test)]
@@ -477,6 +507,7 @@ impl StaticFilesHandler {
                 fallback: fallback.as_deref(),
                 index: &index,
                 try_files: &try_files,
+                encodings: &encodings,
             };
             resolve_beneath(&root, &lookup, &path)
         })
@@ -491,6 +522,27 @@ struct Lookup<'a> {
     fallback: Option<&'a str>,
     index: &'a [String],
     try_files: &'a [String],
+    /// The sidecar codings this request may be answered with, best first (see
+    /// [`encoding_order`]); empty for none.
+    encodings: &'a [Precompressed],
+}
+
+/// The configured sidecar codings the request's `Accept-Encoding` allows, in the order
+/// to try them: [`http_cache::pick_encoding`]'s pick, then its pick among the rest, and
+/// so on. Empty when none is configured (the header is not read then) or none is allowed.
+fn encoding_order(headers: &http::HeaderMap, configured: &[Precompressed]) -> Vec<Precompressed> {
+    if configured.is_empty() {
+        return Vec::new();
+    }
+    let accepted = http_cache::acceptable_encodings(headers);
+    let mut left = configured.to_vec();
+    let mut order = Vec::with_capacity(left.len());
+    // Ends: every pick is one of `left`, and is taken out of it.
+    while let Some(pick) = http_cache::pick_encoding(&accepted, &left) {
+        left.retain(|e| *e != pick);
+        order.push(pick);
+    }
+    order
 }
 
 /// `path` (decoded, no `.`/`..` segment, always starting with `/`) opened beneath `root`;
@@ -513,12 +565,10 @@ fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved 
         Opened::Refused => Resolved::NotFound,
         // `/file/`: a file is not a directory, and is served at one URL only.
         Opened::File(..) if path.ends_with('/') => Resolved::NotFound,
-        Opened::File(file, meta) => serve(file, meta, rel),
+        Opened::File(file, meta) => serve_negotiated(root, rel, file, meta, lookup.encodings),
         Opened::Dir(_) if !path.ends_with('/') => Resolved::Redirect,
-        Opened::Dir(dir) => {
-            index_of(&dir, lookup.index).unwrap_or_else(|| fall_back(root, lookup.fallback))
-        }
-        Opened::Missing => fall_back(root, lookup.fallback),
+        Opened::Dir(dir) => index_of(&dir, lookup).unwrap_or_else(|| fall_back(root, lookup)),
+        Opened::Missing => fall_back(root, lookup),
     }
 }
 
@@ -526,10 +576,12 @@ fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved 
 /// or missing passes to the next; one that is refused (a link, a FIFO) is a 404 at once,
 /// so a refused name never lets a later one answer in its place. `None` when no name
 /// served: the fallback may answer.
-fn index_of(dir: &OwnedFd, index: &[String]) -> Option<Resolved> {
-    for name in index {
+fn index_of(dir: &OwnedFd, lookup: &Lookup<'_>) -> Option<Resolved> {
+    for name in lookup.index {
         match open_beneath(dir, name) {
-            Opened::File(file, meta) => return Some(serve(file, meta, name)),
+            Opened::File(file, meta) => {
+                return Some(serve_negotiated(dir, name, file, meta, lookup.encodings));
+            }
             Opened::Refused => return Some(Resolved::NotFound),
             Opened::Dir(_) | Opened::Missing => {}
         }
@@ -557,47 +609,133 @@ fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
         }
         let rel = candidate.trim_start_matches('/');
         match open_beneath(root, rel) {
-            Opened::File(file, meta) => return serve(file, meta, rel),
+            Opened::File(file, meta) => {
+                return serve_negotiated(root, rel, file, meta, lookup.encodings);
+            }
             Opened::Refused => return Resolved::NotFound,
             Opened::Dir(_) | Opened::Missing => {}
         }
     }
-    fall_back(root, lookup.fallback)
+    fall_back(root, lookup)
 }
 
 /// The fallback file, when one is set and it opens beneath `root` as a regular file; a
 /// 404 otherwise.
-fn fall_back(root: &OwnedFd, fallback: Option<&str>) -> Resolved {
-    match fallback {
+fn fall_back(root: &OwnedFd, lookup: &Lookup<'_>) -> Resolved {
+    match lookup.fallback {
         Some(fb) => match open_beneath(root, fb) {
-            Opened::File(file, meta) => serve(file, meta, fb),
+            Opened::File(file, meta) => serve_negotiated(root, fb, file, meta, lookup.encodings),
             Opened::Dir(_) | Opened::Refused | Opened::Missing => Resolved::NotFound,
         },
         None => Resolved::NotFound,
     }
 }
 
+/// The answer for an opened regular file `rel` beneath `dir`: the first of `encodings`
+/// that has a usable [`sidecar`], else the file itself ([`serve`]).
+///
+/// The file's own length is checked first, so a file over [`MAX_FILE_LEN`] is the same
+/// server error whatever the request accepts; a small sidecar never makes it servable
+/// for some requests only.
+fn serve_negotiated(
+    dir: &OwnedFd,
+    rel: &str,
+    file: std::fs::File,
+    meta: FileMeta,
+    encodings: &[Precompressed],
+) -> Resolved {
+    if meta.len > MAX_FILE_LEN {
+        return Resolved::TooBig;
+    }
+    encodings
+        .iter()
+        .find_map(|encoding| sidecar(dir, rel, &meta, *encoding))
+        .unwrap_or_else(|| serve(file, meta, rel))
+}
+
+/// What a sidecar's file name adds to its original's.
+fn sidecar_suffix(encoding: Precompressed) -> &'static str {
+    match encoding {
+        Precompressed::Br => "br",
+        Precompressed::Zst => "zst",
+        Precompressed::Gz => "gz",
+    }
+}
+
+/// The pre-compressed sibling of the opened file `rel` beneath `dir` for one coding, read
+/// in full, or `None` when there is none to use and the next coding or the file itself
+/// answers. The sibling is `rel` plus `.br`, `.zst` or `.gz`, opened by [`open_beneath`]
+/// from the same `dir`, so a link, a FIFO, a socket, a device or a directory under that
+/// name is not used. It is used only when it is:
+///
+/// - a name that could be requested itself (the hidden, backup and invisible-character
+///   refusals, which the original's name has passed already);
+/// - not older than the original (`original` is the open original's metadata), so one
+///   left from an earlier version of the file is not sent in its place;
+/// - not empty (no coding encodes anything as zero bytes; an empty one is a write that
+///   has only begun) and within [`MAX_FILE_LEN`];
+/// - read to exactly the length its own `fstat` gave, so one that is being written is
+///   not sent as a cut or mixed stream.
+///
+/// Its ETag carries the coding (`-br`, `-zst`, `-gz`) and, like its `Last-Modified` and
+/// length, comes from the sibling's own handle. The media type is the original's.
+fn sidecar(
+    dir: &OwnedFd,
+    rel: &str,
+    original: &FileMeta,
+    encoding: Precompressed,
+) -> Option<Resolved> {
+    let suffix = sidecar_suffix(encoding);
+    let name = format!("{rel}.{suffix}");
+    if has_hidden_segment(&name) || name.chars().any(is_default_ignorable) {
+        return None;
+    }
+    let Opened::File(file, meta) = open_beneath(dir, &name) else {
+        return None;
+    };
+    if meta.mtime < original.mtime || meta.len == 0 || meta.len > MAX_FILE_LEN {
+        return None;
+    }
+    let body = read_opened(file).ok()??;
+    if u64::try_from(body.len()).ok() != Some(meta.len) {
+        return None;
+    }
+    Some(Resolved::File {
+        content_type: content_type(Path::new(rel)),
+        body: Bytes::from(body),
+        etag: http_cache::weak_etag(meta.len, mtime_nanos(meta.mtime), Some(suffix)),
+        last_modified: meta.mtime,
+        encoding: Some(encoding),
+    })
+}
+
 /// An opened regular file read in full, refused past [`MAX_FILE_LEN`]: first on the
 /// length `fstat` gave, then on the bytes actually read, so a file that grows while it is
-/// read is refused rather than read past the cap.
+/// read is refused rather than read past the cap. The file itself, never a sidecar.
 fn serve(file: std::fs::File, meta: FileMeta, name: &str) -> Resolved {
     if meta.len > MAX_FILE_LEN {
         return Resolved::TooBig;
     }
-    #[cfg(test)]
-    if let Some(seam) = AFTER_OPEN.with(|a| a.borrow().clone()) {
-        seam();
-    }
-    match read_capped(file, MAX_FILE_LEN) {
+    match read_opened(file) {
         Ok(Some(body)) => Resolved::File {
             content_type: content_type(Path::new(name)),
             body: Bytes::from(body),
             etag: http_cache::weak_etag(meta.len, mtime_nanos(meta.mtime), None),
             last_modified: meta.mtime,
+            encoding: None,
         },
         Ok(None) => Resolved::TooBig,
         Err(_) => Resolved::NotFound,
     }
+}
+
+/// All of an opened file, or `None` when it holds more than [`MAX_FILE_LEN`] bytes.
+fn read_opened(file: std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(test)]
+    if let Some(seam) = AFTER_OPEN.with(|a| a.borrow().clone()) {
+        seam();
+    }
+    read_capped(file, MAX_FILE_LEN)
 }
 
 /// Nanoseconds since the epoch, negative before it.
@@ -801,8 +939,8 @@ mod tests {
     use anvil_config::schema::StaticFiles;
     use http::HeaderMap;
     use http::header::{
-        ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-        LAST_MODIFIED, RANGE,
+        ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE,
+        IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE, VARY,
     };
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -2422,5 +2560,522 @@ mod tests {
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header(&r, CONTENT_RANGE), "bytes 4-8/9");
         assert_eq!(body(r).await, b"bytes");
+    }
+
+    use Precompressed::{Br, Gz, Zst};
+
+    /// A handler over `dir` with these `precompressed` codings and the other keys at their
+    /// defaults.
+    fn sidecar_handler(dir: &Path, precompressed: &[Precompressed]) -> StaticFilesHandler {
+        let mut s = schema(dir, None);
+        s.precompressed = precompressed.to_vec();
+        StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap())
+    }
+
+    fn accepting(method: Method, path: &str, accept_encoding: &str) -> HandlerRequest {
+        conditional(method, path, &[(ACCEPT_ENCODING, accept_encoding)])
+    }
+
+    const CSS: &[u8] = b"body { margin: 0 }";
+    /// Stand-ins for compressed bytes: a sidecar is chosen by name, never by content.
+    const CSS_BR: &[u8] = b"BR:a.css";
+    const CSS_ZST: &[u8] = b"ZSTD:a.css!";
+    const CSS_GZ: &[u8] = b"GZIP:a.css!!";
+
+    /// `name` in `dir` with these bytes and this mtime in seconds.
+    fn put(dir: &Path, name: &str, bytes: &[u8], secs: u64) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        set_mtime(&dir.join(name), secs);
+    }
+
+    /// A root holding `a.css` and a newer `.br`, `.zst` and `.gz` sidecar of it.
+    fn css_root() -> TempDir {
+        let dir = tempdir();
+        put(dir.path(), "a.css", CSS, 1_000_000_000);
+        put(dir.path(), "a.css.br", CSS_BR, 1_000_000_060);
+        put(dir.path(), "a.css.zst", CSS_ZST, 1_000_000_061);
+        put(dir.path(), "a.css.gz", CSS_GZ, 1_000_000_062);
+        dir
+    }
+
+    /// Asserts `r` is the original `a.css`, whole, with no `Content-Encoding`.
+    async fn assert_original(r: Response, why: &str) {
+        assert_eq!(r.status(), StatusCode::OK, "{why}");
+        assert!(r.headers().get(CONTENT_ENCODING).is_none(), "{why}");
+        assert_eq!(header(&r, CONTENT_TYPE), "text/css; charset=utf-8", "{why}");
+        assert_eq!(header(&r, VARY), "Accept-Encoding", "{why}");
+        assert_eq!(body(r).await, CSS, "{why}");
+    }
+
+    // Regression caught: the handler never looks for a sidecar, so a client that accepts
+    // `br` is sent the uncompressed file.
+    #[tokio::test]
+    async fn serves_the_br_sidecar_with_content_encoding_and_the_original_content_type() {
+        let dir = css_root();
+        let h = sidecar_handler(dir.path(), &[Br, Zst, Gz]);
+        for (accept, coding, want) in [
+            ("br", "br", CSS_BR),
+            ("zstd", "zstd", CSS_ZST),
+            ("gzip", "gzip", CSS_GZ),
+            ("gzip, deflate, br, zstd", "br", CSS_BR),
+            ("br;q=0, gzip", "gzip", CSS_GZ),
+            ("br;q=0.1, gzip;q=0.2, zstd;q=0.3", "zstd", CSS_ZST),
+            ("*", "br", CSS_BR),
+        ] {
+            let r = h.run(&accepting(Method::GET, "/a.css", accept)).await;
+            assert_eq!(r.status(), StatusCode::OK, "{accept}");
+            assert_eq!(header(&r, CONTENT_ENCODING), coding, "{accept}");
+            assert_eq!(header(&r, CONTENT_TYPE), "text/css; charset=utf-8");
+            assert_eq!(header(&r, VARY), "Accept-Encoding");
+            assert_eq!(header(&r, ACCEPT_RANGES), "bytes");
+            assert_eq!(body(r).await, want, "{accept}");
+        }
+        // HEAD: the same headers, no body.
+        let r = h.run(&accepting(Method::HEAD, "/a.css", "br")).await;
+        assert_eq!(header(&r, CONTENT_ENCODING), "br");
+        assert_eq!(header(&r, CONTENT_TYPE), "text/css; charset=utf-8");
+        assert!(body(r).await.is_empty());
+        // Validators are the sidecar's own: it is the handle that was read.
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_eq!(header(&r, LAST_MODIFIED), "Sun, 09 Sep 2001 01:47:40 GMT");
+        // Nothing the client accepts, or nothing it sent: the original.
+        for accept in [
+            "identity",
+            "deflate",
+            "br;q=0, gzip;q=0, zstd;q=0",
+            "gzip;q=x",
+        ] {
+            let r = h.run(&accepting(Method::GET, "/a.css", accept)).await;
+            assert_original(r, accept).await;
+        }
+        assert_original(h.run(&request(Method::GET, "/a.css")).await, "none").await;
+        // A coding the client accepts but the handler does not list is never looked for.
+        let h = sidecar_handler(dir.path(), &[Gz]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br, zstd")).await;
+        assert_original(r, "not configured").await;
+        // With none configured the sidecars are just files beside it.
+        let h = sidecar_handler(dir.path(), &[]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert!(r.headers().get(CONTENT_ENCODING).is_none());
+        assert_eq!(body(r).await, CSS);
+    }
+
+    // Regression caught: only the first acceptable coding is tried, so a missing `.br`
+    // sends the original although an accepted `.gz` is there.
+    #[tokio::test]
+    async fn a_missing_sidecar_passes_to_the_next_accepted_coding() {
+        let dir = css_root();
+        std::fs::remove_file(dir.path().join("a.css.br")).unwrap();
+        let h = sidecar_handler(dir.path(), &[Br, Zst, Gz]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+        assert_eq!(header(&r, CONTENT_ENCODING), "gzip");
+        assert_eq!(body(r).await, CSS_GZ);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "no br").await;
+    }
+
+    // Regression caught: sidecars are looked up for a directly named file only, so an
+    // index page, a `try_files` hit and the fallback are always sent uncompressed.
+    #[tokio::test]
+    async fn a_sidecar_is_served_for_a_file_reached_by_index_try_files_or_fallback() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        put(p, "d/index.html", b"<p>index</p>", 1_000_000_000);
+        put(p, "d/index.html.br", b"BR:index", 1_000_000_001);
+        put(p, "about.html", b"<p>about</p>", 1_000_000_000);
+        put(p, "about.html.br", b"BR:about", 1_000_000_001);
+        put(p, "shell.html", b"<p>shell</p>", 1_000_000_000);
+        put(p, "shell.html.br", b"BR:shell", 1_000_000_001);
+        let build = |try_files: &[&str]| {
+            let mut s = schema(p, Some("shell.html"));
+            s.try_files = try_files.iter().map(|t| (*t).to_owned()).collect();
+            s.precompressed = vec![Br];
+            StaticFilesHandler::new(StaticFilesConfig::from_schema("t", &s).unwrap())
+        };
+        let plain = build(&[]);
+        let templated = build(&["{path}", "{path}.html", "{path}/index.html"]);
+        for (h, path, want) in [
+            (&plain, "/d/", &b"BR:index"[..]),
+            (&plain, "/nothing/here", b"BR:shell"),
+            (&templated, "/about", b"BR:about"),
+            (&templated, "/about.html", b"BR:about"),
+            (&templated, "/d", b"BR:index"),
+            (&templated, "/nothing", b"BR:shell"),
+        ] {
+            let r = h.run(&accepting(Method::GET, path, "br")).await;
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert_eq!(header(&r, CONTENT_ENCODING), "br", "{path}");
+            assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+            assert_eq!(header(&r, VARY), "Accept-Encoding");
+            assert_eq!(body(r).await, want, "{path}");
+        }
+    }
+
+    // Regression caught: `Vary` is sent only with a sidecar, so a shared cache stores the
+    // uncompressed answer and gives it to everyone, or the `br` one to a client without it.
+    #[tokio::test]
+    async fn vary_accept_encoding_is_set_even_when_the_original_is_sent() {
+        let dir = css_root();
+        put(dir.path(), "plain.txt", b"no sidecar", 1_000_000_000);
+        let h = sidecar_handler(dir.path(), &[Br]);
+        // 200 for the original, with and without a sidecar beside it.
+        assert_original(h.run(&request(Method::GET, "/a.css")).await, "200").await;
+        let r = h.run(&request(Method::GET, "/plain.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        let etag = header(&r, ETAG);
+        // 206, 304 and 416.
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/plain.txt",
+                &[(RANGE, "bytes=0-1")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/plain.txt",
+                &[(IF_NONE_MATCH, &etag)],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/plain.txt",
+                &[(RANGE, "bytes=99-")],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        // And for each status when the sidecar is what answers.
+        let br = accepting(Method::GET, "/a.css", "br");
+        let r = h.run(&br).await;
+        let br_etag = header(&r, ETAG);
+        let r = h
+            .run(&conditional(
+                Method::HEAD,
+                "/a.css",
+                &[(ACCEPT_ENCODING, "br"), (IF_NONE_MATCH, &br_etag)],
+            ))
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        assert!(r.headers().get(CONTENT_ENCODING).is_none());
+        // With no `precompressed` the answer does not depend on the header: no `Vary`.
+        let h = sidecar_handler(dir.path(), &[]);
+        let r = h.run(&br).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get(VARY).is_none());
+    }
+
+    // Regression caught: the sidecar is opened by following links, so a link named
+    // `a.css.br` serves whatever it points at, outside the root included.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_symlinked_sidecar_is_ignored_and_the_original_is_sent() {
+        let outside = tempdir();
+        put(outside.path(), "secret", b"top secret", 1_500_000_000);
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "a.css", CSS, 1_000_000_000);
+        put(p, "real.br", CSS_BR, 1_500_000_000);
+        for target in [outside.path().join("secret"), "real.br".into()] {
+            let link = p.join("a.css.br");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let h = sidecar_handler(p, &[Br, Gz]);
+            let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+            assert_original(r, &format!("{target:?}")).await;
+        }
+        // A real sidecar for the next coding still answers.
+        put(p, "a.css.gz", CSS_GZ, 1_000_000_001);
+        let h = sidecar_handler(p, &[Br, Gz]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+        assert_eq!(header(&r, CONTENT_ENCODING), "gzip");
+        assert_eq!(body(r).await, CSS_GZ);
+        // A sidecar reached through a linked directory is never reached at all.
+        std::fs::create_dir(p.join("real")).unwrap();
+        put(p, "real/b.css", CSS, 1_000_000_000);
+        put(p, "real/b.css.br", CSS_BR, 1_000_000_001);
+        std::os::unix::fs::symlink("real", p.join("alias")).unwrap();
+        let r = h.run(&accepting(Method::GET, "/alias/b.css", "br")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Regression caught: a sidecar name that is a FIFO blocks the worker waiting for a
+    // writer, or one that is a directory turns a good file into an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(unix)]
+    async fn a_sidecar_that_is_a_directory_or_fifo_is_ignored() {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "a.css", CSS, 1_000_000_000);
+        std::fs::create_dir(p.join("a.css.br")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(p.join("a.css.gz"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let h = sidecar_handler(p, &[Br, Gz]);
+        for accept in ["br", "gzip", "br, gzip"] {
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                h.run(&accepting(Method::GET, "/a.css", accept)),
+            )
+            .await
+            .expect("a FIFO sidecar blocked the request");
+            assert_original(r, accept).await;
+        }
+    }
+
+    // Regression caught: a sidecar left over from an earlier version of the file is sent
+    // in place of the file as it is now.
+    #[tokio::test]
+    async fn a_sidecar_older_than_its_original_is_ignored() {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "a.css", CSS, 1_000_000_000);
+        put(p, "a.css.br", CSS_BR, 999_999_999);
+        put(p, "a.css.gz", CSS_GZ, 1_000_000_000);
+        let h = sidecar_handler(p, &[Br, Gz]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "older").await;
+        // The stale one is skipped, not final: a current sidecar of the next coding answers.
+        // One with the very same mtime is current.
+        let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+        assert_eq!(header(&r, CONTENT_ENCODING), "gzip");
+        assert_eq!(body(r).await, CSS_GZ);
+        // Touching the original makes every sidecar stale at once.
+        set_mtime(&p.join("a.css"), 1_000_000_001);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br, gzip")).await;
+        assert_original(r, "touched").await;
+    }
+
+    // Regression caught: the sidecar's ETag is built like the original's, so when both have
+    // the same length and mtime a cache revalidates one representation with the other's tag
+    // and keeps serving the wrong bytes.
+    #[tokio::test]
+    async fn etag_differs_per_encoding() {
+        let dir = tempdir();
+        let p = dir.path();
+        // Same length and same mtime everywhere: only the tag can tell them apart.
+        for name in ["a.css", "a.css.br", "a.css.zst", "a.css.gz"] {
+            put(p, name, b"12345", 1_000_000_000);
+        }
+        let h = sidecar_handler(p, &[Br, Zst, Gz]);
+        let mut seen = Vec::new();
+        for (accept, want) in [
+            ("identity", "W/\"5-de0b6b3a7640000\""),
+            ("br", "W/\"5-de0b6b3a7640000-br\""),
+            ("zstd", "W/\"5-de0b6b3a7640000-zst\""),
+            ("gzip", "W/\"5-de0b6b3a7640000-gz\""),
+        ] {
+            let r = h.run(&accepting(Method::GET, "/a.css", accept)).await;
+            assert_eq!(header(&r, ETAG), want, "{accept}");
+            seen.push((accept, header(&r, ETAG)));
+        }
+        // Each representation revalidates with its own tag only.
+        for (accept, etag) in &seen {
+            for (other, _) in &seen {
+                let r = h
+                    .run(&conditional(
+                        Method::GET,
+                        "/a.css",
+                        &[(ACCEPT_ENCODING, other), (IF_NONE_MATCH, etag)],
+                    ))
+                    .await;
+                let want = if accept == other {
+                    StatusCode::NOT_MODIFIED
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(r.status(), want, "{etag} sent with {other}");
+                if accept == other {
+                    assert_eq!(&header(&r, ETAG), etag);
+                }
+            }
+        }
+    }
+
+    // Regression caught: the range is cut from the original while the headers describe the
+    // sidecar (or the reverse), so a resumed download splices two representations.
+    #[tokio::test]
+    async fn range_applies_to_the_chosen_representation() {
+        let dir = css_root();
+        let h = sidecar_handler(dir.path(), &[Br]);
+        let with = |more: &[(http::HeaderName, &str)]| {
+            let mut hs = vec![(ACCEPT_ENCODING, "br")];
+            hs.extend_from_slice(more);
+            conditional(Method::GET, "/a.css", &hs)
+        };
+        let full = h.run(&with(&[])).await;
+        let etag = header(&full, ETAG);
+        let r = h.run(&with(&[(RANGE, "bytes=3-")])).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes 3-7/8");
+        assert_eq!(header(&r, CONTENT_ENCODING), "br");
+        assert_eq!(header(&r, CONTENT_TYPE), "text/css; charset=utf-8");
+        assert_eq!(header(&r, VARY), "Accept-Encoding");
+        assert_eq!(header(&r, ETAG), etag);
+        assert_eq!(body(r).await, &CSS_BR[3..]);
+        // Past the sidecar's end, though inside the original: 416 over the sidecar's length.
+        let r = h.run(&with(&[(RANGE, "bytes=10-12")])).await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes */8");
+        assert!(r.headers().get(CONTENT_ENCODING).is_none());
+        // The same range without the coding is cut from the original.
+        let r = h
+            .run(&conditional(
+                Method::GET,
+                "/a.css",
+                &[(RANGE, "bytes=10-12")],
+            ))
+            .await;
+        assert_eq!(header(&r, CONTENT_RANGE), "bytes 10-12/18");
+        assert!(r.headers().get(CONTENT_ENCODING).is_none());
+        assert_eq!(body(r).await, &CSS[10..=12]);
+        // `If-Range` never matches a weak tag: the whole sidecar, as a 200.
+        let r = h
+            .run(&with(&[(RANGE, "bytes=3-"), (IF_RANGE, &etag)]))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, CONTENT_ENCODING), "br");
+        assert_eq!(body(r).await, CSS_BR);
+    }
+
+    // The cap, at its limit: a sidecar of exactly `MAX_FILE_LEN` bytes is served, one byte
+    // more and it is ignored (never a 500 for a file that is itself servable).
+    #[tokio::test]
+    async fn a_sidecar_over_the_cap_is_ignored_and_the_original_sent() {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "a.css", CSS, 1_000_000_000);
+        let sized = |len: u64| {
+            // Sparse: the length without writing that many bytes.
+            let f = std::fs::File::create(p.join("a.css.br")).unwrap();
+            f.set_len(len).unwrap();
+            drop(f);
+            set_mtime(&p.join("a.css.br"), 1_000_000_001);
+        };
+        let h = sidecar_handler(p, &[Br]);
+        sized(MAX_FILE_LEN + 1);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "over the cap").await;
+        sized(MAX_FILE_LEN);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, CONTENT_ENCODING), "br");
+        assert_eq!(body(r).await.len() as u64, MAX_FILE_LEN);
+    }
+
+    // Regression caught: a file over the cap is a 500 without `Accept-Encoding` and a 200
+    // with it, because its small sidecar is under the cap: a big file that works for some
+    // request shapes only.
+    #[tokio::test]
+    async fn an_original_over_the_cap_is_a_server_error_even_with_a_small_sidecar() {
+        let dir = tempdir();
+        let p = dir.path();
+        let f = std::fs::File::create(p.join("big.css")).unwrap();
+        f.set_len(MAX_FILE_LEN + 1).unwrap();
+        drop(f);
+        set_mtime(&p.join("big.css"), 1_000_000_000);
+        put(p, "big.css.br", CSS_BR, 1_000_000_001);
+        let h = sidecar_handler(p, &[Br]);
+        for accept in ["br", "identity"] {
+            for method in [Method::GET, Method::HEAD] {
+                let r = h.run(&accepting(method, "/big.css", accept)).await;
+                assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR, "{accept}");
+                assert!(body(r).await.is_empty());
+            }
+        }
+    }
+
+    // Regression caught: a sidecar truncated by a build that is still writing it (`> x.br`)
+    // is sent as the whole answer: zero bytes no decoder accepts.
+    #[tokio::test]
+    async fn an_empty_sidecar_is_ignored() {
+        let dir = tempdir();
+        let p = dir.path();
+        put(p, "a.css", CSS, 1_000_000_000);
+        put(p, "a.css.br", b"", 1_000_000_001);
+        let h = sidecar_handler(p, &[Br]);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "empty").await;
+    }
+
+    // Regression caught: a sidecar being written while it is read is sent with the length
+    // and ETag of the moment it was opened over a different number of bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sidecar_whose_length_changes_while_it_is_read_is_ignored() {
+        let dir = css_root();
+        let mut h = sidecar_handler(dir.path(), &[Br]);
+        h.after_open = Some({
+            let side = dir.path().join("a.css.br");
+            Arc::new(move || {
+                use std::io::Write;
+                let mut f = std::fs::File::options().append(true).open(&side).unwrap();
+                f.write_all(b"+more").unwrap();
+            })
+        });
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "grew").await;
+    }
+
+    // Regression caught: the sidecar's validators come from a second look at its path, so
+    // one replaced between open and read is sent with the new file's ETag over the old bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sidecar_replaced_after_open_keeps_etag_length_and_bytes_of_the_open_handle() {
+        let dir = css_root();
+        let side = dir.path().join("a.css.br");
+        let (old_len, old_mtime) = {
+            let m = std::fs::metadata(&side).unwrap();
+            (m.len(), m.modified().unwrap())
+        };
+        let mut h = sidecar_handler(dir.path(), &[Br]);
+        h.after_open = Some({
+            let (dir, side) = (dir.path().to_owned(), side.clone());
+            Arc::new(move || {
+                let new = dir.join("new.part");
+                std::fs::write(&new, b"BR:a replacement of another length").unwrap();
+                set_mtime(&new, 1_600_000_000);
+                std::fs::rename(&new, &side).unwrap();
+            })
+        });
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, CONTENT_ENCODING), "br");
+        assert_eq!(
+            header(&r, ETAG),
+            http_cache::weak_etag(old_len, mtime_nanos(old_mtime), Some("br"))
+        );
+        assert_eq!(
+            header(&r, LAST_MODIFIED),
+            http_cache::http_date(old_mtime).unwrap()
+        );
+        assert_eq!(body(r).await, CSS_BR);
+    }
+
+    // Regression caught: the sidecar lookup runs before the hidden-name refusal, so `/.env`
+    // with a `.env.br` beside it answers with the secret, compressed.
+    #[tokio::test]
+    async fn a_refused_path_is_still_404_with_a_sidecar_beside_it() {
+        let dir = tempdir();
+        let p = dir.path();
+        for name in [".env", "site.bak", "notes.txt~"] {
+            put(p, name, b"SECRET=1", 1_000_000_000);
+            put(p, &format!("{name}.br"), b"BR:secret", 1_000_000_001);
+        }
+        let h = sidecar_handler(p, &[Br]);
+        for path in ["/.env", "/site.bak", "/notes.txt~", "/.env.br"] {
+            let r = h.run(&accepting(Method::GET, path, "br")).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(body(r).await.is_empty(), "{path}");
+        }
     }
 }
