@@ -143,6 +143,18 @@ fn try_files_ok(t: &str) -> bool {
         && !suffix.contains("//")
 }
 
+/// Whether the `try_files` template `t` (already [`try_files_ok`]) expands to a name
+/// that is [never served](never_served) for every request path, because of its suffix
+/// alone: a hidden segment, a backup ending or a `deny` entry. Judged on the suffix
+/// behind a character that no backup ending and no `deny` entry can hold (`@`), standing
+/// for the end of any path: a refusal found there lies in the suffix, so it holds for
+/// every path. A suffix that is refused only together with some paths (`{path}ak`,
+/// which makes `site.bak` of `/site.b`) is not: that is judged per request.
+fn try_files_never_serves(t: &str, deny: &[String]) -> bool {
+    let suffix = t.strip_prefix("{path}").unwrap_or(t);
+    never_served(&format!("@{suffix}"), deny)
+}
+
 impl StaticFilesConfig {
     pub fn from_schema(name: &str, s: &StaticFiles) -> Result<StaticFilesConfig, String> {
         // Opened once, following a root that is a link (resolved at load), then checked
@@ -252,6 +264,19 @@ impl StaticFilesConfig {
                     ),
                 ));
             }
+        }
+        if let Some(bad) = s
+            .try_files
+            .iter()
+            .find(|t| try_files_never_serves(t, &deny))
+        {
+            return Err(key(
+                "try_files",
+                format!(
+                    "entry {bad:?} can never be served: whatever the path, it names a \
+                     hidden or backup file or one that ends in a deny entry"
+                ),
+            ));
         }
         let mut error_pages = BTreeMap::new();
         for (status, rel) in &s.error_pages {
@@ -776,7 +801,8 @@ fn encoding_order(headers: &http::HeaderMap, configured: &[Precompressed]) -> Ve
 /// or that names a regular file with a trailing `/`, is a 404 and never falls back.
 ///
 /// With `try_files` set the lookup is [`try_files`] alone: no directory redirect, no
-/// `index`, and a trailing `/` is trimmed rather than refused.
+/// `index`, and a trailing `/` is trimmed rather than refused (the bare `{path}`
+/// template then serves no file).
 fn resolve_beneath(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
     if never_served(path, lookup.deny) {
         return Resolved::NotFound;
@@ -827,8 +853,13 @@ fn index_of(dir: &OwnedFd, lookup: &Lookup<'_>) -> Option<Resolved> {
 /// candidate that is a directory or missing passes to the next; one that is refused (a
 /// link, a FIFO, a file where a directory was expected) is a 404 at once. When none
 /// serves, the `fallback` answers, else a 404.
+///
+/// The bare `{path}` template never serves a regular file to a path with a trailing `/`:
+/// it passes to the next, as it does for a directory. `{path}.html` and
+/// `{path}/index.html` answer `/about/` as they answer `/about`.
 fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
     let typed = path.trim_end_matches('/');
+    let slash = path.ends_with('/');
     for template in lookup.try_files {
         // The schema guarantees every template starts with `{path}`.
         let candidate = template.replacen("{path}", typed, 1);
@@ -837,6 +868,10 @@ fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
         }
         let rel = candidate.trim_start_matches('/');
         match open_beneath(root, rel) {
+            // `/report.pdf/` is not the URL of `report.pdf`: a path rule on the file's
+            // own URL (exact, or by its ending) does not match it. Only a template that
+            // adds a name of its own answers a path with a trailing `/`.
+            Opened::File(..) if slash && template == "{path}" => {}
             Opened::File(file, meta) => {
                 return serve_negotiated(root, rel, file, meta, lookup);
             }
@@ -1210,7 +1245,9 @@ fn compressed_forms(folded: &str) -> impl Iterator<Item = &str> {
 /// the two canonical singletons that are punctuation (the Greek question mark for `;`,
 /// the Greek varia for a backtick). The dotted capital and dotless small i are added
 /// because a filesystem that compares in upper case (NTFS) or by Turkic rules folds them
-/// to `i`. Folding more than a given filesystem does only refuses more; nothing is
+/// to `i`. U+0149 is written as U+02BC and `n`, its full case folding, which APFS
+/// compares by: the one entry here whose folded form is not ASCII alone, kept because it
+/// ends in an ASCII letter a `deny` entry can match. Folding more than a given filesystem does only refuses more; nothing is
 /// refused for holding one of these, so `stra\u{df}e.html` is served as it always was.
 fn fold(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -1228,6 +1265,7 @@ fn fold(segment: &str) -> String {
             '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
             '\u{37e}' => out.push(';'),
             '\u{1fef}' => out.push('`'),
+            '\u{149}' => out.push_str("\u{2bc}n"),
             _ => out.extend(c.to_lowercase()),
         }
     }
@@ -1261,6 +1299,105 @@ fn is_denied(path: &str, deny: &[String]) -> bool {
 /// so `deny` only ever adds to the built-in refusals.
 fn never_served(path: &str, deny: &[String]) -> bool {
     has_hidden_segment(path) || path.chars().any(is_default_ignorable) || is_denied(path, deny)
+}
+
+/// The most entries of a root read to tell whether its filesystem ignores letter case.
+const CASE_PROBE_ENTRIES: usize = 64;
+
+/// A file's device and inode: two names with the same pair are one file.
+type FileId = (u64, u64);
+
+/// The first [`CASE_PROBE_ENTRIES`] entries of `root` with their [`FileId`]s, links not
+/// followed. Empty when the directory cannot be read; an entry whose name is not UTF-8
+/// or that cannot be looked at is left out.
+fn root_entries(root: &Path) -> Vec<(String, FileId)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    dir.take(CASE_PROBE_ENTRIES)
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            Some((e.file_name().into_string().ok()?, (m.dev(), m.ino())))
+        })
+        .collect()
+}
+
+/// Whether the directory holding `entries` ignores letter case, told without writing to
+/// it: the first entry whose name has an ASCII letter is looked up again with the case of
+/// its letters swapped (`lookup`: `Some(None)` for nothing there, `None` when the lookup
+/// failed). The same file answers: case is ignored. Nothing answers, or another file
+/// does: it is kept. When the swapped name is itself one of `entries` the directory holds
+/// both spellings, which only one that keeps case can (two hard links to one file would
+/// otherwise look like folding). `None` when no entry can tell: none has a letter, or
+/// every lookup failed.
+fn folds_case(
+    entries: &[(String, FileId)],
+    lookup: impl Fn(&str) -> Option<Option<FileId>>,
+) -> Option<bool> {
+    for (name, id) in entries {
+        if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let swapped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if entries.iter().any(|(other, _)| *other == swapped) {
+            return Some(false);
+        }
+        if let Some(found) = lookup(&swapped) {
+            return Some(found == Some(*id));
+        }
+    }
+    None
+}
+
+/// A warning for `[handlers.static_files.<name>]` when `root` is on a filesystem that
+/// ignores letter case (APFS and NTFS by default, ext4 and f2fs with casefolding): a rule
+/// that matches a request path compares bytes, the filesystem does not, so `/MEMBERS/`
+/// opens `members/` while a rule on `/members/` does not match it. `None` when the root
+/// keeps case, and also when nothing can be decided (see [`folds_case`]): an empty root,
+/// no name with a letter among its first [`CASE_PROBE_ENTRIES`] entries, a root that
+/// cannot be read. Only the root's own directory is looked at, so a directory beneath it
+/// that folds case on its own (ext4 `chattr +F`) is not seen. Nothing is written.
+pub fn case_insensitive_root_warning(name: &str, root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let entries = root_entries(root);
+    let lookup = |swapped: &str| match std::fs::symlink_metadata(root.join(swapped)) {
+        Ok(m) => Some(Some((m.dev(), m.ino()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    folds_case(&entries, lookup)?.then(|| {
+        format!(
+            "[handlers.static_files.{name}] root {root:?} is on a filesystem that ignores \
+             letter case, so path rules do not protect the files under it: a rule that \
+             matches `/members/` does not match `/MEMBERS/`, which opens the same files. \
+             The hidden, backup and deny refusals of static_files do hold there. Serve \
+             from a filesystem that keeps case, or do not rely on a path rule to guard \
+             these files"
+        )
+    })
+}
+
+/// [`case_insensitive_root_warning`] for every `[handlers.static_files.<name>]` of
+/// `config` (roots already resolved, as a loaded config holds them): what `anvil
+/// validate` prints as warnings.
+pub fn root_warnings(config: &anvil_config::Config) -> Vec<String> {
+    config
+        .handlers
+        .static_files
+        .iter()
+        .filter_map(|(name, s)| case_insensitive_root_warning(name, &s.root))
+        .collect()
 }
 
 /// By extension, lowercase, matched exactly; `application/octet-stream` otherwise.
@@ -2851,9 +2988,11 @@ mod tests {
             ("/.env", "{path}.html"),
             // `/` trims to nothing, so `{path}.html` would be the file `.html`.
             ("/", "{path}.html"),
-            ("/x", "{path}.bak"),
-            ("/x", "{path}.swp"),
-            ("/d", "{path}/.hid"),
+            // A suffix that is a backup name only with this path. (One that is hidden or
+            // a backup name with every path, `{path}.bak` or `{path}/.hid`, is refused
+            // when the config is built.)
+            ("/x.b", "{path}ak"),
+            ("/x.s", "{path}wp"),
         ] {
             let h = lookup_handler(dir.path(), None, &["index.html"], &[entry]);
             let (status, b) = get(&h, path).await;
@@ -2865,8 +3004,8 @@ mod tests {
         }
         // A hidden candidate is skipped, never opened: the fallback answers, not `x.bak`.
         std::fs::write(p.join("shell.html"), b"shell").unwrap();
-        let h = lookup_handler(p, Some("shell.html"), &["index.html"], &["{path}.bak"]);
-        assert_eq!(get(&h, "/x").await, (StatusCode::OK, b"shell".to_vec()));
+        let h = lookup_handler(p, Some("shell.html"), &["index.html"], &["{path}ak"]);
+        assert_eq!(get(&h, "/x.b").await, (StatusCode::OK, b"shell".to_vec()));
     }
 
     #[tokio::test]
@@ -3831,14 +3970,15 @@ mod tests {
         put(p, "d/index.html", b"home", 1_000_000_000);
         let h = deny_handler(p, &[".html"], None, |_| {});
         assert_eq!(get(&h, "/d/").await, (StatusCode::NOT_FOUND, Vec::new()));
-        // `try_files`: `/dump` expands to `dump.sql`, in any case the template spells.
-        for template in ["{path}.sql", "{path}.SQL", "{path}.sql.gz"] {
+        // `try_files`: `/dump.s` expands to `dump.sql`, in any case the template spells.
+        // (A suffix that is denied with every path, `{path}.sql`, is refused at build.)
+        for template in ["{path}ql", "{path}QL", "{path}ql.gz"] {
             let h = deny_handler(p, &[".sql"], None, |s| {
                 s.try_files = vec![template.to_owned()];
             });
             put(p, "dump.sql.gz", b"GZ:secret", 1_000_000_001);
             assert_eq!(
-                get(&h, "/dump").await,
+                get(&h, "/dump.s").await,
                 (StatusCode::NOT_FOUND, Vec::new()),
                 "{template}"
             );
@@ -3847,14 +3987,17 @@ mod tests {
         }
         // A denied candidate is skipped: the next entry, then the fallback, answer.
         let h = deny_handler(p, &[".sql"], Some("shell.html"), |s| {
-            s.try_files = vec!["{path}.sql".to_owned(), "{path}.txt".to_owned()];
+            s.try_files = vec!["{path}ql".to_owned(), "{path}.txt".to_owned()];
         });
-        put(p, "dump.txt", b"notes", 1_000_000_000);
-        assert_eq!(get(&h, "/dump").await, (StatusCode::OK, b"notes".to_vec()));
+        put(p, "dump.s.txt", b"notes", 1_000_000_000);
         assert_eq!(
-            get(&h, "/old").await,
+            get(&h, "/dump.s").await,
+            (StatusCode::OK, b"notes".to_vec())
+        );
+        assert_eq!(
+            get(&h, "/old.s").await,
             (StatusCode::OK, b"shell".to_vec()),
-            "/old expands to the directory old.sql, then old.txt: a miss"
+            "/old.s expands to the directory old.sql, then old.s.txt: a miss"
         );
     }
 
@@ -4158,6 +4301,8 @@ mod tests {
             ("\u{fb06}", "st"),
             ("\u{37e}", ";"),
             ("\u{1fef}", "`"),
+            // APFS reads U+0149 as U+02BC and `n` (probed in the fix wave).
+            ("\u{149}", "\u{2bc}n"),
             ("A.Bak", "a.bak"),
             ("\u{c4}\u{d6}", "\u{e4}\u{f6}"),
         ] {
@@ -4220,12 +4365,13 @@ mod tests {
                 );
             }
         }
-        // A template that builds the name: skipped, so a miss, then the fallback.
-        for template in ["{path}.bak.gz", "{path}.BAK.GZ", "{path}.old.gz.br"] {
-            let stem = if template.contains("old") {
-                "/dump"
+        // A template that builds the name: skipped, so a miss, then the fallback. (One
+        // that builds such a name from every path, `{path}.bak.gz`, is refused at build.)
+        for template in ["{path}ak.gz", "{path}AK.GZ", "{path}ld.gz.br"] {
+            let stem = if template.contains("ld") {
+                "/dump.o"
             } else {
-                "/site"
+                "/site.b"
             };
             let h = lookup_handler(p, None, &["index.html"], &[template]);
             assert_eq!(
@@ -4600,6 +4746,210 @@ mod tests {
         }
         assert_eq!(lines("status=404"), 2);
         assert_eq!(lines("error page"), 3);
+    }
+
+    // ---- Names and paths (fix wave E) ----
+
+    // Regression caught (attacker): with `try_files` set the trailing `/` is trimmed, so
+    // `/report.pdf/` serves `report.pdf` through the bare `{path}` template, at a URL
+    // that an exact or suffix path rule on `/report.pdf` does not match. Or the fix
+    // breaks clean URLs: `/about/` from `about.html`, `/blog/` from `blog/index.html`.
+    #[tokio::test]
+    async fn try_files_never_serves_a_file_at_a_trailing_slash_through_the_bare_path() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("report.pdf"), b"%PDF").unwrap();
+        std::fs::write(p.join("about.html"), b"about").unwrap();
+        std::fs::write(p.join("index.html"), b"home").unwrap();
+        std::fs::create_dir(p.join("blog")).unwrap();
+        std::fs::write(p.join("blog/index.html"), b"blog").unwrap();
+        std::fs::write(p.join("plain"), b"plain").unwrap();
+        std::fs::write(p.join("plain.html"), b"plain-html").unwrap();
+        let all = ["{path}", "{path}.html", "{path}/index.html"];
+        let h = lookup_handler(p, None, &["index.html"], &all);
+        let ok = |b: &[u8]| (StatusCode::OK, b.to_vec());
+        assert_eq!(get(&h, "/report.pdf").await, ok(b"%PDF"));
+        assert_eq!(get(&h, "/report.pdf/").await.0, StatusCode::NOT_FOUND);
+        let r = h.run(&request(Method::HEAD, "/report.pdf/")).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // The bare template is passed over, not the request: the next ones answer.
+        assert_eq!(get(&h, "/plain").await, ok(b"plain"));
+        assert_eq!(get(&h, "/plain/").await, ok(b"plain-html"));
+        // Clean URLs, with and without the slash.
+        for (path, want) in [
+            ("/about", &b"about"[..]),
+            ("/about/", b"about"),
+            ("/blog", b"blog"),
+            ("/blog/", b"blog"),
+            ("/", b"home"),
+        ] {
+            assert_eq!(get(&h, path).await, ok(want), "{path}");
+        }
+        // Alone, the bare template serves no file at a trailing slash, and the fallback
+        // answers as for any path that found nothing.
+        let h = lookup_handler(p, None, &["index.html"], &["{path}"]);
+        assert_eq!(get(&h, "/report.pdf").await, ok(b"%PDF"));
+        assert_eq!(get(&h, "/report.pdf/").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&h, "/plain/").await.0, StatusCode::NOT_FOUND);
+        let h = lookup_handler(p, Some("index.html"), &["index.html"], &["{path}"]);
+        assert_eq!(get(&h, "/report.pdf/").await, ok(b"home"));
+        // A link under the bare name is still a 404 at once, slash or not.
+        std::os::unix::fs::symlink("report.pdf", p.join("link")).unwrap();
+        std::fs::write(p.join("link.html"), b"link-html").unwrap();
+        let h = lookup_handler(p, Some("index.html"), &["index.html"], &all);
+        assert_eq!(get(&h, "/link").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&h, "/link/").await.0, StatusCode::NOT_FOUND);
+    }
+
+    // Regression caught: `fold` leaves U+0149 alone, so on APFS a name spelled with it
+    // opens the file spelled with U+02BC and `n`, past a `deny` entry that covers it.
+    #[test]
+    fn a_name_spelled_with_u0149_is_denied_as_the_name_it_opens() {
+        let deny = ["n".to_owned()];
+        assert!(is_denied("/notes.x\u{2bc}n", &deny));
+        assert!(is_denied("/notes.x\u{149}", &deny));
+        assert!(!is_denied("/notes.x\u{149}", &[".x".to_owned()]));
+    }
+
+    // Regression caught (branch review M1): a `try_files` entry whose suffix can never be
+    // served (a hidden segment, a backup ending, a `deny` entry) is accepted and silently
+    // skipped on every request, where the same mistake in `fallback` is a config error.
+    #[test]
+    fn a_try_files_suffix_that_can_never_serve_is_refused() {
+        let dir = tempdir();
+        for (bad, deny) in [
+            ("{path}/.git/config", &[][..]),
+            ("{path}/.hidden", &[]),
+            ("{path}.bak", &[]),
+            ("{path}.BAK", &[]),
+            ("{path}.html.bak.gz", &[]),
+            ("{path}.swp/index.html", &[]),
+            ("{path}/x.orig", &[]),
+            ("{path}.sql", &[".sql"]),
+            ("{path}.SQL.gz", &[".sql"]),
+            ("{path}/dump.sql/index.html", &[".sql"]),
+            ("{path}.html", &[".html"]),
+        ] {
+            let mut s = schema(dir.path(), None);
+            s.try_files = vec!["{path}".to_owned(), bad.to_owned()];
+            s.deny = deny.iter().map(|d| (*d).to_owned()).collect();
+            let e = refused(&s);
+            assert!(
+                e.contains("[handlers.static_files.t] try_files") && e.contains(bad),
+                "{bad:?}: {e}"
+            );
+            assert!(e.contains("never"), "{e}");
+        }
+        // What a suffix can serve for some path is accepted: it is judged per request.
+        for (ok, deny) in [
+            ("{path}", &[][..]),
+            ("{path}.html", &[]),
+            ("{path}/index.html", &[]),
+            ("{path}/.well-known/x", &[]),
+            // Only with the path before it does this one end in `.bak` or `.sql`.
+            ("{path}ak", &[]),
+            ("{path}ql", &[".sql"]),
+            ("{path}foo", &["xfoo"]),
+            ("{path}.gz", &[".sql"]),
+        ] {
+            let mut s = schema(dir.path(), None);
+            s.try_files = vec![ok.to_owned()];
+            s.deny = deny.iter().map(|d| (*d).to_owned()).collect();
+            assert!(StaticFilesConfig::from_schema("t", &s).is_ok(), "{ok:?}");
+        }
+    }
+
+    // The decision alone, on made-up directories: both answers are reached on any
+    // filesystem. Entries are (name, (device, inode)).
+    #[test]
+    fn case_folding_is_decided_from_one_entry_found_by_its_case_swapped_name() {
+        type Entry = (String, (u64, u64));
+        let entry = |name: &str, ino: u64| -> Entry { (name.to_owned(), (1, ino)) };
+        // The lookup of a filesystem that folds case, and of one that does not.
+        fn folding(entries: &[Entry]) -> impl Fn(&str) -> Option<Option<(u64, u64)>> + '_ {
+            |name| {
+                Some(
+                    entries
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                        .map(|(_, id)| *id),
+                )
+            }
+        }
+        fn exact(entries: &[Entry]) -> impl Fn(&str) -> Option<Option<(u64, u64)>> + '_ {
+            |name| Some(entries.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
+        }
+        let site = [
+            entry("2024", 5),
+            entry("Members", 7),
+            entry("index.html", 9),
+        ];
+        assert_eq!(folds_case(&site, folding(&site)), Some(true));
+        assert_eq!(folds_case(&site, exact(&site)), Some(false));
+        // Nothing to swap, or nothing at all: no answer.
+        let digits = [entry("2024", 5), entry("_", 6), entry("\u{e9}\u{e9}", 8)];
+        assert_eq!(folds_case(&digits, folding(&digits)), None);
+        assert_eq!(folds_case(&[], folding(&[])), None);
+        // Both spellings are entries: only a filesystem that keeps case holds both, and
+        // hard links to one file do not make it one that folds.
+        let both = [entry("a", 7), entry("A", 7)];
+        assert_eq!(folds_case(&both, exact(&both)), Some(false));
+        // Another file answers to the swapped name (it lies past the entries read).
+        let more = [entry("a", 7)];
+        assert_eq!(folds_case(&more, |_| Some(Some((1, 8)))), Some(false));
+        assert_eq!(folds_case(&more, |_| Some(Some((2, 7)))), Some(false));
+        // A lookup that fails says nothing; the next entry may.
+        let two = [entry("a", 7), entry("b", 8)];
+        assert_eq!(folds_case(&two, |_| None), None);
+        let second = |name: &str| (name == "B").then_some(Some((1, 8)));
+        assert_eq!(folds_case(&two, second), Some(true));
+    }
+
+    // Regression caught (attacker AT2): nothing tells the operator that a root on a
+    // filesystem that ignores letter case is not protected by path rules. The truth is
+    // taken from the filesystem the test runs on, by writing, which the check never does.
+    #[test]
+    fn a_root_that_ignores_letter_case_draws_a_warning_and_one_that_keeps_it_none() {
+        let dir = tempdir();
+        let p = dir.path();
+        // Nothing to go by: silent.
+        assert_eq!(case_insensitive_root_warning("t", p), None);
+        std::fs::create_dir(p.join("2024")).unwrap();
+        assert_eq!(case_insensitive_root_warning("t", p), None);
+        std::fs::create_dir(p.join("Members")).unwrap();
+        let folds = p.join("mEMBERS").exists();
+        let before: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let w = case_insensitive_root_warning("t", p);
+        assert_eq!(w.is_some(), folds, "{w:?}");
+        if let Some(w) = w {
+            assert!(w.starts_with("[handlers.static_files.t] root "), "{w}");
+            assert!(w.contains("letter case") && w.contains("path rule"), "{w}");
+        }
+        // Nothing was written.
+        let after: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(before, after);
+        // A root that is gone: silent, not an error.
+        assert_eq!(case_insensitive_root_warning("t", &p.join("nope")), None);
+    }
+
+    // The entries read are bounded: a letter only past the bound is not found.
+    #[test]
+    fn the_case_check_reads_a_bounded_number_of_entries() {
+        let dir = tempdir();
+        let p = dir.path();
+        for i in 0..CASE_PROBE_ENTRIES {
+            std::fs::write(p.join(format!("{i:03}")), b"").unwrap();
+        }
+        assert_eq!(root_entries(p).len(), CASE_PROBE_ENTRIES);
+        std::fs::write(p.join("extra-a"), b"").unwrap();
+        std::fs::write(p.join("extra-b"), b"").unwrap();
+        assert_eq!(root_entries(p).len(), CASE_PROBE_ENTRIES);
     }
 
     // ---- A file that changes while it is read ----

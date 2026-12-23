@@ -623,6 +623,9 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             for w in policy.trusted_proxy_warnings() {
                 eprintln!("warning: {w}");
             }
+            for w in anvil_handlers::static_files::root_warnings(&loaded.config) {
+                eprintln!("warning: {w}");
+            }
             if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
                 eprintln!("warning: {w}");
             }

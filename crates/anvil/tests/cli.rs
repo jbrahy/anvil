@@ -1331,6 +1331,49 @@ fn a_relative_static_root_validates_from_any_directory() {
         .success();
 }
 
+/// Fix wave E (attacker AT2): on a filesystem that ignores letter case `/MEMBERS/` opens
+/// `members/` while a path rule on `/members/` does not match it, and `validate` said
+/// nothing. It now warns, on stderr and with exit 0, when a root's own entries show the
+/// filesystem folds case; it stays silent when it keeps case and when nothing can be told
+/// (an empty root). The truth is taken from the filesystem this test runs on.
+#[test]
+fn validate_warns_about_a_static_root_that_ignores_letter_case() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[handlers.static_files.w]\nroot = {:?}\n\n[[listeners]]\nname = \"a\"\n\
+             bind = [\"127.0.0.1:0\"]\n[[listeners.rules]]\nthen = [{{ handler = \"w\" }}]\n",
+            www.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let stderr = || {
+        let out = anvil()
+            .args(["validate", path.to_str().unwrap()])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stderr.clone()).unwrap()
+    };
+    assert_eq!(stderr(), "", "an empty root says nothing either way");
+    std::fs::create_dir(www.path().join("Members")).unwrap();
+    let folds = www.path().join("mEMBERS").exists();
+    let said = stderr();
+    if folds {
+        assert!(
+            said.starts_with("warning: [handlers.static_files.w] root ")
+                && said.contains("ignores letter case")
+                && said.contains("path rules do not protect"),
+            "{said}"
+        );
+        assert_eq!(said.lines().count(), 1, "{said}");
+    } else {
+        assert_eq!(said, "");
+    }
+}
+
 /// Regression (B4): a static root that is the config directory (or the ACME store, the
 /// certificate directory, the admin socket's directory, a credentials file's directory, `/`)
 /// passed `validate` and `run`, so `GET /anvil.toml` served the config.

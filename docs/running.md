@@ -3079,7 +3079,8 @@ Every file is answered with validators, and conditional and range requests are h
   so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Names are folded the
   way a case-insensitive filesystem (APFS, NTFS) folds them: letter case, and the
   characters such a filesystem reads as ASCII letters (the long s, the sharp s as `ss`,
-  the Kelvin sign, the ligatures U+FB00 to U+FB06). The dotted capital I (U+0130) and the
+  the Kelvin sign, the ligatures U+FB00 to U+FB06, and U+0149 as U+02BC followed by `n`).
+  The dotted capital I (U+0130) and the
   dotless i (U+0131) are folded to `i` as well, as a precaution: APFS does not fold them,
   but a filesystem that compares in upper case or by Turkic rules may. So
   `/config.php.%C5%BFwp` (a long s, U+017F) is `config.php.swp` and refused. A name is
@@ -3090,6 +3091,20 @@ Every file is answered with validators, and conditional and range requests are h
   matched by this folding, so do not serve from one where backup or denied names matter;
   and only the `.gz`, `.br` and `.zst` endings are looked past, so `/site.bak.xz` and
   `/site.bak.zip` are served unless [`deny`](#deny) names them.
+- **Path rules do not protect files on a filesystem that ignores letter case.** A rule
+  compares the request path byte for byte. APFS and NTFS (as they are usually set up),
+  and an ext4 or f2fs directory with casefolding, do not: there `/MEMBERS/report.pdf`
+  opens `members/report.pdf`, while a rule that matches `/members/` (a `deny`, a payment
+  or rate-limit rule, a route to another handler) does not match that spelling. The
+  hidden, backup and [`deny`](#deny) refusals of this handler fold names and do hold; a
+  path rule does not. `anvil validate` warns when it can tell (`warning:
+  [handlers.static_files.<name>] root ... is on a filesystem that ignores letter case
+  ...`): it reads at most 64 entries of the root, takes the first whose name has an ASCII
+  letter, looks that name up again with the case of its letters swapped, and warns when
+  the same file answers. It writes nothing, looks at the root directory only (not at a
+  directory beneath it that has a casefold flag of its own), and says nothing when it
+  cannot tell (an empty root, no name with a letter). Serve files that a path rule guards
+  from a filesystem that keeps case, as Linux filesystems do unless set up otherwise.
 - A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
   a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
   character and the like) is a 404 that never falls back, because a case-insensitive
@@ -3200,6 +3215,12 @@ error_pages = { 404 = "404.html" }
   `blog/index.html`.
 - With `try_files` set there is no directory redirect and `index` is not used: a
   directory is only ever answered through a template such as `{path}/index.html`.
+- The bare `{path}` entry never answers a path with a trailing `/` with a regular file:
+  `/report.pdf/` is not the URL of `report.pdf`, and a path rule on `/report.pdf` (exact,
+  or by its ending) would not match it. For such a path the entry is passed over, as it
+  is for a directory, and the next entries are tried; with none left, `fallback` or a
+  404. Entries that add a name of their own are not affected: `{path}.html` and
+  `{path}/index.html` answer `/about/` as they answer `/about`.
 - A candidate that is missing or a directory passes to the next. A candidate that is a
   link, a FIFO, or a path that goes on beneath a regular file is a 404 at once.
 - Each candidate is checked after expansion against the hidden, backup and
@@ -3207,6 +3228,10 @@ error_pages = { 404 = "404.html" }
   cannot reach a file the same URL typed in full could not. (For the path `/`,
   `{path}.html` expands to `.html`, a hidden name, and is skipped.) A request path that
   is itself hidden, a backup or denied is a 404 before any template is tried.
+- An entry that could never be served, because its suffix is hidden, a backup name or
+  denied whatever the path is (`{path}.bak`, `{path}/.git/config`, `{path}.sql` with
+  `deny = [".sql"]`), is refused by `validate`, at startup and on reload, naming
+  `try_files`, as such a `fallback` is.
 - When no template serves, `fallback` answers if set, else a 404. The status of a
   `fallback` answer is 200, which suits the shell of a single-page app and not a
   "not found" page: give that to [`error_pages`](#error-pages), as above, so it is sent
@@ -3328,8 +3353,10 @@ deny = [".sql", ".map", ".tfstate"]
   is refused by `validate`, at startup and on reload, because it could never be sent. An
   `index` name that an entry covers is not an error: it is skipped on each request, and
   the next `index` name, then the `fallback`, answers. (The default `index.html` would
-  otherwise make `deny = [".html"]` a config error.) A `try_files` candidate and a
-  precompressed copy that an entry covers are skipped the same way.
+  otherwise make `deny = [".html"]` a config error.) A precompressed copy that an entry
+  covers is skipped the same way, and so is a `try_files` candidate that is covered only
+  together with the request path (`{path}ql` for `/dump.s`). A `try_files` entry whose
+  own suffix is covered (`{path}.sql`) is refused like a `fallback`.
 
 #### Cache headers
 
