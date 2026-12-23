@@ -239,7 +239,7 @@ sni = "host"
 # The auth service the forward_auth rules below ask. It is an upstream like any other: its
 # health, timeout and connection limits apply to the auth subrequests too.
 [upstreams.auth]
-servers = ["127.0.0.1:18206"]
+servers = ["127.0.0.1:18210"]
 
 [sites.app]
 upstream = "app"

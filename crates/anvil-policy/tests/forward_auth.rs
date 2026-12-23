@@ -155,22 +155,36 @@ fn err_unknown_upstream() {
     );
 }
 
+const START: &str = "must start with one \"/\"";
+
 #[test]
 fn err_uri_shape() {
-    for uri in [
-        "",
-        "verify",
-        "//x",
-        "/a b",
-        "/a#b",
-        "/{path}",
-        "http://h/x",
-        "/a\tb",
-        "/caf\u{e9}",
+    // Each value with the rule it breaks: the message names that rule and no other.
+    for (uri, why) in [
+        ("", START),
+        ("verify", START),
+        ("//x", START),
+        ("http://h/x", START),
+        ("/a b", "the character ' '"),
+        ("/a#b", "the character '#'"),
+        ("/{path}", "the character '{'"),
+        ("/a}", "the character '}'"),
+        ("/a\tb", "the character '\\t'"),
+        ("/caf\u{e9}", "the character '\u{e9}'"),
+        ("/a\\b", "the character '\\\\'"),
+        ("/a\"b", "the character '\"'"),
+        ("/a<b", "the character '<'"),
+        ("/a|b", "the character '|'"),
+        ("/a^b", "the character '^'"),
+        ("/a`b", "the character '`'"),
     ] {
-        one(
-            &gate(&format!("upstream = \"auth\", uri = {}", q(uri))),
-            &["forward_auth uri", &format!("{uri:?}")],
+        let src = gate(&format!("upstream = \"auth\", uri = {}", q(uri)));
+        one(&src, &["forward_auth uri", &format!("{uri:?}"), why]);
+        let m = &errs(&src)[0].message;
+        assert_eq!(
+            m.contains(START),
+            why == START,
+            "{m:?} names a rule {uri:?} did not break"
         );
     }
     let long = format!("/{}", "a".repeat(MAX_FORWARD_AUTH_URI));
@@ -238,8 +252,8 @@ fn err_copy_request_names() {
     let long = format!("x-{}", "a".repeat(MAX_FORWARD_AUTH_NAME - 1));
     assert_eq!(long.len(), 257);
     one(
-        &with(&format!("copy_request = {}", list(&[&long]))),
-        &["forward_auth copy_request", "257 bytes", "256"],
+        &with(&format!("copy_request = {}", list(&["x-ok", &long]))),
+        &["forward_auth copy_request", "name 2 is 257 bytes", "256"],
     );
     one(
         &with(r#"copy_request = ["Cookie", "cookie"]"#),
@@ -305,8 +319,8 @@ fn err_copy_response_names() {
     }
     let long = format!("x-{}", "a".repeat(MAX_FORWARD_AUTH_NAME - 1));
     one(
-        &with(&format!("copy_response = {}", list(&[&long]))),
-        &["forward_auth copy_response", "257 bytes", "256"],
+        &with(&format!("copy_response = {}", list(&["x-a", "x-b", &long]))),
+        &["forward_auth copy_response", "name 3 is 257 bytes", "256"],
     );
     one(
         &with(r#"copy_response = ["X-User", "x-user"]"#),
@@ -353,29 +367,70 @@ fn redirect(target: &str) -> String {
 /// operator wrote it: nothing that can be read as another host, a script or a template.
 #[test]
 fn err_redirect_shape() {
-    for target in [
-        "login",
-        "//evil.example.test",
-        "/\\evil.example.test",
-        "https://",
-        "https:///login",
-        "https://user@login.example.test/",
-        "HTTPS://login.example.test/",
-        "ftp://login.example.test/",
-        "javascript:alert(1)",
-        "https://a.example.test/?rd={uri}",
-        "/login}",
-        "/login\r\nSet-Cookie: a=b",
-        "/log in",
-        "/log\tin",
-        "/caf\u{e9}",
-        "/login\u{7f}",
+    const FORM: &str = "must be a path that starts with one \"/\"";
+    const HOST: &str = "needs a host";
+    const PORT: &str = "port";
+    // Each value with the rule it breaks: the message names that rule.
+    for (target, why) in [
+        ("login", FORM),
+        ("//evil.example.test", FORM),
+        ("HTTPS://login.example.test/", FORM),
+        ("ftp://login.example.test/", FORM),
+        ("javascript:alert(1)", FORM),
+        ("https://", HOST),
+        ("https:///login", HOST),
+        ("https://:443/", HOST),
+        ("https://[::1/", HOST),
+        ("https://a:b:1/", HOST),
+        ("https://a(b)/", HOST),
+        ("https://a..b/", HOST),
+        ("https://[login.example.test]/", HOST),
+        ("https://user@login.example.test/", "user name"),
+        ("https://login.example.test:evil/", PORT),
+        ("https://login.example.test:99999/", PORT),
+        ("https://a.example.test:/", PORT),
+        ("https://a.example.test:0/", PORT),
+        ("https://[::1]:x/", PORT),
+        ("https://[::1]x/", PORT),
+        ("/\\evil.example.test", "the character '\\\\'"),
+        ("https://a.example.test/?rd={uri}", "the character '{'"),
+        ("/login}", "the character '}'"),
+        ("/login\r\nSet-Cookie: a=b", "the character '\\r'"),
+        ("/log in", "the character ' '"),
+        ("/log\tin", "the character '\\t'"),
+        ("/caf\u{e9}", "the character '\u{e9}'"),
+        ("/login\u{7f}", "the character '\\u{7f}'"),
+        // The path form and the URL form have one character rule.
+        ("/a\"b", "the character '\"'"),
+        ("https://a.example.test/a\"b", "the character '\"'"),
+        ("/a<b", "the character '<'"),
+        ("https://a.example.test/a<b", "the character '<'"),
+        ("/a|b", "the character '|'"),
+        ("/a^b", "the character '^'"),
+        ("/a`b", "the character '`'"),
     ] {
+        let src = redirect(target);
         one(
-            &redirect(target),
-            &["forward_auth on_deny redirect", &format!("{target:?}")],
+            &src,
+            &["forward_auth on_deny redirect", &format!("{target:?}"), why],
+        );
+        let m = &errs(&src)[0].message;
+        assert_eq!(
+            m.contains(FORM),
+            why == FORM,
+            "{m:?} names a rule {target:?} did not break"
         );
     }
+    let url = |len: usize| {
+        let head = "https://login.example.test/";
+        format!("{head}{}", "a".repeat(len - head.len()))
+    };
+    assert_eq!(url(2049).len(), 2049);
+    one(
+        &redirect(&url(2049)),
+        &["forward_auth on_deny redirect", "2049 bytes", "2048"],
+    );
+    ok(&redirect(&url(MAX_FORWARD_AUTH_REDIRECT)));
     let long = format!("/{}", "a".repeat(MAX_FORWARD_AUTH_REDIRECT));
     assert_eq!(long.len(), 2049);
     one(
@@ -400,6 +455,9 @@ fn redirect_forms_compile() {
         "https://login.example.test/",
         "http://127.0.0.1:9/",
         "https://[::1]:9/login?next=home#top",
+        "https://[::1]/",
+        "http://login.example.test:65535",
+        "/a%20b?x=(1)&y=a,b;c~d!e$f'g*h+i:j@k",
     ] {
         ok(&redirect(target));
     }
@@ -549,17 +607,19 @@ fn placeholder_denies_until_the_gate_exists() {
     }
     assert_eq!(outcome(&p, Method::GET, "/deep/path"), CLOSED);
 
-    // The action followed, in its own rule, by each thing that could answer.
+    // The action in one rule with each thing that could answer, and with a payment mark
+    // before it and after it.
     for after in [
-        r#"{ site = "a" }"#,
-        r#"{ respond = { status = 200, body = "protected" } }"#,
-        r#"{ redirect = { status = 302, location = "/in" } }"#,
-        r#"{ handler = "h" }"#,
-        r#"{ x402 = {} }, { respond = { status = 200, body = "paid" } }"#,
+        format!(r#"{GATE}, {{ site = "a" }}"#),
+        format!(r#"{GATE}, {{ respond = {{ status = 200, body = "protected" }} }}"#),
+        format!(r#"{GATE}, {{ redirect = {{ status = 302, location = "/in" }} }}"#),
+        format!(r#"{GATE}, {{ handler = "h" }}"#),
+        format!(r#"{GATE}, {{ x402 = {{}} }}, {{ respond = {{ status = 200, body = "paid" }} }}"#),
+        format!(r#"{{ x402 = {{}} }}, {GATE}, {{ respond = {{ status = 200, body = "paid" }} }}"#),
     ] {
         let src = format!(
             "{}\n[x402]\npay_to = \"0x{}\"\nfacilitator = \"https://facilitator.invalid\"\n",
-            listener(&format!("[[listeners.rules]]\nthen = [{GATE}, {after}]")),
+            listener(&format!("[[listeners.rules]]\nthen = [{after}]")),
             "1".repeat(40)
         );
         let p = Policy::compile_with_handlers(&loaded(&src), &BTreeSet::from(["h".to_string()]))

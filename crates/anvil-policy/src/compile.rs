@@ -1195,6 +1195,11 @@ impl Compiler<'_> {
                 match crate::forward_auth::compile(a, &self.loaded.config.upstreams) {
                     Ok(fa) => CompiledAction::ForwardAuth(std::sync::Arc::new(fa)),
                     Err(messages) => {
+                        // A refusal with no message would drop the rule, and its gate,
+                        // without failing the load.
+                        if messages.is_empty() {
+                            self.err(ctx, "forward_auth is not valid".to_string());
+                        }
                         for m in messages {
                             self.err(ctx, m);
                         }

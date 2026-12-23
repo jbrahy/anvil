@@ -68,9 +68,28 @@ const COPY_RESPONSE_REFUSED: [&str; 5] = [
     "payment-signature",
 ];
 
-/// Visible ASCII: no space, tab, control or high byte.
-fn visible(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_graphic())
+/// The punctuation fixed text may hold besides ASCII letters and digits: what RFC 3986
+/// allows in a path, a query and an authority. A fragment's `#` is allowed where the
+/// caller says so.
+const TEXT_PUNCTUATION: &str = "-._~!$&'()*+,;=:@/?%[]";
+
+/// The one character rule of `uri` and of both `redirect` forms: ASCII letters and
+/// digits, `TEXT_PUNCTUATION` and, with `fragment`, `#`. So no space, control or
+/// non-ASCII character, no `\` (browsers and some servers read it as `/`), no `{` or `}`
+/// (nobody should expect a template) and no quote or angle bracket. The error names the
+/// first character that breaks it.
+fn text(key: &str, src: &str, fragment: bool) -> Result<(), String> {
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric() || TEXT_PUNCTUATION.contains(c) || (fragment && c == '#')
+    };
+    match src.chars().find(|c| !allowed(*c)) {
+        None => Ok(()),
+        Some(c) => Err(format!(
+            "forward_auth {key} {src:?} has the character {c:?}, which is not allowed: it is \
+             fixed text of ASCII letters, digits and {TEXT_PUNCTUATION}{}",
+            if fragment { "#" } else { "" }
+        )),
+    }
 }
 
 /// The load-time rules of one action. Reports every problem, not the first; each message
@@ -144,8 +163,8 @@ pub(crate) fn compile(
     }
 }
 
-/// `uri` is fixed text: an origin-form path that starts with one `/`, in visible ASCII,
-/// with no fragment and no `{` or `}` (nobody should expect a template).
+/// `uri` is fixed text (see `text`; no fragment): an origin-form path that starts with
+/// one `/`.
 fn uri(src: &str) -> Result<Uri, String> {
     if src.len() > MAX_FORWARD_AUTH_URI {
         return Err(format!(
@@ -153,20 +172,17 @@ fn uri(src: &str) -> Result<Uri, String> {
             src.len()
         ));
     }
-    let shape_ok = src.starts_with('/')
-        && !src.starts_with("//")
-        && visible(src)
-        && !src.contains(['#', '{', '}']);
-    shape_ok
-        .then(|| src.parse::<Uri>().ok())
-        .flatten()
+    text("uri", src, false)?;
+    if !src.starts_with('/') || src.starts_with("//") {
+        return Err(format!(
+            "forward_auth uri {src:?} must start with one \"/\": it is the path the auth \
+             service is asked"
+        ));
+    }
+    src.parse::<Uri>()
+        .ok()
         .filter(|u| u.scheme().is_none() && u.authority().is_none())
-        .ok_or_else(|| {
-            format!(
-                "forward_auth uri {src:?} must be a fixed path: it starts with one \"/\" and \
-                 has no space, control or non-ASCII character, no \"#\", no \"{{\" and no \"}}\""
-            )
-        })
+        .ok_or_else(|| format!("forward_auth uri {src:?} is not a valid request path"))
 }
 
 /// One of the two header name lists. `refused` gives the reason a valid name may not be
@@ -186,10 +202,11 @@ fn names(
     }
     let before = errors.len();
     let mut out: Vec<HeaderName> = Vec::with_capacity(list.len());
-    for name in list {
+    for (i, name) in list.iter().enumerate() {
         if name.len() > MAX_FORWARD_AUTH_NAME {
             errors.push(format!(
-                "forward_auth {key} has a name of {} bytes; the limit is {MAX_FORWARD_AUTH_NAME}",
+                "forward_auth {key} name {} is {} bytes; the limit is {MAX_FORWARD_AUTH_NAME}",
+                i + 1,
                 name.len()
             ));
             continue;
@@ -220,42 +237,88 @@ fn names(
     (errors.len() == before).then_some(out)
 }
 
-/// The redirect target is fixed text: `http://` or `https://` with a host, or a path that
-/// starts with one `/`. Visible ASCII only, at most `MAX_FORWARD_AUTH_REDIRECT` bytes, and
-/// no `\` (browsers read it as `/`), `{` or `}`.
+/// The redirect target is fixed text (see `text`; a fragment is allowed) of at most
+/// `MAX_FORWARD_AUTH_REDIRECT` bytes: a path that starts with one `/`, or a lower-case
+/// `http://` or `https://` URL whose authority is a host and, at most, a port.
 fn redirect(src: &str) -> Result<HeaderValue, String> {
+    const KEY: &str = "on_deny redirect";
     if src.is_empty() {
-        return Err(
-            "forward_auth on_deny redirect \"\" is empty: give a path that starts with one \
-             \"/\" or an http:// or https:// URL"
-                .to_string(),
-        );
+        return Err(format!(
+            "forward_auth {KEY} \"\" is empty: give a path that starts with one \"/\" or an \
+             http:// or https:// URL"
+        ));
     }
     if src.len() > MAX_FORWARD_AUTH_REDIRECT {
         return Err(format!(
-            "forward_auth on_deny redirect is {} bytes; the limit is {MAX_FORWARD_AUTH_REDIRECT}",
+            "forward_auth {KEY} is {} bytes; the limit is {MAX_FORWARD_AUTH_REDIRECT}",
             src.len()
         ));
     }
-    let text_ok = visible(src) && !src.contains(['\\', '{', '}']);
-    let path = src.starts_with('/') && !src.starts_with("//");
-    // A lower-case scheme, a host, and no user name: `https://login@other/` reads as one
-    // host and goes to another.
-    let url = (src.starts_with("http://") || src.starts_with("https://"))
-        && src.parse::<Uri>().is_ok_and(|u| {
-            u.host().is_some_and(|h| !h.is_empty())
-                && u.authority().is_some_and(|a| !a.as_str().contains('@'))
-        });
-    (text_ok && (path || url))
-        .then(|| HeaderValue::from_str(src).ok())
-        .flatten()
-        .ok_or_else(|| {
-            format!(
-                "forward_auth on_deny redirect {src:?} must be fixed text: a path that starts \
-                 with one \"/\", or \"http://\" or \"https://\" with a host and no user name; \
-                 no space, control or non-ASCII character, no \"\\\", no \"{{\" and no \"}}\""
-            )
-        })
+    text(KEY, src, true)?;
+    let url = src
+        .strip_prefix("https://")
+        .or_else(|| src.strip_prefix("http://"));
+    match url {
+        Some(rest) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            authority(&rest[..end]).map_err(|why| format!("forward_auth {KEY} {src:?} {why}"))?;
+            if src.parse::<Uri>().is_err() {
+                return Err(format!("forward_auth {KEY} {src:?} is not a valid URL"));
+            }
+        }
+        None if src.starts_with('/') && !src.starts_with("//") => {}
+        None => {
+            return Err(format!(
+                "forward_auth {KEY} {src:?} must be a path that starts with one \"/\", or a \
+                 URL that starts with \"http://\" or \"https://\""
+            ));
+        }
+    }
+    HeaderValue::from_str(src)
+        .map_err(|_| format!("forward_auth {KEY} {src:?} cannot be sent as a header value"))
+}
+
+/// The authority of a redirect URL: a host (a DNS name, an IPv4 address or a bracketed
+/// IPv6 address), then nothing or `:` and a port from 1 to 65535. No user name: `https://login@other/` reads as one host and goes to another.
+/// The error is the end of a sentence about the whole value.
+fn authority(a: &str) -> Result<(), &'static str> {
+    if a.contains('@') {
+        return Err("has a user name before \"@\", which is not allowed");
+    }
+    const HOST: &str = "needs a host after the scheme";
+    let (host, after) = match a.strip_prefix('[') {
+        // An IPv6 literal: everything to the closing bracket.
+        Some(v6) => {
+            let (addr, after) = v6.split_once(']').ok_or(HOST)?;
+            if addr.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(HOST);
+            }
+            (addr, after)
+        }
+        None => {
+            let at = a.find(':').unwrap_or(a.len());
+            (&a[..at], &a[at..])
+        }
+    };
+    // Outside brackets the host is an IPv4 address or a DNS name.
+    if !a.starts_with('[')
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+        && rustls_pki_types::DnsName::try_from(host).is_err()
+    {
+        return Err(HOST);
+    }
+    const PORT: &str = "has a bad port: after the host comes nothing, or \":\" and a port \
+                        from 1 to 65535";
+    match after.strip_prefix(':') {
+        None if after.is_empty() => Ok(()),
+        None => Err(PORT),
+        // A second `:` outside brackets is not a host and a port.
+        Some(port) if port.contains(':') => Err(HOST),
+        Some(port) => match port.parse::<u16>() {
+            Ok(n) if n > 0 && port.bytes().all(|b| b.is_ascii_digit()) => Ok(()),
+            _ => Err(PORT),
+        },
+    }
 }
 
 #[cfg(test)]

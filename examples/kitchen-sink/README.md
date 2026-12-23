@@ -150,5 +150,6 @@ number the groups.
 | 18205 | click server |
 | 18206 to 18208 | DNS provider endpoints |
 | 18209 | x402 facilitator |
+| 18210 | forward_auth auth service |
 | 18253, 18254 (UDP) | DNS resolver and nameserver |
 | 14000 | ACME directory (Pebble) |
