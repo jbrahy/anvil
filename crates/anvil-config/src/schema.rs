@@ -1430,8 +1430,13 @@ pub struct X402Action {
 
 /// `forward_auth = { upstream = "...", uri = "/..." }`: one subrequest to a declared
 /// upstream decides whether the request continues.
+///
+/// Only a table is taken. The derive below is `remote = "Self"`, so it gives the field
+/// rules (unknown keys, missing keys) as an inherent function, and the `Deserialize` impl
+/// after the struct is the one way in: a derived impl alone would also take a list, where
+/// position would decide which names are `copy_request` and which `copy_response`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ForwardAuthAction {
     /// A declared `[upstreams.<name>]`.
     pub upstream: String,
@@ -1447,6 +1452,29 @@ pub struct ForwardAuthAction {
     pub on_deny: OnDeny,
     /// Bounds the whole subrequest.
     pub timeout: Option<Duration>,
+}
+
+impl<'de> Deserialize<'de> for ForwardAuthAction {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ForwardAuthAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a table: forward_auth takes a table, { upstream = \"<name>\", uri = \"/<path>\" }",
+                )
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<ForwardAuthAction, A::Error> {
+                ForwardAuthAction::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        de.deserialize_map(V)
+    }
 }
 
 /// What a client gets when the auth service answers 401 or 403.
@@ -1490,8 +1518,11 @@ impl<'de> Deserialize<'de> for OnDeny {
                             "on_deny has the key {key:?}; it takes {FORMS}"
                         )));
                     }
-                    redirect = Some(map.next_value::<String>().map_err(|e| {
-                        A::Error::custom(format!("on_deny redirect must be a string: {e}"))
+                    // The source error spans several lines; this one names the key itself.
+                    redirect = Some(map.next_value::<String>().map_err(|_| {
+                        A::Error::custom(format!(
+                            "on_deny redirect must be a string; on_deny takes {FORMS}"
+                        ))
                     })?);
                 }
                 redirect

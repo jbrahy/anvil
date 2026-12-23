@@ -429,6 +429,16 @@ fn forward_auth_refuses_unknown_keys() {
             r#"{ upstream = "auth", uri = "/verify", on_deny = ["respond"] }"#,
             "on_deny",
         ),
+        // Only a table: a list would make field order decide which names are copied which way.
+        (
+            r#"["auth", "/verify", [], [], "respond", "1s"]"#,
+            "forward_auth takes a table",
+        ),
+        (r#"["auth", "/verify"]"#, "forward_auth takes a table"),
+        ("[]", "forward_auth takes a table"),
+        (r#""auth""#, "forward_auth takes a table"),
+        ("1", "forward_auth takes a table"),
+        ("true", "forward_auth takes a table"),
         (r#"{ uri = "/verify" }"#, "upstream"),
         (r#"{ upstream = "auth" }"#, "uri"),
         (
@@ -453,5 +463,47 @@ fn forward_auth_refuses_unknown_keys() {
             d.message.contains(needle),
             "{action}: {d:?} lacks {needle:?}"
         );
+        assert!(!d.message.contains('\n'), "{action}: {d:?} is not one line");
+    }
+}
+
+/// The merged `conf.d` config is deserialized from a `toml::Value`, not from text: the same
+/// refusals hold on that path.
+#[test]
+fn forward_auth_takes_a_table_from_a_value_too() {
+    use serde::Deserialize;
+    let parse = |action: &str| {
+        let src = format!(
+            "[[listeners]]\nname = \"a\"\nbind = []\n[[listeners.rules]]\nthen = [{{ forward_auth = {action} }}]\n"
+        );
+        let table: toml::Table = toml::from_str(&src).unwrap();
+        anvil_config::Config::deserialize(toml::Value::Table(table))
+    };
+    assert!(parse(r#"{ upstream = "auth", uri = "/verify" }"#).is_ok());
+    for (action, needle) in [
+        (
+            r#"["auth", "/verify", [], [], "respond", "1s"]"#,
+            "forward_auth takes a table",
+        ),
+        (r#"["auth", "/verify"]"#, "forward_auth takes a table"),
+        (r#""auth""#, "forward_auth takes a table"),
+        ("1", "forward_auth takes a table"),
+        (
+            r#"{ upstream = "auth", uri = "/verify", retries = 1 }"#,
+            "retries",
+        ),
+        (r#"{ upstream = "auth" }"#, "uri"),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = { redirect = 302 } }"#,
+            "on_deny",
+        ),
+        (
+            r#"{ upstream = "auth", uri = "/verify", on_deny = {} }"#,
+            "on_deny",
+        ),
+    ] {
+        let e = parse(action).expect_err(action).message().to_string();
+        assert!(e.contains(needle), "{action}: {e:?} lacks {needle:?}");
+        assert!(!e.contains('\n'), "{action}: {e:?} is not one line");
     }
 }
