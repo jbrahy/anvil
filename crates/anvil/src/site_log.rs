@@ -22,9 +22,9 @@ use nix::sys::stat::Mode;
 /// never changes a mode afterwards.
 pub(crate) const LOG_FILE_MODE: u32 = 0o640;
 
-/// The bits of a mode that [`LOG_FILE_MODE`] does not have: an existing file with one of
-/// them is refused.
-const WIDER_THAN_LOG_FILE_MODE: u32 = 0o777 & !LOG_FILE_MODE;
+/// The bits of a mode that [`LOG_FILE_MODE`] does not have, setuid, setgid and sticky
+/// included: an existing file with one of them is refused.
+const WIDER_THAN_LOG_FILE_MODE: u32 = 0o7777 & !LOG_FILE_MODE;
 
 /// The file type bits of `st_mode`, the same on Linux and macOS.
 const S_IFMT: u32 = 0o170000;
@@ -44,7 +44,7 @@ pub(crate) fn judge_dir(owner: u32, mode: u32, euid: u32) -> Result<(), &'static
     }
 }
 
-/// What [`judge_above`] makes of a directory above the log directory, or of a link.
+/// What [`judge_above`] makes of a directory above the log directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Above {
     Fine,
@@ -52,8 +52,8 @@ pub(crate) enum Above {
     Refuse(&'static str),
 }
 
-/// A directory above the log directory (resolved path), or the owner of a link on the way
-/// as written (pass mode 0 for a link).
+/// A directory above the log directory, on its resolved path. A link on the way is not
+/// judged: [`LogDir::open`] refuses a path that is not resolved.
 pub(crate) fn judge_above(owner: u32, mode: u32, euid: u32) -> Above {
     let sticky = mode & 0o1000 != 0;
     if owner != 0 && owner != euid {
@@ -92,6 +92,9 @@ pub(crate) fn judge_file(mode: u32, owner: u32, links: u64, euid: u32) -> Result
              that user, as logrotate's `create 0640 <user> <group>` does"
         ));
     }
+    if links == 0 {
+        return Err("was removed while it was being opened; try again".to_string());
+    }
     if links != 1 {
         return Err(format!(
             "has {links} hard links, and a log file has exactly one name: remove the other \
@@ -125,10 +128,11 @@ const DIR_ACCESS: OFlag = OFlag::O_PATH;
 const DIR_ACCESS: OFlag = OFlag::O_RDONLY;
 
 impl LogDir {
-    /// `path` must be resolved (Task 2 guarantees it). Returns the warnings of `judge_above`.
+    /// `path` must be resolved (Task 2 guarantees it); one with a link on the way is refused.
+    /// Returns the warnings of `judge_above`.
     pub(crate) fn open(path: &Path, euid: u32) -> io::Result<(LogDir, Vec<String>)> {
         let refuse = |kind: io::ErrorKind, why: &str| {
-            io::Error::new(kind, format!("log directory {} {why}", path.display()))
+            io::Error::new(kind, format!("log directory {} {why}", shown(path)))
         };
         if !path.is_absolute() {
             return Err(refuse(
@@ -198,7 +202,7 @@ impl LogDir {
             io::Error::other(format!(
                 "log directory {} {why}: anvil keeps writing to the directory it opened at \
                  start; put that directory back at this path, or restart anvil",
-                self.path.display()
+                shown(&self.path)
             ))
         };
         // A link is not followed: one that leads to the directory held is still not it.
@@ -226,7 +230,7 @@ impl LogDir {
         let refuse = |kind: io::ErrorKind, why: &str| {
             io::Error::new(
                 kind,
-                format!("log file {} {why}", self.path.join(name).display()),
+                format!("log file {} {why}", shown(&self.path.join(name))),
             )
         };
         // No `O_TRUNC`: a file that is then refused is left as it was. `O_NOFOLLOW`: never
@@ -276,59 +280,82 @@ impl LogDir {
     }
 }
 
-/// Judges the way to the log directory `path` with [`judge_above`]: the owner of every
-/// link above it as written, then every directory above it as resolved. Returns the
-/// warnings. `id` is the identity of the directory held; a path that resolves to another
-/// one was changed while it was being checked, and is refused.
+/// Err when the directory `path` resolves to now (`found`) is not the one held (`held`):
+/// it was swapped between the open and this look at its path.
+fn same_directory(path: &Path, held: (u64, u64), found: (u64, u64)) -> io::Result<()> {
+    if held == found {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "log directory {} was replaced while it was being checked",
+        shown(path)
+    )))
+}
+
+/// Judges the way to the log directory `path`, which is held with identity `id`. The path
+/// must be its own resolved form: one with a link (or `..`) on the way is refused, with
+/// the path to write instead. Then every directory above it goes to [`judge_above`];
+/// returns the warnings.
 fn judge_way(path: &Path, id: (u64, u64), euid: u32) -> io::Result<Vec<String>> {
-    let mut warnings = Vec::new();
-    let mut judge = |at: &Path, owner: u32, mode: u32| match judge_above(owner, mode, euid) {
-        Above::Fine => Ok(()),
-        Above::Warn(why) => {
-            warnings.push(format!("{} is {why}", at.display()));
-            Ok(())
-        }
-        Above::Refuse(why) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "log directory {}: {} above it is {why}",
-                path.display(),
-                at.display()
-            ),
-        )),
-    };
     let seen = |at: &Path, e: io::Error| {
         io::Error::new(
             e.kind(),
             format!(
                 "log directory {}: {} cannot be examined: {e}",
-                path.display(),
-                at.display()
+                shown(path),
+                shown(at)
             ),
         )
     };
-    // As written: whoever owns a link can point it elsewhere. The directory itself was
-    // opened without following a link.
-    for at in path.ancestors().skip(1) {
-        let meta = std::fs::symlink_metadata(at).map_err(|e| seen(at, e))?;
-        if meta.file_type().is_symlink() {
-            judge(at, meta.uid(), 0)?;
-        }
-    }
-    // As resolved: whoever controls a directory above can move the log directory aside.
     let resolved = std::fs::canonicalize(path).map_err(|e| seen(path, e))?;
-    let meta = std::fs::metadata(&resolved).map_err(|e| seen(&resolved, e))?;
-    if (meta.dev(), meta.ino()) != id {
-        return Err(io::Error::other(format!(
-            "log directory {} was replaced while it was being checked",
-            path.display()
-        )));
+    // Whoever owns a link on the way can point it elsewhere before the next start.
+    if resolved != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "log directory {} is not a resolved path (a symbolic link or `..` is on the \
+                 way): write {} instead",
+                shown(path),
+                shown(&resolved)
+            ),
+        ));
     }
+    let meta = std::fs::metadata(&resolved).map_err(|e| seen(&resolved, e))?;
+    same_directory(path, id, (meta.dev(), meta.ino()))?;
+    // Whoever controls a directory above can move the log directory aside.
+    let mut warnings = Vec::new();
     for at in resolved.ancestors().skip(1) {
         let meta = std::fs::metadata(at).map_err(|e| seen(at, e))?;
-        judge(at, meta.uid(), meta.mode())?;
+        match judge_above(meta.uid(), meta.mode(), euid) {
+            Above::Fine => {}
+            Above::Warn(why) => warnings.push(format!("{} is {why}", shown(at))),
+            Above::Refuse(why) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "log directory {}: {} above it is {why}",
+                        shown(path),
+                        shown(at)
+                    ),
+                ));
+            }
+        }
     }
     Ok(warnings)
+}
+
+/// `path` for a message, with control characters escaped: a line break in a path must not
+/// start a line of its own in the operator's log.
+fn shown(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -359,6 +386,13 @@ mod tests {
         std::fs::create_dir(&logs).unwrap();
         chmod(&logs, 0o750);
         (tmp, base, logs)
+    }
+
+    /// The warnings that name a path under `base`: what stands above the scratch directory
+    /// belongs to the machine, not to the test.
+    fn ours<'a>(warnings: &'a [String], base: &Path) -> Vec<&'a String> {
+        let base = base.display().to_string();
+        warnings.iter().filter(|w| w.contains(&base)).collect()
     }
 
     fn held(logs: &Path) -> LogDir {
@@ -550,14 +584,34 @@ mod tests {
     fn refuses_a_wider_mode() {
         let (_tmp, _base, logs) = scratch();
         let dir = held(&logs);
-        for mode in [0o644, 0o660, 0o750, 0o641, 0o642] {
+        for mode in [0o644, 0o660, 0o750, 0o641, 0o642, 0o4640, 0o2640, 0o1640] {
             let path = existing(&logs, "a.log", "keep\n", mode);
+            // Some systems do not let an ordinary user set every special bit on a file;
+            // `judge_file_cases` covers those bits everywhere.
+            if mode_of(&path) != mode {
+                assert!(mode > 0o777, "{mode:o}");
+                continue;
+            }
             let why = refused(&dir, "a.log");
             assert!(why.contains(&format!("has mode {mode:04o}")), "{why}");
             // Refused, not fixed: the mode and the content are as they were.
             assert_eq!(mode_of(&path), mode);
             assert_eq!(std::fs::read(&path).unwrap(), b"keep\n");
         }
+    }
+
+    /// A setgid log directory hands its group to a new file, not the setgid bit, so the
+    /// file anvil just made is not refused for a bit anvil did not ask for.
+    #[test]
+    fn a_setgid_directory_does_not_refuse_a_new_file() {
+        let (_tmp, _base, logs) = scratch();
+        chmod(&logs, 0o2750);
+        assert_eq!(mode_of(&logs), 0o2750);
+        let dir = held(&logs);
+        let (file, _held) = dir.open_file(OsStr::new("a.log"), euid()).unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o7000, 0);
+        // And it opens again, as a reopen would.
+        dir.open_file(OsStr::new("a.log"), euid()).unwrap();
     }
 
     #[test]
@@ -634,10 +688,6 @@ mod tests {
         assert_eq!(judge_above(993, 0o755, 993), Above::Fine);
         // Group-writable with the sticky bit: a member cannot move what is not theirs.
         assert_eq!(judge_above(0, 0o1775, 993), Above::Fine);
-        // A link on the way (mode 0): only its owner counts.
-        assert_eq!(judge_above(0, 0, 993), Above::Fine);
-        assert_eq!(judge_above(993, 0, 993), Above::Fine);
-        assert!(matches!(judge_above(1000, 0, 993), Above::Refuse(_)));
     }
 
     #[test]
@@ -660,7 +710,18 @@ mod tests {
         // Root running anvil does not make another user's file acceptable.
         assert!(judge_file(REG | 0o640, 993, 1, 0).is_err());
         assert!(judge_file(REG | 0o640, 993, 2, 993).is_err());
-        assert!(judge_file(REG | 0o640, 993, 0, 993).is_err());
+        assert_eq!(
+            judge_file(REG | 0o640, 993, 0, 993).unwrap_err(),
+            "was removed while it was being opened; try again"
+        );
+        // Setuid, setgid and sticky are outside 0640 as well.
+        for (mode, shown) in [(0o4640, "4640"), (0o2640, "2640"), (0o1640, "1640")] {
+            let why = judge_file(REG | mode, 993, 1, 993).unwrap_err();
+            assert!(
+                why.contains(&format!("has mode {shown}, wider than 0640")),
+                "{why}"
+            );
+        }
         assert!(judge_file(REG | 0o640, 993, u64::MAX, 993).is_err());
         let kinds = [
             (0o040000, "a directory"),
@@ -690,7 +751,7 @@ mod tests {
         let real = std::fs::metadata(&logs).unwrap();
         assert_eq!(dir.id, (real.dev(), real.ino()));
         assert_eq!(dir.path, logs);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(ours(&warnings, &base).is_empty(), "{warnings:?}");
         // The handle, not the path, is what files are opened beneath: with the directory
         // moved and another put at its path, a new file lands in the one held.
         let moved = base.join("moved");
@@ -727,6 +788,102 @@ mod tests {
         said(&logs, euid(), "owner write and search");
         chmod(&logs, 0o750);
         assert!(LogDir::open(&logs, euid()).is_ok());
+    }
+
+    /// Security. Regression that fails it: a path with a link on the way is accepted, so
+    /// whoever can repoint the link chooses the directory at the next start.
+    #[test]
+    fn open_refuses_a_path_through_a_link() {
+        let (_tmp, base, _logs) = scratch();
+        let real = base.join("real");
+        let logs = real.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        chmod(&logs, 0o750);
+        // In the middle, absolute; relative; and a chain of two.
+        symlink(&real, base.join("mid")).unwrap();
+        symlink("real", base.join("rel")).unwrap();
+        symlink("hop", base.join("chain")).unwrap();
+        symlink("real", base.join("hop")).unwrap();
+        for via in ["mid", "rel", "chain"] {
+            let written = base.join(via).join("logs");
+            let err = LogDir::open(&written, euid()).map(drop).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{via}: {err}");
+            let err = err.to_string();
+            assert!(err.contains("is not a resolved path"), "{via}: {err}");
+            // The message gives the path to write instead.
+            assert!(
+                err.contains(&format!("write {} instead", logs.display())),
+                "{via}: {err}"
+            );
+        }
+        // `..` is not a resolved form either, link or no link.
+        let dotted = real.join("logs").join("..").join("logs");
+        let err = LogDir::open(&dotted, euid()).map(drop).unwrap_err();
+        assert!(err.to_string().contains("is not a resolved path"), "{err}");
+        assert!(LogDir::open(&logs, euid()).is_ok());
+    }
+
+    /// Security. Regression that fails it: the directory found at the path after the open
+    /// is taken for the one held without comparing them, so a directory swapped in between
+    /// has its parents judged in place of the real ones.
+    #[test]
+    fn a_directory_replaced_while_checked_is_refused() {
+        let path = Path::new("/var/log/anvil");
+        assert!(same_directory(path, (7, 42), (7, 42)).is_ok());
+        for found in [(7, 43), (8, 42), (42, 7)] {
+            let err = same_directory(path, (7, 42), found).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("was replaced while it was being checked"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A control character in the directory's path does not reach a message raw: a line
+    /// break there would start a line of the operator's log that anvil did not write.
+    #[test]
+    fn control_characters_in_paths_are_escaped() {
+        let (_tmp, base, _logs) = scratch();
+        let clean = |text: String| {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+            assert!(text.contains("lo\\ngs\\u{1b}"), "{text:?}");
+        };
+        let odd = base.join("lo\ngs\u{1b}");
+        clean(
+            LogDir::open(&odd, euid())
+                .map(drop)
+                .unwrap_err()
+                .to_string(),
+        );
+        std::fs::create_dir(&odd).unwrap();
+        chmod(&odd, 0o770);
+        clean(
+            LogDir::open(&odd, euid())
+                .map(drop)
+                .unwrap_err()
+                .to_string(),
+        );
+        chmod(&odd, 0o750);
+        let dir = held(&odd);
+        std::fs::create_dir(odd.join("a.log")).unwrap();
+        clean(refused(&dir, "a.log"));
+        // A directory above it, in a refusal and in a warning.
+        let logs = odd.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        chmod(&logs, 0o750);
+        chmod(&odd, 0o777);
+        clean(
+            LogDir::open(&logs, euid())
+                .map(drop)
+                .unwrap_err()
+                .to_string(),
+        );
+        chmod(&odd, 0o775);
+        let (below, warnings) = LogDir::open(&logs, euid()).unwrap();
+        clean(ours(&warnings, &base)[0].clone());
+        std::fs::rename(&logs, odd.join("moved")).unwrap();
+        clean(below.still_in_place().unwrap_err().to_string());
     }
 
     /// Owner write and search are what Linux needs (the handle is `O_PATH`); elsewhere the
@@ -769,10 +926,11 @@ mod tests {
         // The same with the sticky bit is what /tmp is.
         let (_, logs) = under("sticky", 0o1777);
         let (_dir, warnings) = LogDir::open(&logs, euid()).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(ours(&warnings, &base).is_empty(), "{warnings:?}");
         // Writable by its group: accepted, with a warning that names the directory.
         let (above, logs) = under("shared", 0o775);
         let (_dir, warnings) = LogDir::open(&logs, euid()).unwrap();
+        let warnings = ours(&warnings, &base);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].starts_with(&format!("{} is writable by its group", above.display())),
