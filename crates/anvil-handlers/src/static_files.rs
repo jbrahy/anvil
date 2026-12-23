@@ -130,7 +130,8 @@ fn plain_name_ok(n: &str) -> bool {
 }
 
 /// `{path}` alone, or `{path}` plus a literal suffix of at most 32 characters from
-/// `[A-Za-z0-9._/-]`, with no `..` and no `//`.
+/// `[A-Za-z0-9._/-]`, with no `..` and no `//`. A suffix that ends in `/` or
+/// [adds no name](adds_no_name) is refused apart, with its own message.
 fn try_files_ok(t: &str) -> bool {
     let Some(suffix) = t.strip_prefix("{path}") else {
         return false;
@@ -150,6 +151,19 @@ fn try_files_ok(t: &str) -> bool {
 /// for the end of any path: a refusal found there lies in the suffix, so it holds for
 /// every path. A suffix that is refused only together with some paths (`{path}ak`,
 /// which makes `site.bak` of `/site.b`) is not: that is judged per request.
+/// Whether the `try_files` template `t` adds no name of its own to the request path:
+/// its suffix is empty or holds only `/` and `.` (`{path}`, `{path}/`, `{path}.`). Such a
+/// template opens the file the path itself names, or that name with a dot or an empty
+/// segment after it, which [`open_beneath`] drops and some filesystems ignore. All but
+/// the bare `{path}` are refused when the config is built; [`try_files`] judges by this
+/// function, not by a spelling, so its guard does not rest on that refusal.
+fn adds_no_name(t: &str) -> bool {
+    t.strip_prefix("{path}")
+        .unwrap_or(t)
+        .trim_matches(['/', '.'])
+        .is_empty()
+}
+
 fn try_files_never_serves(t: &str, deny: &[String]) -> bool {
     let suffix = t.strip_prefix("{path}").unwrap_or(t);
     never_served(&format!("@{suffix}"), deny)
@@ -265,6 +279,28 @@ impl StaticFilesConfig {
                 ));
             }
         }
+        if let Some(bad) = s.try_files.iter().find(|t| t.ends_with('/')) {
+            return Err(key(
+                "try_files",
+                format!(
+                    "entry {bad:?} ends in \"/\", so it names no file of its own; use \
+                     {{path}}/index.html to answer a directory"
+                ),
+            ));
+        }
+        if let Some(bad) = s
+            .try_files
+            .iter()
+            .find(|t| t.as_str() != "{path}" && adds_no_name(t))
+        {
+            return Err(key(
+                "try_files",
+                format!(
+                    "entry {bad:?} adds no name to the path; use {{path}} for the file \
+                     itself and {{path}}/index.html to answer a directory"
+                ),
+            ));
+        }
         if let Some(bad) = s
             .try_files
             .iter()
@@ -361,6 +397,9 @@ pub struct StaticFilesHandler {
     /// One flag for each status with an error page: set while that page last could not
     /// be sent, so its failure is logged when it starts and not for every answer after.
     page_failing: BTreeMap<u16, AtomicBool>,
+    /// Set while the last file answered was one that kept changing under both reads (a
+    /// 500), so that state is logged when it starts and not for every such answer.
+    changing: AtomicBool,
     /// Test seam: run on the blocking pool before the path is opened, to hold the blocking
     /// work the way a hung filesystem would.
     #[cfg(test)]
@@ -394,6 +433,7 @@ impl StaticFilesHandler {
         StaticFilesHandler {
             config,
             page_failing,
+            changing: AtomicBool::new(false),
             #[cfg(test)]
             before_open: None,
             #[cfg(test)]
@@ -483,6 +523,7 @@ impl StaticFilesHandler {
                 last_modified,
                 encoding,
             } => {
+                self.changing.store(false, Ordering::Relaxed);
                 // Order is RFC 9110 13.2.2: the preconditions, then the conditional, then
                 // `Range`. The slice is cut from the bytes of the open handle, never from
                 // a second look at the path, so `Content-Range` always describes the body
@@ -596,7 +637,20 @@ impl StaticFilesHandler {
                 }
             }
             Resolved::NotFound => self.error(request, StatusCode::NOT_FOUND).await,
-            Resolved::TooBig | Resolved::Changing | Resolved::Failed => {
+            Resolved::Changing => {
+                // Logged when it starts, as for an error page: the handler and nothing
+                // of the request. Cleared by the next file that is served.
+                if !self.changing.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        handler = self.config.name,
+                        "static_files: a file kept changing while it was read, twice; \
+                         answering 500 until a file is served again. Replace files by \
+                         rename, never by writing them in place"
+                    );
+                }
+                self.error(request, StatusCode::INTERNAL_SERVER_ERROR).await
+            }
+            Resolved::TooBig | Resolved::Failed => {
                 self.error(request, StatusCode::INTERNAL_SERVER_ERROR).await
             }
         }
@@ -854,7 +908,8 @@ fn index_of(dir: &OwnedFd, lookup: &Lookup<'_>) -> Option<Resolved> {
 /// link, a FIFO, a file where a directory was expected) is a 404 at once. When none
 /// serves, the `fallback` answers, else a 404.
 ///
-/// The bare `{path}` template never serves a regular file to a path with a trailing `/`:
+/// A template that [adds no name](adds_no_name), the bare `{path}` above all, never serves
+/// a regular file to a path with a trailing `/`:
 /// it passes to the next, as it does for a directory. `{path}.html` and
 /// `{path}/index.html` answer `/about/` as they answer `/about`.
 fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
@@ -871,7 +926,7 @@ fn try_files(root: &OwnedFd, lookup: &Lookup<'_>, path: &str) -> Resolved {
             // `/report.pdf/` is not the URL of `report.pdf`: a path rule on the file's
             // own URL (exact, or by its ending) does not match it. Only a template that
             // adds a name of its own answers a path with a trailing `/`.
-            Opened::File(..) if slash && template == "{path}" => {}
+            Opened::File(..) if slash && adds_no_name(template) => {}
             Opened::File(file, meta) => {
                 return serve_negotiated(root, rel, file, meta, lookup);
             }
@@ -4901,6 +4956,92 @@ mod tests {
         assert_eq!(get(&h, "/link/").await.0, StatusCode::NOT_FOUND);
     }
 
+    // Regression caught (re-review N1): the request-time guard names the one template
+    // `{path}`, so any other spelling that adds no name (`{path}/`, whose empty segment
+    // the open drops) serves `report.pdf` at `/report.pdf/`. Such templates are refused
+    // when the config is built; the handlers here are given them past that check, so the
+    // guard is judged on its own.
+    #[tokio::test]
+    async fn the_trailing_slash_guard_covers_every_template_that_adds_no_name() {
+        let dir = tempdir();
+        let p = dir.path();
+        std::fs::write(p.join("report.pdf"), b"%PDF").unwrap();
+        std::fs::write(p.join("about.html"), b"about").unwrap();
+        std::fs::create_dir(p.join("blog")).unwrap();
+        std::fs::write(p.join("blog/index.html"), b"blog").unwrap();
+        let ok = |b: &[u8]| (StatusCode::OK, b.to_vec());
+        for nameless in ["{path}/", "{path}.", "{path}/.", "{path}//", "{path}./"] {
+            let mut h = lookup_handler(p, None, &["index.html"], &["{path}"]);
+            h.config.try_files = ["{path}", nameless, "{path}.html", "{path}/index.html"]
+                .map(str::to_owned)
+                .into();
+            for method in [Method::GET, Method::HEAD] {
+                let r = h.run(&request(method, "/report.pdf/")).await;
+                assert_eq!(r.status(), StatusCode::NOT_FOUND, "{nameless}");
+                assert!(body(r).await.is_empty(), "{nameless}");
+            }
+            // Clean URLs still answer, with and without the slash.
+            for (path, want) in [
+                ("/about", &b"about"[..]),
+                ("/about/", b"about"),
+                ("/blog", b"blog"),
+                ("/blog/", b"blog"),
+                ("/report.pdf", b"%PDF"),
+            ] {
+                assert_eq!(get(&h, path).await, ok(want), "{nameless} {path}");
+            }
+        }
+    }
+
+    // Regression caught (re-review N2): the 500 for a file that keeps changing leaves no
+    // line, so the operator sees 500s and nothing that says a file is written in place;
+    // or every such 500 writes one. Current-thread runtime, as for the error page lines.
+    #[tokio::test]
+    async fn a_file_that_keeps_changing_is_logged_once_per_change_of_state() {
+        use std::io::Write;
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"steady").unwrap();
+        let mut h = StaticFilesHandler::new(config(dir.path(), None));
+        let writing = Arc::new(AtomicBool::new(true));
+        h.after_open = Some({
+            let (path, writing) = (path.clone(), Arc::clone(&writing));
+            Arc::new(move || {
+                if writing.load(Ordering::SeqCst) {
+                    let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+                    f.write_all(b"+").unwrap();
+                }
+            })
+        });
+        capture_logs();
+        let lines = || logged("kept changing");
+        for method in [Method::GET, Method::HEAD, Method::GET] {
+            let r = h.run(&request(method, "/a.txt")).await;
+            assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(lines().len(), 1, "{:?}", lines());
+        // The handler and nothing of the request: no path, as for the error page line.
+        let line = lines().remove(0);
+        assert!(
+            line.contains("WARN") && line.contains("handler=\"t\""),
+            "{line}"
+        );
+        assert!(!line.contains("a.txt"), "{line}");
+        // The writer is done: a file is served, and the state is left.
+        writing.store(false, Ordering::SeqCst);
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(lines().len(), 1);
+        // It starts again: one more line.
+        writing.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            let r = h.run(&request(Method::GET, "/a.txt")).await;
+            assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(lines().len(), 2);
+    }
+
     // Regression caught: `fold` leaves U+0149 alone, so on APFS a name spelled with it
     // opens the file spelled with U+02BC and `n`, past a `deny` entry that covers it.
     #[test]
@@ -4940,6 +5081,29 @@ mod tests {
             );
             assert!(e.contains("never"), "{e}");
         }
+        // Follow-up N1: a suffix that adds no name of its own (`{path}/` opens the very
+        // file `{path}` does, since empty segments are dropped) or ends in `/`.
+        for bad in [
+            "{path}/",
+            "{path}.html/",
+            "{path}/index.html/",
+            "{path}/sub/",
+            "{path}.",
+            "{path}/.",
+            "{path}./",
+            "{path}//",
+        ] {
+            let mut s = schema(dir.path(), None);
+            s.try_files = vec!["{path}".to_owned(), bad.to_owned()];
+            let e = refused(&s);
+            assert!(
+                e.contains("[handlers.static_files.t] try_files") && e.contains(bad),
+                "{bad:?}: {e}"
+            );
+        }
+        let mut s = schema(dir.path(), None);
+        s.try_files = vec!["{path}/".to_owned()];
+        assert!(refused(&s).contains("{path}/index.html"), "names the fix");
         // What a suffix can serve for some path is accepted: it is judged per request.
         for (ok, deny) in [
             ("{path}", &[][..]),
