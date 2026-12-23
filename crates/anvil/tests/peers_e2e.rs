@@ -1,6 +1,7 @@
 //! Stick-table peers between real `anvil run` processes on loopback: a limit shared by
-//! two nodes, restart, reload, shutdown, a binary upgrade's own peers listener, renewed
-//! peers files, and a config without `[peers]`. Certificates are generated at run time;
+//! two nodes, restart, reload, shutdown, a binary upgrade's own peers listener, a binary
+//! upgrade of either node under a limit, renewed peers files, and a config without
+//! `[peers]`. Certificates are generated at run time;
 //! temporary directories only.
 //!
 //! Every wait is on a condition (a stderr line, `show-peers`, or a probe route that reads
@@ -29,8 +30,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_anvil");
 /// The route's limit: requests a minute per client.
 const LIMIT: u32 = 100;
 /// The counts the probe routes can be asked about: `/seen/<n>` answers `yes` once the
-/// client's request rate is at least `n`. `/token/20` asks the same of `per_token`.
+/// client's request rate is at least `n`. `/token/<n>` asks the same of `per_token`.
 const PROBES: [u32; 6] = [1, 25, 40, 56, 70, 85];
+const TOKEN_PROBES: [u32; 3] = [20, 56, 85];
 /// A header value used as a table key; it must never reach a log line or an admin answer.
 const TOKEN: &str = "peer-key-4f9c2e71ab";
 
@@ -238,11 +240,16 @@ impl Node {
                 n - 1
             ));
         }
+        for n in TOKEN_PROBES {
+            rules.push_str(&format!(
+                "[[listeners.rules]]\nmatch = {{ path = \"/token/{n}\", rate = {{ table = \
+                 \"per_token\", counter = \"http_req_rate\", above = {} }} }}\n\
+                 then = [{{ respond = {{ status = 200, body = \"yes\" }} }}]\n\n",
+                n - 1
+            ));
+        }
         rules.push_str(
-            "[[listeners.rules]]\nmatch = { path = \"/token/20\", rate = { table = \
-             \"per_token\", counter = \"http_req_rate\", above = 19 } }\n\
-             then = [{ respond = { status = 200, body = \"yes\" } }]\n\n\
-             [[listeners.rules]]\nmatch = { any = [{ path = { prefix = \"/seen/\" } }, \
+            "[[listeners.rules]]\nmatch = { any = [{ path = { prefix = \"/seen/\" } }, \
              { path = { prefix = \"/token/\" } }] }\n\
              then = [{ respond = { status = 200, body = \"no\" } }]\n\n\
              [[listeners.rules]]\nthen = [{ track = \"per_ip\" }, { track = \"per_token\" }]\n\n",
@@ -297,6 +304,45 @@ impl Node {
         let status = raw.split(' ').nth(1).and_then(|s| s.parse().ok());
         let body = raw.rsplit("\r\n\r\n").next().unwrap_or_default();
         (status.expect("no status line"), body.to_string())
+    }
+
+    /// A connection to the client listener with nothing sent on it yet.
+    fn connect(&self) -> TcpStream {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.http));
+        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s
+    }
+
+    /// One counted request on a connection that asks to be kept open: the status, and
+    /// whether the server said it will close the connection.
+    fn get_on(&self, s: &mut TcpStream, header: &str) -> (u16, bool) {
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: x.test\r\n{header}\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut byte).unwrap(), 1, "closed before an answer");
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map_or(0, |v| v.trim().parse().expect("content-length"));
+        s.read_exact(&mut vec![0u8; length]).unwrap();
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
+        (
+            status.expect("no status line"),
+            head.contains("connection: close"),
+        )
+    }
+
+    /// True when this node counts at least `n` requests a minute for the test token.
+    fn token_seen(&self, n: u32) -> bool {
+        assert!(TOKEN_PROBES.contains(&n), "no token probe route for {n}");
+        let header = format!("X-Token: {TOKEN}\r\n");
+        self.get(&format!("/token/{n}"), &header).1 == "yes"
     }
 
     /// `n` counted requests, one after another: how many were refused by the limit.
@@ -853,6 +899,173 @@ fn an_upgrade_binds_its_own_peers_listener() {
     assert!(second > first, "the new process reused the old incarnation");
     linked(&a, &b, 2);
     until("the new edge-a has the count back", || a.seen(25));
+}
+
+/// Connections the old process of an upgrade still owns when it hands over, each good for
+/// one more request, which it answers while it drains.
+const HELD: u32 = 30;
+/// Requests the new process of an upgrade counts while the old one drains.
+const DURING: u32 = 40;
+
+/// A binary upgrade of node `upgraded` while the other node stays up, with the client at
+/// 90 of the limit of 100 on the upgraded node.
+///
+/// The old process keeps `HELD` connections and one more across the handoff, so it lives
+/// (and counts) until the test has used each once more. The one more is used last, once
+/// the other node has the counts: a process that ends does not send its last batch. Counts are told apart with the token table,
+/// which only this test's requests raise: `HELD` by the old process before the upgrade,
+/// `DURING` by the new one, `HELD` more by the old one while it drains. The node that
+/// stays reads their sum only if it holds the two processes as two origins, and keeps a
+/// link to each: as one origin it reads the larger of the two at most (70), and with the
+/// old process's link dropped for the new one's it never hears of the drain's (70 again).
+fn upgrade_keeps_shared_counts(upgraded: &'static str) {
+    let ca = Ca::new();
+    let (a, b, pa, pb) = pair(&ca);
+    // `up` is upgraded; `stay` is not touched.
+    let (up, stay, mut old, _stays) = if upgraded == a.name {
+        (a, b, pa, pb)
+    } else {
+        (b, a, pb, pa)
+    };
+    let header = format!("X-Token: {TOKEN}\r\n");
+    let mut held: Vec<TcpStream> = (0..=HELD)
+        .map(|_| {
+            let mut s = up.connect();
+            assert_eq!(up.get_on(&mut s, &header), (200, false));
+            s
+        })
+        .collect();
+    let mut last = held.pop().unwrap();
+    assert_eq!(up.send(90 - HELD - 1), 0, "90 requests are under the limit");
+    until("the other node counts the 90", || stay.seen(85));
+    until("the other node counts the token", || stay.token_seen(20));
+    let first = up.admin("show-peers")["incarnation"].as_u64().unwrap();
+    let ended_before = stay.peer(&up)["disconnects"].as_u64().unwrap();
+
+    let begun = Instant::now();
+    let mut new = Proc::spawn(
+        Command::new(BIN)
+            .arg("run")
+            .arg(&up.config)
+            .arg("--upgrade-from")
+            .arg(&up.socket),
+    );
+    // Its listener lines come once the old process no longer accepts: from here on a new
+    // connection, and the admin socket, reach the new process.
+    up.ready(&mut new, true);
+    old.line("anvil: upgrade handoff committed; draining, then exiting");
+    let second = up.admin("show-peers")["incarnation"].as_u64().unwrap();
+    assert!(second > first, "the new process reused the old incarnation");
+
+    // The new process links up and gets the node's earlier count back from its peer. The
+    // lower name dials at once. The higher name is not dialed (its peer still has a link
+    // to the old process), so it dials itself after 3 seconds without a link.
+    linked(&up, &stay, 2);
+    if up.name > stay.name {
+        let took = begun.elapsed();
+        assert!(
+            took >= Duration::from_secs(3),
+            "the higher-named new process had a link after {took:?}"
+        );
+    }
+    // Asked with room: for the higher name this is seconds after the 90 were counted, and
+    // a count read past a minute boundary has begun to age.
+    until("the new process has the 90 back", || up.seen(70));
+    for _ in 0..DURING {
+        // Past the limit on the way: the limit is the answer's business, not this loop's.
+        let (status, _) = up.get("/", &header);
+        assert!(status == 200 || status == 429, "{status}");
+    }
+    until("the other node counts the new process's requests", || {
+        stay.token_seen(56)
+    });
+
+    // During the drain: one node, listed once, up; and both its processes alive.
+    let listed = |x: &Node, y: &Node| -> Vec<Value> {
+        let r = x.admin("show-peers");
+        let peers = r["peers"].as_array().unwrap();
+        peers
+            .iter()
+            .filter(|p| p["node"] == y.name)
+            .cloned()
+            .collect()
+    };
+    let during = listed(&stay, &up);
+    assert_eq!(during.len(), 1, "{during:?}");
+    assert_eq!(during[0]["state"], "up");
+    assert_eq!(during[0]["tables_agreed"], 2);
+    assert!(
+        old.child.try_wait().unwrap().is_none(),
+        "the old process left before its connections were answered\n{}",
+        old.stderr()
+    );
+
+    // The old process answers what it still holds, and says it closes each connection.
+    let mut drained = |s: &mut TcpStream| {
+        let (status, closes) = up.get_on(s, &header);
+        assert!(status == 200 || status == 429, "{status}");
+        assert!(closes, "a draining process kept a connection open");
+    };
+    held.iter_mut().for_each(&mut drained);
+    // Two origins for the upgraded node: the sum of what its two processes counted.
+    until(
+        "the other node counts both processes of the upgraded node",
+        || stay.token_seen(85),
+    );
+    // Its last connection answered, the old process has nothing left to wait for.
+    drained(&mut last);
+    drop((held, last));
+
+    assert!(old.exit(), "the old anvil failed\n{}", old.stderr());
+    new.line("anvil: upgrade complete: serving alone");
+    // The old process's link ended, once; the new one's is the node's link now.
+    until("the other node sees the old process's link end", || {
+        stay.peer(&up)["disconnects"].as_u64().unwrap() > ended_before
+    });
+    linked(&up, &stay, 2);
+    let after = listed(&stay, &up);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0]["disconnects"], ended_before + 1, "{after:?}");
+
+    // The client is still limited on both nodes: neither lost the old process's count.
+    assert!(up.seen(85), "the upgraded node forgot the count");
+    assert!(stay.seen(85), "the other node forgot the count");
+    assert_eq!(
+        up.get("/", "").0,
+        429,
+        "the upgraded node lets the client in"
+    );
+    assert_eq!(
+        stay.get("/", "").0,
+        429,
+        "the other node lets the client in"
+    );
+    // Nothing either side sent was refused: no origin was taken for a third node's.
+    assert_eq!(stay.peer(&up)["updates_ignored"], 0);
+    assert_eq!(up.peer(&stay)["updates_ignored"], 0);
+}
+
+/// Review focus 5. Regression caught: the old and the new process of an upgraded node
+/// count as one origin (they overwrite each other at the peer), the peer keeps a link to
+/// only one of them, the peer lists the node twice or as down while it drains, the new
+/// process starts from zero and never gets the node's count back, or the old process's
+/// count is dropped when its link ends. Any of them hands a limited client a new
+/// allowance at every upgrade. Here the lower-named node is upgraded: its new process
+/// dials at once.
+#[test]
+fn binary_upgrade_keeps_shared_counts() {
+    let _t = Timed::start("binary_upgrade_keeps_shared_counts");
+    upgrade_keeps_shared_counts("edge-a");
+}
+
+/// The same for the higher-named node, which does not dial first. Regression caught, on
+/// top of the above: its new process waits to be dialed by a peer that already has a link
+/// to the node (the old process's) and so never dials, and it serves without the node's
+/// count for as long as the old process drains.
+#[test]
+fn binary_upgrade_of_the_higher_node_keeps_shared_counts() {
+    let _t = Timed::start("binary_upgrade_of_the_higher_node_keeps_shared_counts");
+    upgrade_keeps_shared_counts("edge-b");
 }
 
 /// Security. Regression that fails it: a table key (a client address or a header value)
