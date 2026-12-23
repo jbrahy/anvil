@@ -557,8 +557,8 @@ fn reload_flipping_shared_starts_the_table_empty() {
 }
 
 /// Regression caught: a node removed from `[peers]` on reload keeps its link (and keeps
-/// feeding counts), is let back in when it dials (it does, once it has had no link for
-/// the fallback time of 3 seconds), or a node added on reload is never dialed.
+/// feeding counts), is let back in when it dials (it does: the higher name dials too once
+/// it has no link), or a node added on reload is never dialed.
 #[test]
 fn reload_removing_a_node_closes_its_link() {
     let _t = Timed::start("reload_removing_a_node_closes_its_link");
@@ -570,9 +570,6 @@ fn reload_removing_a_node_closes_its_link() {
         nodes: Some(&[]),
         ..SHARED
     });
-    // Taken before the reload: edge-b's link ends after it, and its fallback time runs
-    // from there, so the refusal below is at least 3 seconds after this on any machine.
-    let begun = Instant::now();
     assert_eq!(a.reload()["ok"], true);
     let r = a.admin("show-peers");
     assert_eq!(r["peers"], json!([]), "the removed node is still listed");
@@ -583,14 +580,11 @@ fn reload_removing_a_node_closes_its_link() {
     });
     assert_eq!(a.send(30), 0);
     assert!(a.seen(25));
-    // The removed node has no link now, so after its fallback time it dials edge-a
-    // itself, which refuses a node it no longer names. That is past 3 seconds on.
+    // The removed node has no link now, so it dials edge-a itself, which refuses a node
+    // it no longer names. No bound on when: that is 3 seconds on if edge-a had dialed the
+    // link that ended, and a redial delay on if edge-b had (a slow start can make it so).
     let refusal = pa.wait_err("peer refused");
     assert!(refusal.contains("not a configured node"), "{refusal}");
-    assert!(
-        begun.elapsed() > Duration::from_secs(2),
-        "refused before the fallback dial: {refusal}"
-    );
     assert_eq!(a.admin("show-peers")["peers"], json!([]));
     assert_ne!(b.peer(&a)["state"], "up", "the removed node got a link");
     // Counts did not cross in all that time, where a link carries them in under a second.

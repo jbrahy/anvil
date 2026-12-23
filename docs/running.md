@@ -2928,8 +2928,9 @@ two never see each other's counts. `validate` sees one node's config and cannot 
   (`[peers] lists at most 7 other nodes`), and a node's own name among them.
 - Each pair keeps one connection. **The node with the lower name dials first** (names are compared as
   text, so `edge-a` dials `edge-b`), and tries again after a failure with a delay that starts at 250 ms and
-  doubles up to 10 seconds. A higher-named process that has had no link to a node for 3 seconds dials too.
-  Whichever way a link came about, it carries counts both ways.
+  doubles up to 10 seconds. A higher-named process that has had no link to a node for 3 seconds dials too,
+  and once a link it dialed itself has ended it redials with those delays. Whichever way a link came about,
+  it carries counts both ways.
 - A node is accepted only if its certificate chains to `ca`, carries the name it claims as a DNS name, and
   that name is one of this node's `[peers.nodes]`. A node that lists this one but is not listed here keeps
   dialing and is refused each time (`peer refused ... reason=not a configured node`, at most one such line
