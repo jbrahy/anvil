@@ -8,6 +8,7 @@ use crate::client_share::{ClientCounts, ClientSlot};
 use crate::connector::{Sni, UpstreamConnector};
 use crate::dns::{DnsHost, Resolve, ResolverCache, SystemResolver};
 use crate::health::{AdminState, Checks, Operator, ServerState, spawn_checks};
+use crate::select::{Tier, choose};
 use anvil_config::schema::{DnsHostPlan, Upstream, UpstreamTls, dns_hosts, host_key};
 use anvil_limiter::{Limiter, LimiterReport, Settings};
 use anvil_policy::{Host, upstream_client_share};
@@ -24,7 +25,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
@@ -93,6 +94,11 @@ struct Pool {
     fixed_sni: Option<String>,
     tls: bool,
     servers: Vec<Arc<ServerState>>,
+    /// Positions in `servers` of the normal servers and of the backups, in listed order.
+    normal: Box<[usize]>,
+    backups: Box<[usize]>,
+    /// Whether backup servers share traffic with each other when they take it.
+    all_backups: bool,
     /// Connections open to the upstream, for the connection cap (see the connector).
     live: Arc<AtomicUsize>,
     /// The live limit and connection cap, shared across reloads.
@@ -103,11 +109,59 @@ struct Pool {
     client_share: Option<usize>,
     /// Refusals for `ClientLimit` and `Limit`, shared across reloads.
     refused: Arc<Refused>,
+    /// Whether the upstream is on its backups and what was last reported of it, shared
+    /// across reloads.
+    tier: Arc<TierState>,
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
     /// Per server: its own client when its address is resolved through the cache.
     moving: Vec<Option<MovingClient>>,
+}
+
+/// Whether an upstream is on its backup servers, as observed per request (not polled), and
+/// the state last handed to `take_tier_changes`. It goes on them when a request is given to
+/// a backup server, and comes off only when a normal server that is still usable answers a
+/// request.
+struct TierState {
+    on_backups: AtomicBool,
+    reported: AtomicBool,
+    /// When the last change was reported, in `now_ms`; `NEVER` before the first.
+    reported_at_ms: AtomicU64,
+}
+
+impl TierState {
+    const NEVER: u64 = u64::MAX;
+
+    fn new() -> TierState {
+        TierState {
+            on_backups: AtomicBool::new(false),
+            reported: AtomicBool::new(false),
+            reported_at_ms: AtomicU64::new(TierState::NEVER),
+        }
+    }
+
+    /// If the tier differs from the state last reported and a second has passed since
+    /// that report, claims the report and returns the tier now. The report time is
+    /// claimed first (compare_exchange from the value read), so two callers cannot report
+    /// within one second of each other, and only one gets a given report. `now` (in
+    /// `now_ms`) is called only when the tier differs from the state last reported.
+    fn claim(&self, now: impl FnOnce() -> u64) -> Option<bool> {
+        let current = self.on_backups.load(Ordering::Relaxed);
+        if current == self.reported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let now = now();
+        let last = self.reported_at_ms.load(Ordering::Relaxed);
+        if last != TierState::NEVER && now.saturating_sub(last) < 1000 {
+            return None;
+        }
+        self.reported_at_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        self.reported.store(current, Ordering::Relaxed);
+        Some(current)
+    }
 }
 
 type PoolClient = Client<UpstreamConnector, ProxyBody>;
@@ -180,6 +234,8 @@ pub struct ServerStatus<'a> {
     /// Connections open to it now, pooled idle ones included, whichever generation of
     /// `Upstreams` opened them.
     pub open_connections: usize,
+    /// Whether it is a backup server (`backup = true`).
+    pub backup: bool,
 }
 
 /// Why `set_admin_state` changed nothing.
@@ -263,7 +319,7 @@ impl Upstreams {
             .any(|u| u.tls.as_ref().is_some_and(|t| t.verify))
             .then(system_roots);
         let mut checks = Vec::new();
-        let pools = upstreams
+        let pools: BTreeMap<String, Pool> = upstreams
             .iter()
             .map(|(name, u)| {
                 let connect_timeout = u.connect_timeout.map_or(DEFAULT_CONNECT, |d| d.0);
@@ -287,7 +343,8 @@ impl Upstreams {
                     .iter()
                     .map(|spec| {
                         let a = spec.addr.as_str();
-                        let mut server = ServerState::new(a.to_string(), u.health.is_some());
+                        let mut server = ServerState::new(a.to_string(), u.health.is_some())
+                            .with_backup(spec.backup);
                         server.operator = operators.entry(a).or_default().clone();
                         server.dns = spec.addr.host_port().and_then(|(host, port)| {
                             let (entry, _) = hosts.get(&host_key(host))?;
@@ -303,6 +360,17 @@ impl Upstreams {
                 let live = before.map(|p| p.live.clone()).unwrap_or_default();
                 let clients = before.map(|p| p.clients.clone()).unwrap_or_default();
                 let refused = before.map(|p| p.refused.clone()).unwrap_or_default();
+                // The tier carries over: a reload that changes nothing says nothing. An
+                // upstream left without backup servers is simply not on them.
+                let tier = before
+                    .map(|p| p.tier.clone())
+                    .unwrap_or_else(|| Arc::new(TierState::new()));
+                let (normal, backups): (Vec<usize>, Vec<usize>) =
+                    (0..servers.len()).partition(|&i| !servers[i].is_backup());
+                if backups.is_empty() {
+                    tier.on_backups.store(false, Ordering::Relaxed);
+                    tier.reported.store(false, Ordering::Relaxed);
+                }
                 let settings = Settings {
                     adaptive: u.adaptive_limit.unwrap_or(true),
                     ceiling: u.max_connections.map(|n| n as usize),
@@ -338,11 +406,15 @@ impl Upstreams {
                         .map(|t| t.sni.clone()),
                     tls: u.tls.is_some(),
                     servers,
+                    normal: normal.into(),
+                    backups: backups.into(),
+                    all_backups: u.all_backups(),
                     live,
                     limiter,
                     clients,
                     client_share: upstream_client_share(u),
                     refused,
+                    tier,
                     next: AtomicUsize::new(0),
                     client,
                     moving,
@@ -367,6 +439,7 @@ impl Upstreams {
                 healthy: s.looks_up(),
                 admin: s.operator.state(),
                 open_connections: s.operator.open(),
+                backup: s.is_backup(),
             })
         })
     }
@@ -431,6 +504,49 @@ impl Upstreams {
             .collect()
     }
 
+    /// Whether upstream `upstream` is on its backup servers: from the first request given
+    /// to a backup server until a normal server that is still usable (admin state `Up` and
+    /// healthy when it answers) answers a request. A request given to a normal server that
+    /// fails (connect error, timeout) changes nothing, nor does an answer from one drained
+    /// or marked down while the request was in flight, nor a request refused before a
+    /// server is chosen. The state is observed by
+    /// requests, not polled: it says nothing of an upstream that has taken none since its
+    /// servers changed. `None` for an unknown upstream; `Some(false)` for one with no
+    /// backup servers.
+    pub fn on_backups(&self, upstream: &str) -> Option<bool> {
+        let pool = self.pools.get(upstream)?;
+        Some(pool.tier.on_backups.load(Ordering::Relaxed))
+    }
+
+    /// If whether upstream `upstream` is on its backups (see `on_backups`) differs from
+    /// what was last reported and a second has passed since that report, returns whether
+    /// it is now on them, once per change. The state is observed by requests, not
+    /// polled: a change held back by the one-second window is delivered by the next call
+    /// after it, so a caller that calls per request logs it with the next request to that
+    /// upstream. A change undone before it was reported is not reported. `None`
+    /// otherwise, and for an unknown upstream. The state is shared across reloads. No
+    /// lock, no allocation.
+    pub fn take_tier_change(&self, upstream: &str) -> Option<bool> {
+        self.pools.get(upstream)?.tier.claim(now_ms)
+    }
+
+    /// `take_tier_change` at `now_ms`, a time on the clock the one-second window is kept
+    /// on, for tests that must not depend on real time passing.
+    #[doc(hidden)]
+    pub fn take_tier_change_at(&self, upstream: &str, now_ms: u64) -> Option<bool> {
+        self.pools.get(upstream)?.tier.claim(|| now_ms)
+    }
+
+    /// `take_tier_change` for every upstream, by name. Same rules: on the backups as
+    /// `on_backups` says, and a held change is delivered by the first call after the
+    /// window.
+    pub fn take_tier_changes(&self) -> Vec<(String, bool)> {
+        self.pools
+            .iter()
+            .filter_map(|(name, pool)| Some((name.clone(), pool.tier.claim(now_ms)?)))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn limiter(&self, upstream: &str) -> Arc<Limiter> {
         self.pools[upstream].limiter.clone()
@@ -454,7 +570,7 @@ impl Upstreams {
     /// connector. `host` is the request's validated Host: for a TLS upstream with
     /// `sni = "host"` it is the SNI name and the pool key, and it has no other effect.
     /// The caller sets the Host header. The whole call is bounded by the upstream's
-    /// `timeout`. No retries.
+    /// `timeout`. No retries. Moves the upstream on and off its backups (`on_backups`).
     pub async fn send(
         &self,
         name: &str,
@@ -468,17 +584,23 @@ impl Upstreams {
             .map_or("/", |p| p.as_str())
             .to_owned();
         // The pool does not call the connector for an idle connection, so the server is
-        // chosen here, per request, among those that are up. Its index is the URI port,
+        // chosen here, per request, among those that are up (normal servers first, then
+        // backups: see `select::choose`). Its index is the URI port,
         // part of the pool key: the connections of a server that takes no new requests
         // are simply not chosen and the others are untouched. None left: answer at once,
         // before the pool. The connector checks health only, so a request already given
         // to a server still reaches it after the operator drains it.
-        let n = pool.servers.len();
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
-        let idx = (0..n)
-            .map(|k| start.wrapping_add(k) % n)
-            .find(|&i| pool.servers[i].takes_new_requests())
-            .ok_or(ProxyError::NoServer)?;
+        let (idx, tier) = choose(&pool.normal, &pool.backups, start, pool.all_backups, |i| {
+            pool.servers[i].takes_new_requests()
+        })
+        .ok_or(ProxyError::NoServer)?;
+        // On the backups from the first request given to one (see `on_backups`): a load
+        // per request, a store on change.
+        let on_backups = &pool.tier.on_backups;
+        if tier == Tier::Backup && !on_backups.load(Ordering::Relaxed) {
+            on_backups.store(true, Ordering::Relaxed);
+        }
         // `+ 1`: compile caps servers at 1000, so this fits a port. Never dialed.
         let port = idx + 1;
         let uri: Uri = if pool.tls {
@@ -494,7 +616,20 @@ impl Upstreams {
         let client = own.as_ref().unwrap_or(&pool.client);
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
-            Ok(Ok(resp)) => Ok(resp),
+            Ok(Ok(resp)) => {
+                // A normal server that is still usable answered: off the backups. Only an
+                // answer counts, so a dead normal server tried again (a passive mark that
+                // ended, a reload) changes nothing; and only from a server still usable, so
+                // a request that was in flight when the server was drained or marked down
+                // changes nothing either. `looks_up`, not `is_up`: reading changes nothing.
+                if tier == Tier::Normal && on_backups.load(Ordering::Relaxed) {
+                    let server = &pool.servers[idx];
+                    if server.operator.state() == AdminState::Up && server.looks_up() {
+                        on_backups.store(false, Ordering::Relaxed);
+                    }
+                }
+                Ok(resp)
+            }
             Ok(Err(e)) if e.is_connect() => {
                 let err = connect_error(&e);
                 if err == ProxyError::Limit {

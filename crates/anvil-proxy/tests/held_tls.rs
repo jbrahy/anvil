@@ -46,6 +46,7 @@ async fn failed_tls_handshake_gives_the_socket_back() {
             max_connections: None,
             max_requests_per_client: None,
             adaptive_limit: None,
+            all_backups: None,
         },
     );
     let ups = Upstreams::from_config(&m);

@@ -1423,6 +1423,37 @@ fn upstream_server_count_capped() {
     one(&src(1001), "at most 1000 servers");
 }
 
+/// An upstream whose servers are all backups would serve nothing; `all_backups` with no
+/// backup server is a setting that does nothing.
+#[test]
+fn backup_servers_need_a_primary_and_all_backups_needs_a_backup() {
+    let src = |servers: &str, extra: &str| {
+        format!(
+            "[upstreams.up]\nservers = [{servers}]\n{extra}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        )
+    };
+    let backup = r#"{ addr = "192.0.2.2:80", backup = true }"#;
+    one(
+        &src(
+            &format!("{backup}, {{ addr = \"192.0.2.3:80\", backup = true }}"),
+            "",
+        ),
+        "an upstream needs at least one server that is not a backup",
+    );
+    one(
+        &src("\"192.0.2.1:80\"", "all_backups = true"),
+        "all_backups is set but no server is a backup",
+    );
+    assert!(
+        compile(
+            &src(&format!("\"192.0.2.1:80\", {backup}"), "all_backups = true"),
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(compile(&src("\"192.0.2.1:80\"", "all_backups = false"), &[]).is_ok());
+}
+
 // ---- x402 ----
 
 use std::os::unix::fs::PermissionsExt;

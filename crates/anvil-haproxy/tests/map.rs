@@ -1614,7 +1614,6 @@ fn health_checks_that_differ_are_not_emitted() {
 #[test]
 fn server_lines_with_options_anvil_lacks_are_left_out() {
     for option in [
-        "backup",
         "disabled",
         "weight 0",
         "ssl",
@@ -1647,6 +1646,191 @@ fn server_lines_with_options_anvil_lacks_are_left_out() {
         let text = front(&format!("\nbackend x\n server a 127.0.0.1:2\n{line}"));
         reported(&run(&text), &text, needle);
     }
+}
+
+/// A frontend sending to `backend app`, whose lines are `body`.
+fn with_app(body: &str) -> String {
+    format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:18080\n default_backend app\n\
+         backend app\n{body}\n"
+    )
+}
+
+const BACKUP_WITHOUT_CHECK: &str = "HAProxy never leaves a server that has no check, so it \
+                                    would not use this backup; anvil moves to it after 3 \
+                                    failed connects and returns after 10 seconds";
+
+#[test]
+fn server_backup_translates() {
+    let text = with_app(
+        " option httpchk\n server a 192.0.2.1:80 check\n server b 192.0.2.2:80 check backup",
+    );
+    let r = run(&text);
+    assert!(
+        r.toml
+            .contains(r#"servers = ["192.0.2.1:80", { addr = "192.0.2.2:80", backup = true }]"#),
+        "{}",
+        r.toml
+    );
+    assert!(r.translated.contains(&line_of(&text, "server b")));
+    assert!(
+        at(&r, line_of(&text, "server b")).is_empty(),
+        "{:#?}",
+        r.unsupported
+    );
+    // The same servers without `backup` produce the same entries.
+    let plain =
+        with_app(" option httpchk\n server a 192.0.2.1:80 check\n server b 192.0.2.2:80 check");
+    let before: Vec<_> = run(&plain)
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.reason.clone()))
+        .collect();
+    let after: Vec<_> = r
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.reason.clone()))
+        .collect();
+    assert_eq!(before, after);
+    compiled(&r);
+}
+
+#[test]
+fn option_allbackups_translates() {
+    let text =
+        with_app(" option allbackups\n server a 192.0.2.1:80\n server b 192.0.2.2:80 backup");
+    let r = run(&text);
+    assert_eq!(
+        out(&r)["upstreams"]["app"]["all_backups"].as_bool(),
+        Some(true),
+        "{}",
+        r.toml
+    );
+    let line = line_of(&text, "option allbackups");
+    assert!(r.translated.contains(&line));
+    assert!(at(&r, line).is_empty(), "{:#?}", r.unsupported);
+    assert!(r.notes.iter().all(|n| n.line != line), "{:#?}", r.notes);
+    compiled(&r);
+    // A defaults section's option reaches every backend after it.
+    let text = "defaults\n mode http\n option allbackups\nfrontend web\n bind 127.0.0.1:18080\n \
+                default_backend app\nbackend app\n server a 192.0.2.1:80\n server b 192.0.2.2:80 backup\n\
+                backend plain\n server c 192.0.2.3:80\n";
+    let r = run(text);
+    let o = out(&r);
+    assert_eq!(o["upstreams"]["app"]["all_backups"].as_bool(), Some(true));
+    assert!(
+        o["upstreams"]["plain"].get("all_backups").is_none(),
+        "{}",
+        r.toml
+    );
+    let line = line_of(text, "option allbackups");
+    assert!(r.translated.contains(&line));
+    assert!(at(&r, line).is_empty(), "{:#?}", r.unsupported);
+    assert!(r.notes.iter().all(|n| n.line != line), "{:#?}", r.notes);
+}
+
+#[test]
+fn backup_without_check_is_approximate() {
+    // With a check on the backup alone, anvil's health check cannot be emitted for an
+    // upstream whose servers are not checked alike, which is reported as it is without
+    // `backup`.
+    for (body, alone) in [
+        (
+            " server a 192.0.2.1:80\n server b 192.0.2.2:80 backup",
+            true,
+        ),
+        (
+            " option httpchk\n server a 192.0.2.1:80\n server b 192.0.2.2:80 check backup",
+            false,
+        ),
+    ] {
+        let text = with_app(body);
+        let r = run(&text);
+        assert!(r.toml.contains("backup = true"), "{}", r.toml);
+        let entry = approximate(&r, &text, "server b");
+        assert!(!entry.is_security());
+        assert_eq!(entry.reason, format!("APPROXIMATE: {BACKUP_WITHOUT_CHECK}"));
+        if alone {
+            assert!(
+                at(&r, line_of(&text, "server a")).is_empty(),
+                "{:#?}",
+                r.unsupported
+            );
+        }
+    }
+    // Checked normal servers: nothing to say.
+    let text = with_app(" server a 192.0.2.1:80 check\n server b 192.0.2.2:80 check backup");
+    let r = run(&text);
+    assert!(
+        r.unsupported
+            .iter()
+            .all(|u| !u.reason.contains("never leaves")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn only_backup_servers_is_refused() {
+    let text = with_app(" server a 192.0.2.1:80 backup\n server b 192.0.2.2:80 backup");
+    let r = run(&text);
+    assert!(!r.config.upstreams.contains_key("app"), "{}", r.toml);
+    let header = 1 + text.lines().position(|l| l == "backend app").unwrap();
+    let entry = at(&r, header);
+    assert_eq!(entry.len(), 1, "{:#?}", r.unsupported);
+    assert!(entry[0].is_security());
+    assert_eq!(
+        entry[0].reason,
+        "SECURITY: every server is a backup; anvil needs one that is not"
+    );
+    // The servers are not in the output, so no line claims to be translated.
+    assert!(!r.translated.contains(&line_of(&text, "server a")));
+}
+
+#[test]
+fn allbackups_without_a_backup_is_a_note() {
+    let text = with_app(" option allbackups\n server a 192.0.2.1:80");
+    let r = run(&text);
+    assert!(!r.toml.contains("all_backups"), "{}", r.toml);
+    let line = line_of(&text, "option allbackups");
+    assert!(at(&r, line).is_empty(), "{:#?}", r.unsupported);
+    assert!(
+        r.notes.iter().any(|n| n.line == line
+            && n.text == "option allbackups has no effect: no server in this backend is a backup"),
+        "{:#?}",
+        r.notes
+    );
+    compiled(&r);
+}
+
+#[test]
+fn a_hostname_backup_is_one_table() {
+    let text = with_app(" server a 192.0.2.1:80\n server b backend.example.test:80 backup");
+    let r = run(&text);
+    assert!(
+        r.toml
+            .contains(r#"{ addr = "backend.example.test:80", backup = true }"#),
+        "{}",
+        r.toml
+    );
+    // The hostname approximation is the one it always had.
+    assert!(
+        at(&r, line_of(&text, "server b"))
+            .iter()
+            .any(|u| u.reason.contains("resolves a hostname")),
+        "{:#?}",
+        r.unsupported
+    );
+}
+
+#[test]
+fn no_option_allbackups_turns_an_inherited_one_off() {
+    let text = "defaults\n mode http\n option allbackups\nfrontend web\n bind 127.0.0.1:18080\n \
+                default_backend app\nbackend app\n no option allbackups\n server a 192.0.2.1:80\n \
+                server b 192.0.2.2:80 backup\n";
+    let r = run(text);
+    assert!(!r.toml.contains("all_backups"), "{}", r.toml);
+    compiled(&r);
 }
 
 #[test]
@@ -8066,7 +8250,7 @@ fn an_edge_shaped_config_imports_whole() {
     const TIMEOUT: &str = "HAProxy bounds each pause of inactivity throughout";
     const MAP_HOST: &str =
         "the map is looked up with the Host without its port or trailing dot, which HAProxy keeps";
-    let expected: [(&str, bool, bool, &str); 27] = [
+    let expected: [(&str, bool, bool, &str); 28] = [
         (
             "lua-load",
             true,
@@ -8144,6 +8328,12 @@ fn an_edge_shaped_config_imports_whole() {
             false,
             true,
             "anvil also marks a server down after 3 failed connects",
+        ),
+        (
+            "server blog2",
+            false,
+            true,
+            "HAProxy never leaves a server that has no check, so it would not use this backup",
         ),
     ];
     let mut matched = std::collections::BTreeSet::new();
@@ -8255,6 +8445,15 @@ fn an_edge_shaped_config_imports_whole() {
     assert_eq!(upstreams["api"]["connect_timeout"].as_str(), Some("2s"));
     assert_eq!(upstreams["api"]["health"]["path"].as_str(), Some("/status"));
     assert_eq!(upstreams["shop"]["health"]["kind"].as_str(), Some("tcp"));
+    assert_eq!(upstreams["shop"]["all_backups"].as_bool(), Some(true));
+    assert_eq!(
+        upstreams["shop"]["servers"][1]["backup"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        upstreams["blog"]["servers"][1]["addr"].as_str(),
+        Some("192.0.2.52:8080")
+    );
     assert!(upstreams["blog"].get("health").is_none(), "{}", r.toml);
     assert_eq!(
         o["trusted_proxies"]["from_cdn"]["header"].as_str(),

@@ -708,6 +708,8 @@ struct ServerReport<'a> {
     admin_state: &'static str,
     /// Connections open to the server, pooled idle ones included.
     open_connections: usize,
+    /// `normal` or `backup`.
+    role: &'static str,
 }
 
 #[derive(Serialize)]
@@ -726,6 +728,7 @@ fn show_server(handle: &ReloadHandle) -> AdminResponse {
             state: if s.healthy { "up" } else { "down" },
             admin_state: admin_state_name(s.admin),
             open_connections: s.open_connections,
+            role: if s.backup { "backup" } else { "normal" },
         })
         .collect();
     AdminResponse::success(&ServersReport { servers })
@@ -786,6 +789,9 @@ struct UpstreamJson<'a> {
     refused_connections: u64,
     overload_signals: u64,
     probes: u64,
+    /// Whether the upstream is on its backups: from a request given to a backup server
+    /// until a normal server that is still usable answers one (observed per request).
+    on_backups: bool,
 }
 
 #[derive(Serialize)]
@@ -814,6 +820,7 @@ fn show_upstreams(handle: &ReloadHandle) -> AdminResponse {
             refused_connections: c.refused_connections,
             overload_signals: r.overload_signals,
             probes: r.probes,
+            on_backups: runtime.upstreams.on_backups(name).unwrap_or(false),
         })
         .collect();
     AdminResponse::success(&UpstreamsReport { upstreams })

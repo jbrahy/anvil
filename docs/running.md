@@ -973,6 +973,12 @@ uses it. A key anvil cannot hold is left out and listed: its Host goes to the de
 **Backends.**
 
 - `server <host>:<port>` with `check`, `inter`, `rise` and `fall`; `balance roundrobin`.
+- `server ... backup` becomes `backup = true` on that server (see [Backup servers](#backup-servers)),
+  and `option allbackups` becomes `all_backups = true` on the upstream. `option allbackups` in a
+  backend with no backup server writes no key, and says so in a note when the backend names it
+  itself. A backend whose every server is a backup is refused, because anvil needs one that is
+  not. `no option allbackups` writes the right config (no key), but it and the inherited option it
+  negates are listed in `unsupported.txt` as not translated.
 - `maxconn <n>` on every server of a backend: the upstream's `max_connections` and
   `max_requests_per_client` are both the sum (so no client is held to a share), at most anvil's
   100000, which a larger sum is clamped to with a note. It is an approximation: HAProxy limits
@@ -1110,6 +1116,7 @@ refuse less or route differently; the entry gives the full difference.
 | `timeout server` | anvil bounds sending the request and waiting for the response head as one span, then each pause between body chunks, so it can cut a slow but steady exchange |
 | `ssl verify none` | the certificate is not verified, as in HAProxy; without `sni`, anvil sends the request Host as SNI where HAProxy sends none |
 | `ca-file` | anvil trusts the system roots as well |
+| `backup` on a server with no `check` in the backend | HAProxy never leaves a server that has no check, so it would not use the backup; anvil moves to it after 3 failed connects and returns after 10 seconds |
 | hostname servers, other `balance` | resolved per connection; round-robin |
 | global `maxconn`, `user` | excess connections are closed, not queued; the user is not applied |
 | server `maxconn` | one upstream-wide limit, the sum, at most 100000; past it anvil answers at once (503 `upstream_overload` from the adaptive limit under it, 502 `upstream_limit` past the connections) where HAProxy queues; idle pooled connections count; when only some servers have one, anvil's default limit applies |
@@ -1315,6 +1322,94 @@ and health check, and every address of the answer is tried. With `dns_ttl`:
 - Health checks connect to the same address as requests. The Host header, SNI and
   certificate verification use the configured names, never the address.
 - `validate` and `explain` look nothing up.
+
+### Backup servers
+
+A server marked `backup` takes requests only when no other server can:
+
+```toml
+[upstreams.api]
+servers = [
+  "10.0.0.5:8443",
+  "10.0.0.6:8443",
+  { addr = "10.0.0.9:8443", backup = true },
+]
+all_backups = false                  # default false
+```
+
+`backup = true` goes in the table form of a server, next to `addr` and `dns_ttl`. `all_backups`
+is a key of the upstream. The rule:
+
+- While any normal server is usable, requests go round-robin over the usable normal servers,
+  and no backup gets one.
+- When no normal server is usable, a request goes to the first usable backup in the order
+  `servers` lists them. With `all_backups = true` it goes round-robin over the usable backups
+  instead.
+- As soon as one normal server is usable again, requests go back to the normal servers. There
+  is no delay and no sticking to the backup.
+- When no server at all is usable, the client gets an immediate 503 and the log term is
+  `no_server`.
+
+An upstream needs at least one server that is not a backup, and `all_backups` needs at least one
+backup; `anvil validate` refuses a config that breaks either one.
+
+Active checks run against backups all the time, not only while they are in use, so a backup that
+has gone down is already marked down when it is needed.
+
+The limits are per upstream, not per tier: `max_connections`, the per-client share and the
+[adaptive limit](#adaptive-upstream-limit) count requests and connections to normal servers and
+backups together. A backup does not add capacity, so a backup that is smaller than the normal
+servers can be sent more than it handles. The adaptive limit also keeps one latency baseline per
+upstream, learned from whichever servers have been answering. If a backup is much slower than the
+normal servers, a failover can read as overload: clients get 503 `upstream_overload` until the
+limit has learned the backup's latency. The return can do the same the other way: a limit cut
+down while the slow backup served can refuse requests the normal servers could take, until it has
+grown back. For such an upstream, set `adaptive_limit = false`.
+
+A server is usable when its admin state (see [Per-server drain](#per-server-drain)) is `up`,
+its health says `up`, and, for a hostname server whose host has `dns_ttl` (its own, or set by
+another server entry for the same host), that host has a current address (see
+[Hostname servers and dns_ttl](#hostname-servers-and-dns_ttl)). Health comes from the active
+check when the upstream has a `health` table, and from passive marking either way (see
+[Health checks](#health-checks)).
+
+**Without a `[health]` table, anvil learns that a normal server is gone only from requests.**
+Three consecutive failed connects mark it down for 10 seconds. Each time the 10 seconds end, the
+dead server is tried again: at least 3 requests, and every request given to it until the third
+connect fails or times out (up to `connect_timeout` each), fail with no retry elsewhere. They get
+a 502 (`upstream_connect`), as long as the upstream's `timeout` is longer than its
+`connect_timeout`. With a `timeout` that is not longer, a connect that hangs can end in a 504
+(`upstream_timeout`) instead, and that connect does not count toward marking the server down:
+a server that hangs is then never marked down, and the backups never take over. Keep `timeout`
+longer than `connect_timeout`. The other requests go to the other usable normal servers, or to
+the backups when no normal server is usable. Configure `[health]` on any upstream that has a
+backup.
+
+To see which tier is serving, `show-upstreams` has `on_backups` for each upstream and
+`show-server` has `role` (`normal` or `backup`) for each server (see
+[Commands](#commands)). Two warnings are logged, together at most one line a second per upstream:
+
+```text
+upstream "api": no normal server is usable, using backup servers
+upstream "api": a normal server is usable again, backup servers idle
+```
+
+An upstream is on its backups from the first request given to a backup server until a normal
+server that is still usable answers a request. A request given to a normal server that fails (a
+connect error or a timeout) does not take it off them, so a dead normal server tried again every
+10 seconds does not log a return. Neither does the answer to a request that was already in flight
+to a normal server when it was drained or marked down. The state is observed by requests, not
+polled: an upstream that gets no requests keeps the value it had. The request that causes a
+change logs it after its upstream call returns. A change held back by the one-second limit is
+logged by the first request to that upstream, once the second has passed, that is not refused by
+the client share or the adaptive limit. A request refused before a server is chosen (every
+server down, or refused by the client share or the adaptive limit) changes nothing. A reload
+keeps the state (one that leaves the upstream without backups clears it); after a binary upgrade
+the new process starts as not on its backups, and logs the move again with the first request it
+gives to a backup.
+
+Backup servers are about which server of one upstream takes a request. Moving the public
+address between anvil hosts is a different problem, and this does not do it.
 
 ### Upstream TLS
 
@@ -1590,7 +1685,8 @@ certificate against; set `tls.sni` to a name on the certificate.
 
 ### Round-robin
 
-Servers are chosen round-robin per request, skipping down servers. Pool keys are per
+Servers are chosen round-robin per request, skipping down servers; backup servers are skipped
+too while any normal server is usable (see [Backup servers](#backup-servers)). Pool keys are per
 (SNI, server), so a pooled connection is reused only for its own server and name.
 
 ## Reloading (SIGHUP)
@@ -1780,8 +1876,8 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-certs` | none | The certificate plan (`acme`, `names`, `planned`, `issuable`, `unissuable`) and `certificates`: `name`, `status` (`valid`, `renewing`, `error`), `not_after`, `last_attempt`. |
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
-| `show-server` | none | `servers`: `upstream`, `address`, `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
-| `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`. See [Adaptive upstream limit](#adaptive-upstream-limit). |
+| `show-server` | none | `servers`: `upstream`, `address`, `role` (`normal` or `backup`), `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
+| `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server that is still usable answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
 | `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held`, `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
 | `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries` and `diagnostics` (warnings, such as a `[trusted_proxies]` list made too broad). |
@@ -3114,6 +3210,14 @@ Idle keep-alive connections that close without a request are not logged.
 ## Upgrading
 
 Changes an operator can notice after an upgrade, newest first.
+
+- **Backup servers add keys only (0.10.0).** See [Backup servers](#backup-servers). `backup` on
+  a server and `all_backups` on an upstream are new, so a 0.9.0 config behaves the same under
+  0.10.0.
+  - **`policy_hash` changes for a config with upstreams (0.10.0).** The `policy_hash` that
+    `show-config` reports changes across this upgrade for every config with an upstream, even
+    with the config unchanged, so a monitor that compares it with a stored value sees a
+    difference once.
 
 - **Each upstream has an adaptive limit on requests in flight (0.9.0).** See
   [Adaptive upstream limit](#adaptive-upstream-limit). What you can notice:

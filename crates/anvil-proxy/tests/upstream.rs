@@ -81,6 +81,7 @@ fn cfg(servers: Vec<String>, connect_ms: u64, timeout_ms: u64) -> BTreeMap<Strin
             max_connections: None,
             max_requests_per_client: None,
             adaptive_limit: None,
+            all_backups: None,
         },
     );
     m

@@ -351,3 +351,34 @@ fn peers_section_rejects_unknown_fields() {
     assert!(anvil_config::parse_str(&base("verify = false", ""), Path::new("t.toml")).is_err());
     assert!(anvil_config::parse_str(&base("", "tls = false"), Path::new("t.toml")).is_err());
 }
+
+#[test]
+fn server_table_takes_backup() {
+    use anvil_config::schema::Upstream;
+    let u: Upstream =
+        toml::from_str(r#"servers = ["192.0.2.1:80", { addr = "192.0.2.2:80", backup = true }]"#)
+            .unwrap();
+    assert!(!u.servers[0].backup);
+    assert!(u.servers[1].backup);
+    assert!(!u.all_backups());
+}
+
+#[test]
+fn all_backups_parses() {
+    use anvil_config::schema::Upstream;
+    let u: Upstream = toml::from_str(
+        r#"servers = ["192.0.2.1:80", { addr = "192.0.2.2:80", backup = true }]
+all_backups = true"#,
+    )
+    .unwrap();
+    assert!(u.all_backups());
+}
+
+#[test]
+fn backup_must_be_a_boolean() {
+    use anvil_config::schema::Upstream;
+    assert!(
+        toml::from_str::<Upstream>(r#"servers = [{ addr = "192.0.2.2:80", backup = "yes" }]"#)
+            .is_err()
+    );
+}

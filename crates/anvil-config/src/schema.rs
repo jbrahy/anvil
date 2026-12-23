@@ -769,15 +769,30 @@ pub struct Upstream {
     /// Default true. false turns off the live limit for this upstream; only `max_connections`
     /// and the client share apply.
     pub adaptive_limit: Option<bool>,
+    /// Default false. While no normal server is usable, true spreads requests over every
+    /// usable backup server instead of sending them all to the first.
+    pub all_backups: Option<bool>,
 }
 
-/// One entry of `servers`: `"host:port"`, or `{ addr = "host:port", dns_ttl = "30s" }`.
+impl Upstream {
+    /// Whether requests are spread over every usable backup server, not only the first,
+    /// while no normal server is usable (`all_backups`, default false).
+    pub fn all_backups(&self) -> bool {
+        self.all_backups.unwrap_or(false)
+    }
+}
+
+/// One entry of `servers`: `"host:port"`, or
+/// `{ addr = "host:port", dns_ttl = "30s", backup = true }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpec {
     pub addr: ServerAddr,
     /// As written, clamped to 5s..1h. Other servers naming the same host inherit it
     /// (see `dns_hosts`).
     pub dns_ttl: Option<std::time::Duration>,
+    /// Default false. A backup server is used only when no normal server can take the
+    /// request.
+    pub backup: bool,
 }
 
 /// A server address as written, `host:port`. It is the server's identity.
@@ -838,6 +853,7 @@ impl From<String> for ServerSpec {
         ServerSpec {
             addr: ServerAddr::new(addr),
             dns_ttl: None,
+            backup: false,
         }
     }
 }
@@ -853,6 +869,8 @@ impl From<&str> for ServerSpec {
 struct ServerTable {
     addr: String,
     dns_ttl: Option<DnsTtl>,
+    #[serde(default)]
+    backup: bool,
 }
 
 // Written out because an untagged enum replaces every error with "did not match".
@@ -863,7 +881,7 @@ impl<'de> Deserialize<'de> for ServerSpec {
             type Value = ServerSpec;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a server, as \"host:port\" or { addr, dns_ttl }")
+                f.write_str("a server, as \"host:port\" or { addr, dns_ttl, backup }")
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<ServerSpec, E> {
@@ -875,6 +893,7 @@ impl<'de> Deserialize<'de> for ServerSpec {
                 Ok(ServerSpec {
                     addr: ServerAddr::new(t.addr),
                     dns_ttl: t.dns_ttl.map(|d| d.0),
+                    backup: t.backup,
                 })
             }
         }

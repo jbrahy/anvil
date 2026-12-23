@@ -681,6 +681,7 @@ pub(crate) async fn send_upstream(
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
     let sent = rt.upstreams.send(upstream, &host, request).await;
+    log_tier_change(&rt.upstreams, upstream);
     // When the request body ended; `None` when it had none to send.
     let body_end = body_end.map(|at| at.get().copied());
     // Every byte of the request went out: no body, or its end was stamped.
@@ -810,6 +811,23 @@ pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) 
 fn log_overload_refusals(upstreams: &Upstreams) {
     for (name, n) in upstreams.take_refused_reports() {
         tracing::warn!("upstream {name}: requests refused: {n} since the last report (overload)");
+    }
+}
+
+/// Logs that `upstream` went to its backup servers (a request was given to one) or came
+/// back (a normal server that is still usable answered a request), once per change and at
+/// most once a second. Called per request to `upstream`, after its upstream call returns: a
+/// change held back by the window is logged with the first request to it after the window.
+/// A request refused before a server is chosen changes nothing.
+fn log_tier_change(upstreams: &Upstreams, upstream: &str) {
+    match upstreams.take_tier_change(upstream) {
+        Some(true) => tracing::warn!(
+            "upstream \"{upstream}\": no normal server is usable, using backup servers"
+        ),
+        Some(false) => tracing::warn!(
+            "upstream \"{upstream}\": a normal server is usable again, backup servers idle"
+        ),
+        None => {}
     }
 }
 

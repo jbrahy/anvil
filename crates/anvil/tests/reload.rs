@@ -368,6 +368,49 @@ async fn in_flight_request_keeps_old_snapshot() {
     assert_eq!(tag.as_deref(), Some("old"));
 }
 
+/// Two servers, `a` and `b`, one of them a backup, in listener `http`.
+fn backup_pair(a: SocketAddr, b: SocketAddr, a_is_backup: bool) -> String {
+    let backup = |is: bool| if is { ", backup = true" } else { "" };
+    format!(
+        r#"
+[upstreams.app]
+servers = [{{ addr = "{a}"{} }}, {{ addr = "{b}"{} }}]
+timeout = "5s"
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+"#,
+        backup(a_is_backup),
+        backup(!a_is_backup),
+    )
+}
+
+/// Regression caught: a reload keeps the old roles (the servers' state is carried over
+/// by address, and the role with it), so the server that is now the backup keeps taking
+/// the traffic. A request in flight to it still completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_flips_a_backup_role() {
+    let a = slow_upstream().await;
+    let b = upstream(|_| ok("from b")).await;
+    let s = Arc::new(Srv::start(&backup_pair(a.addr, b.addr, false), false).await);
+    let slow = tokio::spawn({
+        let s = s.clone();
+        async move { s.get("/").await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.reload(&backup_pair(a.addr, b.addr, true)).await.unwrap();
+    let r = slow.await.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"helloworld");
+    assert_eq!(s.body().await, "from b");
+    assert_eq!(a.seen.lock().unwrap().len(), 1);
+}
+
 /// Regression caught: the snapshot is taken once per connection instead of once per
 /// request, so a keep-alive HTTP/1 connection or an HTTP/2 connection keeps the old
 /// config. Proved by loading it above the HTTP/1 request loop, and separately once per
