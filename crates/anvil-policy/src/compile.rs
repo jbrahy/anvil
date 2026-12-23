@@ -1540,17 +1540,6 @@ impl Policy {
             {
                 c.err(&owner, format!("unknown upstream {u:?}"));
             }
-            // The key parses, but nothing writes a site's file yet: accepting it would send
-            // the site's lines to stdout without a word. Removed by the change that routes
-            // lines to site files.
-            if site.access_log.is_some() {
-                c.err(
-                    &owner,
-                    "access_log is not available in this build: per-site log files are not \
-                     written yet, so this site's lines would still go to stdout; remove the key"
-                        .to_string(),
-                );
-            }
             sites.insert(
                 name.clone(),
                 CompiledSite {

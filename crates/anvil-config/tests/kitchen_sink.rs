@@ -170,7 +170,7 @@ impl Walk {
             self.see("site.upstream", upstream.is_some());
             self.see("site.rules", !rules.is_empty());
             self.see("site.response", !response.is_empty());
-            // Not in `EXPECTED` while the policy refuses the key: the day the example sets
+            // Not in `EXPECTED` while `anvil` refuses the key: the day the example sets
             // it, this test fails until both labels are listed there.
             if let Some(SiteAccessLog { file, skip }) = access_log {
                 self.see("site.access_log.file", file.is_some());

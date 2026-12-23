@@ -2062,31 +2062,21 @@ fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
     assert!(p.trusted_proxy_warnings().is_empty());
 }
 
-/// Regression caught: a config that sets `[sites.<name>] access_log` loads while nothing
-/// writes the file yet, so the site's lines would go to stdout with no word to the operator.
-/// The key is refused, in every form, until the writers and the routing are in place; the
-/// task that routes lines to site files removes the refusal and this test.
+/// `Policy::compile` takes a site's `access_log` (the server's own compile refuses the key
+/// until site files are written, `crates/anvil/src/handlers.rs`), and a config without the
+/// key compiles as before.
 #[test]
-fn err_access_log_is_refused_until_site_files_are_written() {
+fn access_log_compiles() {
     for value in [
         r#"{ file = "/var/log/anvil/b.log", skip = [{ path_prefix = "/healthz" }] }"#,
         r#"{ file = "/var/log/anvil/b.log" }"#,
-        r#"{ skip = [{ path_prefix = "/healthz" }] }"#,
         "{}",
     ] {
         let src = format!(
             "{BASE}\n[sites.b]\nupstream = \"up\"\naccess_log = {value}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
         );
-        let errs = compile(&src, FILES).expect_err(value);
-        assert_eq!(errs.len(), 1, "{value}: {errs:?}");
-        let m = &errs[0].message;
-        assert!(
-            m.starts_with("site \"b\": access_log is not available in this build"),
-            "{value}: {m}"
-        );
-        assert!(m.contains("remove the key"), "{value}: {m}");
+        compile(&src, FILES).unwrap_or_else(|e| panic!("{value}: {e:?}"));
     }
-    // No other site is refused for it.
     let src = format!("{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n");
     assert!(compile(&src, FILES).is_ok());
 }
