@@ -393,11 +393,39 @@ fn log_path_problem(path: &Path) -> Option<String> {
         .map(|why| format!("{why}; rename the file, {EXAMPLE}"))
 }
 
+/// What is wrong with what `symlink_metadata` found at a log file's path, with the fix.
+/// Permission denied passes: the user running `validate` may not be the user anvil runs
+/// as, and the open as that user is the check that binds (it refuses a link itself).
+fn log_file_found_problem(found: std::io::Result<std::fs::Metadata>) -> Option<String> {
+    match found {
+        Ok(m) if m.file_type().is_symlink() => Some(
+            "is a symbolic link; anvil appends only to a regular file, so remove the link"
+                .to_string(),
+        ),
+        Ok(m) if !m.is_file() => {
+            Some("is not a regular file; remove what is there or name another file".to_string())
+        }
+        Ok(_) => None,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            None
+        }
+        Err(e) => Some(format!(
+            "cannot be looked at ({e}); fix what is at that path or name another file"
+        )),
+    }
+}
+
 /// What the log directory must not be, sit inside or hold, each with what it is and each
 /// resolved (links followed, `..` folded, as far as the path exists): everything
 /// [`guarded`] lists, every `[handlers.static_files]` root, the directory of every map,
 /// list, `[asn]`, `[x402]` and CA file (as written and, when the file is a link, where it
-/// leads), and every `[global.sandbox] extra_read` and `extra_read_write` path.
+/// leads), where a credentials file that is a link leads, and every `[global.sandbox]`
+/// `extra_read` and `extra_read_write` path.
 fn log_dir_rivals(
     config: &Config,
     config_path: &Path,
@@ -411,6 +439,21 @@ fn log_dir_rivals(
     // Data files are read joined to the config file's directory (see `crate::data::load`).
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut files: Vec<(String, PathBuf)> = Vec::new();
+    // Credentials files: `guarded` lists the directory each is written in; one that is a
+    // link counts where it leads too.
+    let mut links: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(p) = config
+        .x402
+        .as_ref()
+        .and_then(|x| x.credentials_file.as_ref())
+    {
+        links.push(("[x402] credentials_file".to_string(), base.join(p)));
+    }
+    for (label, d) in config.acme.iter().flat_map(|a| &a.dns) {
+        if let Some(p) = &d.credentials_file {
+            links.push((format!("[acme.dns.{label}] credentials_file"), p.clone()));
+        }
+    }
     for (name, m) in &config.maps {
         files.push((format!("[maps.{name}] file"), base.join(&m.file)));
     }
@@ -439,7 +482,8 @@ fn log_dir_rivals(
             files.push((format!("[upstreams.{name}] tls.ca_file"), p.clone()));
         }
     }
-    for (what, file) in files {
+    let with_dir = files.into_iter().map(|f| (f, true));
+    for ((what, file), own_dir) in with_dir.chain(links.into_iter().map(|f| (f, false))) {
         // Made absolute first, so a bare file name has a parent to resolve.
         let Ok(file) = std::path::absolute(&file) else {
             continue;
@@ -453,7 +497,9 @@ fn log_dir_rivals(
         {
             out.push((format!("where {what} leads,"), led));
         }
-        if let Some(dir) = dir {
+        if let Some(dir) = dir
+            && own_dir
+        {
             out.push((format!("the directory of {what}"), dir));
         }
     }
@@ -479,7 +525,9 @@ fn log_dir_rivals(
 /// A path must be absolute and written one way (no `.`, `..`, doubled or trailing `/`),
 /// with a file name [`log_file_name_ok`] takes. Its directory must exist (anvil never
 /// creates it) and is compared resolved, links followed: every file of the config is in
-/// that one directory, which holds at most [`MAX_LOG_FILES`] distinct files. The directory
+/// that one directory, which holds at most [`MAX_LOG_FILES`] distinct files, no two of
+/// them the same name but for ASCII letter case (one file where case is ignored). The
+/// directory
 /// is not `/`, not and does not hold a [broad directory](broad_dirs), not, not inside and
 /// does not hold a [secret system directory](SECRET_DIRS), not beneath a hidden directory,
 /// and not, not inside and does not hold anything else the config has anvil read, write
@@ -520,6 +568,10 @@ pub fn access_log_problems(
     // site and path that use it; `names` is the distinct file names in the first one.
     let mut dirs: Vec<(PathBuf, &str, &Path)> = Vec::new();
     let mut names: std::collections::BTreeSet<&std::ffi::OsStr> = Default::default();
+    // Each name with ASCII letters folded, with the first spelling and its site: a volume
+    // that folds case would make two spellings one file with two writers.
+    let mut folded: std::collections::BTreeMap<Vec<u8>, (&std::ffi::OsStr, &str)> =
+        Default::default();
     for &(site, path) in &paths {
         if let Some(why) = log_path_problem(path) {
             refuse(site, path, why);
@@ -533,18 +585,14 @@ pub fn access_log_problems(
             Ok(dir) => dir,
             Err(e) => {
                 let why = if e.kind() == std::io::ErrorKind::NotFound {
-                    "does not exist".to_string()
+                    "does not exist; create it (anvil never creates a log directory)".to_string()
                 } else {
-                    format!("cannot be resolved ({e})")
+                    format!("cannot be resolved ({e}); fix that path or {DEDICATED}")
                 };
                 refuse(
                     site,
                     path,
-                    format!(
-                        "the directory {} {why}; create it (anvil never creates a log \
-                         directory)",
-                        parent.display()
-                    ),
+                    format!("the directory {} {why}", parent.display()),
                 );
                 continue;
             }
@@ -558,29 +606,8 @@ pub fn access_log_problems(
             continue;
         }
         // What is already at the file's path, the link itself and not where it leads.
-        match std::fs::symlink_metadata(dir.join(name)) {
-            Ok(m) if m.file_type().is_symlink() => refuse(
-                site,
-                path,
-                "is a symbolic link; anvil appends only to a regular file, so remove the \
-                 link"
-                    .to_string(),
-            ),
-            Ok(m) if !m.is_file() => refuse(
-                site,
-                path,
-                "is not a regular file; remove what is there or name another file".to_string(),
-            ),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => refuse(
-                site,
-                path,
-                format!(
-                    "cannot be looked at ({e}); run this as the user anvil runs as, which \
-                     owns the log directory"
-                ),
-            ),
+        if let Some(why) = log_file_found_problem(std::fs::symlink_metadata(dir.join(name))) {
+            refuse(site, path, why);
         }
         match dirs.first() {
             Some((first, first_site, _)) if *first != dir => {
@@ -602,7 +629,21 @@ pub fn access_log_problems(
                 if dirs.is_empty() {
                     dirs.push((dir, site, path));
                 }
-                if names.insert(name) && names.len() == MAX_LOG_FILES + 1 {
+                let (spelled, first_site) = *folded
+                    .entry(name.as_encoded_bytes().to_ascii_lowercase())
+                    .or_insert((name, site));
+                if spelled != name {
+                    refuse(
+                        site,
+                        path,
+                        format!(
+                            "differs only in letter case from {}, the log file of site \
+                             {first_site:?}, and a file system that ignores case makes them \
+                             one file; use one spelling",
+                            spelled.display()
+                        ),
+                    );
+                } else if names.insert(name) && names.len() == MAX_LOG_FILES + 1 {
                     refuse(
                         site,
                         path,
@@ -686,14 +727,15 @@ pub fn access_log_problems(
             } else {
                 continue;
             };
+            let why = if how == "is inside" {
+                "a directory anvil reads or serves must not contain the logs"
+            } else {
+                "the log directory holds log files and nothing else anvil uses"
+            };
             refuse(
                 site,
                 path,
-                format!(
-                    "{head} {how} {what} {}; the log directory holds log files and nothing \
-                     else anvil uses, so {DEDICATED}",
-                    p.display()
-                ),
+                format!("{head} {how} {what} {}; {why}, so {DEDICATED}", p.display()),
             );
         }
     }
@@ -703,8 +745,8 @@ pub fn access_log_problems(
 /// What [`log_files`] gives: the log directory, and each file name with its sites.
 pub type LogFiles = (PathBuf, Vec<(std::ffi::OsString, Vec<String>)>);
 
-/// The one log directory (resolved) and each distinct file name with the sites that use it,
-/// sorted by name; `None` when no site has a file. Call it only on a config that loaded:
+/// The one log directory (resolved, when it still resolves) and each distinct file name
+/// with the sites that use it, sorted by name; `None` when no site has a file. Call it only on a config that loaded:
 /// [`access_log_problems`] is what makes one directory and plain names true. Should the
 /// directory no longer resolve, it is returned as written (it has no `.` or `..`), so
 /// opening it fails by name instead of the files being dropped here.
@@ -1303,6 +1345,13 @@ mod tests {
         log_refused(r, "a", &format!("is {what}"));
         let r = load_logs(&dir, "", &one(conf.join("logs/a.log")));
         log_refused(r, "a", &format!("is inside {what}"));
+        // Fix round 1 (M-4): "inside" says which way round the problem is.
+        let r = load_logs(&dir, "", &one(conf.join("logs/a.log")));
+        log_refused(
+            r,
+            "a",
+            "; a directory anvil reads or serves must not contain the logs, so use",
+        );
         let r = load_logs(&dir, "", &one(dir.join("a.log")));
         log_refused(r, "a", &format!("holds {what}"));
 
@@ -1513,21 +1562,186 @@ mod tests {
         log_refused(r, "a", "is a symbolic link; ");
     }
 
-    /// Regression caught: a log directory this user cannot search is accepted, with
-    /// whatever sits at the file's path (a link, say) never looked at.
+    /// Fix round 1 (I-1): `validate` run by a user who cannot search the log directory (an
+    /// operator outside the group of a 0750 directory) was refused. The file cannot be
+    /// looked at from here, which is not a fault of the config: it loads, and the open as
+    /// the user anvil runs as is the check that binds.
     #[cfg(unix)]
     #[test]
-    fn log_file_that_cannot_be_looked_at_is_refused() {
+    fn log_file_behind_a_directory_closed_to_this_user_loads() {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, dir, logs) = scratch_logs();
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o000)).unwrap();
         // A user the mode bits do not hold back (root) has nothing to see here.
-        let held_back = fs::read_dir(&logs).is_err();
+        let held_back = fs::symlink_metadata(logs.join("a.log"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         let r = load_logs(&dir, "", &one(logs.join("a.log")));
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
         if held_back {
-            log_refused(r, "a", "cannot be looked at");
+            assert!(r.is_ok(), "{r:?}");
         }
+    }
+
+    /// What looking at the file's path found, case by case: nothing there and permission
+    /// denied pass; any other error is refused, stated, with a fix that does not send the
+    /// operator to another user.
+    #[test]
+    fn log_file_lstat_errors() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            super::log_file_found_problem(Err(ErrorKind::NotFound.into())),
+            None
+        );
+        assert_eq!(
+            super::log_file_found_problem(Err(ErrorKind::PermissionDenied.into())),
+            None
+        );
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::InvalidInput,
+            ErrorKind::TimedOut,
+        ] {
+            let why = super::log_file_found_problem(Err(Error::new(kind, "the reason")))
+                .unwrap_or_else(|| panic!("{kind:?}: accepted"));
+            assert!(
+                why.starts_with("cannot be looked at (the reason); "),
+                "{why}"
+            );
+            assert!(!why.contains("user anvil runs as"), "{why}");
+        }
+        let (_tmp, _dir, logs) = scratch_logs();
+        assert_eq!(
+            super::log_file_found_problem(fs::symlink_metadata(&logs))
+                .as_deref()
+                .map(|w| w.contains("is not a regular file")),
+            Some(true)
+        );
+        fs::write(logs.join("a.log"), "").unwrap();
+        assert_eq!(
+            super::log_file_found_problem(fs::symlink_metadata(logs.join("a.log"))),
+            None
+        );
+    }
+
+    /// Fix round 1 (I-2): `A.log` and `a.log` are two names here and one file on a volume
+    /// that folds case, so two writers would share a file unknowingly. Refused on every
+    /// platform, naming both sites; the same spelling on two sites is still one file.
+    #[test]
+    fn log_file_names_differing_only_in_case_are_refused() {
+        let (_tmp, dir, logs) = scratch_logs();
+        let files = [
+            ("a", shown(&logs.join("Site.log"))),
+            ("b", shown(&logs.join("site.log"))),
+            ("c", shown(&logs.join("Site.log"))),
+            ("d", shown(&logs.join("SITE.LOG"))),
+        ];
+        let errs = load_logs(&dir, "", &files).unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        for (e, site) in errs.iter().zip(["b", "d"]) {
+            let m = &e.message;
+            assert!(
+                m.starts_with(&format!("site {site:?} access_log file ")),
+                "{m}"
+            );
+            assert!(m.contains("site \"a\""), "{m}");
+            assert!(m.contains("Site.log"), "{m}");
+            assert!(m.contains("; use one spelling"), "{m}");
+        }
+        assert!(load_logs(&dir, "", &files[..1]).is_ok());
+        let same = [files[0].clone(), files[2].clone()];
+        assert!(load_logs(&dir, "", &same).is_ok());
+        // Folding is ASCII only and names are ASCII only: nothing else can collide.
+        let apart = [
+            ("a", shown(&logs.join("a-b.log"))),
+            ("b", shown(&logs.join("a_b.log"))),
+        ];
+        assert!(load_logs(&dir, "", &apart).is_ok());
+    }
+
+    /// Fix round 1 (M-1): a credentials file that is a link into the log directory. Its
+    /// own directory is on the list already; where it leads counts too.
+    #[cfg(unix)]
+    #[test]
+    fn log_dir_refuses_where_a_credentials_link_leads() {
+        let (_tmp, dir, logs) = scratch_logs();
+        for d in ["x402", "dns", "store", "keys"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let x402 = {
+            "[x402]\nprice = \"0.05\"\nnetwork = \"eip155:84532\"\n\
+             asset = \"0x036CbD53842c5426634e7929541eC2318f3dCF7e\"\n\
+             pay_to = \"0x0000000000000000000000000000000000000001\"\n\
+             facilitator = \"https://127.0.0.1:1/f\"\nauth = \"cdp\"\n\
+             credentials_file = \"../x402/cdp.key\"\n"
+                .to_string()
+        };
+        let dns = format!(
+            "[acme]\nemail = \"a@example.test\"\nstore = {:?}\n\
+             [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {:?}\n",
+            shown(&dir.join("store")),
+            shown(&dir.join("dns/cf.cred"))
+        );
+        let log = one(logs.join("a.log"));
+        for (top, link, what) in [
+            (
+                x402,
+                "x402/cdp.key",
+                "is where [x402] credentials_file leads",
+            ),
+            (
+                dns,
+                "dns/cf.cred",
+                "is where [acme.dns.cf] credentials_file leads",
+            ),
+        ] {
+            let link = dir.join(link);
+            // Kept elsewhere, as a file and then as a link: accepted.
+            fs::write(&link, "x y\n").unwrap();
+            let r = load_logs(&dir, &top, &log);
+            assert!(r.is_ok(), "{what}: {r:?}");
+            fs::remove_file(&link).unwrap();
+            fs::write(dir.join("keys/k"), "x y\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("keys/k"), &link).unwrap();
+            let r = load_logs(&dir, &top, &log);
+            assert!(r.is_ok(), "{what}: {r:?}");
+            // A link into the log directory.
+            fs::remove_file(&link).unwrap();
+            fs::write(logs.join("k"), "x y\n").unwrap();
+            std::os::unix::fs::symlink(logs.join("k"), &link).unwrap();
+            log_refused(load_logs(&dir, &top, &log), "a", what);
+        }
+    }
+
+    /// Fix round 1 (M-2): a log directory that is there but does not resolve (here a link
+    /// to itself) was answered with "does not exist; create it". The error is stated.
+    #[cfg(unix)]
+    #[test]
+    fn log_dir_that_cannot_be_resolved_states_the_error() {
+        let (_tmp, dir, _logs) = scratch_logs();
+        std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
+        let errs = load_logs(&dir, "", &one(dir.join("loop/a.log"))).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        let m = &errs[0].message;
+        assert!(m.contains("cannot be resolved ("), "{m}");
+        assert!(!m.contains("create it"), "{m}");
+        assert!(!m.contains("does not exist"), "{m}");
+    }
+
+    /// Fix round 1 (M-3): a directory that stopped resolving after the config loaded is
+    /// returned as written, so the open fails by name and the files are not dropped.
+    #[test]
+    fn log_files_keeps_a_directory_that_no_longer_resolves() {
+        let (_tmp, dir, _logs) = scratch_logs();
+        let gone = dir.join("gone");
+        let src = format!(
+            "[sites.a]\naccess_log = {{ file = {:?} }}\n{LISTENER}",
+            shown(&gone.join("a.log"))
+        );
+        let config = crate::parse_str(&src, &dir.join("anvil.toml")).unwrap();
+        assert_eq!(
+            super::log_files(&config),
+            Some((gone, vec![("a.log".into(), vec!["a".to_string()])]))
+        );
     }
 
     /// Two sites naming one file is one file with two users, listed once, sorted by name.
