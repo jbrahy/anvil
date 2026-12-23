@@ -2983,6 +2983,10 @@ does not use the wall clock at all.
   clock (the clock was stepped back) is dropped: the one case in which a shared count goes down. So nodes
   whose clocks are two windows or more apart stop sharing in effect: each enforces on its own count, and
   `updates_ignored` rises on the node that is behind.
+- **A node restarted after its clock was stepped back does not get its earlier counts back.** A process
+  is known by the time it started, and a node takes no counts for a process of its own that started
+  later than itself, so what the earlier process counted is refused by the new one (and counted in its
+  `updates_ignored`). The other nodes keep those counts and enforce on them until they age out.
 - `show-stick` counts both for each shared table, since the table was made: `too_far_ahead` for the counts
   ignored, and `resets` for the windows dropped. **A `resets` that rises means this node's clock was
   stepped back and limited clients were given a new allowance**; neither should move on a healthy cluster.
@@ -3060,13 +3064,15 @@ ages out with its windows.
   up another node's room, whatever it sends. Two is what a restart needs (the new process and the one
   before it) and what a binary upgrade needs (the old process and the new one). The old origin has aged
   out up to two windows later; it then adds nothing to a read, and the node's next origin takes its place.
-- **A node restarted or upgraded twice or more within two windows is counted low for that time.** When a
-  third origin of one node arrives while two are still live, the node's two oldest are kept as one, which
-  holds for each window the larger of their counts instead of the sum. The read is then short by the
-  smaller of the two, for that node's counts only, until they age out; it is never under the largest of
-  them, and the other nodes' counts are not touched. The node itself keeps its own running count and one
-  place for all its earlier runs, by the same rule. Wait two windows between restarts of one node where an
-  exact count matters. `show-stick` counts each time it happens under `folds`.
+- **A node restarted or upgraded twice or more within two windows is counted low for that time.** A
+  process keeps its own running count and, as one, everything its node's earlier processes counted: for
+  each window the larger of their counts instead of the sum. It passes them on that way when a link
+  connects, and a node that held two of them apart keeps them as one from then on (at the latest when a
+  third origin of that node arrives while two are still live). The read is then short by the smaller of
+  the two, for that node's counts only, until they age out. It is never under the largest of them and
+  never above what was counted, and the other nodes' counts are not touched. Wait two windows between
+  restarts of one node where an exact count matters. `show-stick` counts each time it happens under
+  `folds`.
 - The 16 can only be passed when reloads have replaced nodes within two windows (a removed node's
   origins stay until they age out). Then an aged origin is dropped for the new one; if none has aged, the
   new origin's counts for that entry are refused and counted in `updates_ignored`, and in `show-stick`
