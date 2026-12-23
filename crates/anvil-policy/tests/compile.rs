@@ -2282,6 +2282,58 @@ fn peers_shared_table_window_is_at_least_ten_seconds() {
     assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &local), FILES).is_ok());
 }
 
+/// Regression caught: a shared table the peer hello cannot carry compiles. A name over 64
+/// bytes or with a control character fails the hello, so no link of the node ever comes
+/// up; past 64 shared tables the rest are silently not shared. Unshared tables are free.
+#[test]
+fn peers_shared_tables_must_fit_the_hello() {
+    let case = PeersCase::new();
+    let table = |name: &str, shared: bool| {
+        format!(
+            "[stick_tables.{name}]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+             size = 100\nexpire = \"2m\"\n{}\n",
+            if shared { "shared = true" } else { "" }
+        )
+    };
+    let fits = "t".repeat(64);
+    let long = "t".repeat(65);
+    assert!(
+        compile(
+            &case.src(PEERS_HEAD, PEERS_NODE, &table(&fits, true)),
+            FILES
+        )
+        .is_ok()
+    );
+    assert!(
+        compile(
+            &case.src(PEERS_HEAD, PEERS_NODE, &table(&long, false)),
+            FILES
+        )
+        .is_ok()
+    );
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table(&long, true)),
+        &format!(
+            "stick table {long:?} is shared and its name is longer than 64 bytes or holds a \
+             control character"
+        ),
+    );
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table("\"a\\tb\"", true)),
+        "stick table \"a\\tb\" is shared and its name is longer than 64 bytes or holds a \
+         control character",
+    );
+    let many = |n: usize| -> String { (0..n).map(|i| table(&format!("t{i}"), true)).collect() };
+    assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &many(64)), FILES).is_ok());
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &many(65)),
+        "at most 64 stick tables can be shared",
+    );
+    // 65 tables of which 64 are shared is fine.
+    let mixed = format!("{}{}", many(64), table("local", false));
+    assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &mixed), FILES).is_ok());
+}
+
 /// Regression caught: `[peers]` with no shared table is an error (it is a warning), or
 /// raises no warning at all.
 #[test]

@@ -742,10 +742,29 @@ impl Compiler<'_> {
     fn peers(&mut self) {
         let cfg = &self.loaded.config;
         let mut msgs: Vec<String> = Vec::new();
+        // What one peer hello carries: more tables, or a name it refuses, would leave
+        // tables unshared (or every link down) with nothing to show for it.
+        let shared = cfg.stick_tables.values().filter(|t| t.shared()).count();
+        if shared > crate::stick::MAX_SHARED_TABLES {
+            msgs.push(format!(
+                "at most {} stick tables can be shared",
+                crate::stick::MAX_SHARED_TABLES
+            ));
+        }
         for (name, t) in cfg.stick_tables.iter().filter(|(_, t)| t.shared()) {
             if cfg.peers.is_none() {
                 msgs.push(format!(
                     "stick table {name:?} is shared but there is no [peers] section"
+                ));
+            }
+            if name.is_empty()
+                || name.len() > crate::stick::MAX_SHARED_TABLE_NAME
+                || name.chars().any(char::is_control)
+            {
+                msgs.push(format!(
+                    "stick table {name:?} is shared and its name is longer than {} bytes or \
+                     holds a control character",
+                    crate::stick::MAX_SHARED_TABLE_NAME
                 ));
             }
             let mut shareable = false;

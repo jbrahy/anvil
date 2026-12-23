@@ -15,6 +15,12 @@ use std::net::{IpAddr, Ipv6Addr};
 /// Longest string key kept as is; a longer value is replaced by its SHA-256.
 pub(crate) const MAX_KEY_BYTES: usize = 256;
 
+/// Most stick tables one config can share with its peers: what one peer hello carries
+/// (`anvil_peers::MAX_TABLES`, which a test there holds equal to this).
+pub const MAX_SHARED_TABLES: usize = 64;
+/// Longest name of a shared stick table, in bytes: what a peer hello carries per table.
+pub const MAX_SHARED_TABLE_NAME: usize = 64;
+
 /// Fixed per-entry memory estimate used by `validate -v`: a conservative upper
 /// estimate from `anvil_stick`'s layout (crates/anvil-stick/src/table.rs), not a
 /// measurement. The base covers what every entry costs whatever it stores:

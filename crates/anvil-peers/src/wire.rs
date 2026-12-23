@@ -539,6 +539,18 @@ pub fn table_digest(spec: &StickSpec) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// `anvil validate` refuses a config whose shared tables would not fit a hello, by
+    /// these two bounds: they must not drift from the ones the wire enforces.
+    #[test]
+    fn the_policy_bounds_on_shared_tables_are_the_wire_bounds() {
+        assert_eq!(anvil_policy::MAX_SHARED_TABLES, MAX_TABLES);
+        assert_eq!(anvil_policy::MAX_SHARED_TABLE_NAME, MAX_TABLE_NAME);
+        let fits = "t".repeat(anvil_policy::MAX_SHARED_TABLE_NAME);
+        assert!(is_table_name(&fits));
+        assert!(!is_table_name(&format!("{fits}t")));
+        assert!(!is_table_name("") && !is_table_name("a\tb"));
+    }
+
     #[test]
     fn digest_is_stable() {
         // A fixed input must keep its digest: peers on different builds compare it.
