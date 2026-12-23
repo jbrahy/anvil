@@ -238,6 +238,9 @@ sni = "host"
 
 [sites.app]
 upstream = "app"
+# Per-site access log file: the key parses, but this build refuses it because no file is
+# written yet. It needs a directory of its own, beside the store and not inside it.
+# access_log = { file = "/tmp/anvil-kitchen-sink/logs/app.log", skip = [{ path_prefix = "/healthz" }] }
 response = [
   { set_header = { name = "X-Served-By", value = "kitchen-sink" } },
   { del_header = "Server" },

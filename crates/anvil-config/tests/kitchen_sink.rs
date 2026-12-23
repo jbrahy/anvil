@@ -22,7 +22,9 @@ const EXAMPLE: &str = concat!(
 /// walk asserts they are absent, and the example says why in a comment): `global.admin_group`,
 /// `tls.cert_dir`, `x402.credentials_file`, x402 `auth = "cdp"`, DNS `credentials_file` and
 /// `compartment`, the cloudflare and route53 providers, and sandbox modes other than
-/// best-effort.
+/// best-effort. Also not listed yet: `site.access_log.file` and `site.access_log.skip`, which
+/// the policy refuses until per-site log files are written; the walk records them, so they
+/// must be listed here as soon as the example sets the key.
 const EXPECTED: &str = "
     global.user global.admin_socket
     limits.header_timeout limits.idle_timeout limits.body_timeout limits.body_min_rate
@@ -162,11 +164,20 @@ impl Walk {
             upstream,
             rules,
             response,
+            access_log,
         } in sites.values()
         {
             self.see("site.upstream", upstream.is_some());
             self.see("site.rules", !rules.is_empty());
             self.see("site.response", !response.is_empty());
+            // Not in `EXPECTED` while the policy refuses the key: the day the example sets
+            // it, this test fails until both labels are listed there.
+            if let Some(SiteAccessLog { file, skip }) = access_log {
+                self.see("site.access_log.file", file.is_some());
+                for LogSkip { path_prefix } in skip {
+                    self.see("site.access_log.skip", !path_prefix.is_empty());
+                }
+            }
             self.rules(rules);
             self.responses(response);
         }
