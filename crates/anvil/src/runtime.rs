@@ -197,6 +197,12 @@ fn peers_files_warning(fixed: &PeersFixed, stamps: &[FileStamp; 3]) -> Option<St
     })
 }
 
+/// Why the peers socket, bound by `open`, could not be made a listener: the address as
+/// configured and the system's reason.
+fn peers_listen_error(bind: &str, e: &io::Error) -> String {
+    format!("[peers] cannot listen on {bind}: {e}")
+}
+
 /// The other nodes and their peers listeners. Compiling checked each `addr`.
 fn peer_nodes(p: &anvil_config::schema::Peers) -> BTreeMap<String, SocketAddr> {
     p.nodes
@@ -792,12 +798,13 @@ impl ReloadHandle {
         let peers_files = peers.as_ref().map(|p| p.files.clone());
         let (mesh, peers_addr) = match (peers, &loaded.config.peers) {
             (Some(opened), Some(p)) => {
-                let bind = |e: io::Error| format!("[peers] bind {}: {e}", p.bind);
+                // `open` bound the address; what can fail here is listening on it.
+                let listen = |e: io::Error| peers_listen_error(&p.bind, &e);
                 // Listening starts here and not in `open`: see `listen_peers`.
                 let listener = crate::server::listen_peers(opened.socket)
                     .and_then(tokio::net::TcpListener::from_std)
-                    .map_err(bind)?;
-                let addr = listener.local_addr().map_err(bind)?;
+                    .map_err(listen)?;
+                let addr = listener.local_addr().map_err(listen)?;
                 let config = anvil_peers::MeshConfig::new(
                     p.name.clone(),
                     opened.incarnation,

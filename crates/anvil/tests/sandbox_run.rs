@@ -885,9 +885,16 @@ fn peers_link_up_confined() {
     linked(&a, &b);
 
     // A reload: the config, and the peers files it names, are checked again, confined.
+    // The files are as they were read, and the confined process can still see that (it
+    // examines them without opening them): a reload must not call them changed.
+    let changed = "changed on disk";
     std::fs::write(&a.path, a.text(&[&b], "3m")).unwrap();
     let (code, out, err) = reload(&a.admin);
     assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        !out.contains(changed) && !err.contains(changed),
+        "{out}{err}"
+    );
     linked(&a, &b);
 
     // A node added by a reload: edge-a, the lower name, dials it from inside the sandbox.
@@ -896,6 +903,10 @@ fn peers_link_up_confined() {
     std::fs::write(&a.path, a.text(&[&b, &c], "3m")).unwrap();
     let (code, out, err) = reload(&a.admin);
     assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        !out.contains(changed) && !err.contains(changed),
+        "{out}{err}"
+    );
     linked(&a, &c);
     linked(&a, &b);
 
@@ -912,6 +923,12 @@ fn peers_link_up_confined() {
         };
         p.drain();
         assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+        // Nor did any process log it (a reload logs its warnings on stderr too).
+        assert!(
+            !p.seen.iter().any(|l| l.contains(changed)),
+            "{}",
+            p.seen.join("\n")
+        );
     }
 }
 

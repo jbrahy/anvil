@@ -524,6 +524,9 @@ fn reload_removing_a_node_closes_its_link() {
         nodes: Some(&[]),
         ..SHARED
     });
+    // Taken before the reload: edge-b's link ends after it, and its fallback time runs
+    // from there, so the refusal below is at least 3 seconds after this on any machine.
+    let begun = Instant::now();
     assert_eq!(a.reload()["ok"], true);
     let r = a.admin("show-peers");
     assert_eq!(r["peers"], json!([]), "the removed node is still listed");
@@ -536,7 +539,6 @@ fn reload_removing_a_node_closes_its_link() {
     assert!(a.seen(25));
     // The removed node has no link now, so after its fallback time it dials edge-a
     // itself, which refuses a node it no longer names. That is past 3 seconds on.
-    let begun = Instant::now();
     let refusal = pa.wait_err("peer refused");
     assert!(refusal.contains("not a configured node"), "{refusal}");
     assert!(

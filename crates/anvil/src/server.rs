@@ -2006,6 +2006,38 @@ mod tests {
         );
     }
 
+    /// Regression that fails it: a peers socket that `open` bound and that then cannot be
+    /// made a listener is reported as `[peers] bind`, which sends the operator after an
+    /// address that did bind. The message must say listen and name the address as
+    /// configured. A bound datagram socket stands in: it is bound, and cannot listen.
+    #[tokio::test]
+    async fn a_peers_socket_that_cannot_listen_says_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = peer_files(dir.path(), "edge-a");
+        // The client listener on another address than the peers one, so the config
+        // compiles (nothing here binds it).
+        let path = peers_config(dir.path(), &keys, true).config_path;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace("[\"127.0.0.1:0\"]", "[\"127.0.0.2:0\"]"),
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let mut opened = open_peers(&loaded).unwrap().expect("[peers] is set");
+        let datagram = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        opened.socket = std::os::fd::OwnedFd::from(datagram);
+        let policy = anvil_policy::Policy::compile(&loaded).unwrap();
+        let Err(e) = ReloadHandle::with_peers(&loaded, policy, None, Some(opened)) else {
+            panic!("a socket that cannot listen started the mesh")
+        };
+        assert!(
+            e.starts_with("[peers] cannot listen on 127.0.0.1:0: "),
+            "{e}"
+        );
+        assert!(!e.contains("bind"), "{e}");
+    }
+
     /// Security. Regression that fails it: a peers certificate for another node, a key
     /// that is not the certificate's, or a missing file starts anyway; or the error does
     /// not name the setting and the file, or shows what a file holds.
