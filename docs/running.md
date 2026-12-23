@@ -2999,7 +2999,11 @@ A node sends its changes every 100 ms. Until a count arrives, the other nodes do
 - A link sends at most 100 frames a second of at most 512 updates each, about 51,000 updates a second (an
   update is one counter of one key). Up to 65,536 updates wait in a link's queue. Past that the queue is
   dropped and the link sends its whole tables again instead (`peer send queue overflow: queue dropped, full
-  resync`): bounded memory, paid for with a later catch-up.
+  resync`): bounded memory, paid for with a later catch-up. While a link sends its whole tables, the
+  changes made meanwhile go out between the frames and are not held back, so the lag stays near one batch
+  as long as the nodes change fewer counts a second than a link carries. Above that pace the queue
+  overflows again and again, `resyncs` keeps rising, and the peer is as far behind as one pass over the
+  tables takes.
 - More than 200 frames arriving on a link within one second closes it (`peer flood: more than 200 frames a
   second, link closed`), and it reconnects with the usual delay.
 

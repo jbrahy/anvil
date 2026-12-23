@@ -552,19 +552,8 @@ impl Link<'_> {
                     return e;
                 }
             }
-            while let Some(chunk) = self.ctl.pop() {
-                let Some(idx) = self.agreed.iter().position(|(n, _)| *n == chunk.table) else {
-                    continue;
-                };
-                if let Err(e) = self
-                    .send_updates(&mut w, &mut wr, idx, &chunk.updates)
-                    .await
-                {
-                    return e;
-                }
-                if self.ctl.resync.load(Ordering::Acquire) {
-                    break;
-                }
+            if let Err(e) = self.send_queued(&mut w, &mut wr).await {
+                return e;
             }
             if let Err(e) = self.keepalive(&mut w, &mut wr).await {
                 return e;
@@ -579,9 +568,34 @@ impl Link<'_> {
         }
     }
 
+    /// Sends what is queued, through the same pacing as everything else,
+    /// until the queue is empty or was dropped for a resync.
+    async fn send_queued<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut Writer,
+        wr: &mut W,
+    ) -> Result<(), LinkError> {
+        while let Some(chunk) = self.ctl.pop() {
+            let Some(idx) = self.agreed.iter().position(|(n, _)| *n == chunk.table) else {
+                continue;
+            };
+            self.send_updates(w, wr, idx, &chunk.updates).await?;
+            if self.ctl.resync.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Streams every agreed table: this node's origins (this process's and
     /// its earlier incarnations) and every origin of the peer, 512 updates a
     /// frame, at most one frame per 10 ms, then `ResyncDone`.
+    ///
+    /// What is queued meanwhile goes out between the snapshot's frames. Left
+    /// to wait, a resync longer than the queue's bound would overflow it and
+    /// be started over when it ended, and so would the next one, for ever.
+    /// Under changes slower than the link, the queue is emptied each time
+    /// and the resync still moves on by a frame each time.
     async fn resync<W: AsyncWrite + Unpin>(
         &self,
         w: &mut Writer,
@@ -600,6 +614,7 @@ impl Link<'_> {
                     .table
                     .snapshot(self.peer_id, &mut cursor, SNAPSHOT_CHUNK, &mut out);
                 let sent = self.send_updates(w, wr, idx, &out).await?;
+                self.send_queued(w, wr).await?;
                 self.keepalive(w, wr).await?;
                 if done {
                     break;

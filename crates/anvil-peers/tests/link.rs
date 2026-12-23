@@ -1360,6 +1360,133 @@ async fn queue_overflow_resyncs() {
     b.shutdown().await;
 }
 
+/// Regression (I2): a resync never sent what was queued while it ran. A
+/// resync long enough for the queue to pass its bound was started over when
+/// it ended, and the next one the same, for ever: every change reached the
+/// peer only by a resync that was already out of date.
+///
+/// The queue bound is lowered so that the resync outlasts it at a rate of
+/// changes a tenth of what a link carries (about 5,000 updates a second
+/// against 51,200).
+#[tokio::test]
+async fn a_resync_under_load_sends_the_queue_and_is_not_started_over() {
+    const KEYS: usize = 150_000;
+    const QUEUE: usize = 2_000;
+    /// Keys changed in each batch interval while the resync runs.
+    const BATCH: usize = 500;
+    let logs = Logs::capture();
+    let pki = Pki::new();
+    let lb = bind().await;
+    let ab = lb.local_addr().unwrap();
+    let dead = dead_addr().await;
+    let tb = table_with(fixed(), 2, 4 * KEYS, WINDOW);
+    for i in 0..KEYS {
+        tb.track(&key(&format!("key-{i}")));
+    }
+    // Taken here, so the queue starts empty whatever the pump saw.
+    let mut taken = Vec::new();
+    while {
+        taken.clear();
+        tb.take_changed(512, &mut taken);
+        !taken.is_empty()
+    } {}
+    let mut cfg = config(
+        "edge-b",
+        2,
+        pki.tls("edge-b"),
+        nodes(&[("edge-a", dead)]),
+        one_table(&tb),
+        fixed(),
+    );
+    cfg.queue_max = QUEUE;
+    let b = Mesh::start(lb, cfg);
+    let raw = raw_peer(ab, "edge-b", &pki, &pki.node("edge-a"), "edge-a").await;
+    let Raw { s, buf } = raw;
+    let (mut rd, mut wr) = tokio::io::split(s);
+    // The peer: reads every frame, remembers the highest count per key of
+    // the keys under load, and keeps pinging.
+    let seen = Arc::new(Mutex::new((0usize, std::collections::HashMap::new())));
+    let reader = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = buf;
+            let mut chunk = vec![0; MAX_WIRE];
+            loop {
+                while let Ok(Some((f, used))) = decode(&buf) {
+                    buf.drain(..used);
+                    let mut seen = seen.lock().unwrap();
+                    match f {
+                        Frame::Updates { updates, .. } => {
+                            for u in updates {
+                                if u.key.starts_with(b"load-") {
+                                    let cur: &mut u64 = seen.1.entry(u.key).or_default();
+                                    *cur = (*cur).max(u.cur);
+                                }
+                            }
+                        }
+                        Frame::ResyncDone { .. } => seen.0 += 1,
+                        _ => {}
+                    }
+                }
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+    };
+    let pinger = tokio::spawn(async move {
+        let mut ping = Vec::new();
+        encode(&Frame::Ping, &mut ping);
+        loop {
+            if wr.write_all(&ping).await.is_err() || wr.flush().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    eventually(10, "b up with the peer", || is_up(&b, "edge-a")).await;
+
+    // The steady load: BATCH keys change every batch interval, until the
+    // resync that began with the link is done.
+    let load: Vec<Key> = (0..BATCH).map(|i| key(&format!("load-{i}"))).collect();
+    let mut rounds = 0u64;
+    let mut most = 0;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while seen.lock().unwrap().0 == 0 {
+        assert!(Instant::now() < deadline, "the resync never finished");
+        for k in &load {
+            tb.track(k);
+        }
+        rounds += 1;
+        most = most.max(peer(&b, "edge-a").queue);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let queued = usize::try_from(rounds).unwrap() * BATCH;
+    assert!(
+        queued > 2 * QUEUE,
+        "the resync did not outlast the queue ({queued} changes against {QUEUE}): \
+         the test checks nothing"
+    );
+    // Everything queued arrives, and nothing was dropped on the way.
+    eventually(20, "the peer has every change", || {
+        most = most.max(peer(&b, "edge-a").queue);
+        let seen = seen.lock().unwrap();
+        seen.1.len() == BATCH && seen.1.values().all(|&cur| cur == rounds)
+    })
+    .await;
+    eventually(10, "the queue is empty", || peer(&b, "edge-a").queue == 0).await;
+    let after = peer(&b, "edge-a");
+    assert_eq!(after.resyncs, 1, "the resync was started over: {after:?}");
+    assert_eq!(seen.lock().unwrap().0, 1, "one ResyncDone");
+    assert_eq!(logs.count(&["node=edge-b", "queue overflow"]), 0);
+    assert!(most <= QUEUE, "queue reached {most}");
+    assert_eq!((after.disconnects, after.state), (0, LinkState::Up));
+    reader.abort();
+    pinger.abort();
+    b.shutdown().await;
+}
+
 /// Whether a `[::]` listener takes both 127.0.0.1 and ::1 here.
 async fn dual_stack() -> bool {
     let Ok(l) = TcpListener::bind("[::]:0").await else {
