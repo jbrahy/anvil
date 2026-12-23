@@ -156,31 +156,57 @@ fn separate_log_dirs(envelope: &SandboxEnvelope, unresolved: &[PathBuf]) -> io::
 /// another path or of a directory above it, or a directory above the log directory has the
 /// identity of another path. Only a match with an envelope path itself counts: a parent
 /// both merely share (`/`, `/var`) is nothing. A path without a recorded identity is not
-/// compared. `stat` gives the identity of a directory above a path, a link not followed
-/// ([`own_id`]).
+/// compared. `stat` says what a directory above a path is now ([`above_now`]). The
+/// paths were resolved, so no directory above one is a link unless it was swapped for one
+/// since: its identity would then be the link's own, or that of wherever the link leads,
+/// and say nothing about the path that was judged. Such a start is refused, for the
+/// directories above the log directory and above every path it is compared with. One
+/// that is gone has no identity and is left out. Nothing is looked at without a log
+/// directory.
 fn log_dir_identities_apart(
     envelope: &SandboxEnvelope,
-    stat: &dyn Fn(&Path) -> Option<FileId>,
+    stat: &dyn Fn(&Path) -> Above,
 ) -> io::Result<()> {
+    // The identities of the directories above `p`, refusing one that is a link.
+    let above = |p: &Path| -> io::Result<Vec<FileId>> {
+        let mut ids = Vec::new();
+        for a in p.ancestors().skip(1) {
+            match stat(a) {
+                Above::Is(id) => ids.push(id),
+                Above::Gone => {}
+                Above::Link => {
+                    return Err(cannot(
+                        "path",
+                        a,
+                        "it became a symbolic link while it was resolved",
+                    ));
+                }
+            }
+        }
+        Ok(ids)
+    };
     for d in &envelope.log_dirs {
-        let Some(id) = envelope.identities.get(d) else {
-            continue;
-        };
-        let above: Vec<FileId> = d.ancestors().skip(1).filter_map(stat).collect();
-        let rival = envelope
+        let above_log = above(d)?;
+        // Every other path with a recorded identity, with those of the directories above it.
+        let mut others = Vec::new();
+        for p in envelope
             .read_only
             .iter()
             .chain(&envelope.read_write)
             .chain(&envelope.socket_dirs)
             .chain(&envelope.connect_sockets)
-            .find(|p| {
-                envelope.identities.get(*p).is_some_and(|other| {
-                    other == id
-                        || above.contains(other)
-                        || p.ancestors().skip(1).any(|a| stat(a) == Some(*id))
-                })
-            });
-        if let Some(p) = rival {
+        {
+            if let Some(other) = envelope.identities.get(p) {
+                others.push((p, *other, above(p)?));
+            }
+        }
+        let Some(id) = envelope.identities.get(d) else {
+            continue;
+        };
+        let rival = others.iter().find(|(_, other, above_other)| {
+            other == id || above_log.contains(other) || above_other.contains(id)
+        });
+        if let Some((p, _, _)) = rival {
             return Err(io::Error::other(format!(
                 "sandbox: [sites] access_log directory {} is, holds or is inside {} under \
                  another name (the same device and inode), which anvil reads or writes: give \
@@ -746,7 +772,7 @@ fn startup_plan(
         separate_log_dirs(&plan.envelope, &plan.unresolved)?;
     }
     plan.envelope = with_identities(plan.envelope)?;
-    log_dir_identities_apart(&plan.envelope, &own_id)?;
+    log_dir_identities_apart(&plan.envelope, &above_now)?;
     if confines(loaded.config.global.sandbox.mode, support) {
         if let Some(why) = plan.broad_links.first() {
             return Err(io::Error::other(why.clone()));
@@ -1099,13 +1125,23 @@ fn file_id(path: &Path) -> Option<FileId> {
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// The identity of what `path` itself names, a link not followed (as `with_identities`
-/// reads the envelope's paths): for the directories above a resolved path, where a link
-/// that appeared since must not stand for the directory it leads to.
-fn own_id(path: &Path) -> Option<FileId> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .map(|m| (m.dev(), m.ino()))
+/// What a directory above a resolved path is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Above {
+    /// Not there (or not readable): it has no identity to compare.
+    Gone,
+    /// A symbolic link: it was swapped in after the path was resolved.
+    Link,
+    Is(FileId),
+}
+
+/// What `path` itself is now, a link not followed.
+fn above_now(path: &Path) -> Above {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Above::Link,
+        Ok(m) => Above::Is((m.dev(), m.ino())),
+        Err(_) => Above::Gone,
+    }
 }
 
 /// `envelope` with the identity of each of its paths as it is now, right after they were
@@ -2462,22 +2498,58 @@ mod tests {
         assert!(separate_log_dirs(&base, std::slice::from_ref(&apart)).is_ok());
     }
 
-    /// The identity of a directory above the log directory is read without following a
-    /// link, as `with_identities` reads the envelope's own: a link's identity is the
-    /// link's, never that of the directory it leads to.
+    /// Regression (Task 5 fix round 1): a directory above the log directory, or above a
+    /// path it is compared with, swapped for a link after the paths were resolved. Read
+    /// through the link it has the identity of where the link leads, read without
+    /// following it the link's own: neither matches anything, so the start passed with a
+    /// grant on a path that no longer leads where it was judged to. The start is refused.
     #[cfg(unix)]
     #[test]
-    fn own_id_does_not_follow_a_link() {
+    fn a_parent_that_became_a_link_refuses_the_start() {
         let (_tmp, dir) = canonical_tempdir();
-        let real = dir.join("real");
-        std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
-        assert!(own_id(&real).is_some());
-        assert_eq!(own_id(&real), file_id(&real));
-        assert_eq!(file_id(&dir.join("link")), file_id(&real));
-        assert!(own_id(&dir.join("link")).is_some());
-        assert_ne!(own_id(&dir.join("link")), file_id(&real));
-        assert_eq!(own_id(&dir.join("missing")), None);
+        for d in ["real/logs", "real/www", "plain/logs", "plain/www"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let envelope = |logs: Vec<PathBuf>, www: &Path| {
+            with_identities(
+                SandboxEnvelope::new(vec![www.to_path_buf()], vec![], vec![]).with_log_dirs(logs),
+            )
+            .unwrap()
+        };
+        let refused = |e: &SandboxEnvelope| {
+            let why = log_dir_identities_apart(e, &above_now)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                why,
+                format!(
+                    "sandbox: path {}: cannot be put in the sandbox: it became a symbolic \
+                     link while it was resolved",
+                    dir.join("link").display()
+                )
+            );
+        };
+        // Nothing linked: fine.
+        let plain = envelope(vec![dir.join("plain/logs")], &dir.join("plain/www"));
+        assert!(log_dir_identities_apart(&plain, &above_now).is_ok());
+        // Above the log directory.
+        refused(&envelope(
+            vec![dir.join("link/logs")],
+            &dir.join("plain/www"),
+        ));
+        // Above a path the log directory is compared with.
+        refused(&envelope(
+            vec![dir.join("plain/logs")],
+            &dir.join("link/www"),
+        ));
+        // Without a log directory nothing is looked at: such a config starts as before.
+        let none = envelope(vec![], &dir.join("link/www"));
+        assert!(log_dir_identities_apart(&none, &above_now).is_ok());
+        // A directory above that is gone has no identity and is skipped, as before.
+        let gone = envelope(vec![dir.join("plain/logs")], &dir.join("plain/www"));
+        std::fs::remove_dir_all(dir.join("plain")).unwrap();
+        assert!(log_dir_identities_apart(&gone, &above_now).is_ok());
     }
 
     /// Regression (fix round 1): a system path that does not resolve at startup dropped
@@ -2589,7 +2661,7 @@ mod tests {
             move |path: &Path| {
                 ids.iter()
                     .find(|(k, _)| Path::new(k) == path)
-                    .map(|(_, v)| *v)
+                    .map_or(Above::Gone, |(_, v)| Above::Is(*v))
             }
         };
         const LOG: FileId = (1, 100);

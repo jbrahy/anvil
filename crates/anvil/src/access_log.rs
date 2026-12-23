@@ -846,11 +846,19 @@ mod tests {
         loop {
             let before = log.queued_for_tests();
             log.push_line(line_of(60));
+            // The queue holds 1024: at one line a millisecond it cannot fill before the
+            // 5 s run out, on any machine. Were it to, say so: a line dropped at the
+            // limit also leaves the counts as they were.
+            assert_eq!(
+                log.dropped_for_tests(),
+                0,
+                "the queue filled while the writer's thread was ending"
+            );
             if log.queued_for_tests() == before {
                 break;
             }
             assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         let before = log.queued_for_tests();
         for _ in 0..5 {
