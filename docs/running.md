@@ -3101,6 +3101,20 @@ Every file is answered with validators, and conditional and range requests are h
   not streamed yet: every answer is read whole, so the limit is the same for a `Range`
   request (a range of a larger file is a 500, not a 206) and is not lifted by a small
   [precompressed copy](#precompressed-files).
+- Replace a file by writing it under another name and renaming it into place (`mv`,
+  `install`, `rsync` without `--inplace`), never by writing over it (`cp` onto the live
+  file, `rsync --inplace`, an editor that saves in place). The `ETag`, `Last-Modified` and
+  length of an answer come from the file handle when it is opened, and the bytes from a
+  read that ends later. So after the read anvil looks at the same handle again, and sends
+  nothing from that read when the count of bytes is not the length the file had, or when
+  its length, modification time or change time moved. The file is then opened and read
+  once more, as itself (no precompressed copy). If it changed again the answer is a 500
+  without `ETag` or `Last-Modified`, which no cache keeps; a request after the writer is
+  done succeeds. A rename is seen whole: a request in flight gets the old file or the new
+  one. Unlinking or renaming over a file also moves its change time, so a request that
+  was reading the old file reads the new one instead. What the check cannot see is a
+  rewrite to the same length inside one tick of the filesystem's clock, which is why
+  writing in place is never safe.
 - `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
   entry is needed. Precompressed copies and error pages are files under `root`, opened
   beneath the same directory handle, so they need no grant of their own.
@@ -3216,8 +3230,9 @@ precompressed = ["br", "zst", "gz"]
   without the header, and one that refuses every listed coding (there is no 406).
 - A sidecar is used only when it is a regular file (never a link), is not empty, is at
   most 1 MiB, has a modification time that is not earlier than the original's, and is read
-  to exactly the length it had when opened. Otherwise the next accepted coding is tried,
-  then the file itself. An unusable sidecar is never an error.
+  to exactly the length it had when opened, with its length and times unchanged after the
+  read. Otherwise the next accepted coding is tried, then the file itself. An unusable
+  sidecar is never an error, and one that is being written is not opened a second time.
 - **Staleness is judged by mtime only.** anvil never looks inside a sidecar and cannot
   tell whether it is a compression of the file beside it: whatever bytes it holds are sent
   with `Content-Encoding`. Write the sidecars again whenever the original changes, after
@@ -3254,7 +3269,8 @@ error_pages = { 404 = "errors/404.html", 500 = "errors/500.html" }
   than 1 MiB.
 - The page is read again on each request that sends it, so an edited page shows without a
   reload. If the page cannot be sent at that moment (removed, replaced by a link, grown
-  past 1 MiB, unreadable) the answer is the bare status with an empty body. Nothing is
+  past 1 MiB, unreadable, or changing under both of the two reads anvil gives it) the
+  answer is the bare status with an empty body. Nothing is
   logged for that; a missing page shows only as the empty body.
 - The status is always the error's own, never 200, and one status never borrows another's
   page. The media type is taken from the page's name. A 405 keeps `Allow: GET, HEAD`.

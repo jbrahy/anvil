@@ -36,6 +36,13 @@
 //! second as the date it was last served is answered 304; that is inherent to the header,
 //! and `If-None-Match` (which also carries the length) is the exact check.
 //!
+//! A file that changes while it is read: the validators and the length are the open
+//! handle's, and the bytes come from a read that ends later, so the handle is `fstat`ed
+//! again after the read ([`read_stable`]). When the two do not agree nothing from that
+//! read is sent: the file is opened and read once more, and a second disagreement is a
+//! 500 without validators. A sidecar that changed is passed over for the file itself, and
+//! an error page that changed twice is left out. Files are to be replaced by rename.
+//!
 //! Pre-compressed sidecars: with `precompressed` set, a file that resolved (directly, as
 //! an `index`, through `try_files` or as the `fallback`) may be answered with a sibling
 //! named after it plus `.br`, `.zst` or `.gz`, when the request's `Accept-Encoding`
@@ -58,7 +65,7 @@
 //! names for that status as its body ([`error_page`]), opened beneath the root when the
 //! error is answered. A page that cannot be sent then leaves the status with an empty
 //! body. No other status has a page, and a page is never revalidated, ranged or swapped
-//! for a sidecar. HEAD opens the page and checks its length but does not read it.
+//! for a sidecar. HEAD opens the page and checks its length, twice, but does not read it.
 //!
 //! HEAD: `Range` is ignored (it is defined for GET alone), the answer holds no body, and states the length of the body a GET of the same
 //! request gets as a [`HeadLength`] (the file's, the sidecar's or the error page's, from
@@ -273,10 +280,16 @@ impl StaticFilesConfig {
             // again for each answer, never kept.
             match open_beneath(&root_fd, rel) {
                 Opened::File(file, meta) => match serve(file, meta, rel) {
-                    Resolved::File { .. } => {
+                    Ok(Resolved::File { .. }) => {
                         error_pages.insert(*status, rel.clone());
                     }
-                    _ => {
+                    Err(Changed) => {
+                        return Err(key(
+                            &k,
+                            format!("{rel:?} changed while it was read; try again"),
+                        ));
+                    }
+                    Ok(_) => {
                         return Err(key(
                             &k,
                             format!("{rel:?} is unreadable or larger than {MAX_FILE_LEN} bytes"),
@@ -320,6 +333,10 @@ pub struct StaticFilesHandler {
     /// to change the path under an open handle.
     #[cfg(test)]
     after_open: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test seam: the same for an error page, run after the page is opened and before it
+    /// is read (GET) or looked at again (HEAD).
+    #[cfg(test)]
+    after_page_open: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -339,6 +356,8 @@ impl StaticFilesHandler {
             before_open: None,
             #[cfg(test)]
             after_open: None,
+            #[cfg(test)]
+            after_page_open: None,
         }
     }
 }
@@ -399,6 +418,9 @@ enum Resolved {
     Redirect,
     NotFound,
     TooBig,
+    /// The file changed while it was read, and again when it was opened and read a second
+    /// time: a server error with no validators, never bytes its headers do not describe.
+    Changing,
     /// The blocking resolver did not finish (it panicked): a server error.
     Failed,
 }
@@ -525,7 +547,7 @@ impl StaticFilesHandler {
                 }
             }
             Resolved::NotFound => self.error(request, StatusCode::NOT_FOUND).await,
-            Resolved::TooBig | Resolved::Failed => {
+            Resolved::TooBig | Resolved::Changing | Resolved::Failed => {
                 self.error(request, StatusCode::INTERNAL_SERVER_ERROR).await
             }
         }
@@ -549,8 +571,12 @@ impl StaticFilesHandler {
         let deny = Arc::clone(&self.config.deny);
         let slot = request.slot();
         let read = *request.method() != Method::HEAD;
+        #[cfg(test)]
+        let after_page_open = self.after_page_open.clone();
         let page = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            #[cfg(test)]
+            AFTER_OPEN.with(|a| *a.borrow_mut() = after_page_open);
             error_page(&root, &rel, &deny, read)
         })
         .await
@@ -621,7 +647,8 @@ struct Lookup<'a> {
 /// The body and media type of the error page `rel`, opened beneath `root` now, or `None`
 /// when it cannot be sent: its name is one never served ([`never_served`]), it is not a
 /// regular file any more (gone, a link, a directory, a FIFO), it cannot be opened or
-/// read, or it holds more than [`MAX_FILE_LEN`] bytes. Opened by [`open_beneath`] like
+/// read, it holds more than [`MAX_FILE_LEN`] bytes, or it changed while it was looked at,
+/// both times ([`error_page_once`] is tried twice at most). Opened by [`open_beneath`] like
 /// every other file; no sidecar is looked for.
 ///
 /// With `read` false (a HEAD) every check but the read is made and the body is empty, so
@@ -629,7 +656,7 @@ struct Lookup<'a> {
 /// only for a page that opens and then fails to read or grows past the cap while read.
 ///
 /// The last value is the page's length: of the bytes read, or with `read` false the
-/// length its open handle's `fstat` gave.
+/// length its open handle's `fstat` gave, twice.
 fn error_page(
     root: &OwnedFd,
     rel: &str,
@@ -639,21 +666,46 @@ fn error_page(
     if never_served(rel, deny) {
         return None;
     }
+    // Twice at most: a page that changes under both looks is left out.
+    for _ in 0..2 {
+        if let Ok(page) = error_page_once(root, rel, read) {
+            return page;
+        }
+    }
+    None
+}
+
+/// One open of the error page `rel` (see [`error_page`]): the page, `None` when it cannot
+/// be sent, or [`Changed`] when its length or times moved between the open and the end of
+/// the read. For a HEAD nothing is read, so the handle is `fstat`ed a second time where
+/// the read would end: the length stated is one the page held at both looks.
+fn error_page_once(
+    root: &OwnedFd,
+    rel: &str,
+    read: bool,
+) -> Result<Option<(&'static str, Bytes, u64)>, Changed> {
     let Opened::File(file, meta) = open_beneath(root, rel) else {
-        return None;
+        return Ok(None);
     };
     if meta.len > MAX_FILE_LEN {
-        return None;
+        return Ok(None);
     }
     let media = content_type(Path::new(rel));
     if !read {
-        return Some((media, Bytes::new(), meta.len));
+        after_open_seam();
+        return match FileMeta::of(&file) {
+            Some(again) if again == meta => Ok(Some((media, Bytes::new(), meta.len))),
+            _ => Err(Changed),
+        };
     }
     #[cfg(test)]
     ERROR_PAGE_READS.with(|n| n.set(n.get() + 1));
-    let body = read_capped(file, MAX_FILE_LEN).ok()??;
-    let len = body.len() as u64;
-    Some((media, Bytes::from(body), len))
+    match read_stable(&file, &meta) {
+        Ok(Some(body)) => Ok(Some((media, Bytes::from(body), meta.len))),
+        Ok(None) => Ok(None),
+        Err(ReadError::Changed) => Err(Changed),
+        Err(ReadError::Io) => Ok(None),
+    }
 }
 
 /// The configured sidecar codings the request's `Accept-Encoding` allows, in the order
@@ -774,6 +826,11 @@ fn fall_back(root: &OwnedFd, lookup: &Lookup<'_>) -> Resolved {
 /// The file's own length is checked first, so a file over [`MAX_FILE_LEN`] is the same
 /// server error whatever the request accepts; a small sidecar never makes it servable
 /// for some requests only.
+///
+/// A file that [changed](Changed) while it was read is opened again from `dir`, once, and
+/// read as itself (no sidecar the second time: the pair is being replaced). If that read
+/// is not stable either the answer is [`Resolved::Changing`]; if the name no longer opens
+/// as a regular file, a 404.
 fn serve_negotiated(
     dir: &OwnedFd,
     rel: &str,
@@ -788,7 +845,12 @@ fn serve_negotiated(
         .encodings
         .iter()
         .find_map(|encoding| sidecar(dir, rel, &meta, *encoding, lookup.deny))
-        .unwrap_or_else(|| serve(file, meta, rel))
+        .unwrap_or_else(|| {
+            serve(file, meta, rel).unwrap_or_else(|Changed| match open_beneath(dir, rel) {
+                Opened::File(file, meta) => serve(file, meta, rel).unwrap_or(Resolved::Changing),
+                Opened::Dir(_) | Opened::Refused | Opened::Missing => Resolved::NotFound,
+            })
+        })
 }
 
 /// What a sidecar's file name adds to its original's.
@@ -813,8 +875,10 @@ fn sidecar_suffix(encoding: Precompressed) -> &'static str {
 ///   left from an earlier version of the file is not sent in its place;
 /// - not empty (no coding encodes anything as zero bytes; an empty one is a write that
 ///   has only begun) and within [`MAX_FILE_LEN`];
-/// - read to exactly the length its own `fstat` gave, so one that is being written is
-///   not sent as a cut or mixed stream.
+/// - read to exactly the length its own `fstat` gave, with that length and its times the
+///   same after the read ([`read_stable`]), so one that is being written or rewritten in
+///   place is not sent as a cut or mixed stream. It is not opened a second time: the
+///   original is always a whole answer.
 ///
 /// Its ETag carries the coding (`-br`, `-zst`, `-gz`) and, like its `Last-Modified` and
 /// length, comes from the sibling's own handle. The media type is the original's.
@@ -836,10 +900,7 @@ fn sidecar(
     if meta.mtime < original.mtime || meta.len == 0 || meta.len > MAX_FILE_LEN {
         return None;
     }
-    let body = read_opened(file).ok()??;
-    if u64::try_from(body.len()).ok() != Some(meta.len) {
-        return None;
-    }
+    let body = read_stable(&file, &meta).ok()??;
     Some(Resolved::File {
         content_type: content_type(Path::new(rel)),
         body: Bytes::from(body),
@@ -852,30 +913,69 @@ fn sidecar(
 /// An opened regular file read in full, refused past [`MAX_FILE_LEN`]: first on the
 /// length `fstat` gave, then on the bytes actually read, so a file that grows while it is
 /// read is refused rather than read past the cap. The file itself, never a sidecar.
-fn serve(file: std::fs::File, meta: FileMeta, name: &str) -> Resolved {
+/// [`Changed`] when the bytes read are not the file `meta` describes ([`read_stable`]):
+/// nothing is answered from that read.
+fn serve(file: std::fs::File, meta: FileMeta, name: &str) -> Result<Resolved, Changed> {
     if meta.len > MAX_FILE_LEN {
-        return Resolved::TooBig;
+        return Ok(Resolved::TooBig);
     }
-    match read_opened(file) {
-        Ok(Some(body)) => Resolved::File {
+    match read_stable(&file, &meta) {
+        Ok(Some(body)) => Ok(Resolved::File {
             content_type: content_type(Path::new(name)),
             body: Bytes::from(body),
             etag: http_cache::weak_etag(meta.len, mtime_nanos(meta.mtime), None),
             last_modified: meta.mtime,
             encoding: None,
-        },
-        Ok(None) => Resolved::TooBig,
-        Err(_) => Resolved::NotFound,
+        }),
+        Ok(None) => Ok(Resolved::TooBig),
+        Err(ReadError::Changed) => Err(Changed),
+        Err(ReadError::Io) => Ok(Resolved::NotFound),
     }
 }
 
-/// All of an opened file, or `None` when it holds more than [`MAX_FILE_LEN`] bytes.
-fn read_opened(file: std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+/// The file changed between its open and the end of its read (see [`read_stable`]).
+struct Changed;
+
+/// Why [`read_stable`] gave no bytes.
+enum ReadError {
+    /// The read itself failed.
+    Io,
+    /// The bytes read are not the file the open described.
+    Changed,
+}
+
+/// All of an opened file, when what was read is the file `meta` (the `fstat` taken at
+/// its open) describes: `None` when it holds more than [`MAX_FILE_LEN`] bytes.
+///
+/// The validators and the length of an answer come from `meta`, and the bytes from a read
+/// that ends later. A file rewritten in place in between (`cp -p`, an editor that does
+/// not rename) would pair them wrongly: a body cut short under the finished file's ETag,
+/// which a cache then keeps and every revalidation confirms. So after the read the same
+/// handle is `fstat`ed again, and the bytes are used only when their count is `meta`'s
+/// length and the length, mtime and change time are what they were. The change time is
+/// what catches a rewrite to the same length that puts the mtime back: no caller can set
+/// it. What this cannot see is a same-length rewrite inside one tick of the filesystem's
+/// clock; files are to be replaced by rename, never written in place.
+fn read_stable(file: &std::fs::File, meta: &FileMeta) -> Result<Option<Vec<u8>>, ReadError> {
+    after_open_seam();
+    let Some(body) = read_capped(file, MAX_FILE_LEN).map_err(|_| ReadError::Io)? else {
+        return Ok(None);
+    };
+    let same_length = u64::try_from(body.len()).ok() == Some(meta.len);
+    if same_length && FileMeta::of(file).as_ref() == Some(meta) {
+        Ok(Some(body))
+    } else {
+        Err(ReadError::Changed)
+    }
+}
+
+/// Runs the test seam of the request this thread is serving, between an open and the read
+/// that follows it. Nothing outside tests.
+fn after_open_seam() {
     #[cfg(test)]
     if let Some(seam) = AFTER_OPEN.with(|a| a.borrow().clone()) {
         seam();
     }
-    read_capped(file, MAX_FILE_LEN)
 }
 
 /// Nanoseconds since the epoch, negative before it.
@@ -899,10 +999,29 @@ fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// What the `fstat` of an opened regular file said: the one source of the length checked
-/// against the cap and of the validators, so they describe the handle that is read.
+/// against the cap and of the validators, so they describe the handle that is read. Taken
+/// again after the read and compared whole (see [`read_stable`]).
+#[derive(PartialEq, Eq)]
 struct FileMeta {
     len: u64,
     mtime: SystemTime,
+    /// The inode's change time, seconds and nanoseconds: moved by every write and by
+    /// setting the mtime, and not settable.
+    ctime: (i64, i64),
+}
+
+impl FileMeta {
+    /// The `fstat` of `file` now; `None` when it fails, is not of a regular file or has
+    /// no mtime.
+    fn of(file: &std::fs::File) -> Option<FileMeta> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().ok().filter(std::fs::Metadata::is_file)?;
+        Some(FileMeta {
+            len: m.len(),
+            mtime: m.modified().ok()?,
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
+    }
 }
 
 /// What opening a relative path beneath a directory found.
@@ -951,15 +1070,9 @@ fn open_beneath(dir: &OwnedFd, rel: &str) -> Opened {
         Err(e) => return refused_or_missing(e),
     };
     match file.metadata() {
-        Ok(m) if m.is_file() => match m.modified() {
-            Ok(mtime) => Opened::File(
-                file,
-                FileMeta {
-                    len: m.len(),
-                    mtime,
-                },
-            ),
-            Err(_) => Opened::Refused,
+        Ok(m) if m.is_file() => match FileMeta::of(&file) {
+            Some(meta) => Opened::File(file, meta),
+            None => Opened::Refused,
         },
         Ok(m) if m.is_dir() => Opened::Dir(file.into()),
         _ => Opened::Refused,
@@ -2253,38 +2366,41 @@ mod tests {
 
     // Regression caught: validators taken from a second `stat` of the path instead of the
     // open handle, so a file replaced between the open and the read is answered with the
-    // new file's ETag and Last-Modified over the old file's bytes.
+    // new file's ETag and Last-Modified over the old file's bytes. Replacing by rename
+    // unlinks the open file, which moves its change time where the clock is fine enough:
+    // the answer is then the new file read again, else the old one. Never a mix.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_file_replaced_after_open_keeps_etag_and_length_of_the_open_handle() {
+    async fn a_file_replaced_after_open_is_answered_from_one_handle_alone() {
         let dir = tempdir();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, b"old bytes").unwrap();
         set_mtime(&path, 1_000_000_000);
-        let (old_len, old_mtime) = {
-            let m = std::fs::metadata(&path).unwrap();
-            (m.len(), m.modified().unwrap())
-        };
         let mut h = StaticFilesHandler::new(config(dir.path(), None));
-        h.after_open = Some({
+        let (_calls, seam) = steps(vec![Box::new({
             let (dir, path) = (dir.path().to_owned(), path.clone());
-            Arc::new(move || {
+            move || {
                 let new = dir.join("new.tmp");
                 std::fs::write(&new, b"a different, longer replacement").unwrap();
                 set_mtime(&new, 1_500_000_000);
                 std::fs::rename(&new, &path).unwrap();
-            })
-        });
+            }
+        })]);
+        h.after_open = Some(seam);
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(
-            header(&r, ETAG),
-            http_cache::weak_etag(old_len, mtime_nanos(old_mtime), None)
+        let (etag, date) = (header(&r, ETAG), header(&r, LAST_MODIFIED));
+        let got = (etag.as_str(), date.as_str(), body(r).await);
+        let old = (
+            "W/\"9-de0b6b3a7640000\"",
+            "Sun, 09 Sep 2001 01:46:40 GMT",
+            b"old bytes".to_vec(),
         );
-        assert_eq!(
-            header(&r, LAST_MODIFIED),
-            http_cache::http_date(old_mtime).unwrap()
+        let new = (
+            "W/\"1f-14d1120d7b160000\"",
+            "Fri, 14 Jul 2017 02:40:00 GMT",
+            b"a different, longer replacement".to_vec(),
         );
-        assert_eq!(body(r).await, b"old bytes");
+        assert!(got == old || got == new, "{got:?}");
         // The replacement is what the next request sees.
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         assert_eq!(body(r).await, b"a different, longer replacement");
@@ -2812,26 +2928,31 @@ mod tests {
 
     // Regression caught: the slice and `Content-Range` computed from a second look at the
     // path, so a file replaced between open and read is sliced by the new file's length.
+    // As above, the answer is the old file's or the new file's, whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_range_on_a_file_replaced_after_open_describes_the_open_handle() {
+    async fn a_range_on_a_file_replaced_after_open_describes_one_handle_alone() {
         let dir = tempdir();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, b"old bytes").unwrap();
         set_mtime(&path, 1_000_000_000);
         let mut h = StaticFilesHandler::new(config(dir.path(), None));
-        h.after_open = Some({
+        let (_calls, seam) = steps(vec![Box::new({
             let (dir, path) = (dir.path().to_owned(), path.clone());
-            Arc::new(move || {
+            move || {
                 let new = dir.join("new.tmp");
                 std::fs::write(&new, b"a different, longer replacement").unwrap();
                 set_mtime(&new, 1_500_000_000);
                 std::fs::rename(&new, &path).unwrap();
-            })
-        });
+            }
+        })]);
+        h.after_open = Some(seam);
         let r = h.run(&ranged(Method::GET, "bytes=-5", &[])).await;
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(header(&r, CONTENT_RANGE), "bytes 4-8/9");
-        assert_eq!(body(r).await, b"bytes");
+        let got = (header(&r, CONTENT_RANGE), header(&r, ETAG), body(r).await);
+        let old = ("bytes 4-8/9", "W/\"9-de0b6b3a7640000\"", &b"bytes"[..]);
+        let new = ("bytes 26-30/31", "W/\"1f-14d1120d7b160000\"", &b"ement"[..]);
+        let is = |want: (&str, &str, &[u8])| (got.0.as_str(), got.1.as_str(), &got.2[..]) == want;
+        assert!(is(old) || is(new), "{got:?}");
     }
 
     use Precompressed::{Br, Gz, Zst};
@@ -3303,8 +3424,10 @@ mod tests {
 
     // Regression caught: the sidecar's validators come from a second look at its path, so
     // one replaced between open and read is sent with the new file's ETag over the old bytes.
+    // The replaced sidecar's change time moves where the clock is fine enough, and the
+    // original then answers; else the old sidecar does, whole. Never a mix.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_sidecar_replaced_after_open_keeps_etag_length_and_bytes_of_the_open_handle() {
+    async fn a_sidecar_replaced_after_open_is_answered_from_one_handle_alone() {
         let dir = css_root();
         let side = dir.path().join("a.css.br");
         let (old_len, old_mtime) = {
@@ -3312,17 +3435,21 @@ mod tests {
             (m.len(), m.modified().unwrap())
         };
         let mut h = sidecar_handler(dir.path(), &[Br]);
-        h.after_open = Some({
+        let (_calls, seam) = steps(vec![Box::new({
             let (dir, side) = (dir.path().to_owned(), side.clone());
-            Arc::new(move || {
+            move || {
                 let new = dir.join("new.part");
                 std::fs::write(&new, b"BR:a replacement of another length").unwrap();
                 set_mtime(&new, 1_600_000_000);
                 std::fs::rename(&new, &side).unwrap();
-            })
-        });
+            }
+        })]);
+        h.after_open = Some(seam);
         let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
         assert_eq!(r.status(), StatusCode::OK);
+        if r.headers().get(CONTENT_ENCODING).is_none() {
+            return assert_original(r, "replaced").await;
+        }
         assert_eq!(header(&r, CONTENT_ENCODING), "br");
         assert_eq!(
             header(&r, ETAG),
@@ -4209,5 +4336,207 @@ mod tests {
         }));
         let r = h.run(&request(Method::GET, "/a.txt")).await;
         assert_bare(r, StatusCode::INTERNAL_SERVER_ERROR, "no page").await;
+    }
+
+    // ---- A file that changes while it is read ----
+
+    /// Waits, bounded, until the filesystem stamps a change later than `path`'s last one,
+    /// so the next change to `path` moves its change time on a filesystem with a coarse
+    /// clock too. Not a race: the file is not touched while this runs.
+    fn settle_ctime(path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let stamp = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let probe = path.with_file_name("ctime-probe");
+        let (was, start) = (stamp(path), std::time::Instant::now());
+        loop {
+            std::fs::write(&probe, b"x").unwrap();
+            if stamp(&probe) > was {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        std::fs::remove_file(&probe).unwrap();
+    }
+
+    type Step = Box<dyn Fn() + Send + Sync>;
+
+    /// A seam that runs `steps[n]` on its nth call and nothing after the last, and the
+    /// count of its calls.
+    fn steps(
+        steps: Vec<Step>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<dyn Fn() + Send + Sync>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seam = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                if let Some(step) = steps.get(calls.fetch_add(1, Ordering::SeqCst)) {
+                    step();
+                }
+            })
+        };
+        (calls, seam)
+    }
+
+    // Regression caught (attacker AT1): a file rewritten in place (`cp -p` over itself)
+    // is read short after its `fstat`, and the short body goes out under the ETag of the
+    // finished file, so a cache keeps it and every revalidation answers 304. Or the
+    // reopen loops for as long as the file keeps changing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_rewritten_while_it_is_read_is_retried_once_then_a_500_without_validators() {
+        use std::sync::atomic::Ordering;
+        const T: u64 = 1_000_000_000;
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        let reset = {
+            let path = path.clone();
+            move || {
+                std::fs::write(&path, b"hello world").unwrap();
+                set_mtime(&path, T);
+            }
+        };
+        reset();
+        let mut h = StaticFilesHandler::new(config(dir.path(), None));
+        // The writer truncates and has written half when the first read runs, and
+        // finishes, restoring the mtime, when the second does.
+        let (calls, seam) = steps(vec![
+            Box::new({
+                let path = path.clone();
+                move || std::fs::write(&path, b"hello").unwrap()
+            }),
+            Box::new({
+                let path = path.clone();
+                move || {
+                    std::fs::write(&path, b"hello world").unwrap();
+                    set_mtime(&path, T);
+                }
+            }),
+        ]);
+        h.after_open = Some(seam);
+        for method in [Method::GET, Method::HEAD] {
+            reset();
+            calls.store(0, Ordering::SeqCst);
+            let r = h.run(&request(method.clone(), "/a.txt")).await;
+            let etag = r.headers().get(ETAG).cloned();
+            assert_eq!(
+                r.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{method}: {} bytes sent under {etag:?}",
+                r.body().len()
+            );
+            assert!(etag.is_none(), "{method}");
+            assert!(r.headers().get(LAST_MODIFIED).is_none(), "{method}");
+            assert!(r.extensions().get::<HeadLength>().is_none(), "{method}");
+            assert!(r.body().is_empty(), "{method}");
+            // Two reads, no third: the retry is bounded.
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{method}");
+        }
+        // The writer is done: the finished file, whole, under its own validators.
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(header(&r, ETAG), "W/\"b-de0b6b3a7640000\"");
+        assert_eq!(body(r).await, b"hello world");
+    }
+
+    // Regression caught: only the length and mtime are compared after the read, so a
+    // rewrite to the same length that puts the mtime back (`cp -p`) goes unseen and bytes
+    // read across it are sent as one file. The change time cannot be put back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_same_length_rewrite_with_its_mtime_restored_is_seen_and_read_again() {
+        use std::sync::atomic::Ordering;
+        const T: u64 = 1_000_000_000;
+        let dir = tempdir();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"hello world").unwrap();
+        set_mtime(&path, T);
+        settle_ctime(&path);
+        let mut h = StaticFilesHandler::new(config(dir.path(), None));
+        let (calls, seam) = steps(vec![Box::new({
+            let path = path.clone();
+            move || {
+                use std::io::Write;
+                let mut f = std::fs::File::options().write(true).open(&path).unwrap();
+                f.write_all(b"HELLO WORLD").unwrap();
+                drop(f);
+                set_mtime(&path, T);
+            }
+        })]);
+        h.after_open = Some(seam);
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the changed file was sent as read"
+        );
+        assert_eq!(header(&r, ETAG), "W/\"b-de0b6b3a7640000\"");
+        assert_eq!(body(r).await, b"HELLO WORLD");
+    }
+
+    // Regression caught: a sidecar rewritten in place to the same length with its mtime
+    // put back is sent, part old and part new, under one ETag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sidecar_rewritten_in_place_while_it_is_read_falls_back_to_the_original() {
+        let dir = css_root();
+        let side = dir.path().join("a.css.br");
+        settle_ctime(&side);
+        let mut h = sidecar_handler(dir.path(), &[Br]);
+        let (_calls, seam) = steps(vec![Box::new({
+            let side = side.clone();
+            move || {
+                use std::io::Write;
+                let mut f = std::fs::File::options().write(true).open(&side).unwrap();
+                f.write_all(b"XX:a.css").unwrap();
+                drop(f);
+                set_mtime(&side, 1_000_000_060);
+            }
+        })]);
+        h.after_open = Some(seam);
+        let r = h.run(&accepting(Method::GET, "/a.css", "br")).await;
+        assert_original(r, "rewritten in place").await;
+    }
+
+    // Regression caught: an error page rewritten while it is read is sent cut short or
+    // mixed, a HEAD states the length of a page that is being written, or the page is
+    // opened again and again while it keeps changing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_page_that_changes_while_it_is_read_is_retried_once_then_left_out() {
+        use std::sync::atomic::Ordering;
+        let dir = pages_root();
+        let page = dir.path().join("errors/404.html");
+        let write = |bytes: &'static [u8]| -> Step {
+            let page = page.clone();
+            Box::new(move || std::fs::write(&page, bytes).unwrap())
+        };
+        for method in [Method::GET, Method::HEAD] {
+            // Changing at both looks: no page, and for HEAD no length.
+            std::fs::write(&page, b"<h1>gone</h1>").unwrap();
+            let mut h = pages_handler(dir.path(), &ALL_PAGES, &[]);
+            let (calls, seam) = steps(vec![write(b"<h1>"), write(b"<h1>gone for good</h1>")]);
+            h.after_page_open = Some(seam);
+            let r = h.run(&request(method.clone(), "/missing")).await;
+            assert!(r.extensions().get::<HeadLength>().is_none(), "{method}");
+            assert_bare(r, StatusCode::NOT_FOUND, "changing").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{method}");
+            // Changed once: the second look is stable, and it is the page sent.
+            std::fs::write(&page, b"<h1>gone</h1>").unwrap();
+            let (calls, seam) = steps(vec![write(b"<h1>moved away</h1>")]);
+            h.after_page_open = Some(seam);
+            let r = h.run(&request(method.clone(), "/missing")).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{method}");
+            if method == Method::HEAD {
+                assert_eq!(r.extensions().get::<HeadLength>(), Some(&HeadLength(19)));
+            } else {
+                assert_eq!(body(r).await, b"<h1>moved away</h1>");
+            }
+        }
     }
 }
