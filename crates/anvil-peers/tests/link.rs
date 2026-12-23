@@ -23,7 +23,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
@@ -1539,6 +1539,78 @@ async fn simultaneous_dials_keep_one_connection() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(to_b.active.load(Ordering::SeqCst), 1);
     assert_eq!(to_a.total.load(Ordering::SeqCst), 1, "no new fallback dial");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Regression caught: a higher-named process waits the fallback time again
+/// after a link it dialed itself has ended (the pair would be without counts
+/// for that long at every reconnect), or never redials it.
+#[tokio::test]
+async fn a_higher_name_redials_its_own_link_at_once() {
+    // Long against the redial delay (at most 250 ms here), short against the
+    // 3 s default, so the first link does not take long to come up.
+    const FALLBACK: Duration = Duration::from_secs(2);
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let aa = la.local_addr().unwrap();
+    // a, the lower name, has an address for b that nothing listens on: every
+    // link of the pair is one b dialed.
+    let dead = dead_addr().await;
+    let (to_a, dials) = counting_proxy(aa).await;
+    let (ta, tb) = (table(1), table(2));
+    let begun = Instant::now();
+    let a = Mesh::start(
+        la,
+        config(
+            "edge-a",
+            1,
+            pki.tls("edge-a"),
+            nodes(&[("edge-b", dead)]),
+            one_table(&ta),
+            fixed(),
+        ),
+    );
+    let mut cfg = config(
+        "edge-b",
+        2,
+        pki.tls("edge-b"),
+        nodes(&[("edge-a", to_a)]),
+        one_table(&tb),
+        fixed(),
+    );
+    cfg.fallback_dial_after = FALLBACK;
+    let b = Mesh::start(lb, cfg);
+    eventually(10, "b's fallback dial is the link", || {
+        is_up(&a, "edge-b") && is_up(&b, "edge-a")
+    })
+    .await;
+    // The first dial did wait: the delay is in force for this mesh.
+    assert!(begun.elapsed() >= FALLBACK, "b dialed before its fallback");
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    let before = peer(&b, "edge-a").disconnects;
+
+    // a drops the link (b removed and added back): b's own dialed link ends.
+    let ended = Instant::now();
+    a.reconfigure(nodes(&[]), one_table(&ta));
+    a.reconfigure(nodes(&[("edge-b", dead)]), one_table(&ta));
+    eventually(10, "b dials again and the link is back", || {
+        dials.load(Ordering::SeqCst) >= 2
+            && peer(&b, "edge-a").disconnects > before
+            && is_up(&a, "edge-b")
+            && is_up(&b, "edge-a")
+    })
+    .await;
+    let took = ended.elapsed();
+    assert!(
+        took < FALLBACK,
+        "b waited its fallback again before redialing: {took:?}"
+    );
+    track(&tb, "k", 3);
+    eventually(10, "counts flow on the redialed link", || {
+        read(&ta, "k") == 3
+    })
+    .await;
     a.shutdown().await;
     b.shutdown().await;
 }

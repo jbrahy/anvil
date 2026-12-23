@@ -9,8 +9,10 @@
 //! - one dial loop per node. The lower name dials first; a higher-named
 //!   process that has had no link to a node for [`FALLBACK_DIAL_AFTER`]
 //!   dials too (the new process during a binary upgrade of the higher node,
-//!   while the lower node is still linked to the old one). A loop dials only
-//!   while this node has no link to that node;
+//!   while the lower node is still linked to the old one). Once a link it
+//!   dialed itself has ended, a higher-named process does not wait that
+//!   long again: it redials with the redial delay, as the lower name does.
+//!   A loop dials only while this node has no link to that node;
 //! - the pump, which every 100 ms takes each table's changes once and fans
 //!   them out to every Up link's bounded queue.
 //!
@@ -53,7 +55,8 @@ const PENDING_OTHERS: usize = 4;
 const LINKS_PER_NODE: usize = 2;
 /// Most node ids handed out in this process (`NodeId` is a `u8`; 0 is this node).
 const MAX_NODE_ID: u8 = u8::MAX;
-/// A higher-named process with no link to a node for this long dials it.
+/// A higher-named process with no link to a node for this long dials it. The
+/// wait is not repeated after a link this process dialed itself has ended.
 const FALLBACK_DIAL_AFTER: Duration = Duration::from_secs(3);
 /// How often a dial loop checks whether it is needed.
 const DIAL_POLL: Duration = Duration::from_millis(100);
@@ -91,8 +94,8 @@ pub struct MeshConfig {
     /// 65,536, so it can never be raised.
     pub queue_max: usize,
     /// How long a higher-named process waits without a link before it dials;
-    /// 3 s from [`MeshConfig::new`]. Tests shorten it; production keeps the
-    /// default.
+    /// 3 s from [`MeshConfig::new`]. Not waited again after a link it dialed
+    /// itself has ended. Tests shorten it; production keeps the default.
     pub fallback_dial_after: Duration,
     /// TLS handshake plus hello, either side; 5 s from [`MeshConfig::new`].
     /// Tests lengthen it; production keeps the default.
@@ -670,6 +673,19 @@ impl Inner {
         // The lower name dials first; a higher-named process only after
         // FALLBACK_DIAL_AFTER with no link. Either dials only while there is
         // no link to the node.
+        //
+        // `lonely_since` is cleared only here, while this loop polls and sees
+        // a link. During a link this loop dialed itself it waits in
+        // `run_link`, so when that link ends the old time is still set and
+        // the fallback wait is already over: a higher-named process then
+        // redials after the redial delay alone. That is deliberate. The wait
+        // exists to give the lower name the first dial; a fallback dial that
+        // became the link shows the lower name's dial does not get here (its
+        // address for this node is wrong or filtered, or it is still linked
+        // to this node's old process), so waiting again would only leave the
+        // pair without counts for that long at every reconnect. If the lower
+        // name dials at the same moment after all, the tie-break keeps one
+        // connection. Pinned by `a_higher_name_redials_its_own_link_at_once`.
         let first = *self.me < *name;
         let mut backoff = BACKOFF_FIRST;
         let mut lonely_since: Option<Instant> = None;
