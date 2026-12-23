@@ -20,6 +20,7 @@ const TESTS: &[&str] = &[
     "landlock_confines_threads_started_later",
     "landlock_allows_read_write_envelope_write",
     "landlock_socket_dir_rights_are_exact",
+    "landlock_log_dir_rights_are_exact",
     "landlock_connects_only_to_listed_sockets",
     "landlock_blocks_bind_outside_envelope",
     "landlock_sets_no_new_privs",
@@ -94,6 +95,7 @@ mod linux {
     use std::process::Command;
 
     const EACCES: &str = "errno 13";
+    const EXDEV: &str = "errno 18";
     const OK: &str = "ok";
 
     /// A port free now, below the ephemeral range, so no client takes it meanwhile.
@@ -114,9 +116,23 @@ mod linux {
     /// The scratch layout, made by the parent:
     /// `in/f.txt` (read-only dir), `out/f.txt` (outside), `rw/` (read-write dir),
     /// `single.txt` (a read-only single file) beside `beside.txt` (outside), `sock/` (socket
-    /// dir) holding `secret.txt`, `conn/ok.sock` (listed) and `other/no.sock` (not listed).
+    /// dir) holding `secret.txt`, `conn/ok.sock` (listed) and `other/no.sock` (not listed),
+    /// `log/` (log dir) holding `old.log` and the directory `sub/`, beside `logbeside/`
+    /// (outside).
     fn layout(dir: &Path) {
-        for d in ["in", "out", "rw", "rw/a", "rw/b", "sock", "conn", "other"] {
+        for d in [
+            "in",
+            "out",
+            "rw",
+            "rw/a",
+            "rw/b",
+            "sock",
+            "conn",
+            "other",
+            "log",
+            "log/sub",
+            "logbeside",
+        ] {
             std::fs::create_dir(dir.join(d)).unwrap();
         }
         for f in [
@@ -125,6 +141,7 @@ mod linux {
             "single.txt",
             "beside.txt",
             "sock/secret.txt",
+            "log/old.log",
         ] {
             std::fs::write(dir.join(f), "data").unwrap();
         }
@@ -139,6 +156,19 @@ mod linux {
         )
         .with_socket_dirs(vec![dir.join("sock")])
         .with_connect_sockets(vec![dir.join("conn/ok.sock")])
+        .with_log_dirs(vec![dir.join("log")])
+    }
+
+    /// Opens `p` with exactly `flags` (plus `O_CLOEXEC`) and, when `line` is given, writes
+    /// it where the open left the offset.
+    fn open_with(p: PathBuf, flags: rustix::fs::OFlags, line: Option<&str>) -> std::io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::Write;
+        let fd = rustix::fs::open(p, flags | OFlags::CLOEXEC, Mode::from_raw_mode(0o640))?;
+        match line {
+            Some(line) => std::fs::File::from(fd).write_all(line.as_bytes()),
+            None => Ok(()),
+        }
     }
 
     fn result(r: std::io::Result<()>) -> String {
@@ -190,6 +220,11 @@ mod linux {
             // After the envelope was built (identities recorded below), `in` is swapped
             // for a link to the scratch root, or for a new directory.
             "swap-link" | "swap-dir" => (real, SandboxMode::Enforce),
+            // A log directory entry that is a file, not a directory.
+            "log-file" => {
+                env.log_dirs.push(dir.join("beside.txt"));
+                (real, SandboxMode::Enforce)
+            }
             other => panic!("unknown scenario {other}"),
         };
         // Every path's identity as the caller (anvil's `plan`) records it.
@@ -200,6 +235,7 @@ mod linux {
             .chain(&env.read_write)
             .chain(&env.socket_dirs)
             .chain(&env.connect_sockets)
+            .chain(&env.log_dirs)
         {
             if let Ok(m) = std::fs::symlink_metadata(p) {
                 ids.insert(p.clone(), (m.dev(), m.ino()));
@@ -301,6 +337,83 @@ mod linux {
             "sock_bind_out",
             UnixListener::bind(dir.join("out/s")).map(drop),
         );
+        {
+            use rustix::fs::OFlags;
+            let log = dir.join("log");
+            let append = OFlags::WRONLY | OFlags::APPEND;
+            op(
+                "log_create_append",
+                open_with(log.join("new.log"), append | OFlags::CREATE, Some("a\n")),
+            );
+            op(
+                "log_append_existing",
+                open_with(log.join("old.log"), append, Some("b\n")),
+            );
+            // No O_APPEND: the write lands at offset 0, over what was there.
+            op(
+                "log_overwrite_at_0",
+                open_with(log.join("old.log"), OFlags::WRONLY, Some("XX")),
+            );
+            op(
+                "log_create_in_subdir",
+                open_with(
+                    log.join("sub/new.log"),
+                    append | OFlags::CREATE,
+                    Some("c\n"),
+                ),
+            );
+            op("log_read", read(log.join("old.log")));
+            op(
+                "log_open_read_write",
+                open_with(log.join("old.log"), OFlags::RDWR, None),
+            );
+            op("log_list", std::fs::read_dir(&log).map(drop));
+            op(
+                "log_truncate",
+                open_with(log.join("old.log"), OFlags::WRONLY | OFlags::TRUNC, None),
+            );
+            op("log_unlink", std::fs::remove_file(log.join("old.log")));
+            op(
+                "log_rename",
+                std::fs::rename(log.join("old.log"), log.join("moved.log")),
+            );
+            op(
+                "log_rename_into_subdir",
+                std::fs::rename(log.join("old.log"), log.join("sub/moved.log")),
+            );
+            op(
+                "log_rename_out",
+                std::fs::rename(log.join("old.log"), dir.join("rw/moved.log")),
+            );
+            op("log_mkdir", std::fs::create_dir(log.join("d")));
+            op("log_rmdir", std::fs::remove_dir(log.join("sub")));
+            op(
+                "log_symlink",
+                std::os::unix::fs::symlink("/etc/passwd", log.join("l")),
+            );
+            op(
+                "log_make_socket",
+                UnixListener::bind(log.join("s")).map(drop),
+            );
+            // A second name for a file in the directory it is in: Landlock asks for
+            // `MakeReg` there and nothing else.
+            op(
+                "log_hard_link_same_dir",
+                std::fs::hard_link(log.join("old.log"), log.join("second.log")),
+            );
+            op(
+                "log_hard_link_from_outside",
+                std::fs::hard_link(dir.join("rw/new.txt"), log.join("from-rw.log")),
+            );
+            op(
+                "log_create_beside",
+                open_with(
+                    dir.join("logbeside/new.log"),
+                    append | OFlags::CREATE,
+                    Some("d\n"),
+                ),
+            );
+        }
         op(
             "connect_listed",
             UnixStream::connect(dir.join("conn/ok.sock")).map(drop),
@@ -430,6 +543,76 @@ mod linux {
                 s.expect("sock_read_secret", EACCES);
                 s.expect("sock_make_file", EACCES);
                 s.expect("sock_bind_out", EACCES);
+            }
+            // Regression: the log directory given a right beyond `WriteFile` and `MakeReg`
+            // (its files readable, listed, deleted, renamed or truncated, or anything but a
+            // regular file made there), a right it needs missing (a log file cannot be made
+            // or appended to), or the grant reaching a directory beside it.
+            "landlock_log_dir_rights_are_exact" => {
+                let abi = detect().landlock_abi.unwrap_or(0);
+                for scenario in ["full", "abi2"] {
+                    let s = spawn_child(scenario);
+                    assert!(s.head.contains("applied: [Landlock]"), "{}", s.all);
+                    s.expect("log_create_append", OK);
+                    s.expect("log_append_existing", OK);
+                    // Not append-only: Landlock has no such right, so a file there can be
+                    // overwritten in place. Asserted so nobody reads the grant as more.
+                    s.expect("log_overwrite_at_0", OK);
+                    // A rule covers everything beneath its directory.
+                    s.expect("log_create_in_subdir", OK);
+                    for denied in [
+                        "log_read",
+                        "log_open_read_write",
+                        "log_list",
+                        "log_unlink",
+                        "log_rename",
+                        "log_mkdir",
+                        "log_rmdir",
+                        "log_symlink",
+                        "log_make_socket",
+                        "log_create_beside",
+                    ] {
+                        s.expect(denied, EACCES);
+                    }
+                    // Between directories the kernel answers EXDEV (no `Refer`) or EACCES.
+                    for moved in [
+                        "log_rename_into_subdir",
+                        "log_rename_out",
+                        "log_hard_link_from_outside",
+                    ] {
+                        assert!(
+                            [EACCES, EXDEV].contains(&s.op(moved)),
+                            "{moved}: {}; child said:\n{}",
+                            s.op(moved),
+                            s.all
+                        );
+                    }
+                    // Not link-proof either: making a regular file is all Landlock asks
+                    // for a second name in the same directory, and no narrower right
+                    // exists. Under seccomp `link` and `linkat` kill the process
+                    // (`never_allowed_calls_kill`); this child runs Landlock alone.
+                    // Asserted so nobody reads the grant as more.
+                    s.expect("log_hard_link_same_dir", OK);
+                    // `Truncate` exists from ABI 3: below it truncation is not restricted
+                    // anywhere (the partial-support note says so) and nothing is asserted.
+                    if scenario == "full" && abi >= 3 {
+                        s.expect("log_truncate", EACCES);
+                    } else {
+                        println!(
+                            "skipped: log_truncate not asserted for {scenario} (kernel ABI \
+                             {abi}): Truncate is not handled below ABI 3; the child said {}",
+                            s.op("log_truncate")
+                        );
+                    }
+                }
+                // A file is never taken as a log directory.
+                let s = spawn_child("log-file");
+                assert!(
+                    s.head.starts_with("error sandbox: cannot apply Landlock"),
+                    "{}",
+                    s.all
+                );
+                assert!(s.head.contains("/beside.txt: not a directory"), "{}", s.all);
             }
             // Regression: ResolveUnix not handled (any reachable socket can be connected), or
             // the listed socket not granted (an upgrade's handoff or sd_notify fails).

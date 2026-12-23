@@ -8,6 +8,7 @@
 //! | `read_only` | `ReadFile`, `ReadDir` | `ReadFile` |
 //! | `read_write` | `ReadFile`, `ReadDir`, `WriteFile`, `Truncate`, `MakeReg`, `MakeDir`, `MakeSym`, `RemoveFile`, `RemoveDir`, `Refer` | `ReadFile`, `WriteFile`, `Truncate` |
 //! | `socket_dirs` | `ReadDir`, `MakeSock`, `MakeDir`, `RemoveDir`, `RemoveFile`, `Refer` | refused |
+//! | `log_dirs` | `WriteFile`, `MakeReg` | refused |
 //! | `connect_sockets` | `ResolveUnix` | `ResolveUnix` |
 //! | `bind_ports` | `BindTcp` on each port (0: an ephemeral port) | |
 //!
@@ -110,6 +111,10 @@ pub(crate) mod linux {
         ReadDir | MakeSock | MakeDir | RemoveDir | RemoveFile | Refer
     });
 
+    /// As documented on `SandboxEnvelope::log_dirs`: a log file made and written, nothing
+    /// else. No `Truncate`, so from ABI 3 a file there cannot be emptied either.
+    pub(crate) const LOG_DIR: BitFlags<AccessFs> = make_bitflags!(AccessFs::{WriteFile | MakeReg});
+
     pub(crate) const CONNECT: BitFlags<AccessFs> = make_bitflags!(AccessFs::{ResolveUnix});
 
     /// The filesystem rights handled for `abi`: all the ABI knows. Asked for as a hard
@@ -211,6 +216,9 @@ pub(crate) mod linux {
         for p in &envelope.socket_dirs {
             created = add(created, envelope, p, SOCKET_DIR, handled, false)?;
         }
+        for p in &envelope.log_dirs {
+            created = add(created, envelope, p, LOG_DIR, handled, false)?;
+        }
         for p in &envelope.connect_sockets {
             created = add(created, envelope, p, CONNECT, handled, true)?;
         }
@@ -294,6 +302,11 @@ mod tests {
             SOCKET_DIR,
             make_bitflags!(AccessFs::{ReadDir | MakeSock | MakeDir | RemoveDir | RemoveFile | Refer})
         );
+        // The log directory: two rights, at every ABI (both exist since ABI 1).
+        assert_eq!(LOG_DIR, make_bitflags!(AccessFs::{WriteFile | MakeReg}));
+        for abi in [2, 3, KNOWN_ABI] {
+            assert_eq!(rule_rights(LOG_DIR, handled_fs(abi), true), LOG_DIR);
+        }
         assert_eq!(
             rule_rights(CONNECT, all, false),
             BitFlags::from(ResolveUnix)

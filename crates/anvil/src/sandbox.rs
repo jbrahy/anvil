@@ -105,6 +105,34 @@ fn dedicated_socket_dirs(envelope: &SandboxEnvelope, shared: &[PathBuf]) -> io::
     Ok(())
 }
 
+/// Ok when every log directory of `envelope` stands apart: not equal to, inside or holding
+/// any other path of it. Landlock adds up the rules that cover a file, so an overlap would
+/// make the log files readable (or removable), or make a path anvil reads writable.
+/// Checked in every mode: the paths the config names are refused when it loads
+/// (`anvil_config::paths::access_log_problems`); this also sees the system paths, the
+/// environment's and an upgrade's old admin socket, which only `run` knows.
+fn separate_log_dirs(envelope: &SandboxEnvelope) -> io::Result<()> {
+    for d in &envelope.log_dirs {
+        let rival = envelope
+            .read_only
+            .iter()
+            .chain(&envelope.read_write)
+            .chain(&envelope.socket_dirs)
+            .chain(&envelope.connect_sockets)
+            .find(|p| p.starts_with(d) || d.starts_with(p));
+        if let Some(p) = rival {
+            return Err(io::Error::other(format!(
+                "sandbox: [sites] access_log directory {} also holds or is inside {}, which \
+                 anvil reads or writes: give the log files a directory of their own, such as \
+                 /var/log/anvil",
+                d.display(),
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How anvil uses a path the config names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
@@ -127,6 +155,9 @@ enum Use {
     DirRead,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
+    /// The directory the sites' access log files are made and written in
+    /// (`SandboxEnvelope::log_dirs`); never a broad directory.
+    LogDir,
 }
 
 /// One path the config makes anvil use after startup, named for a diagnostic.
@@ -141,7 +172,8 @@ struct Need {
 /// as anvil opens it: map, list, `[x402]` and `[asn]` files joined to the config file's
 /// directory (as `load` and `compile` do), `[handlers.static_files]` roots as
 /// `anvil_config::parse_config` resolved them (so `config` must come from it: `load` or
-/// `parse_config`, never `parse_str`), the others as written (so a relative one is
+/// `parse_config`, never `parse_str`), the sites' access log directory as
+/// `anvil_config::paths::log_files` resolved it, the others as written (so a relative one is
 /// relative to the working directory, as the code that opens it sees it).
 fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String, u16)>) {
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -243,6 +275,10 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
             Use::SocketDir,
         );
     }
+    // The one directory every site's `access_log` file is in, when a site has one.
+    if let Some((dir, _)) = anvil_config::paths::log_files(config) {
+        need("[sites] access_log directory".to_string(), dir, Use::LogDir);
+    }
     let ports = config
         .listeners
         .iter()
@@ -297,6 +333,7 @@ struct Grants<'a> {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     sockets: Vec<PathBuf>,
+    logs: Vec<PathBuf>,
     warnings: Vec<String>,
     notes: BTreeMap<PathBuf, String>,
     broad_links: Vec<String>,
@@ -444,6 +481,22 @@ impl Grants<'_> {
                 let dir = self.dir(&n.what, &n.path)?;
                 self.sockets.push(dir);
             }
+            Use::LogDir => {
+                let dir = self.dir(&n.what, &n.path)?;
+                // Broad, or holding a broad directory: the grant reaches all beneath it.
+                if let Some(b) = self.broad.iter().find(|b| b.starts_with(&dir)) {
+                    return Err(cannot(
+                        &n.what,
+                        &n.path,
+                        format!(
+                            "it is or holds {}, too broad to grant: give the log files a \
+                             directory of their own, such as /var/log/anvil",
+                            b.display()
+                        ),
+                    ));
+                }
+                self.logs.push(dir);
+            }
         }
         Ok(())
     }
@@ -457,8 +510,8 @@ impl Grants<'_> {
 /// The envelope `anvil run` confines itself to, from the live config: every path it reads
 /// or writes after startup (the config file and the map, list and ASN files, credential and
 /// CA files, the ACME store or `[tls] cert_dir` with where its links lead, the admin
-/// socket's directory as a socket directory only, and the system files the C library and
-/// the TLS trust roots need), the Unix sockets that may be connected to (the name
+/// socket's directory as a socket directory only, the sites' access log directory as a log
+/// directory only, and the system files the C library and the TLS trust roots need), the Unix sockets that may be connected to (the name
 /// service's and a pathname `NOTIFY_SOCKET`; `confine` adds an upgrade's old admin
 /// socket), `[global.sandbox]` `extra_read` and `extra_read_write`, and
 /// every port a listener binds (0 included when a listener binds port 0). Paths are
@@ -481,6 +534,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         read: Vec::new(),
         write: Vec::new(),
         sockets: Vec::new(),
+        logs: Vec::new(),
         warnings: Vec::new(),
         notes: BTreeMap::new(),
         broad_links: Vec::new(),
@@ -536,6 +590,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
     Ok(Plan {
         envelope: SandboxEnvelope::new(g.read, g.write, ports)
             .with_socket_dirs(g.sockets)
+            .with_log_dirs(g.logs)
             .with_connect_sockets(connect),
         warnings: g.warnings,
         notes: g.notes,
@@ -564,8 +619,9 @@ const SYSTEM_FILES_NOTE: &str = "sandbox: system files such as /etc/resolv.conf,
 
 /// Everything a start decides about the sandbox before it changes anything, shared by
 /// `confine` and the preview so they cannot differ: the envelope (with an upgrade's old
-/// admin socket), the identity of its paths, and, where the sandbox confines, a dedicated
-/// admin socket directory.
+/// admin socket), a log directory apart from every other path of it (in every mode), the
+/// identity of its paths, and, where the sandbox confines, a dedicated admin socket
+/// directory.
 fn startup_plan(
     loaded: &LoadedConfig,
     support: SandboxSupport,
@@ -580,6 +636,7 @@ fn startup_plan(
         sockets.push(old);
         plan.envelope = plan.envelope.with_connect_sockets(sockets);
     }
+    separate_log_dirs(&plan.envelope)?;
     plan.envelope = with_identities(plan.envelope)?;
     if confines(loaded.config.global.sandbox.mode, support) {
         if let Some(why) = plan.broad_links.first() {
@@ -694,11 +751,16 @@ fn report_lines(
     for c in &report.applied {
         let detail = match c {
             anvil_sandbox::SandboxCapability::Landlock => format!(
-                "{} read-only paths, {} read-write paths, {} socket directories, {} Unix \
+                "{} read-only paths, {} read-write paths, {} socket directories, {}{} Unix \
                  sockets to connect to, {} ports",
                 envelope.read_only.len(),
                 envelope.read_write.len(),
                 envelope.socket_dirs.len(),
+                // Said only when there is one: the line is unchanged without `access_log`.
+                match envelope.log_dirs.len() {
+                    0 => String::new(),
+                    n => format!("{n} access log directories, "),
+                },
                 envelope.connect_sockets.len(),
                 envelope.bind_ports.len()
             ),
@@ -828,6 +890,10 @@ fn preview_with(loaded: &LoadedConfig, support: SandboxSupport) -> Vec<String> {
     out
 }
 
+/// The preview's title for the log directory, with what its rights come to.
+const LOG_DIR_TITLE: &str =
+    "access log directory (create and write; no read, list, delete or rename)";
+
 /// Every path and port of the envelope under the rights it gets.
 fn envelope_lines(plan: &Plan, enforced: bool) -> Vec<String> {
     let e = &plan.envelope;
@@ -843,8 +909,13 @@ fn envelope_lines(plan: &Plan, enforced: bool) -> Vec<String> {
             "admin socket directories (socket rights only)",
             &e.socket_dirs,
         ),
+        (LOG_DIR_TITLE, &e.log_dirs),
         ("Unix sockets to connect to", &e.connect_sockets),
     ] {
+        // Listed only when there is one: the preview is unchanged without `access_log`.
+        if title == LOG_DIR_TITLE && paths.is_empty() {
+            continue;
+        }
         out.push(format!("    {title} ({}):", paths.len()));
         for p in paths {
             // A path that is not there is the directory `run` creates.
@@ -932,6 +1003,7 @@ fn with_identities(envelope: SandboxEnvelope) -> io::Result<SandboxEnvelope> {
         .chain(&envelope.read_write)
         .chain(&envelope.socket_dirs)
         .chain(&envelope.connect_sockets)
+        .chain(&envelope.log_dirs)
     {
         match std::fs::symlink_metadata(p) {
             Ok(m) if m.file_type().is_symlink() => {
@@ -968,6 +1040,9 @@ pub(crate) struct Guard {
     write: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved socket directories.
     socket_dirs: Vec<PathBuf>,
+    /// Resolved log directories, with their identity at startup: a rule holds that
+    /// directory, so nothing can be made in another one, or in a new one put in its place.
+    log_dirs: Vec<(PathBuf, Option<FileId>)>,
     /// The ports that may be bound; `None` when ports are not guarded.
     ports: Option<Vec<u16>>,
 }
@@ -1002,13 +1077,19 @@ impl Guard {
                 .map(|p| (p.clone(), id(p)))
                 .collect(),
             socket_dirs: envelope.socket_dirs.clone(),
+            log_dirs: envelope
+                .log_dirs
+                .iter()
+                .map(|p| (p.clone(), id(p)))
+                .collect(),
             ports: (abi >= 4).then(|| envelope.bind_ports.clone()),
         })
     }
 
     /// Why `config` (read from `config_path`) needs more than the envelope: one line per
     /// path or port outside it. A path that does not exist is not judged here (loading the
-    /// config reports it).
+    /// config reports it), except the log directory: one that cannot be shown to be the
+    /// directory fixed at startup is refused.
     pub(crate) fn check_config(&self, config: &Config, config_path: &Path) -> Vec<String> {
         let (needs, ports) = needs(config, config_path);
         let mut out: Vec<String> = needs
@@ -1053,8 +1134,20 @@ impl Guard {
     }
 
     fn check(&self, what: &str, path: &Path, how: Use) -> Option<String> {
+        let not_the_log_dir = || {
+            format!(
+                "sandbox: {what} {} is not the log directory fixed at startup; changing it \
+                 takes a restart",
+                path.display()
+            )
+        };
         // Resolved now: a link may lead elsewhere than it did at startup.
-        let resolved = resolve(path).ok()?;
+        let resolved = match resolve(path) {
+            Ok(resolved) => resolved,
+            // Gone, or not to be looked at: not shown to be the directory the rule holds.
+            Err(_) if how == Use::LogDir => return Some(not_the_log_dir()),
+            Err(_) => return None,
+        };
         let outside = |verb: &str, extra: &str| {
             format!(
                 "sandbox: {what} {} is outside the sandbox fixed at startup; {verb} it takes a \
@@ -1120,6 +1213,12 @@ impl Guard {
                     path.display()
                 )
             }),
+            // The directory itself, never one beneath it, and still the one the rule holds.
+            Use::LogDir => match self.log_dirs.iter().find(|(d, _)| *d == resolved) {
+                Some((_, id)) if id.is_some() && *id == file_id(&resolved) => None,
+                Some((d, _)) => Some(replaced_dir(what, path, d)),
+                None => Some(not_the_log_dir()),
+            },
         }
     }
 
@@ -2044,6 +2143,311 @@ mod tests {
         std::fs::create_dir(certs.join("a.test")).unwrap();
         std::os::unix::fs::symlink("/etc", certs.join("a.test/etc")).unwrap();
         assert!(startup_plan(&loaded, LANDLOCK_ONLY, None, false).is_err());
+    }
+
+    /// A config in `<dir>/conf` whose site `a` logs to `<dir>/<logs>/a.log`, as text.
+    fn logs_text(dir: &Path, logs: &str) -> String {
+        format!(
+            "[sites.a]\naccess_log = {{ file = {:?} }}\n{LISTENERS}",
+            dir.join(logs).join("a.log").display().to_string()
+        )
+    }
+
+    /// `<dir>/conf` and `<dir>/logs` made, and the config of [`logs_text`] loaded from the
+    /// first: the loaded config and the log directory.
+    fn logs_loaded(dir: &Path) -> (LoadedConfig, PathBuf) {
+        let conf = dir.join("conf");
+        let logs = dir.join("logs");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&logs).unwrap();
+        (loaded_from(&conf, &logs_text(dir, "logs")), logs)
+    }
+
+    fn overlaps(a: &Path, b: &Path) -> bool {
+        a.starts_with(b) || b.starts_with(a)
+    }
+
+    /// Regression: the log directory granted read-write (its files readable, listed,
+    /// deleted and renamed by a compromised worker), granted read-only, not granted at all,
+    /// or a broad directory (or one holding a broad directory) taken as the log directory.
+    #[test]
+    fn log_dir_is_granted_as_a_log_directory_only() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let (needs, _) = needs(&loaded.config, &loaded.config_path);
+        let log_needs: Vec<_> = needs.iter().filter(|n| n.how == Use::LogDir).collect();
+        assert_eq!(log_needs.len(), 1, "{needs:?}");
+        assert_eq!(log_needs[0].what, "[sites] access_log directory");
+        assert_eq!(log_needs[0].path, logs);
+        let e = build_envelope(&loaded).unwrap();
+        assert_eq!(e.log_dirs, std::slice::from_ref(&logs), "{e:?}");
+        for p in e
+            .read_only
+            .iter()
+            .chain(&e.read_write)
+            .chain(&e.socket_dirs)
+            .chain(&e.connect_sockets)
+        {
+            assert!(!overlaps(p, &logs), "{} in {e:?}", p.display());
+        }
+        // The start passes its own check in every mode, and records the identity.
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            let plan = startup_plan(&loaded, support, None, false).unwrap();
+            assert!(plan.envelope.identities.contains_key(&logs));
+        }
+        // Broad, or holding a broad directory: refused, never granted.
+        let inside = logs.join("deep");
+        for broad in [&logs, &inside] {
+            let why = plan(&loaded, std::slice::from_ref(broad)).err().unwrap();
+            assert!(
+                why.to_string().contains("[sites] access_log directory"),
+                "{why}"
+            );
+            assert!(why.to_string().contains("too broad"), "{why}");
+        }
+        // Without `access_log` nothing is granted and nothing is said.
+        let (_plain_tmp, plain) = canonical_tempdir();
+        let none = build_envelope(&loaded_from(&plain, LISTENERS)).unwrap();
+        assert!(none.log_dirs.is_empty(), "{none:?}");
+    }
+
+    /// Regression: a log directory that is, holds or sits inside another path of the
+    /// envelope (a system path, one from the environment, an upgrade's old admin socket)
+    /// accepted: the rights add up, so the log files become readable or a path anvil reads
+    /// becomes writable. Config-named paths are refused at load; here the config is changed
+    /// after it loaded, to stand for the paths only `run` knows.
+    #[test]
+    fn log_dir_overlapping_a_system_path_is_refused() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let held = logs.join("held");
+        std::fs::create_dir(&held).unwrap();
+        let said = |why: io::Error, rival: &Path| {
+            let why = why.to_string();
+            let want = format!(
+                "sandbox: [sites] access_log directory {} also holds or is inside {}, which \
+                 anvil reads or writes: give the log files a directory of their own, such as \
+                 /var/log/anvil",
+                logs.display(),
+                rival.display()
+            );
+            assert_eq!(why, want);
+        };
+        // A read path inside the log directory, the log directory inside a read path, and
+        // the two equal; then the same for a written path.
+        for rival in [&held, &dir, &logs] {
+            for write in [false, true] {
+                let mut loaded = loaded.clone();
+                let extra = &mut loaded.config.global.sandbox;
+                if write {
+                    extra.extra_read_write = vec![rival.clone()];
+                } else {
+                    extra.extra_read = vec![rival.clone()];
+                }
+                let p = plan_with(&loaded, &[], false).unwrap();
+                said(separate_log_dirs(&p.envelope).unwrap_err(), rival);
+                // In every mode, enforced or not, and in the preview.
+                for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+                    said(
+                        startup_plan(&loaded, support, None, false).err().unwrap(),
+                        rival,
+                    );
+                }
+                let mut off = loaded.clone();
+                off.config.global.sandbox.mode = ConfigMode::Off;
+                said(
+                    startup_plan(&off, LANDLOCK_ONLY, None, false)
+                        .err()
+                        .unwrap(),
+                    rival,
+                );
+                let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+                assert!(text.contains("anvil run would stop with: sandbox: [sites] access_log"));
+            }
+        }
+        // A socket directory or a socket to connect to (`NOTIFY_SOCKET`) in it.
+        let base = plan_with(&loaded, &[], false).unwrap().envelope;
+        assert!(separate_log_dirs(&base).is_ok());
+        let e = base.clone().with_socket_dirs(vec![held.clone()]);
+        said(separate_log_dirs(&e).unwrap_err(), &held);
+        let e = base.clone().with_connect_sockets(vec![logs.join("notify")]);
+        said(separate_log_dirs(&e).unwrap_err(), &logs.join("notify"));
+        // An upgrade's old admin socket in it.
+        let old = logs.join("old.sock");
+        std::fs::write(&old, "").unwrap();
+        said(
+            startup_plan(&loaded, NO_SANDBOX, Some(&old), false)
+                .err()
+                .unwrap(),
+            &old,
+        );
+    }
+
+    /// Regression: `validate -v` silent about the log directory or its rights, or its
+    /// output changed for a config without `access_log`.
+    #[test]
+    fn preview_lists_the_log_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        const TITLE: &str =
+            "    access log directory (create and write; no read, list, delete or rename) (1):";
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            let lines = preview_with(&loaded, support);
+            let at = lines.iter().position(|l| l == TITLE);
+            let at = at.unwrap_or_else(|| panic!("no group title in {lines:#?}"));
+            assert_eq!(
+                lines[at + 1],
+                format!("      directory {}", logs.display()),
+                "{lines:#?}"
+            );
+        }
+        let text = preview_with(&loaded, LANDLOCK_ONLY).join("\n");
+        assert!(
+            text.contains("socket directories, 1 access log directories, "),
+            "{text}"
+        );
+        // No `access_log`: the words do not appear and the Landlock line is the old one.
+        let (_plain_tmp, plain) = canonical_tempdir();
+        let text = preview_with(&loaded_from(&plain, LISTENERS), LANDLOCK_ONLY).join("\n");
+        assert!(!text.contains("access log"), "{text}");
+        let e = SandboxEnvelope::new(vec!["/a".into()], vec!["/b".into()], vec![80]);
+        let landlock = SandboxReport {
+            applied: vec![anvil_sandbox::SandboxCapability::Landlock],
+            ..SandboxReport::default()
+        };
+        let lines = report_lines(ConfigMode::Enforce, &landlock, &e, None);
+        assert_eq!(
+            lines[usize::from(cfg!(target_os = "linux"))].1,
+            "sandbox: Landlock applied (1 read-only paths, 1 read-write paths, 0 socket \
+             directories, 0 Unix sockets to connect to, 1 ports)"
+        );
+        let plan = Plan {
+            envelope: e,
+            warnings: Vec::new(),
+            notes: BTreeMap::new(),
+            broad_links: Vec::new(),
+        };
+        assert_eq!(
+            envelope_lines(&plan, true),
+            [
+                "  envelope Landlock would enforce:",
+                "    read-only (1):",
+                "      directory /a",
+                "    read-write (1):",
+                "      directory /b",
+                "    admin socket directories (socket rights only) (0):",
+                "    Unix sockets to connect to (0):",
+                "    TCP bind ports: 80",
+            ]
+        );
+    }
+
+    /// Regression: a reload in a confined process moving the log directory, or adding one
+    /// where the start had none: Landlock holds the directory granted at startup (or
+    /// none), so the new files could not be made, or the guard passed what it must not.
+    #[test]
+    fn guard_refuses_another_log_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, _logs) = logs_loaded(&dir);
+        let path = &loaded.config_path;
+        std::fs::create_dir(dir.join("logs2")).unwrap();
+        std::fs::create_dir(dir.join("logs/deeper")).unwrap();
+        let parsed = |text: &str| anvil_config::parse_str(text, path).unwrap();
+        let guard =
+            Guard::new(&build_envelope(&loaded).unwrap(), ConfigMode::Enforce, ABI).unwrap();
+        // The same directory passes, with one more file in it too; so does no log at all.
+        assert!(guard.check_config(&loaded.config, path).is_empty());
+        let more = format!(
+            "{}[sites.b]\naccess_log = {{ file = {:?} }}\n",
+            logs_text(&dir, "logs"),
+            dir.join("logs/b.log").display().to_string()
+        );
+        assert_eq!(
+            guard.check_config(&parsed(&more), path),
+            Vec::<String>::new()
+        );
+        assert!(guard.check_config(&parsed(LISTENERS), path).is_empty());
+        // Another directory, and one inside the granted one: refused.
+        for other in ["logs2", "logs/deeper"] {
+            let refused = guard.check_config(&parsed(&logs_text(&dir, other)), path);
+            assert_eq!(
+                refused,
+                [format!(
+                    "sandbox: [sites] access_log directory {} is not the log directory fixed \
+                     at startup; changing it takes a restart",
+                    dir.join(other).display()
+                )]
+            );
+        }
+        // A start without a log directory: a reload cannot add the first one.
+        let (_plain_tmp, plain) = canonical_tempdir();
+        let none = loaded_from(&plain, LISTENERS);
+        let guard = Guard::new(&build_envelope(&none).unwrap(), ConfigMode::Enforce, ABI).unwrap();
+        let path = &none.config_path;
+        let adds = anvil_config::parse_str(&logs_text(&dir, "logs"), path).unwrap();
+        let refused = guard.check_config(&adds, path);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("is not the log directory fixed at startup"),
+            "{refused:?}"
+        );
+        // Not even through `extra_read_write` over it: a log directory is its own grant.
+        let mut wide = none.clone();
+        wide.config.global.sandbox.extra_read_write = vec![dir.clone()];
+        let guard = Guard::new(&build_envelope(&wide).unwrap(), ConfigMode::Enforce, ABI).unwrap();
+        let refused = guard.check_config(&adds, path);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("is not the log directory fixed at startup"),
+            "{refused:?}"
+        );
+    }
+
+    /// Regression: a log directory replaced by a new one at the same path (or gone) passing
+    /// the reload guard: Landlock's rule holds the old directory, so nothing can be made in
+    /// the new one. Also with the identities recorded, as `confine` does.
+    #[test]
+    fn guard_refuses_a_replaced_log_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let path = &loaded.config_path;
+        for recorded in [false, true] {
+            let mut e = build_envelope(&loaded).unwrap();
+            if recorded {
+                e = with_identities(e).unwrap();
+                assert!(e.identities.contains_key(&logs), "{e:?}");
+            }
+            let guard = Guard::new(&e, ConfigMode::Enforce, ABI).unwrap();
+            assert!(guard.check_config(&loaded.config, path).is_empty());
+            std::fs::rename(&logs, dir.join("logs.old")).unwrap();
+            // Gone: refused, not left for the load to report.
+            let refused = guard.check_config(&loaded.config, path);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(
+                refused[0].contains("is not the log directory fixed at startup"),
+                "{refused:?}"
+            );
+            // A new directory in its place.
+            std::fs::create_dir(&logs).unwrap();
+            let refused = guard.check_config(&loaded.config, path);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(
+                refused[0].starts_with("sandbox: [sites] access_log directory "),
+                "{refused:?}"
+            );
+            assert!(
+                refused[0].contains("was replaced by a new one"),
+                "{refused:?}"
+            );
+            assert!(
+                refused[0].contains(&logs.display().to_string()),
+                "{refused:?}"
+            );
+            // Put back for the next round.
+            std::fs::remove_dir(&logs).unwrap();
+            std::fs::rename(dir.join("logs.old"), &logs).unwrap();
+            assert!(guard.check_config(&loaded.config, path).is_empty());
+        }
     }
 
     /// Regression: a start that applies Landlock silent about the system files it grants
