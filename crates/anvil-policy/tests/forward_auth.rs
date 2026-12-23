@@ -1,15 +1,19 @@
-//! `forward_auth`: the load-time rules, and the placeholder that keeps every gated
-//! request closed until the gate exists.
+//! `forward_auth`: the load-time rules, and the mark evaluation leaves on the decision
+//! of every request one of its rules applied to.
 
-use anvil_config::{DataSet, Diagnostic, LoadedConfig, parse_str};
+use anvil_config::{DataSet, Diagnostic, LoadedConfig, RawEntry, RawFile, parse_str};
 use anvil_policy::{
-    CLIENT_FORWARDING_HEADERS, DEFAULT_FORWARD_AUTH_TIMEOUT, Host, MAX_FORWARD_AUTH_NAME,
-    MAX_FORWARD_AUTH_NAMES, MAX_FORWARD_AUTH_REDIRECT, MAX_FORWARD_AUTH_URI, NoCounters,
-    NormalizedPath, Outcome, Policy, RequestFacts,
+    AuthDeny, AuthPlan, CLIENT_FORWARDING_HEADERS, Counters, DEFAULT_FORWARD_AUTH_TIMEOUT,
+    Decision, ForwardAuth, Host, MAX_FORWARD_AUTH_NAME, MAX_FORWARD_AUTH_NAMES,
+    MAX_FORWARD_AUTH_REDIRECT, MAX_FORWARD_AUTH_URI, NoCounters, NormalizedPath, Outcome, Policy,
+    RequestFacts,
 };
-use http::{HeaderMap, Method, StatusCode};
+use anvil_stick::{Counter, Key};
+use http::header::{AUTHORIZATION, COOKIE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn loaded(src: &str) -> LoadedConfig {
@@ -562,116 +566,814 @@ fn a_gate_behind_a_narrower_terminal_rule_compiles() {
     )));
 }
 
-fn outcome(p: &Policy, method: Method, path: &str) -> Outcome {
-    let host = Host::parse("a.example.test").unwrap();
-    let path = NormalizedPath::parse(path).unwrap();
+struct Ask<'a> {
+    method: Method,
+    host: &'a str,
+    path: &'a str,
+}
+
+fn get(path: &str) -> Ask<'_> {
+    Ask {
+        method: Method::GET,
+        host: "a.example.test",
+        path,
+    }
+}
+
+/// Every counter reads the same value.
+struct Fixed(u64);
+
+impl Counters for Fixed {
+    fn read(&self, _: &str, _: &Key, _: Counter) -> u64 {
+        self.0
+    }
+}
+
+fn decide_with(p: &Policy, ask: &Ask, counters: &dyn Counters) -> Decision {
+    let host = Host::parse(ask.host).unwrap();
+    let path = NormalizedPath::parse(ask.path).unwrap();
     let headers = HeaderMap::new();
     let facts = RequestFacts {
-        method: &method,
+        method: &ask.method,
         host: &host,
         path: &path,
         query: None,
         headers: &headers,
         peer_ip: "192.0.2.1".parse().unwrap(),
     };
-    let d = p.evaluate("https", &facts, &NoCounters);
-    assert!(d.payment.is_none(), "a refused request is not charged");
-    d.outcome
+    let d = p.evaluate("https", &facts, counters);
+    // `explain` is the same walk: it must report the same mark.
+    let (e, trace) = p.explain("https", &facts, counters);
+    assert_eq!(e.outcome, d.outcome);
+    assert_eq!(e.auth, d.auth, "explain and evaluate disagree on the mark");
+    assert_eq!(
+        trace.last().map(String::as_str),
+        Some(format!("decision: {}", d.outcome).as_str())
+    );
+    // The invariant the gate's order rests on: a refusal carries no mark.
+    if matches!(d.outcome, Outcome::Deny { .. } | Outcome::Tarpit { .. }) {
+        assert_eq!(d.auth, None, "a refusal carries a mark: {:?}", d.outcome);
+    }
+    d
 }
 
-const CLOSED: Outcome = Outcome::Deny {
-    status: StatusCode::SERVICE_UNAVAILABLE,
-};
+fn decide(p: &Policy, path: &str) -> Decision {
+    decide_with(p, &get(path), &NoCounters)
+}
 
-/// [S] Until the gate exists (Task 4 deletes this test), a request a `forward_auth` rule
-/// applies to is refused with 503 whatever would have answered it: the site's upstream, a
-/// `proxy`, a `respond`, a `redirect`, a handler or a payment.
+/// What `{ upstream = "auth", uri = <uri> }` compiles to.
+fn plain(uri: &'static str) -> ForwardAuth {
+    ForwardAuth {
+        upstream: "auth".into(),
+        uri: Uri::from_static(uri),
+        copy_request: Vec::new(),
+        copy_response: Vec::new(),
+        on_deny: AuthDeny::Respond,
+        timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
+    }
+}
+
+/// The mark `GATE` leaves.
+fn gated() -> Option<AuthPlan> {
+    Some(AuthPlan::Gate(Arc::new(plain("/verify"))))
+}
+
+fn to_app() -> Outcome {
+    Outcome::Proxy {
+        site: "a".into(),
+        upstream: "app".into(),
+    }
+}
+
+fn respond(status: u16, body: &str) -> Outcome {
+    Outcome::Respond {
+        status: StatusCode::from_u16(status).unwrap(),
+        content_type: None,
+        body: body.into(),
+    }
+}
+
+/// `forward_auth` with another `uri`: a different action.
+const OTHER: &str = r#"{ forward_auth = { upstream = "auth", uri = "/other" } }"#;
+
+/// `rules` as listener rules, `site_rules` as the rules of site `a`.
+fn both(rules: &[&str], site_rules: &[&str]) -> String {
+    let l: String = rules
+        .iter()
+        .map(|r| format!("[[listeners.rules]]\n{r}\n"))
+        .collect();
+    let s: String = site_rules
+        .iter()
+        .map(|r| format!("[[sites.a.rules]]\n{r}\n"))
+        .collect();
+    format!("{}\n{s}", listener(&l))
+}
+
+/// A config with no `forward_auth` leaves no mark, whatever answers.
 #[test]
-fn placeholder_denies_until_the_gate_exists() {
-    let open = |method: Method, path: &str| -> Outcome {
-        let p = compile(&listener("")).unwrap();
-        outcome(&p, method, path)
-    };
-    // Without the action the same request reaches the app: the 503s below are the gate's.
-    assert_eq!(
-        open(Method::GET, "/"),
-        Outcome::Proxy {
-            site: "a".into(),
-            upstream: "app".into()
-        }
-    );
-
-    // Listener rule, then the default site's upstream.
-    let p = compile(&listener(&format!("[[listeners.rules]]\nthen = [{GATE}]"))).unwrap();
-    for method in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
-        assert_eq!(outcome(&p, method, "/"), CLOSED);
-    }
-    assert_eq!(outcome(&p, Method::GET, "/deep/path"), CLOSED);
-
-    // The action in one rule with each thing that could answer, and with a payment mark
-    // before it and after it.
-    for after in [
-        format!(r#"{GATE}, {{ site = "a" }}"#),
-        format!(r#"{GATE}, {{ respond = {{ status = 200, body = "protected" }} }}"#),
-        format!(r#"{GATE}, {{ redirect = {{ status = 302, location = "/in" }} }}"#),
-        format!(r#"{GATE}, {{ handler = "h" }}"#),
-        format!(r#"{GATE}, {{ x402 = {{}} }}, {{ respond = {{ status = 200, body = "paid" }} }}"#),
-        format!(r#"{{ x402 = {{}} }}, {GATE}, {{ respond = {{ status = 200, body = "paid" }} }}"#),
+fn no_action_no_mark() {
+    let p = compile(&both(
+        &[
+            "match = { path = \"/r\" }\nthen = [{ respond = { status = 200, body = \"r\" } }]",
+            "match = { path = \"/d\" }\nthen = [{ deny = 403 }]",
+        ],
+        &[],
+    ))
+    .unwrap();
+    for (path, outcome) in [
+        ("/", to_app()),
+        ("/r", respond(200, "r")),
+        (
+            "/d",
+            Outcome::Deny {
+                status: StatusCode::FORBIDDEN,
+            },
+        ),
     ] {
-        let src = format!(
-            "{}\n[x402]\npay_to = \"0x{}\"\nfacilitator = \"https://facilitator.invalid\"\n",
-            listener(&format!("[[listeners.rules]]\nthen = [{after}]")),
-            "1".repeat(40)
-        );
-        let p = Policy::compile_with_handlers(&loaded(&src), &BTreeSet::from(["h".to_string()]))
-            .unwrap_or_else(|e| panic!("{after}: {e:?}"));
-        assert_eq!(outcome(&p, Method::GET, "/"), CLOSED, "{after}");
+        let d = decide(&p, path);
+        assert_eq!(d.outcome, outcome);
+        assert_eq!(d.auth, None, "{path}");
+    }
+}
+
+#[test]
+fn marks_the_decision_and_keeps_the_outcome() {
+    // The plain action: the outcome is what it was without it, and the mark is there.
+    let p = compile(&both(&[], &[&format!("then = [{GATE}]")])).unwrap();
+    for method in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
+        let ask = Ask {
+            method,
+            host: "a.example.test",
+            path: "/account",
+        };
+        let d = decide_with(&p, &ask, &NoCounters);
+        assert_eq!(d.outcome, to_app());
+        assert_eq!(d.auth, gated());
+        assert_eq!(d.payment, None);
+        assert_eq!(d.limited, None);
+        assert!(!d.ambiguous_path);
     }
 
-    // The action in one rule, the answer in a later rule.
-    let p = compile(&listener(&format!(
-        "[[listeners.rules]]\nthen = [{GATE}]\n[[listeners.rules]]\nthen = [{{ respond = {{ status = 200, body = \"protected\" }} }}]"
-    )))
+    // Every key: the mark carries the compiled values, not defaults.
+    let p = compile(&both(
+        &[],
+        &[
+            r#"then = [{ forward_auth = { upstream = "auth", uri = "/check?realm=a", copy_request = ["Cookie", "Authorization"], copy_response = ["X-User"], on_deny = { redirect = "/login" }, timeout = "750ms" } }, { proxy = "app" }]"#,
+        ],
+    ))
     .unwrap();
-    assert_eq!(outcome(&p, Method::GET, "/"), CLOSED);
-
-    // Site rule, followed by `proxy`, and alone before the site's upstream.
-    for then in [format!("{GATE}, {{ proxy = \"app\" }}"), GATE.to_string()] {
-        let p = compile(&format!(
-            "{}\n[[sites.a.rules]]\nthen = [{then}]\n",
-            listener("")
-        ))
-        .unwrap();
-        assert_eq!(outcome(&p, Method::GET, "/"), CLOSED, "{then}");
-    }
-
-    // A matcher on the rule: only matching requests are gated, and those are closed.
-    let p = compile(&listener(&format!(
-        "[[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/private\" }} }}\nthen = [{GATE}]"
-    )))
-    .unwrap();
-    assert_eq!(outcome(&p, Method::GET, "/private/x"), CLOSED);
+    let d = decide(&p, "/account");
+    assert_eq!(d.outcome, to_app());
     assert_eq!(
-        outcome(&p, Method::GET, "/public"),
+        d.auth,
+        Some(AuthPlan::Gate(Arc::new(ForwardAuth {
+            upstream: "auth".into(),
+            uri: Uri::from_static("/check?realm=a"),
+            copy_request: vec![COOKIE, AUTHORIZATION],
+            copy_response: vec![HeaderName::from_static("x-user")],
+            on_deny: AuthDeny::Redirect(HeaderValue::from_static("/login")),
+            timeout: Duration::from_millis(750),
+        })))
+    );
+
+    // A matcher on the rule: only the requests it matches are marked.
+    let p = compile(&both(
+        &[],
+        &[&format!(
+            "match = {{ path = {{ prefix = \"/private\" }} }}\nthen = [{GATE}]"
+        )],
+    ))
+    .unwrap();
+    assert_eq!(decide(&p, "/private/x").auth, gated());
+    assert_eq!(decide(&p, "/public").auth, None);
+    assert_eq!(decide(&p, "/public").outcome, to_app());
+}
+
+#[test]
+fn listener_rule_marks_every_site() {
+    let src = format!(
+        "{}\n[sites.b]\nupstream = \"app\"\n[sites.bare]\n",
+        both(
+            &[
+                &format!("then = [{GATE}]"),
+                "match = { host = \"b.example.test\" }\nthen = [{ site = \"b\" }]",
+                "match = { host = \"bare.example.test\" }\nthen = [{ site = \"bare\" }]",
+            ],
+            &[],
+        )
+    );
+    let p = compile(&src).unwrap();
+    let at = |host: &str| {
+        decide_with(
+            &p,
+            &Ask {
+                method: Method::GET,
+                host,
+                path: "/",
+            },
+            &NoCounters,
+        )
+    };
+    // The default site.
+    let d = at("a.example.test");
+    assert_eq!((d.outcome, d.auth), (to_app(), gated()));
+    // A site a later rule chose.
+    let d = at("b.example.test");
+    assert_eq!(
+        d.outcome,
         Outcome::Proxy {
-            site: "a".into(),
+            site: "b".into(),
             upstream: "app".into()
         }
     );
-    // A `;` variant the rule also matches is closed like the path itself.
-    assert_eq!(outcome(&p, Method::GET, "/private;x/y"), CLOSED);
+    assert_eq!(d.auth, gated());
+    // A site with no upstream answers anvil's own 404: still marked (R9).
+    let d = at("bare.example.test");
+    assert_eq!((d.outcome, d.auth), (respond(404, ""), gated()));
 
-    // A `;` variant the rule matches in one view only is refused before the action runs
-    // (400), never served.
-    let p = compile(&listener(&format!(
-        "[[listeners.rules]]\nmatch = {{ path = \"/private\" }}\nthen = [{GATE}]"
-    )))
+    // No default site and no rule that picks one: anvil's 404, still marked.
+    let p = compile(
+        &listener(&format!("[[listeners.rules]]\nthen = [{GATE}]"))
+            .replace("default_site = \"a\"\n", ""),
+    )
     .unwrap();
-    assert_eq!(outcome(&p, Method::GET, "/private"), CLOSED);
-    assert_eq!(
-        outcome(&p, Method::GET, "/private;x"),
-        Outcome::Deny {
-            status: StatusCode::BAD_REQUEST
+    let d = decide(&p, "/");
+    assert_eq!((d.outcome, d.auth), (respond(404, ""), gated()));
+}
+
+/// [S] A refused request needs no permission and must not cost a subrequest: a `deny` or
+/// a `tarpit` that ends the walk drops the mark, as it drops a payment.
+#[test]
+fn deny_and_tarpit_drop_the_mark() {
+    let deny = Outcome::Deny {
+        status: StatusCode::FORBIDDEN,
+    };
+    let gate = format!("then = [{GATE}]");
+    for (what, src, want) in [
+        (
+            "a later listener rule denies",
+            both(&[&gate, "then = [{ deny = 403 }]"], &[]),
+            Some(deny.clone()),
+        ),
+        (
+            "the same rule denies",
+            both(&[&format!("then = [{GATE}, {{ deny = 403 }}]")], &[]),
+            Some(deny.clone()),
+        ),
+        (
+            "a site rule denies",
+            both(&[&gate], &["then = [{ deny = 403 }]"]),
+            Some(deny.clone()),
+        ),
+        (
+            "a later site rule denies a site gate",
+            both(&[], &[&gate, "then = [{ deny = 403 }]"]),
+            Some(deny.clone()),
+        ),
+        (
+            "a later listener rule tarpits",
+            both(&[&gate, "then = [{ tarpit = {} }]"], &[]),
+            None,
+        ),
+        (
+            "the same rule tarpits",
+            both(&[&format!("then = [{GATE}, {{ tarpit = {{}} }}]")], &[]),
+            None,
+        ),
+        (
+            "a site rule tarpits",
+            both(&[&gate], &["then = [{ tarpit = {} }]"]),
+            None,
+        ),
+        (
+            "a conflict, then a deny",
+            both(
+                &[
+                    &gate,
+                    &format!("then = [{OTHER}]"),
+                    "then = [{ deny = 403 }]",
+                ],
+                &[],
+            ),
+            Some(deny.clone()),
+        ),
+    ] {
+        let p = compile(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let d = decide(&p, "/account");
+        match want {
+            Some(o) => assert_eq!(d.outcome, o, "{what}"),
+            None => assert!(matches!(d.outcome, Outcome::Tarpit { .. }), "{what}"),
         }
+        assert_eq!(d.auth, None, "{what}");
+        assert_eq!(d.payment, None, "{what}");
+    }
+}
+
+/// R9: whatever would answer a marked request, other than a refusal, waits for the auth
+/// service: a `respond` body, a `redirect`, a handler, a `proxy`, with or without a
+/// payment mark, in the same rule or a later one, in the listener or the site.
+#[test]
+fn respond_redirect_and_handler_keep_the_mark() {
+    let x402 = format!(
+        "[x402]\npay_to = \"0x{}\"\nfacilitator = \"https://facilitator.invalid\"\n",
+        "1".repeat(40)
+    );
+    let page = respond(200, "protected");
+    let moved = Outcome::Redirect {
+        status: StatusCode::FOUND,
+        location: "/in".into(),
+    };
+    let handler = Outcome::Handler { name: "h".into() };
+    const RESPOND: &str = r#"{ respond = { status = 200, body = "protected" } }"#;
+    const REDIRECT: &str = r#"{ redirect = { status = 302, location = "/in" } }"#;
+    const HANDLER: &str = r#"{ handler = "h" }"#;
+    let gate = format!("then = [{GATE}]");
+    let then = |a: &str| format!("then = [{a}]");
+    let with_gate = |a: &str| format!("then = [{GATE}, {a}]");
+    let cases: Vec<(&str, String, Outcome, bool)> = vec![
+        (
+            "respond, same rule",
+            both(&[&with_gate(RESPOND)], &[]),
+            page.clone(),
+            false,
+        ),
+        (
+            "respond, later rule",
+            both(&[&gate, &then(RESPOND)], &[]),
+            page.clone(),
+            false,
+        ),
+        (
+            "respond, site rule after a listener gate",
+            both(&[&gate], &[&then(RESPOND)]),
+            page.clone(),
+            false,
+        ),
+        (
+            "respond, site gate",
+            both(&[], &[&gate, &then(RESPOND)]),
+            page.clone(),
+            false,
+        ),
+        (
+            "redirect, same rule",
+            both(&[&with_gate(REDIRECT)], &[]),
+            moved.clone(),
+            false,
+        ),
+        (
+            "redirect, later rule",
+            both(&[&gate, &then(REDIRECT)], &[]),
+            moved.clone(),
+            false,
+        ),
+        (
+            "redirect, site rule",
+            both(&[&gate], &[&then(REDIRECT)]),
+            moved.clone(),
+            false,
+        ),
+        (
+            "handler, same rule",
+            both(&[&with_gate(HANDLER)], &[]),
+            handler.clone(),
+            false,
+        ),
+        (
+            "handler, later rule",
+            both(&[&gate, &then(HANDLER)], &[]),
+            handler.clone(),
+            false,
+        ),
+        (
+            "handler, site rule",
+            both(&[&gate], &[&then(HANDLER)]),
+            handler.clone(),
+            false,
+        ),
+        (
+            "site, same rule",
+            both(&[&with_gate(r#"{ site = "a" }"#)], &[]),
+            to_app(),
+            false,
+        ),
+        (
+            "proxy, same site rule",
+            both(&[], &[&with_gate(r#"{ proxy = "app" }"#)]),
+            to_app(),
+            false,
+        ),
+        (
+            "x402 after the gate",
+            both(
+                &[&format!("then = [{GATE}, {{ x402 = {{}} }}, {RESPOND}]")],
+                &[],
+            ),
+            page.clone(),
+            true,
+        ),
+        (
+            "x402 before the gate",
+            both(
+                &[&format!("then = [{{ x402 = {{}} }}, {GATE}, {RESPOND}]")],
+                &[],
+            ),
+            page.clone(),
+            true,
+        ),
+        (
+            "x402 in a later rule",
+            both(&[&gate, "then = [{ x402 = {} }]"], &[]),
+            to_app(),
+            true,
+        ),
+        (
+            "x402 in the listener, the gate in the site",
+            both(&["then = [{ x402 = {} }]"], &[&gate]),
+            to_app(),
+            true,
+        ),
+    ];
+    assert_eq!(cases.len(), 16);
+    for (what, src, outcome, paid) in cases {
+        let src = format!("{src}\n{x402}");
+        let p = Policy::compile_with_handlers(&loaded(&src), &BTreeSet::from(["h".to_string()]))
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let d = decide(&p, "/account");
+        assert_eq!(d.outcome, outcome, "{what}");
+        assert_eq!(d.auth, gated(), "{what}");
+        assert_eq!(d.payment.is_some(), paid, "{what}");
+    }
+}
+
+#[test]
+fn same_action_twice_is_one_gate() {
+    let gate = format!("then = [{GATE}]");
+    // The same keys in another order, with the defaults written out: the same action.
+    let spelled = r#"then = [{ forward_auth = { timeout = "2s", on_deny = "respond", uri = "/verify", upstream = "auth", copy_response = [], copy_request = [] } }]"#;
+    for (what, src) in [
+        ("listener and site", both(&[&gate], &[&gate])),
+        ("two listener rules", both(&[&gate, &gate], &[])),
+        ("two site rules", both(&[], &[&gate, &gate])),
+        (
+            "twice in one rule",
+            both(&[&format!("then = [{GATE}, {GATE}]")], &[]),
+        ),
+        ("equal by value", both(&[&gate], &[spelled])),
+        ("three times", both(&[&gate, spelled], &[&gate])),
+    ] {
+        let p = compile(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let d = decide(&p, "/account");
+        assert_eq!(d.outcome, to_app(), "{what}");
+        assert_eq!(d.auth, gated(), "{what}");
+    }
+}
+
+/// [S] Two different `forward_auth` actions on one request are a conflict (R11): the
+/// later one never replaces the earlier, in either order, and a third cannot undo it.
+#[test]
+fn two_different_actions_conflict() {
+    let gate = format!("then = [{GATE}]");
+    let other = format!("then = [{OTHER}]");
+    let differs = |rest: &str| {
+        format!(r#"then = [{{ forward_auth = {{ upstream = "auth", uri = "/verify", {rest} }} }}]"#)
+    };
+    let cases: Vec<(&str, String)> = vec![
+        ("listener then site", both(&[&gate], &[&other])),
+        (
+            "site then listener order swapped",
+            both(&[&other], &[&gate]),
+        ),
+        ("two listener rules", both(&[&gate, &other], &[])),
+        ("two site rules", both(&[], &[&gate, &other])),
+        (
+            "one rule",
+            both(&[&format!("then = [{GATE}, {OTHER}]")], &[]),
+        ),
+        // A conflict stays a conflict: neither action met again clears it.
+        ("A, B, A", both(&[&gate, &other, &gate], &[])),
+        ("A, B, B", both(&[&gate, &other], &[&other])),
+        ("A, B, B, A", both(&[&gate, &other], &[&other, &gate])),
+        // Each key alone makes a different action.
+        (
+            "another upstream",
+            format!(
+                "{}\n[upstreams.auth2]\nservers = [\"127.0.0.1:3\"]\n",
+                both(
+                    &[&gate],
+                    &[r#"then = [{ forward_auth = { upstream = "auth2", uri = "/verify" } }]"#]
+                )
+            ),
+        ),
+        (
+            "another copy_request",
+            both(&[&gate], &[&differs(r#"copy_request = ["Cookie"]"#)]),
+        ),
+        (
+            "another copy_response",
+            both(&[&gate], &[&differs(r#"copy_response = ["X-User"]"#)]),
+        ),
+        (
+            "another on_deny",
+            both(
+                &[&gate],
+                &[&differs(r#"on_deny = { redirect = "/login" }"#)],
+            ),
+        ),
+        (
+            "another timeout",
+            both(&[&gate], &[&differs(r#"timeout = "3s""#)]),
+        ),
+        (
+            "another order of copy_request",
+            both(
+                &[&differs(r#"copy_request = ["Cookie", "Authorization"]"#)],
+                &[&differs(r#"copy_request = ["Authorization", "Cookie"]"#)],
+            ),
+        ),
+    ];
+    assert_eq!(cases.len(), 14);
+    for (what, src) in cases {
+        let p = compile(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let d = decide(&p, "/account");
+        // The outcome is untouched: the gate refuses, not the walk.
+        assert_eq!(d.outcome, to_app(), "{what}");
+        assert_eq!(d.auth, Some(AuthPlan::Conflict), "{what}");
+    }
+
+    // A conflict is kept through an answer in the same rule too.
+    let p = compile(&both(
+        &[&format!(
+            "then = [{GATE}, {OTHER}, {{ respond = {{ status = 200, body = \"protected\" }} }}]"
+        )],
+        &[],
+    ))
+    .unwrap();
+    let d = decide(&p, "/account");
+    assert_eq!(
+        (d.outcome, d.auth),
+        (respond(200, "protected"), Some(AuthPlan::Conflict))
+    );
+}
+
+/// `loaded` with map `m` (declared by `src`) holding `entries`.
+fn with_map(src: &str, entries: &[(&str, &str)]) -> Policy {
+    let mut l = loaded(&format!("{src}\n[maps.m]\nfile = \"m\"\n"));
+    l.data.maps.insert(
+        "m".to_string(),
+        RawFile {
+            path: PathBuf::from("m.txt"),
+            entries: entries
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| RawEntry {
+                    line: i + 1,
+                    key: (*k).to_string(),
+                    value: Some((*v).to_string()),
+                })
+                .collect(),
+        },
+    );
+    Policy::compile(&l).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// A rule whose `site = { from_map }` finds nothing did not apply: its mark goes with its
+/// other effects, back to exactly what the walk held before the rule.
+#[test]
+fn a_skipped_rule_rolls_the_mark_back() {
+    let from_map = |gate: &str| format!("then = [{gate}, {{ site = {{ from_map = \"m\" }} }}]");
+    let entries = [("known.example.test", "a")];
+    let at = |p: &Policy, host: &str| {
+        decide_with(
+            p,
+            &Ask {
+                method: Method::GET,
+                host,
+                path: "/",
+            },
+            &NoCounters,
+        )
+    };
+
+    // Nothing before the rule: a miss leaves no mark, a hit leaves the mark.
+    let p = with_map(&both(&[&from_map(GATE)], &[]), &entries);
+    let d = at(&p, "other.example.test");
+    assert_eq!((d.outcome, d.auth), (to_app(), None));
+    let d = at(&p, "known.example.test");
+    assert_eq!((d.outcome, d.auth), (to_app(), gated()));
+
+    // An earlier rule's mark survives a skipped rule with the same action.
+    let p = with_map(
+        &both(&[&format!("then = [{GATE}]"), &from_map(GATE)], &[]),
+        &entries,
+    );
+    assert_eq!(at(&p, "other.example.test").auth, gated());
+
+    // A skipped rule with a different action leaves the earlier gate, not a conflict
+    // and not nothing; when the rule applies, it is a conflict.
+    let p = with_map(
+        &both(&[&format!("then = [{GATE}]"), &from_map(OTHER)], &[]),
+        &entries,
+    );
+    assert_eq!(at(&p, "other.example.test").auth, gated());
+    assert_eq!(at(&p, "known.example.test").auth, Some(AuthPlan::Conflict));
+
+    // A conflict that stood before a skipped rule still stands after it.
+    let p = with_map(
+        &both(
+            &[
+                &format!("then = [{GATE}]"),
+                &format!("then = [{OTHER}]"),
+                &from_map(GATE),
+            ],
+            &[],
+        ),
+        &entries,
+    );
+    assert_eq!(at(&p, "other.example.test").auth, Some(AuthPlan::Conflict));
+
+    // A rule after the skipped one still marks.
+    let p = with_map(
+        &both(&[&from_map(OTHER), &format!("then = [{GATE}]")], &[]),
+        &entries,
+    );
+    assert_eq!(at(&p, "other.example.test").auth, gated());
+}
+
+/// A `;` variant of a path cannot slip past a gate rule: when the rule matches both views
+/// it is marked, and when the views disagree it is refused (400) with no mark.
+#[test]
+fn an_ambiguous_path_has_no_mark() {
+    let bad = Outcome::Deny {
+        status: StatusCode::BAD_REQUEST,
+    };
+    let p = compile(&both(
+        &[&format!("match = {{ path = \"/admin\" }}\nthen = [{GATE}]")],
+        &[],
+    ))
+    .unwrap();
+    let d = decide(&p, "/admin");
+    assert_eq!(
+        (d.outcome, d.auth, d.ambiguous_path),
+        (to_app(), gated(), false)
+    );
+    let d = decide(&p, "/admin;x");
+    assert_eq!(
+        (d.outcome, d.auth, d.ambiguous_path),
+        (bad.clone(), None, true)
+    );
+
+    // The same in a site rule.
+    let p = compile(&both(
+        &[],
+        &[&format!("match = {{ path = \"/admin\" }}\nthen = [{GATE}]")],
+    ))
+    .unwrap();
+    let d = decide(&p, "/admin;x");
+    assert_eq!(
+        (d.outcome, d.auth, d.ambiguous_path),
+        (bad.clone(), None, true)
+    );
+
+    // Both views match a prefix rule: marked like the plain path.
+    let p = compile(&both(
+        &[&format!(
+            "match = {{ path = {{ prefix = \"/admin\" }} }}\nthen = [{GATE}]"
+        )],
+        &[],
+    ))
+    .unwrap();
+    for path in ["/admin/x", "/admin;x/y", "/admin/x;y", "/admin;x"] {
+        let d = decide(&p, path);
+        assert_eq!(
+            (d.outcome, d.auth, d.ambiguous_path),
+            (to_app(), gated(), false),
+            "{path}"
+        );
+    }
+
+    // A mark set before a later rule's views disagree is dropped with the refusal.
+    let p = compile(&both(
+        &[
+            &format!("then = [{GATE}]"),
+            "match = { path = \"/admin\" }\nthen = [{ respond = { status = 200, body = \"in\" } }]",
+        ],
+        &[],
+    ))
+    .unwrap();
+    let d = decide(&p, "/admin;x");
+    assert_eq!((d.outcome, d.auth, d.ambiguous_path), (bad, None, true));
+    let d = decide(&p, "/admin");
+    assert_eq!((d.outcome, d.auth), (respond(200, "in"), gated()));
+}
+
+/// R20: a rule that ends the walk before the gate rule is reached answers ungated. That
+/// is how a public path is written, and the mark says so.
+#[test]
+fn a_rule_before_the_gate_that_ends_the_walk_leaves_no_mark() {
+    let p = compile(&both(
+        &[
+            "match = { path = { prefix = \"/public\" } }\nthen = [{ respond = { status = 200, body = \"open\" } }]",
+            &format!("then = [{GATE}]"),
+        ],
+        &[],
+    ))
+    .unwrap();
+    let d = decide(&p, "/public/x");
+    assert_eq!((d.outcome, d.auth), (respond(200, "open"), None));
+    let d = decide(&p, "/private");
+    assert_eq!((d.outcome, d.auth), (to_app(), gated()));
+
+    // A listener rule that picks the site ends the listener walk: a gate after it in the
+    // listener is not reached, a gate in the site is.
+    let p = compile(&both(
+        &[
+            "match = { path = { prefix = \"/public\" } }\nthen = [{ site = \"a\" }]",
+            &format!("then = [{GATE}]"),
+        ],
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(decide(&p, "/public/x").auth, None);
+    assert_eq!(decide(&p, "/private").auth, gated());
+    let p = compile(&both(
+        &["match = { path = { prefix = \"/public\" } }\nthen = [{ site = \"a\" }]"],
+        &[&format!("then = [{GATE}]")],
+    ))
+    .unwrap();
+    assert_eq!(decide(&p, "/public/x").auth, gated());
+}
+
+/// The action adds no trace line and does not change the `decision:` line.
+#[test]
+fn explain_trace_is_unchanged_in_shape() {
+    let p = compile(&both(
+        &[
+            "match = { path = \"/nope\" }\nthen = [{ deny = 403 }]",
+            &format!("then = [{GATE}]"),
+        ],
+        &[&format!("then = [{GATE}]")],
+    ))
+    .unwrap();
+    let host = Host::parse("a.example.test").unwrap();
+    let path = NormalizedPath::parse("/account").unwrap();
+    let headers = HeaderMap::new();
+    let facts = RequestFacts {
+        method: &Method::GET,
+        host: &host,
+        path: &path,
+        query: None,
+        headers: &headers,
+        peer_ip: "192.0.2.1".parse().unwrap(),
+    };
+    let (d, trace) = p.explain("https", &facts, &NoCounters);
+    assert_eq!(d.auth, gated());
+    assert_eq!(
+        trace,
+        [
+            "listener https rule 1: no match",
+            "listener https rule 2: matched",
+            "site a rule 1: matched",
+            "decision: proxy site=a upstream=app",
+        ]
+    );
+}
+
+/// A gate rule reached through a `rate` matcher is not a rate limit: the decision names
+/// no limit, so the access log line of the gate's answer has no `limited`.
+/// A `deny` behind the same matcher still is one.
+#[test]
+fn a_rate_matched_gate_is_not_a_limit() {
+    const TABLE: &str = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\nsize = 1000\nexpire = \"2m\"\n";
+    const RATE: &str =
+        r#"match = { rate = { table = "per_ip", counter = "http_req_rate", above = 3 } }"#;
+    let src = |then: &str| {
+        format!(
+            "{}\n{TABLE}",
+            both(
+                &[
+                    "then = [{ track = \"per_ip\" }]",
+                    &format!("{RATE}\nthen = [{then}]")
+                ],
+                &[]
+            )
+        )
+    };
+    let p = compile(&src(GATE)).unwrap();
+    // The stored 3 plus this request's own pending track is over 3.
+    let d = decide_with(&p, &get("/account"), &Fixed(3));
+    assert_eq!((d.outcome, d.auth), (to_app(), gated()));
+    assert_eq!(d.limited, None);
+    // At the limit the rule does not match: no mark.
+    let d = decide_with(&p, &get("/account"), &Fixed(2));
+    assert_eq!((d.outcome, d.auth), (to_app(), None));
+
+    let p = compile(&src(&format!("{GATE}, {{ deny = 429 }}"))).unwrap();
+    let d = decide_with(&p, &get("/account"), &Fixed(3));
+    assert_eq!(d.auth, None);
+    let l = d.limited.expect("a deny behind a rate matcher is a limit");
+    assert_eq!(
+        (l.table.as_str(), l.counter_label.as_str()),
+        ("per_ip", "http_req_rate")
     );
 }

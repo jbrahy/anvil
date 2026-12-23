@@ -1,6 +1,7 @@
 //! Two-level (listener, then site) evaluation.
 
 use crate::compile::{CompiledList, Data};
+use crate::forward_auth::{AuthPlan, ForwardAuth};
 use crate::matcher::{EvalState, Matcher, RequestFacts, in_nets};
 use crate::stick::{
     Counters, LiveRate, RateCounter, RateEnv, StickSpec, Track, TrackKind, retry_after,
@@ -12,6 +13,7 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum HeaderOp {
@@ -151,10 +153,7 @@ pub(crate) enum CompiledAction {
     },
     X402(Payment),
     Handler(String),
-    ForwardAuth(
-        #[expect(dead_code, reason = "read when the policy marks the decision: Task 4")]
-        std::sync::Arc<crate::forward_auth::ForwardAuth>,
-    ),
+    ForwardAuth(std::sync::Arc<crate::forward_auth::ForwardAuth>),
 }
 
 #[derive(Debug)]
@@ -210,6 +209,9 @@ struct Walk<'t> {
     state: EvalState,
     ops: Vec<HeaderOp>,
     payment: Option<Payment>,
+    /// What the `forward_auth` actions of the rules that applied ask for. Only `mark_auth`
+    /// writes it, and it never goes from set to unset except with a skipped rule.
+    auth: Option<AuthPlan>,
     counters: &'t dyn Counters,
     tracks: Vec<Track>,
     /// Tables this request tracked, with the key `track` fixed.
@@ -377,6 +379,7 @@ impl Policy {
             },
             ops: Vec::new(),
             payment: None,
+            auth: None,
             counters,
             tracks: Vec::new(),
             tracked: BTreeMap::new(),
@@ -468,10 +471,17 @@ impl Policy {
                 }),
             _ => None,
         };
+        // A refusal needs no permission and costs no subrequest. Every other outcome of a
+        // request a `forward_auth` rule applied to carries the mark: the gate, not this
+        // walk, is what refuses it.
+        let auth = match outcome {
+            Outcome::Deny { .. } | Outcome::Tarpit { .. } => None,
+            _ => w.auth,
+        };
         Decision {
             outcome,
             payment,
-            auth: None,
+            auth,
             client_ip: w.state.client_ip,
             request_ops: w.ops,
             response_ops,
@@ -552,6 +562,7 @@ impl Policy {
                 w.state.vars.clone(),
                 w.ops.len(),
                 w.payment.clone(),
+                w.auth.clone(),
                 w.tracks.len(),
                 w.tracked.clone(),
                 w.limit.clone(),
@@ -576,10 +587,11 @@ impl Policy {
                     w.state.vars = saved.1;
                     w.ops.truncate(saved.2);
                     w.payment = saved.3;
-                    w.tracks.truncate(saved.4);
-                    w.tracked = saved.5;
-                    w.limit = saved.6;
-                    w.real_ip_header = saved.7;
+                    w.auth = saved.4;
+                    w.tracks.truncate(saved.5);
+                    w.tracked = saved.6;
+                    w.limit = saved.7;
+                    w.real_ip_header = saved.8;
                 }
             }
         }
@@ -692,14 +704,10 @@ impl Policy {
                         name: name.clone(),
                     }));
                 }
-                // Fail closed until the gate exists: no auth service has been asked, so
-                // the request is refused here, before any later action or rule can answer
-                // it. Task 4 replaces this with a mark on the decision.
-                CompiledAction::ForwardAuth(_) => {
-                    return RuleResult::Done(Terminal::Outcome(Outcome::Deny {
-                        status: StatusCode::SERVICE_UNAVAILABLE,
-                    }));
-                }
+                // Not terminal: the walk goes on and decides the outcome. The mark is what
+                // keeps the request closed, so it is set here, before any later action or
+                // rule can answer.
+                CompiledAction::ForwardAuth(a) => w.auth = Some(mark_auth(w.auth.take(), a)),
                 // `site` in a site rule and `proxy` in a listener rule are not
                 // allowed; the full validation pass rejects them.
                 CompiledAction::Site(_)
@@ -737,6 +745,20 @@ impl Policy {
             state.client_ip = ip;
         }
         true
+    }
+}
+
+/// The mark after one more `forward_auth` action applied. The first action is the gate.
+/// The same action again (the same compiled action, or one equal to it in every field)
+/// changes nothing. A different one is a conflict, and a conflict stays one: an action
+/// never replaces another, so a later rule cannot swap or loosen an earlier rule's gate.
+fn mark_auth(held: Option<AuthPlan>, action: &Arc<ForwardAuth>) -> AuthPlan {
+    match held {
+        None => AuthPlan::Gate(Arc::clone(action)),
+        Some(AuthPlan::Gate(first)) if Arc::ptr_eq(&first, action) || *first == **action => {
+            AuthPlan::Gate(first)
+        }
+        Some(AuthPlan::Gate(_) | AuthPlan::Conflict) => AuthPlan::Conflict,
     }
 }
 
