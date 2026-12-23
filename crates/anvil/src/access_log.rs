@@ -18,18 +18,58 @@ const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Where the reporter sends the count of lines dropped since its last report.
-type DropSink = Box<dyn Fn(u64) + Send>;
+pub(crate) type DropSink = Box<dyn Fn(u64) + Send>;
+
+/// Where the writer thread puts lines. Called only on that thread.
+pub(crate) trait LineOut: Send {
+    /// Writes one whole line (it ends with `\n`). False when it was not written whole.
+    fn line(&mut self, line: &[u8]) -> bool;
+    /// Called before each line, and each time the queue stayed empty for `STOP_POLL` (50 ms).
+    fn idle(&mut self) {}
+}
+
+/// What bounds one queue and who reports its losses.
+pub(crate) struct QueueSpec {
+    /// Lines the queue holds, the one being written not counted.
+    pub lines: usize,
+    /// Bytes of lines queued or being written; `usize::MAX` for no bound.
+    pub bytes: usize,
+    /// How often dropped lines are reported and where to; `None` starts no reporter.
+    pub reporter: Option<(Duration, DropSink)>,
+}
+
+/// A plain writer as a [`LineOut`]: what `new`, `with_queue` and `with_reporter` take.
+/// A failed write is not counted (stdout behaves as it always did).
+struct WriteOut(Box<dyn Write + Send>);
+
+impl LineOut for WriteOut {
+    fn line(&mut self, line: &[u8]) -> bool {
+        let _ = self.0.write_all(line).and_then(|()| self.0.flush());
+        true
+    }
+}
+
+/// What is queued or being written, under one lock.
+#[derive(Default)]
+struct Queued {
+    lines: usize,
+    bytes: usize,
+}
 
 /// Counters shared by every handle, the writer thread and the reporter thread.
 struct State {
     /// Lines dropped because the queue was full, not yet reported.
     unreported: AtomicU64,
-    /// Lines dropped since the start, for tests.
+    /// Lines dropped since the start, at the line limit or the byte limit.
     dropped_total: AtomicU64,
     /// Dropped lines already reported, for tests.
     reported_total: AtomicU64,
-    /// Lines queued or being written.
-    pending: Mutex<usize>,
+    /// Lines the output did not write whole, since the start.
+    write_failed: AtomicU64,
+    /// The most bytes `pending` may count (`QueueSpec::bytes`).
+    max_bytes: usize,
+    /// Lines queued or being written, and their bytes.
+    pending: Mutex<Queued>,
     idle: Condvar,
     /// Set by `shutdown` (or when the writer exits): the writer drains the queue and exits,
     /// the reporter makes a last report and exits. Only ever set under `wake`.
@@ -43,7 +83,7 @@ struct State {
 }
 
 impl State {
-    /// Called by `record` when it drops a line. Only counts: the request path does no
+    /// Called by `push_line` when it drops a line. Only counts: the request path does no
     /// logging and no I/O, because the warning's sink (stderr, shared with a stalled
     /// journald under systemd) may block.
     fn note_drop(&self) {
@@ -115,19 +155,34 @@ impl AccessLog {
         report_every: Duration,
         sink: Box<dyn Fn(u64) + Send>,
     ) -> AccessLog {
-        let (tx, rx) = sync_channel(lines);
+        AccessLog::with_out(
+            Box::new(WriteOut(out)),
+            QueueSpec {
+                lines,
+                bytes: usize::MAX,
+                reporter: Some((report_every, sink)),
+            },
+        )
+    }
+
+    /// A log that hands its lines to `out` on a thread of its own, bounded by `spec`.
+    pub(crate) fn with_out(out: Box<dyn LineOut>, spec: QueueSpec) -> AccessLog {
+        let (tx, rx) = sync_channel(spec.lines);
         let state = Arc::new(State {
             unreported: AtomicU64::new(0),
             dropped_total: AtomicU64::new(0),
             reported_total: AtomicU64::new(0),
-            pending: Mutex::new(0),
+            write_failed: AtomicU64::new(0),
+            max_bytes: spec.bytes,
+            pending: Mutex::new(Queued::default()),
             idle: Condvar::new(),
             stop: AtomicBool::new(false),
             wake: Mutex::new(()),
             wake_cv: Condvar::new(),
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
-            reporter_finished: Mutex::new(false),
+            // Without a reporter there is none to wait for.
+            reporter_finished: Mutex::new(spec.reporter.is_none()),
             reporter_finished_cv: Condvar::new(),
         });
         let thread_state = state.clone();
@@ -144,18 +199,20 @@ impl AccessLog {
                 thread_state.request_stop();
             })
             .expect("spawn the access log thread");
-        let reporter_state = state.clone();
-        std::thread::Builder::new()
-            .name("anvil-access-log-report".into())
-            .spawn(move || {
-                report_loop(&reporter_state, report_every, &sink);
-                *reporter_state
-                    .reporter_finished
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = true;
-                reporter_state.reporter_finished_cv.notify_all();
-            })
-            .expect("spawn the access log reporter thread");
+        if let Some((report_every, sink)) = spec.reporter {
+            let reporter_state = state.clone();
+            std::thread::Builder::new()
+                .name("anvil-access-log-report".into())
+                .spawn(move || {
+                    report_loop(&reporter_state, report_every, &sink);
+                    *reporter_state
+                        .reporter_finished
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = true;
+                    reporter_state.reporter_finished_cv.notify_all();
+                })
+                .expect("spawn the access log reporter thread");
+        }
         AccessLog { tx, state }
     }
 
@@ -168,7 +225,7 @@ impl AccessLog {
             return;
         };
         line.push(b'\n');
-        self.push(line);
+        self.push_line(line);
     }
 
     /// Queues the line of one state-changing admin command: its name and outcome only,
@@ -192,21 +249,46 @@ impl AccessLog {
         };
         if let Ok(mut line) = serde_json::to_vec(&line) {
             line.push(b'\n');
-            self.push(line);
+            self.push_line(line);
         }
     }
 
-    /// Queues one whole line.
-    fn push(&self, line: Vec<u8>) {
-        *self.state.pending.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    /// Queues bytes that are already one whole line. Never waits: a line that would pass
+    /// the byte limit or the line limit is dropped and counted. A single line longer than
+    /// the byte limit is always dropped. A line counts, in lines and bytes, from here until
+    /// its one `done_one`: after it was written or failed to be, or right here when it
+    /// could not be queued.
+    pub(crate) fn push_line(&self, line: Vec<u8>) {
+        let len = line.len();
+        {
+            let mut q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
+            match q.bytes.checked_add(len) {
+                Some(bytes) if bytes <= self.state.max_bytes => {
+                    q.lines += 1;
+                    q.bytes = bytes;
+                }
+                _ => {
+                    self.state.note_drop();
+                    return;
+                }
+            }
+        }
         match self.tx.try_send(line) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.state.note_drop();
-                done_one(&self.state);
+                done_one(&self.state, len);
             }
-            Err(TrySendError::Disconnected(_)) => done_one(&self.state),
+            Err(TrySendError::Disconnected(_)) => done_one(&self.state, len),
         }
+    }
+
+    /// (dropped, write_failed) since the start. The two `*_for_tests` accessors read it.
+    pub(crate) fn counters(&self) -> (u64, u64) {
+        (
+            self.state.dropped_total.load(Ordering::Relaxed),
+            self.state.write_failed.load(Ordering::Relaxed),
+        )
     }
 
     /// Asks the writer to write everything queued and exit, and the reporter to report any
@@ -252,13 +334,26 @@ impl AccessLog {
         let _ = self
             .state
             .idle
-            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n > 0);
+            .wait_timeout_while(guard, Duration::from_secs(5), |q| q.lines > 0);
     }
 
     /// Lines dropped because the queue was full.
     #[doc(hidden)]
     pub fn dropped_for_tests(&self) -> u64 {
-        self.state.dropped_total.load(Ordering::Relaxed)
+        self.counters().0
+    }
+
+    /// Lines the output did not write whole.
+    #[doc(hidden)]
+    pub fn write_failed_for_tests(&self) -> u64 {
+        self.counters().1
+    }
+
+    /// (lines, bytes) queued or being written.
+    #[cfg(test)]
+    fn queued_for_tests(&self) -> (usize, usize) {
+        let q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
+        (q.lines, q.bytes)
     }
 
     /// Dropped lines that a warning has already covered.
@@ -268,24 +363,32 @@ impl AccessLog {
     }
 }
 
-fn done_one(state: &State) {
-    let mut n = state.pending.lock().unwrap_or_else(|p| p.into_inner());
-    *n = n.saturating_sub(1);
-    if *n == 0 {
+/// One line of `len` bytes is no longer queued or being written. The only place a line
+/// and its bytes are released, once per line `push_line` counted.
+fn done_one(state: &State, len: usize) {
+    let mut q = state.pending.lock().unwrap_or_else(|p| p.into_inner());
+    q.lines = q.lines.saturating_sub(1);
+    q.bytes = q.bytes.saturating_sub(len);
+    if q.lines == 0 {
         state.idle.notify_all();
     }
 }
 
-/// Body of the writer thread: writes each line; exits when every handle is gone, or when
-/// `shutdown` was asked for and the queue is empty.
-fn write_lines(mut out: Box<dyn Write + Send>, rx: &Receiver<Vec<u8>>, state: &State) {
+/// Body of the writer thread: hands each line to `out` and counts the ones it did not
+/// write whole; exits when every handle is gone, or when `shutdown` was asked for and the
+/// queue is empty.
+fn write_lines(mut out: Box<dyn LineOut>, rx: &Receiver<Vec<u8>>, state: &State) {
     loop {
         match rx.recv_timeout(STOP_POLL) {
             Ok(line) => {
-                let _ = out.write_all(&line).and_then(|()| out.flush());
-                done_one(state);
+                out.idle();
+                if !out.line(&line) {
+                    state.write_failed.fetch_add(1, Ordering::Relaxed);
+                }
+                done_one(state, line.len());
             }
             Err(RecvTimeoutError::Timeout) => {
+                out.idle();
                 if state.stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -471,5 +574,370 @@ mod tests {
     fn timestamp_has_milliseconds_and_z() {
         let t = time::OffsetDateTime::from_unix_timestamp_nanos(1_795_000_000_007_000_000).unwrap();
         assert_eq!(rfc3339_millis(t), "2026-11-18T11:06:40.007Z");
+    }
+
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// How long a test waits for something that must happen.
+    const SOON: Duration = Duration::from_secs(5);
+
+    type Lines = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// Keeps every line; `ok` is what `line` answers.
+    struct Keep {
+        lines: Lines,
+        ok: bool,
+    }
+
+    impl LineOut for Keep {
+        fn line(&mut self, line: &[u8]) -> bool {
+            self.lines.lock().unwrap().push(line.to_vec());
+            self.ok
+        }
+    }
+
+    /// Says when it enters `line`, then stays there until the test lets go (drops its
+    /// sender); every later line passes at once.
+    struct Held {
+        lines: Lines,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl LineOut for Held {
+        fn line(&mut self, line: &[u8]) -> bool {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            self.lines.lock().unwrap().push(line.to_vec());
+            true
+        }
+    }
+
+    fn spec(lines: usize, bytes: usize) -> QueueSpec {
+        QueueSpec {
+            lines,
+            bytes,
+            reporter: None,
+        }
+    }
+
+    /// A log over a `Held` output: the lines written, the signal that the writer is inside
+    /// `line`, and the sender to drop to let it go.
+    fn held(lines: usize, bytes: usize) -> (AccessLog, Lines, Receiver<()>, Sender<()>) {
+        let written = Lines::default();
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        let out = Held {
+            lines: written.clone(),
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let log = AccessLog::with_out(Box::new(out), spec(lines, bytes));
+        (log, written, entered, release)
+    }
+
+    fn kept(ok: bool, lines: usize, bytes: usize) -> (AccessLog, Lines) {
+        let written = Lines::default();
+        let out = Keep {
+            lines: written.clone(),
+            ok,
+        };
+        (
+            AccessLog::with_out(Box::new(out), spec(lines, bytes)),
+            written,
+        )
+    }
+
+    /// One whole line of `len` bytes, the newline included.
+    fn line_of(len: usize) -> Vec<u8> {
+        let mut line = vec![b'x'; len - 1];
+        line.push(b'\n');
+        line
+    }
+
+    fn lens(lines: &Lines) -> Vec<usize> {
+        lines.lock().unwrap().iter().map(Vec::len).collect()
+    }
+
+    /// Waits until the queue is empty and says whether it is.
+    fn drained(log: &AccessLog) -> bool {
+        log.flush_for_tests();
+        log.queued_for_tests() == (0, 0)
+    }
+
+    /// Regression: a client value closing the JSON string or carrying a line break, and
+    /// so writing a second line (or a second `status`) into the log.
+    #[test]
+    fn client_values_cannot_forge_a_line() {
+        const EVIL: &str = "a\nb\rc\"d\\e\u{2028}f\",\"status\":200,\"x\":\"";
+        let (log, written) = kept(true, 8, usize::MAX);
+        let mut entry = Entry::new("web", "192.0.2.1".parse().unwrap());
+        entry.method = Some(EVIL);
+        entry.host = Some(EVIL);
+        entry.path = Some(EVIL);
+        entry.upstream = Some(EVIL);
+        entry.handler = Some(EVIL);
+        entry.payer = Some(EVIL.to_string());
+        entry.limited = Some(EVIL.to_string());
+        entry.status = Some(404);
+        log.record(entry, Instant::now());
+        assert!(drained(&log));
+        let lines = written.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        let breaks = line.iter().filter(|b| **b == b'\n').count();
+        assert_eq!(breaks, 1, "{:?}", String::from_utf8_lossy(line));
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert!(!line.contains(&b'\r'));
+        let v: serde_json::Value = serde_json::from_slice(line).expect("one JSON object");
+        let object = v.as_object().expect("an object");
+        for key in [
+            "method", "host", "path", "upstream", "handler", "payer", "limited",
+        ] {
+            assert_eq!(object[key], EVIL, "{key}");
+        }
+        assert_eq!(object["status"], 404);
+        assert!(!object.contains_key("x"));
+    }
+
+    #[test]
+    fn write_failure_is_counted() {
+        let (log, written) = kept(false, 8, usize::MAX);
+        for _ in 0..3 {
+            log.push_line(line_of(10));
+        }
+        assert!(drained(&log));
+        assert_eq!(written.lock().unwrap().len(), 3);
+        assert_eq!(log.write_failed_for_tests(), 3);
+        assert_eq!(log.dropped_for_tests(), 0);
+        // A line that is written is not counted.
+        let (log, _written) = kept(true, 8, usize::MAX);
+        log.push_line(line_of(10));
+        assert!(drained(&log));
+        assert_eq!(log.counters(), (0, 0));
+    }
+
+    /// The stdout path: a `Write` that fails is not counted (Ruling 12).
+    #[test]
+    fn a_plain_writer_that_fails_is_not_counted() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = AccessLog::with_queue(Box::new(Broken), 8);
+        for _ in 0..3 {
+            log.admin("drain", true);
+        }
+        assert!(drained(&log));
+        assert_eq!(log.counters(), (0, 0));
+        assert!(log.shutdown(SOON));
+    }
+
+    #[test]
+    fn queue_full_drops_at_the_line_limit() {
+        let (log, written, entered, release) = held(4, usize::MAX);
+        log.push_line(line_of(10));
+        entered.recv_timeout(SOON).expect("the writer takes line 1");
+        // Exactly 4 queue behind the one being written.
+        for _ in 0..4 {
+            log.push_line(line_of(10));
+        }
+        assert_eq!(log.dropped_for_tests(), 0);
+        assert_eq!(log.queued_for_tests(), (5, 50));
+        // The next is dropped, at once. A push that waited for the output would never
+        // return here; the fastest of three is taken so a busy machine cannot fail it.
+        let mut fastest = Duration::MAX;
+        for n in 1..=3 {
+            let t = Instant::now();
+            log.push_line(line_of(10));
+            fastest = fastest.min(t.elapsed());
+            assert_eq!(log.dropped_for_tests(), n);
+            assert_eq!(log.queued_for_tests(), (5, 50));
+        }
+        assert!(fastest < Duration::from_millis(50), "{fastest:?}");
+        drop(release);
+        assert!(drained(&log));
+        assert_eq!(lens(&written), [10; 5]);
+        assert_eq!(log.counters(), (3, 0));
+        assert!(log.shutdown(SOON));
+    }
+
+    #[test]
+    fn queue_drops_at_the_byte_limit() {
+        let (log, written, entered, release) = held(16, 100);
+        // Taken by the writer and still counted until it is written.
+        log.push_line(line_of(40));
+        entered.recv_timeout(SOON).expect("the writer takes line 1");
+        assert_eq!(log.queued_for_tests(), (1, 40));
+        log.push_line(line_of(40));
+        assert_eq!(log.queued_for_tests(), (2, 80));
+        // 120 is over.
+        log.push_line(line_of(40));
+        assert_eq!(log.dropped_for_tests(), 1);
+        assert_eq!(log.queued_for_tests(), (2, 80));
+        // Exactly 100 is not.
+        log.push_line(line_of(20));
+        assert_eq!(log.dropped_for_tests(), 1);
+        assert_eq!(log.queued_for_tests(), (3, 100));
+        // One more byte is.
+        log.push_line(line_of(1));
+        assert_eq!(log.dropped_for_tests(), 2);
+        drop(release);
+        assert!(drained(&log));
+        log.push_line(line_of(100));
+        assert_eq!(log.dropped_for_tests(), 2);
+        assert!(drained(&log));
+        assert_eq!(lens(&written), [40, 40, 20, 100]);
+    }
+
+    #[test]
+    fn a_line_dropped_at_the_line_limit_releases_its_bytes() {
+        let (log, written, entered, release) = held(1, 1000);
+        log.push_line(line_of(300));
+        entered.recv_timeout(SOON).expect("the writer takes line 1");
+        log.push_line(line_of(300));
+        log.push_line(line_of(300));
+        assert_eq!(log.dropped_for_tests(), 1);
+        assert_eq!(log.queued_for_tests(), (2, 600));
+        drop(release);
+        assert!(drained(&log));
+        assert_eq!(lens(&written), [300, 300]);
+    }
+
+    #[test]
+    fn a_failed_write_releases_its_bytes() {
+        let (log, _written) = kept(false, 8, 1000);
+        for _ in 0..3 {
+            log.push_line(line_of(300));
+        }
+        assert!(drained(&log));
+        assert_eq!(log.counters(), (0, 3));
+        // The whole bound is free again.
+        log.push_line(line_of(1000));
+        assert_eq!(log.dropped_for_tests(), 0);
+    }
+
+    #[test]
+    fn a_line_over_the_byte_limit_is_dropped() {
+        let (log, written) = kept(true, 8, 64);
+        log.push_line(line_of(65));
+        assert_eq!(log.counters(), (1, 0));
+        assert_eq!(log.queued_for_tests(), (0, 0));
+        // One of exactly the bound is taken.
+        log.push_line(line_of(64));
+        assert!(drained(&log));
+        assert_eq!(log.counters(), (1, 0));
+        assert_eq!(lens(&written), [64]);
+    }
+
+    /// A line pushed once the writer is gone is released again: nothing more is counted.
+    #[test]
+    fn a_push_after_the_writer_stopped_releases_its_bytes() {
+        let (log, written) = kept(true, 1024, usize::MAX);
+        assert!(log.shutdown(SOON));
+        // The writer has said it finished; its end of the queue closes as its thread
+        // ends, a moment later. Until then a line still goes into the queue.
+        let until = Instant::now() + SOON;
+        loop {
+            let before = log.queued_for_tests();
+            log.push_line(line_of(60));
+            if log.queued_for_tests() == before {
+                break;
+            }
+            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            std::thread::yield_now();
+        }
+        let before = log.queued_for_tests();
+        for _ in 0..5 {
+            log.push_line(line_of(60));
+            assert_eq!(log.queued_for_tests(), before);
+        }
+        // Not a drop at either limit, and nothing was written.
+        assert_eq!(log.counters(), (0, 0));
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_is_called_before_lines_and_when_idle() {
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Seen {
+            Idle,
+            Line,
+        }
+        struct Tells(Sender<Seen>);
+        impl LineOut for Tells {
+            fn line(&mut self, _: &[u8]) -> bool {
+                let _ = self.0.send(Seen::Line);
+                true
+            }
+            fn idle(&mut self) {
+                let _ = self.0.send(Seen::Idle);
+            }
+        }
+        let (tx, seen) = channel();
+        let log = AccessLog::with_out(Box::new(Tells(tx)), spec(8, usize::MAX));
+        // With nothing queued, `idle` is still called, again and again.
+        for _ in 0..2 {
+            assert_eq!(seen.recv_timeout(SOON), Ok(Seen::Idle));
+        }
+        // And before each line: whatever came between, the call before a line is `idle`.
+        for _ in 0..3 {
+            log.push_line(line_of(10));
+            let mut last = None;
+            loop {
+                let now = seen.recv_timeout(SOON).expect("the line is written");
+                if now == Seen::Line {
+                    break;
+                }
+                last = Some(now);
+            }
+            assert_eq!(last, Some(Seen::Idle));
+        }
+        // Three lines queued at once: each still has its own call.
+        let (tx, seen) = channel();
+        let (gate_tx, gate) = channel::<()>();
+        struct Gated(Tells, Receiver<()>);
+        impl LineOut for Gated {
+            fn line(&mut self, line: &[u8]) -> bool {
+                let _ = self.1.recv();
+                self.0.line(line)
+            }
+            fn idle(&mut self) {
+                self.0.idle();
+            }
+        }
+        let log = AccessLog::with_out(Box::new(Gated(Tells(tx), gate)), spec(8, usize::MAX));
+        for _ in 0..3 {
+            log.push_line(line_of(10));
+        }
+        drop(gate_tx);
+        assert!(drained(&log));
+        assert!(log.shutdown(SOON));
+        let all: Vec<Seen> = seen.try_iter().collect();
+        let lines: Vec<usize> = (0..all.len()).filter(|i| all[*i] == Seen::Line).collect();
+        assert_eq!(lines.len(), 3);
+        for i in lines {
+            assert_eq!(all[i - 1], Seen::Idle, "{all:?}");
+        }
+    }
+
+    /// Without a reporter no thread is started for one and `shutdown` has none to wait for.
+    #[test]
+    fn no_reporter_is_finished_from_the_start() {
+        let (log, written) = kept(true, 8, usize::MAX);
+        assert!(*log.state.reporter_finished.lock().unwrap());
+        log.push_line(line_of(10));
+        assert!(log.shutdown(SOON));
+        assert_eq!(lens(&written), [10]);
+        // With one, it is finished only once it has stopped.
+        let with = AccessLog::with_queue(Box::new(std::io::sink()), 8);
+        assert!(!*with.state.reporter_finished.lock().unwrap());
+        assert!(with.shutdown(SOON));
+        assert!(*with.state.reporter_finished.lock().unwrap());
     }
 }
