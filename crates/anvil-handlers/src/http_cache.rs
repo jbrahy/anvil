@@ -58,7 +58,9 @@ pub(crate) fn http_date(t: SystemTime) -> Option<String> {
 /// 3. `If-None-Match` (weak comparison, `*` matches anything), and
 /// 4. only when it is absent `If-Modified-Since`: not modified when the file's mtime, cut
 ///    to whole seconds, is not after the date. A date that does not parse, or a header
-///    repeated, is ignored.
+///    repeated, is ignored. "Not after" (RFC 9110 section 13.1.3), not "equal": a file
+///    rolled back to an older mtime is a 304 to a client that sends only the date of the
+///    newer copy.
 ///
 /// `Range` and `If-Range` (step 5) are [`parse_range`], which the caller runs only on
 /// [`Conditional::Proceed`].
@@ -253,6 +255,11 @@ pub(crate) const MAX_ACCEPT_ENCODINGS: usize = 16;
 /// more than [`MAX_ACCEPT_ENCODINGS`] members. A header that is not understood in full
 /// selects no coding, so the unencoded file answers: skipping the one bad member could
 /// drop the `q=0` that refused a coding.
+///
+/// `identity` is a member like any other here and is never weighed by
+/// [`pick_encoding`], which chooses among sidecar codings only: `identity;q=0` does not
+/// make the unencoded file unacceptable, and it is what answers when no sidecar does
+/// (there is no 406).
 pub(crate) fn acceptable_encodings(headers: &HeaderMap) -> Vec<(String, f32)> {
     let mut out = Vec::new();
     for value in headers.get_all(ACCEPT_ENCODING) {

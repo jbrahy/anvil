@@ -3047,6 +3047,11 @@ Every file is answered with validators, and conditional and range requests are h
   default, and matches nginx `disable_symlinks on`. Because what is checked is the handle
   that is read, a file swapped for a link while a request is answered cannot be read
   through either. Deploy by copying files into the tree, not by linking them.
+- Hard links are served. A hard link is a regular file like any other name of it, and
+  nothing tells which name came first, so a file inside `root` that is a hard link to one
+  outside it is answered. Making one takes write access inside `root` and the same
+  filesystem, and deploy tools use them (`rsync --link-dest`, `cp -l`); keep write access
+  to `root` to those who may publish there.
 - `root` itself may be a link (a release `current -> releases/7` link, say): it is
   resolved when the config is loaded, and the handler holds that directory open. After
   pointing the link at another release, run `anvil reload`; until then the old release is
@@ -3112,7 +3117,7 @@ Every file is answered with validators, and conditional and range requests are h
   `/a.ba%E2%80%8Ck` could otherwise open `a.bak`. A `fallback` holding one is refused at
   load.
 - A file larger than 1 MiB (1,048,576 bytes) is a 500, never read whole. The limit holds
-  on the bytes read too, so a file that grows while it is read is a 500 as well. Files are
+  on the bytes read too, so a file that grows past it while it is read is a 500 as well. Files are
   not streamed yet: every answer is read whole, so the limit is the same for a `Range`
   request (a range of a larger file is a 500, not a 206) and is not lifted by a small
   [precompressed copy](#precompressed-files).
@@ -3160,6 +3165,10 @@ Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ran
   date is one second wide, a file changed again within the second of its last change is
   still answered 304; `If-None-Match` is the exact check. A date that does not parse, or the header
   sent twice, is ignored.
+  The test is "not later", as HTTP defines it, and not "equal": after a rollback to a
+  copy with an older mtime (a deploy that keeps modification times), a client that sends
+  only the date of the newer copy is answered 304 and keeps what it has. A client that
+  sends `If-None-Match` is not affected, since the tag of the older copy differs.
 - `Range` is honoured on a GET for one range of bytes (`bytes=0-99`, `bytes=100-`, `bytes=-50`):
   a 206 with `Content-Range: bytes <first>-<last>/<length>`. An end past the last byte is
   cut to it. A start at or past the end, a suffix of zero bytes, and any range of an empty
@@ -3265,6 +3274,9 @@ precompressed = ["br", "zst", "gz"]
   uncompressed file answers: a member that is not a name with an optional `;q=` weight
   between 0 and 1 with at most three decimals, or more than 16 members. So does a request
   without the header, and one that refuses every listed coding (there is no 406).
+- `identity` is not weighed. The header only ever selects among the listed codings, so a
+  client that sends `identity;q=0`, or `*;q=0` without naming a coding anvil has, is still
+  sent the uncompressed file when no sidecar fits.
 - A sidecar is used only when it is a regular file (never a link), is not empty, is at
   most 1 MiB, has a modification time that is not earlier than the original's, and is read
   to exactly the length it had when opened, with its length and times unchanged after the
