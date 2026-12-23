@@ -2683,8 +2683,9 @@ table per_ip: up to 100000 entries, about 68800000 bytes (shared by 2 nodes; at 
 ```
 
 The first figure is the steady state. A restart or a binary upgrade of a node adds an origin to the
-entries it counted, until the old one has aged out; size the host for the first figure with room toward
-the second. An unshared table's line and figure are the same with or without `[peers]`.
+entries it counted. The old origin stops counting toward a read once its windows have aged out, but its
+memory stays with the entry until the entry expires or is evicted, or until a 17th origin takes its place.
+Size the host for the first figure with room toward the second. An unshared table's line and figure are the same with or without `[peers]`.
 
 ### Reload
 
@@ -2799,9 +2800,9 @@ extra socket and behaves as before.
 [peers]
 name = "edge-a"                      # this node; must match its own certificate
 bind = "10.0.0.11:7946"
-cert = "/etc/anvil/peers/edge-a.crt"
-key  = "/etc/anvil/peers/edge-a.key"
-ca   = "/etc/anvil/peers/ca.crt"     # the only issuer trusted for peer links
+cert = "/etc/anvil-peers/edge-a.crt"
+key  = "/etc/anvil-peers/edge-a.key"
+ca   = "/etc/anvil-peers/ca.crt"     # the only issuer trusted for peer links
 
 [peers.nodes.edge-b]
 addr = "10.0.0.12:7946"
@@ -2820,9 +2821,9 @@ The other node has the same table and the mirror image of the rest:
 [peers]
 name = "edge-b"
 bind = "10.0.0.12:7946"
-cert = "/etc/anvil/peers/edge-b.crt"
-key  = "/etc/anvil/peers/edge-b.key"
-ca   = "/etc/anvil/peers/ca.crt"
+cert = "/etc/anvil-peers/edge-b.crt"
+key  = "/etc/anvil-peers/edge-b.key"
+ca   = "/etc/anvil-peers/ca.crt"
 
 [peers.nodes.edge-a]
 addr = "10.0.0.11:7946"
@@ -2853,9 +2854,9 @@ verification, nothing to tune.
 - anvil binds the peers listener itself, always, also when systemd passes the client listeners by
   [socket activation](#systemd): do not put the peers address in the `.socket` unit.
 - The listener is bound with `SO_REUSEPORT`, which is what lets the two processes of a
-  [binary upgrade](#restart-reload-and-upgrade) hold it together. A second process of the same user (on
-  macOS and the BSDs, of any user) can therefore bind the same address without an error. **Never run two
-  different configs with the same `[peers] bind`**: each would get part of the other's connections.
+  [binary upgrade](#restart-reload-and-upgrade) hold it together. A second process of the same user can
+  therefore bind the same address without an error. **Never run two different configs with the same
+  `[peers] bind`**: each would get part of the other's connections.
 - The peers listener is not a client listener: it serves no HTTP, and `max_connections`, the per-address
   cap and the admission check do not apply to it. It has its own fixed limits (see
   [Lag, limits and unreachable peers](#lag-limits-and-unreachable-peers)).
@@ -2868,7 +2869,7 @@ certificate must carry **the node's `name` as a DNS name in its subject alternat
 itself is not read. With `openssl` (OpenSSL 3 and 4 and LibreSSL take these as written):
 
 ```sh
-mkdir -p /etc/anvil/peers && chmod 700 /etc/anvil/peers && cd /etc/anvil/peers
+mkdir -p /etc/anvil-peers && chmod 700 /etc/anvil-peers && cd /etc/anvil-peers
 umask 077
 
 # The CA: once.
@@ -2897,13 +2898,14 @@ node's key, and none needs `ca.key`: keep it off the nodes, with `ca.srl` (the s
 - **A node's key is its identity.** Whoever holds it can connect as that node from any address, take the
   place of its honest link, receive the keys the other nodes send (client addresses, header values), and
   raise any client's count on every node. Whoever holds `ca.key` can do that as every node. Neither can
-  lower a count.
+  lower a stored count. Either can make counts disappear, though: sending counts for enough keys of its
+  own fills a shared table, and a full table evicts other clients' entries with their counts (see
+  [Memory and eviction](#memory-and-eviction)).
 - **Keep these files in a directory of their own, outside the config file's directory.** anvil reads them
   once, before it [confines itself](#the-envelope), and the sandbox then grants nothing for them. But it
   does grant the config file's whole directory, read-only, with everything below it: a key at
-  `/etc/anvil/peers/edge-a.key` beside a config at `/etc/anvil/anvil.toml` stays readable by the running
-  process. Move the config (`/etc/anvil/conf/anvil.toml`) or the keys so that neither directory holds the
-  other.
+  `/etc/anvil/peers/edge-a.key` beside a config at `/etc/anvil/anvil.toml` would stay readable by the
+  running process. Hence `/etc/anvil-peers/` here, beside the config's directory and not inside it.
 - **A both-way extended key usage.** If a certificate has an extended key usage at all, it needs both
   `serverAuth` and `clientAuth`: a node is the client on some links and the server on others. With one
   missing, a link comes up from one side only, 3 seconds late, or not at all.
@@ -3031,14 +3033,17 @@ up. The old origin stays beside the new one and ages out with its windows.
   lower-named node dials at once; a higher-named one is dialed by its peers on their next attempt (up to 10
   seconds apart by then) or dials itself after 3 seconds.
 - The tables arrive at the pace of a link, about 51,000 updates a second: a table with a million live keys
-  and one shared counter takes about 20 seconds.
+  and one shared counter takes 20 seconds or more. More, because a resync carries the sender's own counts
+  and every origin it holds for the receiving node, each an update of its own.
 - **A process that exits does not send its last batch**: up to 100 ms of its counts, and whatever was still
   queued, are lost to the other nodes.
 - Counts live in memory only. If every node is down at the same time, they are gone.
-- An entry holds at most 16 origins. Each restart or upgrade of a node adds one until the old one's
-  windows have aged out, up to two windows later. Eight nodes use 8 in the steady state, which leaves room
-  for 8 restarts or upgrades in that time. When a 17th appears, an origin that has aged out is dropped for
-  it; if none has, the new origin's counts for that entry are refused and counted in `updates_ignored`.
+- An entry holds at most 16 origins. Each restart or upgrade of a node adds one to the entries it
+  counts, and the old one has aged out up to two windows later. An aged origin adds nothing to a read but
+  keeps its place in the entry until the entry expires or is evicted. Eight nodes use 8 in the steady
+  state, which leaves room for 8 restarts or upgrades within two windows. When a 17th origin appears, one
+  that has aged out is dropped for it; if none has, the new origin's counts for that entry are refused
+  and counted in `updates_ignored`.
 
 **Reload.** A reload can add and remove `[peers.nodes]` and change an `addr`. Links to the nodes that stay
 are not touched unless a shared table was added, removed or replaced.
@@ -3158,15 +3163,18 @@ this node lists. Keys are never written to a log, an error or an admin answer.
   NAT) shares those 4 with every stranger, and a flood of connections to the port can delay its link. Use
   addresses the nodes see each other under.
 - A node with a valid certificate is trusted with what the link carries: it sees the keys the other nodes
-  count, and it can raise counts (so it can get any client refused everywhere). It cannot lower a count,
-  speak for a third node, or make another node hold more than its tables' `size`.
+  count, and it can raise counts (so it can get any client refused everywhere). It cannot lower a stored
+  count, speak for a third node, or make another node hold more than its tables' `size`. It can evict:
+  a count it sends for a new key takes an entry like any other, so by sending enough keys of its own it
+  fills a shared table and pushes other clients' entries out, counts and all (see
+  [Memory and eviction](#memory-and-eviction)). A limited client whose entry goes starts again from zero.
 
 ### What this is not
 
 - **It does not move the public address between nodes.** Which node a client reaches, and what happens
   when one fails, is the platform's job: an address that moves to a standby (VRRP with keepalived, or a
   cloud's reassignable address), or a load balancer or health-checked DNS in front of several nodes. Peers
-  make the limits hold whichever node gets the traffic.
+  make the limits hold whichever node gets the traffic. Two examples follow this list.
 - **It does not share certificates.** Every node needs the certificates it serves, on its own disk. ACME
   state is not shared either: with `[acme]` on more than one node, each orders its own certificates, and an
   HTTP-01 or TLS-ALPN-01 validation succeeds only if it reaches the node that asked. Until anvil covers
@@ -3176,6 +3184,46 @@ this node lists. Keys are never written to a log, an error or an admin answer.
   keeps its own.
 - **It is not HAProxy's peers protocol**, which has no authentication. An anvil node cannot join an
   HAProxy peers section, and counters do not carry over from one.
+
+**Example: an address that moves, with keepalived.** Two hosts on one network segment; clients use
+`192.0.2.10`, which one host holds at a time. keepalived on each host, the same file but for `priority`:
+
+```text
+vrrp_script anvil_alive {
+    script "/usr/bin/pgrep -x anvil"
+    interval 2
+    fall 2
+    rise 2
+}
+
+vrrp_instance edge {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100                # 90 on the other host
+    advert_int 1
+    virtual_ipaddress {
+        192.0.2.10/24
+    }
+    track_script {
+        anvil_alive
+    }
+}
+```
+
+On the anvil side, give the client listeners a wildcard `bind` (`0.0.0.0:443`), so that a host serves the
+address the moment it gets it and can start without it. `[peers] bind` and each `addr` are the hosts' own
+addresses, never the one that moves. Both anvils run all the time and stay linked, so the standby already
+holds every count when the address arrives, and the limits go on as if nothing had moved. The connections
+open at that moment are lost; clients reconnect.
+
+**Example: a load balancer in front, every node serving.** A cloud's load balancer (or DNS that answers
+with the healthy nodes) spreads clients over the nodes and stops sending to one whose health check fails;
+point the check at a path each anvil answers itself. This is where a shared table matters most: each
+client's requests land on several nodes, and without `shared = true` each node would allow the full limit.
+If the balancer connects to anvil itself and names the client in a header, every node needs the same
+[`[trusted_proxies]`](../README.md#trusted-proxies-and-client-ips) entry and a `set_real_ip` rule before
+its `track` rule. Without them every client counts under the balancer's address, on every node.
 
 ## WebSocket and HTTP/1 upgrades
 

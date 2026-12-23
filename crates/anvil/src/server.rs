@@ -1354,8 +1354,8 @@ const PEERS_BACKLOG: i32 = 64;
 /// process keeps its links, and its origin, until it exits), so the new process binds the
 /// same address while the old one still listens on it, which takes this option on both
 /// sockets. On Linux the kernel lets only processes of the same effective user share the
-/// address; other systems (the BSDs, macOS) do not check the user. An address that cannot
-/// be bound stops the start here, before the process is confined.
+/// address. An address that cannot be bound stops the start here, before the process is
+/// confined.
 fn bind_peers(addr: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::net::{AddressFamily, SocketType, sockopt};
     let family = if addr.is_ipv4() {
