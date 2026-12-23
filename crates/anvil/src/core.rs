@@ -1113,6 +1113,8 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            site: None,
+            skip_log: false,
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
             let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
@@ -1148,6 +1150,8 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            site: None,
+            skip_log: false,
         };
         let host = Host::parse("a.test").unwrap();
         let path = NormalizedPath::parse("/").unwrap();
@@ -1184,6 +1188,8 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            site: None,
+            skip_log: false,
             response_ops: vec![
                 set("x-always", "yes", true),
                 set("x-sometimes", "no", false),

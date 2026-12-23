@@ -2,6 +2,7 @@
 
 use crate::compile::{CompiledList, Data};
 use crate::matcher::{EvalState, Matcher, RequestFacts, in_nets};
+use crate::path::NormalizedPath;
 use crate::stick::{
     Counters, LiveRate, RateCounter, RateEnv, StickSpec, Track, TrackKind, retry_after,
 };
@@ -110,6 +111,22 @@ pub struct Decision {
     /// whether or not the value was usable. False when the header was absent: the peer
     /// (a trusted proxy) named no client.
     pub real_ip_header: bool,
+    /// The site the listener routed the request to (its rules ran, or its upstream answered),
+    /// whatever the outcome; `None` when the listener's own rules decided or no site matched.
+    pub site: Option<String>,
+    /// Every view of the path starts with one of the site's `access_log.skip` prefixes.
+    /// Never set for a `Deny` or `Tarpit`: a refused request is always logged. Whether
+    /// the line is really left out is [`skip_applies`], once the response is known.
+    pub skip_log: bool,
+}
+
+/// When a line that matched a `skip` prefix is really left out.
+pub const SKIP_WHEN: &str = "the request was not denied, term is ok, the status is from 100 to 399 and the payment gate did not run";
+
+/// The part of `SKIP_WHEN` only the finished line knows. `term_ok`: the line's `term` is
+/// `ok`. `gated`: its `x402` is not null. "Not denied" is already in `Decision::skip_log`.
+pub fn skip_applies(term_ok: bool, status: Option<u16>, gated: bool) -> bool {
+    term_ok && !gated && status.is_some_and(|s| (100..=399).contains(&s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +179,23 @@ pub(crate) struct CompiledSite {
     pub(crate) upstream: Option<String>,
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) response: Vec<ResponseOp>,
+    /// `access_log.file`, as written.
+    pub(crate) log_file: Option<std::path::PathBuf>,
+    /// `access_log.skip`: decoded path prefixes. Empty without `log_file`.
+    pub(crate) skip: Vec<String>,
+}
+
+impl CompiledSite {
+    /// The `skip` prefix `path` is under, when every view of the path is under one: a
+    /// path that reads differently with and without its `;` parameters is not left out of
+    /// the log on the word of one reading. Compared like a rule's `path = { prefix }`.
+    fn skip_prefix(&self, path: &NormalizedPath) -> Option<&str> {
+        let under = |view: &str| self.skip.iter().find(|p| view.starts_with(p.as_str()));
+        let first = under(path.decoded())?;
+        path.views()
+            .all(|view| under(view).is_some())
+            .then_some(first)
+    }
 }
 
 #[derive(Debug)]
@@ -396,6 +430,8 @@ impl Policy {
                 limited: None,
                 ambiguous_path: false,
                 real_ip_header: false,
+                site: None,
+                skip_log: false,
             };
         };
 
@@ -407,12 +443,15 @@ impl Policy {
         };
 
         let mut response_ops = l.response.clone();
+        // The site the request was routed to, whatever answers it from here on.
+        let mut routed = None;
         let outcome = match chosen {
             Err(o) => o,
             Ok(None) => not_found(),
             Ok(Some(name)) => match self.sites.get(&name) {
                 None => not_found(),
                 Some(site) => {
+                    routed = Some((name.clone(), site));
                     response_ops.extend(site.response.iter().cloned());
                     let label = format!("site {name}");
                     match self.walk(&label, &site.rules, req, &mut w, false) {
@@ -439,9 +478,29 @@ impl Policy {
         if !matches!(outcome, Outcome::Proxy { .. } | Outcome::Handler { .. }) {
             response_ops.retain(|op| matches!(op, ResponseOp::Set { always: true, .. }));
         }
+        // A denied request is always logged: `deny` takes any status from 200, so a status
+        // test on the finished line could not tell a `deny 204` from a health check.
+        let denied = matches!(outcome, Outcome::Deny { .. } | Outcome::Tarpit { .. });
+        let skipped_by = match &routed {
+            Some((_, site)) if !denied => site.skip_prefix(req.path),
+            _ => None,
+        };
         if let Some(t) = w.trace.as_deref_mut() {
             t.push(format!("decision: {outcome}"));
+            // Only for a site with a file, so every other config explains as before.
+            if let Some((_, site)) = &routed
+                && let Some(file) = &site.log_file
+            {
+                let file = file.display();
+                t.push(match skipped_by {
+                    None => format!("access log: {file}"),
+                    Some(p) => format!(
+                        "access log: {file}; not written when {SKIP_WHEN} (path_prefix {p:?})"
+                    ),
+                });
+            }
         }
+        let skip_log = skipped_by.is_some();
         // A denied request is denied, not charged.
         let payment = match outcome {
             Outcome::Deny { .. } | Outcome::Tarpit { .. } => None,
@@ -471,6 +530,8 @@ impl Policy {
             limited,
             ambiguous_path: w.ambiguous,
             real_ip_header: w.real_ip_header,
+            site: routed.map(|(name, _)| name),
+            skip_log,
         }
     }
 

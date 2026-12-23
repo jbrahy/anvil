@@ -8,9 +8,12 @@ use crate::eval::{
     Summary,
 };
 use crate::matcher::{Matcher, build_regex};
+use crate::path::NormalizedPath;
 use crate::template::Template;
 use anvil_config::LoadedConfig;
-use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth};
+use anvil_config::schema::{
+    Action, Rule, SiteAccessLog, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth,
+};
 use anvil_config::schema::{ListKind, MapMatch};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::header::{CONTENT_LOCATION, LOCATION};
@@ -35,6 +38,12 @@ pub fn upstream_client_share(u: &anvil_config::schema::Upstream) -> Option<usize
 
 /// A listener's `upgrade_idle_timeout` when the config sets none.
 const DEFAULT_UPGRADE_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The most `[sites.<name>] access_log.skip` prefixes one site may have.
+pub const MAX_SKIP: usize = 32;
+
+/// The most bytes one `access_log.skip` prefix may have, as written.
+pub const MAX_SKIP_PREFIX: usize = 1024;
 
 /// Host to site-name map. Values are site names.
 #[derive(Debug, Clone, Default)]
@@ -734,6 +743,64 @@ impl Compiler<'_> {
             line: None,
             message: format!("{ctx}: {message}"),
         });
+    }
+
+    /// A site's `access_log`: its file as written and its `skip` prefixes, each the decoded
+    /// form of a valid request path, as a rule's `path = { prefix }` is compared. `skip`
+    /// needs `file`, holds at most [`MAX_SKIP`] prefixes and none over
+    /// [`MAX_SKIP_PREFIX`] bytes as written. Whether the file may be written is the
+    /// config loader's check (`anvil_config::paths::access_log_problems`), not this one.
+    fn access_log(
+        &mut self,
+        owner: &str,
+        access_log: Option<&SiteAccessLog>,
+    ) -> (Option<PathBuf>, Vec<String>) {
+        let Some(log) = access_log else {
+            return (None, Vec::new());
+        };
+        let mut skip = Vec::new();
+        if log.skip.is_empty() {
+            return (log.file.clone(), skip);
+        }
+        if log.file.is_none() {
+            self.err(
+                owner,
+                "access_log: skip needs file: without a file the line goes to stdout, which \
+                 is not filtered"
+                    .to_string(),
+            );
+        }
+        if log.skip.len() > MAX_SKIP {
+            let n = log.skip.len();
+            self.err(
+                owner,
+                format!("access_log: skip has {n} entries, at most {MAX_SKIP}"),
+            );
+            return (log.file.clone(), skip);
+        }
+        for (i, entry) in log.skip.iter().enumerate() {
+            let (n, prefix) = (i + 1, &entry.path_prefix);
+            if prefix.len() > MAX_SKIP_PREFIX {
+                // Not repeated: it is over a kilobyte long.
+                let len = prefix.len();
+                self.err(
+                    owner,
+                    format!(
+                        "access_log: skip entry {n}: path_prefix is {len} bytes, at most \
+                         {MAX_SKIP_PREFIX}"
+                    ),
+                );
+                continue;
+            }
+            match NormalizedPath::parse(prefix) {
+                Ok(p) => skip.push(p.decoded().to_owned()),
+                Err(e) => self.err(
+                    owner,
+                    format!("access_log: skip entry {n}: bad path {prefix:?}: {e}"),
+                ),
+            }
+        }
+        (log.file.clone(), skip)
     }
 
     /// `[tls]` needs a `cert_dir` unless `[acme]` supplies the store, and `[acme]` fields
@@ -1540,12 +1607,15 @@ impl Policy {
             {
                 c.err(&owner, format!("unknown upstream {u:?}"));
             }
+            let (log_file, skip) = c.access_log(&owner, site.access_log.as_ref());
             sites.insert(
                 name.clone(),
                 CompiledSite {
                     upstream: site.upstream.clone(),
                     rules: c.rules(&owner, &site.rules, false),
                     response: c.response(&owner, &site.response),
+                    log_file,
+                    skip,
                 },
             );
         }

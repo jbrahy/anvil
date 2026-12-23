@@ -2062,6 +2062,25 @@ fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
     assert!(p.trusted_proxy_warnings().is_empty());
 }
 
+/// Site `b` with `access_log = <value>`: the messages of the compile errors, or none.
+fn access_log_errors(value: &str) -> Vec<String> {
+    let src = format!(
+        "{BASE}\n[sites.b]\nupstream = \"up\"\naccess_log = {value}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
+    );
+    match compile(&src, FILES) {
+        Ok(_) => Vec::new(),
+        Err(errs) => errs.into_iter().map(|d| d.message).collect(),
+    }
+}
+
+/// `skip = [...]` of `n` distinct prefixes.
+fn skip_entries(n: usize) -> String {
+    let entries: Vec<String> = (0..n)
+        .map(|i| format!("{{ path_prefix = \"/p{i}\" }}"))
+        .collect();
+    format!("skip = [{}]", entries.join(", "))
+}
+
 /// `Policy::compile` takes a site's `access_log` (the server's own compile refuses the key
 /// until site files are written, `crates/anvil/src/handlers.rs`), and a config without the
 /// key compiles as before.
@@ -2069,14 +2088,87 @@ fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
 fn access_log_compiles() {
     for value in [
         r#"{ file = "/var/log/anvil/b.log", skip = [{ path_prefix = "/healthz" }] }"#,
+        r#"{ file = "/var/log/anvil/b.log", skip = [] }"#,
         r#"{ file = "/var/log/anvil/b.log" }"#,
+        "{ skip = [] }",
         "{}",
     ] {
-        let src = format!(
-            "{BASE}\n[sites.b]\nupstream = \"up\"\naccess_log = {value}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n"
-        );
-        compile(&src, FILES).unwrap_or_else(|e| panic!("{value}: {e:?}"));
+        assert_eq!(access_log_errors(value), [""; 0], "{value}");
     }
     let src = format!("{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n");
     assert!(compile(&src, FILES).is_ok());
+}
+
+/// Regression caught: `skip` on a site without `file` loads and does nothing, because
+/// that site's lines go to stdout, which is never filtered; the operator would believe the
+/// health checks are left out.
+#[test]
+fn skip_without_file_is_refused() {
+    assert_eq!(
+        access_log_errors(r#"{ skip = [{ path_prefix = "/healthz" }] }"#),
+        [
+            "site \"b\": access_log: skip needs file: without a file the line goes to stdout, \
+          which is not filtered"
+        ]
+    );
+}
+
+/// At most `MAX_SKIP` prefixes per site: 32 compile, 33 are refused with the count.
+#[test]
+fn skip_at_most_32() {
+    assert_eq!(anvil_policy::MAX_SKIP, 32);
+    let value = |n| format!("{{ file = \"/var/log/anvil/b.log\", {} }}", skip_entries(n));
+    assert_eq!(access_log_errors(&value(32)), [""; 0]);
+    assert_eq!(
+        access_log_errors(&value(33)),
+        ["site \"b\": access_log: skip has 33 entries, at most 32"]
+    );
+    // Nothing of a list that is too long is looked at: 1000 bad prefixes are one error.
+    let bad = vec!["{ path_prefix = \"x\" }"; 1000].join(", ");
+    assert_eq!(
+        access_log_errors(&format!(
+            "{{ file = \"/var/log/anvil/b.log\", skip = [{bad}] }}"
+        )),
+        ["site \"b\": access_log: skip has 1000 entries, at most 32"]
+    );
+}
+
+/// A prefix is at most `MAX_SKIP_PREFIX` bytes as written: 1024 compile, 1025 are refused
+/// with the length and without repeating the prefix.
+#[test]
+fn skip_prefix_at_most_1024_bytes() {
+    assert_eq!(anvil_policy::MAX_SKIP_PREFIX, 1024);
+    let value = |len: usize| {
+        let prefix = format!("/{}", "a".repeat(len - 1));
+        assert_eq!(prefix.len(), len);
+        format!("{{ file = \"/var/log/anvil/b.log\", skip = [{{ path_prefix = \"{prefix}\" }}] }}")
+    };
+    assert_eq!(access_log_errors(&value(1024)), [""; 0]);
+    assert_eq!(
+        access_log_errors(&value(1025)),
+        ["site \"b\": access_log: skip entry 1: path_prefix is 1025 bytes, at most 1024"]
+    );
+}
+
+/// Regression caught: a `skip` prefix that no request path can start with (not absolute,
+/// a `..` segment, a bad escape) loads and silently never matches.
+#[test]
+fn skip_prefix_must_be_a_path() {
+    for (prefix, why) in [
+        ("healthz", "path does not start with '/'"),
+        ("/a/../b", "path contains a '.' or '..' segment"),
+        ("", "path does not start with '/'"),
+        ("/a%2fb", "path contains an encoded slash"),
+        ("/a%zz", "malformed percent escape"),
+    ] {
+        assert_eq!(
+            access_log_errors(&format!(
+                "{{ file = \"/var/log/anvil/b.log\", skip = [{{ path_prefix = \"/ok\" }}, {{ path_prefix = \"{prefix}\" }}] }}"
+            )),
+            [format!(
+                "site \"b\": access_log: skip entry 2: bad path {prefix:?}: {why}"
+            )],
+            "{prefix}"
+        );
+    }
 }
