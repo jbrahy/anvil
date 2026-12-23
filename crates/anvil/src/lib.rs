@@ -17,6 +17,9 @@ mod payment;
 mod runtime;
 mod sandbox;
 mod server;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in the routing task"))]
+#[cfg_attr(test, allow(dead_code))]
+mod site_log;
 mod stick;
 mod systemd;
 mod tarpit;
