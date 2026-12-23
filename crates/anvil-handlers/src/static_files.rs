@@ -23,7 +23,7 @@
 //! A path is refused, a 404 that never falls back, when any segment is [hidden or a
 //! backup](is_hidden) (a dotfile or dot directory such as `.env` or `.git/config`, except
 //! a segment that is exactly `.well-known`; an editor or backup copy, ending in `~` or in one of
-//! [`BACKUP_SUFFIXES`]), or holds a [default-ignorable](is_default_ignorable) code
+//! [`BACKUP_SUFFIXES`], or such a copy compressed, `site.bak.gz`), or holds a [default-ignorable](is_default_ignorable) code
 //! point; and when opening it meets a link, a FIFO, a socket, a device, or a file where a
 //! directory was expected. The checks run on the decoded path, so `/%2eenv` is `/.env`
 //! here.
@@ -45,16 +45,20 @@
 //! and any range are its own: they describe the handle that was read. Every answer about
 //! such a file carries `Vary: Accept-Encoding`, whichever representation was sent.
 //!
-//! `deny` adds name endings to the refusals above and can take none of them away: a path
-//! with a segment ending in an entry ([`is_denied`], same folding as the backup suffixes)
-//! is a 404 that never falls back, on every way to a file: the typed path, an `index`
-//! name, a `try_files` candidate, the `fallback`, a sidecar and an error page.
+//! `deny` adds name endings to the refusals above and can take none of them away: a name
+//! with a segment ending in an entry ([`is_denied`], same folding as the backup suffixes,
+//! and the same look past `.gz`, `.br` and `.zst`) is never opened, on every way to a
+//! file. A typed path that is denied is a 404 that never falls back. A denied `index`
+//! name or `try_files` candidate is skipped, and the next entry (then the `fallback`)
+//! answers, as for a hidden candidate. A denied sidecar is skipped and the next coding or
+//! the file itself answers. A denied `fallback` or error page is refused when the config
+//! is built.
 //!
 //! Error pages: a 404, 405 or 500 from this handler is sent with the file `error_pages`
 //! names for that status as its body ([`error_page`]), opened beneath the root when the
 //! error is answered. A page that cannot be sent then leaves the status with an empty
 //! body. No other status has a page, and a page is never revalidated, ranged or swapped
-//! for a sidecar.
+//! for a sidecar. HEAD opens the page and checks its length but does not read it.
 
 use crate::http_cache::{self, Conditional, RangeOutcome};
 use crate::{Handler, HandlerFuture, HandlerRequest, Response};
@@ -316,6 +320,8 @@ pub struct StaticFilesHandler {
 
 #[cfg(test)]
 thread_local! {
+    /// How many error pages this thread has read (not merely opened).
+    static ERROR_PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The running request's `after_open` seam, set on the blocking thread that serves it.
     static AFTER_OPEN: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
         const { std::cell::RefCell::new(None) };
@@ -513,7 +519,7 @@ impl StaticFilesHandler {
 
     /// The answer for an error `code`: the status alone, or, when `error_pages` names a
     /// page for it and [`error_page`] can read it now, that page as the body with its own
-    /// media type (for HEAD the media type and no body). The status is always `code`: a
+    /// media type (for HEAD the media type and no body, the page opened but not read). The status is always `code`: a
     /// page that cannot be sent never changes it and never brings in another status's
     /// page. Nothing of the request but its method is looked at, so the page is never
     /// answered 304 or 206, and it carries no validators.
@@ -528,9 +534,10 @@ impl StaticFilesHandler {
         let root = Arc::clone(&self.config.root_fd);
         let deny = Arc::clone(&self.config.deny);
         let slot = request.slot();
+        let read = *request.method() != Method::HEAD;
         let page = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            error_page(&root, &rel, &deny)
+            error_page(&root, &rel, &deny, read)
         })
         .await
         .ok()
@@ -538,9 +545,7 @@ impl StaticFilesHandler {
         if let Some((content_type, body)) = page {
             r.headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-            if *request.method() != Method::HEAD {
-                *r.body_mut() = body;
-            }
+            *r.body_mut() = body;
         }
         r
     }
@@ -601,7 +606,16 @@ struct Lookup<'a> {
 /// regular file any more (gone, a link, a directory, a FIFO), it cannot be opened or
 /// read, or it holds more than [`MAX_FILE_LEN`] bytes. Opened by [`open_beneath`] like
 /// every other file; no sidecar is looked for.
-fn error_page(root: &OwnedFd, rel: &str, deny: &[String]) -> Option<(&'static str, Bytes)> {
+///
+/// With `read` false (a HEAD) every check but the read is made and the body is empty, so
+/// the status and headers are GET's without a megabyte read to discard. The two differ
+/// only for a page that opens and then fails to read or grows past the cap while read.
+fn error_page(
+    root: &OwnedFd,
+    rel: &str,
+    deny: &[String],
+    read: bool,
+) -> Option<(&'static str, Bytes)> {
     if never_served(rel, deny) {
         return None;
     }
@@ -611,8 +625,14 @@ fn error_page(root: &OwnedFd, rel: &str, deny: &[String]) -> Option<(&'static st
     if meta.len > MAX_FILE_LEN {
         return None;
     }
+    let media = content_type(Path::new(rel));
+    if !read {
+        return Some((media, Bytes::new()));
+    }
+    #[cfg(test)]
+    ERROR_PAGE_READS.with(|n| n.set(n.get() + 1));
     let body = read_capped(file, MAX_FILE_LEN).ok()??;
-    Some((content_type(Path::new(rel)), Bytes::from(body)))
+    Some((media, Bytes::from(body)))
 }
 
 /// The configured sidecar codings the request's `Accept-Encoding` allows, in the order
@@ -969,23 +989,37 @@ fn is_default_ignorable(c: char) -> bool {
     )
 }
 
-/// Suffixes of an editor, deploy or hand-made copy, never served (compared folded, see
-/// [`is_hidden`]). A segment ending in `~` is the same kind of name.
+/// Suffixes of an editor, deploy or hand-made copy, never served (compared folded, and
+/// behind any compressed ending, see [`is_hidden`]). A segment ending in `~` is the same kind of name.
 const BACKUP_SUFFIXES: [&str; 7] = [".swp", ".swo", ".bak", ".orig", ".old", ".tmp", ".save"];
 
 /// Whether one decoded path segment names a file never served: a dotfile or dot directory
 /// (except exactly `.well-known`, RFC 8615), or an editor or backup copy (ending in `~`, or
 /// in one of [`BACKUP_SUFFIXES`] in any letter case or case folding, since a
-/// case-insensitive filesystem serves `a.BAK` and `a.\u{17f}wp` as `a.bak` and `a.swp`).
+/// case-insensitive filesystem serves `a.BAK` and `a.\u{17f}wp` as `a.bak` and `a.swp`),
+/// or such a copy compressed, however many times (`a.bak.gz`, `a.txt~.gz.br`; see
+/// [`compressed_forms`]). The check is here, not in a caller, so the `index` and
+/// `fallback` names, which are judged by this function alone, are covered too.
 fn is_hidden(segment: &str) -> bool {
     if segment.starts_with('.') {
         return segment != ".well-known";
     }
-    if segment.ends_with('~') {
-        return true;
-    }
     let folded = fold(segment);
-    BACKUP_SUFFIXES.iter().any(|s| folded.ends_with(s))
+    compressed_forms(&folded)
+        .any(|name| name.ends_with('~') || BACKUP_SUFFIXES.iter().any(|s| name.ends_with(s)))
+}
+
+/// A [folded](fold) segment, then the same with one compressed ending (`.br`, `.zst` or
+/// `.gz`, the sidecar endings) taken off, and so on until none is left: `dump.sql.gz.br`,
+/// `dump.sql.gz`, `dump.sql`. A name is judged by every form, so a compressed copy of a
+/// file that is never served is not served either, under any stack of endings. Ends: each
+/// form is shorter than the one before.
+fn compressed_forms(folded: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(folded), |name| {
+        [Precompressed::Br, Precompressed::Zst, Precompressed::Gz]
+            .into_iter()
+            .find_map(|e| name.strip_suffix(sidecar_suffix(e))?.strip_suffix('.'))
+    })
 }
 
 /// `segment` folded to the one spelling every name a case-insensitive filesystem treats
@@ -1030,9 +1064,9 @@ fn has_hidden_segment(path: &str) -> bool {
 
 /// Whether a handler's `deny` list covers `path`: some segment (split on `/`, so a
 /// directory's name counts as a file's does), [folded](fold) as the backup suffixes are,
-/// ends in one of the entries, or does once a sidecar ending (`.br`, `.zst`, `.gz`) is
-/// taken off it. The second form keeps a compressed copy of a denied file (`dump.sql.gz`
-/// with `deny = [".sql"]`) from being fetched under its own name. `deny` holds the entries
+/// ends in one of the entries, or does in one of its [`compressed_forms`]. That keeps a
+/// compressed copy of a denied file (`dump.sql.gz`, `dump.sql.gz.br` with
+/// `deny = [".sql"]`) from being fetched under its own name. `deny` holds the entries
 /// already lowercased (see [`StaticFilesConfig::from_schema`]).
 fn is_denied(path: &str, deny: &[String]) -> bool {
     if deny.is_empty() {
@@ -1040,11 +1074,7 @@ fn is_denied(path: &str, deny: &[String]) -> bool {
     }
     path.split('/').any(|segment| {
         let folded = fold(segment);
-        let bare = [Precompressed::Br, Precompressed::Zst, Precompressed::Gz]
-            .into_iter()
-            .find_map(|e| folded.strip_suffix(sidecar_suffix(e))?.strip_suffix('.'));
-        deny.iter()
-            .any(|d| folded.ends_with(d.as_str()) || bare.is_some_and(|b| b.ends_with(d.as_str())))
+        compressed_forms(&folded).any(|name| deny.iter().any(|d| name.ends_with(d.as_str())))
     })
 }
 
@@ -3630,17 +3660,17 @@ mod tests {
             fall_back(&root, &lookup(&deny)),
             Resolved::NotFound
         ));
-        assert!(error_page(&root, "errors/404.html", &deny).is_none());
-        assert!(error_page(&root, "errors/404.HTML", &deny).is_none());
+        assert!(error_page(&root, "errors/404.html", &deny, true).is_none());
+        assert!(error_page(&root, "errors/404.HTML", &deny, true).is_none());
         for name in [".env", "page.bak", "a\u{200b}b.html"] {
-            assert!(error_page(&root, name, &[]).is_none(), "{name:?}");
+            assert!(error_page(&root, name, &[], true).is_none(), "{name:?}");
         }
         // Without the entry both are read, so the refusals above are the checks' doing.
         assert!(matches!(
             fall_back(&root, &lookup(&[])),
             Resolved::File { .. }
         ));
-        let (media, bytes) = error_page(&root, "errors/404.html", &[]).unwrap();
+        let (media, bytes) = error_page(&root, "errors/404.html", &[], true).unwrap();
         assert_eq!(
             (media, &bytes[..]),
             ("text/html; charset=utf-8", &b"<h1>gone</h1>"[..])
@@ -3880,5 +3910,221 @@ mod tests {
         ] {
             assert_eq!(fold(from), to, "{from:?}");
         }
+    }
+
+    // Regression caught: a backup's compressed copy is served at its own name
+    // (`/site.bak.gz`), because only the last ending was looked at; or only one compressed
+    // ending is taken off, so `/dump.sql.gz.br` passes `deny = [".sql"]`.
+    #[tokio::test]
+    async fn a_compressed_copy_of_a_backup_file_is_never_served() {
+        let dir = tempdir();
+        let p = dir.path();
+        let refused_names = [
+            "site.bak",
+            "site.bak.gz",
+            "site.bak.br",
+            "site.bak.zst",
+            "site.BAK.GZ",
+            "Site.Bak.Br",
+            "notes.txt~.gz",
+            "notes.txt~.GZ",
+            "a.swp.zst",
+            "a.\u{17f}wp.zst",
+            "dump.old.gz.br",
+            "dump.old.zst.gz.br",
+            "x.orig.gz",
+            "x.tmp.br",
+            "x.save.gz",
+            "x.swo.gz",
+        ];
+        for name in refused_names {
+            put(p, name, b"SECRET=1", 1_000_000_000);
+        }
+        for name in ["app.js", "app.js.gz", "shell.html", "bak.gz", "data.gz.txt"] {
+            put(p, name, b"fine", 1_000_000_000);
+        }
+        std::fs::create_dir(p.join("old.bak.gz")).unwrap();
+        put(p, "old.bak.gz/x.txt", b"SECRET=2", 1_000_000_000);
+        for precompressed in [Vec::new(), vec![Br, Zst, Gz]] {
+            let h = deny_handler(p, &[], Some("shell.html"), |s| {
+                s.precompressed = precompressed;
+            });
+            for name in refused_names.iter().chain(&["old.bak.gz/x.txt"]) {
+                for method in [Method::GET, Method::HEAD] {
+                    let r = h
+                        .run(&accepting(method, &format!("/{name}"), "br, zstd, gzip"))
+                        .await;
+                    assert_bare(r, StatusCode::NOT_FOUND, name).await;
+                }
+            }
+            // An ordinary compressed file, and names that only hold the words.
+            for name in ["app.js.gz", "bak.gz", "data.gz.txt"] {
+                let (status, b) = get(&h, &format!("/{name}")).await;
+                assert_eq!(
+                    (status, b.as_slice()),
+                    (StatusCode::OK, &b"fine"[..]),
+                    "{name}"
+                );
+            }
+        }
+        // A template that builds the name: skipped, so a miss, then the fallback.
+        for template in ["{path}.bak.gz", "{path}.BAK.GZ", "{path}.old.gz.br"] {
+            let stem = if template.contains("old") {
+                "/dump"
+            } else {
+                "/site"
+            };
+            let h = lookup_handler(p, None, &["index.html"], &[template]);
+            assert_eq!(
+                get(&h, stem).await,
+                (StatusCode::NOT_FOUND, Vec::new()),
+                "{template}"
+            );
+            let h = lookup_handler(p, Some("shell.html"), &["index.html"], &[template]);
+            assert_eq!(
+                get(&h, stem).await,
+                (StatusCode::OK, b"fine".to_vec()),
+                "{template}"
+            );
+        }
+        // `deny` takes off every compressed ending too, and sees each form on the way.
+        put(p, "dump.sql.gz.br", b"SECRET=3", 1_000_000_000);
+        put(p, "dump.SQL.Zst.GZ", b"SECRET=3", 1_000_000_000);
+        for entry in [".sql", ".sql.gz", "sql.gz.br"] {
+            let h = deny_handler(p, &[entry], Some("shell.html"), |_| {});
+            let r = h.run(&request(Method::GET, "/dump.sql.gz.br")).await;
+            assert_bare(r, StatusCode::NOT_FOUND, entry).await;
+        }
+        let h = deny_handler(p, &[".sql"], Some("shell.html"), |_| {});
+        let r = h.run(&request(Method::GET, "/dump.SQL.Zst.GZ")).await;
+        assert_bare(r, StatusCode::NOT_FOUND, "upper case, two endings").await;
+    }
+
+    // Regression caught: `index`, `fallback` and `error_pages` are checked by a rule that
+    // misses a backup's compressed copy, so a config may name one and serve it.
+    #[test]
+    fn an_index_fallback_or_error_page_named_like_a_compressed_backup_is_refused_at_build() {
+        let dir = tempdir();
+        let p = dir.path();
+        for name in ["x.bak.gz", "x.BAK.GZ", "x.html~.br", "x.old.gz.zst"] {
+            std::fs::write(p.join(name), b"x").unwrap();
+            let mut s = schema(p, None);
+            s.index = vec![name.to_owned()];
+            let e = refused(&s);
+            assert!(
+                e.contains("index") && e.contains("non-hidden"),
+                "{name}: {e}"
+            );
+            let e = refused(&schema(p, Some(name)));
+            assert!(
+                e.contains("fallback") && e.contains("backup"),
+                "{name}: {e}"
+            );
+            let mut s = schema(p, None);
+            s.error_pages.insert(404, name.to_owned());
+            let e = refused(&s);
+            assert!(
+                e.contains("error_pages 404") && e.contains("backup"),
+                "{name}: {e}"
+            );
+        }
+        // An ordinary compressed file may be any of the three.
+        std::fs::write(p.join("x.html.gz"), b"x").unwrap();
+        let mut s = schema(p, Some("x.html.gz"));
+        s.index = vec!["x.html.gz".to_owned()];
+        s.error_pages.insert(404, "x.html.gz".to_owned());
+        assert!(StaticFilesConfig::from_schema("t", &s).is_ok());
+    }
+
+    // Regression caught: the built-in lookups that do not go through `never_served`
+    // (`index_of`, `fall_back`) open a backup's compressed copy when handed one.
+    #[test]
+    fn is_hidden_covers_compressed_copies_whoever_asks() {
+        for name in [
+            "x.bak.gz",
+            "x.bak.br",
+            "x.bak.zst",
+            "x.BAK.GZ",
+            "x~.gz",
+            "x.swp.gz.br",
+            "x.ba\u{212a}.gz",
+            "~.gz",
+        ] {
+            assert!(is_hidden(name), "{name}");
+            assert!(has_hidden_segment(&format!("d/{name}/y.txt")), "{name}");
+        }
+        for name in [
+            "x.gz",
+            "app.js.gz",
+            "bak.gz",
+            "x.bak.gzip",
+            "x.bakgz",
+            "x.gz.txt",
+        ] {
+            assert!(!is_hidden(name), "{name}");
+        }
+    }
+
+    // Regression caught: HEAD on an error reads the whole page to throw it away; or its
+    // status or headers differ from GET's.
+    #[tokio::test]
+    async fn head_on_an_error_matches_get_and_does_not_read_the_page() {
+        let dir = pages_root();
+        let p = dir.path();
+        let big = std::fs::File::create(p.join("big.bin")).unwrap();
+        big.set_len(MAX_FILE_LEN + 1).unwrap();
+        let h = pages_handler(p, &ALL_PAGES, &[]);
+        for path in ["/missing", "/big.bin", "/.env"] {
+            let get = h.run(&request(Method::GET, path)).await;
+            let head = h.run(&request(Method::HEAD, path)).await;
+            assert_eq!(head.status(), get.status(), "{path}");
+            assert_eq!(head.headers(), get.headers(), "{path}");
+            assert!(!get.body().is_empty() && head.body().is_empty(), "{path}");
+        }
+        // A page that cannot be sent: both say so the same way.
+        let f = std::fs::File::create(p.join("errors/404.html")).unwrap();
+        f.set_len(MAX_FILE_LEN + 1).unwrap();
+        for method in [Method::GET, Method::HEAD] {
+            let r = h.run(&request(method, "/missing")).await;
+            assert_bare(r, StatusCode::NOT_FOUND, "over the cap").await;
+        }
+        f.set_len(5).unwrap();
+        // The read itself, counted on this thread.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root = rustix::fs::open(p, flags, Mode::empty()).unwrap();
+        let reads = || ERROR_PAGE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        let (media, bytes) = error_page(&root, "errors/404.html", &[], false).unwrap();
+        assert_eq!((media, bytes.len()), ("text/html; charset=utf-8", 0));
+        assert_eq!(reads(), before, "HEAD read the page");
+        let (media, bytes) = error_page(&root, "errors/404.html", &[], true).unwrap();
+        assert_eq!((media, bytes.len()), ("text/html; charset=utf-8", 5));
+        assert_eq!(reads(), before + 1);
+    }
+
+    // Regression caught: only a file over the cap reaches the 500 page; when the blocking
+    // lookup itself fails (`Resolved::Failed`) the 500 has no page, or the page is skipped
+    // because the failed task is asked for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lookup_is_a_500_with_its_page() {
+        let dir = pages_root();
+        let mut h = pages_handler(dir.path(), &ALL_PAGES, &[]);
+        h.before_open = Some(Arc::new(|| {
+            panic!("the lookup failed (expected in this test)")
+        }));
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(header(&r, CONTENT_TYPE), "text/html; charset=utf-8");
+        assert_eq!(body(r).await, b"<h1>broken</h1>");
+        let r = h.run(&request(Method::HEAD, "/a.txt")).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body(r).await.is_empty());
+        // Without a 500 page: the bare status.
+        let mut h = pages_handler(dir.path(), &[(404, "errors/404.html")], &[]);
+        h.before_open = Some(Arc::new(|| {
+            panic!("the lookup failed (expected in this test)")
+        }));
+        let r = h.run(&request(Method::GET, "/a.txt")).await;
+        assert_bare(r, StatusCode::INTERNAL_SERVER_ERROR, "no page").await;
     }
 }

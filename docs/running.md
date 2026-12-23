@@ -3055,11 +3055,18 @@ then = [{ handler = "docs" }]
 - Hidden and backup files are never served: a request path with a segment that starts
   with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
   `.well-known`, or a segment that ends in `~`, `.swp`, `.swo`, `.bak`, `.orig`, `.old`, `.tmp` or `.save`
-  (in any letter case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
-  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
-  way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
-  long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
-  refused at load.
+  (in any letter case) is a 404, and never falls back to `fallback`. A compressed copy of
+  such a file is refused the same way: `.gz`, `.br` and `.zst` endings are taken off
+  before the name is judged, however many there are, so `/site.bak.gz`,
+  `/notes.txt~.gz` and `/dump.old.gz.br` are 404s, while an ordinary `/app.js.gz` is
+  served. The check runs on the decoded path,
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Names are folded the
+  way a case-insensitive filesystem (APFS, NTFS) folds them: letter case, and the
+  characters such a filesystem reads as ASCII letters (the long s, the sharp s as `ss`,
+  the Kelvin sign, the ligatures U+FB00 to U+FB06, the dotted and dotless i). So
+  `/config.php.%C5%BFwp` (a long s, U+017F) is `config.php.swp` and refused. A name is
+  never refused for holding one of these characters; only what it folds to is judged. A
+  `fallback` with such a name is refused at load.
 - A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
   a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
   character and the like) is a 404 that never falls back, because a case-insensitive
