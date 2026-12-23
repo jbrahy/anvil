@@ -287,6 +287,24 @@ pub(crate) struct LocalParts {
     pub outcome: OutcomeKind,
 }
 
+impl LocalParts {
+    /// The `Content-Length` to send when the request's method is `method`: the body's
+    /// length, or none where naming it would be wrong.
+    ///
+    /// None on a 204 (RFC 9110 section 8.6). None either for a handler's answer to a HEAD
+    /// and for its 304 when it handed over no body: a handler may leave out a body that is
+    /// not sent, so the length of the GET's or the 200's body is then unknown, and a
+    /// length that is not that one must not be sent (section 8.6; a cache may store it, or
+    /// drop its copy over it). A handler that hands over the body of the GET gets its
+    /// length sent. Every other local answer is built by anvil with the body a GET gets.
+    pub(crate) fn content_length(&self, method: &Method) -> Option<usize> {
+        let withheld = self.outcome == OutcomeKind::Handler
+            && self.body.is_empty()
+            && (method == Method::HEAD || self.status == StatusCode::NOT_MODIFIED);
+        (self.status != StatusCode::NO_CONTENT && !withheld).then_some(self.body.len())
+    }
+}
+
 fn date() -> HeaderValue {
     HeaderValue::from_str(&httpdate::fmt_http_date(SystemTime::now()))
         .expect("an HTTP date is a valid header value")

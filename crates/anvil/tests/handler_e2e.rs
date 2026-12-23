@@ -1023,6 +1023,59 @@ async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() 
     }
 }
 
+/// `anvil` with one `static_files` handler, `files`, over `root`, answering every path; `keys`
+/// are further lines of its block.
+async fn start_static(proto: Proto, root: &std::path::Path, keys: &str) -> Server {
+    let mut opts = Opts::new(proto);
+    opts.top = format!(
+        "[handlers.static_files.files]\nroot = {:?}\n{keys}\n",
+        root.display().to_string()
+    );
+    opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                  then = [{ handler = \"files\" }]\n"
+        .into();
+    start(opts).await
+}
+
+/// Regression (found by the 4a-1 end to end tests): `static_files` answered a HEAD and
+/// sent a 304 with `Content-Length: 0`, whatever the file's length, because the handler
+/// leaves the body out and anvil wrote the length of what it was handed. RFC 9110 section
+/// 8.6 forbids a length there that is not the GET's or the 200's (a cache may store it,
+/// or drop its copy). A handler's HEAD or 304 answer without a body now names no length,
+/// on both protocols; one that hands over its body keeps the true length
+/// (`http1_framing_is_that_of_a_local_answer`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_head_or_304_without_a_body_names_no_length() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::write(p.join("a.txt"), "hello static").unwrap();
+    std::fs::write(p.join("404.html"), "<h1>no such page</h1>").unwrap();
+    for proto in PROTOS {
+        let s = start_static(proto, p, "error_pages = { 404 = \"404.html\" }").await;
+        let full = s.get(proto, "/a.txt").await;
+        assert_eq!(full.header("content-length"), Some("12"), "{proto:?}");
+        let etag = full.header("etag").unwrap().to_owned();
+        let current = ("if-none-match", etag.as_str());
+        for (method, path, header, status) in [
+            ("HEAD", "/a.txt", None, 200),
+            ("HEAD", "/a.txt", Some(("range", "bytes=2-5")), 206),
+            ("GET", "/a.txt", Some(current), 304),
+            ("HEAD", "/a.txt", Some(current), 304),
+            ("HEAD", "/missing", None, 404),
+        ] {
+            let what = format!("{proto:?} {method} {path} {header:?}");
+            let headers: Vec<_> = header.into_iter().collect();
+            let r = s.send(proto, method, path, &headers).await;
+            assert_eq!(r.status, status, "{what}");
+            assert_eq!(r.body, "", "{what}");
+            assert_eq!(r.header("content-length"), None, "{what}");
+        }
+        // The bodies themselves keep their lengths.
+        let r = s.get(proto, "/missing").await;
+        assert_eq!(r.header("content-length"), Some("21"), "{proto:?}");
+    }
+}
+
 // ---- HTTP/2 response bodies a client does not take ----
 
 /// A server over a `static_files` root holding `/s/big.bin` (1 MiB) and `/s/small.bin`

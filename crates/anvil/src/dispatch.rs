@@ -546,6 +546,7 @@ async fn send_parts<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     close: bool,
     entry: &mut Entry<'_>,
 ) -> bool {
+    let cl = parts.content_length(&head.method).map(|n| n as u64);
     let LocalParts {
         status,
         headers,
@@ -556,7 +557,6 @@ async fn send_parts<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     let len = body.len() as u64;
     let written = match response_framing(&head.method, head.version, status, Some(len)) {
         ResponseFraming::Empty => {
-            let cl = (status != StatusCode::NO_CONTENT).then_some(len);
             let empty = http_body_util::Empty::<Bytes>::new();
             conn.write_response(status, &headers, ResponseFraming::Empty, cl, close, empty)
                 .await
