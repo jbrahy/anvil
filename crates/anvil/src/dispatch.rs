@@ -7,6 +7,7 @@ use crate::core::{
     fail, handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream,
     tarpit_delay,
 };
+use crate::forward_auth::{self, AuthAnswer, AuthGate};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -14,7 +15,7 @@ use crate::tarpit::Held;
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
-use anvil_policy::{Decision, Outcome, RequestFacts};
+use anvil_policy::{AuthPlan, Decision, Outcome, RequestFacts};
 use anvil_proxy::tunnel::{self, Meter, TunnelEnd};
 use anvil_proxy::{ClientSlot, PendingUpgrade, ProxyBody};
 use bytes::Bytes;
@@ -206,8 +207,35 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         decide(&rt, &tables, conn_tables, listener, &facts)
     };
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
-    // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let scheme = transport.scheme();
+    // Nothing below may answer a gated request before this returns: no handler, no upstream,
+    // no interim response, and (phase 5) no cache lookup.
+    let asked = Instant::now();
+    let auth = forward_auth::gate(&rt, &decision, &facts, &head.valid, scheme).await;
+    if let Some(plan) = &decision.auth {
+        if let AuthPlan::Gate(fa) = plan {
+            entry.auth_upstream = Some(&fa.upstream);
+        }
+        entry.auth_ms = Some(millis(asked.elapsed()));
+    }
+    match auth {
+        AuthGate::Open => {}
+        AuthGate::Answer(answer) => {
+            let AuthAnswer { parts, log, term } = *answer;
+            entry.auth = Some(log);
+            entry.term = term;
+            // The app was never contacted.
+            entry.upstream = None;
+            // A body the client may still send is never read: close after answering, so
+            // its bytes are never taken for a new request.
+            let close = !head.keep_alive || unread_body(head);
+            let close = send_parts(conn, head, parts, close, &mut entry).await;
+            answered(&mut applied, &entry);
+            shared.log.record(entry, start);
+            return close;
+        }
+    }
+    // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402) => {

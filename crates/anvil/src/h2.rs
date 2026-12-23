@@ -3,19 +3,20 @@
 //! validated, checked against the certificate's names, evaluated, and answered locally or
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
-use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
+use crate::access_log::{AccessLog, AuthLog, Entry, OutcomeKind, Term, X402Log, millis};
 use crate::body_room::{ConnRoom, Held};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
     send_upstream, tarpit_delay,
 };
+use crate::forward_auth::{self, AuthAnswer, AuthGate};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
-use anvil_policy::{Decision, Outcome, RequestFacts};
+use anvil_policy::{AuthPlan, Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
 use bytes::{Buf, Bytes};
 use http::header::{CONTENT_LENGTH, COOKIE};
@@ -281,6 +282,11 @@ struct StreamLog {
     limited: Option<String>,
     /// The handler the stream was given to.
     handler: Option<String>,
+    /// What the `forward_auth` gate did; `None` when the stream was not gated.
+    auth: Option<AuthLog>,
+    /// The auth upstream's name.
+    auth_upstream: Option<String>,
+    auth_ms: Option<u64>,
     /// Error accounting owed once the status is known.
     applied: Applied,
     /// A response was handed to hyper.
@@ -313,6 +319,9 @@ impl StreamLog {
             payer: None,
             limited: None,
             handler: None,
+            auth: None,
+            auth_upstream: None,
+            auth_ms: None,
             applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
@@ -362,6 +371,9 @@ impl Drop for StreamLog {
         entry.payer = self.payer.take();
         entry.limited = self.limited.take();
         entry.handler = self.handler.as_deref();
+        entry.auth = self.auth;
+        entry.auth_upstream = self.auth_upstream.as_deref();
+        entry.auth_ms = self.auth_ms;
         self.log.record(entry, self.start);
     }
 }
@@ -452,6 +464,32 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             log.handler = Some(name.clone());
         }
         _ => {}
+    }
+    // Nothing below may answer a gated request before this returns: no handler, no upstream,
+    // no interim response, and (phase 5) no cache lookup.
+    let asked = std::time::Instant::now();
+    let auth = forward_auth::gate(&rt, &decision, &facts, &valid, "https").await;
+    if let Some(plan) = &decision.auth {
+        if let AuthPlan::Gate(fa) = plan {
+            log.auth_upstream = Some(fa.upstream.clone());
+        }
+        log.auth_ms = Some(millis(asked.elapsed()));
+    }
+    match auth {
+        AuthGate::Open => {}
+        AuthGate::Answer(answer) => {
+            let AuthAnswer {
+                parts,
+                log: auth,
+                term,
+            } = *answer;
+            log.auth = Some(auth);
+            log.term = term;
+            log.outcome = parts.outcome;
+            // The app was never contacted.
+            log.upstream = None;
+            return Ok(local(parts, &method, log, limit));
+        }
     }
     // Room for a handler's answer, which is whole in memory until it is taken. Before the
     // payment gate: no verified payment waits for it.

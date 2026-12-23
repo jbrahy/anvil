@@ -287,6 +287,7 @@ mod tests {
                 upstream: "u".into(),
             },
             payment: None,
+            auth: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: ops,
             response_ops: vec![],

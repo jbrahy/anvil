@@ -94,6 +94,8 @@ pub struct Decision {
     pub outcome: Outcome,
     /// Set by the `x402` action; always `None` when the outcome is `Deny`.
     pub payment: Option<Payment>,
+    /// Set by `forward_auth`; always `None` when the outcome is `Deny` or `Tarpit`.
+    pub auth: Option<crate::forward_auth::AuthPlan>,
     pub client_ip: IpAddr,
     pub request_ops: Vec<HeaderOp>,
     pub response_ops: Vec<ResponseOp>,
@@ -393,6 +395,7 @@ impl Policy {
             return Decision {
                 outcome,
                 payment: None,
+                auth: None,
                 client_ip: w.state.client_ip,
                 request_ops: w.ops,
                 response_ops: Vec::new(),
@@ -468,6 +471,7 @@ impl Policy {
         Decision {
             outcome,
             payment,
+            auth: None,
             client_ip: w.state.client_ip,
             request_ops: w.ops,
             response_ops,

@@ -5,6 +5,7 @@ use crate::forwarding::CLIENT_FORWARDING_HEADERS;
 use anvil_config::schema::{ForwardAuthAction, OnDeny, Upstream};
 use http::{HeaderName, HeaderValue, Uri};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the whole auth subrequest may take when the action sets no `timeout`.
@@ -35,6 +36,16 @@ pub struct ForwardAuth {
     pub on_deny: AuthDeny,
     /// Bounds the whole subrequest.
     pub timeout: Duration,
+}
+
+/// What the `forward_auth` rules a request met ask of the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthPlan {
+    /// Ask this action's auth service before anything answers the request.
+    Gate(Arc<ForwardAuth>),
+    /// Two different `forward_auth` actions marked the request: it is refused, never
+    /// judged by one of them.
+    Conflict,
 }
 
 /// What a client gets when the auth service answers 401 or 403.

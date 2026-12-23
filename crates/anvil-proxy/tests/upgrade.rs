@@ -108,6 +108,7 @@ fn upgrade_headers_forwarded_unchanged_when_flagged() {
             upstream: "u".into(),
         },
         payment: None,
+        auth: None,
         client_ip: "203.0.113.9".parse().unwrap(),
         request_ops: vec![],
         response_ops: vec![],

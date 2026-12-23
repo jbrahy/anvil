@@ -26,7 +26,7 @@ pub use compile::{
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use forward_auth::{
-    AuthDeny, DEFAULT_FORWARD_AUTH_TIMEOUT, ForwardAuth, MAX_FORWARD_AUTH_NAME,
+    AuthDeny, AuthPlan, DEFAULT_FORWARD_AUTH_TIMEOUT, ForwardAuth, MAX_FORWARD_AUTH_NAME,
     MAX_FORWARD_AUTH_NAMES, MAX_FORWARD_AUTH_REDIRECT, MAX_FORWARD_AUTH_URI,
 };
 pub use forwarding::CLIENT_FORWARDING_HEADERS;

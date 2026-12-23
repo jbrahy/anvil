@@ -2,6 +2,7 @@
 //! that starts `serve` on an ephemeral loopback port, and a raw TCP client.
 #![allow(dead_code)]
 
+pub mod forward_auth;
 pub mod ports;
 pub mod x402;
 

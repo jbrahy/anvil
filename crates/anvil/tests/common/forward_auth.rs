@@ -1,0 +1,74 @@
+//! Shared `forward_auth` test support: anvil in front of two recording upstreams on
+//! loopback, the app and a scripted auth service.
+#![allow(dead_code)]
+
+use super::*;
+
+pub struct T {
+    pub anvil: Anvil,
+    pub app: Upstream,
+    pub auth: Upstream,
+}
+
+/// What the app answers when a request reaches it.
+pub const APP_BODY: &str = "the app's page";
+
+/// Upstreams `app` and `auth`, site `app` as the default site of listener `http`, and one
+/// listener rule that matches every request and gates it. `fa` is the inside of the
+/// forward_auth table after `upstream` and `uri`; `extra` is appended config.
+pub fn cfg(app: SocketAddr, auth: SocketAddr, fa: &str, extra: &str) -> String {
+    let fa = if fa.is_empty() {
+        String::new()
+    } else {
+        format!(", {fa}")
+    };
+    format!(
+        r#"[upstreams.app]
+servers = ["{app}"]
+
+[upstreams.auth]
+servers = ["{auth}"]
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+
+[[listeners.rules]]
+then = [{{ forward_auth = {{ upstream = "auth", uri = "/verify"{fa} }} }}]
+{extra}
+"#
+    )
+}
+
+/// anvil with `cfg`'s config: the app answers 200 with `APP_BODY`, the auth service runs
+/// `auth_reply` for each request it gets.
+pub async fn setup(
+    auth_reply: impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static,
+    fa: &str,
+    extra: &str,
+) -> T {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(auth_reply).await;
+    let anvil = start(&cfg(app.addr, auth.addr, fa, extra)).await;
+    T { anvil, app, auth }
+}
+
+/// A response with `status`, `headers` and a Content-Length `body`.
+pub fn answer(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<Step> {
+    let reason = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Status");
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut out = out.into_bytes();
+    out.extend_from_slice(body);
+    vec![Step::Write(out)]
+}
