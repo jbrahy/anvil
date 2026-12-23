@@ -1893,6 +1893,22 @@ fn validate_refuses_a_gate_behind_a_match_all_terminal_rule() {
     }
 }
 
+/// No control character but the line ends, and no line that reads as a gate: what stderr
+/// must look like whatever a config name, a path or a request value holds.
+#[track_caller]
+fn assert_no_forgery(text: &str) {
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.starts_with("auth:") || l.starts_with("forward_auth ")),
+        "{text}"
+    );
+}
+
 /// The text a forged gate line would be made of.
 const FORGED: &str = "auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond";
 
@@ -1921,17 +1937,17 @@ fn explain_escapes_control_characters() {
     .unwrap();
     let listener = format!("web\n{FORGED}\u{1b}[31m");
     let run = |path: &str| {
-        let out = anvil()
+        let a = anvil()
             .arg("explain")
             .arg(&cfg)
             .args(["--listener", &listener, "--host", "a.example.test"])
             .args(["--path", path])
             .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        String::from_utf8(out).unwrap()
+            .success();
+        assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
+        let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+        assert_no_forgery(&out);
+        out
     };
     // The query is a request value from the command line, printed through `{uri}`.
     let query = format!("q=1\n{FORGED}\u{1b}[31m");
@@ -2010,8 +2026,9 @@ fn validate_v_escapes_control_characters_in_names() {
         .arg(&cfg)
         .assert()
         .success();
+    assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
     let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
-    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
     let lines: Vec<&str> = out
         .lines()
         .filter(|l| l.starts_with("forward_auth "))
@@ -2111,5 +2128,157 @@ fn explain_notes_a_rate_matcher_it_assumed_away() {
          request: set x-a: 1\n\
          auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
          client_ip: 203.0.113.9\n"
+    );
+}
+
+/// A TOML basic string holding `s`.
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What a hostile name is made of here: a line end, a forged gate line of each kind, ESC.
+/// No `/`, so it is also a directory name.
+const HOSTILE: &str =
+    "x\nforward_auth listener \"web\" rule 9: forged\nauth: forward_auth forged\u{1b}[31m";
+
+/// [S] Regression caught: `validate -v` printing a path raw. A list file in a directory
+/// whose name holds a line end put a forged `forward_auth` line and an ESC on stdout,
+/// through the sandbox preview.
+#[test]
+fn validate_v_escapes_paths_in_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = dir.path().join(HOSTILE);
+    std::fs::create_dir(&hostile).unwrap();
+    std::fs::write(hostile.join("hosts.list"), "a.example.test\n").unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.app]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"app\"\n\
+             [lists.l]\nfile = {}\nkind = \"host\"\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n",
+            toml_string(hostile.join("hosts.list").to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let a = anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success();
+    let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    // The path is in the output, on one line.
+    assert!(out.contains("x\\nforward_auth listener "), "{out}");
+    assert_no_forgery(&out);
+    assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
+}
+
+/// [S] Regression caught: a diagnostic or a warning on stderr printing config text raw, so
+/// a name or a path with a line end adds lines of its own to what `validate`, `explain`
+/// and `run` report, and an ESC reaches the terminal.
+#[test]
+fn diagnostics_and_warnings_escape_config_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    let hostile = toml_string(HOSTILE);
+    // Three refusals, each quoting the hostile text: an `extra_read` path, a static root
+    // under a handler of that name, and a rule's handler.
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global.sandbox]\nextra_read = [{}]\n\
+             [handlers.static_files.{hostile}]\nroot = {}\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\n\
+             [[listeners.rules]]\nthen = [{{ handler = {hostile} }}]\n",
+            toml_string(&format!("/nonexistent/{HOSTILE}")),
+            toml_string(&format!("/nonexistent/{HOSTILE}")),
+        ),
+    )
+    .unwrap();
+    let explain = ["--listener", "web", "--host", "a.test", "--path", "/"];
+    for (command, rest) in [
+        ("validate", &[][..]),
+        ("explain", &explain[..]),
+        ("run", &[][..]),
+    ] {
+        let a = anvil()
+            .arg(command)
+            .arg(&cfg)
+            .args(rest)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("");
+        let stderr = String::from_utf8(a.get_output().stderr.clone()).unwrap();
+        assert_no_forgery(&stderr);
+        // Every line is a diagnostic of its own, and the hostile text is in them.
+        assert!(stderr.lines().count() >= 2, "{command}: {stderr}");
+        assert!(
+            stderr.lines().all(|l| l.starts_with("error: ")),
+            "{command}: {stderr}"
+        );
+        assert!(
+            stderr.contains("x\\nforward_auth listener "),
+            "{command}: {stderr}"
+        );
+    }
+
+    // A warning: a very broad trusted-proxy list under a hostile name. The config loads.
+    std::fs::write(dir.path().join("proxies.txt"), "0.0.0.0/0\n").unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.up]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"up\"\n\
+             [lists.{hostile}]\nfile = \"proxies.txt\"\nkind = \"cidr\"\n\
+             [trusted_proxies.edge]\nlist = {hostile}\nheader = \"X-Real\"\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n"
+        ),
+    )
+    .unwrap();
+    for flags in [&[][..], &["-v"][..]] {
+        let a = anvil()
+            .arg("validate")
+            .args(flags)
+            .arg(&cfg)
+            .assert()
+            .success();
+        let stderr = String::from_utf8(a.get_output().stderr.clone()).unwrap();
+        assert_no_forgery(&stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.starts_with("warning: trusted_proxies list \"x\\nforward_auth listener "),
+            "{stderr}"
+        );
+        let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+        assert_no_forgery(&out);
+    }
+
+    // An ordinary diagnostic, non-ASCII letter included, is printed as it is.
+    std::fs::write(
+        &cfg,
+        "[[listeners]]\nname = \"café\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners.rules]]\nthen = [{ handler = \"echo\" }]\n",
+    )
+    .unwrap();
+    let a = anvil().arg("validate").arg(&cfg).assert().code(1);
+    assert_eq!(
+        String::from_utf8(a.get_output().stderr.clone()).unwrap(),
+        format!(
+            "error: {}: listener \"caf\u{e9}\" rule 1: unknown handler \"echo\": it is not built in or \
+             not configured\n",
+            cfg.display()
+        )
     );
 }

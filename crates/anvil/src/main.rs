@@ -121,6 +121,39 @@ enum ImportFrom {
     },
 }
 
+/// `s` with every control character written as an escape (`\n`, `\u{1b}`) and nothing else
+/// changed. A name in a config is a TOML key or string with no character rule, and a
+/// request value comes from the command line: printed raw, a newline in one starts a line
+/// of its own (an `auth:` line on a path nothing gates) and an ESC drives the terminal.
+/// A path, a diagnostic and a warning carry the same text.
+fn printable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `println!` of one line of `validate` or `explain` that can hold config text, a path or
+/// a request value: its control characters are escaped, so it stays one line.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        println!("{}", printable(&format!($($arg)*)))
+    };
+}
+
+/// `eprintln!` of one diagnostic, error or warning, escaped like `say!`. No diagnostic is
+/// more than one line on purpose, so a line end inside one is always config text.
+macro_rules! complain {
+    ($($arg:tt)*) => {
+        eprintln!("{}", printable(&format!($($arg)*)))
+    };
+}
+
 /// Split on the first ':' and trim the value.
 fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
     let (name, value) = s
@@ -140,7 +173,7 @@ fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
         .and_then(|loaded| anvil::compile_policy(&loaded).map(|policy| (loaded, policy)))
         .map_err(|diagnostics| {
             for d in diagnostics {
-                eprintln!("{d}");
+                complain!("{d}");
             }
             ExitCode::from(1)
         })
@@ -157,7 +190,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     // First, on the only thread: every thread inherits the block, and `run_opened` lifts it
     // once its handler is installed, so a SIGHUP during startup is a reload once serving.
     if let Err(e) = anvil::block_hangups() {
-        eprintln!("error: {e}");
+        complain!("error: {e}");
         return ExitCode::from(1);
     }
     // Invariant: this comes before anything that may spawn a thread (taking systemd's
@@ -165,7 +198,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     let passed = match anvil::systemd_listeners() {
         Ok(passed) => passed,
         Err(e) => {
-            eprintln!("error: {e}");
+            complain!("error: {e}");
             return ExitCode::from(1);
         }
     };
@@ -186,7 +219,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         Ok(compiled) => compiled,
         Err(code) => {
             if let Some(w) = &skipped_confd {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             return code;
         }
@@ -198,10 +231,10 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .init();
     if let Some(w) = &skipped_confd {
-        tracing::warn!("{w}");
+        tracing::warn!("{}", printable(w));
     }
     for w in policy.trusted_proxy_warnings() {
-        tracing::warn!("{w}");
+        tracing::warn!("{}", printable(&w));
     }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
     let workers = worker_threads();
@@ -220,7 +253,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            complain!("error: {e}");
             ExitCode::from(1)
         }
     }
@@ -511,7 +544,7 @@ fn unquoted(message: &str) -> String {
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
     let names: usize = plan.certs.iter().map(|c| c.names.len()).sum();
-    println!(
+    say!(
         "certificates: {names} names in {} certificates, {} cannot be issued",
         plan.certs.len(),
         plan.unissuable.len()
@@ -522,11 +555,11 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
     for c in &plan.certs {
         let how: Vec<&str> = c.challenges.iter().map(|ch| ch.name()).collect();
         for n in &c.names {
-            println!("  {n}: {}", how.join(", "));
+            say!("  {n}: {}", how.join(", "));
         }
     }
     for (n, why) in &plan.unissuable {
-        println!("  {n}: cannot be issued: {why}");
+        say!("  {n}: cannot be issued: {why}");
     }
 }
 
@@ -538,7 +571,7 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
     if anvil_acme::is_lets_encrypt(&acme.ca) {
         for n in plan.certs.iter().flat_map(|c| &c.names) {
             if !anvil_acme::limits::public_suffix_known(n) {
-                eprintln!(
+                complain!(
                     "warning: {n}: its suffix is not in the Public Suffix List; Let's Encrypt \
                      will refuse it"
                 );
@@ -571,7 +604,7 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
             })
             .collect();
         if !stuck.is_empty() {
-            eprintln!(
+            complain!(
                 "warning: certificate {dir}: anvil cannot renew {}; it is served until it \
                  expires",
                 stuck.join(", ")
@@ -604,22 +637,6 @@ fn timeout_text(d: std::time::Duration) -> String {
     }
 }
 
-/// `s` with every control character written as an escape (`\n`, `\u{1b}`) and nothing else
-/// changed. A name in a config is a TOML key or string with no character rule, and a
-/// request value comes from the command line: printed raw, a newline in one starts a line
-/// of its own (an `auth:` line on a path nothing gates) and an ESC drives the terminal.
-fn printable(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `validate -v`: one line per `forward_auth` action. The header lists are counted, not
 /// named: the line states how much is copied, and the names are in the config.
 fn print_forward_auths(policy: &Policy) {
@@ -631,7 +648,7 @@ fn print_forward_auths(policy: &Policy) {
                 format!("redirect to {}", String::from_utf8_lossy(target.as_bytes()))
             }
         };
-        println!(
+        say!(
             "forward_auth {rule}: GET {} on upstream {:?}, timeout {}, copies {} request and {} \
              response headers, on deny: {on_deny}",
             fa.uri,
@@ -655,9 +672,8 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             );
             if verbose {
                 for (name, spec) in policy.stick_tables() {
-                    println!(
-                        "table {}: up to {} entries, about {} bytes",
-                        printable(name),
+                    say!(
+                        "table {name}: up to {} entries, about {} bytes",
                         spec.table.size,
                         spec.estimated_bytes()
                     );
@@ -671,17 +687,17 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 cert_warnings(acme, &policy, verbose);
             }
             for w in anvil_policy::path_var_warnings(&loaded.config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             for w in policy.trusted_proxy_warnings() {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             if verbose {
                 for line in anvil::sandbox_preview(&loaded) {
-                    println!("{line}");
+                    say!("{line}");
                 }
             }
             ExitCode::SUCCESS
@@ -733,7 +749,7 @@ fn main() -> ExitCode {
         Command::Validate { config, verbose } => {
             // Said whether or not the config loads: a skipped conf.d is often why it does not.
             if let Some(w) = anvil_config::confd::skipped_confd_warning(&config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             validate(&config, verbose)
         }
@@ -751,7 +767,7 @@ fn main() -> ExitCode {
                 Err(code) => return code,
             };
             if !policy.has_listener(&listener) {
-                println!("error: unknown listener {listener:?}");
+                say!("error: unknown listener {listener:?}");
                 return ExitCode::from(2);
             }
             let (path, query) = match path.split_once('?') {
@@ -761,14 +777,14 @@ fn main() -> ExitCode {
             let host = match Host::parse(&host) {
                 Ok(h) => h,
                 Err(e) => {
-                    println!("error: {e:?}");
+                    say!("error: {e:?}");
                     return ExitCode::from(2);
                 }
             };
             let path = match NormalizedPath::parse(path) {
                 Ok(p) => p,
                 Err(e) => {
-                    println!("error: {e:?}");
+                    say!("error: {e:?}");
                     return ExitCode::from(2);
                 }
             };
@@ -786,13 +802,8 @@ fn main() -> ExitCode {
             };
             let (decision, trace, rate_rules) =
                 policy.explain_with_rate_rules(&listener, &facts, &anvil_policy::NoCounters);
-            // Every line of the answer goes through here: one line each, whatever a config
-            // name or a request value holds.
-            macro_rules! say {
-                ($($arg:tt)*) => {
-                    println!("{}", printable(&format!($($arg)*)))
-                };
-            }
+            // Every line of the answer is one line, whatever a config name or a request
+            // value holds: `say!` escapes it.
             for line in trace {
                 say!("{line}");
             }
