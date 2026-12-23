@@ -2686,7 +2686,8 @@ The first figure is the steady state. A restart or a binary upgrade of a node ad
 entries it counted. The old origin stops counting toward a read once its windows have aged out, but its
 memory stays with the entry until the entry expires or is evicted, or until another origin takes its place.
 An entry keeps at most 2 origins of one node, so 16 is 8 nodes with 2 each.
-Size the host for the first figure with room toward the second. An unshared table's line and figure are the same with or without `[peers]`.
+Size the host for the first figure with room toward the second. An unshared table's line and figure are
+the same with or without `[peers]`.
 
 ### Reload
 
@@ -2837,7 +2838,7 @@ addr = "10.0.0.11:7946"
 | `cert` | A PEM certificate chain; the first certificate is this node's. |
 | `key` | Its private key in PEM (PKCS#8, PKCS#1 or SEC1), not encrypted, alone in the file. |
 | `ca` | One or more PEM certificates: the only issuers trusted for peer links. |
-| `[peers.nodes.<name>]` `addr` | Another node's name (same rule as `name`) and its peers listener, a literal `ip:port`. At most 7. |
+| `[peers.nodes.<name>]` `addr` | Another node's name (same rule as `name`) and its peers listener, a literal `ip:port`; port 0 is refused (`must not use port 0`). At most 7. |
 
 All six are required except `nodes`, and there is no other setting: no cleartext mode, no way to skip
 verification, nothing to tune.
@@ -2924,8 +2925,9 @@ node's key, and none needs `ca.key`: keep it off the nodes, with `ca.srl` (the s
 **Every node lists every other node, and every pair needs a direct link.** A node sends what it counted
 itself, and gives a node back what that node counted earlier; it never passes on a third node's counts. So
 with `edge-a` linked to `edge-b` and `edge-b` to `edge-c` but no link between `edge-a` and `edge-c`, those
-two never see each other's counts. `validate` sees one node's config and cannot check this: read
-`show-peers` on every node after a change.
+two never see each other's counts. `validate` sees one node's config and cannot check this, and says so
+in one line whenever a node is listed (`peers: edge-a and 1 other node; the node list must be a full mesh
+...`): read `show-peers` on every node after a change.
 
 - At most 8 nodes, this one included: `validate` refuses more than 7 `[peers.nodes]`
   (`[peers] lists at most 7 other nodes`), and a node's own name among them.
@@ -3104,6 +3106,11 @@ peer's `disconnects` goes up by one. What to expect:
   of its own node**, which received the node's counts when its link connected. The upgraded node reads low
   by what the old process served on the connections it still held, until those windows age out; the other
   nodes read the full sum.
+- **The old process does not see what the new one counts either.** The two are not linked to each other,
+  no other node passes counts on, and a process ignores counts for a later process of its own node (if a
+  peer sends its whole tables to the old process meanwhile, they show in its `updates_ignored`). On the
+  connections it still holds, the old process enforces on its own count, the node's earlier ones and the
+  other nodes', so a client can get there what the new process served on top, until the drain ends.
 - The old process's last batch is lost when it exits, as at any exit.
 
 ### `show-peers`
@@ -3193,6 +3200,10 @@ this node lists. Keys are never written to a log, an error or an admin answer.
   a count it sends for a new key takes an entry like any other, so by sending enough keys of its own it
   fills a shared table and pushes other clients' entries out, counts and all (see
   [Memory and eviction](#memory-and-eviction)). A limited client whose entry goes starts again from zero.
+  It can do so fast: a link accepts up to 200 frames a second of 512 updates each, about 102,400 updates
+  a second (twice what an honest node sends), so one such node turns over a table of 100,000 entries in
+  about a second, and keeps doing it for as long as it is linked. Take a node whose key may be stolen
+  out of every other node's `[peers.nodes]` and reload them.
 
 ### What this is not
 
@@ -3215,7 +3226,7 @@ this node lists. Keys are never written to a log, an error or an admin answer.
 
 ```text
 vrrp_script anvil_alive {
-    script "/usr/bin/pgrep -x anvil"
+    script "/usr/bin/curl -fsS -o /dev/null --max-time 1 http://127.0.0.1:8080/healthz"
     interval 2
     fall 2
     rise 2
@@ -3236,6 +3247,11 @@ vrrp_instance edge {
 }
 ```
 
+The check is a real request: `/healthz` here is a path anvil answers itself, with a `respond` rule on a
+cleartext listener bound to `127.0.0.1:8080`; use a listener and path of your own. A check such as
+`pgrep -x anvil` only sees a process that is gone: an anvil that is running and no longer answering
+requests would keep the address.
+
 On the anvil side, give the client listeners a wildcard `bind` (`0.0.0.0:443`), so that a host serves the
 address the moment it gets it and can start without it. `[peers] bind` and each `addr` are the hosts' own
 addresses, never the one that moves. Both anvils run all the time and stay linked, so the standby already
@@ -3248,7 +3264,10 @@ point the check at a path each anvil answers itself. This is where a shared tabl
 client's requests land on several nodes, and without `shared = true` each node would allow the full limit.
 If the balancer connects to anvil itself and names the client in a header, every node needs the same
 [`[trusted_proxies]`](../README.md#trusted-proxies-and-client-ips) entry and a `set_real_ip` rule before
-its `track` rule. Without them every client counts under the balancer's address, on every node.
+its `track` rule. Without them every client counts under the balancer's address, on every node. **Put
+only the balancer's own addresses in that list**, never the range it sits in: whoever connects from a
+listed address chooses the client address its requests are counted under, and so walks past every
+per-client limit.
 
 ## WebSocket and HTTP/1 upgrades
 

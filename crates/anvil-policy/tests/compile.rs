@@ -2226,6 +2226,24 @@ fn peers_addresses_are_ip_and_port() {
     }
 }
 
+/// Regression caught (M8): a node `addr` with port 0 is accepted. Nothing listens on port
+/// 0, so the dial loop would try it for ever and the node would never be linked. `bind`
+/// may keep port 0: the system then picks the port.
+#[test]
+fn peers_node_addr_refuses_port_zero() {
+    let case = PeersCase::new();
+    for bad in ["192.0.2.12:0", "[2001:db8::12]:0"] {
+        let nodes = format!("[peers.nodes.edge-b]\naddr = \"{bad}\"");
+        peers_err(
+            &case.src(PEERS_HEAD, &nodes, SHARED_TABLE),
+            "[peers] nodes.edge-b.addr must not use port 0",
+        );
+    }
+    let head = PEERS_HEAD.replace(":7946", ":0");
+    assert_ne!(head, PEERS_HEAD, "the head has no port to replace");
+    assert!(compile(&case.src(&head, PEERS_NODE, SHARED_TABLE), FILES).is_ok());
+}
+
 /// Regression caught: a missing certificate, key or CA file passes `validate` and fails
 /// only when the link first starts.
 #[test]

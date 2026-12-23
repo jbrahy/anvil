@@ -606,6 +606,17 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
                 s.listeners, s.sites, s.upstreams, s.maps, s.map_entries, s.lists, s.list_entries
             );
+            if let Some(p) = loaded.config.peers.as_ref().filter(|p| !p.nodes.is_empty()) {
+                // One node's config cannot show whether the others list it.
+                let others = p.nodes.len();
+                let s = if others == 1 { "" } else { "s" };
+                println!(
+                    "peers: {} and {others} other node{s}; the node list must be a full mesh \
+                     (every node lists every other node), which validate cannot check from \
+                     one node's config",
+                    p.name
+                );
+            }
             if verbose {
                 // This node and the others: in the steady state, one origin each.
                 let nodes = loaded

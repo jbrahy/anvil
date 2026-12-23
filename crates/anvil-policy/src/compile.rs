@@ -822,10 +822,16 @@ impl Compiler<'_> {
                 Err(_) => msgs.push("[peers] bind must be an IP address and port".to_string()),
             }
             for (name, n) in &p.nodes {
-                if n.addr.parse::<SocketAddr>().is_err() {
-                    msgs.push(format!(
+                match n.addr.parse::<SocketAddr>() {
+                    // `bind` may use port 0 (the system picks one); an
+                    // address to dial cannot.
+                    Ok(a) if a.port() == 0 => {
+                        msgs.push(format!("[peers] nodes.{name}.addr must not use port 0"))
+                    }
+                    Ok(_) => {}
+                    Err(_) => msgs.push(format!(
                         "[peers] nodes.{name}.addr must be an IP address and port"
-                    ));
+                    )),
                 }
             }
             for (field, path) in [("cert", &p.cert), ("key", &p.key), ("ca", &p.ca)] {

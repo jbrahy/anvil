@@ -863,7 +863,23 @@ fn validate_prints_shared_table_memory_at_the_node_count() {
         two.contains("table alone: up to 1000 entries, about 384000 bytes\n"),
         "{two}"
     );
+    // M1: with a node listed, one line says what `validate` cannot check.
+    let mesh = |others: &str| {
+        format!(
+            "peers: edge-a and {others}; the node list must be a full mesh (every node lists \
+             every other node), which validate cannot check from one node's config\n"
+        )
+    };
+    assert_eq!(two.matches("full mesh").count(), 1, "{two}");
+    assert!(two.contains(&mesh("1 other node")), "{two}");
+    let plain = anvil().arg("validate").arg(&cfg).assert().success();
+    let plain = String::from_utf8(plain.get_output().stdout.clone()).unwrap();
+    assert!(
+        plain.contains(&mesh("1 other node")),
+        "also without -v: {plain}"
+    );
     let three = verbose(&["edge-b", "edge-c"]);
+    assert!(three.contains(&mesh("2 other nodes")), "{three}");
     assert!(
         three.contains(
             "table per_ip: up to 1000 entries, about 800000 bytes (shared by 3 nodes; at \
@@ -873,6 +889,7 @@ fn validate_prints_shared_table_memory_at_the_node_count() {
     );
     // No other node yet: this process's origin alone.
     let one = verbose(&[]);
+    assert!(!one.contains("full mesh"), "no node is listed: {one}");
     assert!(
         one.contains("about 576000 bytes (shared by 1 node; at most 2256000 bytes"),
         "{one}"
