@@ -468,7 +468,7 @@ pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic
 
 /// Lower-case header names that rules may not touch: they frame the message or
 /// are hop-by-hop, and hyper derives them itself.
-const PROXY_OWNED_HEADERS: [&str; 9] = [
+pub(crate) const PROXY_OWNED_HEADERS: [&str; 9] = [
     "content-length",
     "transfer-encoding",
     "connection",
@@ -1191,12 +1191,16 @@ impl Compiler<'_> {
                 self.used_handlers.insert(name.clone());
                 CompiledAction::Handler(name.clone())
             }
-            Action::ForwardAuth(_) => {
-                self.err(
-                    ctx,
-                    "forward_auth is not available in this build".to_string(),
-                );
-                return None;
+            Action::ForwardAuth(a) => {
+                match crate::forward_auth::compile(a, &self.loaded.config.upstreams) {
+                    Ok(fa) => CompiledAction::ForwardAuth(std::sync::Arc::new(fa)),
+                    Err(messages) => {
+                        for m in messages {
+                            self.err(ctx, m);
+                        }
+                        return None;
+                    }
+                }
             }
         })
     }

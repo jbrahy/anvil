@@ -1,0 +1,77 @@
+//! Header names only anvil may state on a forwarded request.
+
+/// Client-supplied headers dropped before proxying: forwarding information only anvil
+/// may state, and headers some backends (IIS, Symfony, Spring, Rack, Envoy, WebLogic,
+/// Next.js, client-IP libraries) honor to override the request path, method, scheme,
+/// host, client address or client certificate, or to skip framework middleware. A rule's
+/// `set_header` runs afterward, so an operator can still send any of them deliberately.
+pub const CLIENT_FORWARDING_HEADERS: [&str; 61] = [
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    // Path overrides.
+    "x-original-url",
+    "x-rewrite-url",
+    "x-forwarded-prefix",
+    "x-forwarded-uri",
+    "x-forwarded-path",
+    "x-original-uri",
+    "x-envoy-original-path",
+    "x-script-name",
+    // Method overrides: the upstream would act on a method no `method` matcher saw.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-forwarded-method",
+    "x-original-method",
+    // Scheme, host and server overrides.
+    "x-forwarded-server",
+    "x-forwarded-ssl",
+    "x-forwarded-scheme",
+    "x-forwarded-protocol",
+    "x-scheme",
+    "front-end-https",
+    "x-url-scheme",
+    "x-host",
+    "x-original-host",
+    "x-arr-ssl",
+    "cf-visitor",
+    // Client address overrides.
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "client-ip",
+    "x-originating-ip",
+    "x-forwarded",
+    "forwarded-for",
+    "proxy-client-ip",
+    "wl-proxy-client-ip",
+    "x-original-forwarded-for",
+    "x-proxyuser-ip",
+    "x-remote-ip",
+    "x-remote-addr",
+    "x-envoy-external-address",
+    "x-envoy-internal",
+    "cf-connecting-ipv6",
+    "cf-pseudo-ipv4",
+    "do-connecting-ip",
+    "x-appengine-user-ip",
+    "fly-client-ip",
+    "x-azure-clientip",
+    "x-azure-socketip",
+    // Client certificate claims and verdicts: anvil does not verify client certificates.
+    "x-ssl-client-cert",
+    "x-client-cert",
+    "x-forwarded-client-cert",
+    "x-forwarded-tls-client-cert",
+    "x-arr-clientcert",
+    "x-ssl-client-verify",
+    "x-client-verify",
+    "ssl-client-cert",
+    "x-ssl-client-dn",
+    // Framework-internal headers: Next.js skips its middleware (and any auth check in it)
+    // for a request carrying this one (CVE-2025-29927).
+    "x-middleware-subrequest",
+];

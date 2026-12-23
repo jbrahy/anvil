@@ -149,6 +149,10 @@ pub(crate) enum CompiledAction {
     },
     X402(Payment),
     Handler(String),
+    ForwardAuth(
+        #[expect(dead_code, reason = "read when the policy marks the decision: Task 4")]
+        std::sync::Arc<crate::forward_auth::ForwardAuth>,
+    ),
 }
 
 #[derive(Debug)]
@@ -682,6 +686,14 @@ impl Policy {
                 CompiledAction::Handler(name) => {
                     return RuleResult::Done(Terminal::Outcome(Outcome::Handler {
                         name: name.clone(),
+                    }));
+                }
+                // Fail closed until the gate exists: no auth service has been asked, so
+                // the request is refused here, before any later action or rule can answer
+                // it. Task 4 replaces this with a mark on the decision.
+                CompiledAction::ForwardAuth(_) => {
+                    return RuleResult::Done(Terminal::Outcome(Outcome::Deny {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
                     }));
                 }
                 // `site` in a site rule and `proxy` in a listener rule are not

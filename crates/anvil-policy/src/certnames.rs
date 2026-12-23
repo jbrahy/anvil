@@ -83,7 +83,8 @@ fn serves(actions: &[CompiledAction]) -> bool {
             | CompiledAction::SetRealIp { .. }
             | CompiledAction::Track(_)
             | CompiledAction::IncGpc { .. }
-            | CompiledAction::X402(_) => None,
+            | CompiledAction::X402(_)
+            | CompiledAction::ForwardAuth(_) => None,
         })
         .unwrap_or(true)
 }

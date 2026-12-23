@@ -77,6 +77,9 @@ const EXPECTED: &str = "
     action.respond.content_type action.respond.body action.deny action.track action.inc_gpc action.tarpit
     action.tarpit.status action.tarpit.delay action.tarpit.defaults action.x402
     action.x402.price action.x402.default_price action.handler
+    action.forward_auth action.forward_auth.copy_request action.forward_auth.copy_response
+    action.forward_auth.timeout action.forward_auth.on_deny=respond
+    action.forward_auth.on_deny=redirect
     response.set_header response.set_header.always response.set_header.not_always
     response.del_header response.replace_header
 ";
