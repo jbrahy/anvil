@@ -6,13 +6,23 @@
 //!
 //! The gate is closed: it asks no auth service yet, so every marked request is answered
 //! 503 and the app is never contacted.
+//!
+//! The parts of the open gate that do no I/O are here and tested: `subrequest` builds the
+//! question, `judge` reads the answer, `Allowed::apply` and `deny_parts` build what follows.
 
-use crate::access_log::{AuthLog, Term};
+use crate::access_log::{AuthLog, OutcomeKind, Term};
 use crate::core::{LocalParts, error_parts};
 use crate::runtime::Runtime;
-use anvil_message::ValidRequest;
-use anvil_policy::{AuthPlan, Decision, RequestFacts};
-use http::StatusCode;
+use anvil_message::{ValidRequest, strip_hop_by_hop};
+use anvil_policy::{AuthDeny, AuthPlan, Decision, ForwardAuth, RequestFacts};
+use anvil_proxy::ProxyBody;
+use bytes::Bytes;
+use http::header::{
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE, WWW_AUTHENTICATE,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Empty};
+use std::fmt;
 use std::sync::Arc;
 
 /// What the gate decided for one request.
@@ -59,16 +69,302 @@ pub(crate) async fn gate(
     }))
 }
 
+/// The most bytes of an auth response body anvil reads. A longer one is a bad answer.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+pub(crate) const MAX_AUTH_BODY: usize = 65536;
+/// The most bytes, names plus values, anvil takes from the headers of one auth answer.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+pub(crate) const MAX_AUTH_HEADER_BYTES: usize = 8192;
+
+const X_FORWARDED_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
+const X_FORWARDED_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+/// The subrequest: GET `fa.uri`, an empty body. `forwarded` is the client's headers as
+/// anvil forwards them, with no rule header operation applied. `None` when a typed value
+/// cannot be a header value (the caller answers 503).
+///
+/// The headers are every value of each `copy_request` name, then the method, the URI and
+/// the host of the typed request. Those four are inserted, never appended, so no copied
+/// value of the same name survives beside them. Nothing else is sent. Copied values and
+/// the client's URI (its query can hold a token) are marked sensitive.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+fn subrequest(
+    fa: &ForwardAuth,
+    forwarded: &HeaderMap,
+    facts: &RequestFacts<'_>,
+    valid: &ValidRequest,
+) -> Option<Request<ProxyBody>> {
+    let mut headers = HeaderMap::new();
+    for name in &fa.copy_request {
+        for value in forwarded.get_all(name) {
+            headers.append(name.clone(), sensitive(value));
+        }
+    }
+    let method = HeaderValue::from_str(facts.method.as_str()).ok()?;
+    let mut uri = String::from(valid.path.raw());
+    if let Some(query) = &valid.query {
+        uri.push('?');
+        uri.push_str(query);
+    }
+    let uri = sensitive(&HeaderValue::from_str(&uri).ok()?);
+    headers.insert(X_FORWARDED_METHOD, method);
+    headers.insert(X_FORWARDED_URI, uri);
+    headers.insert(X_FORWARDED_HOST, valid.host_header.clone());
+    headers.insert(HOST, valid.host_header.clone());
+
+    let mut req = Request::new(Empty::<Bytes>::new().map_err(Into::into).boxed());
+    *req.method_mut() = Method::GET;
+    *req.uri_mut() = fa.uri.clone();
+    *req.headers_mut() = headers;
+    Some(req)
+}
+
+/// A copy that `Debug` prints as `Sensitive` and HTTP/2 never indexes.
+fn sensitive(value: &HeaderValue) -> HeaderValue {
+    let mut value = value.clone();
+    value.set_sensitive(true);
+    value
+}
+
+/// The headers an allowed request carries to the app. `Debug` prints the names only.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+pub(crate) struct Allowed {
+    /// Every `copy_response` name, whether or not the auth answer had it.
+    names: Vec<HeaderName>,
+    /// What the auth answer stated: at most one value for a name.
+    set: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl Allowed {
+    /// Removes every header a `copy_response` name covers, then sets what the auth
+    /// service stated. A name the auth answer lacked therefore reaches the app absent,
+    /// whatever the client or a rule put there. `_` in a header's name counts as `-`:
+    /// `X_User` and `X-User` are one name to a CGI-style app.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from Task 7"))]
+    pub(crate) fn apply(&self, headers: &mut HeaderMap) {
+        let covered: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| self.covers(name))
+            .cloned()
+            .collect();
+        for name in covered {
+            headers.remove(name);
+        }
+        for (name, value) in &self.set {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+
+    /// True when `name`, with `_` read as `-`, is one of the listed names.
+    fn covers(&self, name: &HeaderName) -> bool {
+        let fold = |b: u8| if b == b'_' { b'-' } else { b };
+        self.names.iter().any(|listed| {
+            let (listed, name) = (listed.as_str().as_bytes(), name.as_str().as_bytes());
+            listed.len() == name.len() && listed.iter().zip(name).all(|(l, n)| *l == fold(*n))
+        })
+    }
+
+    /// Values as given, not marked sensitive: a test of `Debug` then tests `Debug`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(names: &[&str], set: &[(&str, &str)]) -> Allowed {
+        let name = |n: &str| HeaderName::from_bytes(n.as_bytes()).expect("a header name");
+        Allowed {
+            names: names.iter().map(|n| name(n)).collect(),
+            set: set
+                .iter()
+                .map(|(n, v)| (name(n), HeaderValue::from_str(v).expect("a header value")))
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for Allowed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set: Vec<&HeaderName> = self.set.iter().map(|(name, _)| name).collect();
+        f.debug_struct("Allowed")
+            .field("names", &self.names)
+            .field("set", &set)
+            .finish()
+    }
+}
+
+/// What an auth answer means. `Debug` prints no header value and no body.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+enum Verdict {
+    Allow(Allowed),
+    /// The auth service's refusal: its status, the three kinds of header a client may be
+    /// sent, and its whole body.
+    Deny {
+        status: StatusCode,
+        relay: HeaderMap,
+        body: Bytes,
+    },
+    /// Not an answer anvil vouches for: 503, term `auth_answer`.
+    Bad,
+}
+
+impl fmt::Debug for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Verdict::Allow(allowed) => f.debug_tuple("Allow").field(allowed).finish(),
+            Verdict::Deny {
+                status,
+                relay,
+                body,
+            } => f
+                .debug_struct("Deny")
+                .field("status", status)
+                .field("relay", &relay.keys().collect::<Vec<_>>())
+                .field("body_len", &body.len())
+                .finish(),
+            Verdict::Bad => f.write_str("Bad"),
+        }
+    }
+}
+
+/// The statuses the gate takes as a verdict: 2xx, 401 and 403. Every other is a 503.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+fn accepted(status: StatusCode) -> bool {
+    status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+}
+
+/// Judges a whole auth answer. The caller has checked `status` with `accepted` and read
+/// `body` to its end within `MAX_AUTH_BODY`; an answer that breaks either is `Bad` here
+/// too, so a caller's mistake refuses the request. Only a 2xx is ever `Allow`.
+///
+/// The hop-by-hop fields go first: a header the auth answer names in its own `Connection`
+/// field is not part of the answer.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+fn judge(fa: &ForwardAuth, status: StatusCode, mut headers: HeaderMap, body: Bytes) -> Verdict {
+    strip_hop_by_hop(&mut headers);
+    if body.len() > MAX_AUTH_BODY {
+        return Verdict::Bad;
+    }
+    if status.is_success() {
+        allow(fa, &headers)
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        deny(status, &headers, body)
+    } else {
+        Verdict::Bad
+    }
+}
+
+/// A 2xx: of the answer's headers only the `copy_response` names are read, one value
+/// each. Two values of one name are two identities, so the answer is bad.
+fn allow(fa: &ForwardAuth, headers: &HeaderMap) -> Verdict {
+    let mut set = Vec::new();
+    let mut bytes = 0usize;
+    for name in &fa.copy_response {
+        let mut values = headers.get_all(name).iter();
+        let Some(value) = values.next() else {
+            continue;
+        };
+        if values.next().is_some() {
+            return Verdict::Bad;
+        }
+        bytes += name.as_str().len() + value.len();
+        if bytes > MAX_AUTH_HEADER_BYTES {
+            return Verdict::Bad;
+        }
+        set.push((name.clone(), sensitive(value)));
+    }
+    Verdict::Allow(Allowed {
+        names: fa.copy_response.clone(),
+        set,
+    })
+}
+
+/// A 401 or 403: the challenge, the cookies and the first type of the body are kept for
+/// the client. A coded body is bad, since its `Content-Encoding` is not relayed.
+fn deny(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Verdict {
+    if headers.contains_key(CONTENT_ENCODING) {
+        return Verdict::Bad;
+    }
+    let mut relay = HeaderMap::new();
+    let mut bytes = 0usize;
+    let mut take = |name: HeaderName, value: &HeaderValue, value_out: HeaderValue| {
+        bytes += name.as_str().len() + value.len();
+        relay.append(name, value_out);
+        bytes <= MAX_AUTH_HEADER_BYTES
+    };
+    for name in [WWW_AUTHENTICATE, SET_COOKIE] {
+        for value in headers.get_all(&name) {
+            if !take(name.clone(), value, sensitive(value)) {
+                return Verdict::Bad;
+            }
+        }
+    }
+    if let Some(value) = headers.get(CONTENT_TYPE)
+        && !take(CONTENT_TYPE, value, value.clone())
+    {
+        return Verdict::Bad;
+    }
+    Verdict::Deny {
+        status,
+        relay,
+        body,
+    }
+}
+
+/// The client's answer to a `Deny` verdict, and what the log says of it.
+///
+/// Both forms start from `error_parts`: `Date` and only the decision's `always` set-header
+/// ops, so a rule's `del_header` or `replace_header` never runs on the auth service's
+/// cookie. What the gate states is inserted after them and wins over an `always` op of the
+/// same name. `Respond` sends the auth service's status, relayed headers and body, never
+/// cached and never without a type. `Redirect` sends a 302 to the configured target and
+/// nothing of the auth answer.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
+fn deny_parts(
+    fa: &ForwardAuth,
+    status: StatusCode,
+    relay: HeaderMap,
+    body: Bytes,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> (LocalParts, AuthLog) {
+    let no_store = HeaderValue::from_static("no-store");
+    match &fa.on_deny {
+        AuthDeny::Respond => {
+            let mut parts = error_parts(status, Some(decision), Some(facts));
+            let mut typed = false;
+            for (name, value) in &relay {
+                if name == CONTENT_TYPE {
+                    typed = true;
+                    parts.headers.insert(CONTENT_TYPE, value.clone());
+                } else {
+                    parts.headers.append(name.clone(), value.clone());
+                }
+            }
+            if !typed && !body.is_empty() {
+                let octets = HeaderValue::from_static("application/octet-stream");
+                parts.headers.insert(CONTENT_TYPE, octets);
+            }
+            parts.headers.insert(CACHE_CONTROL, no_store);
+            parts.body = body;
+            parts.outcome = OutcomeKind::Deny;
+            (parts, AuthLog::Denied)
+        }
+        AuthDeny::Redirect(target) => {
+            let mut parts = error_parts(StatusCode::FOUND, Some(decision), Some(facts));
+            parts.headers.insert(LOCATION, target.clone());
+            parts.headers.insert(CACHE_CONTROL, no_store);
+            parts.outcome = OutcomeKind::Redirect;
+            (parts, AuthLog::Redirected)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access_log::OutcomeKind;
     use crate::runtime::ReloadHandle;
     use anvil_policy::{
-        AuthDeny, DEFAULT_FORWARD_AUTH_TIMEOUT, ForwardAuth, Host, NormalizedPath, Outcome, Policy,
+        DEFAULT_FORWARD_AUTH_TIMEOUT, Host, NoCounters, NormalizedPath, Outcome, Policy,
         ResponseOp, Template,
     };
-    use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+    use http_body::Body;
 
     /// A runtime with the upstreams `app` and `auth`. Nothing listens on either port and
     /// the closed gate dials neither. The handle is kept so the runtime stays whole.
@@ -193,5 +489,719 @@ mod tests {
         assert_closed(&answer);
         assert_eq!(answer.log, AuthLog::Conflict);
         assert_eq!(answer.term, Term::Internal);
+    }
+
+    // The pure parts: the question, the judgment and the refusal.
+
+    const SECRET: &str = "s3cr3t-value";
+
+    fn names(list: &[&str]) -> Vec<HeaderName> {
+        list.iter()
+            .map(|n| HeaderName::from_bytes(n.as_bytes()).unwrap())
+            .collect()
+    }
+
+    /// Built by hand, so a test can list a name the compiler would refuse.
+    fn fa(copy_request: &[&str], copy_response: &[&str], on_deny: AuthDeny) -> ForwardAuth {
+        ForwardAuth {
+            upstream: "auth".into(),
+            uri: "/verify".parse().unwrap(),
+            copy_request: names(copy_request),
+            copy_response: names(copy_response),
+            on_deny,
+            timeout: DEFAULT_FORWARD_AUTH_TIMEOUT,
+        }
+    }
+
+    /// Every pair appended, so a name given twice has two values.
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn valid(host: &str, path: &str, query: Option<&str>) -> ValidRequest {
+        ValidRequest {
+            host: Host::parse(host).unwrap(),
+            host_header: HeaderValue::from_str(host).unwrap(),
+            path: NormalizedPath::parse(path).unwrap(),
+            query: query.map(str::to_owned),
+        }
+    }
+
+    fn facts<'a>(
+        method: &'a Method,
+        valid: &'a ValidRequest,
+        headers: &'a HeaderMap,
+    ) -> RequestFacts<'a> {
+        RequestFacts {
+            method,
+            host: &valid.host,
+            path: &valid.path,
+            query: valid.query.as_deref(),
+            headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        }
+    }
+
+    /// The subrequest for `method` on `a.test/p?q=1` with these forwarded headers.
+    fn ask(fa: &ForwardAuth, method: Method, forwarded: &HeaderMap) -> http::Request<ProxyBody> {
+        let valid = valid("a.test", "/p", Some("q=1"));
+        let raw = HeaderMap::new();
+        subrequest(fa, forwarded, &facts(&method, &valid, &raw), &valid).unwrap()
+    }
+
+    /// Every value of `name`, as text.
+    fn all(map: &HeaderMap, name: &str) -> Vec<String> {
+        map.get_all(name)
+            .iter()
+            .map(|v| String::from_utf8(v.as_bytes().to_vec()).unwrap())
+            .collect()
+    }
+
+    /// The header names of `map`, sorted, once each.
+    fn keys(map: &HeaderMap) -> Vec<&str> {
+        let mut keys: Vec<&str> = map.keys().map(HeaderName::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn allow(verdict: Verdict) -> Allowed {
+        match verdict {
+            Verdict::Allow(allowed) => allowed,
+            other => panic!("not an allow: {other:?}"),
+        }
+    }
+
+    fn deny(verdict: Verdict) -> (StatusCode, HeaderMap, Bytes) {
+        match verdict {
+            Verdict::Deny {
+                status,
+                relay,
+                body,
+            } => (status, relay, body),
+            other => panic!("not a deny: {other:?}"),
+        }
+    }
+
+    /// A proxied request with no response op.
+    fn plain_decision() -> Decision {
+        Decision {
+            response_ops: vec![],
+            ..decision(None)
+        }
+    }
+
+    /// `deny_parts` for a GET of `host` `path` `query`.
+    fn refuse(
+        fa: &ForwardAuth,
+        verdict: Verdict,
+        decision: &Decision,
+        (host, path, query): (&str, &str, Option<&str>),
+    ) -> (LocalParts, AuthLog) {
+        let (status, relay, body) = deny(verdict);
+        let valid = valid(host, path, query);
+        let raw = HeaderMap::new();
+        deny_parts(
+            fa,
+            status,
+            relay,
+            body,
+            decision,
+            &facts(&Method::GET, &valid, &raw),
+        )
+    }
+
+    const HERE: (&str, &str, Option<&str>) = ("a.test", "/p", Some("q=1"));
+
+    /// Regression caught: the auth service is asked with the client's method or body, or
+    /// at a path the request chose, or with a header anvil did not mean to send.
+    #[test]
+    fn subrequest_is_a_bodyless_get_of_the_fixed_uri() {
+        let forwarded = headers(&[
+            ("user-agent", "curl"),
+            ("content-length", "12"),
+            ("connection", "close"),
+        ]);
+        let req = ask(&fa(&[], &[], AuthDeny::Respond), Method::POST, &forwarded);
+        assert_eq!(req.method(), Method::GET);
+        assert_eq!(req.uri(), "/verify");
+        assert!(req.body().is_end_stream());
+        assert_eq!(req.body().size_hint().exact(), Some(0));
+        assert_eq!(
+            keys(req.headers()),
+            [
+                "host",
+                "x-forwarded-host",
+                "x-forwarded-method",
+                "x-forwarded-uri"
+            ]
+        );
+        assert_eq!(req.headers().len(), 4, "{:?}", req.headers());
+        assert_eq!(req.headers()["x-forwarded-method"], "POST");
+        assert_eq!(req.headers()["x-forwarded-uri"], "/p?q=1");
+        assert_eq!(req.headers()["x-forwarded-host"], "a.test");
+        assert_eq!(req.headers()["host"], "a.test");
+    }
+
+    /// [S] Regression caught: a client header the operator did not list reaches the auth
+    /// service, or a listed one loses a value.
+    #[test]
+    fn subrequest_copies_only_listed_names() {
+        let forwarded = headers(&[
+            ("cookie", "a=1"),
+            ("cookie", "b=2"),
+            ("authorization", "Bearer t"),
+            ("x-other", "leak"),
+        ]);
+        let fa = fa(&["cookie", "authorization"], &[], AuthDeny::Respond);
+        let req = ask(&fa, Method::GET, &forwarded);
+        assert_eq!(all(req.headers(), "cookie"), ["a=1", "b=2"]);
+        assert_eq!(all(req.headers(), "authorization"), ["Bearer t"]);
+        assert!(!req.headers().contains_key("x-other"));
+        assert_eq!(req.headers().len(), 7, "{:?}", req.headers());
+    }
+
+    /// [S] Regression caught: a client states the method, URI or host the auth service
+    /// judges, by sending the header anvil sets from the typed request.
+    #[test]
+    fn forwarded_method_uri_host_are_typed() {
+        let typed = [
+            "x-forwarded-method",
+            "x-forwarded-uri",
+            "x-forwarded-host",
+            "host",
+        ];
+        let forwarded = headers(&[
+            ("x-forwarded-method", "DELETE"),
+            ("x-forwarded-uri", "/admin"),
+            ("x-forwarded-host", "evil.example.test"),
+            ("host", "evil.example.test"),
+        ]);
+        let req = ask(&fa(&typed, &[], AuthDeny::Respond), Method::GET, &forwarded);
+        assert_eq!(all(req.headers(), "x-forwarded-method"), ["GET"]);
+        assert_eq!(all(req.headers(), "x-forwarded-uri"), ["/p?q=1"]);
+        assert_eq!(all(req.headers(), "x-forwarded-host"), ["a.test"]);
+        assert_eq!(all(req.headers(), "host"), ["a.test"]);
+        assert_eq!(req.headers().len(), 4, "{:?}", req.headers());
+    }
+
+    /// Regression caught: the auth service judges a path without its query, a query is
+    /// invented where there was none, or a fragment reaches either URI.
+    #[test]
+    fn subrequest_uri_keeps_the_query_and_no_fragment() {
+        let fixed = ForwardAuth {
+            uri: "/verify?realm=a#top".parse().unwrap(),
+            ..fa(&[], &[], AuthDeny::Respond)
+        };
+        let raw = HeaderMap::new();
+        let none = HeaderMap::new();
+
+        // As the drivers build it: the query of a parsed target, which has no fragment.
+        let target: http::Uri = "/p/a%20b?q=1&r=%2F#frag".parse().unwrap();
+        let with = valid("a.test", target.path(), target.query());
+        let req = subrequest(&fixed, &none, &facts(&Method::GET, &with, &raw), &with).unwrap();
+        assert_eq!(req.uri(), "/verify?realm=a");
+        assert_eq!(req.headers()["x-forwarded-uri"], "/p/a%20b?q=1&r=%2F");
+
+        let without = valid("a.test", "/p", None);
+        let req = subrequest(
+            &fixed,
+            &none,
+            &facts(&Method::GET, &without, &raw),
+            &without,
+        )
+        .unwrap();
+        assert_eq!(req.headers()["x-forwarded-uri"], "/p");
+
+        // An empty query is still a query.
+        let empty = valid("a.test", "/p", Some(""));
+        let req = subrequest(&fixed, &none, &facts(&Method::GET, &empty, &raw), &empty).unwrap();
+        assert_eq!(req.headers()["x-forwarded-uri"], "/p?");
+    }
+
+    /// Regression caught: a typed value that cannot be a header value is sent cut or
+    /// altered instead of the request being refused.
+    #[test]
+    fn subrequest_refuses_a_value_that_is_no_header_value() {
+        let bad = valid(
+            "a.test",
+            "/p",
+            Some("a\nx-forwarded-host: evil.example.test"),
+        );
+        let raw = HeaderMap::new();
+        let fa = fa(&[], &[], AuthDeny::Respond);
+        assert!(subrequest(&fa, &raw, &facts(&Method::GET, &bad, &raw), &bad).is_none());
+    }
+
+    /// [S] Regression caught: a client's own value of a header only the auth service may
+    /// set reaches the app, beside the auth value or because the auth service sent none.
+    #[test]
+    fn apply_removes_every_listed_name_then_sets() {
+        let mut h = headers(&[
+            ("x-user", "mallory"),
+            ("accept", "*/*"),
+            ("x-user", "mallory2"),
+            ("x-email", "m@example.test"),
+        ]);
+        Allowed::for_tests(&["x-user", "x-email"], &[("x-user", "alice")]).apply(&mut h);
+        assert_eq!(all(&h, "x-user"), ["alice"]);
+        assert!(!h.contains_key("x-email"));
+        assert_eq!(all(&h, "accept"), ["*/*"]);
+        assert_eq!(h.len(), 2, "{h:?}");
+    }
+
+    /// [S] Regression caught: `X_User` from the client reaches a handler or a CGI-style
+    /// app, which reads it as the `X-User` the auth service did not set.
+    #[test]
+    fn apply_folds_underscores() {
+        let mut h = HeaderMap::new();
+        h.append("x_user", HeaderValue::from_static("mallory"));
+        h.append(
+            HeaderName::from_bytes(b"X_USER").unwrap(),
+            HeaderValue::from_static("mallory2"),
+        );
+        h.append("x_long-name", HeaderValue::from_static("mallory3"));
+        h.append("x-long_name", HeaderValue::from_static("mallory4"));
+        h.append("x_users", HeaderValue::from_static("kept"));
+        h.append("xuser", HeaderValue::from_static("kept"));
+        Allowed::for_tests(&["x-user", "x-long-name"], &[("x-user", "alice")]).apply(&mut h);
+        assert_eq!(all(&h, "x-user"), ["alice"]);
+        assert_eq!(keys(&h), ["x-user", "x_users", "xuser"]);
+    }
+
+    /// [S] Regression caught: a header the operator did not list is taken from the auth
+    /// answer and reaches the app as if the auth service vouched for it.
+    #[test]
+    fn judge_takes_only_listed_headers() {
+        let answer = headers(&[
+            ("x-user", "alice"),
+            ("x-admin", "1"),
+            ("x-forwarded-for", "10.0.0.1"),
+        ]);
+        let fa = fa(&[], &["x-user", "x-email"], AuthDeny::Respond);
+        let allowed = allow(judge(&fa, StatusCode::OK, answer, Bytes::new()));
+        assert_eq!(allowed.names, names(&["x-user", "x-email"]));
+        assert_eq!(allowed.set.len(), 1);
+        assert_eq!(allowed.set[0].0, "x-user");
+        assert_eq!(allowed.set[0].1, "alice");
+        assert!(allowed.set[0].1.is_sensitive());
+
+        // And on the request: the unlisted names never arrive, the absent one is removed.
+        let mut h = headers(&[("x-email", "m@example.test")]);
+        allowed.apply(&mut h);
+        assert_eq!(keys(&h), ["x-user"]);
+    }
+
+    /// [S] Regression caught: an answer with two values of a listed header is allowed,
+    /// and the app picks the identity the auth service did not mean (R3).
+    #[test]
+    fn judge_refuses_a_duplicated_listed_header() {
+        let answer = headers(&[("x-user", "alice"), ("x-user", "root")]);
+        let fa = fa(&[], &["x-user"], AuthDeny::Respond);
+        assert!(matches!(
+            judge(&fa, StatusCode::OK, answer, Bytes::new()),
+            Verdict::Bad
+        ));
+        // An unlisted header may repeat.
+        let answer = headers(&[("x-user", "alice"), ("via", "a"), ("via", "b")]);
+        allow(judge(&fa, StatusCode::NO_CONTENT, answer, Bytes::new()));
+    }
+
+    /// [S] Regression caught: a header the auth answer declared hop-by-hop in its own
+    /// `Connection` field is taken as part of the answer.
+    #[test]
+    fn judge_ignores_a_listed_header_named_in_connection() {
+        let fa = fa(&[], &["x-user"], AuthDeny::Respond);
+        let answer = headers(&[("connection", "X-User"), ("x-user", "alice")]);
+        let allowed = allow(judge(&fa, StatusCode::OK, answer, Bytes::new()));
+        assert!(allowed.set.is_empty(), "{allowed:?}");
+        let mut h = headers(&[("x-user", "mallory")]);
+        allowed.apply(&mut h);
+        assert!(h.is_empty(), "{h:?}");
+
+        let answer = headers(&[
+            ("connection", "close, set-cookie"),
+            ("set-cookie", "sid=1"),
+            ("www-authenticate", "Basic"),
+        ]);
+        let (_, relay, _) = deny(judge(&fa, StatusCode::UNAUTHORIZED, answer, Bytes::new()));
+        assert_eq!(keys(&relay), ["www-authenticate"]);
+    }
+
+    /// Regression caught: the header bytes anvil takes from one auth answer have no bound,
+    /// or the bound is off by one.
+    #[test]
+    fn judge_header_bytes_at_the_limit_and_one_over() {
+        let fa = fa(&[], &["x-user", "x-email"], AuthDeny::Respond);
+        // "x-user" + "x-email" + "e" leaves this much for the value of x-user.
+        let room = MAX_AUTH_HEADER_BYTES - "x-user".len() - "x-email".len() - 1;
+        let answer = |n: usize| headers(&[("x-user", &"u".repeat(n)), ("x-email", "e")]);
+        let allowed = allow(judge(&fa, StatusCode::OK, answer(room), Bytes::new()));
+        let taken: usize = allowed
+            .set
+            .iter()
+            .map(|(n, v)| n.as_str().len() + v.len())
+            .sum();
+        assert_eq!(taken, MAX_AUTH_HEADER_BYTES);
+        assert!(matches!(
+            judge(&fa, StatusCode::OK, answer(room + 1), Bytes::new()),
+            Verdict::Bad
+        ));
+        // Bytes anvil does not take do not count.
+        let mut big = answer(room);
+        big.append(
+            "x-unlisted",
+            HeaderValue::from_str(&"z".repeat(9000)).unwrap(),
+        );
+        allow(judge(&fa, StatusCode::OK, big, Bytes::new()));
+
+        // A deny: every relayed name and value counts, each value with its name.
+        let fixed = "www-authenticate".len() + "Basic".len() + "content-type".len() + "t/p".len();
+        let room = MAX_AUTH_HEADER_BYTES - fixed - 2 * "set-cookie".len() - 1;
+        let answer = |n: usize| {
+            headers(&[
+                ("www-authenticate", "Basic"),
+                ("content-type", "t/p"),
+                ("set-cookie", &"c".repeat(n)),
+                ("set-cookie", "d"),
+            ])
+        };
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let (_, relay, _) = deny(judge(&fa, status, answer(room), Bytes::new()));
+            let taken: usize = relay.iter().map(|(n, v)| n.as_str().len() + v.len()).sum();
+            assert_eq!(taken, MAX_AUTH_HEADER_BYTES);
+            assert!(matches!(
+                judge(&fa, status, answer(room + 1), Bytes::new()),
+                Verdict::Bad
+            ));
+        }
+    }
+
+    /// Regression caught: `judge` vouches for a body longer than anvil reads (R4), for an
+    /// allow or a deny.
+    #[test]
+    fn judge_body_at_the_limit_and_one_over() {
+        let fa = fa(&[], &[], AuthDeny::Respond);
+        let body = |n: usize| Bytes::from(vec![b'x'; n]);
+        for status in [
+            StatusCode::OK,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            let at = judge(&fa, status, HeaderMap::new(), body(MAX_AUTH_BODY));
+            assert!(!matches!(at, Verdict::Bad), "{status}");
+            let over = judge(&fa, status, HeaderMap::new(), body(MAX_AUTH_BODY + 1));
+            assert!(matches!(over, Verdict::Bad), "{status}");
+        }
+        let (_, _, kept) = deny(judge(
+            &fa,
+            StatusCode::FORBIDDEN,
+            HeaderMap::new(),
+            body(MAX_AUTH_BODY),
+        ));
+        assert_eq!(kept.len(), MAX_AUTH_BODY);
+    }
+
+    /// [S] Regression caught: a status the gate does not accept is judged as an allow or
+    /// relayed as a deny because a caller forgot to check it.
+    #[test]
+    fn judge_refuses_every_other_status() {
+        let fa = fa(&[], &["x-user"], AuthDeny::Respond);
+        for code in 100..=599u16 {
+            let status = StatusCode::from_u16(code).unwrap();
+            let verdict = judge(
+                &fa,
+                status,
+                headers(&[("x-user", "alice")]),
+                Bytes::from_static(b"page"),
+            );
+            match code {
+                200..=299 => assert!(matches!(verdict, Verdict::Allow(_)), "{code}"),
+                401 | 403 => assert_eq!(deny(verdict).0, status),
+                _ => assert!(matches!(verdict, Verdict::Bad), "{code}"),
+            }
+        }
+    }
+
+    /// [S] Regression caught: a header of the auth service's refusal other than the
+    /// challenge, its cookies and the body's type reaches the client (R5).
+    #[test]
+    fn deny_relays_three_headers_and_no_other() {
+        let fa = fa(&[], &["x-user"], AuthDeny::Respond);
+        let answer = headers(&[
+            ("www-authenticate", "Basic realm=\"a\""),
+            ("set-cookie", "a=1"),
+            ("set-cookie", "b=2"),
+            ("content-type", "text/html"),
+            ("content-type", "text/plain"),
+            ("location", "https://evil.example.test/"),
+            ("x-user", "alice"),
+            ("access-control-allow-origin", "*"),
+            ("cache-control", "public"),
+        ]);
+        let verdict = judge(
+            &fa,
+            StatusCode::UNAUTHORIZED,
+            answer,
+            Bytes::from_static(b"<p>sign in</p>"),
+        );
+        let (parts, log) = refuse(&fa, verdict, &plain_decision(), HERE);
+        assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(parts.outcome, OutcomeKind::Deny);
+        assert_eq!(log, AuthLog::Denied);
+        assert_eq!(&parts.body[..], b"<p>sign in</p>");
+        let h = &parts.headers;
+        assert_eq!(all(h, "www-authenticate"), ["Basic realm=\"a\""]);
+        assert_eq!(all(h, "set-cookie"), ["a=1", "b=2"]);
+        assert_eq!(all(h, "content-type"), ["text/html"]);
+        assert_eq!(all(h, "cache-control"), ["no-store"]);
+        assert_eq!(
+            keys(h),
+            [
+                "cache-control",
+                "content-type",
+                "date",
+                "set-cookie",
+                "www-authenticate"
+            ]
+        );
+        assert_eq!(h.len(), 6, "{h:?}");
+    }
+
+    /// Regression caught: a compressed deny page is relayed without the header that says
+    /// how to read it (R6).
+    #[test]
+    fn deny_with_content_encoding_is_bad() {
+        let fa = fa(&[], &[], AuthDeny::Respond);
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let answer = headers(&[("content-encoding", "gzip"), ("content-type", "text/html")]);
+            assert!(matches!(
+                judge(&fa, status, answer, Bytes::from_static(b"\x1f\x8b")),
+                Verdict::Bad
+            ));
+            let answer = headers(&[("content-type", "text/html")]);
+            deny(judge(&fa, status, answer, Bytes::from_static(b"page")));
+        }
+    }
+
+    /// Regression caught: a deny body goes out with no type (so a browser sniffs one), or
+    /// an empty deny claims a type.
+    #[test]
+    fn deny_without_a_type_is_octet_stream_and_an_empty_deny_has_no_type() {
+        let fa = fa(&[], &[], AuthDeny::Respond);
+        let status = StatusCode::FORBIDDEN;
+        let run = |answer: HeaderMap, body: &'static [u8]| {
+            let verdict = judge(&fa, status, answer, Bytes::from_static(body));
+            refuse(&fa, verdict, &plain_decision(), HERE).0
+        };
+        let untyped = run(HeaderMap::new(), b"no");
+        assert_eq!(
+            all(&untyped.headers, "content-type"),
+            ["application/octet-stream"]
+        );
+        assert_eq!(&untyped.body[..], b"no");
+
+        let empty = run(HeaderMap::new(), b"");
+        assert!(!empty.headers.contains_key("content-type"));
+        assert!(empty.body.is_empty());
+        assert_eq!(keys(&empty.headers), ["cache-control", "date"]);
+
+        let typed = run(headers(&[("content-type", "text/plain")]), b"no");
+        assert_eq!(all(&typed.headers, "content-type"), ["text/plain"]);
+    }
+
+    /// [S] Regression caught: the redirect target is built from the request or taken from
+    /// the auth answer (an open redirect), or the auth answer's cookies or body ride on it.
+    #[test]
+    fn redirect_uses_only_the_configured_target() {
+        let target = "https://login.example.test/in?next=%2F&a=b";
+        let fa = fa(
+            &[],
+            &[],
+            AuthDeny::Redirect(HeaderValue::from_static(target)),
+        );
+        let requests = [
+            HERE,
+            ("b.test", "//evil.example.test/x", None),
+            ("c.test", "/in", Some("next=https://evil.example.test/")),
+        ];
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            for request in requests {
+                let answer = headers(&[
+                    ("location", "https://evil.example.test/"),
+                    ("set-cookie", "sid=1"),
+                    ("www-authenticate", "Basic"),
+                    ("content-type", "text/html"),
+                ]);
+                let verdict = judge(&fa, status, answer, Bytes::from_static(b"page"));
+                let (parts, log) = refuse(&fa, verdict, &plain_decision(), request);
+                assert_eq!(parts.status, StatusCode::FOUND);
+                assert_eq!(parts.outcome, OutcomeKind::Redirect);
+                assert_eq!(log, AuthLog::Redirected);
+                assert!(parts.body.is_empty());
+                let h = &parts.headers;
+                assert_eq!(h["location"].as_bytes(), target.as_bytes());
+                assert_eq!(all(h, "cache-control"), ["no-store"]);
+                assert_eq!(keys(h), ["cache-control", "date", "location"]);
+                assert_eq!(h.len(), 3, "{h:?}");
+            }
+        }
+    }
+
+    /// Regression caught: a rule's response op that is not `always` runs on the gate's
+    /// refusal: a `del` or `replace` strips or rewrites the auth service's cookie, or a
+    /// plain `set` adds to it. An `always` op that names a header the gate states does
+    /// not win over the gate.
+    #[test]
+    fn deny_parts_apply_only_always_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anvil.toml");
+        std::fs::write(
+            &path,
+            r#"
+[upstreams.app]
+servers = ["127.0.0.1:9"]
+[sites.s]
+upstream = "app"
+[[listeners]]
+name = "l"
+bind = ["127.0.0.1:0"]
+default_site = "s"
+[[listeners.response]]
+set_header = { name = "X-Always", value = "yes", always = true }
+[[listeners.response]]
+set_header = { name = "Cache-Control", value = "public", always = true }
+[[listeners.response]]
+set_header = { name = "Location", value = "https://other.example.test/", always = true }
+[[listeners.response]]
+set_header = { name = "Set-Cookie", value = "rule=1" }
+[[listeners.response]]
+del_header = "Set-Cookie"
+[[listeners.response]]
+replace_header = { name = "Set-Cookie", regex = "sid", replace = "changed" }
+"#,
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let policy = Policy::compile(&loaded).unwrap();
+        let valid = valid("a.test", "/p", None);
+        let raw = HeaderMap::new();
+        let facts = facts(&Method::GET, &valid, &raw);
+        let decision = policy.evaluate("l", &facts, &NoCounters);
+        assert_eq!(
+            decision.response_ops.len(),
+            6,
+            "the ops reached the decision"
+        );
+
+        let respond = fa(&[], &[], AuthDeny::Respond);
+        let answer = headers(&[("set-cookie", "sid=1")]);
+        let (status, relay, body) = deny(judge(
+            &respond,
+            StatusCode::UNAUTHORIZED,
+            answer.clone(),
+            Bytes::new(),
+        ));
+        let (parts, _) = deny_parts(&respond, status, relay, body, &decision, &facts);
+        let h = &parts.headers;
+        assert_eq!(all(h, "x-always"), ["yes"]);
+        assert_eq!(all(h, "set-cookie"), ["sid=1"]);
+        assert_eq!(all(h, "cache-control"), ["no-store"]);
+
+        let target = "/login";
+        let redirect = fa(
+            &[],
+            &[],
+            AuthDeny::Redirect(HeaderValue::from_static(target)),
+        );
+        let (status, relay, body) = deny(judge(
+            &redirect,
+            StatusCode::UNAUTHORIZED,
+            answer,
+            Bytes::new(),
+        ));
+        let (parts, _) = deny_parts(&redirect, status, relay, body, &decision, &facts);
+        let h = &parts.headers;
+        assert_eq!(all(h, "x-always"), ["yes"]);
+        assert_eq!(all(h, "location"), [target]);
+        assert_eq!(all(h, "cache-control"), ["no-store"]);
+        assert!(!h.contains_key("set-cookie"));
+    }
+
+    /// Regression caught: a status other than 2xx, 401 and 403 is taken as a verdict.
+    #[test]
+    fn accepted_is_2xx_401_403_only() {
+        for code in 100..=599u16 {
+            let want = (200..=299).contains(&code) || code == 401 || code == 403;
+            assert_eq!(
+                accepted(StatusCode::from_u16(code).unwrap()),
+                want,
+                "{code}"
+            );
+        }
+    }
+
+    /// [S] Regression caught: a cookie, a token or an identity the auth service stated is
+    /// printed by a `{:?}` in a log line, an error or a panic message.
+    #[test]
+    fn allowed_debug_shows_no_value() {
+        // Values not marked sensitive: only the hand-written `Debug` hides them.
+        let allowed = Allowed::for_tests(&["x-user"], &[("x-user", SECRET)]);
+        assert!(!allowed.set[0].1.is_sensitive());
+        let text = format!("{allowed:?}");
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("x-user"), "{text}");
+        let text = format!("{:?}", Verdict::Allow(allowed));
+        assert!(!text.contains(SECRET), "{text}");
+
+        let relay = headers(&[("set-cookie", SECRET), ("www-authenticate", SECRET)]);
+        let verdict = Verdict::Deny {
+            status: StatusCode::UNAUTHORIZED,
+            relay,
+            body: Bytes::from_static(SECRET.as_bytes()),
+        };
+        let text = format!("{verdict:?}");
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("401"), "{text}");
+
+        // What `judge` takes is marked, so the maps it ends up in do not print it either.
+        let fa = fa(&["cookie", "authorization"], &["x-user"], AuthDeny::Respond);
+        let allowed = allow(judge(
+            &fa,
+            StatusCode::OK,
+            headers(&[("x-user", SECRET)]),
+            Bytes::new(),
+        ));
+        let mut app = HeaderMap::new();
+        allowed.apply(&mut app);
+        assert_eq!(app["x-user"], SECRET);
+        assert!(!format!("{app:?}").contains(SECRET));
+        let answer = headers(&[
+            ("set-cookie", SECRET),
+            ("www-authenticate", SECRET),
+            ("content-type", "text/plain"),
+        ]);
+        let (_, relay, _) = deny(judge(&fa, StatusCode::FORBIDDEN, answer, Bytes::new()));
+        assert_eq!(relay["set-cookie"], SECRET);
+        assert!(!format!("{relay:?}").contains(SECRET));
+
+        // The subrequest: the copied credentials, and the query of the client's URI.
+        let forwarded = headers(&[
+            ("cookie", "sid=s3cr3t-value"),
+            ("authorization", "Bearer s3cr3t-value"),
+        ]);
+        let valid = valid("a.test", "/p", Some("token=s3cr3t-value"));
+        let raw = HeaderMap::new();
+        let req = subrequest(&fa, &forwarded, &facts(&Method::GET, &valid, &raw), &valid).unwrap();
+        assert_eq!(req.headers()["cookie"], "sid=s3cr3t-value");
+        let text = format!("{:?}", req.headers());
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("Sensitive"), "{text}");
     }
 }

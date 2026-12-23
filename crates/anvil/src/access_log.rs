@@ -369,7 +369,7 @@ pub(crate) enum AuthLog {
     #[expect(dead_code, reason = "constructed by Task 8")]
     Allowed,
     /// The auth service answered 401 or 403, which the client was sent.
-    #[expect(dead_code, reason = "constructed by Task 8")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by Task 8"))]
     Denied,
     /// The auth service answered 401 or 403 and the client was sent the fixed redirect.
     #[cfg_attr(not(test), expect(dead_code, reason = "constructed by Task 8"))]
