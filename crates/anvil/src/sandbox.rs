@@ -243,6 +243,11 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
             Use::SocketDir,
         );
     }
+    // `[peers]` adds nothing, by decision: its `cert`, `key` and `ca` are read and its
+    // `bind` is bound once, by `open`, before the process is confined, and a reload that
+    // changes any of them is refused. So the confined process never opens the directory
+    // that holds the node's private key and never binds the peer port again. Dialing the
+    // other nodes needs no grant (outgoing TCP is not confined).
     let ports = config
         .listeners
         .iter()
@@ -1212,6 +1217,47 @@ mod tests {
                 .all(|p| p.is_absolute()),
             "{e:?}"
         );
+    }
+
+    /// Security. Regression that fails it: `[peers]` widens the sandbox. The three files
+    /// are read and the listener is bound before confinement and never again (a reload
+    /// that changes them is refused), so the envelope must hold neither the directory of
+    /// the node's private key nor the peer port, and the reload guard must still pass a
+    /// config with `[peers]`, with a node added too.
+    #[test]
+    fn peers_add_no_path_and_no_port_to_the_envelope() {
+        let (_tmp, dir) = canonical_tempdir();
+        let keys = dir.join("peers");
+        std::fs::create_dir(&keys).unwrap();
+        for f in ["edge-a.crt", "edge-a.key", "ca.crt"] {
+            std::fs::write(keys.join(f), "x").unwrap();
+        }
+        let peers = |nodes: &str| {
+            let k = keys.display();
+            format!(
+                "{LISTENERS}[peers]\nname = \"edge-a\"\nbind = \"127.0.0.1:7946\"\n\
+                 cert = \"{k}/edge-a.crt\"\nkey = \"{k}/edge-a.key\"\nca = \"{k}/ca.crt\"\n\
+                 [peers.nodes.edge-b]\naddr = \"127.0.0.1:7947\"\n{nodes}"
+            )
+        };
+        let without = build_envelope(&loaded_from(&dir, LISTENERS)).unwrap();
+        let loaded = loaded_from(&dir, &peers(""));
+        assert!(loaded.config.peers.is_some());
+        let with = build_envelope(&loaded).unwrap();
+        assert_eq!(with.read_only, without.read_only);
+        assert_eq!(with.read_write, without.read_write);
+        assert_eq!(with.socket_dirs, without.socket_dirs);
+        assert_eq!(with.connect_sockets, without.connect_sockets);
+        assert_eq!(with.bind_ports, without.bind_ports);
+        assert!(!with.read_only.iter().any(|p| p.starts_with(&keys)));
+        assert!(!with.bind_ports.contains(&7946) && !with.bind_ports.contains(&7947));
+        // A reload of the same config, or with a node added, needs nothing more.
+        let guard = Guard::new(&with, ConfigMode::Enforce, ABI).unwrap();
+        let path = dir.join("anvil.toml");
+        assert_eq!(guard.check_config_file(&path), Vec::<String>::new());
+        let more = peers("[peers.nodes.edge-c]\naddr = \"127.0.0.1:7948\"\n");
+        loaded_from(&dir, &more);
+        assert_eq!(guard.check_config_file(&path), Vec::<String>::new());
     }
 
     /// Regression: a relative `[handlers.static_files]` root was granted relative to the
