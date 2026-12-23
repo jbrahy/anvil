@@ -241,19 +241,21 @@ fn received<'a>(clock: &Arc<FakeClock>, updates: impl Iterator<Item = &'a Update
 }
 
 /// The per-node quota: more incarnations of one node than an entry keeps
-/// apart. Whatever order their updates arrive in, and however often, every
-/// receiver reads the same; never less than the largest incarnation alone
-/// and never more than their sum. Up to the quota it is the sum exactly.
+/// apart, each sending its own counts and passing on the one place it
+/// holds for the runs before it. Whatever order all of that arrives in, and
+/// however often, every receiver reads the same; never less than the
+/// largest incarnation alone and never more than their sum. Up to the quota
+/// it is the sum exactly.
 #[test]
 fn incarnations_of_one_node_read_the_same_in_any_order() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let (mut folded, mut below_sum) = (0, 0);
+    let (mut folded, mut below_sum, mut passed_on) = (0, 0, 0);
     for round in 0..40 {
         let runs = 1 + rng.below(5);
         let clock = Arc::new(FakeClock::new(1_000_000 * MIN + rng.below(MIN)));
-        let sent = updates_of_runs(&mut rng, &clock, runs);
+        let mut sent = updates_of_runs(&mut rng, &clock, runs);
         assert!(sent.len() > 20, "round {round}: {} updates", sent.len());
-        // Each incarnation alone, and all of them in the order sent.
+        // Each incarnation alone.
         let alone: Vec<Table> = (0..runs)
             .map(|i| {
                 received(
@@ -262,6 +264,27 @@ fn incarnations_of_one_node_read_the_same_in_any_order() {
                 )
             })
             .collect();
+        // What each later run passes on of the runs before it: it got them
+        // back from a peer, holds them in one place (the larger count per
+        // bucket, named for the latest of them), and its resync sends that.
+        for i in 1..runs {
+            let me = Origin {
+                node: NodeId(0),
+                incarnation: 100 + i,
+            };
+            let holder = Table::new_shared(spec(), clock.clone(), me);
+            for u in sent.iter().filter(|u| u.origin.incarnation < 100 + i) {
+                holder.merge(&remap(u.clone()));
+            }
+            let (mut cur, mut out) = (SnapshotCursor::default(), Vec::new());
+            while !holder.snapshot(NodeId(1), &mut cur, 64, &mut out) {}
+            passed_on += out.len();
+            sent.extend(out.into_iter().map(|u| Update {
+                aggregate: true,
+                ..remap(u)
+            }));
+        }
+        // All of them in the order sent.
         let in_order = received(&clock, sent.iter());
         // Shuffled, with about one in three sent twice.
         let shuffled: Vec<Table> = (0..4)
@@ -310,41 +333,72 @@ fn incarnations_of_one_node_read_the_same_in_any_order() {
         }
     }
     assert!(
-        folded > 50 && below_sum > 50,
-        "folded {folded}, below the sum {below_sum}: the test checks nothing"
+        folded > 50 && below_sum > 50 && passed_on > 500,
+        "folded {folded}, below the sum {below_sum}, passed on {passed_on}: the test checks nothing"
     );
 }
 
-/// Node `g` of three as node `x` numbers it: itself 0, the others 1 and 2.
-fn local(x: usize, g: usize) -> NodeId {
-    NodeId(u8::try_from((g + 3 - x) % 3).unwrap())
+/// Node `g` of `n` as node `x` numbers it: itself 0, the others 1 and up.
+fn local(n: usize, x: usize, g: usize) -> NodeId {
+    NodeId(u8::try_from((g + n - x) % n).unwrap())
 }
 
-/// What the Mesh does on the link from node `from` to node `to`: only
-/// origins of the two ends cross, renumbered for the receiver. A third
-/// node's origin is never relayed.
-fn across(from: usize, to: usize, mut u: Update) -> Option<Update> {
-    let g = (from + usize::from(u.origin.node.0)) % 3;
-    if g != from && g != to {
+/// One end of a link: its node of `n`, and its process's incarnation (the
+/// one in its hello).
+#[derive(Clone, Copy)]
+struct End {
+    node: usize,
+    incarnation: u64,
+}
+
+/// What a peer link does with an update on its way from `from` to `to`,
+/// among `n` nodes (`anvil-peers`, `link.rs`: `send_updates` on the sending
+/// side, `apply` on the receiving one):
+/// - only origins of the two ends cross, renumbered for the receiver; a
+///   third node's origin is never relayed;
+/// - a folded place named for the receiving process, or a later one, is
+///   not sent;
+/// - an origin naming the sender below its own incarnation is taken as a
+///   passed-on place of earlier runs (`aggregate`), and one above it is
+///   refused; an origin naming the receiver above its own is refused.
+fn across(n: usize, from: End, to: End, mut u: Update) -> Option<Update> {
+    let g = (from.node + usize::from(u.origin.node.0)) % n;
+    if g == from.node {
+        if u.origin.incarnation > from.incarnation {
+            return None;
+        }
+        u.aggregate = u.origin.incarnation < from.incarnation;
+    } else if g == to.node {
+        if u.aggregate && u.origin.incarnation >= to.incarnation {
+            return None;
+        }
+        if u.origin.incarnation > to.incarnation {
+            return None;
+        }
+        u.aggregate = false;
+    } else {
         return None;
     }
-    u.origin.node = local(to, g);
+    u.origin.node = local(n, to.node, g);
     Some(u)
 }
 
 /// A whole resync from `from` to `to`, as on a link that just connected.
-fn resync(tables: &[Table; 3], from: usize, to: usize) {
+/// Returns what was merged, as the receiver got it.
+fn resync(n: usize, (from, ft): (End, &Table), (to, tt): (End, &Table)) -> Vec<Update> {
     let mut cur = SnapshotCursor::default();
-    let mut out = Vec::new();
+    let (mut out, mut merged) = (Vec::new(), Vec::new());
     loop {
         out.clear();
-        let done = tables[from].snapshot(local(from, to), &mut cur, 7, &mut out);
+        let done = ft.snapshot(local(n, from.node, to.node), &mut cur, 7, &mut out);
         for u in out.drain(..) {
-            let u = across(from, to, u).expect("a snapshot held a third node's origin");
-            tables[to].merge(&u);
+            if let Some(u) = across(n, from, to, u) {
+                tt.merge(&u);
+                merged.push(u);
+            }
         }
         if done {
-            return;
+            return merged;
         }
     }
 }
@@ -369,6 +423,11 @@ fn three_tables_converge_through_loss_and_a_rolling_restart() {
         Table::new_shared(spec(), clock.clone(), me)
     };
     let mut tables = [new(100), new(200), new(300)];
+    let mut runs = [100u64, 200, 300];
+    let end = |runs: &[u64; 3], node: usize| End {
+        node,
+        incarnation: runs[node],
+    };
     // In flight from node i to node j: `wire[i][j]`.
     let mut wire: [[Vec<Update>; 3]; 3] = Default::default();
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
@@ -381,13 +440,18 @@ fn three_tables_converge_through_loss_and_a_rolling_restart() {
             // Its last counts reach both peers before it exits (a process
             // that exits mid-batch loses them, which is documented).
             for to in (0..3).filter(|&to| to != x) {
-                resync(&tables, x, to);
+                resync(
+                    3,
+                    (end(&runs, x), &tables[x]),
+                    (end(&runs, to), &tables[to]),
+                );
             }
-            tables[x] = new(1_000 + step as u64);
+            runs[x] = 1_000 + step as u64;
+            tables[x] = new(runs[x]);
             // Its links come up: a resync each way, on each.
-            for other in (0..3).filter(|&o| o != x) {
-                resync(&tables, other, x);
-                resync(&tables, x, other);
+            for o in (0..3).filter(|&o| o != x) {
+                resync(3, (end(&runs, o), &tables[o]), (end(&runs, x), &tables[x]));
+                resync(3, (end(&runs, x), &tables[x]), (end(&runs, o), &tables[o]));
             }
         }
         let side = usize::try_from(rng.below(3)).unwrap();
@@ -418,7 +482,11 @@ fn three_tables_converge_through_loss_and_a_rolling_restart() {
                 let mut out = Vec::new();
                 t.take_changed(usize::try_from(1 + rng.below(8)).unwrap(), &mut out);
                 for to in (0..3).filter(|&to| to != side) {
-                    let sent = out.iter().cloned().filter_map(|u| across(side, to, u));
+                    let ends = (end(&runs, side), end(&runs, to));
+                    let sent = out
+                        .iter()
+                        .cloned()
+                        .filter_map(|u| across(3, ends.0, ends.1, u));
                     wire[side][to].extend(sent);
                 }
             }
@@ -458,7 +526,8 @@ fn three_tables_converge_through_loss_and_a_rolling_restart() {
     // Whatever is still in flight is lost; one resync on every link.
     for from in 0..3 {
         for to in (0..3).filter(|&to| to != from) {
-            resync(&tables, from, to);
+            let (f, t) = (end(&runs, from), end(&runs, to));
+            resync(3, (f, &tables[from]), (t, &tables[to]));
         }
     }
     let now = clock.now_ms();
@@ -489,5 +558,296 @@ fn three_tables_converge_through_loss_and_a_rolling_restart() {
     for t in &tables {
         let s = t.shared_stats();
         assert_eq!((s.folds, s.origins_full, s.resets), (0, 0, 0));
+    }
+}
+
+/// One running process in the model below.
+struct Process {
+    end: End,
+    table: Table,
+    /// When it started, as a count of processes started before it.
+    started: u64,
+}
+
+/// One run of a node: what it counted, and when it began and ended.
+#[derive(Default)]
+struct Run {
+    node: usize,
+    /// The number of processes started when it exited; `None` while it runs.
+    exited: Option<u64>,
+    /// A newer process of its node started beside it (a binary upgrade), so
+    /// it went on counting after that process had linked.
+    drained: bool,
+    /// Events per (key, counter index, bucket).
+    counted: std::collections::HashMap<(u64, usize, u64), u64>,
+}
+
+/// The two-bucket estimate over events counted per bucket.
+fn estimate_of(
+    counted: &std::collections::HashMap<(u64, usize, u64), u64>,
+    k: u64,
+    ci: usize,
+    now: u64,
+) -> u64 {
+    let nb = now / MIN;
+    let at = |b: u64| counted.get(&(k, ci, b)).copied().unwrap_or(0);
+    at(nb) + at(nb - 1) * (MIN - now % MIN) / MIN
+}
+
+const MODEL_KEYS: u64 = 3;
+
+/// `n` honest nodes: counting, batches, restarts, binary upgrades with the
+/// old process draining beside the new one, resyncs between any two
+/// processes at any time, old deliveries arriving again, and time passing
+/// through many windows. The invariant (N1):
+///
+/// - **Never above the truth.** After every step, on every process, every
+///   read is at most the estimate over every event counted anywhere.
+/// - **Never under a run.** With every batch delivered, every read is at
+///   least the estimate over the events of any single run the process can
+///   know all of: its own; a run of another node that is running or exited
+///   while this process ran; and a run that exited before this process
+///   started, unless it drained beside a newer process of its node.
+///
+/// The exception is the documented cost of a binary upgrade: the new
+/// process never learns what the old one counts after it linked, no node
+/// relays, so a process started after the drain learns only what the new
+/// one held of it. The upper bound has no exception.
+fn honest_nodes_stay_within_the_bounds(n: usize, seed: u64) {
+    let mut rng = Rng(seed);
+    let clock = Arc::new(FakeClock::new(1_000_000 * MIN + rng.below(MIN)));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut total = Run::default();
+    let start = |node: usize, runs: &mut Vec<Run>| -> Process {
+        let incarnation = 100 + runs.len() as u64;
+        let next_run = runs.len() as u64 + 1;
+        runs.push(Run {
+            node,
+            ..Run::default()
+        });
+        let me = Origin {
+            node: NodeId(0),
+            incarnation,
+        };
+        Process {
+            end: End { node, incarnation },
+            table: Table::new_shared(spec(), clock.clone(), me),
+            started: next_run,
+        }
+    };
+    let mut live: Vec<Process> = (0..n).map(|node| start(node, &mut runs)).collect();
+    // Deliveries made, to arrive again later: (receiver incarnation, update).
+    let mut delivered: Vec<(u64, Update)> = Vec::new();
+    let (mut restarts, mut upgrades, mut folds, mut replays) = (0, 0, 0u64, 0);
+
+    // Every change `live[p]` has not sent yet, to every process of another node.
+    let flush = |live: &[Process], p: usize, delivered: &mut Vec<(u64, Update)>| {
+        let mut out = Vec::new();
+        loop {
+            out.clear();
+            live[p].table.take_changed(64, &mut out);
+            if out.is_empty() {
+                return;
+            }
+            for q in live.iter().filter(|q| q.end.node != live[p].end.node) {
+                for u in out.iter().cloned() {
+                    if let Some(u) = across(n, live[p].end, q.end, u) {
+                        q.table.merge(&u);
+                        delivered.push((q.end.incarnation, u));
+                    }
+                }
+            }
+        }
+    };
+    let sync = |live: &[Process], p: usize, q: usize, delivered: &mut Vec<(u64, Update)>| {
+        let got = resync(
+            n,
+            (live[p].end, &live[p].table),
+            (live[q].end, &live[q].table),
+        );
+        delivered.extend(got.into_iter().map(|u| (live[q].end.incarnation, u)));
+    };
+    // A new process's links come up: a resync each way with every process
+    // of the other nodes, in either order (the two race on a real link).
+    let link = |live: &[Process], rng: &mut Rng, delivered: &mut Vec<(u64, Update)>| {
+        let new = live.len() - 1;
+        for q in (0..new).filter(|&q| live[q].end.node != live[new].end.node) {
+            if rng.below(2) == 0 {
+                sync(live, q, new, delivered);
+                sync(live, new, q, delivered);
+            } else {
+                sync(live, new, q, delivered);
+                sync(live, q, new, delivered);
+            }
+        }
+    };
+
+    for step in 0..5_000u64 {
+        let p = usize::try_from(rng.below(live.len() as u64)).unwrap();
+        let node = live[p].end.node;
+        let of_node = live.iter().filter(|q| q.end.node == node).count();
+        match rng.below(100) {
+            0..=49 => {
+                let (k, t) = (rng.below(MODEL_KEYS), &live[p].table);
+                let ci = match rng.below(3) {
+                    0 => {
+                        t.track(&key(k));
+                        0
+                    }
+                    1 => {
+                        t.err(&key(k));
+                        1
+                    }
+                    _ => {
+                        let g = usize::try_from(rng.below(2)).unwrap();
+                        t.inc_gpc(&key(k), g);
+                        2 + g
+                    }
+                };
+                let at = (k, ci, clock.now_ms() / MIN);
+                let run = usize::try_from(live[p].end.incarnation - 100).unwrap();
+                *runs[run].counted.entry(at).or_default() += 1;
+                *total.counted.entry(at).or_default() += 1;
+            }
+            50..=64 => flush(&live, p, &mut delivered),
+            65..=72 => {
+                let q = usize::try_from(rng.below(live.len() as u64)).unwrap();
+                if live[q].end.node != node {
+                    sync(&live, p, q, &mut delivered);
+                }
+            }
+            73..=82 => clock.advance(rng.below(4_000)),
+            83..=90 => {
+                // Something delivered before arrives again.
+                if delivered.is_empty() {
+                    continue;
+                }
+                let i = usize::try_from(rng.below(delivered.len() as u64)).unwrap();
+                let (to, u) = &delivered[i];
+                if let Some(q) = live.iter().find(|q| q.end.incarnation == *to) {
+                    q.table.merge(u);
+                    replays += 1;
+                }
+            }
+            91..=92 if of_node == 1 => {
+                // A restart: the process exits, a new one starts and links.
+                flush(&live, p, &mut delivered);
+                let old = live.remove(p);
+                runs[usize::try_from(old.end.incarnation - 100).unwrap()].exited =
+                    Some(runs.len() as u64);
+                live.push(start(node, &mut runs));
+                link(&live, &mut rng, &mut delivered);
+                restarts += 1;
+            }
+            93..=94 if of_node == 1 => {
+                // A binary upgrade: the new process links beside the old one.
+                runs[usize::try_from(live[p].end.incarnation - 100).unwrap()].drained = true;
+                live.push(start(node, &mut runs));
+                link(&live, &mut rng, &mut delivered);
+                upgrades += 1;
+            }
+            95..=99 if of_node == 2 => {
+                // The older process of an upgrade ends its drain.
+                let old = (0..live.len())
+                    .filter(|&q| live[q].end.node == node)
+                    .min_by_key(|&q| live[q].end.incarnation)
+                    .unwrap();
+                flush(&live, old, &mut delivered);
+                let old = live.remove(old);
+                runs[usize::try_from(old.end.incarnation - 100).unwrap()].exited =
+                    Some(runs.len() as u64);
+            }
+            _ => {}
+        }
+        if delivered.len() > 4_000 {
+            delivered.drain(..2_000);
+        }
+        let now = clock.now_ms();
+        for q in &live {
+            for k in 0..MODEL_KEYS {
+                for (ci, c) in COUNTERS.into_iter().enumerate() {
+                    let (read, truth) = (
+                        q.table.read(&key(k), c),
+                        estimate_of(&total.counted, k, ci, now),
+                    );
+                    assert!(
+                        read <= truth,
+                        "{n} nodes, seed {seed:#x}, step {step}: node {} run {} reads {read} \
+                         for key #{k} {c:?}, above the true {truth}",
+                        q.end.node,
+                        q.end.incarnation
+                    );
+                }
+            }
+        }
+        if step % 40 != 39 {
+            continue;
+        }
+        // With every batch delivered: never under a run it can know of.
+        for p in 0..live.len() {
+            flush(&live, p, &mut delivered);
+        }
+        for q in &live {
+            for (r, run) in runs.iter().enumerate() {
+                let r = 100 + r as u64;
+                let other = run.node != q.end.node;
+                let known = r == q.end.incarnation
+                    // Still running, or it exited while `q` ran: `q` had
+                    // its last batch from the process itself.
+                    || other && run.exited.is_none_or(|at| at >= q.started)
+                    // It exited before `q` started and no newer process
+                    // of its node ran beside it: its successor got all of
+                    // it back and passes it on.
+                    || !run.drained && run.exited.is_some_and(|at| at < q.started);
+                if !known {
+                    continue;
+                }
+                for k in 0..MODEL_KEYS {
+                    for (ci, c) in COUNTERS.into_iter().enumerate() {
+                        let (read, least) = (
+                            q.table.read(&key(k), c),
+                            estimate_of(&run.counted, k, ci, now),
+                        );
+                        assert!(
+                            read >= least,
+                            "{n} nodes, seed {seed:#x}, step {step}: node {} run {} reads {read} \
+                             for key #{k} {c:?}, under the {least} of node {} run {r}",
+                            q.end.node,
+                            q.end.incarnation,
+                            run.node
+                        );
+                    }
+                }
+            }
+            folds += q.table.shared_stats().folds;
+            assert_eq!(q.table.shared_stats().origins_full, 0);
+        }
+    }
+    assert!(
+        restarts > 20 && upgrades > 20 && folds > 100 && replays > 50,
+        "{n} nodes, seed {seed:#x}: {restarts} restarts, {upgrades} upgrades, {folds} folds, \
+         {replays} replays: the test checks nothing"
+    );
+}
+
+#[test]
+fn two_honest_nodes_never_read_above_the_truth_or_under_a_run() {
+    for seed in [
+        0x9E37_79B9_7F4A_7C15,
+        0xBF58_476D_1CE4_E5B9,
+        0x94D0_49BB_1331_11EB,
+    ] {
+        honest_nodes_stay_within_the_bounds(2, seed);
+    }
+}
+
+#[test]
+fn three_honest_nodes_never_read_above_the_truth_or_under_a_run() {
+    for seed in [
+        0x2545_F491_4F6C_DD1D,
+        0xD6E8_FEB8_6659_FD93,
+        0xA076_1D64_78BD_642F,
+    ] {
+        honest_nodes_stay_within_the_bounds(3, seed);
     }
 }

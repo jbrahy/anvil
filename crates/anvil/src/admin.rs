@@ -852,7 +852,8 @@ struct StickShared {
     too_far_ahead: u64,
     /// Counts refused by an entry already holding 16 live origins.
     origins_full: u64,
-    /// Times a node's third origin made its two oldest share one place.
+    /// Times an origin of a node lost its own place and was kept with
+    /// another of that node, as the larger count of the two.
     folds: u64,
 }
 

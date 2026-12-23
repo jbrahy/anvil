@@ -870,7 +870,8 @@ fn minted(k: &str, origin: &str, incarnation: u64, cur: u64) -> WireUpdate {
 /// Security (AT1): edge-b, with its valid certificate, sends incarnations
 /// of itself and of the receiver for one key until an entry would be full.
 /// Break-and-prove: with `ORIGINS_PER_NODE` in anvil-stick raised to 16 (no
-/// quota), edge-c's real 500 is refused and the read stays 15.
+/// quota) and the passed-on rule in `apply` off, edge-c's real 500 is
+/// refused and the read stays 15.
 #[tokio::test]
 async fn minted_incarnations_do_not_crowd_out_a_third_node() {
     let pki = Pki::new();
@@ -895,8 +896,9 @@ async fn minted_incarnations_do_not_crowd_out_a_third_node() {
     updates.push(minted("sent", "edge-b", 100, 1));
     bad.send(&Frame::Updates { table: 0, updates }).await;
     eventually(10, "the minted origins applied", || read(&t, "sent") == 1).await;
-    // Edge-b's twelve hold two places (1 + 1), edge-d's three hold one.
-    assert_eq!(read(&t, "victim"), 3);
+    // Edge-b's twelve are below the incarnation on its link, so they are
+    // taken as one passed-on place of earlier runs; edge-d's three hold one.
+    assert_eq!(read(&t, "victim"), 2);
 
     let mut c = raw_peer(addr, "edge-d", &pki, &pki.node("edge-c"), "edge-c").await;
     eventually(10, "d up with c", || is_up(&d, "edge-c")).await;
@@ -905,7 +907,7 @@ async fn minted_incarnations_do_not_crowd_out_a_third_node() {
         updates: vec![wire_update("victim", "edge-c", 500)],
     })
     .await;
-    eventually(10, "c's 500 is counted", || read(&t, "victim") == 503).await;
+    eventually(10, "c's 500 is counted", || read(&t, "victim") == 502).await;
     assert_eq!(t.shared_stats().origins_full, 0);
     assert_eq!(peer(&d, "edge-c").updates_ignored, 0);
     d.shutdown().await;
@@ -945,8 +947,8 @@ async fn minting_across_reconnects_does_not_crowd_out_a_third_node() {
         })
         .await;
     }
-    // Twenty minted origins in all, read as three places.
-    assert_eq!(read(&t, "victim"), 3);
+    // Twenty minted origins in all, read as two places.
+    assert_eq!(read(&t, "victim"), 2);
     let mut c = raw_peer(addr, "edge-d", &pki, &pki.node("edge-c"), "edge-c").await;
     eventually(10, "d up with c", || is_up(&d, "edge-c")).await;
     c.send(&Frame::Updates {
@@ -954,7 +956,7 @@ async fn minting_across_reconnects_does_not_crowd_out_a_third_node() {
         updates: vec![wire_update("victim", "edge-c", 500)],
     })
     .await;
-    eventually(10, "c's 500 is counted", || read(&t, "victim") == 503).await;
+    eventually(10, "c's 500 is counted", || read(&t, "victim") == 502).await;
     assert_eq!(t.shared_stats().origins_full, 0);
     d.shutdown().await;
 }
@@ -1360,6 +1362,190 @@ async fn a_partition_heals_to_the_exact_sum() {
     assert_eq!(peer(&b, "edge-a").updates_ignored, 0);
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// Regression (N1), through two real meshes: edge-a restarts twice inside
+/// the window while edge-b stays up. Edge-a's third process holds runs 1
+/// and 2 as one place (the larger, 90) and passes it on; edge-b, which
+/// held them apart (93), stored it as run 2 beside run 1 and read 180.
+/// At no step may either node read above the truth or under the largest
+/// run. Break-and-prove: without `aggregate` set in `apply`, edge-b reads
+/// 180.
+#[tokio::test]
+async fn a_double_restart_is_never_counted_twice_by_a_peer_that_stayed_up() {
+    let pki = Pki::new();
+    let (la, lb) = (bind().await, bind().await);
+    let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    // Through proxies with a cut switch, to make the link resync again.
+    let to_a = proxy(aa, Duration::ZERO).await;
+    let to_b = proxy(ab, Duration::ZERO).await;
+    let (a, ta) = node(&pki, "edge-a", 1, la, &[("edge-b", to_b.addr)]);
+    let (b, tb) = node(&pki, "edge-b", 2, lb, &[("edge-a", to_a.addr)]);
+    // Polls until `done`, checking the bounds on edge-b at every look.
+    // From then on edge-b holds run 1, the largest run there will be.
+    async fn within(what: &str, tb: &Table, truth: u64, mut done: impl FnMut() -> bool) {
+        eventually(30, what, || {
+            let read = read(tb, "client");
+            assert!(
+                read <= truth,
+                "{what}: b reads {read}, the truth is {truth}"
+            );
+            assert!(read >= 90, "{what}: b reads {read}, under run 1's 90");
+            done()
+        })
+        .await;
+    }
+    track(&ta, "client", 90);
+    eventually(10, "b holds run 1", || read(&tb, "client") == 90).await;
+
+    a.shutdown().await;
+    drop(ta);
+    let (a, ta) = node(
+        &pki,
+        "edge-a",
+        1_000,
+        rebind(aa).await,
+        &[("edge-b", to_b.addr)],
+    );
+    track(&ta, "client", 3);
+    within("both read 93", &tb, 93, || {
+        read(&ta, "client") == 93 && read(&tb, "client") == 93
+    })
+    .await;
+
+    // The third process counts nothing on the key: it holds runs 1 and 2
+    // as one place, the larger of them.
+    a.shutdown().await;
+    drop(ta);
+    let (a, ta) = node(
+        &pki,
+        "edge-a",
+        2_000,
+        rebind(aa).await,
+        &[("edge-b", to_b.addr)],
+    );
+    within("a has its earlier runs back, as one", &tb, 93, || {
+        read(&ta, "client") == 90
+    })
+    .await;
+    // Whether its first resync left before it had them is a race. A second
+    // resync, after a cut, certainly passes the place on. "seen" follows the
+    // resync on the link, so once edge-b has it, it has merged the resync.
+    for p in [&to_a, &to_b] {
+        p.cut.send_replace(true);
+    }
+    within("the link is down", &tb, 93, || {
+        !is_up(&a, "edge-b") && !is_up(&b, "edge-a")
+    })
+    .await;
+    for p in [&to_a, &to_b] {
+        p.cut.send_replace(false);
+    }
+    within("the link is back", &tb, 93, || {
+        is_up(&a, "edge-b") && is_up(&b, "edge-a")
+    })
+    .await;
+    track(&ta, "seen", 1);
+    within("b merged a's second resync", &tb, 93, || {
+        read(&tb, "seen") == 1
+    })
+    .await;
+    assert_eq!(
+        read(&tb, "client"),
+        90,
+        "the larger run, not both and not 180"
+    );
+    assert_eq!(tb.shared_stats().folds, 1);
+
+    track(&ta, "client", 1);
+    within("both read 91", &tb, 94, || {
+        read(&ta, "client") == 91 && read(&tb, "client") == 91
+    })
+    .await;
+    track(&tb, "client", 2);
+    within("both read 93", &tb, 96, || {
+        read(&ta, "client") == 93 && read(&tb, "client") == 93
+    })
+    .await;
+    assert_eq!(peer(&a, "edge-b").updates_ignored, 0);
+    assert_eq!(peer(&b, "edge-a").updates_ignored, 0);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Every update of the first resync on a raw link, up to its `ResyncDone`.
+async fn first_resync(raw: &mut Raw) -> Vec<WireUpdate> {
+    let mut got = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), raw.next()).await;
+        match frame.expect("no ResyncDone within 10 s") {
+            Some(Frame::Updates { updates, .. }) => got.extend(updates),
+            Some(Frame::ResyncDone { .. }) => return got,
+            Some(_) => {}
+            None => panic!("the link closed before ResyncDone"),
+        }
+    }
+}
+
+/// A folded place labelled with a process's own incarnation exists on a
+/// peer once a later process of that node has linked (a binary upgrade).
+/// Returned to the old, draining process under that label it would be
+/// taken as that process's own count, and the earlier runs in it, which the
+/// old process also holds apart, would be counted twice there. It is sent to
+/// the later process only. Break-and-prove: without the check on
+/// `aggregate` in `send_updates`, the old process is sent 50.
+#[tokio::test]
+async fn a_folded_place_is_not_returned_to_the_process_it_is_named_for() {
+    let pki = Pki::new();
+    let (d, t, addr) = acceptor(&pki).await;
+    let cert = pki.node("edge-b");
+    let offers = || vec![offer("t", 1)];
+    // The old process (7) counts 20; the new one (8) passes on its place
+    // for earlier runs, labelled 7, holding an earlier run's 50.
+    let mut old = raw_peer_as(addr, "edge-d", &pki, &cert, "edge-b", 7, offers()).await;
+    eventually(10, "the old process is up", || is_up(&d, "edge-b")).await;
+    old.send(&Frame::Updates {
+        table: 0,
+        updates: vec![minted("client", "edge-b", 7, 20)],
+    })
+    .await;
+    eventually(10, "d holds the old process's 20", || {
+        read(&t, "client") == 20
+    })
+    .await;
+    let mut new = raw_peer_as(addr, "edge-d", &pki, &cert, "edge-b", 8, offers()).await;
+    new.send(&Frame::Updates {
+        table: 0,
+        updates: vec![minted("client", "edge-b", 7, 50)],
+    })
+    .await;
+    eventually(10, "d holds the passed-on 50", || read(&t, "client") == 50).await;
+    drop(old);
+    drop(new);
+    eventually(10, "both links ended", || {
+        peer(&d, "edge-b").disconnects == 2
+    })
+    .await;
+
+    // The old process links again (its link dropped during the drain).
+    let named_7 = |got: &[WireUpdate]| -> Vec<u64> {
+        got.iter()
+            .filter(|u| u.origin_node == "edge-b" && u.incarnation == 7)
+            .map(|u| u.cur)
+            .collect()
+    };
+    let mut old = raw_peer_as(addr, "edge-d", &pki, &cert, "edge-b", 7, offers()).await;
+    let got = first_resync(&mut old).await;
+    assert_eq!(
+        named_7(&got),
+        Vec::<u64>::new(),
+        "sent to the process it names"
+    );
+    // A later process is sent it: for that one it is an earlier run.
+    let mut new = raw_peer_as(addr, "edge-d", &pki, &cert, "edge-b", 8, offers()).await;
+    let got = first_resync(&mut new).await;
+    assert_eq!(named_7(&got), vec![50]);
+    d.shutdown().await;
 }
 
 /// What a raw peer has read from the mesh.

@@ -485,11 +485,16 @@ impl Link<'_> {
     fn apply(&self, table: &anvil_stick::Table, updates: Vec<WireUpdate>) {
         let mut ignored = 0u64;
         for u in updates {
+            let mut aggregate = false;
             let node = if *u.origin_node == *self.peer {
                 if u.incarnation > self.peer_incarnation {
                     ignored += 1;
                     continue;
                 }
+                // Its own count comes under its own incarnation. Anything
+                // lower is the one place it keeps for its node's earlier
+                // runs, which may hold several of them.
+                aggregate = u.incarnation < self.peer_incarnation;
                 self.peer_id
             } else if *u.origin_node == *self.inner.me {
                 if u.incarnation > self.inner.incarnation {
@@ -511,6 +516,7 @@ impl Link<'_> {
                     node,
                     incarnation: u.incarnation,
                 },
+                aggregate,
                 counter,
                 bucket: u.bucket,
                 cur: u.cur,
@@ -670,6 +676,14 @@ impl Link<'_> {
             let origin_node = if u.origin.node == NodeId(0) {
                 self.inner.me.to_string()
             } else if u.origin.node == self.peer_id {
+                // A folded place of the peer's node holds its incarnations
+                // at or below the label. Named for the process on this
+                // link, that process would take it as its own count, beside
+                // the earlier runs it holds apart. A later process of the
+                // node takes it as an earlier run, which it is.
+                if u.aggregate && u.origin.incarnation >= self.peer_incarnation {
+                    continue;
+                }
                 self.peer.to_string()
             } else {
                 // Never relay a third node's numbers.

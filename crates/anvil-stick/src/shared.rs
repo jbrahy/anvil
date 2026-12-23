@@ -15,6 +15,13 @@
 //! sum: a node restarted more often than its quota inside one window is
 //! undercounted by the smaller part, and only that node's counts are touched.
 //!
+//! A process holds its own node's earlier incarnations in one such folded
+//! place and passes it on in a resync. A receiver must know it for what it
+//! is ([`Update::aggregate`]) and fold every place it covers into it: taken
+//! as one run's own count it would stand beside the runs it already holds,
+//! and a read would be above what was counted. With that, for honest nodes
+//! no read is above the sum of what every process counted.
+//!
 //! The table never sees node names: the caller assigns each node a
 //! [`NodeId`], and `NodeId(0)` is this node.
 use crate::Clock;
@@ -62,6 +69,16 @@ pub struct Update {
     pub bucket: u64,
     pub cur: u64,
     pub prev: u64,
+    /// The window may hold several incarnations of the origin's node, every
+    /// one at or below the origin's own, per bucket the larger count. It is
+    /// not one process's own count.
+    ///
+    /// Out of [`Table::snapshot`]: the place is a folded one. Into
+    /// [`Table::merge`]: the caller's judgment (the wire does not carry
+    /// it); a link sets it for an update that names the sending node with
+    /// an incarnation below the sending process's own, which that process
+    /// can only hold as the one place of its node's earlier runs.
+    pub aggregate: bool,
 }
 
 /// What [`Table::merge`] did with an update.
@@ -194,9 +211,17 @@ enum Place {
 /// otherwise the node's two lowest incarnations (the new one included)
 /// share one place. A folded place holds every incarnation at or below its
 /// own, so a lower one always goes there and is never counted twice.
+///
+/// An `aggregate` update is such a folded place, passed on by a later
+/// process of the node: it may hold any incarnation at or below `o`'s. So
+/// every place of the node at or below `o` joins it in one folded place
+/// first. Kept beside them it would count a run twice; kept as one run's own
+/// count it would stand beside the runs it already holds. An unfolded place
+/// therefore only ever holds what its own process sent of itself.
 fn place(
     origins: &mut Vec<Contribution>,
     o: Origin,
+    aggregate: bool,
     windows: usize,
     now: u64,
     wms: &[u64],
@@ -205,6 +230,73 @@ fn place(
     if origins.first().is_some_and(|c| c.origin() == o) {
         return Place::Own(0);
     }
+    // This node's earlier incarnations have one place whatever they are.
+    let this_node = origins.first().is_some_and(|c| c.node == o.node);
+    if !aggregate || this_node {
+        return place_one(origins, o, windows, now, wms, tally);
+    }
+    let covers = |c: &Contribution| c.node == o.node && c.folded && c.incarnation >= o.incarnation;
+    if let Some(j) = origins.iter().skip(1).position(covers) {
+        return Place::Folded(j + 1);
+    }
+    let below = |c: &Contribution| c.node == o.node && c.incarnation <= o.incarnation;
+    let Some(first) = origins.iter().skip(1).position(below).map(|j| j + 1) else {
+        // Every place of the node is above it and holds one process: the
+        // usual rules find or make the place, which is a fold from the start.
+        return match place_one(origins, o, windows, now, wms, tally) {
+            Place::Own(j) if j != 0 => {
+                origins[j].folded = true;
+                Place::Folded(j)
+            }
+            other => other,
+        };
+    };
+    // From the back, so `first` keeps its index.
+    for j in (first + 1..origins.len()).rev() {
+        if !below(&origins[j]) {
+            continue;
+        }
+        let moved = origins.remove(j);
+        fold_into(&mut origins[first], &moved, now, wms, tally);
+        tally.folds = tally.folds.saturating_add(1);
+    }
+    let into = &mut origins[first];
+    into.incarnation = o.incarnation;
+    into.folded = true;
+    Place::Folded(first)
+}
+
+/// Folds `from`'s windows into `into`'s, per bucket the larger count.
+fn fold_into(
+    into: &mut Contribution,
+    from: &Contribution,
+    now: u64,
+    wms: &[u64],
+    tally: &mut SharedTally,
+) {
+    for ((w, m), &ms) in into.w.iter_mut().zip(from.w.iter()).zip(wms) {
+        let mut m = *m;
+        // A window a backwards clock step left far ahead would carry the
+        // other's counts out of sight with it.
+        for x in [&mut *w, &mut m] {
+            if x.normalize(now, ms) {
+                tally.resets = tally.resets.saturating_add(1);
+            }
+        }
+        w.fold(&m);
+    }
+}
+
+/// [`place`] for an update that is one process's own count, or names this
+/// node.
+fn place_one(
+    origins: &mut Vec<Contribution>,
+    o: Origin,
+    windows: usize,
+    now: u64,
+    wms: &[u64],
+    tally: &mut SharedTally,
+) -> Place {
     let mut held = [0usize; ORIGINS_PER_NODE];
     let mut n = 0;
     for (j, c) in origins.iter().enumerate().skip(1) {
@@ -259,17 +351,7 @@ fn place(
         Some(high) if o.incarnation > origins[high].incarnation => {
             let moved = std::mem::replace(&mut origins[high], Contribution::new(o, windows));
             let into = &mut origins[low];
-            for ((w, m), &ms) in into.w.iter_mut().zip(moved.w.iter()).zip(wms) {
-                let mut m = *m;
-                // A window a backwards clock step left far ahead would
-                // carry the other's counts out of sight with it.
-                for x in [&mut *w, &mut m] {
-                    if x.normalize(now, ms) {
-                        tally.resets = tally.resets.saturating_add(1);
-                    }
-                }
-                w.fold(&m);
-            }
+            fold_into(into, &moved, now, wms, tally);
             into.incarnation = moved.incarnation;
             into.folded = true;
             Place::Own(high)
@@ -389,8 +471,9 @@ impl Table {
     /// A fold (see [`ORIGINS_PER_NODE`]) replaces the sum of two incarnations
     /// of the update's own node by the larger count per bucket. It happens
     /// only when that node's own update names an incarnation above both it
-    /// holds, so a node can make only its own counts read less, and never
-    /// less than the largest of them. This node's earlier incarnations have
+    /// holds, or is an [`Update::aggregate`] at or above both, so a node can
+    /// make only its own counts read less, and never less than the largest
+    /// of them. This node's earlier incarnations have
     /// one place from the start, so nothing received lowers them.
     ///
     /// The table cannot tell who sent an update: that a peer sends only its
@@ -432,6 +515,7 @@ impl Table {
         let (j, folded) = match place(
             origins,
             u.origin,
+            u.aggregate,
             side.windows,
             now,
             &sl.wms,
@@ -516,7 +600,7 @@ impl Table {
                 let key = Key::from(&*shard.nodes[i].key);
                 for (idx, (w, &ms)) in mine.w.iter().zip(sl.wms.iter()).enumerate() {
                     if live(w, ms) {
-                        out.push(update(sl, &key, mine.origin(), idx, w));
+                        out.push(update(sl, &key, (mine.origin(), false), idx, w));
                     }
                 }
             }
@@ -568,7 +652,7 @@ impl Table {
                     if j != 0 && c.node != for_node && !mine {
                         continue;
                     }
-                    let origin = c.origin();
+                    let origin = (c.origin(), c.folded);
                     for (idx, (w, &ms)) in c.w.iter_mut().zip(sl.wms.iter()).enumerate() {
                         // Positions count every window looked at, sent or
                         // not, so one emptying between calls shifts nothing.
@@ -705,10 +789,17 @@ impl Table {
     }
 }
 
-fn update(sl: &SharedLayout, key: &Key, origin: Origin, idx: usize, w: &SharedWindow) -> Update {
+fn update(
+    sl: &SharedLayout,
+    key: &Key,
+    (origin, aggregate): (Origin, bool),
+    idx: usize,
+    w: &SharedWindow,
+) -> Update {
     Update {
         key: key.clone(),
         origin,
+        aggregate,
         counter: sl.counter(idx),
         bucket: w.bucket,
         cur: w.cur,
@@ -806,6 +897,7 @@ mod tests {
         Update {
             key: key(k),
             origin,
+            aggregate: false,
             counter: SharedCounter::Req,
             bucket,
             cur,
@@ -1150,6 +1242,120 @@ mod tests {
         assert_eq!(req(&t, 1), 4);
         assert_eq!(t.merge(&up(1, b(1), B0 + 1, 4, 5)), Merge::Stale);
         assert_eq!(req(&t, 1), 4, "run 1 was counted twice");
+    }
+
+    /// An update as a later process of the node passes it on: its one
+    /// place for the node's earlier runs.
+    fn passed_on(u: Update) -> Update {
+        Update {
+            aggregate: true,
+            ..u
+        }
+    }
+
+    /// Regression (N1): a node restarted twice. Its third process passes on
+    /// one place for runs 1 and 2 (the larger of them, labelled 2) to a
+    /// peer that stayed up and holds the two apart. Stored as run 2's own
+    /// count it stood beside run 1: 180 where the truth was 93.
+    #[test]
+    fn a_passed_on_place_of_earlier_runs_is_not_counted_beside_them() {
+        let (t, _) = roomy();
+        assert_eq!(t.merge(&up(1, b(1), B0, 90, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(2), B0, 3, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 93);
+        // Run 3 links and resyncs before it has counted anything.
+        t.merge(&passed_on(up(1, b(2), B0, 90, 0)));
+        assert_eq!(req(&t, 1), 90, "never above the true 93, never under 90");
+        assert_eq!(t.shared_stats().folds, 1);
+        // Run 3 counts the key once: a place of its own.
+        assert_eq!(t.merge(&up(1, b(3), B0, 1, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 91);
+        // Everything again changes nothing.
+        for u in [
+            up(1, b(1), B0, 90, 0),
+            up(1, b(2), B0, 3, 0),
+            passed_on(up(1, b(2), B0, 90, 0)),
+            passed_on(up(1, b(1), B0, 90, 0)),
+            up(1, b(3), B0, 1, 0),
+        ] {
+            assert_eq!(t.merge(&u), Merge::Stale);
+        }
+        assert_eq!(req(&t, 1), 91);
+        let s = t.shared_stats();
+        assert_eq!((s.folds, s.origins_full), (1, 0));
+    }
+
+    /// The same four updates in every order, each also a second time: no
+    /// read on the way is above the truth, and the end is the same.
+    #[test]
+    fn passed_on_and_direct_updates_agree_in_every_order() {
+        let ups = [
+            up(1, b(1), B0, 90, 0),
+            up(1, b(2), B0, 3, 0),
+            passed_on(up(1, b(2), B0, 90, 0)),
+            up(1, b(3), B0, 1, 0),
+        ];
+        let mut orders = Vec::new();
+        for a in 0..4 {
+            for b in (0..4).filter(|&b| b != a) {
+                for c in (0..4).filter(|&c| c != a && c != b) {
+                    orders.push([a, b, c, 6 - a - b - c]);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let (t, _) = roomy();
+            let mut largest = 0;
+            for &i in order.iter().chain(order.iter().rev()) {
+                t.merge(&ups[i]);
+                largest = largest.max(ups[i].cur);
+                let read = req(&t, 1);
+                assert!(read <= 94, "{order:?}: {read} is above the true sum");
+                assert!(read >= largest, "{order:?}: {read} is under a run");
+            }
+            assert_eq!(req(&t, 1), 91, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_passed_on_place_first_takes_the_direct_counts_of_the_runs_it_holds() {
+        let (t, _) = roomy();
+        // No place of edge-b yet: the passed-on one is made, as a fold.
+        assert_eq!(t.merge(&passed_on(up(1, b(2), B0, 90, 0))), Merge::Stored);
+        // Run 1's and run 2's own counts are already in it.
+        assert_eq!(t.merge(&up(1, b(1), B0, 90, 0)), Merge::Stale);
+        assert_eq!(t.merge(&up(1, b(2), B0, 3, 0)), Merge::Stale);
+        assert_eq!(req(&t, 1), 90);
+        // A run above its label is another process: counted beside it.
+        assert_eq!(t.merge(&up(1, b(3), B0, 4, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 94);
+        // At the quota, a passed-on place below both joins the lower one.
+        let (t, _) = roomy();
+        for (inc, cur) in [(7, 30), (8, 40)] {
+            assert_eq!(t.merge(&up(1, b(inc), B0, cur, 0)), Merge::Stored);
+        }
+        assert_eq!(t.merge(&passed_on(up(1, b(5), B0, 50, 0))), Merge::Stored);
+        assert_eq!(req(&t, 1), 50 + 40);
+        assert_eq!(t.merge(&up(1, b(6), B0, 60, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 60 + 40, "run 6 is below the folded 7");
+    }
+
+    /// A binary upgrade: the old process (7) is still counting on its own
+    /// link when the new one (8) passes on what it holds of it.
+    #[test]
+    fn a_passed_on_copy_of_a_live_process_is_not_counted_beside_it() {
+        let (t, _) = roomy();
+        assert_eq!(t.merge(&up(1, b(7), B0, 30, 0)), Merge::Stored);
+        // Stale, as the new process got it from a peer a while ago.
+        assert_eq!(t.merge(&passed_on(up(1, b(7), B0, 25, 0))), Merge::Stale);
+        assert_eq!(req(&t, 1), 30);
+        assert_eq!(t.merge(&up(1, b(8), B0, 40, 0)), Merge::Stored);
+        assert_eq!(t.merge(&up(1, b(7), B0, 31, 0)), Merge::Stored);
+        assert_eq!(req(&t, 1), 71, "the two processes, summed");
+        assert_eq!(t.merge(&passed_on(up(1, b(7), B0, 31, 0))), Merge::Stale);
+        assert_eq!(req(&t, 1), 71);
+        assert_eq!(t.shared_stats().folds, 0, "no run lost a place");
     }
 
     #[test]
