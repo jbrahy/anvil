@@ -1631,10 +1631,13 @@ impl Inner {
             errors.push("[acme] changed; an [acme] change takes a restart".to_string());
         }
         // The same path, another directory: comparing paths (`SiteLogs::plan`) cannot see
-        // it, and the files would go on into a directory nobody reads. This looks at the path only,
-        // as the config load just did (it resolves the log directory), on this blocking
-        // thread: it adds no place where a mount that hangs can hold a reload.
-        if let Err(e) = self.site_logs.dir_in_place() {
+        // it, and the files would go on into a directory nobody reads. This looks at the
+        // path only, as the config load just did (it resolves the log directory), on this
+        // blocking thread: it adds no place where a mount that hangs can hold a reload.
+        // A config without a log file has no use for the directory held.
+        if anvil_config::paths::log_files(&loaded.config).is_some()
+            && let Err(e) = self.site_logs.dir_in_place()
+        {
             errors.push(format!("{e}; the reload is refused"));
         }
         let source = loaded
@@ -1695,28 +1698,25 @@ impl Inner {
             tracing::warn!("{w}");
             diagnostics.push(format!("warning: {w}"));
         }
-        // Last, so that a reload already failing on a policy makes no file. It waits
-        // (`REOPEN_WAIT` at most) for the writers of the files the config adds to open
-        // them.
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        // Last, and only for a config with no other error, so that a reload that must
+        // fail makes no file and waits for none. It waits (`REOPEN_WAIT` at most) for the
+        // writers of the files the config adds to open them.
         let logs = self
             .site_logs
-            .plan(&loaded.config, Instant::now() + REOPEN_WAIT)
-            .map_err(|e| errors.extend(e))
-            .unwrap_or_default();
-        if errors.is_empty() {
-            let next = Next {
-                loaded,
-                store,
-                source,
-                dns,
-                listeners,
-                diagnostics,
-                logs,
-            };
-            Ok((next, policy, handlers))
-        } else {
-            Err(errors)
-        }
+            .plan(&loaded.config, Instant::now() + REOPEN_WAIT)?;
+        let next = Next {
+            loaded,
+            store,
+            source,
+            dns,
+            listeners,
+            diagnostics,
+            logs,
+        };
+        Ok((next, policy, handlers))
     }
 }
 

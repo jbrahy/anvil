@@ -793,6 +793,10 @@ impl Sink {
     }
 }
 
+/// What it says when a writer from before a reload has not ended.
+pub(crate) const STILL_DRAINING: &str = "a writer this file had before a reload is still writing what it \
+     queued; it closes the file once that is done";
+
 /// What a file's entry says under `error` when its writer had not answered in time.
 pub(crate) const STILL_BUSY: &str =
     "the writer is still busy (a slow write or a slow open); it switches when that returns";
@@ -804,7 +808,8 @@ pub(crate) struct Reopened {
     pub file: String,
     /// `reopened`: the writer opened the file again, and every line it takes from now on
     /// goes to what is at the path now. `failed`: the open was refused and the writer
-    /// keeps the file it had. `pending`: the writer had not answered by the deadline.
+    /// keeps the file it had. `pending`: the writer had not answered by the deadline, or
+    /// a writer the file had before a reload had not ended and may still write to it.
     pub result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -815,40 +820,71 @@ pub(crate) struct Reopened {
     pub write_errors: u64,
 }
 
-/// A request to open the file again, posted to every writer: each file in use when it
-/// was made, in name order, with the generation asked of its writer.
+/// A request to open the file again, posted to every writer of a file in use, with the
+/// generation asked of it, and the writers that were still draining after a reload.
 #[derive(Clone)]
-pub(crate) struct Reopening(Vec<(Arc<Sink>, u64)>);
+pub(crate) struct Reopening {
+    asked: Vec<(Arc<Sink>, u64)>,
+    /// Nothing is asked of these: each closes its file when it ends.
+    draining: Vec<(PathBuf, LogWatch)>,
+}
 
 impl Reopening {
-    /// No file was asked: the process has no log file.
+    /// No writer to ask or to wait for: anvil holds no log file.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.asked.is_empty() && self.draining.is_empty()
     }
 
-    /// Waits for each writer's answer, for all of them together at most until `until`.
-    /// It blocks, on nothing but the writers' answers and never past `until`: not for an
-    /// async worker.
+    /// Waits for each writer's answer, and for each draining writer to end, for all of
+    /// them together at most until `until`. It blocks, on nothing but the writers and
+    /// never past `until`: not for an async worker.
+    ///
+    /// One entry for each path, in path order (all are in one directory, so in name
+    /// order). A draining writer that ended has closed its file and adds nothing; one
+    /// that has not is `pending`, whatever a new writer of the same path answered,
+    /// unless that one failed.
     pub(crate) fn wait(&self, until: Instant) -> Vec<Reopened> {
-        self.0
-            .iter()
-            .map(|(sink, generation)| {
-                let (result, error) = match sink.asks.wait(*generation, until) {
-                    Asked::Done => ("reopened", None),
-                    Asked::Failed(why) => ("failed", Some(why)),
-                    Asked::Pending => ("pending", Some(STILL_BUSY.to_string())),
-                };
-                // Read after the wait: what the file lost while it was waited for counts.
-                let (dropped, write_errors) = sink.log.counters();
+        let mut files: BTreeMap<&Path, Reopened> = BTreeMap::new();
+        for (sink, generation) in &self.asked {
+            let (result, error) = match sink.asks.wait(*generation, until) {
+                Asked::Done => ("reopened", None),
+                Asked::Failed(why) => ("failed", Some(why)),
+                Asked::Pending => ("pending", Some(STILL_BUSY.to_string())),
+            };
+            // Read after the wait: what the file lost while it was waited for counts.
+            let (dropped, write_errors) = sink.log.counters();
+            files.insert(
+                &sink.path,
                 Reopened {
                     file: shown(&sink.path),
                     result,
                     error,
                     dropped,
                     write_errors,
-                }
-            })
-            .collect()
+                },
+            );
+        }
+        for (path, log) in &self.draining {
+            // `ended`, not the result of the wait: a writer that panicked never wrote
+            // all it was given, but it holds no file any more.
+            log.written_by(until);
+            if log.ended() {
+                continue;
+            }
+            let (dropped, write_errors) = log.counters();
+            let entry = files.entry(path).or_insert_with(|| Reopened {
+                file: shown(path),
+                result: "pending",
+                error: Some(STILL_DRAINING.to_string()),
+                dropped,
+                write_errors,
+            });
+            if entry.result == "reopened" {
+                entry.result = "pending";
+                entry.error = Some(STILL_DRAINING.to_string());
+            }
+        }
+        files.into_values().collect()
     }
 
     /// What each writer has answered by now. Never waits: each writer's lock is taken
@@ -1206,7 +1242,10 @@ impl SiteLogs {
                 shown(&dir.path)
             )));
         }
-        let in_use = self.active();
+        // A writer that has ended (it panicked) writes nothing more: its file gets a new
+        // one, opened and checked as a new file is, and `commit` retires the old.
+        let mut in_use = self.active();
+        in_use.retain(|sink| !sink.log.watch().ended());
         for sink in &in_use {
             if let Some((_, sites)) = names.iter().find(|(name, _)| *name == sink.name) {
                 plan.active.push(sink.clone());
@@ -1223,14 +1262,19 @@ impl SiteLogs {
         // writers, one at a time, and meanwhile the count only falls.
         let running = self.writers_running();
         if !new.is_empty() && running + new.len() > MAX_LOG_FILES {
-            let mut why =
-                format!("{running} access log writers have not finished; retry once they have");
+            let mut why = format!(
+                "{running} access log writers have not finished; retry once they have (running \
+                 and new writers together may not exceed {MAX_LOG_FILES} in one reload, and \
+                 this one adds {})",
+                new.len()
+            );
             // A file this reload would remove still counts: its writer runs until the
             // reload that removes it is committed.
             if plan.active.len() < in_use.len() {
                 why.push_str(
                     " (a file this reload removes still counts: remove it in one reload, \
-                     then add the new one in the next)",
+                     then add the new one in the next; in between, a site without its file \
+                     logs to stdout)",
                 );
             }
             return Err(vec![why]);
@@ -1359,22 +1403,32 @@ impl SiteLogs {
     }
 
     /// Asks the writer of every file in use to open its file again, and returns what to
-    /// wait on. Opens nothing and never waits: each open happens on the file's own writer
-    /// thread, before the next line it writes, and that writer first checks that the log
-    /// directory is still the one held. The list's lock is let go before any writer is
-    /// asked.
+    /// wait on: those writers, and the writers still draining after a reload, which
+    /// hold their files until they end. Opens nothing and never waits: each open happens
+    /// on the file's own writer thread, before the next line it writes, and that writer
+    /// first checks that the log directory is still the one held. The list's lock is let
+    /// go before any writer is asked.
     pub(crate) fn ask_reopen(&self) -> Reopening {
-        let mut sinks = self.active();
-        sinks.sort_by(|a, b| a.name.cmp(&b.name));
-        Reopening(
-            sinks
+        let (active, draining) = {
+            let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+            let draining = files
+                .retired
+                .iter()
+                .filter(|file| !file.log.ended())
+                .map(|file| (file.path.clone(), file.log.clone()))
+                .collect();
+            (files.active.clone(), draining)
+        };
+        Reopening {
+            asked: active
                 .into_iter()
                 .map(|sink| {
                     let generation = sink.asks.ask();
                     (sink, generation)
                 })
                 .collect(),
-        )
+            draining,
+        }
     }
 
     /// Has every file opened again (after logrotate renamed it) and says what became of
@@ -3720,6 +3774,24 @@ mod tests {
         }
     }
 
+    /// Waits until the writer's thread is done with the log, which is after it left the
+    /// writer count.
+    fn ended(log: &LogWatch) {
+        let until = after(SOON);
+        while !log.ended() {
+            assert!(Instant::now() < until, "the writer never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn retired_ended(sites: &SiteLogs) {
+        let logs: Vec<LogWatch> = {
+            let files = sites.files.lock().unwrap();
+            files.retired.iter().map(|f| f.log.clone()).collect()
+        };
+        logs.iter().for_each(ended);
+    }
+
     fn routed(sites: &SiteLogs) -> Vec<(String, PathBuf)> {
         sites
             .routes
@@ -3789,7 +3861,10 @@ mod tests {
             err.starts_with("64 access log writers have not finished; retry once they have"),
             "{err}"
         );
-        assert!(err.contains("remove"), "{err}");
+        assert!(
+            err.contains("remove") && err.contains("logs to stdout"),
+            "{err}"
+        );
         assert!(!logs.join("f64.log").exists());
         // The one that goes, on its own. It stays, stuck, and is counted.
         reload(&sites, &logs, &numbered(1..64)).unwrap();
@@ -3797,7 +3872,8 @@ mod tests {
         let err = reload(&sites, &logs, &numbered(1..65)).unwrap_err();
         assert_eq!(
             err,
-            "64 access log writers have not finished; retry once they have"
+            "64 access log writers have not finished; retry once they have (running and new \
+             writers together may not exceed 64 in one reload, and this one adds 1)"
         );
         assert!(!logs.join("f64.log").exists());
         release.send(()).unwrap();
@@ -3833,7 +3909,8 @@ mod tests {
         let err = reload(&sites, &logs, &files).unwrap_err();
         assert_eq!(
             err,
-            "64 access log writers have not finished; retry once they have"
+            "64 access log writers have not finished; retry once they have (running and new \
+             writers together may not exceed 64 in one reload, and this one adds 1)"
         );
         assert!(!logs.join("f64.log").exists());
         release.send(()).unwrap();
@@ -3918,7 +3995,7 @@ mod tests {
         a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         drop(a);
         reload(&sites, &logs, &[]).unwrap();
-        writers_become(&sites, 0);
+        retired_ended(&sites);
         let retired = || sites.files.lock().unwrap().retired.len();
         assert_eq!(retired(), 1);
         let (lost, warned) = losses();
@@ -3930,9 +4007,10 @@ mod tests {
         for _ in 0..3 {
             reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
             reload(&sites, &logs, &[]).unwrap();
-            writers_become(&sites, 0);
+            retired_ended(&sites);
         }
-        assert!(retired() <= 1, "{}", retired());
+        reload(&sites, &logs, &[]).unwrap();
+        assert_eq!(retired(), 0);
     }
 
     /// With a reporter that never runs (stuck on stderr) the entries of ended files
@@ -3950,10 +4028,13 @@ mod tests {
                 .log
                 .push_line(vec![b'x'; QUEUE_BYTES + 1]);
             reload(&sites, &logs, &[]).unwrap();
-            writers_become(&sites, 0);
+            retired_ended(&sites);
             reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
         }
-        assert!(sites.files.lock().unwrap().retired.len() <= MAX_LOG_FILES + 1);
+        // One more commit, with every writer done, prunes to the bound exactly.
+        retired_ended(&sites);
+        reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
+        assert_eq!(sites.files.lock().unwrap().retired.len(), MAX_LOG_FILES);
     }
 
     /// [security] The writer's own open, on a reload, refuses a link: the config here was
@@ -4005,6 +4086,8 @@ mod tests {
             writers_become(&sites, 1);
             reload(&sites, &logs, &pairs(&[("keep", "keep.log")])).unwrap();
         }
+        retired_ended(&sites);
+        reload(&sites, &logs, &pairs(&[("keep", "keep.log")])).unwrap();
         assert_eq!(sites.files.lock().unwrap().retired.len(), MAX_LOG_FILES);
         assert_eq!(sites.shutdown(Instant::now() + SOON), [logs.join("a.log")]);
     }
@@ -4036,5 +4119,90 @@ mod tests {
         let mut lines = lines_of(&logs.join("a.log"));
         lines.sort();
         assert_eq!(lines, ["{\"n\":1}", "{\"n\":2}"]);
+    }
+
+    /// I1, first fix round. A writer that drains after a reload still holds its file
+    /// under whatever name it has by now. Regression: `reopen-logs` asking only the
+    /// files in use, so that it answers at once (or says `reopened` of the file added
+    /// again) and a line then lands in the renamed file, which logrotate may by then
+    /// have compressed or removed.
+    #[test]
+    fn reopen_waits_for_a_writer_that_drains_after_a_reload() {
+        for added_again in [false, true] {
+            let (_tmp, _base, logs) = scratch();
+            let (file, rotated) = (logs.join("a.log"), logs.join("a.log.1"));
+            // The writer is stuck in an open that then fails: it keeps the file it has.
+            let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("kept"))));
+            let sites = SiteLogs::start_with(
+                OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap(),
+                &openers_with("a.log", opener),
+                DROP_REPORT_EVERY,
+                losses().0,
+            );
+            let old = sites.sink_for("a").unwrap();
+            old.asks.ask();
+            entered.recv_timeout(SOON).expect("the writer opens");
+            old.log.push_line(line_n(1));
+            drop(old);
+            reload(&sites, &logs, &[]).unwrap();
+            if added_again {
+                reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
+            }
+            std::fs::rename(&file, &rotated).unwrap();
+
+            let asked = sites.ask_reopen();
+            assert!(!asked.is_empty(), "added again: {added_again}");
+            let answer = asked.wait(after(Duration::from_millis(200)));
+            let results = |answer: &[Reopened]| -> Vec<(String, &str)> {
+                answer.iter().map(|f| (f.file.clone(), f.result)).collect()
+            };
+            // One entry for the path, not done while the old writer holds the file.
+            assert_eq!(results(&answer), [(shown(&file), "pending")]);
+            assert_eq!(answer[0].error.as_deref(), Some(STILL_DRAINING));
+            assert_eq!(results(&asked.so_far()), [(shown(&file), "pending")]);
+
+            release.send(()).unwrap();
+            let answer = sites.ask_reopen().wait(after(SOON));
+            let want = if added_again {
+                vec![(shown(&file), "reopened")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(results(&answer), want);
+            // By the answer the line is in the renamed file, and nothing is left that
+            // could put another there.
+            assert_eq!(lines_of(&rotated), ["{\"n\":1}"]);
+            assert_eq!(sites.writers_for_tests(), usize::from(added_again));
+        }
+    }
+
+    /// A writer that panicked has let its file go: it does not fail `reopen-logs` for
+    /// ever. And M4: a reload that names its file gives it a new writer, with one entry
+    /// in use. Regression: the dead sink kept by every later reload, so that the site's
+    /// lines are dropped until the file is removed and added again.
+    #[test]
+    fn a_reload_replaces_a_writer_that_panicked() {
+        let (_tmp, _base, logs) = scratch();
+        let both = pairs(&[("a", "a.log")]);
+        let sites = SiteLogs::start_with(
+            OpenedLogs::open(&config(&logs, &both)).unwrap(),
+            &openers_with("a.log", Box::new(|| panic!("a test opener panics"))),
+            DROP_REPORT_EVERY,
+            losses().0,
+        );
+        let dead = sites.sink_for("a").unwrap();
+        dead.asks.ask();
+        ended(&dead.log.watch());
+        reload(&sites, &logs, &both).unwrap();
+        let new = sites.sink_for("a").unwrap();
+        assert!(!Arc::ptr_eq(&dead, &new));
+        assert_eq!(sites.active().len(), 1);
+        assert_eq!(sites.writers_for_tests(), 1);
+        new.log.push_line(line_n(1));
+        assert!(drained(&new));
+        assert_eq!(lines_of(&logs.join("a.log")), ["{\"n\":1}"]);
+        let answer = sites.ask_reopen().wait(after(SOON));
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert_eq!(answer[0].result, "reopened");
     }
 }

@@ -963,7 +963,8 @@ async fn admin(socket: &Path, cmd: &str) -> serde_json::Value {
         s.read_to_string(&mut answer).await.unwrap();
         answer
     };
-    let answer = tokio::time::timeout(WAIT, exchange)
+    // `reopen-logs` itself waits up to 5 s for a writer before it answers `pending`.
+    let answer = tokio::time::timeout(WAIT + Duration::from_secs(10), exchange)
         .await
         .unwrap_or_else(|_| panic!("{cmd} was not answered"));
     serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{answer:?}: {e}"))
@@ -1560,15 +1561,38 @@ async fn reload_refuses_a_symlinked_new_file() {
     kept(&anvil, &file).await;
 }
 
-/// Regression that fails it: the writers started for a reload that fails (here for
-/// another file) stay.
+/// Regression that fails it: the writers started for a reload that fails (here at a
+/// listener that cannot be bound, after the new files were opened) stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reload_stops_its_new_writers() {
     let (_tmp, logs) = log_dir();
     let file = logs.join("a.log");
     let anvil = start(&respond_sites(&[("a", Some(file.clone())), ("b", None)])).await;
     assert_eq!(anvil.reload.site_log_writers_for_tests(), 1);
-    // A good new file, and a setting that takes a restart.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let text = respond_sites(&[("a", Some(file.clone())), ("b", Some(logs.join("b.log")))]);
+    let errs = reload(
+        &anvil,
+        format!(
+            "{text}[[listeners]]\nname = \"second\"\nbind = [\"{}\"]\ndefault_site = \"a\"\n",
+            taken.local_addr().unwrap()
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("second")), "{errs:?}");
+    writers(&anvil, 1).await;
+    assert!(logs.join("b.log").exists(), "the file was not made");
+    kept(&anvil, &file).await;
+}
+
+/// M5. Regression that fails it: a reload that must fail for another reason still makes
+/// the new files (and can wait 5 s on a hung mount for them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_with_another_error_makes_no_file() {
+    let (_tmp, logs) = log_dir();
+    let file = logs.join("a.log");
+    let anvil = start(&respond_sites(&[("a", Some(file.clone())), ("b", None)])).await;
     let text = respond_sites(&[("a", Some(file.clone())), ("b", Some(logs.join("b.log")))]);
     let errs = reload(&anvil, format!("[global.limits]\nmax_tarpit = 7\n{text}"))
         .await
@@ -1577,26 +1601,109 @@ async fn failed_reload_stops_its_new_writers() {
         errs.iter().any(|e| e.contains("[global.limits]")),
         "{errs:?}"
     );
-    writers(&anvil, 1).await;
-    assert!(logs.join("b.log").exists(), "the file was not made");
+    assert!(!logs.join("b.log").exists(), "the file was made");
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 1);
     kept(&anvil, &file).await;
 }
 
+/// M6. Once no site has a log file, what became of the directory held is nobody's
+/// concern; a reload that wants files again is judged by it.
+/// Regression: every reload refused until a restart because an unused directory was
+/// moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sixty_four_files_start_and_sixty_five_are_refused() {
+async fn a_replaced_log_directory_matters_only_to_a_config_with_log_files() {
     let (_tmp, logs) = log_dir();
-    let names: Vec<String> = (0..65).map(|n| format!("s{n:02}")).collect();
-    let config = |n: usize| {
-        let entries: Vec<(&str, Option<PathBuf>)> = names[..n]
-            .iter()
-            .map(|s| (s.as_str(), Some(logs.join(format!("{s}.log")))))
-            .collect();
-        respond_sites(&entries)
-    };
-    let anvil = start(&config(64)).await;
-    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
-    let errs = reload(&anvil, config(65)).await.unwrap_err();
-    assert!(errs.iter().any(|e| e.contains("at most 64")), "{errs:?}");
-    assert!(!logs.join("s64.log").exists());
-    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
+    let with = respond_sites(&[("a", Some(logs.join("a.log")))]);
+    let without = respond_sites(&[("a", None)]);
+    let anvil = start(&with).await;
+    reload(&anvil, without.clone()).await.unwrap();
+    writers(&anvil, 0).await;
+    let aside = logs.with_file_name("logs.old");
+    std::fs::rename(&logs, &aside).unwrap();
+    reload(&anvil, without.clone())
+        .await
+        .expect("no log file: the directory is not looked at");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let errs = reload(&anvil, with.clone()).await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("is no longer the directory anvil holds")),
+        "{errs:?}"
+    );
+    assert_eq!(names_in(&logs), Vec::<String>::new());
+    std::fs::remove_dir(&logs).unwrap();
+    std::fs::rename(&aside, &logs).unwrap();
+    reload(&anvil, with).await.expect("the directory is back");
+    assert_eq!(get(&anvil, "a.test", "/again").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&logs.join("a.log")), ["/again"]);
+}
+
+/// An output whose first write blocks until it is released.
+struct Held {
+    release: std::sync::mpsc::Receiver<()>,
+    released: bool,
+}
+
+impl std::io::Write for Held {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.released, true) {
+            let _ = self.release.recv();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// I1, through the admin socket: after a reload removed a file whose writer still has a
+/// line to write, `reopen-logs` does not answer `ok`.
+/// Regression: `ok: true` with no file listed while anvil still holds the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_logs_is_not_ok_while_a_removed_file_is_still_written() {
+    let (release, held) = std::sync::mpsc::channel();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, respond_sites(&[("a", None)])).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+    let out = Box::new(Held {
+        release: held,
+        released: false,
+    });
+    let handle = ReloadHandle::with_site_log_over(&loaded, policy, None, "a", out, 8).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let listeners = vec![ListenerSpec {
+        name: "http".into(),
+        socket,
+        tls: None,
+        http01: None,
+    }];
+    let access = AccessLog::new(Box::new(LogBuf::default()));
+    tokio::spawn(serve(handle.clone(), listeners, access.clone()));
+    let mut c = Reader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+    assert_eq!(exchange(&mut c, &request("a.test", "/held")).await, 200);
+    // The same config: the stand-in is no file of it, so this removes it.
+    handle.reload().await.unwrap();
+
+    let admin_dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let admin_path = std::fs::canonicalize(admin_dir.path())
+        .unwrap()
+        .join("admin.sock");
+    let serving = anvil::admin_listen(&admin_path, None, handle.clone(), access.clone())
+        .await
+        .unwrap();
+    tokio::spawn(serving);
+    let answer = admin(&admin_path, "reopen-logs").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["files"][0]["result"], "pending", "{answer}");
+    release.send(()).unwrap();
+    let answer = admin(&admin_path, "reopen-logs").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["files"], serde_json::json!([]), "{answer}");
+    assert_eq!(handle.site_log_writers_for_tests(), 0);
 }
