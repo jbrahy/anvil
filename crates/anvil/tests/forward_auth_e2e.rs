@@ -1331,16 +1331,35 @@ async fn deny_body_in_one_byte_chunks_at_the_limit_and_one_over() {
     )
     .await;
 
-    let r = t.anvil.roundtrip(&request("GET", "/at", &[])).await;
-    assert_eq!(r.status, 401);
+    // The client waits as long as the gate may: `roundtrip` gives up after `WAIT`.
+    let patient = async |path: &str| {
+        let long = Duration::from_secs(30);
+        let mut c = t.anvil.connect().await;
+        c.stream
+            .write_all(request("GET", path, &[]).as_bytes())
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(long, c.read_head())
+            .await
+            .expect("a head in time")
+            .expect("a head");
+        let body = tokio::time::timeout(long, c.read_body(&head))
+            .await
+            .expect("a body in time")
+            .expect("a body");
+        let status: u16 = head[9..12].parse().unwrap();
+        (status, body)
+    };
+    let (status, body) = patient("/at").await;
+    assert_eq!(status, 401);
     assert!(
-        r.body == page(LIMIT),
+        body == page(LIMIT),
         "the body differs: {} bytes",
-        r.body.len()
+        body.len()
     );
-    let r = t.anvil.roundtrip(&request("GET", "/over", &[])).await;
-    assert_eq!(r.status, 503);
-    assert!(r.body.is_empty(), "{} bytes", r.body.len());
+    let (status, body) = patient("/over").await;
+    assert_eq!(status, 503);
+    assert!(body.is_empty(), "{} bytes", body.len());
     let lines = t.anvil.log.lines(2).await;
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["auth"], "denied", "{}", lines[0]);
