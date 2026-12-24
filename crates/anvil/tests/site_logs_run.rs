@@ -2123,3 +2123,77 @@ fn a_full_stderr_does_not_hold_a_reload_that_warns() {
     let answer = answered(&rig.socket, "{\"cmd\":\"reopen-logs\"}");
     assert_eq!(answer["ok"], true, "{answer}");
 }
+
+/// Writes the rig's config with `files` sites, `s00` on, each with a log file of its own.
+fn write_numbered(rig: &Rig, files: usize) {
+    let mut text = format!(
+        "[global]\nadmin_socket = {:?}\n\n",
+        rig.socket.display().to_string()
+    );
+    for n in 0..files {
+        text.push_str(&format!(
+            "[sites.s{n:02}]\naccess_log = {{ file = {:?} }}\n",
+            rig.log(&format!("s{n:02}")).display().to_string()
+        ));
+    }
+    text.push_str(
+        "[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"s00\"\n",
+    );
+    std::fs::write(&rig.config, text).unwrap();
+}
+
+/// What `pid` has open and what anvil counts, once both are back at `baseline`; fails with
+/// what they stayed at.
+fn returns_to(socket: &Path, pid: u32, baseline: (u64, Option<usize>)) {
+    let end = Instant::now() + WAIT;
+    loop {
+        let now = (held_at_rest(socket), open_at_rest(pid));
+        if now == baseline {
+            return;
+        }
+        assert!(Instant::now() < end, "{now:?} and not {baseline:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Many reopens and reloads, 64 files once, leave as many descriptors counted (and, on
+/// Linux, open) as there were before them.
+/// Regression: a descriptor kept at each reopen, or for a file a reload took away.
+#[test]
+fn reopens_and_reloads_keep_no_descriptor() {
+    let rig = Rig::new();
+    write_numbered(&rig, 1);
+    // Not empty, so that the start also reads where it ends.
+    std::fs::write(rig.log("s00"), "whole\n").unwrap();
+    std::fs::set_permissions(rig.log("s00"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mut p = Proc::spawn(&rig.config);
+    p.addr();
+    let baseline = (held_at_rest(&rig.socket), open_at_rest(p.pid()));
+    let reload_to = |files: usize| {
+        write_numbered(&rig, files);
+        let (code, said) = reload(&rig.socket);
+        assert_eq!(code, 0, "{said}");
+    };
+    let rotate_and_reopen = |files: usize| {
+        for n in 0..files {
+            rotate(&rig.log(&format!("s{n:02}")));
+        }
+        let (code, answer) = reopen_logs(&rig.socket, &[]);
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(results(&answer).len(), files);
+    };
+    for _ in 0..10 {
+        reload_to(3);
+        rotate_and_reopen(3);
+        reload_to(1);
+        returns_to(&rig.socket, p.pid(), baseline);
+    }
+    reload_to(64);
+    assert_eq!(held_at_rest(&rig.socket), baseline.0 + 63);
+    for _ in 0..3 {
+        rotate_and_reopen(64);
+    }
+    assert_eq!(held_at_rest(&rig.socket), baseline.0 + 63);
+    reload_to(1);
+    returns_to(&rig.socket, p.pid(), baseline);
+}
