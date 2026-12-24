@@ -2843,8 +2843,8 @@ addr = "10.0.0.11:7946"
 All six are required except `nodes`, and there is no other setting: no cleartext mode, no way to skip
 verification, nothing to tune.
 
-No [static root](#static-files) may be, hold or sit inside the directory of `cert`, `key` or `ca`, or,
-for one that is a symbolic link, the directory it leads to: `validate`, startup and every reload refuse
+No [static root](#static_files) may be, hold or sit inside the directory of `cert`, `key` or `ca`, or,
+for one that is a symbolic link, the directory holding the file it leads to: `validate`, startup and every reload refuse
 such a config.
 
 - `anvil validate` checks the names and addresses and that the three files exist. It does not open them:
@@ -3543,8 +3543,8 @@ then = [{ handler = "docs" }]
   directory of a linked directory, the directory holding the target of a linked file, as
   certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
   the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`;
-  the directory of `[peers] cert`, `key` or `ca`, and of where one of them that is a link
-  leads.
+  the directory of `[peers] cert`, `key` or `ca`, and the directory holding the file
+  one of them that is a link leads to.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
   state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
   `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
