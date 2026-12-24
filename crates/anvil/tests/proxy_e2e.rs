@@ -1888,3 +1888,53 @@ async fn ipv6_clients_in_one_64_share_a_slot_pool() {
         assert_eq!(read_response(c, false).await.unwrap().status, 200);
     }
 }
+
+/// Pins the bounds on an upstream answer's head, which `anvil-proxy` states in
+/// `pool_client` (`MAX_ANSWER_FIELDS`, `MAX_ANSWER_HEAD_BUFFER`): 100 header fields are
+/// relayed and 101 are a 502; a head that fits the 417792-byte read buffer is relayed and
+/// one of twice that is a 502. (The client gives up once the buffer is full without the
+/// head's end, and one read adds at most as much again, so the exact byte in between
+/// depends on read sizes.) Regression caught: a dependency update or an edit changes
+/// either bound unnoticed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_answer_head_bounds() {
+    const MAX_FIELDS: usize = 100;
+    const MAX_HEAD: usize = 8192 + 4096 * 100;
+    let up = upstream(|req| {
+        // `Content-Length` is one of the fields.
+        let (fields, each) = match req.request_line() {
+            "GET /fields-at HTTP/1.1" => (MAX_FIELDS - 1, 1),
+            "GET /fields-over HTTP/1.1" => (MAX_FIELDS, 1),
+            "GET /bytes-under HTTP/1.1" => (50, MAX_HEAD / 50 - 200),
+            _ => (50, 2 * MAX_HEAD / 50 + 200),
+        };
+        let mut out = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..fields {
+            out.push_str(&format!("X-Pad-{i}: {}\r\n", "p".repeat(each)));
+        }
+        out.push_str("Content-Length: 2\r\n\r\nok");
+        vec![Step::Write(out.into_bytes())]
+    })
+    .await;
+    let anvil = start(&config(up.addr, "5s", "", "")).await;
+
+    for (path, status) in [
+        ("/fields-at", 200),
+        ("/fields-over", 502),
+        ("/bytes-under", 200),
+        ("/bytes-over", 502),
+    ] {
+        let r = anvil
+            .roundtrip(&format!("GET {path} HTTP/1.1\r\nHost: a.test\r\n\r\n"))
+            .await;
+        assert_eq!(r.status, status, "{path}: {} head bytes", r.head.len());
+        if status == 200 {
+            assert_eq!(r.body, b"ok", "{path}");
+        }
+    }
+    let lines = anvil.log.lines(4).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in [&lines[1], &lines[3]] {
+        assert_eq!(line["term"], "upstream_abort", "{line}");
+    }
+}

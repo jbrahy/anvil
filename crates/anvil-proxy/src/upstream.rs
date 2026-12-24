@@ -37,6 +37,15 @@ const DEFAULT_CONNECT: Duration = Duration::from_secs(3);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The most header fields of an upstream answer, and the read buffer its head must fit:
+/// the HTTP client gives up on a head once this many bytes are buffered without its end
+/// (one read adds at most as many again, so no head of twice this is ever read). Both are
+/// hyper's defaults, stated here so that they are anvil's bounds and not whatever a
+/// dependency update makes them: the head of every upstream answer, and of every
+/// `forward_auth` answer, is held within them before anvil sees it. Stating the field
+/// count makes hyper keep a response's field table on the heap, not the stack.
+const MAX_ANSWER_FIELDS: usize = 100;
+const MAX_ANSWER_HEAD_BUFFER: usize = 8192 + 4096 * 100;
 /// Pool key authority for cleartext upstreams. Never dialed, never sent.
 const CLEARTEXT_HOST: &str = "upstream.invalid";
 
@@ -177,6 +186,8 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
         // cannot have seen it. Avoids false 502s on idle-closed
         // keep-alive connections; no other retries.
         .retry_canceled_requests(true)
+        .http1_max_headers(MAX_ANSWER_FIELDS)
+        .http1_max_buf_size(MAX_ANSWER_HEAD_BUFFER)
         .build(connector)
 }
 
