@@ -27,6 +27,18 @@ const WORKERS: usize = 20;
 /// not turn into a busy loop.
 const BACKOFF: Duration = Duration::from_millis(50);
 
+/// The longer wait of the 200-client loads after a 503. anvil closes the connection it
+/// refuses on, so each retry is a new TCP connection, and at `BACKOFF` they came to about
+/// 3000 a second, leaving tens of thousands of sockets in TIME_WAIT behind.
+const REFUSED_WAIT: Duration = Duration::from_millis(500);
+
+/// Most clients of one load that are connecting or awaiting their first answer on a new
+/// connection. The kernel queues at most `somaxconn` connections a listener has not
+/// accepted (128 on macOS) and resets the rest, so 200 clients connecting at once got
+/// resets from it, and anvil, dialing the upstream for all of them at once, got the same
+/// from the fake upstream and marked it down.
+const OPENING: usize = 64;
+
 /// Heavy tests here share the host's CPU; one at a time keeps their latencies honest.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -38,6 +50,8 @@ struct Fake {
     service_us: Arc<AtomicU64>,
     /// Requests whose head arrived.
     seen: Arc<AtomicUsize>,
+    /// The most requests it has held at once, at work or waiting for a worker.
+    peak: Arc<AtomicUsize>,
 }
 
 impl Fake {
@@ -52,19 +66,24 @@ async fn fake(service: Duration) -> Fake {
     let addr = listener.local_addr().unwrap();
     let service_us = Arc::new(AtomicU64::new(service.as_micros() as u64));
     let seen = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(AtomicUsize::new(0));
     let workers = Arc::new(Semaphore::new(WORKERS));
-    let (us, s) = (service_us.clone(), seen.clone());
+    let (us, s, most) = (service_us.clone(), seen.clone(), peak.clone());
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (us, s, workers) = (us.clone(), s.clone(), workers.clone());
+            let (held, most) = (held.clone(), most.clone());
             tokio::spawn(async move {
                 let mut r = Reader::new(stream);
                 while r.read_head().await.is_some() {
                     s.fetch_add(1, Ordering::SeqCst);
+                    most.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     let worker = workers.acquire().await.unwrap();
                     let d = Duration::from_micros(us.load(Ordering::SeqCst));
                     tokio::time::sleep(d).await;
                     drop(worker);
+                    held.fetch_sub(1, Ordering::SeqCst);
                     let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
                     if r.stream.write_all(ok).await.is_err() {
                         return;
@@ -77,6 +96,7 @@ async fn fake(service: Duration) -> Fake {
         addr,
         service_us,
         seen,
+        peak,
     }
 }
 
@@ -156,26 +176,38 @@ struct Load {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// Starts `clients` clients against `addr`; each waits `think` after an answered request
-/// and `BACKOFF` after anything else.
-fn load(addr: SocketAddr, clients: usize, think: Duration) -> Load {
+/// Starts `clients` clients against `addr`; each waits `think` after an answered request,
+/// `refused_wait` after a 503 and `BACKOFF` after anything else. At most `OPENING` of them
+/// at once are opening a connection. A connect that fails counts as a request with no
+/// answer.
+fn load(addr: SocketAddr, clients: usize, think: Duration, refused_wait: Duration) -> Load {
+    let opening = Arc::new(Semaphore::new(OPENING));
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(Mutex::new(Vec::new()));
     let tasks = (0..clients)
         .map(|_| {
             let (stop, done) = (stop.clone(), done.clone());
+            let opening = opening.clone();
             tokio::spawn(async move {
                 let mut conn: Option<Reader> = None;
+                // Held from before a connect until the first answer on that connection.
+                let mut slot = None;
                 while !stop.load(Ordering::SeqCst) {
                     let c = match &mut conn {
                         Some(c) => c,
-                        None => match tokio::net::TcpStream::connect(addr).await {
-                            Ok(s) => conn.insert(Reader::new(s)),
-                            Err(_) => {
-                                tokio::time::sleep(BACKOFF).await;
-                                continue;
+                        None => {
+                            slot = Some(opening.clone().acquire_owned().await.unwrap());
+                            let t = Instant::now();
+                            match tokio::net::TcpStream::connect(addr).await {
+                                Ok(s) => conn.insert(Reader::new(s)),
+                                Err(_) => {
+                                    slot = None;
+                                    done.lock().unwrap().push((Instant::now(), 0, t.elapsed()));
+                                    tokio::time::sleep(BACKOFF).await;
+                                    continue;
+                                }
                             }
-                        },
+                        }
                     };
                     let t = Instant::now();
                     let sent = c.stream.write_all(GET.as_bytes()).await.is_ok();
@@ -184,6 +216,7 @@ fn load(addr: SocketAddr, clients: usize, think: Duration) -> Load {
                     } else {
                         None
                     };
+                    drop(slot.take());
                     let status = r.as_ref().map_or(0, |r| r.status);
                     done.lock()
                         .unwrap()
@@ -195,7 +228,11 @@ fn load(addr: SocketAddr, clients: usize, think: Duration) -> Load {
                     if close {
                         conn = None;
                     }
-                    let wait = if status == 200 { think } else { BACKOFF };
+                    let wait = match status {
+                        200 => think,
+                        503 => refused_wait,
+                        _ => BACKOFF,
+                    };
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
                     }
@@ -249,7 +286,7 @@ fn overload_lines(anvil: &Anvil) -> usize {
 /// A few clients well under the upstream's capacity for `d`: their median latency. With
 /// in-flight far under half the limit, these windows teach the limiter its baseline.
 async fn idle_p50(anvil: &Anvil, d: Duration) -> Duration {
-    let l = load(anvil.addr, 4, Duration::ZERO);
+    let l = load(anvil.addr, 4, Duration::ZERO, BACKOFF);
     let start = Instant::now();
     tokio::time::sleep(d).await;
     let done = l.finish().await;
@@ -282,7 +319,7 @@ async fn healthy_upstream_sees_no_overload_refusals() {
     let admin = Admin::new(&anvil).await;
     // 20 clients, each 10 ms of service and 20 ms of thinking: about 7 in flight against
     // 20 workers, a third of capacity.
-    let l = load(anvil.addr, 20, Duration::from_millis(20));
+    let l = load(anvil.addr, 20, Duration::from_millis(20), BACKOFF);
     tokio::time::sleep(Duration::from_secs(5)).await;
     let done = l.finish().await;
     let e = admin.app().await;
@@ -312,7 +349,7 @@ async fn slow_upstream_is_limited_and_excess_is_503() {
     let admin = Admin::new(&anvil).await;
     let idle = idle_p50(&anvil, Duration::from_secs(2)).await;
     // 200 clients with no think time: 10 times the workers.
-    let l = load(anvil.addr, 200, Duration::ZERO);
+    let l = load(anvil.addr, 200, Duration::ZERO, REFUSED_WAIT);
     // The first windows dial new upstream connections (no samples) while requests are
     // refused, so slow start first raises the limit; the cuts that follow take some
     // seconds to bring it down.
@@ -361,7 +398,7 @@ async fn limit_recovers_after_the_slowdown() {
     // 40 clients, 5 ms of service and 10 ms of thinking: about 13 in flight against 20
     // workers. All 40 start at once, under the start limit of 64, so nothing is refused
     // before the slowdown.
-    let l = load(anvil.addr, 40, Duration::from_millis(10));
+    let l = load(anvil.addr, 40, Duration::from_millis(10), BACKOFF);
     tokio::time::sleep(Duration::from_secs(1)).await;
     // 20 times slower: 20 workers now serve about 200 requests a second, far under the
     // demand, so all 40 wait in the upstream's backlog until the limit is cut under 40.
@@ -401,7 +438,7 @@ async fn limit_recovers_after_the_slowdown() {
 /// period: its limit is cut and requests are refused.
 async fn overload(anvil: &Anvil) {
     idle_p50(anvil, Duration::from_secs(1)).await;
-    let l = load(anvil.addr, 200, Duration::ZERO);
+    let l = load(anvil.addr, 200, Duration::ZERO, REFUSED_WAIT);
     tokio::time::sleep(Duration::from_secs(4)).await;
     l.finish().await;
 }
@@ -476,7 +513,7 @@ async fn adaptive_limit_false_behaves_like_0_5_0() {
     assert_eq!(num(&e, "client_share"), 128, "{e}");
     assert!(e["max_connections"].is_null(), "{e}");
     // The same overload that the live limit refuses: here everything waits its turn.
-    let l = load(anvil.addr, 200, Duration::ZERO);
+    let l = load(anvil.addr, 200, Duration::ZERO, BACKOFF);
     tokio::time::sleep(Duration::from_secs(4)).await;
     let done = l.finish().await;
     let e = admin.app().await;
@@ -488,6 +525,13 @@ async fn adaptive_limit_false_behaves_like_0_5_0() {
     assert_eq!(count(&done, 200, done[0].0), done.len(), "{e}");
     assert_eq!(overload_lines(&anvil), 0, "{e}");
     assert_eq!(num(&e, "refused_overload"), 0, "{e}");
+    // It was the overload: far more waited at the upstream than the 64 a live limit starts
+    // at.
+    let peak = up.peak.load(Ordering::SeqCst);
+    assert!(
+        peak >= 150,
+        "only {peak} of 200 at the upstream at once: {e}"
+    );
 
     // A small connection cap: full, it answers 502 `upstream_limit`, as in 0.5.0.
     let up = fake(Duration::from_secs(3)).await;
@@ -503,6 +547,8 @@ async fn adaptive_limit_false_behaves_like_0_5_0() {
     wait_seen(&up, 4).await;
     let r = anvil.roundtrip(GET).await;
     assert_eq!(r.status, 502);
+    // The answer can arrive before its log line is written.
+    anvil.log.lines(1).await;
     let text = anvil.log.text();
     assert!(text.contains("\"term\":\"upstream_limit\""), "{text}");
     assert!(!text.contains("upstream_overload"), "{text}");
