@@ -1860,7 +1860,8 @@ line, ending in a newline; the server writes one JSON object on one line and clo
 ```
 
 A failure is `{"ok":false,"error":"..."}`, with `diagnostics` (a list of strings) for a failed
-`reload` or `reload-map`. Errors never repeat what the client sent. Diagnostics are the texts
+`reload` or `reload-map`, and `files` for a [`reopen-logs`](#rotation) that did not reopen every
+file. Errors never repeat what the client sent. Diagnostics are the texts
 `anvil validate` prints and can quote an entry of your own map or list files. Limits, all
 fixed: a request line of at most 64 KiB, 5 seconds to send it and 5 seconds to take the
 answer, 64 connections at once (one more is closed unanswered). A line without a newline is
@@ -2181,7 +2182,7 @@ LimitNOFILE=65536
   hard limit that decides how many connections it can admit (see
   [Connection admission](#connection-admission)). Size it for client, upstream and health-check
   sockets together: about two descriptors per connection plus the reserve. `65536` is an example.
-- Set `TimeoutStopSec` above `drain_cap` plus about 20 seconds for the rest of shutdown.
+- Set `TimeoutStopSec` above `drain_cap` plus about 30 seconds for the rest of shutdown.
 
 **A binary upgrade under systemd is not supported in this release** as an operator would
 naturally run it. A new process started from a shell is outside the unit's cgroup, so it
@@ -3373,7 +3374,9 @@ connection.
 At shutdown stdout and the files are written out side by side, at most 5 seconds each (6 seconds
 for the step when anvil's threads are stuck), and the runtime then ends within 5 seconds more. A
 file not fully written is named on stderr:
-`anvil: access log <file> not fully written at shutdown`.
+`anvil: access log <file> not fully written at shutdown`. If something is still running when the
+last 5 seconds are up, such as a task on a hung mount, anvil abandons it and says
+`anvil: work still running 5 s after serving ended was cut off at exit`.
 
 ### Reload, restart and upgrade
 
