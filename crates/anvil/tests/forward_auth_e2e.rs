@@ -42,6 +42,32 @@ fn assert_no_auth_keys(line: &serde_json::Value) {
     }
 }
 
+/// The one log line of the request for `path`. Lines of requests on different connections
+/// are written by different tasks, so a line is picked by what it says, never by its
+/// position. The caller waits for the lines first.
+fn line_of<'a>(lines: &'a [serde_json::Value], path: &str) -> &'a serde_json::Value {
+    let of = lines_with(lines, "path", path);
+    assert_eq!(of.len(), 1, "{path}: {lines:?}");
+    of[0]
+}
+
+/// Runs `request`, which makes one request for `path`, and gives its result with the line
+/// that request logged, waiting for it: for requests whose lines do not tell each other
+/// apart. Every earlier request of the test must have been logged when this is called.
+async fn logged<R>(
+    log: &LogBuf,
+    path: &str,
+    request: impl std::future::Future<Output = R>,
+) -> (R, serde_json::Value) {
+    let before = log.text().lines().count();
+    let got = request.await;
+    let lines = log.lines(before + 1).await;
+    assert_eq!(lines.len(), before + 1, "{lines:?}");
+    let line = lines[before].clone();
+    assert_eq!(line["path"], path, "{line}");
+    (got, line)
+}
+
 /// The one request the upstream recorded.
 fn only(up: &Upstream) -> Recorded {
     let seen = up.seen();
@@ -293,7 +319,8 @@ async fn h2_allow_and_deny() {
         ("x-user", "mallory"),
         ("x-email", "m@example.test"),
     ];
-    let (status, body) = t.ask("POST", &sent, Some(b"body")).await;
+    let ask = t.ask("POST", &sent, Some(b"body"));
+    let ((status, body), first) = logged(&t.anvil.log, "/account", ask).await;
     assert_eq!((status, body.as_slice()), (200, APP_BODY.as_bytes()));
     let got = only(&t.app);
     assert_eq!(got.request_line(), "POST /account HTTP/1.1");
@@ -305,21 +332,20 @@ async fn h2_allow_and_deny() {
     assert_eq!(values(&asked, "x-forwarded-method"), ["POST"], "{asked:?}");
     assert_eq!(values(&asked, "x-forwarded-uri"), ["/account"], "{asked:?}");
 
-    let (status, body) = t.ask("GET", &[("cookie", "s=bad")], None).await;
+    let ask = t.ask("GET", &[("cookie", "s=bad")], None);
+    let ((status, body), second) = logged(&t.anvil.log, "/account", ask).await;
     assert_eq!((status, body.as_slice()), (401, b"sign in".as_slice()));
     t.app.settle().await;
     assert_eq!(t.app.seen().len(), 1);
 
-    let lines = t.anvil.log.lines(2).await;
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[0]["auth"], "allowed", "{}", lines[0]);
-    assert_eq!(lines[0]["outcome"], "proxy", "{}", lines[0]);
-    assert_eq!(lines[0]["upstream"], "app", "{}", lines[0]);
-    assert_eq!(lines[1]["auth"], "denied", "{}", lines[1]);
-    assert_eq!(lines[1]["outcome"], "deny", "{}", lines[1]);
-    assert_eq!(lines[1]["status"], 401, "{}", lines[1]);
-    assert!(lines[1]["upstream"].is_null(), "{}", lines[1]);
-    for line in &lines {
+    assert_eq!(first["auth"], "allowed", "{first}");
+    assert_eq!(first["outcome"], "proxy", "{first}");
+    assert_eq!(first["upstream"], "app", "{first}");
+    assert_eq!(second["auth"], "denied", "{second}");
+    assert_eq!(second["outcome"], "deny", "{second}");
+    assert_eq!(second["status"], 401, "{second}");
+    assert!(second["upstream"].is_null(), "{second}");
+    for line in [&first, &second] {
         assert_eq!(line["proto"], "h2", "{line}");
         assert_eq!(line["auth_upstream"], "auth", "{line}");
         assert!(line["auth_ms"].is_u64(), "{line}");
@@ -371,11 +397,13 @@ async fn ungated_request_has_no_auth_keys() {
     assert_eq!(values(&asked[1], "x-forwarded-uri"), ["/private;x/y"]);
     let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[0]["status"], 200, "{}", lines[0]);
-    assert_eq!(lines[0]["upstream"], "app", "{}", lines[0]);
-    assert_no_auth_keys(&lines[0]);
-    assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
-    assert_gate_line(&lines[2], "error", "auth_answer", Some("auth"));
+    let public = line_of(&lines, "/public");
+    assert_eq!(public["status"], 200, "{public}");
+    assert_eq!(public["upstream"], "app", "{public}");
+    assert_no_auth_keys(public);
+    for path in ["/private/x", "/private;x/y"] {
+        assert_gate_line(line_of(&lines, path), "error", "auth_answer", Some("auth"));
+    }
 }
 
 /// [S] Two different `forward_auth` actions on one request (a listener rule and a site
@@ -402,7 +430,7 @@ async fn conflict_is_503_and_logged() {
     assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
     let lines = t.anvil.log.lines(1).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_gate_line(&lines[0], "conflict", "internal", None);
+    assert_gate_line(line_of(&lines, "/account"), "conflict", "internal", None);
 }
 
 /// [S] Regression caught: the gate guards only the proxy path, so a site rule's `respond`
@@ -424,20 +452,22 @@ async fn a_respond_behind_the_gate_waits_for_the_verdict() {
 
     for (cookie, status) in [("s=bad", 503), ("s=none", 401)] {
         for method in ["GET", "HEAD"] {
-            let r = t
-                .anvil
-                .roundtrip(&request(method, "/account", &[("Cookie", cookie)]))
-                .await;
+            let req = request(method, "/account", &[("Cookie", cookie)]);
+            let (r, line) = logged(&t.anvil.log, "/account", t.anvil.roundtrip(&req)).await;
             assert_eq!(r.status, status, "{method}: {r:?}");
+            if status == 503 {
+                assert_gate_line(&line, "error", "auth_answer", Some("auth"));
+            } else {
+                assert_eq!(line["auth"], "denied", "{line}");
+                assert_eq!(line["outcome"], "deny", "{line}");
+            }
             assert!(r.body.is_empty(), "{method}: {r:?}");
             // Not even the length of the page is stated.
             assert_eq!(r.header("content-length").as_deref(), Some("0"), "{r:?}");
         }
     }
-    let r = t
-        .anvil
-        .roundtrip(&request("GET", "/account", &[("Cookie", "s=good")]))
-        .await;
+    let req = request("GET", "/account", &[("Cookie", "s=good")]);
+    let (r, allowed) = logged(&t.anvil.log, "/account", t.anvil.roundtrip(&req)).await;
     assert_eq!(r.status, 200, "{r:?}");
     assert_eq!(r.body, b"secret");
 
@@ -446,15 +476,8 @@ async fn a_respond_behind_the_gate_waits_for_the_verdict() {
     assert_eq!(t.auth.seen().len(), 5);
     let lines = t.anvil.log.lines(5).await;
     assert_eq!(lines.len(), 5, "{lines:?}");
-    for line in &lines[..2] {
-        assert_gate_line(line, "error", "auth_answer", Some("auth"));
-    }
-    for line in &lines[2..4] {
-        assert_eq!(line["auth"], "denied", "{line}");
-        assert_eq!(line["outcome"], "deny", "{line}");
-    }
-    assert_eq!(lines[4]["auth"], "allowed", "{}", lines[4]);
-    assert_eq!(lines[4]["outcome"], "respond", "{}", lines[4]);
+    assert_eq!(allowed["auth"], "allowed", "{allowed}");
+    assert_eq!(allowed["outcome"], "respond", "{allowed}");
 }
 
 /// A gate rule reached through a `rate` matcher: the gate's 503 is logged as an auth
@@ -475,11 +498,13 @@ async fn rate_matched_gate_503_is_not_logged_as_limited() {
     .await;
 
     let mut statuses = Vec::new();
+    let mut each = Vec::new();
     for _ in 0..4 {
-        let r = t
+        let get = t
             .anvil
-            .roundtrip("GET /account HTTP/1.1\r\nHost: a.test\r\n\r\n")
-            .await;
+            .roundtrip("GET /account HTTP/1.1\r\nHost: a.test\r\n\r\n");
+        let (r, line) = logged(&t.anvil.log, "/account", get).await;
+        each.push(line);
         if r.status == 503 {
             assert!(r.body.is_empty(), "{r:?}");
             assert_eq!(r.header("retry-after"), None, "{r:?}");
@@ -500,7 +525,7 @@ async fn rate_matched_gate_503_is_not_logged_as_limited() {
     assert_eq!(t.auth.seen().len(), 4 - first);
     let lines = t.anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4, "{lines:?}");
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in each.iter().enumerate() {
         if i < first {
             assert_eq!(line["status"], 200, "{line}");
             assert_no_auth_keys(line);
@@ -541,8 +566,8 @@ async fn allowed_request_reaches_the_app_with_the_copied_headers() {
     assert_eq!(values(&got, "x-email"), ["a@example.test"], "{got:?}");
     assert_eq!(t.auth.seen().len(), 1);
     let lines = t.anvil.log.lines(1).await;
+    let line = line_of(&lines, "/account");
     assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
     assert_eq!(line["status"], 200, "{line}");
     assert_eq!(line["auth"], "allowed", "{line}");
     assert_eq!(line["outcome"], "proxy", "{line}");
@@ -898,7 +923,8 @@ async fn duplicate_from_auth_is_503() {
     t.app.settle().await;
     assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
     let lines = t.anvil.log.lines(1).await;
-    assert_gate_line(&lines[0], "error", "auth_answer", Some("auth"));
+    let line = line_of(&lines, "/");
+    assert_gate_line(line, "error", "auth_answer", Some("auth"));
 }
 
 /// [S] Regression caught: a refusal is not relayed (its status, body, challenge or
@@ -943,7 +969,7 @@ async fn denied_401_and_403_are_relayed() {
         assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
         let lines = t.anvil.log.lines(1).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let line = &lines[0];
+        let line = line_of(&lines, "/account");
         assert_eq!(line["status"], status, "{line}");
         assert_eq!(line["auth"], "denied", "{line}");
         assert_eq!(line["outcome"], "deny", "{line}");
@@ -1013,8 +1039,10 @@ async fn deny_body_at_the_limit_and_one_over() {
         assert!(r.body.is_empty(), "{framing}: {} bytes", r.body.len());
         let lines = t.anvil.log.lines(2).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(lines[0]["auth"], "denied", "{framing}: {}", lines[0]);
-        assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+        let at = line_of(&lines, "/at");
+        assert_eq!(at["auth"], "denied", "{framing}: {at}");
+        let over = line_of(&lines, "/over");
+        assert_gate_line(over, "error", "auth_answer", Some("auth"));
     }
 
     // One byte over the limit and no end: refused when the limit is passed.
@@ -1036,7 +1064,8 @@ async fn deny_body_at_the_limit_and_one_over() {
     assert_eq!(r.status, 503, "{r:?}");
     assert!(r.body.is_empty(), "{} bytes", r.body.len());
     let lines = t.anvil.log.lines(1).await;
-    assert_gate_line(&lines[0], "error", "auth_answer", Some("auth"));
+    let line = line_of(&lines, "/");
+    assert_gate_line(line, "error", "auth_answer", Some("auth"));
 }
 
 /// (R4) Regression caught: an allow with a body over the limit is taken, or one at the
@@ -1068,7 +1097,8 @@ async fn allow_body_at_the_limit_and_one_over() {
         t.app.settle().await;
         assert_eq!(t.app.seen().len(), 1, "{framing}");
         let lines = t.anvil.log.lines(2).await;
-        assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+        let over = line_of(&lines, "/over");
+        assert_gate_line(over, "error", "auth_answer", Some("auth"));
     }
 }
 
@@ -1110,7 +1140,7 @@ async fn redirect_on_deny_is_the_fixed_target() {
         t.app.settle().await;
         assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
         let lines = t.anvil.log.lines(1).await;
-        let line = &lines[0];
+        let line = line_of(&lines, "/evil.example.test");
         assert_eq!(line["status"], 302, "{line}");
         assert_eq!(line["auth"], "redirected", "{line}");
         assert_eq!(line["outcome"], "redirect", "{line}");
@@ -1168,7 +1198,7 @@ async fn client_leaving_cancels_the_subrequest() {
     // Logged while the auth service still holds its answer: the gate did not wait.
     let lines = t.anvil.log.lines(1).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
+    let line = line_of(&lines, "/account");
     assert_eq!(line["term"], "client_abort", "{line}");
     assert!(line["status"].is_null(), "{line}");
     assert!(line["upstream"].is_null(), "{line}");
@@ -1213,8 +1243,10 @@ async fn transfer_encoding_other_than_chunked_is_503() {
     assert_eq!(t.app.seen().len(), 1);
     let lines = t.anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(lines[0]["auth"], "allowed", "{}", lines[0]);
-    for line in &lines[1..] {
+    let plain = line_of(&lines, "/plain");
+    assert_eq!(plain["auth"], "allowed", "{plain}");
+    for path in ["/gzip", "/both", "/twice"] {
+        let line = line_of(&lines, path);
         assert_gate_line(line, "error", "auth_answer", Some("auth"));
     }
 }
@@ -1266,7 +1298,8 @@ async fn auth_answer_head_over_the_client_bounds_is_503() {
     assert_eq!(t.app.seen().len(), 2);
     let lines = t.anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4, "{lines:?}");
-    for line in [&lines[1], &lines[3]] {
+    for path in ["/fields-over", "/bytes-over"] {
+        let line = line_of(&lines, path);
         assert_gate_line(line, "error", "upstream_abort", Some("auth"));
     }
 }
@@ -1362,8 +1395,10 @@ async fn deny_body_in_one_byte_chunks_at_the_limit_and_one_over() {
     assert!(body.is_empty(), "{} bytes", body.len());
     let lines = t.anvil.log.lines(2).await;
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[0]["auth"], "denied", "{}", lines[0]);
-    assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+    let at = line_of(&lines, "/at");
+    assert_eq!(at["auth"], "denied", "{at}");
+    let over = line_of(&lines, "/over");
+    assert_gate_line(over, "error", "auth_answer", Some("auth"));
 }
 
 /// [S] Regression caught: an auth answer with neither `Content-Length` nor
@@ -1411,10 +1446,12 @@ async fn answer_without_a_stated_end_is_503() {
     }
     let lines = t.anvil.log.lines(6).await;
     assert_eq!(lines.len(), 6, "{lines:?}");
-    for line in &lines[..4] {
+    for path in ["/old-401", "/old-200", "/close-401", "/close-200"] {
+        let line = line_of(&lines, path);
         assert_gate_line(line, "error", "auth_answer", Some("auth"));
     }
-    for line in &lines[4..] {
+    for path in ["/204", "/zero"] {
+        let line = line_of(&lines, path);
         assert_eq!(line["auth"], "allowed", "{line}");
     }
 }
@@ -1449,7 +1486,7 @@ async fn h2_reset_during_the_gate_names_no_upstream() {
     // Logged while the auth service still holds its answer.
     let lines = t.anvil.log.lines(1).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
+    let line = line_of(&lines, "/account");
     assert_eq!(line["proto"], "h2", "{line}");
     assert_eq!(line["term"], "client_abort", "{line}");
     assert!(line["status"].is_null(), "{line}");
@@ -2175,25 +2212,28 @@ async fn auth_runs_before_the_payment_gate() {
 
         // Refused, with and without a payment: the auth answer, and no word of a price.
         t.fake.script(vec![pay::valid()], vec![pay::settled()]);
-        for headers in [
-            &[bot][..],
-            &[bot, ("payment-signature", signature.as_str())],
-            &[
-                bot,
-                ("payment-signature", signature.as_str()),
-                ("Cookie", "s=forbidden"),
-            ],
-            &[
-                bot,
-                ("payment-signature", signature.as_str()),
-                ("Cookie", "s=broken"),
-            ],
+        for (headers, status) in [
+            (&[bot][..], 401),
+            (&[bot, ("payment-signature", signature.as_str())], 401),
+            (
+                &[
+                    bot,
+                    ("payment-signature", signature.as_str()),
+                    ("Cookie", "s=forbidden"),
+                ],
+                403,
+            ),
+            (
+                &[
+                    bot,
+                    ("payment-signature", signature.as_str()),
+                    ("Cookie", "s=broken"),
+                ],
+                503,
+            ),
         ] {
             let r = t.send("GET", "/article", headers).await;
-            assert!(
-                matches!(r.status, 401 | 403 | 503),
-                "{proto:?}: {headers:?}: {r:?}"
-            );
+            assert_eq!(r.status, status, "{proto:?}: {headers:?}: {r:?}");
             for name in ["payment-required", "payment-response"] {
                 assert_eq!(r.header(name), None, "{proto:?}: {r:?}");
             }
@@ -2349,9 +2389,35 @@ async fn body_never_reaches_the_app_before_allow() {
     let q = only(&t.auth);
     assert!(q.body.is_empty(), "{q:?}");
     assert!(values(&q, "content-length").is_empty(), "{q:?}");
+
+    // A chunked body that spells a request: refused, never read, never a next request.
+    let smuggled = "GET /smuggled HTTP/1.1\r\nHost: a.test\r\nCookie: s=good\r\n\r\n";
+    let mut c = t.anvil.connect().await;
+    c.stream
+        .write_all(
+            format!(
+                "POST /chunked HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 {:x}\r\n{smuggled}\r\n0\r\n\r\n",
+                smuggled.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.expect("a response");
+    assert_eq!(r.status, 401, "{r:?}");
+    assert_eq!(r.header("connection").as_deref(), Some("close"), "{r:?}");
+    assert!(c.closed().await, "the connection stays open after the 401");
+    assert_eq!(t.app.live(), 0);
+    assert_eq!(asked_about(&t.auth), ["/upload", "/chunked"]);
+
     only_these_reached_the_app(&t, "/after", &["GET /after HTTP/1.1"]).await;
     assert_eq!(t.app.aborted(), 0);
-    let lines = t.anvil.log.lines(2).await;
+    let lines = t.anvil.log.lines(3).await;
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let chunked = line_of(&lines, "/chunked");
+    assert_eq!(chunked["auth"], "denied", "{chunked}");
+    assert!(chunked["upstream"].is_null(), "{chunked}");
     let upload = lines_with(&lines, "path", "/upload");
     assert_eq!(upload.len(), 1, "{lines:?}");
     assert_eq!(upload[0]["auth"], "denied", "{}", upload[0]);
@@ -2518,7 +2584,21 @@ fn upgrade_request(connection: &str, extra: &str) -> String {
 /// judged afresh, never tunnel data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_denied_never_reaches_the_app() {
-    let t = setup(by_cookie, BY_COOKIE, "").await;
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = setup(
+        move |q| {
+            // A refusal is held until the test has looked at the app.
+            let mut steps = match q.header("cookie").as_deref() {
+                Some("s=good") => Vec::new(),
+                _ => vec![Step::Until(held.clone())],
+            };
+            steps.extend(by_cookie(q));
+            steps
+        },
+        &format!("{BY_COOKIE}, timeout = \"30s\""),
+        "",
+    )
+    .await;
 
     let mut c = t.anvil.connect().await;
     let handshake = upgrade_request("keep-alive, Upgrade", "Cookie: s=forbidden\r\n");
@@ -2528,12 +2608,18 @@ async fn websocket_denied_never_reaches_the_app() {
         .write_all(format!("{handshake}{early}").as_bytes())
         .await
         .unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    // No verdict yet: anvil has not even connected to the app.
+    assert_eq!(t.app.live(), 0);
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    release.send(true).unwrap();
     for _ in 0..2 {
         let r = read_response(&mut c, false).await.expect("a response");
         assert_eq!(r.status, 403, "{r:?}");
         assert_eq!(r.body, b"no");
         assert_eq!(r.header("upgrade"), None, "{r:?}");
     }
+    assert_eq!(t.app.live(), 0);
     drop(c);
 
     only_these_reached_the_app(&t, "/after", &["GET /after HTTP/1.1"]).await;
@@ -2667,8 +2753,15 @@ async fn websocket_allowed_tunnels_with_copied_headers() {
         assert!(values(q, "upgrade").is_empty(), "{q:?}");
         assert_eq!(values(q, "connection"), ["close"], "{q:?}");
     }
-    let lines = anvil.log.lines(2).await;
-    assert!(lines.len() >= 2, "{lines:?}");
+    // Three tunnels, logged as they end, and two plain requests.
+    let lines = anvil.log.lines(5).await;
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(
+        lines_with(&lines, "outcome", "upgrade").len(),
+        3,
+        "{lines:?}"
+    );
+    assert_eq!(lines_with(&lines, "outcome", "proxy").len(), 2, "{lines:?}");
     for line in &lines {
         assert_eq!(line["auth"], "allowed", "{line}");
     }
