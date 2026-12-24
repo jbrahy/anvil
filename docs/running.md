@@ -1381,7 +1381,8 @@ a 502 (`upstream_connect`), as long as the upstream's `timeout` is longer than i
 `connect_timeout`. With a `timeout` that is not longer, a connect that hangs can end in a 504
 (`upstream_timeout`) instead, and that connect does not count toward marking the server down:
 a server that hangs is then never marked down, and the backups never take over. Keep `timeout`
-longer than `connect_timeout`. The other requests go to the other usable normal servers, or to
+longer than `connect_timeout`. (For a [`forward_auth`](#sizing-the-auth-upstream) upstream,
+anvil sees to this itself.) The other requests go to the other usable normal servers, or to
 the backups when no normal server is usable. Configure `[health]` on any upstream that has a
 backup.
 
@@ -1442,7 +1443,8 @@ address between anvil hosts is a different problem, and this does not do it.
 The most live connections (idle pooled ones included) anvil holds to one upstream, from 1
 to 100000. Unset, it is `max(1024, 4 x the live limit)` (see
 [Adaptive upstream limit](#adaptive-upstream-limit)), so never below 1024; with
-`adaptive_limit = false` it is 1024. A set value is also the ceiling of the live limit. Since
+`adaptive_limit = false` (the default for a [`forward_auth`](#forward_auth) upstream) it is
+1024. A set value is also the ceiling of the live limit. Since
 every request in flight holds its own connection, a busy upstream then usually reaches the
 live limit first and answers 503 `upstream_overload`; 502 `upstream_limit` still comes when
 idle pooled connections or open tunnels fill the cap, since neither is in flight. A reload keeps the count (by upstream name): connections still open
@@ -1462,7 +1464,8 @@ The most requests one client address may have in flight to one upstream. From 1 
 upstream's `max_connections` (1024 when unset). A set value is fixed. Unset, it is an eighth
 of the live limit, at least 1, read again on every request, so it moves with the limit: the
 limit starts at 64, so the share is 8 at first. With `adaptive_limit = false` it is an eighth
-of the connection cap: 128 at the default. A value equal to `max_connections` turns the
+of the connection cap: 128 at the default. That is the default for a
+[`forward_auth`](#forward_auth) upstream. A value equal to `max_connections` turns the
 share off.
 
 - Every proxied request, over HTTP/1 and HTTP/2, takes a slot for its client before anything is
@@ -1610,7 +1613,8 @@ adaptive_limit = false   # no live limit: max_connections (default 1024) and the
 
 With `adaptive_limit = false` nothing is refused for latency, the connection cap is
 `max_connections` or 1024, and an unset client share is an eighth of the cap (128 at 1024),
-as in 0.5.0.
+as in 0.5.0. A [`forward_auth`](#forward_auth) upstream has `adaptive_limit = false` unless it
+sets `true` ([why](#sizing-the-auth-upstream)).
 
 Reading `show-upstreams` (`anvil admin show-upstreams`), one entry per upstream:
 
@@ -3396,14 +3400,14 @@ Here `access.log` is wherever you send anvil's standard output. Every row below 
 
 | `term` | What happened | Look first at |
 |---|---|---|
-| `upstream_connect` | The connection was refused, `connect_timeout` ran out, or the TLS handshake or certificate check failed. | Is the auth service up and reachable? For TLS, see [TLS to the auth service](#tls-to-the-auth-service). |
-| `no_server` | Every server of the auth upstream is marked down, or its name does not resolve. | The auth service, then DNS. |
-| `upstream_timeout` | No whole answer within the action's `timeout` (default 2s) or the upstream's `timeout`. | Is the auth service slow or stuck? Or is its host down or firewalled, so that connecting gets no reply? See [Sizing the auth upstream](#sizing-the-auth-upstream). |
+| `upstream_connect` | The connection was refused, `connect_timeout` ran out, the server's name did not resolve, or the TLS handshake or certificate check failed. | Is the auth service up and reachable, and does its name resolve? For TLS, see [TLS to the auth service](#tls-to-the-auth-service). |
+| `no_server` | Every server of the auth upstream is marked down, or is a [`dns_ttl`](#hostname-servers-and-dns_ttl) name with no usable address. | The auth service, then DNS. |
+| `upstream_timeout` | No whole answer within the action's `timeout` (default 2s) or the upstream's `timeout`. | Is the auth service slow or stuck? See [Sizing the auth upstream](#sizing-the-auth-upstream). |
 | `upstream_abort` | It closed or reset the connection early, or what it sent is not valid HTTP. | The auth service's own log. |
 | `auth_answer` | It answered, but not with a verdict anvil accepts. | [Verdicts](#verdicts). A redirect, a 404 or a 500 from the auth service ends here. |
 | `upstream_client_limit` | This client already has its share of questions in flight. | [Sizing the auth upstream](#sizing-the-auth-upstream). |
 | `upstream_limit` | The auth upstream's `max_connections` is reached. | The same. |
-| `upstream_overload` | The auth upstream's [live limit](#adaptive-upstream-limit) is full: it is answering slower than before. | The auth service's load. |
+| `upstream_overload` | Only with `adaptive_limit = true` on the auth upstream: its [live limit](#adaptive-upstream-limit) is full, cut after errors or timeouts. | The auth service, then remove `adaptive_limit = true`. |
 | `internal`, with `auth: conflict` | Two different `forward_auth` actions applied to one request. | `anvil explain` for that path. |
 | `internal`, with `auth: error` | anvil could not build the question from this request. | Report it as a bug. |
 
@@ -3425,8 +3429,6 @@ servers = ["10.0.0.5:8080"]
 
 [upstreams.auth]
 servers = ["10.0.0.9:9091"]
-max_requests_per_client = 32
-connect_timeout = "500ms"   # below the action's timeout: see Sizing the auth upstream
 
 [sites.app]
 upstream = "app"
@@ -3461,7 +3463,7 @@ A real deployment serves this over TLS; the gate is configured the same way ther
 | `copy_request` | `[]` | Request headers the auth service is shown. At most 32 names of at most 256 bytes. |
 | `copy_response` | `[]` | Headers of an allowing answer that are set on the request. The same limits. |
 | `on_deny` | `"respond"` | `"respond"` relays the auth service's 401 or 403. `{ redirect = "<target>" }` sends a 302 there instead. |
-| `timeout` | `"2s"` | 100ms to 30s. Bounds the whole question: connecting, TLS, sending, the response head and the body. |
+| `timeout` | `"2s"` | 100ms to 30s. Bounds the whole question: connecting, TLS, sending, the response head and the body. The auth upstream's `connect_timeout` is kept below it ([Sizing the auth upstream](#sizing-the-auth-upstream)). |
 
 `uri` and `redirect` are fixed text: nothing from the request is put into them. They hold ASCII
 letters, digits and `-._~!$&'()*+,;=:@/?%[]`, and `redirect` may also hold `#`. A `redirect`
@@ -3484,6 +3486,12 @@ Rules run in order, listener rules first and then the site's. A terminal action 
 `site`, `redirect`, `respond`, `deny`, `tarpit`, `handler`) ends its list, so a rule that
 answers before the `forward_auth` rule is **not gated**. `forward_auth` itself is not
 terminal. These are the same two rules in each order.
+
+A gate covers only the requests that reach its rule. A gate in `[[listeners.rules]]` covers
+that listener only: another listener that serves the same site is not gated by it. A gate in
+`[[sites.<name>.rules]]` covers that site on every listener that routes to it, but not another
+site that proxies to the same application. Run `anvil explain` for every listener and host that
+reaches the app.
 
 ```toml
 # WRONG: /app/... is proxied by rule 1 and the gate in rule 2 never runs for it.
@@ -3512,8 +3520,9 @@ then = [{ proxy = "app" }]
   A host the map does not list skips the whole rule, so the request would go on ungated. Put
   the gate in a rule of its own, before the lookup.
 - `validate` refuses one case it can prove (`unreachable`): a gate behind an earlier rule in
-  the same list that ends the walk and either has no `match` or has the same `match`. It does
-  not compare a listener rule with a site rule, and it does not warn about narrower earlier
+  the same list that ends the walk and either has no `match` or has the same `match` (a `match`
+  on a var, the client address, a rate or an ASN no longer counts once a rule in between sets a
+  var or the client address, or tracks or counts). It does not compare a listener rule with a site rule, and it does not warn about narrower earlier
   rules, because that is also how public paths are written.
 
 ### Checking what is gated
@@ -3533,10 +3542,12 @@ tarpits. `explain` counts no traffic, so a `rate` matcher may send a busy client
 it prints a `note:` naming each such rule. Check every path you care about, in both the public
 and the protected set. `auth: conflict (...)` means the request will get 503.
 
-`anvil validate -v anvil.toml` lists every `forward_auth` action:
+`anvil validate -v anvil.toml` lists every `forward_auth` action, then each auth upstream with
+the two settings that have [defaults of their own](#sizing-the-auth-upstream):
 
 ```text
 forward_auth site "app" rule 1: GET /verify on upstream "auth", timeout 2s, copies 0 request and 0 response headers, on deny: respond
+forward_auth upstream "auth": connect_timeout 1500ms, adaptive_limit false
 ```
 
 ### What the auth service receives
@@ -3635,7 +3646,7 @@ read, the connection closes after the refusal.
 
 ### Order
 
-1. anvil's own checks. A rejected request (400, 413, 417, 421) and a pending ACME HTTP-01
+1. anvil's own checks. A rejected request (400, 413, 417, 421, 431, 501, 505) and a pending ACME HTTP-01
    challenge are answered here and are **not gated**.
 2. Listener and site rules, rate limits and `track`. A request that is denied or tarpitted,
    or a 400 for an ambiguous path, ends here and costs no question.
@@ -3656,26 +3667,30 @@ never a 101. A request whose `Connection` names anything besides `upgrade`, `kee
 Every gated request is one question, pages and assets alike. The auth upstream's own limits
 apply to them, and each refusal by a limit is a 503.
 
-- **Set `max_requests_per_client`.** Left unset it is an eighth of the live limit: 8 at
-  startup. One HTTP/2 connection can have 100 requests at once, so a browser loading a gated
-  page can get 503 `upstream_client_limit`. Set it to what one client may really have in
-  flight (for example 32 or more for browsers), at most `max_connections`. The closer it is to
-  the live limit, the less it protects other clients: one client can then fill the limit and
-  everyone else gets `upstream_overload`. Clients behind one address share it; behind a
-  balancer or CDN, use `set_real_ip`.
-- **The live limit** ([adaptive upstream limit](#adaptive-upstream-limit)) starts at 64 and
-  learns from how fast the auth service answers.
-- **The connection cap** is `max_connections` when set. Unset, it is the larger of 1024 and 4
-  times the live limit, or 1024 with `adaptive_limit = false`.
+- **Choose `max_requests_per_client`.** Left unset it is an eighth of the connection cap: 128
+  at the default of 1024. One HTTP/2 connection can have 100 requests at once, so with a
+  `max_connections` under 800 a browser loading a gated page can get 503
+  `upstream_client_limit`: set the share to what one client may really have in flight (for
+  example 32 or more for browsers), at most `max_connections`. The closer it is to the cap, the
+  less it protects other clients: one client can then fill it and everyone else gets
+  `upstream_limit`. Clients behind one address share it; behind a balancer or CDN, use
+  `set_real_ip`.
+- **No [live limit](#adaptive-upstream-limit), unless you ask.** An auth upstream has
+  `adaptive_limit = false` by default, unlike every other upstream. Each question dials, so
+  the limit would never measure how fast the service answers and could only cut: a short burst
+  of errors could leave each client one request at a time long after. `adaptive_limit = true`
+  is honoured, with that behaviour; the share then follows the live limit, 8 at startup.
+- **The connection cap** is `max_connections` when set, else 1024. With no live limit it is all
+  that guards the auth service (with the share above).
 - **Time.** `timeout` in the action bounds the whole question. The upstream's `connect_timeout`
   and `timeout` (up to the response head) apply too; the shorter wins.
-- **Set `connect_timeout` below the action's `timeout`.** It defaults to 3s and the action's
-  `timeout` to 2s. So when a server's host is down or a firewall drops the packets, the gate
-  gives up first: the log says `upstream_timeout`, the failed connect is not counted against
-  the server, and it is **never marked down**. With several servers, its share of questions
-  keeps timing out. With `connect_timeout` shorter (for example `"500ms"`), the line says
-  `upstream_connect` and three failures in a row mark the server down. A
-  [health check](#health-checks) finds such a server too.
+- **`connect_timeout` is kept below the question's deadline**, so that a server whose host is
+  down or whose packets a firewall drops fails its connect (`upstream_connect`) and three in a
+  row mark it down. The deadline is the shortest `timeout` of the actions that name the
+  upstream, or the upstream's own `timeout` when that is shorter. Unset, `connect_timeout` is
+  3/4 of the deadline, at most 3s (1500ms with the defaults). A set one that is not below the
+  deadline does not load. A client that leaves during a connect does not count against the
+  server. A [health check](#health-checks) finds a dead server without any client's request.
 - **A rate rule is the brake.** A client that opens gated requests and leaves still costs the
   auth service questions. Limit by `http_req_rate`: `http_err_rate` does not count a request
   that got no answer.
@@ -3701,7 +3716,8 @@ Pick your own numbers. If you also limit on `http_err_rate`, note that 401s and 
 
 **Memory.** For each auth connection with an answer being read, anvil can hold a response head
 of under 835584 bytes and a body of 65536 bytes. That is in no room: at worst that sum
-times the connection cap, about 880 MiB at a cap of 1024. A real auth answer is a few hundred
+times the connection cap, about 880 MiB at the default cap of 1024, which questions can reach
+from the start (no live limit holds them back). A real auth answer is a few hundred
 bytes. Set `max_connections` to fix the bound; raising it raises this.
 
 A refusal page stays in memory until the client takes it. On HTTP/1 that is at most one per
@@ -3770,8 +3786,9 @@ servers = ["10.0.0.9:9443"]
 sni = "auth.example.test"
 ```
 
-The `Host` header of the question is still the client's Host, so an auth service that picks its
-virtual host by name needs to be reached by address, or to accept your sites' names.
+The `Host` header of the question is still the client's Host, however the server is written. An
+auth service that picks its virtual host by name must accept your sites' names (for example by
+serving `/verify` from its default virtual host).
 
 **Never set `verify = false` on an auth upstream** outside a test: anyone on the path can then
 answer for your auth service and let every request in.
@@ -3818,11 +3835,16 @@ On HTTP/1 a client that closes its sending side while the auth service is asked 
 
 ### Reload
 
-A request keeps the config it started with. The next request, or HTTP/2 stream, uses the new
-one. A reload that names an undeclared auth upstream is refused and the old config keeps
+A request keeps the config it started with, that config's stick tables included. The next
+request, or HTTP/2 stream, uses the new one. A connection left on a listener the reload removed
+or renamed is served its last requests by the old config, gate and rate limits as they were. A
+table both configs have keeps its counters. A reload that names an undeclared auth upstream is refused and the old config keeps
 serving. If a reload changes what an upstream name is used for (application to auth, or back),
 up to twice its connection cap can be open until the old role's connections close: idle ones
 within 90s, busy ones when their requests end.
+
+A tunnel (WebSocket or other upgrade) is judged once, at its handshake. Neither a reload that
+adds a gate nor a revoked login closes one that is already open.
 
 ### Do not
 

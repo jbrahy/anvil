@@ -239,7 +239,9 @@ sni = "host"
 # The auth service the forward_auth rules below ask. Its health, timeout and connection
 # limits apply to the auth subrequests as to any upstream. It serves nothing else: a site or
 # a proxy action may not name it (the load refuses that). When one server is both the app
-# and the auth service, declare two upstreams with the same servers.
+# and the auth service, declare two upstreams with the same servers. Two defaults differ for
+# it: connect_timeout is 3/4 of the shortest timeout of the actions that name it (at most 3s; a
+# set value must be below that timeout), and adaptive_limit is false.
 [upstreams.auth]
 servers = ["127.0.0.1:18210"]
 

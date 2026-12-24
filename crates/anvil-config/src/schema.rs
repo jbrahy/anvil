@@ -733,6 +733,7 @@ pub struct Upstream {
     pub max_requests_per_client: Option<u32>,
     /// Default true. false turns off the live limit for this upstream; only `max_connections`
     /// and the client share apply.
+    /// An upstream that `forward_auth` names defaults to false.
     pub adaptive_limit: Option<bool>,
     /// Default false. While no normal server is usable, true spreads requests over every
     /// usable backup server instead of sending them all to the first.
