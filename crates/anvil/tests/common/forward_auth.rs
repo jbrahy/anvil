@@ -193,3 +193,35 @@ pub async fn start_full_tls(
         _dir: dir,
     }
 }
+
+/// anvil serving `config` on one TLS listener, `http`, with a certificate resolver over
+/// `certs` (default `a`), so a reload may add a TLS listener.
+pub async fn start_reloadable_tls(config: &str, certs: &std::path::Path) -> Anvil {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, config).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+    let (store, _) = anvil_tls::CertStore::load(certs, Some("a")).unwrap();
+    let resolver = Arc::new(anvil_tls::SniResolver::new(&store));
+    let reload = ReloadHandle::new(&loaded, policy, Some(resolver.clone())).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let listeners = vec![ListenerSpec {
+        name: "http".to_owned(),
+        socket,
+        tls: Some(anvil_tls::server_config(resolver)),
+        http01: None,
+    }];
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    tokio::spawn(serve(reload.clone(), listeners, access.clone()));
+    Anvil {
+        addr,
+        log,
+        access,
+        reload,
+        config_path: path,
+        _dir: dir,
+    }
+}

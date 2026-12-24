@@ -5,7 +5,7 @@ use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
 use crate::forward_auth::Allowed;
 use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
-use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
+use crate::stick::{Applied, ConnTables, View};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_handlers::{Failure, HandlerRequest, Runner};
 use anvil_message::ValidRequest;
@@ -37,8 +37,6 @@ pub(crate) struct Shared {
     pub limits: ConnLimits,
     /// The HTTP/2 connection receive window, from `h2_connection_window`.
     pub h2_connection_window: u32,
-    /// The live stick tables, kept across reloads.
-    pub tables: LiveTables,
     /// The tarpit's cap and shutdown release.
     pub tarpit: Arc<crate::tarpit::Tarpit>,
     /// The handlers' in-flight cap and time limit, kept across reloads.
@@ -245,16 +243,16 @@ impl ConnHandle {
     }
 }
 
-/// Evaluates the policy for one request with the live tables' read-only view, then
-/// applies the decision's tracks (`conn` is the connection's guard). The returned
-/// `Applied` must be told the final status once it is known.
+/// Evaluates the policy for one request with a read-only view of the live tables of the
+/// same snapshot, then applies the decision's tracks to them (`conn` is the connection's
+/// guard). The returned `Applied` must be told the final status once it is known.
 pub(crate) fn decide(
     rt: &Runtime,
-    tables: &TableMap,
     conn: &ConnTables,
     listener: &str,
     facts: &RequestFacts<'_>,
 ) -> (Decision, Applied) {
+    let tables = &rt.tables;
     let view = View {
         tables,
         conn: Some(conn),

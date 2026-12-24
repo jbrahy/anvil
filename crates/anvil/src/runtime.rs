@@ -6,6 +6,7 @@
 use crate::drain::{Drain, note};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
+use crate::stick::TableMap;
 use anvil_capacity::Capacity;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
@@ -32,9 +33,14 @@ pub(crate) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// host without an address by then has its servers down until a lookup succeeds.
 pub(crate) const DNS_STARTUP_WAIT: Duration = Duration::from_secs(5);
 
-/// One config snapshot. Dropping the last reference stops its upstreams' health checks.
+/// One config snapshot. Dropping the last reference stops its upstreams' health checks and
+/// frees the stick tables no other snapshot has.
 pub struct Runtime {
     pub(crate) policy: Policy,
+    /// The live stick tables `policy` was published with: everything that evaluates it,
+    /// or reports on it, reads these. A table the previous snapshot had under the same
+    /// identity is the same `Arc`, with the same counters.
+    pub(crate) tables: Arc<TableMap>,
     /// This snapshot's handlers: every name the policy uses is registered.
     pub(crate) handlers: Arc<HandlerRegistry>,
     /// Shared with a snapshot that `reload-map` builds from this one, so its health state
@@ -60,7 +66,7 @@ impl Runtime {
     /// the facilitator cannot be built. Servers that `previous` also has keep their
     /// admin state. `resolver`, only without `previous`, replaces the system resolver for
     /// hosts with `dns_ttl`; later snapshots keep it.
-    fn new(
+    fn unpublished(
         policy: Policy,
         handlers: HandlerRegistry,
         previous: Option<&Upstreams>,
@@ -68,7 +74,7 @@ impl Runtime {
         roots: Option<&RootCertStore>,
         permits: &Arc<Semaphore>,
         replay: &Arc<ReplaySet>,
-    ) -> Result<Runtime, String> {
+    ) -> Result<Unpublished, String> {
         let facilitator = match policy.x402() {
             None => None,
             Some(x) => Some(Arc::new(
@@ -88,15 +94,30 @@ impl Runtime {
                 (name.clone(), t)
             })
             .collect();
-        Ok(Runtime {
+        Ok(Unpublished(Runtime {
             policy,
+            tables: Arc::default(),
             handlers: Arc::new(handlers),
             upstreams,
             body_gap,
             facilitator,
             replay,
             loaded_at: time::OffsetDateTime::now_utc(),
-        })
+        }))
+    }
+}
+
+/// A built snapshot that has no stick tables yet, so nothing can evaluate it: a rate read
+/// from a missing table is 0, which lets a client over its limit through.
+struct Unpublished(Runtime);
+
+impl Unpublished {
+    /// The snapshot, with the tables of its own policy.
+    fn publish(self, tables: TableMap) -> Runtime {
+        Runtime {
+            tables: Arc::new(tables),
+            ..self.0
+        }
     }
 }
 
@@ -470,8 +491,6 @@ struct Inner {
     /// successful start or reload.
     certs: Mutex<Option<(PathBuf, Option<String>)>>,
     runtime: Arc<ArcSwap<Runtime>>,
-    /// The live stick tables, rebuilt on every successful reload (kept by identity).
-    tables: crate::stick::LiveTables,
     /// The tarpit's cap and shutdown release, built once at startup.
     tarpit: Arc<crate::tarpit::Tarpit>,
     /// Builds each snapshot's handler registry from its config.
@@ -661,7 +680,7 @@ impl ReloadHandle {
         let tables = crate::stick::build(policy.stick_tables(), &clock);
         let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
         let replay = Arc::new(ReplaySet::default());
-        let runtime = Runtime::new(
+        let runtime = Runtime::unpublished(
             policy,
             registry,
             None,
@@ -669,7 +688,8 @@ impl ReloadHandle {
             facilitator_roots.as_ref(),
             &facilitator_permits,
             &replay,
-        )?;
+        )?
+        .publish(tables);
         let certs = loaded
             .config
             .cert_store()
@@ -688,7 +708,6 @@ impl ReloadHandle {
                 acme: OnceLock::new(),
                 certs: Mutex::new(certs),
                 runtime: Arc::new(ArcSwap::from_pointee(runtime)),
-                tables: Arc::new(ArcSwap::from_pointee(tables)),
                 tarpit: Arc::new(crate::tarpit::Tarpit::new(max_tarpit)),
                 handler_build: handlers.build,
                 handler_runner: Arc::new(Runner::new(handlers.max_in_flight, handlers.time_limit)),
@@ -745,10 +764,6 @@ impl ReloadHandle {
     pub(crate) async fn dns_ready(&self, bound: Duration) {
         let upstreams = self.inner.runtime.load().upstreams.clone();
         upstreams.dns_ready(bound).await;
-    }
-
-    pub(crate) fn tables(&self) -> crate::stick::LiveTables {
-        self.inner.tables.clone()
     }
 
     pub(crate) fn tarpit(&self) -> Arc<crate::tarpit::Tarpit> {
@@ -946,7 +961,18 @@ impl ReloadHandle {
     /// Entries held by live table `table` (none when it does not exist).
     #[doc(hidden)]
     pub fn stick_len_for_tests(&self, table: &str) -> Option<usize> {
-        self.inner.tables.load().get(table).map(|t| t.len())
+        self.inner.runtime.load().tables.get(table).map(|t| t.len())
+    }
+
+    /// Live table `table` itself, held weakly: gone once no snapshot has it.
+    #[doc(hidden)]
+    pub fn stick_table_for_tests(&self, table: &str) -> Option<Weak<anvil_stick::Table>> {
+        self.inner
+            .runtime
+            .load()
+            .tables
+            .get(table)
+            .map(Arc::downgrade)
     }
 
     /// A counter of live table `table` for `key`, read without touching it.
@@ -957,10 +983,10 @@ impl ReloadHandle {
         key: &anvil_stick::Key,
         counter: anvil_stick::Counter,
     ) -> u64 {
-        let tables = self.inner.tables.load();
+        let rt = self.inner.runtime.load();
         anvil_policy::Counters::read(
             &crate::stick::View {
-                tables: &tables,
+                tables: &rt.tables,
                 conn: None,
             },
             table,
@@ -969,8 +995,8 @@ impl ReloadHandle {
         )
     }
 
-    /// `Policy::explain` over the running config with the server's read-only view of the
-    /// live tables (no connection).
+    /// `Policy::explain` over the running config with the server's read-only view of its
+    /// snapshot's live tables (no connection).
     #[doc(hidden)]
     pub fn explain_for_tests(
         &self,
@@ -978,9 +1004,8 @@ impl ReloadHandle {
         facts: &anvil_policy::RequestFacts<'_>,
     ) -> (anvil_policy::Decision, Vec<String>) {
         let rt = self.inner.runtime.load_full();
-        let tables = self.inner.tables.load_full();
         let view = crate::stick::View {
-            tables: &tables,
+            tables: &rt.tables,
             conn: None,
         };
         rt.policy.explain(listener, facts, &view)
@@ -1103,6 +1128,7 @@ impl ReloadHandle {
         let old = self.inner.runtime.load_full();
         let runtime = Runtime {
             policy,
+            tables: old.tables.clone(),
             handlers: old.handlers.clone(),
             upstreams: old.upstreams.clone(),
             body_gap: old.body_gap.clone(),
@@ -1258,7 +1284,7 @@ impl ReloadHandle {
             let (next, policy, handlers) = inner.prepare()?;
             // The running one cannot change meanwhile: this holds the reload lock.
             let running = inner.runtime.load_full();
-            let runtime = Runtime::new(
+            let runtime = Runtime::unpublished(
                 policy,
                 handlers,
                 Some(&running.upstreams),
@@ -1268,13 +1294,13 @@ impl ReloadHandle {
                 &inner.replay,
             )
             .map_err(|e| vec![e])?;
-            Ok::<_, Vec<String>>((next, Arc::new(runtime)))
+            Ok::<_, Vec<String>>((next, runtime))
         })
         .await
         .map_err(|e| vec![format!("reload task failed: {e}")])??;
         // New hosts get their first lookup before the commit; one that fails does not fail
         // the reload.
-        runtime.upstreams.dns_ready(DNS_STARTUP_WAIT).await;
+        runtime.0.upstreams.dns_ready(DNS_STARTUP_WAIT).await;
         let Next {
             loaded,
             store,
@@ -1319,19 +1345,20 @@ impl ReloadHandle {
             }
             *self.inner.certs.lock().unwrap_or_else(|p| p.into_inner()) = source;
             if let Some(acme) = self.inner.acme.get() {
-                acme.set_plan(acme_plan(&runtime.policy));
+                acme.set_plan(acme_plan(&runtime.0.policy));
                 acme.set_dns(dns);
             }
-            // The tables first: a request that loads the new config then finds its tables.
+            // Here, where nothing can fail any more: it gives a kept table its new
+            // `expire`. The new config and its tables are then stored as one.
             let tables = crate::stick::rebuild(
-                &self.inner.tables.load(),
+                &old_runtime.tables,
                 old_runtime.policy.stick_tables(),
-                runtime.policy.stick_tables(),
+                runtime.0.policy.stick_tables(),
                 &self.inner.clock,
             );
-            self.inner.tables.store(Arc::new(tables));
+            let runtime = runtime.publish(tables);
             runtime.upstreams.commit_dns();
-            self.inner.runtime.store(runtime);
+            self.inner.runtime.store(Arc::new(runtime));
             *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
             *self
                 .inner
@@ -1676,7 +1703,7 @@ then = [{ site = "a" }]
         let src = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n\
                    [[listeners.rules]]\nthen = [{ respond = { status = 200 } }]\n";
         let permits = Arc::new(Semaphore::new(1));
-        let rt = Runtime::new(
+        let rt = Runtime::unpublished(
             policy(src),
             HandlerRegistry::new(),
             None,
@@ -1685,7 +1712,7 @@ then = [{ site = "a" }]
             &permits,
             &Arc::default(),
         );
-        let rt = Arc::new(rt.unwrap());
+        let rt = Arc::new(rt.unwrap().publish(TableMap::new()));
         let weak = Arc::downgrade(&rt);
         let group = crate::core::ConnGroup::new();
         let accepting = group.accepting();
@@ -1903,7 +1930,7 @@ then = [{ site = "a" }]
         let loaded = anvil_config::load(&path).unwrap();
         let handle = ReloadHandle::new(&loaded, Policy::compile(&loaded).unwrap(), None).unwrap();
         let before = handle.runtime().load_full();
-        let tables = handle.tables().load_full();
+        let tables = before.tables.clone();
         // The live limit's state (here, one admitted request) carries over.
         let _admitted = before.upstreams.admit("up").unwrap();
         std::fs::write(&map, "a.test s\nb.test s\n").unwrap();
@@ -1921,7 +1948,11 @@ then = [{ site = "a" }]
         assert!(Arc::ptr_eq(&before.upstreams, &after.upstreams));
         let (_, report, _) = after.upstreams.limiter_report().next().unwrap();
         assert_eq!(report.in_flight, 1);
-        assert!(Arc::ptr_eq(&tables, &handle.tables().load_full()));
+        assert!(Arc::ptr_eq(&tables, &after.tables));
+        assert!(Arc::ptr_eq(
+            &tables["t"],
+            &handle.runtime().load().tables["t"]
+        ));
         // A bad file: nothing is swapped.
         std::fs::write(&map, "a.test\n").unwrap();
         assert!(matches!(
@@ -2029,6 +2060,102 @@ then = [{ site = "a" }]
         let reloaded = handle.reload_map(DataKind::List, "lo".into()).await;
         assert!(matches!(reloaded, Ok((2, _))), "{reloaded:?}");
         assert_eq!(status(&handle.runtime().load_full().policy), 418);
+    }
+
+    /// A config whose listener tracks every request and answers `action` to a client over
+    /// two of them. `table` is the stick table's section, or nothing for no table.
+    fn rated(action: &str, table: bool) -> String {
+        let base = "[upstreams.auth]\nservers = [\"127.0.0.1:9\"]\n[[listeners]]\n\
+                    name = \"l\"\nbind = [\"127.0.0.1:0\"]\n";
+        if !table {
+            return format!(
+                "{base}[[listeners.rules]]\nthen = [{{ respond = {{ status = 200 }} }}]\n"
+            );
+        }
+        format!(
+            "{base}[[listeners.rules]]\nthen = [{{ track = \"t\" }}]\n[[listeners.rules]]\n\
+             match = {{ rate = {{ table = \"t\", counter = \"http_req_rate\", above = 2 }} }}\n\
+             then = [{action}]\n[stick_tables.t]\nkey = \"src_ip\"\nsize = 10\n\
+             expire = \"2m\"\nstore = [\"http_req_rate(1m)\"]\n"
+        )
+    }
+
+    /// Whether snapshot `rt` gates or denies the next request of one client.
+    fn limited(rt: &Runtime) -> bool {
+        let (method, headers) = (http::Method::GET, http::HeaderMap::new());
+        let host = anvil_policy::Host::parse("a.test").unwrap();
+        let path = anvil_policy::NormalizedPath::parse("/").unwrap();
+        let facts = anvil_policy::RequestFacts {
+            method: &method,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "192.0.2.9".parse().unwrap(),
+        };
+        let conn = crate::stick::ConnTables::default();
+        let (d, _) = crate::core::decide(rt, &conn, "l", &facts);
+        d.auth.is_some() || matches!(d.outcome, anvil_policy::Outcome::Deny { .. })
+    }
+
+    fn handle_for(path: &Path, config: &str) -> ReloadHandle {
+        std::fs::write(path, config).unwrap();
+        let loaded = anvil_config::load(path).unwrap();
+        ReloadHandle::new(&loaded, Policy::compile(&loaded).unwrap(), None).unwrap()
+    }
+
+    /// [S] Regression caught: a request that took its snapshot before a reload reads the
+    /// stick tables of the config that replaced it. The table its rate rule reads is gone,
+    /// the rate is 0, and a client over the limit is not gated or denied. This is the live
+    /// listener: the window is between loading the snapshot and deciding.
+    #[tokio::test]
+    async fn a_snapshot_decides_with_its_own_tables_across_a_reload() {
+        for action in [
+            "{ forward_auth = { upstream = \"auth\", uri = \"/verify\" } }",
+            "{ deny = 429 }",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("anvil.toml");
+            let handle = handle_for(&path, &rated(action, true));
+            let old = handle.runtime().load_full();
+            let seen: Vec<bool> = (0..3).map(|_| limited(&old)).collect();
+            assert_eq!(seen, [false, false, true], "{action}");
+            std::fs::write(&path, rated(action, false)).unwrap();
+            handle.reload().await.unwrap();
+            assert!(limited(&old), "{action}: the limit was lost");
+        }
+    }
+
+    /// Regression caught: a reload, or a `reload-map`, gives a table both configs have new
+    /// counters (a client over its limit starts again at 0), or keeps a removed table
+    /// alive when nothing holds the snapshot that had it.
+    #[tokio::test]
+    async fn a_reload_keeps_live_tables_and_frees_removed_ones() {
+        let action = "{ deny = 429 }";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anvil.toml");
+        let handle = handle_for(&path, &rated(action, true));
+        let table = |h: &ReloadHandle| Arc::clone(&h.runtime().load().tables["t"]);
+        let first = table(&handle);
+        for _ in 0..2 {
+            assert!(!limited(&handle.runtime().load_full()));
+        }
+        // The same table with a new `expire`: the same counters.
+        std::fs::write(&path, rated(action, true).replace("\"2m\"", "\"3m\"")).unwrap();
+        handle.reload().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &table(&handle)));
+        assert!(
+            limited(&handle.runtime().load_full()),
+            "counted again from 0"
+        );
+        let old = handle.runtime().load_full();
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        std::fs::write(&path, rated(action, false)).unwrap();
+        handle.reload().await.unwrap();
+        assert!(handle.runtime().load().tables.is_empty());
+        drop(old);
+        assert!(gone.upgrade().is_none(), "the removed table is still held");
     }
 
     /// Regression caught: a planned default certificate whose directory is empty (or a link

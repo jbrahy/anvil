@@ -200,12 +200,8 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         shared.log.record(entry, start);
         return close;
     }
-    // After the config: a reload stores the tables first. The map is only read here;
-    // `Applied` and the guard keep the table `Arc`s they need.
-    let (decision, mut applied) = {
-        let tables = shared.tables.load();
-        decide(&rt, &tables, conn_tables, listener, &facts)
-    };
+    // The snapshot's own tables; `Applied` and the guard keep the table `Arc`s they need.
+    let (decision, mut applied) = decide(&rt, conn_tables, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
     let scheme = transport.scheme();
     // Nothing below may answer a gated request before this returns: no handler, no upstream,

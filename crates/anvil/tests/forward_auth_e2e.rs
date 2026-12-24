@@ -3675,3 +3675,253 @@ async fn no_credential_in_the_binary_output() {
     assert_no_secret("standard error", &err);
     assert_no_secret("standard output", &out);
 }
+
+/// Listener `http` tracks every request and applies `action` to a client over 2 of them.
+/// Everything else goes to the app.
+fn rated_cfg(app: std::net::SocketAddr, auth: std::net::SocketAddr, action: &str) -> String {
+    format!(
+        "[upstreams.app]\nservers = [\"{app}\"]\n\n[upstreams.auth]\nservers = [\"{auth}\"]\n\n\
+         [sites.app]\nupstream = \"app\"\n\n\
+         [stick_tables.hits]\nkey = \"src_ip\"\nsize = 100\nexpire = \"2m\"\n\
+         store = [\"http_req_rate(1m)\"]\n\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n\n\
+         [[listeners.rules]]\nthen = [{{ track = \"hits\" }}]\n\n\
+         [[listeners.rules]]\n\
+         match = {{ rate = {{ table = \"hits\", counter = \"http_req_rate\", above = 2 }} }}\n\
+         then = [{action}]\n"
+    )
+}
+
+/// The two ways a rate limit answers a client over it, and the status of each when the
+/// auth service gives no verdict.
+const OVER_LIMIT: [(&str, u16); 2] = [
+    (
+        "{ forward_auth = { upstream = \"auth\", uri = \"/verify\" } }",
+        503,
+    ),
+    ("{ deny = 429 }", 429),
+];
+
+/// The config a reload puts in place of `rated_cfg`: listener `l2` on `bind`, with no
+/// stick table and an unconditional gate.
+fn renamed_cfg(app: std::net::SocketAddr, auth: std::net::SocketAddr, bind: &str) -> String {
+    cfg(app, auth, "", "")
+        .replace("name = \"http\"", "name = \"l2\"")
+        .replace("127.0.0.1:0", bind)
+}
+
+/// Where the renamed listener binds: the address served now (it takes the socket over), or
+/// a new port (the old listener is removed).
+fn next_binds(served: std::net::SocketAddr) -> [(&'static str, String); 2] {
+    [
+        ("taken over", served.to_string()),
+        ("removed", "127.0.0.1:0".to_owned()),
+    ]
+}
+
+/// The last line is that of a request the retired listener `http` judged, and the app got
+/// only the two requests under the limit.
+async fn judged_by_the_old_listener(anvil: &Anvil, app: &Upstream, status: u16, what: &str) {
+    let lines = anvil.log.lines(4).await;
+    let last = line_of(&lines, "/held");
+    assert_eq!(last["listener"], "http", "{what}: {last}");
+    assert_eq!(last["status"], status, "{what}: {last}");
+    app.settle().await;
+    assert_eq!(app.seen().len(), 2, "{what}: {:?}", app.seen());
+}
+
+/// [S] Regression caught: a connection on a listener a reload renamed or removed is judged
+/// with the old policy and the new stick tables. The table the old rule reads is not there,
+/// so the rate is 0 and a client over the limit walks past the gate (or the deny) to the
+/// app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_listener_judges_with_its_own_tables() {
+    for (action, status) in OVER_LIMIT {
+        for takeover in [true, false] {
+            let app = upstream(|_| ok(APP_BODY)).await;
+            let auth = upstream(refusing).await;
+            let anvil = start(&rated_cfg(app.addr, auth.addr, action)).await;
+            let (how, bind) = next_binds(anvil.addr)[usize::from(!takeover)].clone();
+            let what = format!("{action}, {how}");
+            // Taken over: a connection that has sent nothing. Removed: one whose request
+            // is still arriving, which is all a removed listener still serves.
+            let mut held = anvil.connect().await;
+            let whole = request("GET", "/held", &[]);
+            let (first, rest) = whole.split_at(if how == "removed" { 20 } else { 0 });
+            held.stream.write_all(first.as_bytes()).await.unwrap();
+            // Accepted after `held`, so their answers show `held` was accepted too.
+            for (path, want) in [("/1", 200), ("/2", 200), ("/3", status)] {
+                let r = anvil.roundtrip(&request("GET", path, &[])).await;
+                assert_eq!(r.status, want, "{what} {path}: {r:?}");
+            }
+
+            reload(&anvil, &renamed_cfg(app.addr, auth.addr, &bind))
+                .await
+                .unwrap();
+            held.stream.write_all(rest.as_bytes()).await.unwrap();
+            let r = read_response(&mut held, false).await;
+            let r = r.unwrap_or_else(|| panic!("{what}: no response"));
+            assert_eq!(r.status, status, "{what}: {r:?}");
+            judged_by_the_old_listener(&anvil, &app, status, &what).await;
+        }
+    }
+}
+
+/// A client connection that can be told to stop reading, so the client does not see a
+/// GOAWAY, or answer the ping that follows it, until it reads again.
+struct Deaf<S> {
+    inner: S,
+    gate: Gate,
+}
+
+#[derive(Clone, Default)]
+struct Gate(std::sync::Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+
+impl Gate {
+    fn set(&self, deaf: bool) {
+        let mut g = self.0.lock().unwrap();
+        g.0 = deaf;
+        if !deaf && let Some(w) = g.1.take() {
+            w.wake();
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Deaf<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        {
+            let mut g = self.gate.0.lock().unwrap();
+            if g.0 {
+                g.1 = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Deaf<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// [S] The same over HTTP/2: a stream that reaches a retired listener's connection before
+/// the client has taken the GOAWAY is judged with the old policy and its own tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_h2_listener_judges_with_its_own_tables() {
+    for (action, status) in OVER_LIMIT {
+        for takeover in [true, false] {
+            let app = upstream(|_| ok(APP_BODY)).await;
+            let auth = upstream(refusing).await;
+            let ca = Ca::new();
+            let dir = tempfile::tempdir().unwrap();
+            let certs = dir.path().join("certs");
+            ca.write_leaf(&certs, "a", &["a.test"]);
+            let config = tlsify(&rated_cfg(app.addr, auth.addr, action), &certs);
+            let anvil = start_reloadable_tls(&config, &certs).await;
+            let (how, bind) = next_binds(anvil.addr)[usize::from(!takeover)].clone();
+            let what = format!("{action}, {how}");
+            let tls = tls_connect(anvil.addr, ca.client_config(&[b"h2"]), "a.test")
+                .await
+                .unwrap();
+            let gate = Gate::default();
+            let io = Deaf {
+                inner: tls.stream,
+                gate: gate.clone(),
+            };
+            let (send, conn) = h2::client::handshake(io).await.unwrap();
+            let conn = tokio::spawn(conn);
+            let get = |path: &str| {
+                let uri = format!("https://a.test{path}");
+                Request::get(uri).body(()).unwrap()
+            };
+            let answered = |resp: h2::client::ResponseFuture| async {
+                let resp = tokio::time::timeout(WAIT, resp).await.expect("a response");
+                resp.expect("the stream").status().as_u16()
+            };
+            for (path, want) in [("/1", 200), ("/2", 200), ("/3", status)] {
+                let mut s = send.clone().ready().await.unwrap();
+                let (resp, _) = s.send_request(get(path), true).unwrap();
+                assert_eq!(answered(resp).await, want, "{what} {path}");
+            }
+            let mut s = send.clone().ready().await.unwrap();
+
+            gate.set(true);
+            let config = renamed_cfg(app.addr, auth.addr, &bind);
+            let config = tlsify(&config, &dir.path().join("certs"));
+            reload(&anvil, &config).await.unwrap();
+            let (resp, _) = s.send_request(get("/held"), true).unwrap();
+            // Logged, so the server took the stream while the client was still deaf.
+            anvil.log.lines(4).await;
+            gate.set(false);
+            assert_eq!(answered(resp).await, status, "{what}");
+            judged_by_the_old_listener(&anvil, &app, status, &what).await;
+            conn.abort();
+        }
+    }
+}
+
+/// Regression caught: a tunnel holds on to the snapshot its handshake was judged with, so
+/// a table the reload removed (up to `size` entries of memory) is kept for as long as the
+/// tunnel runs, once per reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_does_not_keep_a_removed_table() {
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app.local_addr().unwrap();
+    let auth = upstream(by_cookie).await;
+    let tracked = cfg(app_addr, auth.addr, BY_COOKIE, "").replace(
+        "[[listeners.rules]]\nthen",
+        "[[listeners.rules]]\nthen = [{ track = \"held\" }]\n\n[[listeners.rules]]\nthen",
+    ) + "\n[stick_tables.held]\nkey = \"src_ip\"\nsize = 100\nexpire = \"2m\"\n\
+         store = [\"conn_cur\"]\n";
+    let anvil = start(&tracked).await;
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(upgrade_request("Upgrade", "Cookie: s=good\r\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut u, _) = accept_at(&app).await;
+    u.stream
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(WAIT, c.read_head()).await.unwrap();
+    assert!(answer.unwrap().starts_with("HTTP/1.1 101 "));
+    let table = anvil
+        .reload
+        .stick_table_for_tests("held")
+        .expect("the table");
+
+    // The listener is renamed, so it retires, and the table goes.
+    let next = cfg(app_addr, auth.addr, BY_COOKIE, "")
+        .replace("name = \"http\"", "name = \"l2\"")
+        .replace("127.0.0.1:0", &anvil.addr.to_string());
+    reload(&anvil, &next).await.unwrap();
+    until("the removed table is freed", || table.upgrade().is_none()).await;
+    c.stream.write_all(b"ping").await.unwrap();
+    expect_bytes(&mut u, b"ping").await;
+}

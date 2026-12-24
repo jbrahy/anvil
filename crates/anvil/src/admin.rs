@@ -873,8 +873,9 @@ struct StickReport {
 
 fn show_stick(handle: &ReloadHandle) -> AdminResponse {
     let tables = handle
-        .tables()
+        .runtime()
         .load()
+        .tables
         .iter()
         .map(|(name, table)| StickTableReport::new(name.clone(), table.stats()))
         .collect();
