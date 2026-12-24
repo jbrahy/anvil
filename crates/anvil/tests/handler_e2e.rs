@@ -1892,7 +1892,6 @@ async fn start_bodies_with(limits: &str, first: &str) -> (Server, tempfile::Temp
     std::fs::create_dir(www.path().join("s")).unwrap();
     std::fs::write(www.path().join("s/big.bin"), pattern(1 << 20)).unwrap();
     std::fs::write(www.path().join("s/small.bin"), pattern(10 << 10)).unwrap();
-    std::fs::write(www.path().join("s/mid.bin"), pattern(100_000)).unwrap();
     let mut opts = Opts::new(Proto::H2);
     // A fixed size: on loopback Linux grows it to megabytes, which a real slow link never has,
     // and then writes nothing for seconds until a third of it is free.
@@ -2138,10 +2137,22 @@ async fn h2_small_handlers_run_together() {
 
 /// A slow link shared by many streams: each waits its turn longer than `body_timeout`, but
 /// the client takes data all the time, so none is cut.
+///
+/// The link's speed puts one turn (a 16 KiB frame for each of 90 streams and the one ahead
+/// of them, about 10 s) between 2 and 4 x `body_timeout`: the most a stream may wait is 4 x,
+/// and a cap of 2 x fails here. The relay keeps a schedule, so late timers do not slow it.
+/// anvil sees this link move in steps of 256 KiB, one in under 2 s, which leaves
+/// `body_timeout` room for the pauses of a second or more that a busy host has put on every
+/// socket of this test at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h2_slow_link_with_many_streams_is_not_cut() {
-    let (s, _www) =
-        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    const BODY_TIMEOUT: Duration = Duration::from_secs(4);
+    const STREAMS: usize = 90;
+    const BODY: usize = 33_000;
+    const BYTES_PER_SEC: u64 = 150_000;
+    let (s, www) =
+        start_bodies("[global.limits]\nbody_timeout = \"4s\"\nidle_timeout = \"4s\"\n").await;
+    std::fs::write(www.path().join("s/shared.bin"), pattern(BODY)).unwrap();
     let link = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (at, to) = (link.local_addr().unwrap(), s.addr);
     tokio::spawn(async move {
@@ -2153,12 +2164,14 @@ async fn h2_slow_link_with_many_streams_is_not_cut() {
         let (mut sr, mut sw) = server.into_split();
         tokio::spawn(async move { tokio::io::copy(&mut cr, &mut sw).await });
         let mut buf = vec![0; 10_000];
-        // About 1 MB/s.
+        let (start, mut sent) = (tokio::time::Instant::now(), 0u64);
         while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut sr, &mut buf).await {
             if cw.write_all(&buf[..n]).await.is_err() {
                 return;
             }
-            tokio::time::sleep(Duration::from_micros(n as u64)).await;
+            sent += n as u64;
+            let due = Duration::from_micros(sent * 1_000_000 / BYTES_PER_SEC);
+            tokio::time::sleep_until(start + due).await;
         }
     });
     let c = tls_connect(at, s.ca.client_config(&[b"h2"]), "a.test")
@@ -2171,21 +2184,49 @@ async fn h2_slow_link_with_many_streams_is_not_cut() {
         .await
         .unwrap();
     tokio::spawn(conn);
+    // One large body first, so the buffers along the way are full when the rest are asked
+    // for: otherwise they take whole bodies at once, how many differs by host and run, and
+    // the length of a turn with it.
+    let mut filler = h2_get(&send, "/s/big.bin").await.unwrap().into_body();
+    let first = filler.data().await.unwrap().expect("not cut").len();
+    let filler = tokio::spawn(async move {
+        let mut n = first;
+        while let Some(d) = filler.data().await {
+            n += d.expect("not cut").len();
+        }
+        n
+    });
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..90 {
+    for _ in 0..STREAMS {
         let send = send.clone();
         tasks.spawn(async move {
-            let mut body = h2_get(&send, "/s/mid.bin").await.unwrap().into_body();
-            let mut n = 0;
+            let mut body = h2_get(&send, "/s/shared.bin").await.unwrap().into_body();
+            let (mut n, mut last, mut wait) = (0, std::time::Instant::now(), Duration::ZERO);
             while let Some(d) = body.data().await {
                 n += d.expect("not cut").len();
+                wait = wait.max(last.elapsed());
+                last = std::time::Instant::now();
             }
-            n
+            (n, wait)
         });
     }
-    while let Some(n) = tasks.join_next().await {
-        assert_eq!(n.unwrap(), 100_000);
+    let (mut waited, mut longest) = (0, Duration::ZERO);
+    while let Some(done) = tasks.join_next().await {
+        let (n, wait) = done.unwrap();
+        assert_eq!(n, BODY);
+        waited += usize::from(wait > BODY_TIMEOUT);
+        longest = longest.max(wait);
     }
+    assert_eq!(filler.await.unwrap(), 1 << 20);
+    // Without these, a link too fast to make streams wait would pass and prove nothing.
+    assert!(
+        waited > STREAMS / 2,
+        "only {waited} streams waited their turn longer than body_timeout"
+    );
+    assert!(
+        longest > 2 * BODY_TIMEOUT,
+        "the longest wait, {longest:?}, would not show a cap of 2 x body_timeout"
+    );
     assert!(!s.log.text().contains("\"term\":\"timeout\""));
 }
 
