@@ -3059,6 +3059,18 @@ mod tests {
         for support in [LANDLOCK_ONLY, NO_SANDBOX] {
             refused(&plan(support).envelope, &logs, held);
         }
+        // A link to another directory in its place: nothing is granted where it leads.
+        std::fs::remove_dir(&logs).unwrap();
+        std::os::unix::fs::symlink(dir.join("logs.old"), &logs).unwrap();
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            let why = startup_plan(&loaded, support, None, false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(why.contains("it now leads to "), "{why}");
+        }
+        std::fs::remove_file(&logs).unwrap();
+        std::fs::create_dir(&logs).unwrap();
         // Granted with no identity recorded (`with_identities` leaves out a path that is
         // gone): nothing vouches for it.
         let unrecorded = SandboxEnvelope::new(Vec::new(), Vec::new(), Vec::new())
