@@ -453,7 +453,8 @@ pub(crate) struct Entry<'a> {
     pub tunnel_ms: Option<u64>,
     /// The three keys of a request a `forward_auth` rule gated (absent on every other):
     /// what the gate did, the auth upstream's name (absent on a conflict, which asks
-    /// none) and how long the gate took. Names and counts only.
+    /// none) and how long the gate took. Names and counts only. A client that leaves
+    /// while the question is out got no verdict: its line has the name alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthLog>,
     #[serde(skip_serializing_if = "Option::is_none")]
