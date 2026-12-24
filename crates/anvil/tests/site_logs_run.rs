@@ -352,6 +352,31 @@ fn held_at_rest(socket: &Path) -> u64 {
     last
 }
 
+/// What the kernel says process `pid` has open, where it can be asked (`/proc/<pid>/fd`,
+/// Linux): the count five readings in a row agree on. The connection of the last admin
+/// command or request is closed by anvil a moment after its client has read the answer
+/// to the end, so one reading alone could be one high.
+fn open_at_rest(pid: u32) -> Option<usize> {
+    let count = || {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .ok()
+            .map(Iterator::count)
+    };
+    let end = Instant::now() + WAIT;
+    let (mut last, mut same) = (count()?, 1);
+    while same < 5 {
+        assert!(
+            Instant::now() < end,
+            "open descriptors never settled ({last})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let now = count()?;
+        same = if now == last { same + 1 } else { 1 };
+        last = now;
+    }
+    Some(last)
+}
+
 /// No file is wider than 0640, whatever the umask made of it.
 fn assert_modes(rig: &Rig) {
     for site in SITES {
@@ -571,11 +596,7 @@ fn log_descriptors_are_counted() {
             }
         }
         assert_eq!(held_at_rest(&rig.socket), first);
-        // What the kernel says is open, where it can be asked.
-        let open = std::fs::read_dir(format!("/proc/{}/fd", p.pid()))
-            .ok()
-            .map(Iterator::count);
-        (first, open)
+        (first, open_at_rest(p.pid()))
     };
     let (plain, plain_open) = at_rest(false);
     let (logged, logged_open) = at_rest(true);
