@@ -95,6 +95,7 @@ mod linux {
     use std::process::Command;
 
     const EACCES: &str = "errno 13";
+    const ELOOP: &str = "errno 40";
     const EXDEV: &str = "errno 18";
     const OK: &str = "ok";
 
@@ -117,8 +118,8 @@ mod linux {
     /// `in/f.txt` (read-only dir), `out/f.txt` (outside), `rw/` (read-write dir),
     /// `single.txt` (a read-only single file) beside `beside.txt` (outside), `sock/` (socket
     /// dir) holding `secret.txt`, `conn/ok.sock` (listed) and `other/no.sock` (not listed),
-    /// `log/` (log dir) holding `old.log` and the directory `sub/`, beside `logbeside/`
-    /// (outside).
+    /// `log/` (log dir) holding `old.log`, the directory `sub/` and `esc.log`, a symbolic
+    /// link to `logbeside/esc.log` (which does not exist), beside `logbeside/` (outside).
     fn layout(dir: &Path) {
         for d in [
             "in",
@@ -145,6 +146,32 @@ mod linux {
         ] {
             std::fs::write(dir.join(f), "data").unwrap();
         }
+        std::os::unix::fs::symlink(dir.join("logbeside/esc.log"), dir.join("log/esc.log")).unwrap();
+    }
+
+    /// A handle to the directory `p` as anvil holds its log directory: `O_PATH`, taken
+    /// before confinement, to open beneath later.
+    fn dir_handle(p: PathBuf) -> std::io::Result<std::os::fd::OwnedFd> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(rustix::fs::open(p, flags, Mode::empty())?)
+    }
+
+    /// Opens `name` beneath `handle` with `flags` (plus `O_CLOEXEC`) and mode 0640, as
+    /// anvil opens a log file, and appends a line.
+    fn open_beneath(
+        handle: &std::io::Result<std::os::fd::OwnedFd>,
+        name: &str,
+        flags: rustix::fs::OFlags,
+    ) -> std::io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::Write;
+        let handle = handle
+            .as_ref()
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(-1)))?;
+        let mode = Mode::from_raw_mode(0o640);
+        let fd = rustix::fs::openat(handle, name, flags | OFlags::CLOEXEC, mode)?;
+        std::fs::File::from(fd).write_all(b"h\n")
     }
 
     fn envelope(dir: &Path, ports: &[u16]) -> SandboxEnvelope {
@@ -251,6 +278,9 @@ mod linux {
                 std::fs::write(dir.join("in/f.txt"), "data").unwrap();
             }
         }
+        // Taken before confinement, as anvil takes its log directory's handle.
+        let log_handle = dir_handle(dir.join("log"));
+        let beside_handle = dir_handle(dir.join("logbeside"));
         match apply_with(&env, mode, support) {
             Ok(report) => println!("report {report:?}"),
             Err(e) => {
@@ -413,6 +443,31 @@ mod linux {
                     Some("d\n"),
                 ),
             );
+            // As anvil opens a log file after confinement (`LogDir::open_file`): beneath
+            // a handle taken before it, with these flags.
+            let as_anvil =
+                append | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+            op(
+                "log_handle_create",
+                open_beneath(&log_handle, "handle.log", as_anvil),
+            );
+            // A link at the name: `O_NOFOLLOW` refuses it before Landlock is asked.
+            op(
+                "log_handle_link",
+                open_beneath(&log_handle, "esc.log", as_anvil),
+            );
+            // Were `O_NOFOLLOW` lost, the link would lead the create out of the log
+            // directory: the kernel refuses that create.
+            op(
+                "log_handle_link_followed",
+                open_beneath(&log_handle, "esc.log", as_anvil - OFlags::NOFOLLOW),
+            );
+            // A handle held from before confinement gives no right by itself: beneath a
+            // directory outside the grant nothing can be made.
+            op(
+                "log_handle_create_beside",
+                open_beneath(&beside_handle, "handle.log", as_anvil),
+            );
         }
         op(
             "connect_listed",
@@ -451,6 +506,8 @@ mod linux {
         /// `log/old.log` as the child left it, read by the parent (a confined child
         /// cannot); `None` when an unconfined child removed or renamed it.
         old_log: Option<Vec<u8>>,
+        /// The names in `logbeside/` (outside every grant) once the child has ended.
+        beside: Vec<String>,
     }
 
     impl Seen {
@@ -494,11 +551,17 @@ mod linux {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         let old_log = std::fs::read(dir.join("log/old.log")).ok();
+        let mut beside: Vec<String> = std::fs::read_dir(dir.join("logbeside"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
         Seen {
             head,
             ops,
             all,
             old_log,
+            beside,
         }
     }
 
@@ -595,9 +658,19 @@ mod linux {
                         "log_symlink",
                         "log_make_socket",
                         "log_create_beside",
+                        // The kernel refuses a create outside the log directory, also
+                        // through a link in it and beneath a handle held from before.
+                        "log_handle_link_followed",
+                        "log_handle_create_beside",
                     ] {
                         s.expect(denied, EACCES);
                     }
+                    // The open anvil makes after confinement works: beneath an `O_PATH`
+                    // handle taken before it, with `WriteFile` and `MakeReg` alone.
+                    s.expect("log_handle_create", OK);
+                    s.expect("log_handle_link", ELOOP);
+                    // Nothing was made outside.
+                    assert_eq!(s.beside, Vec::<String>::new(), "{}", s.all);
                     // Between directories the kernel answers EXDEV (no `Refer`) or EACCES.
                     for moved in [
                         "log_rename_into_subdir",
