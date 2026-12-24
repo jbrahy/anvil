@@ -1761,6 +1761,18 @@ fn asked_about(auth: &Upstream) -> Vec<String> {
         .collect()
 }
 
+/// The log lines whose `key` is `value`. Lines of requests on different connections are
+/// written by different tasks, so their order in the log is not the order of the
+/// requests: a test picks its lines by what they say.
+fn lines_with<'a>(
+    lines: &'a [serde_json::Value],
+    key: &str,
+    value: impl Into<serde_json::Value>,
+) -> Vec<&'a serde_json::Value> {
+    let value = value.into();
+    lines.iter().filter(|line| line[key] == value).collect()
+}
+
 /// The request line of every request the app got, in order.
 fn reached(app: &Upstream) -> Vec<String> {
     app.seen()
@@ -1803,12 +1815,16 @@ async fn a_denied_request_makes_no_subrequest() {
     assert_eq!(asked_about(&t.auth), ["/ok"]);
     let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
-    for line in &lines[..2] {
+    let blocked = lines_with(&lines, "path", "/blocked");
+    assert_eq!(blocked.len(), 2, "{lines:?}");
+    for line in blocked {
         assert_eq!(line["status"], 403, "{line}");
         assert_eq!(line["outcome"], "deny", "{line}");
         assert_no_auth_keys(line);
     }
-    assert_eq!(lines[2]["auth"], "allowed", "{}", lines[2]);
+    let ok = lines_with(&lines, "path", "/ok");
+    assert_eq!(ok.len(), 1, "{lines:?}");
+    assert_eq!(ok[0]["auth"], "allowed", "{}", ok[0]);
 }
 
 /// Regression caught: a client over its rate, or one held in the tarpit, is put to the
@@ -1871,9 +1887,13 @@ expire = "2m"
     assert_eq!(asked_about(&t.auth), want_auth);
     let lines = t.anvil.log.lines(10).await;
     assert_eq!(lines.len(), 10, "{lines:?}");
-    assert_eq!(lines[0]["outcome"], "tarpit", "{}", lines[0]);
-    assert_no_auth_keys(&lines[0]);
-    for line in &lines[1..9] {
+    let slow = lines_with(&lines, "path", "/slow");
+    assert_eq!(slow.len(), 1, "{lines:?}");
+    assert_eq!(slow[0]["outcome"], "tarpit", "{}", slow[0]);
+    assert_no_auth_keys(slow[0]);
+    let counted = lines_with(&lines, "path", "/limited");
+    assert_eq!(counted.len(), 8, "{lines:?}");
+    for line in counted {
         if line["status"] == 429 {
             assert_eq!(line["outcome"], "deny", "{line}");
             assert!(line["limited"].is_string(), "{line}");
@@ -1909,10 +1929,12 @@ async fn a_public_rule_before_the_gate_makes_no_subrequest() {
     assert_eq!(asked_about(&t.auth), ["/private", "/private"]);
     let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[0]["outcome"], "respond", "{}", lines[0]);
-    assert_no_auth_keys(&lines[0]);
-    assert_eq!(lines[1]["auth"], "denied", "{}", lines[1]);
-    assert_eq!(lines[2]["auth"], "allowed", "{}", lines[2]);
+    let public = lines_with(&lines, "path", "/public/x");
+    assert_eq!(public.len(), 1, "{lines:?}");
+    assert_eq!(public[0]["outcome"], "respond", "{}", public[0]);
+    assert_no_auth_keys(public[0]);
+    assert_eq!(lines_with(&lines, "auth", "denied").len(), 1, "{lines:?}");
+    assert_eq!(lines_with(&lines, "auth", "allowed").len(), 1, "{lines:?}");
 }
 
 /// [S] Regression caught: a gate on the exact path `/admin` is skipped by `/admin;x`,
@@ -1944,8 +1966,9 @@ async fn path_param_variant_cannot_skip_the_gate() {
     assert_eq!(asked_about(&t.auth), ["/admin", "/admin"]);
     let lines = t.anvil.log.lines(8).await;
     assert_eq!(lines.len(), 8, "{lines:?}");
-    for line in &lines[..6] {
-        assert_eq!(line["status"], 400, "{line}");
+    let refused = lines_with(&lines, "status", 400);
+    assert_eq!(refused.len(), 6, "{lines:?}");
+    for line in refused {
         assert_eq!(line["term"], "ambiguous_path", "{line}");
         assert!(line["upstream"].is_null(), "{line}");
         assert_no_auth_keys(line);
@@ -2001,18 +2024,15 @@ async fn respond_and_redirect_outcomes_wait_for_auth() {
     assert_eq!(t.auth.seen().len(), refused + 3);
     let lines = t.anvil.log.lines(refused + 3).await;
     assert_eq!(lines.len(), refused + 3, "{lines:?}");
-    for line in &lines[..refused] {
-        assert_ne!(line["outcome"], "respond", "{line}");
-        assert_ne!(line["outcome"], "redirect", "{line}");
-        assert_ne!(line["auth"], "allowed", "{line}");
+    // Three requests were allowed, one of each outcome; no other line is a `respond` or
+    // a `redirect`.
+    let allowed = lines_with(&lines, "auth", "allowed");
+    assert_eq!(allowed.len(), 3, "{lines:?}");
+    for outcome in ["respond", "redirect", "proxy"] {
+        let of = lines_with(&lines, "outcome", outcome);
+        assert_eq!(of.len(), 1, "{outcome}: {lines:?}");
+        assert_eq!(of[0]["auth"], "allowed", "{}", of[0]);
     }
-    assert_eq!(lines[refused]["outcome"], "respond", "{}", lines[refused]);
-    assert_eq!(
-        lines[refused + 1]["outcome"],
-        "redirect",
-        "{}",
-        lines[refused + 1]
-    );
 }
 
 /// [S] Regression caught: a handler answers before the gate has its verdict, so a file
@@ -2093,14 +2113,17 @@ async fn handler_never_answers_a_refused_request() {
     only_these_reached_the_app(&t, "/other", &["GET /other HTTP/1.1"]).await;
     let lines = t.anvil.log.lines(10).await;
     assert_eq!(lines.len(), 10, "{lines:?}");
-    for line in &lines[..8] {
-        // No handler ran for it.
-        assert!(line["handler"].is_null(), "{line}");
-        assert_ne!(line["outcome"], "handler", "{line}");
-        assert_ne!(line["auth"], "allowed", "{line}");
-    }
-    assert_eq!(lines[8]["handler"], "files", "{}", lines[8]);
-    assert_eq!(lines[8]["auth"], "allowed", "{}", lines[8]);
+    // The handler ran once, for the allowed request; no other line names it.
+    let ran = lines_with(&lines, "handler", "files");
+    assert_eq!(ran.len(), 1, "{lines:?}");
+    assert_eq!(ran[0]["auth"], "allowed", "{}", ran[0]);
+    assert_eq!(ran[0]["status"], 200, "{}", ran[0]);
+    assert_eq!(
+        lines_with(&lines, "outcome", "handler").len(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(lines_with(&lines, "auth", "allowed").len(), 2, "{lines:?}");
 }
 
 /// [S] Regression caught: the payment gate runs before the auth gate, so a client that
@@ -2190,19 +2213,20 @@ async fn auth_runs_before_the_payment_gate() {
                 "{proto:?}: {q:?}"
             );
         }
-        let statuses: Vec<_> = (1..=6).map(|n| t.line(n)).collect();
-        let mut lines = Vec::new();
-        for line in statuses {
-            lines.push(line.await);
+        let lines = t.anvil.log.lines(6).await;
+        assert_eq!(lines.len(), 6, "{proto:?}: {lines:?}");
+        // Two lines are of allowed requests, the challenge and the paid page; the four
+        // refused ones say nothing of a payment.
+        let allowed = lines_with(&lines, "auth", "allowed");
+        let mut statuses: Vec<_> = allowed.iter().map(|l| l["status"].as_u64()).collect();
+        statuses.sort();
+        assert_eq!(statuses, [Some(200), Some(402)], "{proto:?}: {lines:?}");
+        for line in &lines {
+            if line["auth"] != "allowed" {
+                assert!(line["x402"].is_null(), "{proto:?}: {line}");
+                assert!(line["upstream"].is_null(), "{proto:?}: {line}");
+            }
         }
-        assert_eq!(lines[0]["status"], 402, "{proto:?}: {}", lines[0]);
-        assert_eq!(lines[0]["auth"], "allowed", "{proto:?}: {}", lines[0]);
-        for line in &lines[1..5] {
-            assert!(line["x402"].is_null(), "{proto:?}: {line}");
-            assert_ne!(line["auth"], "allowed", "{proto:?}: {line}");
-        }
-        assert_eq!(lines[5]["status"], 200, "{proto:?}: {}", lines[5]);
-        assert_eq!(lines[5]["auth"], "allowed", "{proto:?}: {}", lines[5]);
     }
 }
 
@@ -2244,8 +2268,9 @@ async fn acme_challenge_is_not_gated() {
     assert_eq!(asked_about(&t.auth), [other, gone, "/ok"]);
     let lines = t.anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(lines[0]["outcome"], "acme", "{}", lines[0]);
-    assert_no_auth_keys(&lines[0]);
+    let acme = lines_with(&lines, "outcome", "acme");
+    assert_eq!(acme.len(), 1, "{lines:?}");
+    assert_no_auth_keys(acme[0]);
 }
 
 /// An auth service that answers `s=good` at once and holds every other question until
@@ -2306,9 +2331,11 @@ async fn body_never_reaches_the_app_before_allow() {
     assert!(values(&q, "content-length").is_empty(), "{q:?}");
     only_these_reached_the_app(&t, "/after", &["GET /after HTTP/1.1"]).await;
     assert_eq!(t.app.aborted(), 0);
-    let line = &t.anvil.log.lines(1).await[0];
-    assert_eq!(line["auth"], "denied", "{line}");
-    assert!(line["upstream"].is_null(), "{line}");
+    let lines = t.anvil.log.lines(2).await;
+    let upload = lines_with(&lines, "path", "/upload");
+    assert_eq!(upload.len(), 1, "{lines:?}");
+    assert_eq!(upload[0]["auth"], "denied", "{}", upload[0]);
+    assert!(upload[0]["upstream"].is_null(), "{}", upload[0]);
 }
 
 /// Regression caught: a body the client sent while the gate waited is lost, cut, sent
@@ -2500,9 +2527,10 @@ async fn websocket_denied_never_reaches_the_app() {
     assert!(values(q, "sec-websocket-key").is_empty(), "{q:?}");
     assert_eq!(values(q, "connection"), ["close"], "{q:?}");
     assert_eq!(values(q, "x-forwarded-method"), ["GET"], "{q:?}");
-    let lines = t.anvil.log.lines(2).await;
-    for line in &lines[..2] {
-        assert_eq!(line["status"], 403, "{line}");
+    let lines = t.anvil.log.lines(3).await;
+    let refused = lines_with(&lines, "status", 403);
+    assert_eq!(refused.len(), 2, "{lines:?}");
+    for line in refused {
         assert_eq!(line["auth"], "denied", "{line}");
         assert_ne!(line["outcome"], "upgrade", "{line}");
         assert!(line["upstream"].is_null(), "{line}");
