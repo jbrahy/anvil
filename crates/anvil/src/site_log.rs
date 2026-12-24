@@ -30,7 +30,8 @@ use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
 
 use crate::access_log::{
-    AccessLog, DROP_REPORT_EVERY, Entry, LineOut, OutcomeKind, QUEUE_LINES, QueueSpec, Term, encode,
+    AccessLog, DROP_REPORT_EVERY, Entry, LineOut, LogWatch, OutcomeKind, QUEUE_LINES, QueueSpec,
+    Term, encode,
 };
 
 /// The mode a new log file is asked for. The process umask can only narrow it, and anvil
@@ -663,34 +664,98 @@ impl<W: Write + Send> LineOut for FileOut<W> {
     }
 }
 
-/// One file: its queue, its writer and its counters.
+/// One file in use: its queue, its writer and its counters. Holding it keeps the writer's
+/// queue open; once the last holder lets go, the writer writes what is queued and ends.
 pub(crate) struct Sink {
     pub name: OsString,
     pub path: PathBuf,
-    pub sites: Vec<String>,
     log: AccessLog,
     asks: Arc<Asks>,
-    /// (dropped, write_failed) the reporter has warned about so far. Only the reporter
-    /// takes this lock.
-    reported: Mutex<(u64, u64)>,
+    /// (dropped, write_failed) the reporter has warned about so far. Changed only under
+    /// the lock of [`Files`].
+    reported: Arc<Mutex<(u64, u64)>>,
+}
+
+/// A file no site uses any more, kept while its writer drains and until what it lost has
+/// been said. It holds no end of the writer's queue.
+struct Retired {
+    path: PathBuf,
+    log: LogWatch,
+    asks: Arc<Asks>,
+    reported: Arc<Mutex<(u64, u64)>>,
+}
+
+impl Retired {
+    /// Whether nothing is left to wait for or to say: the writer ended having written all
+    /// it was given, and no loss is unreported.
+    fn is_over(&self) -> bool {
+        self.log.written_by(Instant::now())
+            && *self.reported.lock().unwrap_or_else(|p| p.into_inner()) == self.log.counters()
+    }
+}
+
+/// Every file with a writer that was routed to.
+#[derive(Default)]
+struct Files {
+    active: Vec<Arc<Sink>>,
+    /// Oldest first.
+    retired: Vec<Retired>,
+}
+
+impl Files {
+    /// Forgets the retired files that are over. A reporter that is stuck warns of
+    /// nothing, so beyond that at most [`MAX_LOG_FILES`] ended files are kept (those
+    /// still draining are bounded by the writer count).
+    fn prune(&mut self) {
+        self.retired.retain(|file| !file.is_over());
+        let ended = |file: &Retired| file.log.written_by(Instant::now());
+        let mut excess = self
+            .retired
+            .iter()
+            .filter(|file| ended(file))
+            .count()
+            .saturating_sub(MAX_LOG_FILES);
+        self.retired.retain(|file| {
+            if excess > 0 && ended(file) {
+                excess -= 1;
+                return false;
+            }
+            true
+        });
+    }
+}
+
+/// The lines lost since `reported` was last brought up to date, as (dropped,
+/// write_failed); None when there are none. The counts are taken as reported before the
+/// warning is written, so a reporter stuck in its warning has already consumed them.
+fn newly_lost(counters: (u64, u64), reported: &Mutex<(u64, u64)>) -> Option<(u64, u64)> {
+    let (dropped, write_failed) = counters;
+    let mut reported = reported.lock().unwrap_or_else(|p| p.into_inner());
+    let new = (
+        dropped.saturating_sub(reported.0),
+        write_failed.saturating_sub(reported.1),
+    );
+    *reported = (dropped, write_failed);
+    (new != (0, 0)).then_some(new)
 }
 
 impl Sink {
     /// Starts the writer thread of one file, over a queue of `lines` lines. `file` is
     /// None for a file that the writer opens itself, on its first request. `writers`
     /// counts the thread until it ends. `W` is a [`File`] everywhere but in tests.
+    ///
+    /// Err, with no thread left and nothing counted, when the thread cannot be started.
     fn start<W: Write + Send + 'static>(
         name: OsString,
         path: PathBuf,
-        sites: Vec<String>,
         file: Option<(W, Held)>,
         opener: Opener<W>,
         lines: usize,
         writers: &Arc<AtomicUsize>,
-    ) -> Arc<Sink> {
+    ) -> io::Result<Arc<Sink>> {
         let asks = Asks::new();
         let out = FileOut::new(file, opener, asks.clone(), writers.clone());
-        let log = AccessLog::with_out(
+        let log = AccessLog::try_with_out(
             Box::new(out),
             QueueSpec {
                 name: "anvil-site-log",
@@ -699,35 +764,30 @@ impl Sink {
                 reporter: None,
                 count_late: true,
             },
-        );
-        Arc::new(Sink {
+        )?;
+        Ok(Arc::new(Sink {
             name,
             path,
-            sites,
             log,
             asks,
-            reported: Mutex::new((0, 0)),
-        })
+            reported: Arc::new(Mutex::new((0, 0))),
+        }))
+    }
+
+    /// What is kept of this file once no site uses it.
+    fn retired(&self) -> Retired {
+        Retired {
+            path: self.path.clone(),
+            log: self.log.watch(),
+            asks: self.asks.clone(),
+            reported: self.reported.clone(),
+        }
     }
 
     /// Queues one line as a request's line is queued.
     #[cfg(test)]
     pub(crate) fn push_for_tests(&self, line: Vec<u8>) {
         self.log.push_line(line);
-    }
-
-    /// The lines lost since the reporter last looked, as (dropped, write_failed); None
-    /// when there are none. The counts are taken as reported before the warning is
-    /// written, so a reporter stuck in its warning has already consumed them.
-    fn newly_lost(&self) -> Option<(u64, u64)> {
-        let (dropped, write_failed) = self.log.counters();
-        let mut reported = self.reported.lock().unwrap_or_else(|p| p.into_inner());
-        let new = (
-            dropped.saturating_sub(reported.0),
-            write_failed.saturating_sub(reported.1),
-        );
-        *reported = (dropped, write_failed);
-        (new != (0, 0)).then_some(new)
     }
 }
 
@@ -909,35 +969,39 @@ impl Drop for Reporting {
     }
 }
 
-/// One pass of the reporter: names each file that lost lines since the pass before. The
-/// list's lock is let go before `lost` runs, which may block (stderr nobody reads).
-fn report_pass(sinks: &Mutex<Vec<Arc<Sink>>>, lost: &LossSink) {
-    let losses: Vec<(PathBuf, u64, u64, Option<String>)> = sinks
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .filter_map(|sink| {
-            let (dropped, write_failed) = sink.newly_lost()?;
+/// One pass of the reporter: names each file that lost lines since the pass before, a
+/// file that is draining included, and forgets a retired file that is over. The list's
+/// lock is let go before `lost` runs, which may block (stderr nobody reads).
+fn report_pass(files: &Mutex<Files>, lost: &LossSink) {
+    let mut losses = Vec::new();
+    {
+        let mut files = files.lock().unwrap_or_else(|p| p.into_inner());
+        let mut look = |path: &Path, counters, reported: &Mutex<(u64, u64)>, asks: &Asks| {
+            let Some((dropped, write_failed)) = newly_lost(counters, reported) else {
+                return;
+            };
             // The last write error is named only when a write failed since the last pass.
             let error = (write_failed > 0)
-                .then(|| sink.asks.last_fault())
+                .then(|| asks.last_fault())
                 .flatten()
                 .map(WriteFault::text);
-            Some((sink.path.clone(), dropped, write_failed, error))
-        })
-        .collect();
+            losses.push((path.to_path_buf(), dropped, write_failed, error));
+        };
+        for file in &files.active {
+            look(&file.path, file.log.counters(), &file.reported, &file.asks);
+        }
+        for file in &files.retired {
+            look(&file.path, file.log.counters(), &file.reported, &file.asks);
+        }
+        files.prune();
+    }
     for (file, dropped, write_failed, error) in losses {
         lost(&file, dropped, write_failed, error.as_deref());
     }
 }
 
 /// Body of the reporter thread: a pass every `every`, and a last one when asked to stop.
-fn report_loop(
-    reporter: &Reporter,
-    sinks: &Mutex<Vec<Arc<Sink>>>,
-    every: Duration,
-    lost: &LossSink,
-) {
+fn report_loop(reporter: &Reporter, files: &Mutex<Files>, every: Duration, lost: &LossSink) {
     loop {
         let stopping = {
             let guard = reporter.stop.lock().unwrap_or_else(|p| p.into_inner());
@@ -947,11 +1011,20 @@ fn report_loop(
                 .unwrap_or_else(|p| p.into_inner());
             *guard
         };
-        report_pass(sinks, lost);
+        report_pass(files, lost);
         if stopping {
             return;
         }
     }
+}
+
+/// What a reload made ready: the files in use once it is committed and which site writes
+/// where. Dropped uncommitted, it lets go of the writers it started, which then end.
+#[derive(Default)]
+pub(crate) struct LogPlan {
+    /// The files kept, in the order they had, then the new ones.
+    active: Vec<Arc<Sink>>,
+    routes: BTreeMap<String, Arc<Sink>>,
 }
 
 /// Every site log file of the running process: which site writes where, the writers and
@@ -959,14 +1032,14 @@ fn report_loop(
 pub(crate) struct SiteLogs {
     /// The directory every file is in; None when the process started without log files.
     dir: Option<Arc<LogDir>>,
-    /// The files in use. Never held across a wait: clone the list and let go.
-    sinks: Arc<Mutex<Vec<Arc<Sink>>>>,
+    /// Never held across a wait: take what is needed and let go.
+    files: Arc<Mutex<Files>>,
     /// Site name to its file.
     routes: ArcSwap<BTreeMap<String, Arc<Sink>>>,
-    /// Writer threads that have not ended, whatever became of their sink. Never more
-    /// than [`MAX_LOG_FILES`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 12"))]
-    draining: Arc<AtomicUsize>,
+    /// Writer threads that have not ended, whatever became of their sink: in use,
+    /// draining, or left in an open by a reload that gave up. Never more than
+    /// [`MAX_LOG_FILES`]; after the start only `plan`, one reload at a time, adds to it.
+    writers: Arc<AtomicUsize>,
     reporter: Option<Arc<Reporter>>,
 }
 
@@ -991,9 +1064,9 @@ impl SiteLogs {
         report_every: Duration,
         lost: LossSink,
     ) -> Arc<SiteLogs> {
-        let draining = Arc::new(AtomicUsize::new(0));
+        let writers = Arc::new(AtomicUsize::new(0));
         let dir = opened.dir.map(Arc::new);
-        let mut sinks = Vec::new();
+        let mut active = Vec::new();
         let mut routes = BTreeMap::new();
         if let Some(dir) = &dir {
             for OpenedFile {
@@ -1006,19 +1079,22 @@ impl SiteLogs {
                 let sink = Sink::start(
                     name.clone(),
                     dir.path.join(&name),
-                    sites,
                     Some((file, held)),
                     opener_for(dir, &name),
                     QUEUE_LINES,
-                    &draining,
-                );
-                for site in &sink.sites {
-                    routes.insert(site.clone(), sink.clone());
+                    &writers,
+                )
+                .expect("spawn a site log writer thread");
+                for site in sites {
+                    routes.insert(site, sink.clone());
                 }
-                sinks.push(sink);
+                active.push(sink);
             }
         }
-        let sinks = Arc::new(Mutex::new(sinks));
+        let files = Arc::new(Mutex::new(Files {
+            active,
+            retired: Vec::new(),
+        }));
         // Without a log directory there is no file now and a reload cannot add the first
         // one: no reporter is ever needed.
         let reporter = dir.as_ref().map(|_| {
@@ -1028,18 +1104,18 @@ impl SiteLogs {
                 running: AtomicUsize::new(1),
             });
             let reporting = Reporting(reporter.clone());
-            let sinks = sinks.clone();
+            let files = files.clone();
             std::thread::Builder::new()
                 .name("anvil-site-log-report".into())
-                .spawn(move || report_loop(&reporting.0, &sinks, report_every, &lost))
+                .spawn(move || report_loop(&reporting.0, &files, report_every, &lost))
                 .expect("spawn the site log reporter thread");
             reporter
         });
         Arc::new(SiteLogs {
             dir,
-            sinks,
+            files,
             routes: ArcSwap::from_pointee(routes),
-            draining,
+            writers,
             reporter,
         })
     }
@@ -1047,26 +1123,175 @@ impl SiteLogs {
     /// For tests of a file that takes nothing: `site` logs to `out` over a queue of
     /// `lines` lines. No directory, no file and no reporter.
     pub(crate) fn over(site: &str, out: Box<dyn Write + Send>, lines: usize) -> Arc<SiteLogs> {
-        let draining = Arc::new(AtomicUsize::new(0));
+        let writers = Arc::new(AtomicUsize::new(0));
         let opener: Opener<Box<dyn Write + Send>> =
             Box::new(|| Err(io::Error::other("a test output is not opened again")));
         let sink = Sink::start(
             OsString::from(site),
             PathBuf::from(site),
-            vec![site.to_string()],
             Some((out, Held::new())),
             opener,
             lines,
-            &draining,
-        );
+            &writers,
+        )
+        .expect("spawn a site log writer thread");
         let routes = BTreeMap::from([(site.to_string(), sink.clone())]);
         Arc::new(SiteLogs {
             dir: None,
-            sinks: Arc::new(Mutex::new(vec![sink])),
+            files: Arc::new(Mutex::new(Files {
+                active: vec![sink],
+                retired: Vec::new(),
+            })),
             routes: ArcSwap::from_pointee(routes),
-            draining,
+            writers,
             reporter: None,
         })
+    }
+
+    /// The fallible half of a reload: starts a writer for each file `config` adds and
+    /// waits, at most until `until` for all of them together, for each to open its file.
+    /// A file already in use keeps its writer and is not opened again. Nothing that is
+    /// running changes, and a plan that is dropped (or refused here) lets its new writers
+    /// go. One caller at a time (the reload lock), and not for an async worker: it waits.
+    ///
+    /// It looks at nothing on disk itself but what `log_files` does to the directory,
+    /// which the config load before it did too.
+    pub(crate) fn plan(
+        &self,
+        config: &anvil_config::schema::Config,
+        until: Instant,
+    ) -> Result<LogPlan, Vec<String>> {
+        let euid = nix::unistd::geteuid().as_raw();
+        self.plan_with(config, until, &|dir, name| file_opener(dir, name, euid))
+    }
+
+    fn plan_with(
+        &self,
+        config: &anvil_config::schema::Config,
+        until: Instant,
+        opener_for: &dyn Fn(&Arc<LogDir>, &OsStr) -> Opener,
+    ) -> Result<LogPlan, Vec<String>> {
+        const RESTART: &str = "changing it takes a restart (or a binary upgrade)";
+        let mut plan = LogPlan::default();
+        let Some((wanted_dir, names)) = log_files(config) else {
+            return Ok(plan);
+        };
+        // What an error about one file starts with, naming its first site.
+        let about = |sites: &[String], path: &Path| {
+            format!(
+                "site {:?} access_log file {}",
+                sites.first().map_or("", String::as_str),
+                shown(path)
+            )
+        };
+        let refuse_all = |why: String| -> Vec<String> {
+            names
+                .iter()
+                .map(|(name, sites)| {
+                    format!("{}: {why}; {RESTART}", about(sites, &wanted_dir.join(name)))
+                })
+                .collect()
+        };
+        let Some(dir) = &self.dir else {
+            return Err(refuse_all(
+                "anvil started without an access log file, so it holds no log directory"
+                    .to_string(),
+            ));
+        };
+        if wanted_dir != dir.path {
+            return Err(refuse_all(format!(
+                "the log directory is not {}, the one anvil opened at start",
+                shown(&dir.path)
+            )));
+        }
+        let in_use = self.active();
+        for sink in &in_use {
+            if let Some((_, sites)) = names.iter().find(|(name, _)| *name == sink.name) {
+                plan.active.push(sink.clone());
+                for site in sites {
+                    plan.routes.insert(site.clone(), sink.clone());
+                }
+            }
+        }
+        let new: Vec<_> = names
+            .iter()
+            .filter(|(name, _)| !in_use.iter().any(|sink| sink.name == *name))
+            .collect();
+        // Checked here and added to below without a gate between: only a reload adds
+        // writers, one at a time, and meanwhile the count only falls.
+        let running = self.writers_running();
+        if !new.is_empty() && running + new.len() > MAX_LOG_FILES {
+            let mut why =
+                format!("{running} access log writers have not finished; retry once they have");
+            // A file this reload would remove still counts: its writer runs until the
+            // reload that removes it is committed.
+            if plan.active.len() < in_use.len() {
+                why.push_str(
+                    " (a file this reload removes still counts: remove it in one reload, \
+                     then add the new one in the next)",
+                );
+            }
+            return Err(vec![why]);
+        }
+        let mut opening = Vec::new();
+        let mut errors = Vec::new();
+        for (name, sites) in new {
+            let path = dir.path.join(name);
+            let started = Sink::start(
+                name.clone(),
+                path.clone(),
+                None,
+                opener_for(dir, name),
+                QUEUE_LINES,
+                &self.writers,
+            );
+            match started {
+                Ok(sink) => {
+                    let asked = sink.asks.ask();
+                    for site in sites {
+                        plan.routes.insert(site.clone(), sink.clone());
+                    }
+                    plan.active.push(sink.clone());
+                    opening.push((sink, asked, about(sites, &path)));
+                }
+                Err(e) => errors.push(format!(
+                    "{}: its writer thread cannot be started: {e}",
+                    about(sites, &path)
+                )),
+            }
+        }
+        for (sink, asked, about) in opening {
+            match sink.asks.wait(asked, until) {
+                Asked::Done => {}
+                Asked::Failed(why) => errors.push(format!("{about}: {why}")),
+                Asked::Pending => errors.push(format!(
+                    "{about}: not opened within {}s (is its mount responding?); the running \
+                     config is kept",
+                    REOPEN_WAIT.as_secs()
+                )),
+            }
+        }
+        if errors.is_empty() {
+            Ok(plan)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// The infallible half of a reload: the sites write where `plan` says from here on. A
+    /// file no site uses any more is let go of, not told to stop: its writer ends once
+    /// the last request holding it has queued its line and the queue is written, and is
+    /// counted until then. Never waits on a writer.
+    pub(crate) fn commit(&self, plan: LogPlan) {
+        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        self.routes.store(Arc::new(plan.routes));
+        let before = std::mem::replace(&mut files.active, plan.active);
+        for sink in before {
+            if !files.active.iter().any(|kept| Arc::ptr_eq(kept, &sink)) {
+                files.retired.push(sink.retired());
+            }
+        }
+        files.prune();
     }
 
     /// The file of `site`, when it has one.
@@ -1081,19 +1306,36 @@ impl SiteLogs {
         self.dir.as_ref().map_or(Ok(()), |dir| dir.still_in_place())
     }
 
-    /// Whether any file is in use: false for a process started without `access_log`.
+    /// Whether there is a file in use or still draining: false for a process started
+    /// without `access_log`.
     pub(crate) fn has_files(&self) -> bool {
-        !self.files().is_empty()
+        !self.all().is_empty()
     }
 
     /// The files in use. The list's lock is let go before this returns.
-    fn files(&self) -> Vec<Arc<Sink>> {
-        self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    fn active(&self) -> Vec<Arc<Sink>> {
+        let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        files.active.clone()
     }
 
-    /// The path of every file in use.
+    /// The path and a handle of every file in use or draining. The list's lock is let go
+    /// before this returns.
+    fn all(&self) -> Vec<(PathBuf, LogWatch)> {
+        let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        let active = files.active.iter().map(|f| (f.path.clone(), f.log.watch()));
+        let retired = files
+            .retired
+            .iter()
+            .map(|f| (f.path.clone(), f.log.clone()));
+        active.chain(retired).collect()
+    }
+
+    /// The path of every file in use or draining, each once.
     fn paths(&self) -> Vec<PathBuf> {
-        self.files().iter().map(|sink| sink.path.clone()).collect()
+        let mut paths: Vec<PathBuf> = self.all().into_iter().map(|(path, _)| path).collect();
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     /// (dropped, write_failed) of the file of `site`, since the start.
@@ -1109,7 +1351,7 @@ impl SiteLogs {
     /// Waits (at most 5 s for each file) until every line queued so far was written or
     /// failed to be.
     pub(crate) fn flush_for_tests(&self) {
-        for sink in self.files() {
+        for sink in self.active() {
             sink.log.flush_for_tests();
         }
     }
@@ -1120,7 +1362,7 @@ impl SiteLogs {
     /// directory is still the one held. The list's lock is let go before any writer is
     /// asked.
     pub(crate) fn ask_reopen(&self) -> Reopening {
-        let mut sinks = self.files();
+        let mut sinks = self.active();
         sinks.sort_by(|a, b| a.name.cmp(&b.name));
         Reopening(
             sinks
@@ -1144,22 +1386,25 @@ impl SiteLogs {
         self.ask_reopen().wait(until)
     }
 
-    /// Stops every writer and waits at most until `until`. Returns the files not fully
-    /// written: those whose writer had not ended by then (it is left behind, stuck in a
-    /// write or an open), whose writer died or left a line in its queue, or that lost a
-    /// line after the stop was asked for. No thread is joined and the reporter is not waited for.
+    /// Stops every writer, those draining since a reload included, and waits at most
+    /// until `until`. Returns the files not fully written: those whose writer had not
+    /// ended by then (it is left behind, stuck in a write or an open), whose writer died
+    /// or left a line in its queue, or that lost a line after the stop was asked for. No
+    /// thread is joined and the reporter is not waited for.
     pub(crate) fn shutdown(&self, until: Instant) -> Vec<PathBuf> {
-        let sinks = self.files();
-        let before: Vec<(u64, u64)> = sinks.iter().map(|sink| sink.log.counters()).collect();
-        for sink in &sinks {
-            sink.log.stop();
+        let files = self.all();
+        let before: Vec<(u64, u64)> = files.iter().map(|(_, log)| log.counters()).collect();
+        for (_, log) in &files {
+            log.stop();
         }
         let mut unwritten = Vec::new();
-        for (sink, before) in sinks.iter().zip(before) {
-            if !sink.log.written_by(until) || sink.log.counters() != before {
-                unwritten.push(sink.path.clone());
+        for ((path, log), before) in files.iter().zip(before) {
+            if !log.written_by(until) || log.counters() != before {
+                unwritten.push(path.clone());
             }
         }
+        unwritten.sort();
+        unwritten.dedup();
         // After the writers, so that its last pass covers what they lost on the way out.
         if let Some(reporter) = &self.reporter {
             reporter.stop();
@@ -1168,9 +1413,13 @@ impl SiteLogs {
     }
 
     /// Writer threads that have not ended.
+    pub(crate) fn writers_running(&self) -> usize {
+        self.writers.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     fn writers_for_tests(&self) -> usize {
-        self.draining.load(Ordering::Relaxed)
+        self.writers_running()
     }
 
     /// Reporter threads that have not ended.
@@ -1960,12 +2209,12 @@ mod tests {
         Sink::start(
             OsString::from(name),
             dir.path.join(name),
-            vec!["a".to_string()],
             Some(file),
             opener,
             QUEUE_LINES,
             writers,
         )
+        .unwrap()
     }
 
     /// An opener that says when it is entered and stays there until the test lets go (drops
@@ -2245,7 +2494,7 @@ mod tests {
         }
         assert!(drained(&sink));
         let (lost, warned) = losses();
-        let sinks = Mutex::new(vec![sink.clone()]);
+        let sinks = files_of(&[&sink]);
         report_pass(&sinks, &lost);
         let (file, dropped, write_failed, error) = warned.try_recv().unwrap();
         assert_eq!((file, dropped, write_failed), (logs.join("a.log"), 0, 2));
@@ -2285,7 +2534,7 @@ mod tests {
         }
         assert_eq!(sink.log.counters(), (5, 0));
         let (lost, warned) = losses();
-        report_pass(&Mutex::new(vec![sink.clone()]), &lost);
+        report_pass(&files_of(&[&sink]), &lost);
         assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 5, 0, None));
         assert!(lines_of(&logs.join("a.log")).is_empty());
     }
@@ -2574,6 +2823,14 @@ mod tests {
         (sink, rx)
     }
 
+    /// A list of files in use, for a pass made by hand.
+    fn files_of(sinks: &[&Arc<Sink>]) -> Mutex<Files> {
+        Mutex::new(Files {
+            active: sinks.iter().map(|sink| (*sink).clone()).collect(),
+            retired: Vec::new(),
+        })
+    }
+
     /// Every file reopens as in production.
     fn real_openers(dir: &Arc<LogDir>, name: &OsStr) -> Opener {
         file_opener(dir, name, euid())
@@ -2719,7 +2976,6 @@ mod tests {
         let a = started.sink_for("a").expect("a has a file");
         assert_eq!(a.name, OsStr::new("a.log"));
         assert_eq!(a.path, logs.join("a.log"));
-        assert_eq!(a.sites, ["a", "d"]);
         assert!(Arc::ptr_eq(&a, &started.sink_for("d").unwrap()));
         let b = started.sink_for("b").expect("b has a file");
         assert!(!Arc::ptr_eq(&a, &b));
@@ -2738,7 +2994,7 @@ mod tests {
         // One pass at a time, by hand: a file is named once for what it lost since the
         // pass before, and a file that lost nothing is not named.
         let (lost, warned) = losses();
-        let sinks = Mutex::new(vec![a.clone(), b.clone()]);
+        let sinks = files_of(&[&a, &b]);
         report_pass(&sinks, &lost);
         assert!(warned.try_recv().is_err());
         a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
@@ -3418,5 +3674,301 @@ mod tests {
             paths(&stdout_text),
             ["/none", "/plain", "/unknown", "/plain-skip"]
         );
+    }
+
+    // Reload: `plan` and `commit`.
+
+    fn after(wait: Duration) -> Instant {
+        Instant::now() + wait
+    }
+
+    /// `n` sites, each with a file of its own.
+    fn numbered(n: std::ops::Range<usize>) -> Vec<(String, String)> {
+        n.map(|i| (format!("s{i:02}"), format!("f{i:02}.log")))
+            .collect()
+    }
+
+    fn started(logs: &Path, files: &[(String, String)]) -> Arc<SiteLogs> {
+        SiteLogs::start_with(
+            OpenedLogs::open(&config(logs, files)).unwrap(),
+            &real_openers,
+            DROP_REPORT_EVERY,
+            losses().0,
+        )
+    }
+
+    /// A reload of `files` with the production openers, committed.
+    fn reload(sites: &SiteLogs, logs: &Path, files: &[(String, String)]) -> Result<(), String> {
+        let plan = sites
+            .plan(&config(logs, files), after(SOON))
+            .map_err(|e| e.join("\n"))?;
+        sites.commit(plan);
+        Ok(())
+    }
+
+    fn writers_become(sites: &SiteLogs, n: usize) {
+        let until = after(SOON);
+        while sites.writers_for_tests() != n {
+            assert!(
+                Instant::now() < until,
+                "{} writers, not {n}",
+                sites.writers_for_tests()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn routed(sites: &SiteLogs) -> Vec<(String, PathBuf)> {
+        sites
+            .routes
+            .load()
+            .iter()
+            .map(|(site, sink)| (site.clone(), sink.path.clone()))
+            .collect()
+    }
+
+    /// I5. Regression that fails it: the reload waits for a new file's open without a
+    /// limit (a hung mount then holds the reload lock for ever), or says it succeeded.
+    #[test]
+    fn reload_fails_within_the_limit_when_open_blocks() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let before = routed(&sites);
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        let wanted = config(&logs, &pairs(&[("a", "a.log"), ("b", "b.log")]));
+        let start = Instant::now();
+        let errors = sites
+            .plan_with(
+                &wanted,
+                after(Duration::from_millis(100)),
+                &openers_with("b.log", opener),
+            )
+            .map(drop)
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        entered.recv_timeout(SOON).expect("the new writer opens");
+        assert_eq!(
+            errors,
+            [format!(
+                "site \"b\" access_log file {}: not opened within 5s (is its mount \
+                 responding?); the running config is kept",
+                logs.join("b.log").display()
+            )]
+        );
+        assert_eq!(routed(&sites), before);
+        // The writer left behind is counted until it is gone.
+        assert_eq!(sites.writers_for_tests(), 2);
+        release.send(()).unwrap();
+        writers_become(&sites, 1);
+    }
+
+    /// M3, first part. Regression that fails it: a writer told to stop is no longer
+    /// counted although it is stuck in a write, so reloads pile up stuck threads.
+    #[test]
+    fn draining_writers_count_toward_the_limit() {
+        let (_tmp, _base, logs) = scratch();
+        // Writer f00 gets stuck in an open and stays there while it drains.
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        let sites = SiteLogs::start_with(
+            OpenedLogs::open(&config(&logs, &numbered(0..64))).unwrap(),
+            &openers_with("f00.log", opener),
+            DROP_REPORT_EVERY,
+            losses().0,
+        );
+        sites.sink_for("s00").unwrap().asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        // One out and one in at the limit: refused, and said how to do it.
+        let err = reload(&sites, &logs, &numbered(1..65)).unwrap_err();
+        assert!(
+            err.starts_with("64 access log writers have not finished; retry once they have"),
+            "{err}"
+        );
+        assert!(err.contains("remove"), "{err}");
+        assert!(!logs.join("f64.log").exists());
+        // The one that goes, on its own. It stays, stuck, and is counted.
+        reload(&sites, &logs, &numbered(1..64)).unwrap();
+        assert_eq!(sites.writers_for_tests(), 64);
+        let err = reload(&sites, &logs, &numbered(1..65)).unwrap_err();
+        assert_eq!(
+            err,
+            "64 access log writers have not finished; retry once they have"
+        );
+        assert!(!logs.join("f64.log").exists());
+        release.send(()).unwrap();
+        writers_become(&sites, 63);
+        reload(&sites, &logs, &numbered(1..65)).unwrap();
+        assert_eq!(sites.writers_for_tests(), 64);
+    }
+
+    /// N8, second part. Regression that fails it: the writer of a dropped plan, still
+    /// stuck in `open`, is not counted, so each retry of a reload on a hung mount adds a
+    /// thread.
+    #[test]
+    fn a_dropped_plan_stuck_in_open_counts_toward_the_limit() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &numbered(0..63));
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        sites
+            .plan_with(
+                &config(&logs, &numbered(0..64)),
+                after(Duration::from_millis(100)),
+                &openers_with("f63.log", opener),
+            )
+            .map(drop)
+            .unwrap_err();
+        entered.recv_timeout(SOON).expect("the new writer opens");
+        assert_eq!(sites.writers_for_tests(), 64 - 1 + 1);
+        let healthy = |last: usize| {
+            let mut files = numbered(0..63);
+            files.extend(numbered(last..last + 1));
+            files
+        };
+        // 64 with the stuck one: a plan adding one more healthy file is one too many.
+        let mut two_more = healthy(64);
+        two_more.extend(numbered(65..66));
+        let err = reload(&sites, &logs, &two_more).unwrap_err();
+        assert!(err.starts_with("64 access log writers"), "{err}");
+        let err = reload(&sites, &logs, &healthy(64)).unwrap_err();
+        assert!(err.starts_with("64 access log writers"), "{err}");
+        release.send(()).unwrap();
+        writers_become(&sites, 63);
+        reload(&sites, &logs, &healthy(64)).unwrap();
+        assert_eq!(sites.writers_for_tests(), 64);
+    }
+
+    /// Regression that fails it: `spawn` panics (`expect`) and takes the reload task, or
+    /// the failed writer stays on the count.
+    #[test]
+    fn a_writer_that_cannot_be_started_refuses_the_reload() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let before = routed(&sites);
+        crate::access_log::fail_next_spawn_for_tests();
+        let err = reload(&sites, &logs, &pairs(&[("a", "a.log"), ("b", "b.log")])).unwrap_err();
+        assert!(
+            err.contains("b.log") && err.contains("cannot be started"),
+            "{err}"
+        );
+        assert_eq!(routed(&sites), before);
+        assert_eq!(sites.writers_for_tests(), 1);
+    }
+
+    /// Regression that fails it: a retired writer is told to stop, not left to the last
+    /// holder: a request that took the sink before the reload and queues its line after
+    /// the writer looked a last time loses the line.
+    #[test]
+    fn a_line_queued_by_a_late_holder_of_a_retired_sink_is_written() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let held_by_a_request = sites.sink_for("a").unwrap();
+        reload(&sites, &logs, &[]).unwrap();
+        assert!(sites.sink_for("a").is_none());
+        // Longer than the writer's poll, several times.
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(sites.writers_for_tests(), 1);
+        held_by_a_request.log.push_line(line_n(1));
+        drop(held_by_a_request);
+        writers_become(&sites, 0);
+        assert_eq!(lines_of(&logs.join("a.log")), ["{\"n\":1}"]);
+    }
+
+    /// Regression that fails it: shutdown looks only at the files in use (or returns
+    /// early because none is), so lines a removed file still holds are lost unsaid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_a_draining_writer_and_names_it() {
+        let (_tmp, _base, logs) = scratch();
+        let (opener, entered, _release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        let sites = SiteLogs::start_with(
+            OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap(),
+            &openers_with("a.log", opener),
+            DROP_REPORT_EVERY,
+            losses().0,
+        );
+        let a = sites.sink_for("a").unwrap();
+        a.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        a.log.push_line(line_n(0));
+        drop(a);
+        reload(&sites, &logs, &[]).unwrap();
+        assert!(sites.has_files());
+        let log = RequestLog {
+            stdout: AccessLog::with_queue(Box::new(io::sink()), 8),
+            sites,
+        };
+        let (_, unwritten) = log.shutdown(Duration::from_millis(200)).await;
+        assert_eq!(unwritten, [logs.join("a.log")]);
+    }
+
+    /// Regression that fails it: lines lost by a file a reload removed are never said,
+    /// and ended entries pile up across reloads.
+    #[test]
+    fn a_retired_file_is_reported_and_then_forgotten() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        // The reporter of `started` must not take the count first.
+        sites.reporter.as_ref().unwrap().stop();
+        reporter_ended(sites.reporter.as_ref().unwrap());
+        let a = sites.sink_for("a").unwrap();
+        a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        drop(a);
+        reload(&sites, &logs, &[]).unwrap();
+        writers_become(&sites, 0);
+        let retired = || sites.files.lock().unwrap().retired.len();
+        assert_eq!(retired(), 1);
+        let (lost, warned) = losses();
+        report_pass(&sites.files, &lost);
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 1, 0, None));
+        assert_eq!(retired(), 0);
+        assert!(!sites.has_files());
+        // Nothing lost: forgotten at a later commit, with no reporter running.
+        for _ in 0..3 {
+            reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
+            reload(&sites, &logs, &[]).unwrap();
+            writers_become(&sites, 0);
+        }
+        assert!(retired() <= 1, "{}", retired());
+    }
+
+    /// With a reporter that never runs (stuck on stderr) the entries of ended files
+    /// with losses are still bounded.
+    #[test]
+    fn retired_entries_are_bounded_without_a_reporter() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        sites.reporter.as_ref().unwrap().stop();
+        reporter_ended(sites.reporter.as_ref().unwrap());
+        for _ in 0..2 * MAX_LOG_FILES + 5 {
+            sites
+                .sink_for("a")
+                .unwrap()
+                .log
+                .push_line(vec![b'x'; QUEUE_BYTES + 1]);
+            reload(&sites, &logs, &[]).unwrap();
+            writers_become(&sites, 0);
+            reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
+        }
+        assert!(sites.files.lock().unwrap().retired.len() <= MAX_LOG_FILES + 1);
+    }
+
+    /// [security] The writer's own open, on a reload, refuses a link: the config here was
+    /// never looked at by the config load, as for a link planted after it.
+    #[test]
+    fn a_new_file_that_is_a_link_is_refused_by_its_writer() {
+        let (_tmp, base, logs) = scratch();
+        let outside = existing(&base, "outside", "", 0o640);
+        symlink(&outside, logs.join("b.log")).unwrap();
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let err = reload(&sites, &logs, &pairs(&[("a", "a.log"), ("b", "b.log")])).unwrap_err();
+        assert!(
+            err.contains("b.log") && err.contains("symbolic link"),
+            "{err}"
+        );
+        assert!(sites.sink_for("b").is_none());
+        writers_become(&sites, 1);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
     }
 }

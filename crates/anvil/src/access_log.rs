@@ -3,7 +3,7 @@
 //! header or a body.
 
 use serde::Serialize;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -16,6 +16,17 @@ pub(crate) const QUEUE_LINES: usize = 8192;
 pub(crate) const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often the writer thread checks for a shutdown request while idle.
 const STOP_POLL: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next `try_with_out` on this thread fails as a thread that cannot be started does.
+#[cfg(test)]
+pub(crate) fn fail_next_spawn_for_tests() {
+    FAIL_NEXT_SPAWN.set(true);
+}
 
 /// Where the reporter sends the count of lines dropped since its last report.
 pub(crate) type DropSink = Box<dyn Fn(u64) + Send>;
@@ -163,6 +174,51 @@ fn report_loop(state: &State, every: Duration, sink: &DropSink) {
     }
 }
 
+/// What can be asked of a log without holding an end of its queue (`AccessLog::watch`).
+#[derive(Clone)]
+pub(crate) struct LogWatch(Arc<State>);
+
+impl LogWatch {
+    /// (dropped, write_failed) since the start.
+    pub(crate) fn counters(&self) -> (u64, u64) {
+        (
+            self.0.dropped_total.load(Ordering::Relaxed),
+            self.0.write_failed.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `AccessLog::stop`.
+    pub(crate) fn stop(&self) {
+        self.0.request_stop();
+    }
+
+    /// Waits until the writer has ended, at most until `until`. True when it ended having
+    /// written all it was given: false when it is still busy at `until`, false at once
+    /// when it ended by a panic, and false when a line is still counted after it ended
+    /// (one taken into the queue after the writer's last look at it).
+    pub(crate) fn written_by(&self, until: Instant) -> bool {
+        let guard = self.0.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .0
+            .writer_cv
+            .wait_timeout_while(
+                guard,
+                until.saturating_duration_since(Instant::now()),
+                |writer| !writer.ended,
+            )
+            .unwrap_or_else(|p| p.into_inner());
+        let finished = guard.finished;
+        drop(guard);
+        let left = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lines;
+        finished && left == 0
+    }
+}
+
 /// Cloneable handle to the access log. A dedicated OS thread owns the writer, so a stalled
 /// reader at the other end never blocks request handling: a full queue drops lines.
 #[derive(Clone)]
@@ -202,8 +258,19 @@ impl AccessLog {
         )
     }
 
-    /// A log that hands its lines to `out` on a thread of its own, bounded by `spec`.
+    /// `try_with_out` for a log made at startup, where a thread that cannot be started
+    /// ends the start.
     pub(crate) fn with_out(out: Box<dyn LineOut>, spec: QueueSpec) -> AccessLog {
+        AccessLog::try_with_out(out, spec).expect("spawn the access log thread")
+    }
+
+    /// A log that hands its lines to `out` on a thread of its own, bounded by `spec`.
+    /// Err, with nothing left running, when the writer thread cannot be started.
+    pub(crate) fn try_with_out(out: Box<dyn LineOut>, spec: QueueSpec) -> io::Result<AccessLog> {
+        #[cfg(test)]
+        if FAIL_NEXT_SPAWN.replace(false) {
+            return Err(io::Error::other("a test refuses this thread"));
+        }
         let (tx, rx) = sync_channel(spec.lines);
         let state = Arc::new(State {
             unreported: AtomicU64::new(0),
@@ -236,8 +303,7 @@ impl AccessLog {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .finished = true;
-            })
-            .expect("spawn the access log thread");
+            })?;
         if let Some((report_every, sink)) = spec.reporter {
             let reporter_state = state.clone();
             std::thread::Builder::new()
@@ -252,7 +318,13 @@ impl AccessLog {
                 })
                 .expect("spawn the access log reporter thread");
         }
-        AccessLog { tx, state }
+        Ok(AccessLog { tx, state })
+    }
+
+    /// A handle on this log that holds no end of its queue: it keeps the writer from
+    /// nothing, so the writer ends once every `AccessLog` is gone and the queue is empty.
+    pub(crate) fn watch(&self) -> LogWatch {
+        LogWatch(self.state.clone())
     }
 
     /// Stamps `ts` and `dur_ms` (from `start`) and queues the entry as one line.
@@ -328,10 +400,7 @@ impl AccessLog {
 
     /// (dropped, write_failed) since the start. The two `*_for_tests` accessors read it.
     pub(crate) fn counters(&self) -> (u64, u64) {
-        (
-            self.state.dropped_total.load(Ordering::Relaxed),
-            self.state.write_failed.load(Ordering::Relaxed),
-        )
+        self.watch().counters()
     }
 
     /// Asks the writer to write everything queued and exit, and the reporter to report any
@@ -365,30 +434,9 @@ impl AccessLog {
         self.state.request_stop();
     }
 
-    /// Waits until the writer has ended, at most until `until`. True when it ended having
-    /// written all it was given: false when it is still busy at `until`, false at once
-    /// when it ended by a panic, and false when a line is still counted after it ended
-    /// (one taken into the queue after the writer's last look at it).
+    /// [`LogWatch::written_by`].
     pub(crate) fn written_by(&self, until: Instant) -> bool {
-        let guard = self.state.writer.lock().unwrap_or_else(|p| p.into_inner());
-        let (guard, _) = self
-            .state
-            .writer_cv
-            .wait_timeout_while(
-                guard,
-                until.saturating_duration_since(Instant::now()),
-                |writer| !writer.ended,
-            )
-            .unwrap_or_else(|p| p.into_inner());
-        let finished = guard.finished;
-        drop(guard);
-        let left = self
-            .state
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .lines;
-        finished && left == 0
+        self.watch().written_by(until)
     }
 
     /// Waits (at most 5s) until every queued line has been handed to the writer.

@@ -68,6 +68,17 @@ impl Proc {
     fn spawn_with(config: &Path, vars: &[(&str, &str)]) -> Proc {
         let mut c = Command::new(BIN);
         c.arg("run").arg(config).envs(vars.iter().copied());
+        Proc::start(c)
+    }
+
+    /// `anvil run <config> --upgrade-from <from>`.
+    fn upgrade(config: &Path, from: &Path) -> Proc {
+        let mut c = Command::new(BIN);
+        c.arg("run").arg(config).arg("--upgrade-from").arg(from);
+        Proc::start(c)
+    }
+
+    fn start(mut c: Command) -> Proc {
         for v in [
             "LISTEN_PID",
             "LISTEN_FDS",
@@ -1453,6 +1464,84 @@ fn reopen_works_as_root_after_capabilities_are_dropped() {
     }
 }
 
+/// The body of the two confined reload tests. A process confined with Landlock in
+/// enforce (and seccomp where the kernel offers it) takes a reload that adds files: a
+/// writer thread started after confinement makes the new file beneath the directory
+/// handle and writes to it, with the grant made at start and no other. A new file that
+/// is refused (a wider mode, or as root another user's) refuses the reload, and the
+/// files in use go on.
+/// Regression: a new writer that cannot open under the sandbox, or a process killed by
+/// SIGSYS for starting a thread or opening a file at a reload.
+#[cfg(target_os = "linux")]
+fn reload_confined(root: bool) {
+    let rig = Rig::new();
+    rig.write_sites(&["a"], "mode = \"enforce\"\n");
+    let mut p = Proc::spawn(&rig.config);
+    let landlock = p.wait_err("sandbox: Landlock applied");
+    assert!(landlock.contains("1 access log directories"), "{landlock}");
+    let seccomp = anvil_sandbox::detect().seccomp.reason().is_none();
+    let addr = p.addr();
+    assert!(assert_confined(p.pid(), seccomp) > 1);
+    assert_eq!(get(&addr, "a.test", "/one"), (200, "a".to_string()));
+    // Refused first: `c.log` exists and may not be used.
+    let mode = if root { 0o640 } else { 0o644 };
+    std::fs::write(rig.log("c"), "").unwrap();
+    std::fs::set_permissions(rig.log("c"), std::fs::Permissions::from_mode(mode)).unwrap();
+    if root {
+        std::os::unix::fs::chown(rig.log("c"), Some(1000), Some(1000)).unwrap();
+    }
+    rig.write_sites(&["a", "c"], "mode = \"enforce\"\n");
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 1, "{said}");
+    let reason = if root { "uid 1000" } else { "wider than 0640" };
+    assert!(said.contains("c.log") && said.contains(reason), "{said}");
+    assert_eq!(get(&addr, "c.test", "/refused"), (200, "c".to_string()));
+    assert_eq!(text_of(&rig.log("c")), "");
+    // Applied: `b.log` is made by the confined writer, `a.log` stays open.
+    std::fs::remove_file(rig.log("c")).unwrap();
+    rig.write_sites(&["a", "b", "c"], "mode = \"enforce\"\n");
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}\n{}", p.seen.join("\n"));
+    assert_eq!(get(&addr, "a.test", "/two"), (200, "a".to_string()));
+    assert_eq!(get(&addr, "b.test", "/three"), (200, "b".to_string()));
+    assert_eq!(get(&addr, "c.test", "/four"), (200, "c".to_string()));
+    assert_eq!(file_lines(&rig.log("b"), 1).len(), 1);
+    assert_eq!(file_lines(&rig.log("c"), 1).len(), 1);
+    assert_modes(&rig);
+    assert!(assert_confined(p.pid(), seccomp) > 1);
+    let (status, _) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    assert_eq!(paths_in(&rig.log("a")), ["/one", "/two"]);
+    assert_eq!(paths_in(&rig.log("b")), ["/three"]);
+    assert_eq!(paths_in(&rig.log("c")), ["/four"]);
+}
+
+/// A reload adds files to a confined process (`reload_confined`).
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+fn reload_adds_files_once_confined() {
+    #[cfg(target_os = "linux")]
+    reload_confined(false);
+}
+
+/// The same for a process started by root, after its capabilities were dropped.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root: LINUX_ROOT=1 linux-test.sh ... --test site_logs_run -- --include-ignored"
+)]
+fn reload_adds_files_as_root_after_capabilities_are_dropped() {
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            nix::unistd::geteuid().is_root(),
+            "run as root (LINUX_ROOT=1); as any other user this proves nothing"
+        );
+        reload_confined(true);
+    }
+}
+
 /// Root could write into a log directory of any owner while it has `CAP_DAC_OVERRIDE`,
 /// and could not once the capabilities are dropped. So the start refuses a log
 /// directory that is not owned by the user anvil runs as, root included, and says whose
@@ -1735,4 +1824,96 @@ fn a_closed_stderr_at_the_stdout_drain_line_does_not_change_the_exit_code() {
         "exited after {took:?}: stdout was not waited for, so the line was never reached"
     );
     assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
+
+/// Review Focus 5: a binary upgrade has two processes appending to one file. Requests
+/// before, while and after the new process takes over are each one whole line in it.
+/// The lines are long, so that a line written in pieces would be torn by the other
+/// process's.
+/// Regression: a line written by more than one `write`, a new process that truncates or
+/// replaces the file, or an old one that exits without writing what it queued.
+#[test]
+fn upgrade_keeps_lines_whole() {
+    const CLIENTS: usize = 8;
+    const BEFORE: usize = 20;
+    let rig = Rig::new();
+    rig.write(true, "");
+    // The new process takes over the old one's listening socket, by name and bind: a
+    // port of its own, not 0.
+    let text = text_of(&rig.config).replace(
+        "bind = [\"127.0.0.1:0\"]",
+        &format!("bind = [\"127.0.0.1:{}\"]", ports::free_port()),
+    );
+    std::fs::write(&rig.config, text).unwrap();
+    let mut old = Proc::spawn(&rig.config);
+    let addr = old.addr();
+    let pad = "p".repeat(3000);
+    let mut sent = Vec::new();
+    let mut ask = |name: String| {
+        let path = format!("/{name}/{pad}");
+        assert_eq!(get(&addr, "a.test", &path), (200, "a".to_string()));
+        sent.push(path);
+    };
+    for n in 0..BEFORE {
+        ask(format!("before-{n}"));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicUsize::new(0));
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|id| {
+            let (addr, pad) = (addr.clone(), pad.clone());
+            let (stop, answered) = (stop.clone(), answered.clone());
+            std::thread::spawn(move || {
+                let mut sent = Vec::new();
+                for n in 0.. {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let path = format!("/during-{id}-{n}/{pad}");
+                    assert_eq!(get(&addr, "a.test", &path), (200, "a".to_string()));
+                    sent.push(path);
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
+                sent
+            })
+        })
+        .collect();
+    let answered_reaches = |n: usize| {
+        let end = Instant::now() + WAIT;
+        while answered.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < end, "the clients stopped at {answered:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    answered_reaches(50);
+    let mut new = Proc::upgrade(&rig.config, &rig.socket);
+    new.wait_err("anvil: admin socket on");
+    // The old one drains and exits.
+    let (status, _) = old.exit();
+    assert!(status.success(), "{status:?}\n{}", old.seen.join("\n"));
+    answered_reaches(answered.load(Ordering::SeqCst) + 50);
+    stop.store(true, Ordering::SeqCst);
+    for client in clients {
+        sent.extend(client.join().unwrap());
+    }
+    for n in 0..BEFORE {
+        let path = format!("/after-{n}/{pad}");
+        assert_eq!(get(&addr, "a.test", &path), (200, "a".to_string()));
+        sent.push(path);
+    }
+    let (status, _) = new.terminate();
+    assert!(status.success(), "{status:?}\n{}", new.seen.join("\n"));
+    for p in [&old, &new] {
+        assert!(
+            !p.seen.iter().any(|l| l.contains("not fully written")),
+            "{:?}",
+            p.seen
+        );
+    }
+    // `paths_in` parses every line: a torn one fails there.
+    let mut got = paths_in(&rig.log("a"));
+    got.sort();
+    sent.sort();
+    assert_eq!(got.len(), sent.len());
+    assert!(got == sent, "a line is missing, doubled or changed");
 }

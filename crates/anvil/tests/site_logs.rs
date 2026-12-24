@@ -890,99 +890,6 @@ async fn a_tunnel_under_a_skip_prefix_is_always_logged() {
     assert_eq!(anvil.log.text(), "");
 }
 
-/// Until a reload can open and retire files itself. Regression that fails it: a reload
-/// that adds, removes or moves a site's log file applies, and the site's lines go on to
-/// stdout or to the old file without a word.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reload_that_changes_a_log_file_is_refused() {
-    let (_tmp, logs) = log_dir();
-    let site = |name: &str, log: Option<&str>, body: &str| {
-        let log = log.map_or(String::new(), |l| format!("access_log = {l}\n"));
-        format!(
-            "[sites.{name}]\n{log}[[sites.{name}.rules]]\n\
-             then = [{{ respond = {{ status = 200, body = \"{body}\" }} }}]\n"
-        )
-    };
-    let listener = "[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n\
-                    default_site = \"a\"\n[[listeners.rules]]\n\
-                    match = { host = \"b.test\" }\nthen = [{ site = \"b\" }]\n";
-    let file = |name: &str| format!("{{ file = \"{}\" }}", logs.join(name).display());
-    let config = |a: Option<&str>, b: Option<&str>, body: &str| {
-        format!("{}{}{listener}", site("a", a, body), site("b", b, body))
-    };
-    let anvil = start(&config(Some(&file("a.log")), None, "one")).await;
-    let body = |anvil: &Anvil| {
-        let addr = anvil.addr;
-        async move {
-            let mut c = Reader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
-            c.stream
-                .write_all(request("a.test", "/").as_bytes())
-                .await
-                .unwrap();
-            String::from_utf8(read_response(&mut c, false).await.unwrap().body).unwrap()
-        }
-    };
-    let refused = |errs: Vec<String>, site: &str| {
-        assert!(
-            errs.iter().any(|e| e.contains(&format!("site {site:?}"))
-                && e.contains("access_log")
-                && e.contains("takes a restart")),
-            "{errs:?}"
-        );
-    };
-    let reload = |text: String| {
-        std::fs::write(&anvil.config_path, text).unwrap();
-        anvil.reload.reload()
-    };
-    // Added to a site that had none.
-    let errs = reload(config(Some(&file("a.log")), Some(&file("b.log")), "two"))
-        .await
-        .unwrap_err();
-    refused(errs, "b");
-    assert_eq!(body(&anvil).await, "one");
-    // Removed.
-    let errs = reload(config(None, None, "two")).await.unwrap_err();
-    refused(errs, "a");
-    // Moved to another file.
-    let errs = reload(config(Some(&file("other.log")), None, "two"))
-        .await
-        .unwrap_err();
-    refused(errs, "a");
-    assert_eq!(body(&anvil).await, "one");
-    // The same file name in another directory.
-    let (_other_tmp, other_logs) = log_dir();
-    let elsewhere = format!("{{ file = \"{}\" }}", other_logs.join("a.log").display());
-    let errs = reload(config(Some(&elsewhere), None, "two"))
-        .await
-        .unwrap_err();
-    refused(errs, "a");
-    assert_eq!(std::fs::read_dir(&other_logs).unwrap().count(), 0);
-    // The site deleted outright, with its file.
-    let without_a = format!(
-        "{}{}",
-        site("b", None, "two"),
-        listener.replace("default_site = \"a\"", "default_site = \"b\"")
-    );
-    let errs = reload(without_a).await.unwrap_err();
-    refused(errs, "a");
-    assert_eq!(body(&anvil).await, "one");
-    // Nothing was created for a refused reload.
-    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1);
-    // Positive control: the same file with a `skip` added, and another answer, applies.
-    let skipping = format!(
-        "{{ file = \"{}\", skip = [{{ path_prefix = \"/healthz\" }}] }}",
-        logs.join("a.log").display()
-    );
-    reload(config(Some(&skipping), None, "two"))
-        .await
-        .expect("a reload that leaves the files alone applies");
-    assert_eq!(body(&anvil).await, "two");
-    // And the lines still reach the file.
-    let lines = file_lines(&logs.join("a.log"), 4).await;
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(anvil.log.text(), "");
-}
-
 /// Regression that fails it: the log directory was replaced in place (the same path, now
 /// another directory) and a reload applies as if nothing were wrong, while anvil keeps
 /// writing into the directory it holds, which nobody reads any more.
@@ -1404,4 +1311,292 @@ async fn reopen_logs_works_during_a_drain() {
             ("reopen-logs".to_string(), "ok".to_string()),
         ]
     );
+}
+
+// Reload: files are added, kept and retired.
+
+/// One `[sites.<name>]` per entry, answering with its name, each with its log file when
+/// it has one; the first is the default site, the others are reached as `<name>.test`.
+fn respond_sites(entries: &[(&str, Option<PathBuf>)]) -> String {
+    let mut text = String::new();
+    for (name, file) in entries {
+        text.push_str(&format!("[sites.{name}]\n"));
+        if let Some(file) = file {
+            text.push_str(&format!(
+                "access_log = {{ file = {:?} }}\n",
+                file.display().to_string()
+            ));
+        }
+        text.push_str(&format!(
+            "[[sites.{name}.rules]]\nthen = [{{ respond = {{ status = 200, body = \"{name}\" }} }}]\n"
+        ));
+    }
+    text.push_str(&format!(
+        "[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"{}\"\n",
+        entries[0].0
+    ));
+    for (name, _) in &entries[1..] {
+        text.push_str(&format!(
+            "[[listeners.rules]]\nmatch = {{ host = \"{name}.test\" }}\nthen = [{{ site = \"{name}\" }}]\n"
+        ));
+    }
+    text
+}
+
+async fn reload(anvil: &Anvil, text: String) -> Result<(), Vec<String>> {
+    std::fs::write(&anvil.config_path, text).unwrap();
+    anvil.reload.reload().await.map(drop)
+}
+
+/// Waits until `n` site log writers are running.
+async fn writers(anvil: &Anvil, n: usize) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while anvil.reload.site_log_writers_for_tests() != n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} writers, not {n}",
+            anvil.reload.site_log_writers_for_tests()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Regression that fails it: a reload that adds a file is refused, or routes nothing to
+/// it, or `reopen-logs` leaves it out or answers out of name order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_adds_a_file_in_the_same_directory() {
+    let (_tmp, logs) = log_dir();
+    let (b, a) = (logs.join("b.log"), logs.join("a.log"));
+    let anvil = start(&respond_sites(&[("a", Some(b.clone())), ("new", None)])).await;
+    assert_eq!(get(&anvil, "new.test", "/before").await, 200);
+    reload(
+        &anvil,
+        respond_sites(&[("a", Some(b.clone())), ("new", Some(a.clone()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(&anvil, "new.test", "/after").await, 200);
+    assert_eq!(get(&anvil, "a.test", "/a").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&a), ["/after"]);
+    assert_eq!(paths_in(&b), ["/a"]);
+    assert_eq!(anvil.log.lines(1).await.len(), 1, "{}", anvil.log.text());
+    assert_eq!(mode_of(&a) & !0o640, 0);
+    let (_sock, socket) = admin_socket(&anvil).await;
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    let order: Vec<&str> = answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [a.display().to_string(), b.display().to_string()],
+        "{answer}"
+    );
+}
+
+/// Ruling 8. Regression that fails it: a reload opens a file again that is already open,
+/// so lines leave the renamed file without a `reopen-logs`; or the writer is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_keeps_an_open_file_open() {
+    let (_tmp, logs) = log_dir();
+    let file = logs.join("a.log");
+    let old = logs.join("a.log.1");
+    let anvil = start(&respond_sites(&[("a", Some(file.clone()))])).await;
+    assert_eq!(get(&anvil, "a.test", "/before").await, 200);
+    std::fs::rename(&file, &old).unwrap();
+    // The site is renamed and another joins it: the file is the same, so is its writer.
+    reload(
+        &anvil,
+        respond_sites(&[("c", Some(file.clone())), ("d", Some(file.clone()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 1);
+    assert_eq!(get(&anvil, "a.test", "/c").await, 200);
+    assert_eq!(get(&anvil, "d.test", "/d").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&old), ["/before", "/c", "/d"]);
+    assert!(!file.exists(), "the file was opened again");
+}
+
+/// Regression that fails it: a removed file's queued lines are dropped, its writer stays
+/// for ever, or the site's later lines still go there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_removing_a_file_drains_it() {
+    let (_tmp, logs) = log_dir();
+    let (a, b) = (logs.join("a.log"), logs.join("b.log"));
+    let anvil = start(&respond_sites(&[
+        ("a", Some(a.clone())),
+        ("b", Some(b.clone())),
+    ]))
+    .await;
+    for n in 0..20 {
+        assert_eq!(get(&anvil, "b.test", &format!("/{n}")).await, 200);
+    }
+    reload(
+        &anvil,
+        respond_sites(&[("a", Some(a.clone())), ("b", None)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(&anvil, "b.test", "/stdout").await, 200);
+    writers(&anvil, 1).await;
+    settle(&anvil).await;
+    let want: Vec<String> = (0..20).map(|n| format!("/{n}")).collect();
+    assert_eq!(paths_in(&b), want);
+    assert_eq!(text_of(&a), "");
+    assert!(anvil.log.text().contains("/stdout"), "{}", anvil.log.text());
+    // Every file removed, then one added again: the directory is still held.
+    reload(&anvil, respond_sites(&[("a", None), ("b", None)]))
+        .await
+        .unwrap();
+    writers(&anvil, 0).await;
+    reload(
+        &anvil,
+        respond_sites(&[("a", None), ("b", Some(b.clone()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(&anvil, "b.test", "/again").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&b).last().unwrap(), "/again");
+}
+
+/// A site that moves to another file takes its lines with it, and no other site's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_moves_a_site_to_another_file() {
+    let (_tmp, logs) = log_dir();
+    let (one, two) = (logs.join("one.log"), logs.join("two.log"));
+    let anvil = start(&respond_sites(&[
+        ("a", Some(one.clone())),
+        ("b", Some(two.clone())),
+    ]))
+    .await;
+    reload(
+        &anvil,
+        respond_sites(&[("a", Some(two.clone())), ("b", Some(one.clone()))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(&anvil, "a.test", "/a").await, 200);
+    assert_eq!(get(&anvil, "b.test", "/b").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&two), ["/a"]);
+    assert_eq!(paths_in(&one), ["/b"]);
+}
+
+/// The running config serves and logs as before a refused reload.
+async fn kept(anvil: &Anvil, file: &Path) {
+    assert_eq!(get(anvil, "a.test", "/kept").await, 200);
+    settle(anvil).await;
+    assert_eq!(paths_in(file).last().unwrap(), "/kept");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_refuses_another_directory() {
+    let (_tmp, logs) = log_dir();
+    let (_other_tmp, other) = log_dir();
+    let file = logs.join("a.log");
+    let anvil = start(&respond_sites(&[("a", Some(file.clone()))])).await;
+    let errs = reload(&anvil, respond_sites(&[("a", Some(other.join("a.log")))]))
+        .await
+        .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("site \"a\"")
+            && e.contains(&logs.display().to_string())
+            && e.contains("changing it takes a restart (or a binary upgrade)")),
+        "{errs:?}"
+    );
+    assert_eq!(names_in(&other), Vec::<String>::new());
+    kept(&anvil, &file).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_refuses_a_first_log_file() {
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&respond_sites(&[("a", None)])).await;
+    let errs = reload(&anvil, respond_sites(&[("a", Some(logs.join("a.log")))]))
+        .await
+        .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("site \"a\"")
+            && e.contains("changing it takes a restart (or a binary upgrade)")),
+        "{errs:?}"
+    );
+    assert_eq!(names_in(&logs), Vec::<String>::new());
+    assert_eq!(get(&anvil, "a.test", "/kept").await, 200);
+    assert_eq!(anvil.log.lines(1).await.len(), 1, "{}", anvil.log.text());
+}
+
+/// [security] Regression that fails it: a new file is opened through a link planted at
+/// its name, so anvil writes wherever the link leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_refuses_a_symlinked_new_file() {
+    let (tmp, logs) = log_dir();
+    let outside = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let file = logs.join("a.log");
+    let link = logs.join("b.log");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let anvil = start(&respond_sites(&[("a", Some(file.clone())), ("b", None)])).await;
+    let errs = reload(
+        &anvil,
+        respond_sites(&[("a", Some(file.clone())), ("b", Some(link.clone()))]),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&link.display().to_string()) && e.contains("symbolic link")),
+        "{errs:?}"
+    );
+    assert_eq!(get(&anvil, "b.test", "/b").await, 200);
+    assert_eq!(text_of(&outside), "");
+    kept(&anvil, &file).await;
+}
+
+/// Regression that fails it: the writers started for a reload that fails (here for
+/// another file) stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_reload_stops_its_new_writers() {
+    let (_tmp, logs) = log_dir();
+    let file = logs.join("a.log");
+    let anvil = start(&respond_sites(&[("a", Some(file.clone())), ("b", None)])).await;
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 1);
+    // A good new file, and a setting that takes a restart.
+    let text = respond_sites(&[("a", Some(file.clone())), ("b", Some(logs.join("b.log")))]);
+    let errs = reload(&anvil, format!("[global.limits]\nmax_tarpit = 7\n{text}"))
+        .await
+        .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("[global.limits]")),
+        "{errs:?}"
+    );
+    writers(&anvil, 1).await;
+    assert!(logs.join("b.log").exists(), "the file was not made");
+    kept(&anvil, &file).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sixty_four_files_start_and_sixty_five_are_refused() {
+    let (_tmp, logs) = log_dir();
+    let names: Vec<String> = (0..65).map(|n| format!("s{n:02}")).collect();
+    let config = |n: usize| {
+        let entries: Vec<(&str, Option<PathBuf>)> = names[..n]
+            .iter()
+            .map(|s| (s.as_str(), Some(logs.join(format!("{s}.log")))))
+            .collect();
+        respond_sites(&entries)
+    };
+    let anvil = start(&config(64)).await;
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
+    let errs = reload(&anvil, config(65)).await.unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("at most 64")), "{errs:?}");
+    assert!(!logs.join("s64.log").exists());
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
 }

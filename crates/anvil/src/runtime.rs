@@ -6,7 +6,7 @@
 use crate::drain::{Drain, note};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
-use crate::site_log::{OpenedLogs, SiteLogs};
+use crate::site_log::{LogPlan, OpenedLogs, REOPEN_WAIT, SiteLogs};
 use anvil_capacity::Capacity;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
@@ -23,7 +23,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
@@ -510,8 +510,6 @@ struct Inner {
     capacity: Arc<ArcSwap<Capacity>>,
     /// Every site log file: its writer, and which site writes where.
     site_logs: Arc<SiteLogs>,
-    /// Each site's log file as started; changing one takes a restart.
-    log_files: BTreeMap<String, PathBuf>,
 }
 
 /// Where a new handle gets its site log files from.
@@ -522,55 +520,6 @@ enum Logs {
     Opened(OpenedLogs),
     /// Already running: a test's stand-in.
     Running(Arc<SiteLogs>),
-}
-
-/// Each site with a log file and that file's path, as `config` has them.
-fn site_log_files(config: &anvil_config::schema::Config) -> BTreeMap<String, PathBuf> {
-    let mut files = BTreeMap::new();
-    if let Some((dir, names)) = anvil_config::paths::log_files(config) {
-        for (name, sites) in names {
-            for site in sites {
-                files.insert(site, dir.join(&name));
-            }
-        }
-    }
-    files
-}
-
-/// One refusal for each site whose log file `now` differs from the one `started` with:
-/// added, removed or another file. A reload opens no file and retires none, so applying
-/// such a config would leave the site's lines where they went before (stdout, or the old
-/// file) without a word.
-fn log_file_changes(
-    started: &BTreeMap<String, PathBuf>,
-    now: &BTreeMap<String, PathBuf>,
-) -> Vec<String> {
-    const RESTART: &str = "a log file change takes a restart";
-    let shown = |path: &Path| crate::site_log::shown(path);
-    let mut refused = Vec::new();
-    for (site, old) in started {
-        match now.get(site) {
-            Some(new) if new == old => {}
-            Some(new) => refused.push(format!(
-                "site {site:?}: access_log file changed from {} to {}; {RESTART}",
-                shown(old),
-                shown(new)
-            )),
-            None => refused.push(format!(
-                "site {site:?}: access_log file {} was removed; {RESTART}",
-                shown(old)
-            )),
-        }
-    }
-    for (site, new) in now {
-        if !started.contains_key(site) {
-            refused.push(format!(
-                "site {site:?}: access_log file {} was added; {RESTART}",
-                shown(new)
-            ));
-        }
-    }
-    refused
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -665,8 +614,8 @@ impl ReloadHandle {
     /// Like `new`, but writing the log files `logs` holds: the ones `anvil run` opened
     /// before it confined the process. `new` opens them itself. Their writer threads
     /// start here. `logs` must have been opened from this same `loaded`: nothing here
-    /// checks it, and with another config's files the paths a reload compares against
-    /// would not be the files the lines go to.
+    /// checks it, and with another config's files the lines would go where that config
+    /// says until a reload.
     #[doc(hidden)]
     pub fn with_site_logs(
         loaded: &LoadedConfig,
@@ -855,7 +804,6 @@ impl ReloadHandle {
                 guard: OnceLock::new(),
                 capacity: Arc::new(ArcSwap::from_pointee(Capacity::unchecked())),
                 site_logs,
-                log_files: site_log_files(&loaded.config),
             }),
         })
     }
@@ -863,6 +811,12 @@ impl ReloadHandle {
     /// Every site log file of this process: which site writes where, and the writers.
     pub(crate) fn site_logs(&self) -> Arc<SiteLogs> {
         self.inner.site_logs.clone()
+    }
+
+    /// Site log writer threads that have not ended.
+    #[doc(hidden)]
+    pub fn site_log_writers_for_tests(&self) -> usize {
+        self.inner.site_logs.writers_running()
     }
 
     /// Waits until every line queued for a site log file so far was written or failed.
@@ -1457,6 +1411,7 @@ impl ReloadHandle {
             dns,
             listeners,
             diagnostics,
+            logs,
         } = next;
         let (outcome, closed) = {
             let changes = listener_changes(&self.listener_keys(), &listeners);
@@ -1505,6 +1460,8 @@ impl ReloadHandle {
                 &self.inner.clock,
             );
             self.inner.tables.store(Arc::new(tables));
+            // Likewise the log files: a new site's first line then finds its file.
+            self.inner.site_logs.commit(logs);
             runtime.upstreams.commit_dns();
             self.inner.runtime.store(runtime);
             *self.inner.loaded.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(loaded);
@@ -1592,6 +1549,8 @@ struct Next {
     listeners: Vec<ListenerKey>,
     /// Warnings, already written to stderr.
     diagnostics: Vec<String>,
+    /// The sites' log files, the new ones already open; dropped, their writers end.
+    logs: LogPlan,
 }
 
 impl Inner {
@@ -1671,12 +1630,8 @@ impl Inner {
         if loaded.config.acme != self.acme_config {
             errors.push("[acme] changed; an [acme] change takes a restart".to_string());
         }
-        errors.extend(log_file_changes(
-            &self.log_files,
-            &site_log_files(&loaded.config),
-        ));
-        // The same path, another directory: the comparison above cannot see it, and the
-        // files would go on into a directory nobody reads. This looks at the path only,
+        // The same path, another directory: comparing paths (`SiteLogs::plan`) cannot see
+        // it, and the files would go on into a directory nobody reads. This looks at the path only,
         // as the config load just did (it resolves the log directory), on this blocking
         // thread: it adds no place where a mount that hangs can hold a reload.
         if let Err(e) = self.site_logs.dir_in_place() {
@@ -1740,6 +1695,14 @@ impl Inner {
             tracing::warn!("{w}");
             diagnostics.push(format!("warning: {w}"));
         }
+        // Last, so that a reload already failing on a policy makes no file. It waits
+        // (`REOPEN_WAIT` at most) for the writers of the files the config adds to open
+        // them.
+        let logs = self
+            .site_logs
+            .plan(&loaded.config, Instant::now() + REOPEN_WAIT)
+            .map_err(|e| errors.extend(e))
+            .unwrap_or_default();
         if errors.is_empty() {
             let next = Next {
                 loaded,
@@ -1748,6 +1711,7 @@ impl Inner {
                 dns,
                 listeners,
                 diagnostics,
+                logs,
             };
             Ok((next, policy, handlers))
         } else {
