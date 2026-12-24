@@ -1924,3 +1924,56 @@ fn upgrade_keeps_lines_whole() {
     assert_eq!(got.len(), sent.len());
     assert!(got == sent, "a line is missing, doubled or changed");
 }
+
+/// [security] A link on the written log path that another user owns, in a directory only
+/// root writes: it stops the start, and `validate` says so. The same link owned by root
+/// starts.
+/// Regression: links followed without a look at who owns them.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root: LINUX_ROOT=1 linux-test.sh ... --test site_logs_run -- --include-ignored"
+)]
+fn start_refuses_a_log_link_owned_by_another_user() {
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            nix::unistd::geteuid().is_root(),
+            "run as root (LINUX_ROOT=1); as any other user this proves nothing"
+        );
+        let rig = Rig::new();
+        rig.write(true, "");
+        let link = rig.logs.with_file_name("link");
+        std::os::unix::fs::symlink(&rig.logs, &link).unwrap();
+        let text = text_of(&rig.config).replace(
+            &format!("{}/", rig.logs.display()),
+            &format!("{}/", link.display()),
+        );
+        std::fs::write(&rig.config, text).unwrap();
+        std::os::unix::fs::lchown(&link, Some(1000), Some(1000)).unwrap();
+        let why = format!(
+            "log directory path {0}: {0} is a symbolic link owned by uid 1000, neither \
+             root nor the user anvil runs as",
+            link.display()
+        );
+        let checked = Command::new(BIN)
+            .arg("validate")
+            .arg(&rig.config)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&checked.stderr);
+        assert!(said.contains(&why), "{said}");
+        let mut p = Proc::spawn(&rig.config);
+        let (status, _) = p.exit();
+        assert!(!status.success(), "{:?}", p.seen);
+        assert!(p.seen.iter().any(|l| l.contains(&why)), "{:?}", p.seen);
+        assert_eq!(std::fs::read_dir(&rig.logs).unwrap().count(), 0);
+        // Root's link: the start goes through it.
+        std::os::unix::fs::lchown(&link, Some(0), Some(0)).unwrap();
+        let mut p = Proc::spawn(&rig.config);
+        let addr = p.addr();
+        assert_eq!(get(&addr, "a.test", "/"), (200, "a".to_string()));
+        assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    }
+}

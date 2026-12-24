@@ -637,10 +637,10 @@ pub fn access_log_problems(
     config: &Config,
     config_path: &Path,
     sources: &crate::confd::Sources,
-) -> Vec<Diagnostic> {
+) -> (Vec<Diagnostic>, Option<PathBuf>) {
     let paths = site_log_paths(config);
     if paths.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut out = Vec::new();
     let mut refuse = |site: &str, path: &Path, why: String| {
@@ -754,15 +754,16 @@ pub fn access_log_problems(
         }
     }
     if dirs.is_empty() {
-        return out;
+        return (out, None);
     }
+    let judged = dirs.first().map(|(dir, _, _)| dir.clone());
 
     // Each directory against the system's directories and everything else anvil uses.
     let rivals = match log_dir_rivals(config, config_path) {
         Ok(rivals) => rivals,
         Err(d) => {
             out.push(d);
-            return out;
+            return (out, None);
         }
     };
     let broad = broad_dirs();
@@ -853,17 +854,19 @@ pub fn access_log_problems(
             );
         }
     }
-    out
+    (out, judged)
 }
 
 /// What [`log_files`] gives: the log directory, and each file name with its sites.
 pub type LogFiles = (PathBuf, Vec<(std::ffi::OsString, Vec<String>)>);
 
-/// The one log directory (resolved, when it still resolves) and each distinct file name
-/// with the sites that use it, sorted by name; `None` when no site has a file. Call it only on a config that loaded:
-/// [`access_log_problems`] is what makes one directory and plain names true. Should the
-/// directory no longer resolve, it is returned as written (it has no `.` or `..`), so
-/// opening it fails by name instead of the files being dropped here.
+/// The one log directory (the one the load judged) and each distinct file name
+/// with the sites that use it, sorted by name; `None` when no site has a file. The
+/// directory is [`Config::resolved_log_dir`] and nothing is looked at here: resolving the
+/// written path a second time would follow a link that has changed since. Call it only on
+/// a config that loaded: [`access_log_problems`] is what makes one directory and plain
+/// names true. A config that did not come from `load` gives the directory as written,
+/// which the open refuses when a link is on the way.
 pub fn log_files(config: &Config) -> Option<LogFiles> {
     let mut dir = None;
     let mut files: std::collections::BTreeMap<std::ffi::OsString, Vec<String>> = Default::default();
@@ -872,7 +875,12 @@ pub fn log_files(config: &Config) -> Option<LogFiles> {
             continue;
         };
         if dir.is_none() {
-            dir = Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+            dir = Some(
+                config
+                    .resolved_log_dir
+                    .clone()
+                    .unwrap_or_else(|| parent.to_path_buf()),
+            );
         }
         files
             .entry(name.to_os_string())
@@ -1956,6 +1964,22 @@ mod tests {
         );
     }
 
+    /// [security] Regression: the log directory resolved again after the load, so that a
+    /// link changed in between gives a directory the overlap rules never judged.
+    #[cfg(unix)]
+    #[test]
+    fn log_files_keeps_the_directory_the_load_judged() {
+        let (_tmp, dir, logs) = scratch_logs();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&logs, &link).unwrap();
+        let loaded = load_logs(&dir, "", &[("a", shown(&link.join("a.log")))]).unwrap();
+        assert_eq!(loaded.config.resolved_log_dir.as_deref(), Some(&*logs));
+        // Now it leads to the config's own directory, which the load would refuse.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("conf"), &link).unwrap();
+        assert_eq!(super::log_files(&loaded.config).unwrap().0, logs);
+    }
+
     /// Two sites naming one file is one file with two users, listed once, sorted by name.
     #[test]
     fn two_sites_may_share_a_file() {
@@ -1997,7 +2021,11 @@ mod tests {
         ] {
             let src = format!("[sites.a]\n{body}\n{LISTENER}");
             let config = crate::parse_str(&src, &path).unwrap();
-            assert!(super::access_log_problems(&config, &path, &sources).is_empty());
+            assert!(
+                super::access_log_problems(&config, &path, &sources)
+                    .0
+                    .is_empty()
+            );
             assert_eq!(super::log_files(&config), None);
         }
         // With a file the same broken `conf.d` is reported, not dropped.
@@ -2006,7 +2034,7 @@ mod tests {
             shown(&logs.join("a.log"))
         );
         let config = crate::parse_str(&src, &path).unwrap();
-        let problems = super::access_log_problems(&config, &path, &sources);
+        let (problems, _) = super::access_log_problems(&config, &path, &sources);
         assert!(
             problems.iter().any(|d| d.message.contains("conf.d")),
             "{problems:?}"

@@ -33,6 +33,11 @@ pub struct Config {
     #[serde(default)]
     pub asn: Option<Asn>,
     pub listeners: Vec<Listener>,
+    /// The directory every `access_log` file is in, resolved: the one the load judged,
+    /// set by `load`. It is not a key of the config file. Whatever opens or grants the
+    /// log directory takes it from here and does not resolve the written path again.
+    #[serde(skip)]
+    pub resolved_log_dir: Option<PathBuf>,
 }
 
 /// `[asn]`: the IP-to-ASN database the `asn` matcher reads, and its lookup cache.

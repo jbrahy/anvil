@@ -470,6 +470,18 @@ impl Grants<'_> {
             return Err(e);
         }
         let dir = self.dir(what, path)?;
+        // The grant is of the directory the load judged, never of where its path has
+        // come to lead since.
+        if dir != path {
+            return Err(cannot(
+                what,
+                path,
+                format!(
+                    "it now leads to {}: it was replaced while anvil started; start again",
+                    dir.display()
+                ),
+            ));
+        }
         if let Some(e) = system(&dir) {
             return Err(e);
         }
@@ -825,14 +837,16 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
 
 /// Ok when the log directory `open` holds (`dir`, with the device and inode `id` of its
 /// handle) is what the sandbox plan found at that path: `envelope.identities` has `dir`
-/// with that identity. `open` opened the directory and the log files before the plan named
+/// with that identity and grants it as a log directory. `open` opened the directory and the log files before the plan named
 /// the path again; had the directory been replaced in between, the Landlock rule would be
 /// for the new one while every file anvil writes is in the old one, and a later reopen
 /// would make files where nobody granted it. Anything else refuses the start: another
 /// identity, a path the envelope does not hold, or one it holds with no identity recorded.
 /// It looks at nothing on disk and changes no grant.
 fn log_dir_matches(envelope: &SandboxEnvelope, dir: &Path, id: FileId) -> io::Result<()> {
-    if envelope.identities.get(dir) == Some(&id) {
+    // `identities` holds every path of the envelope: the directory must also be one that
+    // gets the log directory's grant.
+    if envelope.log_dirs.iter().any(|d| d == dir) && envelope.identities.get(dir) == Some(&id) {
         return Ok(());
     }
     Err(io::Error::other(format!(
@@ -2618,6 +2632,8 @@ mod tests {
             let mut loaded = loaded.clone();
             let site = loaded.config.sites.get_mut("a").unwrap();
             site.access_log.as_mut().unwrap().file = Some(Path::new(shared).join("a.log"));
+            // As the load would have judged it.
+            loaded.config.resolved_log_dir = Some(PathBuf::from(shared));
             let said = |why: io::Error| {
                 let why = why.to_string();
                 assert!(
@@ -3027,6 +3043,11 @@ mod tests {
         }
         // A path the envelope does not hold, whatever identity is claimed for it.
         let in_place = plan(NO_SANDBOX).envelope;
+        // Another directory the envelope holds, claimed with its own identity: it gets
+        // no log directory's grant.
+        let conf = dir.join("conf");
+        assert_eq!(in_place.identities.get(&conf).copied(), file_id(&conf));
+        refused(&in_place, &conf, file_id(&conf).unwrap());
         refused(&in_place, &dir.join("elsewhere"), held);
         refused(&in_place, &dir.join("conf"), held);
         // The right path with another identity.

@@ -11,13 +11,13 @@
 //! else posts a request and waits until a deadline ([`Asks`]), so a disk that is full or
 //! a mount that hangs holds no request, no other file, no reload and no exit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -368,6 +368,132 @@ fn judge_way(path: &Path, id: (u64, u64), euid: u32) -> io::Result<Vec<String>> 
     Ok(warnings)
 }
 
+/// The most links followed on one written path, as many as Linux follows.
+const MAX_LINKS: usize = 40;
+
+/// Judges the way every site's log file is written in the config, for the start and for
+/// `validate` alike: the directory opened is the one the load judged (`dir`), and this is
+/// what says who can point the written path somewhere else before the next start. Each
+/// link on it must be owned by root or by `euid`, and every directory a name is looked up
+/// in, the one that holds a link included, passes [`judge_above`]; the way must end at
+/// `dir`. Returns warnings for group-writable directories that are not above `dir` (those
+/// above it are [`judge_way`]'s to say).
+fn judge_written(
+    config: &anvil_config::schema::Config,
+    dir: &Path,
+    euid: u32,
+    who: &str,
+) -> io::Result<Vec<String>> {
+    let parents: BTreeSet<&Path> = config
+        .sites
+        .values()
+        .filter_map(|site| site.access_log.as_ref()?.file.as_deref()?.parent())
+        .collect();
+    let mut held = Vec::new();
+    for written in parents {
+        let end = walk(written, euid, who, &mut held)?;
+        if end != dir {
+            return Err(io::Error::other(format!(
+                "log directory path {} leads to {}, not to {}, the directory the config \
+                 check judged: it was changed while anvil was starting; start again",
+                shown(written),
+                shown(&end),
+                shown(dir)
+            )));
+        }
+    }
+    let warnings: BTreeSet<String> = held
+        .into_iter()
+        .filter(|at| !(dir.starts_with(at) && at != dir))
+        .map(|at| {
+            format!(
+                "{} is writable by its group: a member can point the way to the log \
+                 directory somewhere else before the next start",
+                shown(&at)
+            )
+        })
+        .collect();
+    Ok(warnings.into_iter().collect())
+}
+
+/// Follows `written`, an absolute path, one name at a time and gives where it leads.
+/// `group_writable` collects the directories [`judge_above`] warns about.
+fn walk(
+    written: &Path,
+    euid: u32,
+    who: &str,
+    group_writable: &mut Vec<PathBuf>,
+) -> io::Result<PathBuf> {
+    let refuse = |kind: io::ErrorKind, why: String| {
+        io::Error::new(
+            kind,
+            format!("log directory path {}: {why}", shown(written)),
+        )
+    };
+    let seen = |at: &Path, e: io::Error| {
+        refuse(e.kind(), format!("{} cannot be examined: {e}", shown(at)))
+    };
+    let names = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect()
+    };
+    // The names still to look up, the next one last. `at` never has a link on it.
+    let mut left: Vec<OsString> = names(written).into_iter().rev().collect();
+    let mut at = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        // Whoever can write here can put something else at `name`.
+        let meta = std::fs::metadata(&at).map_err(|e| seen(&at, e))?;
+        match judge_above(meta.uid(), meta.mode(), euid) {
+            Above::Fine => {}
+            Above::Warn(_) => group_writable.push(at.clone()),
+            Above::Refuse(why) => {
+                return Err(refuse(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} on the way is {why}", shown(&at)),
+                ));
+            }
+        }
+        let next = at.join(&name);
+        let meta = std::fs::symlink_metadata(&next).map_err(|e| seen(&next, e))?;
+        if !meta.file_type().is_symlink() {
+            at = next;
+            continue;
+        }
+        // Whoever owns a link can replace it wherever the directory lets them.
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(refuse(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is a symbolic link owned by uid {}, neither root nor the user anvil \
+                     runs as ({who} uid {euid})",
+                    shown(&next),
+                    meta.uid()
+                ),
+            ));
+        }
+        links += 1;
+        if links > MAX_LINKS {
+            return Err(refuse(
+                io::ErrorKind::InvalidInput,
+                format!("has more than {MAX_LINKS} symbolic links on the way"),
+            ));
+        }
+        let target = std::fs::read_link(&next).map_err(|e| seen(&next, e))?;
+        if target.is_absolute() {
+            at = PathBuf::from("/");
+        }
+        left.extend(names(&target).into_iter().rev());
+    }
+    Ok(at)
+}
+
 /// `path` for a message, with control characters escaped: a line break in a path must not
 /// start a line of its own in the operator's log.
 pub(crate) fn shown(path: &Path) -> String {
@@ -434,6 +560,21 @@ fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String>
                 return out;
             }
         }
+    }
+    match judge_written(config, &path, euid, "checked as") {
+        Ok(warnings) => out.extend(
+            warnings
+                .iter()
+                .map(|why| format!("access log directory: {why}")),
+        ),
+        // What is missing or out of reach is said above already.
+        Err(e)
+            if !out.is_empty()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) => {}
+        Err(e) => out.push(e.to_string()),
     }
     for (name, _) in names {
         let file = path.join(name);
@@ -1054,7 +1195,9 @@ impl OpenedLogs {
             ));
         }
         let euid = nix::unistd::geteuid().as_raw();
-        let (dir, warnings) = LogDir::open(&path, euid)?;
+        let (dir, mut warnings) = LogDir::open(&path, euid)?;
+        // Before any file is made.
+        warnings.extend(judge_written(config, &dir.path, euid, "anvil runs as")?);
         for (name, sites) in names {
             let (file, held) = dir.open_file(&name, euid)?;
             opened.files.push(OpenedFile {
@@ -1775,6 +1918,171 @@ mod tests {
         dir.open_file(OsStr::new(name), euid())
             .unwrap_err()
             .to_string()
+    }
+
+    /// A resolved scratch directory with no hidden name on the way, so that a config in
+    /// it loads: `conf` for the config, `logs` (0750) for the log files.
+    fn loadable() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::Builder::new()
+            .prefix("anvil-log")
+            .tempdir()
+            .unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(base.join("conf")).unwrap();
+        let logs = base.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        chmod(&logs, 0o750);
+        (tmp, base, logs)
+    }
+
+    /// Loads a config whose sites `s0`, `s1`, ... log to `files`, as a start does.
+    fn loaded(base: &Path, files: &[PathBuf]) -> anvil_config::schema::Config {
+        let mut src = String::new();
+        for (i, file) in files.iter().enumerate() {
+            src.push_str(&format!(
+                "[sites.s{i}]\naccess_log = {{ file = {file:?} }}\n"
+            ));
+        }
+        src.push_str("[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n");
+        let path = base.join("conf/anvil.toml");
+        std::fs::write(&path, src).unwrap();
+        anvil_config::load(&path).unwrap().config
+    }
+
+    fn names_in(dir: &Path) -> Vec<OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn open_error(config: &anvil_config::schema::Config) -> String {
+        OpenedLogs::open(config).map(drop).unwrap_err().to_string()
+    }
+
+    /// [security] Regression: the written path resolved once for the overlap rules and
+    /// again for the open, so that a link changed in between puts the files in a
+    /// directory no rule has judged (the config's own).
+    #[test]
+    fn a_link_changed_after_the_load_stops_the_start() {
+        let (_tmp, base, logs) = loadable();
+        let link = base.join("link");
+        symlink(&logs, &link).unwrap();
+        let config = loaded(&base, &[link.join("a.log")]);
+        let conf = base.join("conf");
+        chmod(&conf, 0o750);
+        std::fs::remove_file(&link).unwrap();
+        symlink(&conf, &link).unwrap();
+        let why = open_error(&config);
+        assert!(why.contains("leads to"), "{why}");
+        assert_eq!(names_in(&conf), ["anvil.toml"]);
+        assert_eq!(names_in(&logs), Vec::<OsString>::new());
+        // A real directory in the link's place is not the judged one either.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        let why = open_error(&config);
+        assert!(why.contains("leads to"), "{why}");
+        assert_eq!(names_in(&link), Vec::<OsString>::new());
+        // Put back: the same config opens, in the judged directory.
+        std::fs::remove_dir(&link).unwrap();
+        symlink(&logs, &link).unwrap();
+        let opened = OpenedLogs::open(&config).unwrap();
+        assert_eq!(opened.log_dir().unwrap().0, logs);
+        assert_eq!(names_in(&logs), ["a.log"]);
+    }
+
+    /// [security] Regression: a link on the written path held by a directory anyone can
+    /// write, so that anyone chooses where the next start logs. Every site's written path
+    /// is judged, not only the first one's, and `validate` says the same.
+    #[test]
+    fn a_link_in_a_shared_directory_is_refused() {
+        let (_tmp, base, logs) = loadable();
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777);
+        let link = shared.join("logs");
+        symlink(&logs, &link).unwrap();
+        let config = loaded(&base, &[logs.join("a.log"), link.join("b.log")]);
+        let refusal = format!(
+            "log directory path {}: {} on the way is writable by others without the sticky bit",
+            link.display(),
+            shared.display()
+        );
+        assert_eq!(open_error(&config), refusal);
+        assert_eq!(names_in(&logs), Vec::<OsString>::new());
+        assert_eq!(preflight_as(&config, euid()), [refusal]);
+        // Through a second link in a good place, the bad one is still on the way.
+        let good = base.join("good");
+        symlink(&link, &good).unwrap();
+        let chained = loaded(&base, &[good.join("a.log")]);
+        let why = open_error(&chained);
+        assert!(why.contains("on the way is writable by others"), "{why}");
+        // With the sticky bit, as `/tmp` has, only an owner can replace the link.
+        chmod(&shared, 0o1777);
+        OpenedLogs::open(&config).unwrap();
+        // Group writable: a warning (Ruling 17's reading), said by both.
+        chmod(&shared, 0o770);
+        let opened = OpenedLogs::open(&config).unwrap();
+        let said = ours(opened.warnings(), &base);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(&format!("{} is writable by its group", shared.display())),
+            "{said:?}"
+        );
+        assert!(
+            ours(&preflight_as(&config, euid()), &base)
+                .iter()
+                .any(|line| line.ends_with(said[0].as_str())),
+        );
+    }
+
+    /// Regression: the new rules refusing a normal setup, a link of ours (absolute or
+    /// relative, with `..`) in a directory only we write. The scratch directory of macOS
+    /// is itself reached through root's `/var` link.
+    #[test]
+    fn links_of_our_own_still_start() {
+        let tmp = tempfile::Builder::new()
+            .prefix("anvil-log")
+            .tempdir()
+            .unwrap();
+        let (_tmp, base, logs) = loadable();
+        std::fs::create_dir(base.join("etc")).unwrap();
+        symlink("../etc/../logs", base.join("etc/relative")).unwrap();
+        symlink(base.join("etc/relative"), base.join("absolute")).unwrap();
+        let config = loaded(&base, &[base.join("absolute/a.log")]);
+        assert_eq!(
+            OpenedLogs::open(&config).unwrap().log_dir().unwrap().0,
+            logs
+        );
+        // The system's temporary directory, written as the system names it.
+        let written = tmp.path().join("logs");
+        std::fs::create_dir(&written).unwrap();
+        chmod(&written, 0o750);
+        OpenedLogs::open(&loaded(&base, &[written.join("a.log")])).unwrap();
+    }
+
+    #[test]
+    fn the_walk_follows_at_most_the_limit_of_links() {
+        let (_tmp, base, logs) = loadable();
+        let mut at = logs.clone();
+        for i in 0..=MAX_LINKS {
+            let link = base.join(format!("l{i}"));
+            symlink(&at, &link).unwrap();
+            at = link;
+        }
+        let mut held = Vec::new();
+        let last = base.join(format!("l{}", MAX_LINKS - 1));
+        assert_eq!(
+            walk(&last, euid(), "anvil runs as", &mut held).unwrap(),
+            logs
+        );
+        let why = walk(&at, euid(), "anvil runs as", &mut held)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.ends_with("has more than 40 symbolic links on the way"),
+            "{why}"
+        );
     }
 
     #[test]

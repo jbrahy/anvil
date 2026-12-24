@@ -128,6 +128,8 @@ impl Walk {
             handlers,
             asn,
             listeners,
+            // Set by the load, never written in a file.
+            resolved_log_dir: _,
         } = c;
         self.global(global);
         for TrustedProxy { list, header } in trusted_proxies.values() {
