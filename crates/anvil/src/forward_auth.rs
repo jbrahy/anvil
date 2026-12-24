@@ -223,7 +223,8 @@ async fn ask(
 /// overhead per byte). The buffer starts at the stated length and never has room for more
 /// than `MAX_AUTH_BODY` bytes. A body that passes that limit is refused at the frame that
 /// passes it (`AuthAnswer`) and the rest is not read. Trailers are dropped. Past the
-/// deadline: `UpstreamTimeout`. A body that fails: `UpstreamAbort`.
+/// deadline: `UpstreamTimeout`, also when every frame came at once and carried no data.
+/// A body that fails: `UpstreamAbort`.
 async fn read_body<B>(
     body: B,
     stated: Option<u64>,
@@ -244,9 +245,16 @@ where
             Ok(Some(Ok(frame))) => frame,
         };
         // Not data: trailers, which are no part of the answer.
-        let Ok(data) = frame.into_data() else {
+        let data = frame.into_data().unwrap_or_default();
+        // A frame without data brings the end no nearer, and a body that is always ready
+        // with one never makes the wait above look at the clock, nor lets another task run.
+        if data.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Term::UpstreamTimeout);
+            }
+            tokio::task::yield_now().await;
             continue;
-        };
+        }
         let total = buf.len() + data.len();
         if total > MAX_AUTH_BODY {
             return Err(Term::AuthAnswer);
@@ -839,6 +847,40 @@ mod tests {
             _: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
             std::task::Poll::Pending
+        }
+    }
+
+    /// Regression caught: a body that is always ready with a frame that carries no data
+    /// is read forever: the deadline is only looked at while a frame is awaited, and such
+    /// a body never makes the read wait.
+    #[tokio::test]
+    async fn body_read_stops_at_the_deadline_on_endless_empty_frames() {
+        for frame in [Endless::EmptyData, Endless::Trailers] {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+            let got = read_body(frame, None, deadline).await;
+            assert_eq!(got, Err(Term::UpstreamTimeout), "{frame:?}");
+        }
+    }
+
+    /// A body that always has one more frame without data, and never ends.
+    #[derive(Debug, Clone, Copy)]
+    enum Endless {
+        EmptyData,
+        Trailers,
+    }
+
+    impl Body for Endless {
+        type Data = Bytes;
+        type Error = anvil_proxy::BoxError;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Ready(Some(Ok(match *self {
+                Endless::EmptyData => http_body::Frame::data(Bytes::new()),
+                Endless::Trailers => http_body::Frame::trailers(HeaderMap::new()),
+            })))
         }
     }
 
