@@ -91,8 +91,8 @@ pub(crate) enum Above {
     Refuse(&'static str),
 }
 
-/// A directory above the log directory, on its resolved path. A link on the way is not
-/// judged: [`LogDir::open`] refuses a path that is not resolved.
+/// A directory above the log directory, on its resolved path, or one a name is looked up
+/// in on the way the config writes it ([`judge_written`]).
 pub(crate) fn judge_above(owner: u32, mode: u32, euid: u32) -> Above {
     let sticky = mode & 0o1000 != 0;
     if owner != 0 && owner != euid {
@@ -412,11 +412,14 @@ const MAX_LINKS: usize = 40;
 /// what says who can point the written path somewhere else before the next start. Each
 /// link on it must be owned by root or by `euid`, and every directory a name is looked up
 /// in, the one that holds a link included, passes [`judge_above`]; the way must end at
-/// `dir`. Returns warnings for group-writable directories that are not above `dir` (those
+/// `dir`, by name or by identity (`id`): a file system that ignores case takes two
+/// spellings for one directory. Returns warnings for group-writable directories that are not above `dir` (those
 /// above it are [`judge_way`]'s to say).
 fn judge_written(
     config: &anvil_config::schema::Config,
     dir: &Path,
+    id: Option<(u64, u64)>,
+    said: Option<&Path>,
     euid: u32,
     who: &str,
 ) -> io::Result<Vec<String>> {
@@ -427,8 +430,8 @@ fn judge_written(
         .collect();
     let mut held = Vec::new();
     for written in parents {
-        let end = walk(written, euid, who, &mut held)?;
-        if end != dir {
+        let end = walk(written, said, euid, who, &mut held)?;
+        if end != dir && (id.is_none() || identity(&end) != id) {
             return Err(io::Error::other(format!(
                 "log directory path {} leads to {}, not to {}, the directory the config \
                  check judged: it was changed while anvil was starting; start again",
@@ -452,10 +455,18 @@ fn judge_written(
     Ok(warnings.into_iter().collect())
 }
 
+/// Device and inode of what is at `path`, when it can be looked at.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 /// Follows `written`, an absolute path, one name at a time and gives where it leads.
-/// `group_writable` collects the directories [`judge_above`] warns about.
+/// `group_writable` collects the directories [`judge_above`] warns about. The directories
+/// above `said` were reported by the caller and are not refused again.
 fn walk(
     written: &Path,
+    said: Option<&Path>,
     euid: u32,
     who: &str,
     group_writable: &mut Vec<PathBuf>,
@@ -489,6 +500,7 @@ fn walk(
         match judge_above(meta.uid(), meta.mode(), euid) {
             Above::Fine => {}
             Above::Warn(_) => group_writable.push(at.clone()),
+            Above::Refuse(_) if said.is_some_and(|d| d != at && d.starts_with(&at)) => {}
             Above::Refuse(why) => {
                 return Err(refuse(
                     io::ErrorKind::PermissionDenied,
@@ -565,6 +577,8 @@ fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String>
     // A directory of another user is one finding: its files would be judged against the
     // wrong user.
     let mut ours = true;
+    // The directory was refused, so what stands above it was said or cannot be judged.
+    let mut told = false;
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if !meta.is_dir() => {
             out.push(dir(NOT_A_DIRECTORY.to_string()));
@@ -576,6 +590,7 @@ fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String>
             let unreadable =
                 cfg!(not(target_os = "linux")) && euid != 0 && meta.mode() & 0o400 == 0;
             if let Some(why) = dir_refusal(&meta, euid, "checked as") {
+                told = true;
                 out.push(dir(why));
             } else if unreadable {
                 out.push(dir(NEEDS_OWNER_READ.to_string()));
@@ -586,7 +601,10 @@ fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String>
                             .iter()
                             .map(|why| format!("access log directory: {why}")),
                     ),
-                    Err(e) => out.push(e.to_string()),
+                    Err(e) => {
+                        told = true;
+                        out.push(e.to_string());
+                    }
                 }
             }
         }
@@ -597,19 +615,15 @@ fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String>
             }
         }
     }
-    match judge_written(config, &path, euid, "checked as") {
+    // Said whatever was said before: `run` refuses these whether or not it refuses more.
+    // Only a directory above the log directory is not said a second time.
+    let said = told.then_some(path.as_path());
+    match judge_written(config, &path, identity(&path), said, euid, "checked as") {
         Ok(warnings) => out.extend(
             warnings
                 .iter()
                 .map(|why| format!("access log directory: {why}")),
         ),
-        // What is missing or out of reach is said above already.
-        Err(e)
-            if !out.is_empty()
-                && matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) => {}
         Err(e) => out.push(e.to_string()),
     }
     for (name, _) in names {
@@ -1256,7 +1270,14 @@ impl OpenedLogs {
         let euid = nix::unistd::geteuid().as_raw();
         let (dir, mut warnings) = LogDir::open(&path, euid)?;
         // Before any file is made.
-        warnings.extend(judge_written(config, &dir.path, euid, "anvil runs as")?);
+        warnings.extend(judge_written(
+            config,
+            &dir.path,
+            Some(dir.id),
+            None,
+            euid,
+            "anvil runs as",
+        )?);
         for (name, sites) in names {
             let (file, held) = dir.open_file(&name, euid)?;
             let torn = dir.ends_inside_a_line(&name, &file, euid);
@@ -1547,8 +1568,8 @@ impl SiteLogs {
     /// running changes, and a plan that is dropped (or refused here) lets its new writers
     /// go. One caller at a time (the reload lock), and not for an async worker: it waits.
     ///
-    /// It looks at nothing on disk itself but what `log_files` does to the directory,
-    /// which the config load before it did too.
+    /// It looks at nothing on disk itself: the log directory is the one the config load
+    /// resolved, and only the writers open anything.
     pub(crate) fn plan(
         &self,
         config: &anvil_config::schema::Config,
@@ -2174,6 +2195,47 @@ mod tests {
         OpenedLogs::open(&loaded(&base, &[written.join("a.log")])).unwrap();
     }
 
+    /// [security] Regression: `validate` dropping the refusal of a link because something
+    /// else, here only a warning, was already said.
+    #[test]
+    fn preflight_says_a_refused_link_after_a_warning() {
+        let (_tmp, base, _logs) = loadable();
+        let above = base.join("group");
+        std::fs::create_dir(&above).unwrap();
+        chmod(&above, 0o770);
+        let logs = above.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        chmod(&logs, 0o750);
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777);
+        symlink(&logs, shared.join("logs")).unwrap();
+        let config = loaded(&base, &[shared.join("logs/a.log")]);
+        let said = preflight_as(&config, euid());
+        let said = ours(&said, &base);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("writable by its group"), "{said:?}");
+        assert!(
+            said[1].contains("on the way is writable by others"),
+            "{said:?}"
+        );
+    }
+
+    /// Regression: a log directory written in another letter case, which a file system
+    /// that ignores case accepts, taken for a directory changed while anvil started.
+    #[test]
+    fn a_path_written_in_another_case_still_starts() {
+        let (_tmp, base, logs) = loadable();
+        let written = base.join("LOGS");
+        // Only where the file system takes the two for one.
+        if !written.exists() {
+            return;
+        }
+        let config = loaded(&base, &[written.join("a.log")]);
+        OpenedLogs::open(&config).unwrap();
+        assert_eq!(names_in(&logs), ["a.log"]);
+    }
+
     #[test]
     fn the_walk_follows_at_most_the_limit_of_links() {
         let (_tmp, base, logs) = loadable();
@@ -2186,10 +2248,10 @@ mod tests {
         let mut held = Vec::new();
         let last = base.join(format!("l{}", MAX_LINKS - 1));
         assert_eq!(
-            walk(&last, euid(), "anvil runs as", &mut held).unwrap(),
+            walk(&last, None, euid(), "anvil runs as", &mut held).unwrap(),
             logs
         );
-        let why = walk(&at, euid(), "anvil runs as", &mut held)
+        let why = walk(&at, None, euid(), "anvil runs as", &mut held)
             .unwrap_err()
             .to_string();
         assert!(
