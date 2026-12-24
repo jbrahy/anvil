@@ -4107,3 +4107,218 @@ async fn a_reload_to_the_auth_role_turns_the_live_limit_off() {
     reload(&anvil, &ungated).await.unwrap();
     assert_eq!(limit(), 64);
 }
+
+/// An HTTP/2 client of its own connection, `send`ing a GET of `path`, with the good cookie
+/// or none. The server may close a connection that resets many streams, so the reset
+/// tests take a new connection every few streams.
+async fn h2_get(
+    send: &h2::client::SendRequest<Bytes>,
+    path: &str,
+    good: bool,
+) -> (h2::client::ResponseFuture, h2::SendStream<Bytes>) {
+    let mut req = Request::get(format!("https://a.test{path}"));
+    if good {
+        req = req.header("cookie", "s=good");
+    }
+    let mut send = send.clone().ready().await.expect("the connection");
+    send.send_request(req.body(()).unwrap(), false)
+        .expect("a stream")
+}
+
+/// The status of a response that must come.
+async fn h2_status(resp: h2::client::ResponseFuture) -> u16 {
+    let resp = tokio::time::timeout(WAIT, resp).await.expect("a response");
+    resp.expect("the stream").status().as_u16()
+}
+
+/// The path of each request the app got.
+fn app_paths(app: &Upstream) -> Vec<String> {
+    let seen = app.seen();
+    let path = |q: &Recorded| q.request_line().split(' ').nth(1).unwrap().to_owned();
+    seen.iter().map(path).collect()
+}
+
+/// [S] Regression caught: a stream reset while its gate waits, or as the verdict comes,
+/// leaves a request the auth service did not allow (or has not yet judged) on its way to
+/// the app; or sends an allowed one twice; or the reset leaves something behind that the
+/// next stream on the connection is judged by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2_resets_never_get_a_refused_request_to_the_app() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let app = upstream(|_| ok(APP_BODY)).await;
+    // `/held-*` waits for the test; anything else is judged at once.
+    let auth = upstream(move |q| {
+        let uri = q.header("x-forwarded-uri").unwrap_or_default();
+        let mut steps = match uri.starts_with("/held-") {
+            true => vec![Step::Until(held.clone())],
+            false => Vec::new(),
+        };
+        steps.extend(by_cookie(q));
+        steps
+    })
+    .await;
+    let fa = format!("{BY_COOKIE}, timeout = \"30s\"");
+    let (anvil, ca, _dir) = serve_tls(&cfg(app.addr, auth.addr, &fa, "")).await;
+
+    // Before the verdict: reset while the question waits, with a new stream that has no
+    // cookie right behind the reset.
+    let (send, _conn) = h2_connect(anvil.addr, &ca).await;
+    for good in [true, false] {
+        let name = if good { "ok" } else { "no" };
+        let asked = auth.seen().len();
+        let (resp, mut tx) = h2_get(&send, &format!("/held-{name}"), good).await;
+        until("the question is asked", || auth.seen().len() > asked).await;
+        tx.send_reset(h2::Reason::CANCEL);
+        drop(resp);
+        let (next, _tx) = h2_get(&send, &format!("/no-after-{name}"), false).await;
+        assert_eq!(h2_status(next).await, 401, "after a reset");
+    }
+    release.send(true).unwrap();
+
+    // Around the verdict: a reset at a different moment each time, from before the
+    // question is sent to after the app has answered.
+    let mut send = None;
+    for n in 0..200_u64 {
+        if n % 10 == 0 {
+            send = Some(h2_connect(anvil.addr, &ca).await);
+        }
+        let (send, _) = send.as_ref().unwrap();
+        let good = n % 2 == 0;
+        let name = if good { "ok" } else { "no" };
+        let (resp, mut tx) = h2_get(send, &format!("/{name}-{n}"), good).await;
+        // Spun, not slept: the timer is no finer than a millisecond.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_micros((n / 2) * 8) {
+            tokio::task::yield_now().await;
+        }
+        tx.send_reset(h2::Reason::CANCEL);
+        drop(resp);
+        if n % 4 == 3 {
+            let (next, _tx) = h2_get(send, &format!("/no-next-{n}"), false).await;
+            assert_eq!(h2_status(next).await, 401, "after reset {n}");
+        }
+    }
+
+    // Just after the verdict: the app has the request, then the stream is reset.
+    let (send, _conn) = h2_connect(anvil.addr, &ca).await;
+    let (resp, mut tx) = h2_get(&send, "/ok-after", true).await;
+    until("the app has it", || {
+        app_paths(&app).iter().any(|p| p == "/ok-after")
+    })
+    .await;
+    tx.send_reset(h2::Reason::CANCEL);
+    drop(resp);
+
+    // Every stream has ended once a later one is answered and the upstreams are quiet.
+    let (last, _tx) = h2_get(&send, "/ok-last", true).await;
+    assert_eq!(h2_status(last).await, 200);
+    app.settle().await;
+    let mut paths = app_paths(&app);
+    assert!(
+        paths.iter().all(|p| p.starts_with("/ok-")),
+        "a request that was not allowed reached the app: {paths:?}"
+    );
+    assert!(paths.iter().any(|p| p == "/ok-after") && paths.iter().any(|p| p == "/ok-last"));
+    let all = paths.len();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), all, "a request reached the app twice");
+}
+
+/// [S] Regression caught: a value of a request or of an auth answer shows in an admin
+/// command's answer or in `validate -v`, after gated traffic that put it in a stick table
+/// key, an upstream's state and the access log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_credential_in_admin_output() {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(secretive).await;
+    let dir = tempfile::tempdir().unwrap();
+    // The sandbox refuses a socket beside the config.
+    let own = dir.path().join("s");
+    std::fs::create_dir(&own).unwrap();
+    let socket = own.join("admin.sock");
+    let path = dir.path().join("anvil.toml");
+    let tracked = cfg(app.addr, auth.addr, SECRET_FA, "").replace(
+        "[[listeners.rules]]\nthen",
+        "[[listeners.rules]]\nthen = [{ track = \"by_token\" }]\n\n[[listeners.rules]]\nthen",
+    );
+    let config = format!(
+        "[global]\nadmin_socket = \"{}\"\n\n{tracked}\n[stick_tables.by_token]\n\
+         key = {{ header = \"Authorization\" }}\nsize = 100\nexpire = \"2m\"\n\
+         store = [\"http_req_rate(1m)\"]\n",
+        socket.display()
+    );
+    std::fs::write(&path, config).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+        .arg("run")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = Output::gather(child.stdout.take().unwrap());
+    let stderr = Output::gather(child.stderr.take().unwrap());
+    let mut anvil = Binary {
+        child,
+        stdout,
+        stderr,
+    };
+    let listening = || {
+        let text = anvil.stderr.text();
+        let line = text
+            .split_inclusive('\n')
+            .find(|l| l.contains("anvil: listener") && l.ends_with('\n'))?;
+        Some(line.rsplit(" on ").next()?.trim().to_owned())
+    };
+    until("anvil listens", || listening().is_some()).await;
+    let addr = listening().unwrap();
+    for (path, status) in [("/allow", 200), (DENY_PATH, 401), ("/garbage", 503)] {
+        let mut c = Reader::new(tokio::net::TcpStream::connect(&addr).await.unwrap());
+        c.stream
+            .write_all(request("GET", path, &SENT).as_bytes())
+            .await
+            .unwrap();
+        let r = read_response(&mut c, false).await.expect("a response");
+        assert_eq!(r.status, status, "{path}");
+    }
+    // The secrets did pass through anvil: both ways.
+    assert_eq!(values(&auth.seen()[0], "authorization"), [SENT[1].1]);
+    assert_eq!(values(&only(&app), "x-user"), ["s3cr3t-user"]);
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    };
+    let socket = socket.to_str().unwrap();
+    for cmd in [
+        "show-config",
+        "show-certs",
+        "show-maps",
+        "show-stick",
+        "show-server",
+        "show-capacity",
+        "show-upstreams",
+        "reload",
+    ] {
+        let (ok, text) = run(&["admin", cmd, "--socket", socket]);
+        assert!(ok, "{cmd}: {text}");
+        if cmd == "show-stick" {
+            // The token is a key in the table: an entry is there.
+            assert!(text.contains("\"entries\": 1"), "{text}");
+        }
+        assert_no_secret(cmd, &text);
+    }
+    let (ok, text) = run(&["validate", "-v", path.to_str().unwrap()]);
+    assert!(
+        ok && text.contains("forward_auth upstream \"auth\""),
+        "{text}"
+    );
+    assert_no_secret("validate -v", &text);
+    anvil.stop();
+    assert_no_secret("standard error", &anvil.stderr.text());
+    assert_no_secret("standard output", &anvil.stdout.text());
+}
