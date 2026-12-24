@@ -223,6 +223,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         entry.term = Term::ClientAbort;
         entry.upstream = None;
         entry.handler = None;
+        entry.auth_upstream = forward_auth::asks(&decision);
         shared.log.record(entry, start);
         return true;
     };

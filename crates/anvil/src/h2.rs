@@ -464,7 +464,9 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     // Nothing below may answer a gated request before this returns: no handler, no upstream,
     // no interim response, and (phase 5) no cache lookup.
     // A reset stream or a closed connection makes hyper drop this future, which abandons
-    // the question and closes its connection to the auth service.
+    // the question and closes its connection to the auth service; its line then names
+    // whom the stream was waiting for.
+    log.auth_upstream = forward_auth::asks(&decision).map(str::to_owned);
     let Gated { gate, note } = forward_auth::gate(&rt, &decision, &facts, &valid, "https").await;
     if let Some(note) = note {
         log.auth = Some(note.log);

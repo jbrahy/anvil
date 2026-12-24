@@ -135,6 +135,16 @@ pub(crate) async fn gate<'a>(
     }
 }
 
+/// The auth upstream a request is about to be asked of, for the log line of a client that
+/// leaves while it is asked: [`gate`]'s own note comes only with the answer. None for an
+/// ungated request and for a conflict, which asks nobody.
+pub(crate) fn asks(decision: &Decision) -> Option<&str> {
+    match &decision.auth {
+        Some(AuthPlan::Gate(fa)) => Some(&fa.upstream),
+        Some(AuthPlan::Conflict) | None => None,
+    }
+}
+
 /// anvil's own refusal: 503, an empty body, `Date` and the decision's `always` ops.
 fn unavailable(term: Term, decision: &Decision, facts: &RequestFacts<'_>) -> AuthGate {
     let status = StatusCode::SERVICE_UNAVAILABLE;

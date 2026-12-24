@@ -1202,6 +1202,10 @@ async fn client_leaving_cancels_the_subrequest() {
     assert_eq!(line["term"], "client_abort", "{line}");
     assert!(line["status"].is_null(), "{line}");
     assert!(line["upstream"].is_null(), "{line}");
+    // The line says whom the client was waiting for. There was no verdict to log.
+    assert_eq!(line["auth_upstream"], "auth", "{line}");
+    assert!(line.get("auth").is_none(), "{line}");
+    assert!(line.get("auth_ms").is_none(), "{line}");
     // The question's connection is closed, not kept: once the auth service looks at it
     // again, it is gone.
     release.send(true).unwrap();
@@ -1492,6 +1496,9 @@ async fn h2_reset_during_the_gate_names_no_upstream() {
     assert!(line["status"].is_null(), "{line}");
     assert!(line["upstream"].is_null(), "{line}");
     assert!(line["handler"].is_null(), "{line}");
+    assert_eq!(line["auth_upstream"], "auth", "{line}");
+    assert!(line.get("auth").is_none(), "{line}");
+    assert!(line.get("auth_ms").is_none(), "{line}");
     release.send(true).unwrap();
     until("the auth connection closes", || t.auth.live() == 0).await;
     assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
