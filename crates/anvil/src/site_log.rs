@@ -789,6 +789,12 @@ impl OpenedLogs {
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
+
+    /// The log directory held, when a site has a file: its path, and the device and inode
+    /// of what the handle holds (from `fstat` on it, not from the path).
+    pub(crate) fn log_dir(&self) -> Option<(&Path, (u64, u64))> {
+        self.dir.as_ref().map(|dir| (dir.path.as_path(), dir.id))
+    }
 }
 
 /// Where the reporter sends what one file lost since its last pass: the file, the lines

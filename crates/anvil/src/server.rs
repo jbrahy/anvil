@@ -796,6 +796,13 @@ impl Opened {
             Sockets::Ready(_) => None,
         }
     }
+
+    /// The log directory `open` holds, when a site has a log file: its path, and the
+    /// device and inode of the directory the handle holds. `confine` refuses a start
+    /// whose sandbox plan found something else at that path.
+    pub(crate) fn log_dir(&self) -> Option<(&Path, (u64, u64))> {
+        self.site_logs.log_dir()
+    }
 }
 
 /// The listening sockets `open` took, or where a binary upgrade will take them from.

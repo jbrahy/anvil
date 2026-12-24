@@ -783,7 +783,8 @@ fn startup_plan(
 }
 
 /// For `anvil run`, between `open` and building the async runtime, while the process has one
-/// thread: probes the kernel (once, before anything is given up), builds the envelope, drops
+/// thread: probes the kernel (once, before anything is given up), builds the envelope, refuses
+/// a start whose log directory is no longer the one `open` holds (`log_dir_matches`), drops
 /// every capability (in every mode, `off` included), confines the process with what the
 /// platform supports (`[global.sandbox] mode`) and logs what was applied (info) and skipped
 /// (warn), then records in `opened` what reloads may still use. Any error stops the start.
@@ -794,6 +795,11 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
     let Plan {
         envelope, warnings, ..
     } = startup_plan(loaded, support, opened.upgrade_socket(), false)?;
+    // Before anything is given up or applied: the directory the plan just named must be
+    // the one `open` holds and opened the log files in.
+    if let Some((dir, id)) = opened.log_dir() {
+        log_dir_matches(&envelope, dir, id)?;
+    }
     for w in &warnings {
         tracing::warn!("{w}");
     }
@@ -815,6 +821,25 @@ pub fn confine(loaded: &LoadedConfig, opened: &mut Opened) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ok when the log directory `open` holds (`dir`, with the device and inode `id` of its
+/// handle) is what the sandbox plan found at that path: `envelope.identities` has `dir`
+/// with that identity. `open` opened the directory and the log files before the plan named
+/// the path again; had the directory been replaced in between, the Landlock rule would be
+/// for the new one while every file anvil writes is in the old one, and a later reopen
+/// would make files where nobody granted it. Anything else refuses the start: another
+/// identity, a path the envelope does not hold, or one it holds with no identity recorded.
+/// It looks at nothing on disk and changes no grant.
+fn log_dir_matches(envelope: &SandboxEnvelope, dir: &Path, id: FileId) -> io::Result<()> {
+    if envelope.identities.get(dir) == Some(&id) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "sandbox: [sites] access_log directory {} was replaced while anvil started; start \
+         again",
+        dir.display()
+    )))
 }
 
 /// The reserved name (RFC 6761: never exists) looked up once before confinement. Written
@@ -2944,6 +2969,63 @@ mod tests {
             std::fs::rename(dir.join("logs.old"), &logs).unwrap();
             assert!(guard.check_config(&loaded.config, path).is_empty());
         }
+    }
+
+    /// [security] Regression: a log directory replaced between `open` (which holds it and
+    /// opened the files in it) and the sandbox plan (which names the path again) starting
+    /// anyway: Landlock's rule would be for the new directory and the files written would
+    /// be in the old one. Also a path the envelope does not hold, and one it holds with no
+    /// identity recorded.
+    #[test]
+    fn log_dir_matches_refuses_another_directory() {
+        let (_tmp, dir) = canonical_tempdir();
+        let (loaded, logs) = logs_loaded(&dir);
+        let refused = |envelope: &SandboxEnvelope, path: &Path, id: FileId| {
+            let why = log_dir_matches(envelope, path, id).unwrap_err().to_string();
+            assert_eq!(
+                why,
+                format!(
+                    "sandbox: [sites] access_log directory {} was replaced while anvil \
+                     started; start again",
+                    path.display()
+                )
+            );
+        };
+        // As a start does it: opened first, planned afterwards.
+        let opened = crate::site_log::OpenedLogs::open(&loaded.config).unwrap();
+        let (held_path, held) = opened.log_dir().unwrap();
+        assert_eq!(held_path, logs);
+        assert_eq!(Some(held), file_id(&logs));
+        let plan = |support| startup_plan(&loaded, support, None, false).unwrap();
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            log_dir_matches(&plan(support).envelope, held_path, held).unwrap();
+        }
+        // A path the envelope does not hold, whatever identity is claimed for it.
+        let in_place = plan(NO_SANDBOX).envelope;
+        refused(&in_place, &dir.join("elsewhere"), held);
+        refused(&in_place, &dir.join("conf"), held);
+        // The right path with another identity.
+        refused(&in_place, &logs, (held.0, held.1.wrapping_add(1)));
+        refused(&in_place, &logs, (held.0.wrapping_add(1), held.1));
+        // Replaced after `open`: the plan records the new directory, the handle is the old.
+        std::fs::rename(&logs, dir.join("logs.old")).unwrap();
+        std::fs::create_dir(&logs).unwrap();
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            refused(&plan(support).envelope, &logs, held);
+        }
+        // Granted with no identity recorded (`with_identities` leaves out a path that is
+        // gone): nothing vouches for it.
+        let unrecorded = SandboxEnvelope::new(Vec::new(), Vec::new(), Vec::new())
+            .with_log_dirs(vec![logs.clone()]);
+        refused(&unrecorded, &logs, held);
+        // Put back: the same start passes again.
+        std::fs::remove_dir(&logs).unwrap();
+        std::fs::rename(dir.join("logs.old"), &logs).unwrap();
+        log_dir_matches(&plan(NO_SANDBOX).envelope, &logs, held).unwrap();
+        // No site with a log file: nothing to compare.
+        let (_tmp, plain) = canonical_tempdir();
+        let none = crate::site_log::OpenedLogs::open(&loaded_from(&plain, LISTENERS).config);
+        assert!(none.unwrap().log_dir().is_none());
     }
 
     /// Regression: a start that applies Landlock silent about the system files it grants
