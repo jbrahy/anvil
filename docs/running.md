@@ -3838,10 +3838,15 @@ On HTTP/1 a client that closes its sending side while the auth service is asked 
 A request keeps the config it started with, that config's stick tables included. The next
 request, or HTTP/2 stream, uses the new one. A connection left on a listener the reload removed
 or renamed is served its last requests by the old config, gate and rate limits as they were. A
-table both configs have keeps its counters. A reload that names an undeclared auth upstream is refused and the old config keeps
-serving. If a reload changes what an upstream name is used for (application to auth, or back),
-up to twice its connection cap can be open until the old role's connections close: idle ones
-within 90s, busy ones when their requests end.
+table whose `key`, `store`, `size` and `ipv6_prefix` are unchanged keeps its counters; a
+change to any of them starts the table empty, so a client over its limit is under it again. A
+table the reload removed or emptied stays in memory until the last response that began before the
+reload has ended: with long downloads or event streams open, avoid many such reloads in a row.
+
+A reload that names an undeclared auth upstream is refused and the old config keeps serving. If a
+reload changes what an upstream name is used for (application to auth, or back), up to twice its
+connection cap can be open until the old role's connections close: idle ones within 90s,
+busy ones when their requests end.
 
 A tunnel (WebSocket or other upgrade) is judged once, at its handshake. Neither a reload that
 adds a gate nor a revoked login closes one that is already open.
