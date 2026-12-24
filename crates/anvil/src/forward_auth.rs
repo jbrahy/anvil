@@ -154,12 +154,6 @@ fn unavailable(term: Term, decision: &Decision, facts: &RequestFacts<'_>) -> Aut
     }))
 }
 
-/// The log term of a question the auth upstream did not take or did not answer. Every
-/// such failure is a 503 here, whatever status a proxied request would get for it.
-fn refused(e: ProxyError) -> Term {
-    proxy_term(e)
-}
-
 /// Asks the auth service and reads its whole answer. `Err` is the log term of a 503: the
 /// question could not be built or sent, the answer did not come inside `fa.timeout`, or it
 /// is not one anvil reads. One deadline covers the client's slot, the connection, the
@@ -180,7 +174,7 @@ async fn ask(
     let forwarded = forwarded_client_headers(facts.headers, valid, decision.client_ip, scheme);
     let request = subrequest(fa, &forwarded, facts, valid).ok_or(Term::Internal)?;
     // The client's slot of the auth upstream's share, held until the answer is read.
-    let _slot = client_slot(rt, &fa.upstream, decision, facts).map_err(refused)?;
+    let _slot = client_slot(rt, &fa.upstream, decision, facts).map_err(proxy_term)?;
     // Then the auth upstream's live limit. The ticket is finished at the response head;
     // dropped (a cancelled question), it gives no sample and no signal.
     let ticket = match rt.upstreams.admit(&fa.upstream) {
@@ -189,7 +183,7 @@ async fn ask(
             if e == ProxyError::Overload {
                 log_overload_refusals(&rt.upstreams);
             }
-            return Err(refused(e));
+            return Err(proxy_term(e));
         }
     };
     let admitted = Instant::now();
@@ -207,7 +201,7 @@ async fn ask(
         }
         Ok(Err(e)) => {
             classify(Err(e), true).finish(ticket, admitted);
-            return Err(refused(e));
+            return Err(proxy_term(e));
         }
         Ok(Ok(response)) => response,
     };
@@ -796,14 +790,13 @@ mod tests {
                 ProxyError::Overload => Term::UpstreamOverload,
             };
             listed += 1;
-            assert_eq!(refused(e), term, "{e:?}");
-            assert_eq!(refused(e), proxy_term(e), "{e:?}");
+            assert_eq!(proxy_term(e), term, "{e:?}");
             // The gate's answer for it: 503, whatever a proxied request would get.
             let decision = decision(Some(plan()));
             let valid = valid("a.test", "/", None);
             let raw = HeaderMap::new();
             let facts = facts(&Method::GET, &valid, &raw);
-            let AuthGate::Answer(answer) = unavailable(refused(e), &decision, &facts) else {
+            let AuthGate::Answer(answer) = unavailable(proxy_term(e), &decision, &facts) else {
                 panic!("{e:?} passed the gate");
             };
             assert_closed(&answer);
