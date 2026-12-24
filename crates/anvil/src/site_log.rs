@@ -1723,6 +1723,21 @@ impl SiteLogs {
         active.chain(retired).collect()
     }
 
+    /// The path, counters and what was last reported of every file in use or draining.
+    /// The list's lock is let go before this returns.
+    fn reports(&self) -> Vec<(PathBuf, LogWatch, Arc<Mutex<(u64, u64)>>)> {
+        let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        let active = files
+            .active
+            .iter()
+            .map(|f| (f.path.clone(), f.log.watch(), f.reported.clone()));
+        let retired = files
+            .retired
+            .iter()
+            .map(|f| (f.path.clone(), f.log.clone(), f.reported.clone()));
+        active.chain(retired).collect()
+    }
+
     /// The path of every file in use or draining, each once.
     fn paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self.all().into_iter().map(|(path, _)| path).collect();
@@ -1798,17 +1813,23 @@ impl SiteLogs {
     /// Stops every writer, those draining since a reload included, and waits at most
     /// until `until`. Returns the files not fully written: those whose writer had not
     /// ended by then (it is left behind, stuck in a write or an open), whose writer died
-    /// or left a line in its queue, or that lost a line after the stop was asked for. No
+    /// or left a line in its queue, or that lost a line after the stop was asked for or
+    /// since the reporter's last pass. No
     /// thread is joined and the reporter is not waited for.
     pub(crate) fn shutdown(&self, until: Instant) -> Vec<PathBuf> {
-        let files = self.all();
-        let before: Vec<(u64, u64)> = files.iter().map(|(_, log)| log.counters()).collect();
-        for (_, log) in &files {
+        let files = self.reports();
+        let before: Vec<(u64, u64)> = files.iter().map(|(_, log, _)| log.counters()).collect();
+        for (_, log, _) in &files {
             log.stop();
         }
         let mut unwritten = Vec::new();
-        for ((path, log), before) in files.iter().zip(before) {
-            if !log.written_by(until) || log.counters() != before {
+        for ((path, log, reported), before) in files.iter().zip(before) {
+            let written = log.written_by(until);
+            let now = log.counters();
+            // The reporter is asked to stop below and not waited for, so what it has not
+            // said yet is said here.
+            let unsaid = *reported.lock().unwrap_or_else(|p| p.into_inner()) != now;
+            if !written || now != before || unsaid {
                 unwritten.push(path.clone());
             }
         }
@@ -4542,6 +4563,27 @@ mod tests {
         reopen();
         put(&sites, "a", "four\n");
         assert_eq!(text(&path), "four\n");
+    }
+
+    /// Regression: lines lost since the reporter's last pass never said, because the exit
+    /// asks the reporter to stop and does not wait for it.
+    #[test]
+    fn shutdown_names_a_file_with_losses_not_yet_reported() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &pairs(&[("a", "a.log"), ("b", "b.log")]));
+        // Over the byte limit of a queue: dropped and counted.
+        let lose = |site: &str| {
+            let sink = sites.sink_for(site).unwrap();
+            sink.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        };
+        lose("a");
+        lose("b");
+        let (sink, said) = losses();
+        report_pass(&sites.files, &sink);
+        assert_eq!(said.try_iter().count(), 2);
+        // Since that pass, `b` alone lost one more.
+        lose("b");
+        assert_eq!(sites.shutdown(after(SOON)), [logs.join("b.log")]);
     }
 
     fn writers_become(sites: &SiteLogs, n: usize) {
