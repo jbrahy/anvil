@@ -2141,9 +2141,10 @@ async fn h2_small_handlers_run_together() {
 /// The link's speed puts one turn (a 16 KiB frame for each of 90 streams and the one ahead
 /// of them, about 10 s) between 2 and 4 x `body_timeout`: the most a stream may wait is 4 x,
 /// and a cap of 2 x fails here. The relay keeps a schedule, so late timers do not slow it.
-/// anvil sees this link move in steps of 256 KiB, one in under 2 s, which leaves
-/// `body_timeout` room for the pauses of a second or more that a busy host has put on every
-/// socket of this test at once.
+/// anvil was measured to see this link move in steps of about 256 KiB (why is not known),
+/// one in under 2 s, which leaves `body_timeout` room for a pause of about 2 s of every
+/// socket of this test at once; a busy host has made pauses of over 1 s. A longer one still
+/// cuts the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h2_slow_link_with_many_streams_is_not_cut() {
     const BODY_TIMEOUT: Duration = Duration::from_secs(4);
