@@ -399,25 +399,29 @@ fn shared(logs: &Path) -> String {
 async fn two_sites_share_one_file() {
     let (_tmp, logs) = log_dir();
     let anvil = start(&shared(&logs)).await;
-    // The connections first, one after the other: 200 connects at one moment overflow
-    // the listener's accept queue on a host whose limit is 128, and that is not what is
-    // tested. Then every request at the same moment.
-    let mut conns = Vec::new();
-    for _ in 0..200 {
-        conns.push(anvil.connect().await);
-    }
-    let go = std::sync::Arc::new(tokio::sync::Barrier::new(conns.len()));
-    let mut tasks = Vec::new();
-    for (n, mut c) in conns.into_iter().enumerate() {
-        let go = go.clone();
-        tasks.push(tokio::spawn(async move {
-            let host = if n % 2 == 0 { "a.test" } else { "b.test" };
-            go.wait().await;
-            exchange(&mut c, &request(host, &format!("/r/{n}"))).await
-        }));
-    }
-    for task in tasks {
-        assert_eq!(task.await.unwrap(), 200);
+    // Two rounds of 100 connections: made first, then every request of the round at the
+    // same moment. Never more than 100 at once, because connections wait to be accepted
+    // while the machine is busy, and a host whose accept queue holds 128 resets the ones
+    // beyond it (seen on macOS with 200), which is not what is tested.
+    for round in 0..2 {
+        let mut conns = Vec::new();
+        for _ in 0..100 {
+            conns.push(anvil.connect().await);
+        }
+        let go = std::sync::Arc::new(tokio::sync::Barrier::new(conns.len()));
+        let mut tasks = Vec::new();
+        for (n, mut c) in conns.into_iter().enumerate() {
+            let go = go.clone();
+            tasks.push(tokio::spawn(async move {
+                let n = round * 100 + n;
+                let host = if n % 2 == 0 { "a.test" } else { "b.test" };
+                go.wait().await;
+                exchange(&mut c, &request(host, &format!("/r/{n}"))).await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 200);
+        }
     }
     settle(&anvil).await;
     // `parsed` fails on a line that is not one whole JSON object.
