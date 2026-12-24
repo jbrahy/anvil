@@ -3,7 +3,7 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
-use crate::drain::{Drain, note};
+use crate::drain::{Drain, note, warn_aside};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use crate::site_log::{LogPlan, OpenedLogs, REOPEN_WAIT, SiteLogs};
@@ -1223,10 +1223,10 @@ impl ReloadHandle {
         .map_err(|e| MapError::Failed(vec![format!("reload-map failed: {e}")]))??;
         // A list file can widen a `[trusted_proxies]` list: the same warnings as `reload`.
         let mut diagnostics = Vec::new();
-        for w in policy.trusted_proxy_warnings() {
-            tracing::warn!("{w}");
-            diagnostics.push(format!("warning: {w}"));
-        }
+        let warnings = policy.trusted_proxy_warnings();
+        diagnostics.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        // Aside: this is an async worker holding the reload lock.
+        warn_aside(warnings);
         // Nothing fallible from here. The config is the running one, so the stick tables
         // (kept by identity) and the upstreams stay as they are.
         let old = self.inner.runtime.load_full();
@@ -1583,9 +1583,8 @@ impl Inner {
         }
         // Logged whether or not the reload applies: a skipped conf.d is often why it fails.
         let skipped_confd = anvil_config::confd::skipped_confd_warning(&self.path);
-        if let Some(w) = &skipped_confd {
-            tracing::warn!("{w}");
-        }
+        // Aside, as every warning here: the reload lock is held.
+        warn_aside(skipped_confd.iter().cloned().collect());
         let loaded = anvil_config::load(&self.path).map_err(text)?;
         let mut errors = Vec::new();
         let mut diagnostics: Vec<String> = skipped_confd
@@ -1694,10 +1693,9 @@ impl Inner {
                 return Err(errors);
             }
         };
-        for w in policy.trusted_proxy_warnings() {
-            tracing::warn!("{w}");
-            diagnostics.push(format!("warning: {w}"));
-        }
+        let warnings = policy.trusted_proxy_warnings();
+        diagnostics.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        warn_aside(warnings);
         if !errors.is_empty() {
             return Err(errors);
         }

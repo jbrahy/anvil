@@ -1669,9 +1669,20 @@ fn spawn_unread_with(rig: &Rig, stdout: Stdio) -> Unread {
     unread.stderr = started
         .recv_timeout(WAIT)
         .expect("anvil did not announce its listener and admin socket");
-    let (code, said) = reload(&rig.socket);
-    assert_eq!(code, 0, "{said}");
+    reload_and_read_its_warning(&mut unread, &rig.socket);
     unread
+}
+
+/// A reload that warns, and its warning read from `p`'s stderr: it is written by a thread
+/// of its own, after the answer may already be there.
+fn reload_and_read_its_warning(p: &mut Unread, socket: &Path) {
+    let (code, said) = reload(socket);
+    assert_eq!(code, 0, "{said}");
+    let mut line = String::new();
+    while !line.contains("every address in it may set its own client address") {
+        line.clear();
+        assert_ne!(p.stderr.read_line(&mut line).unwrap(), 0, "no warning");
+    }
 }
 
 /// Asks for a reload over the admin socket and returns the connection, without waiting
@@ -1718,8 +1729,9 @@ fn terminate_unread(p: &mut Unread) -> (Option<i32>, Duration) {
     }
 }
 
-/// Stderr is a full pipe nobody reads and a runtime thread is stuck writing a warning to
-/// it, holding std's lock on stderr: the exit still ends at its limit.
+/// Stderr is a full pipe nobody reads, a thread is stuck writing a warning to it (holding
+/// std's lock on stderr) and a reload is stuck reading, so that the exit cuts work off and
+/// has a line to say about it: the exit still ends at its limit.
 /// Regression: the cut-off line written by the exiting thread itself, which then waits for
 /// that lock for ever.
 #[test]
@@ -1727,22 +1739,40 @@ fn a_full_stderr_does_not_hold_the_exit() {
     let rig = Rig::new();
     let mut p = spawn_unread(&rig);
     fill(&p.writer);
-    let mut admin = ask_reload(&rig.socket);
-    admin
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    let answered = admin.read(&mut [0; 1]);
-    assert!(
-        answered.is_err(),
-        "the reload was answered ({answered:?}): nothing is stuck in its warning"
-    );
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}");
+    let _held = stick_a_reload(&rig);
     let (code, took) = terminate_unread(&mut p);
     assert_eq!(code, Some(0));
     assert!(
         took >= EXIT_LIMIT,
-        "exited after {took:?}: the stuck thread was not waited for"
+        "exited after {took:?}: the stuck reload was not waited for"
     );
     assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
+
+/// Replaces the list file with a FIFO and asks for a reload, which then waits for ever to
+/// read it for as long as the two ends returned are held.
+fn stick_a_reload(rig: &Rig) -> (std::fs::File, UnixStream) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let list = rig.config.with_file_name("proxies.txt");
+    std::fs::remove_file(&list).unwrap();
+    nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+    let admin = ask_reload(&rig.socket);
+    // Opening the FIFO to write succeeds once the reload has it open to read. Held open
+    // and never written, it keeps the reload's read waiting for ever.
+    let end = Instant::now() + WAIT;
+    loop {
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&list);
+        match open {
+            Ok(held) => return (held, admin),
+            Err(e) => assert!(Instant::now() < end, "the reload never read the list: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The reader of stderr is gone and a reload is stuck (its list file was replaced by a
@@ -1752,31 +1782,13 @@ fn a_full_stderr_does_not_hold_the_exit() {
 /// an orderly exit answers 101.
 #[test]
 fn a_closed_stderr_does_not_change_the_exit_code() {
-    use std::os::unix::fs::OpenOptionsExt;
     let rig = Rig::new();
     let mut p = spawn_unread(&rig);
     // Both ends for the test are replaced: no reader of the pipe is left.
     let (reader, writer) = std::io::pipe().unwrap();
     p.stderr = BufReader::new(reader);
     p.writer = writer;
-    let list = rig.config.with_file_name("proxies.txt");
-    std::fs::remove_file(&list).unwrap();
-    nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
-    let _admin = ask_reload(&rig.socket);
-    // Opening the FIFO to write succeeds once the reload has it open to read. Held open
-    // and never written, it keeps the reload's read waiting for ever.
-    let end = Instant::now() + WAIT;
-    let _held = loop {
-        let open = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
-            .open(&list);
-        match open {
-            Ok(held) => break held,
-            Err(e) => assert!(Instant::now() < end, "the reload never read the list: {e}"),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let _held = stick_a_reload(&rig);
     let (code, took) = terminate_unread(&mut p);
     assert_eq!(code, Some(0));
     assert!(
@@ -1791,10 +1803,9 @@ fn a_closed_stderr_does_not_change_the_exit_code() {
 /// has a line to say about it. The pipe's ends are returned to be kept open.
 fn spawn_with_stuck_stdout(rig: &Rig) -> (Unread, std::io::PipeReader, std::io::PipeWriter) {
     let (reader, writer) = std::io::pipe().unwrap();
-    let p = spawn_unread_with(rig, Stdio::from(writer.try_clone().unwrap()));
+    let mut p = spawn_unread_with(rig, Stdio::from(writer.try_clone().unwrap()));
     fill(&writer);
-    let (code, said) = reload(&rig.socket);
-    assert_eq!(code, 0, "{said}");
+    reload_and_read_its_warning(&mut p, &rig.socket);
     (p, reader, writer)
 }
 
@@ -2075,4 +2086,40 @@ fn a_restart_does_not_glue_a_line_to_a_fragment() {
     assert_eq!(lines[0], "{\"ts\":\"cut");
     let line: Value = serde_json::from_str(lines[1]).expect("the accepted line parses");
     assert_eq!(line["path"], "/first");
+}
+
+/// Sends one admin request and returns the answer, which must come within `WAIT`.
+fn answered(socket: &Path, request: &str) -> Value {
+    let mut admin = ports::locked(|| UnixStream::connect(socket)).unwrap();
+    admin.set_read_timeout(Some(WAIT)).unwrap();
+    writeln!(admin, "{request}").unwrap();
+    let mut text = String::new();
+    admin
+        .read_to_string(&mut text)
+        .unwrap_or_else(|e| panic!("{request} was not answered: {e}"));
+    serde_json::from_str(&text).expect("an admin answer is JSON")
+}
+
+/// Stderr is a full pipe nobody reads and every reload has a warning to write: the reload
+/// answers all the same, `reload-map` too, and `reopen-logs` after them answers ok.
+/// Regression: the warning written while the reload lock is held, so that the reload
+/// never answers and no log file can be reopened for as long as stderr stays full.
+#[test]
+fn a_full_stderr_does_not_hold_a_reload_that_warns() {
+    let rig = Rig::new();
+    let p = spawn_unread(&rig);
+    fill(&p.writer);
+    // More than there may be warnings waiting for stderr.
+    for _ in 0..6 {
+        for request in [
+            "{\"cmd\":\"reload\"}",
+            "{\"cmd\":\"reload-map\",\"list\":\"proxies\"}",
+        ] {
+            let answer = answered(&rig.socket, request);
+            assert_eq!(answer["ok"], true, "{request}: {answer}");
+            assert!(answer.to_string().contains("warning: "), "{answer}");
+        }
+    }
+    let answer = answered(&rig.socket, "{\"cmd\":\"reopen-logs\"}");
+    assert_eq!(answer["ok"], true, "{answer}");
 }

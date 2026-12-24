@@ -37,13 +37,19 @@ fn aside(running: &'static AtomicUsize, lines: Vec<String>, write: impl Fn(&str)
         running.fetch_sub(1, Ordering::SeqCst);
         return;
     }
-    let spawned = std::thread::Builder::new().spawn(move || {
-        lines.iter().for_each(|line| write(line));
-        running.fetch_sub(1, Ordering::SeqCst);
-    });
-    if spawned.is_err() {
-        running.fetch_sub(1, Ordering::SeqCst);
+    // Given back when the thread ends, by a panic too (a closed stderr), and when the
+    // closure is dropped because no thread could be started.
+    struct Slot(&'static AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
+    let slot = Slot(running);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        lines.iter().for_each(|line| write(line));
+    });
 }
 
 pub(crate) struct Drain {
