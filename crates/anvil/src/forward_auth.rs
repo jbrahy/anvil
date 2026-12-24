@@ -738,6 +738,49 @@ mod tests {
         assert_eq!(note, Some((AuthLog::Conflict, None)));
     }
 
+    /// [S] Regression caught: a way the auth upstream can fail to take or answer the
+    /// question is not refused, or is logged under another failure's term. The match has
+    /// no wildcard: a new `ProxyError` does not compile until it is listed here. This is
+    /// also the only test of `Overload`, which is not practical to force end to end.
+    #[test]
+    fn every_proxy_error_is_a_503() {
+        let all = [
+            ProxyError::Connect,
+            ProxyError::Timeout,
+            ProxyError::Protocol,
+            ProxyError::NoServer,
+            ProxyError::Limit,
+            ProxyError::ClientLimit,
+            ProxyError::Overload,
+        ];
+        let mut listed = 0;
+        for e in all {
+            let term = match e {
+                ProxyError::Connect => Term::UpstreamConnect,
+                ProxyError::Timeout => Term::UpstreamTimeout,
+                ProxyError::Protocol => Term::UpstreamAbort,
+                ProxyError::NoServer => Term::NoServer,
+                ProxyError::Limit => Term::UpstreamLimit,
+                ProxyError::ClientLimit => Term::UpstreamClientLimit,
+                ProxyError::Overload => Term::UpstreamOverload,
+            };
+            listed += 1;
+            assert_eq!(refused(e), term, "{e:?}");
+            assert_eq!(refused(e), proxy_term(e), "{e:?}");
+            // The gate's answer for it: 503, whatever a proxied request would get.
+            let decision = decision(Some(plan()));
+            let valid = valid("a.test", "/", None);
+            let raw = HeaderMap::new();
+            let facts = facts(&Method::GET, &valid, &raw);
+            let AuthGate::Answer(answer) = unavailable(refused(e), &decision, &facts) else {
+                panic!("{e:?} passed the gate");
+            };
+            assert_closed(&answer);
+            assert_eq!(answer.term, term, "{e:?}");
+        }
+        assert_eq!(listed, 7);
+    }
+
     /// Regression caught: an answer with a `Transfer-Encoding` other than one `chunked` is
     /// read as a verdict.
     #[test]
