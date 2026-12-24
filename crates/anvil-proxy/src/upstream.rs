@@ -128,7 +128,10 @@ struct Pool {
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
-    /// Per server: its own client when its address is resolved through the cache.
+    /// The client of `send_once`: it keeps no connection, so each request it sends is
+    /// alone on a connection opened for it.
+    once: PoolClient,
+    /// Per server: its own clients when its address is resolved through the cache.
     moving: Vec<Option<MovingClient>>,
 }
 
@@ -194,19 +197,36 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
         .build(connector)
 }
 
+/// A client that keeps no idle connection: with no room for one, the pool is off. Every
+/// request dials, nothing it opens is ever checked out again, and the connection closes
+/// when its one response is done. There is no retry: the only request hyper-util resends
+/// is one that found its pooled connection closed, and nothing here is pooled.
+fn once_client(connector: UpstreamConnector) -> PoolClient {
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .retry_canceled_requests(false)
+        .http1_max_buf_size(MAX_ANSWER_HEAD_BUFFER)
+        .build(connector)
+}
+
 /// The client of one server whose address can change. Pool keys do not name the address,
 /// so a change replaces the client: dropping the old one closes its idle connections,
 /// and the busy ones close once their response is done.
 struct MovingClient {
     host: Arc<DnsHost>,
     connector: UpstreamConnector,
-    /// The address generation the client was made for.
-    current: Mutex<(u64, PoolClient)>,
+    /// The address generation the clients were made for, the pooled client and the
+    /// `send_once` client.
+    current: Mutex<(u64, PoolClient, PoolClient)>,
 }
 
 impl MovingClient {
     fn new(host: Arc<DnsHost>, connector: UpstreamConnector) -> MovingClient {
-        let current = Mutex::new((host.generation(), pool_client(connector.clone())));
+        let current = Mutex::new((
+            host.generation(),
+            pool_client(connector.clone()),
+            once_client(connector.clone()),
+        ));
         MovingClient {
             host,
             connector,
@@ -214,15 +234,24 @@ impl MovingClient {
         }
     }
 
-    /// A client holding no connection to an address the host had before now.
-    fn get(&self) -> PoolClient {
+    /// A client holding no connection to an address the host had before now: the
+    /// `send_once` client when `once`, else the pooled one.
+    fn get(&self, once: bool) -> PoolClient {
         let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
         // Read under the lock, so the generation never goes back.
         let generation = self.host.generation();
         if current.0 != generation {
-            *current = (generation, pool_client(self.connector.clone()));
+            *current = (
+                generation,
+                pool_client(self.connector.clone()),
+                once_client(self.connector.clone()),
+            );
         }
-        current.1.clone()
+        if once {
+            current.2.clone()
+        } else {
+            current.1.clone()
+        }
     }
 }
 
@@ -410,6 +439,7 @@ impl Upstreams {
                         Some(MovingClient::new(host.clone(), conn.clone()))
                     })
                     .collect();
+                let once = once_client(conn.clone());
                 let client = pool_client(conn);
                 let pool = Pool {
                     timeout: u.timeout.map_or(DEFAULT_TIMEOUT, |d| d.0),
@@ -431,6 +461,7 @@ impl Upstreams {
                     tier,
                     next: AtomicUsize::new(0),
                     client,
+                    once,
                     moving,
                 };
                 (name.clone(), pool)
@@ -589,7 +620,34 @@ impl Upstreams {
         &self,
         name: &str,
         host: &Host,
+        req: Request<ProxyBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        self.send_on(name, host, req, false).await
+    }
+
+    /// Like `send`, on a connection opened for this request and used for nothing else:
+    /// never one that carried a request before, and never used again after. An answer
+    /// read on it can only be the answer to `req`, whatever else the server writes, and
+    /// whenever. Everything else is `send`'s: the server choice, health, the connection
+    /// cap, the timeouts, the TLS settings and the answer head limits.
+    ///
+    /// For a question whose answer decides something (the `forward_auth` verdict). It
+    /// costs a connection, and for a TLS upstream a handshake, per request.
+    pub async fn send_once(
+        &self,
+        name: &str,
+        host: &Host,
+        req: Request<ProxyBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        self.send_on(name, host, req, true).await
+    }
+
+    async fn send_on(
+        &self,
+        name: &str,
+        host: &Host,
         mut req: Request<ProxyBody>,
+        once: bool,
     ) -> Result<Response<Incoming>, ProxyError> {
         let pool = self.pools.get(name).ok_or(ProxyError::Connect)?;
         let pq = req
@@ -626,8 +684,9 @@ impl Upstreams {
         .parse()
         .map_err(|_| ProxyError::Protocol)?;
         *req.uri_mut() = uri;
-        let own = pool.moving[idx].as_ref().map(MovingClient::get);
-        let client = own.as_ref().unwrap_or(&pool.client);
+        let own = pool.moving[idx].as_ref().map(|m| m.get(once));
+        let shared = if once { &pool.once } else { &pool.client };
+        let client = own.as_ref().unwrap_or(shared);
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => {

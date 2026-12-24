@@ -7,7 +7,12 @@
 //! The gate asks the action's auth upstream one question per request and lets the request
 //! on only for a clean 2xx. A 401 or a 403 is relayed (or redirected); everything else,
 //! a failure to ask included, is anvil's own 503. The question goes straight to
-//! `Upstreams::send`: it is never given to the policy, a listener or a stick table.
+//! `Upstreams::send_once`: it is never given to the policy, a listener or a stick table.
+//!
+//! Each question is alone on a connection opened for it, which is never used again. On a
+//! shared keep-alive connection an answer is matched to a question by order alone, so
+//! anything more the auth service wrote there (an answer sent twice, a late one) would
+//! be read as the verdict of the next client's question.
 //!
 //! The parts that do no I/O are tested here: `subrequest` builds the question, `judge`
 //! reads the answer, `Allowed::apply` and `deny_parts` build what follows.
@@ -23,8 +28,8 @@ use anvil_policy::{AuthDeny, AuthPlan, Decision, ForwardAuth, RequestFacts};
 use anvil_proxy::{ProxyBody, ProxyError, forwarded_client_headers};
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE,
-    TRANSFER_ENCODING, WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION,
+    SET_COOKIE, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body::Body;
@@ -180,7 +185,7 @@ async fn ask(
     let admitted = Instant::now();
     let sent = timeout_at(
         deadline,
-        rt.upstreams.send(&fa.upstream, &valid.host, request),
+        rt.upstreams.send_once(&fa.upstream, &valid.host, request),
     )
     .await;
     log_tier_change(&rt.upstreams, &fa.upstream);
@@ -321,9 +326,11 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 /// cannot be a header value (the caller answers 503).
 ///
 /// The headers are every value of each `copy_request` name, then the method, the URI and
-/// the host of the typed request. Those four are inserted, never appended, so no copied
-/// value of the same name survives beside them. Nothing else is sent. Copied values and
-/// the client's URI (its query can hold a token) are marked sensitive.
+/// the host of the typed request, and anvil's own `Connection: close` (the connection
+/// carries this one question; the client's `Connection` is never copied). Those five are
+/// inserted, never appended, so no copied value of the same name survives beside them.
+/// Nothing else is sent. Copied values and the client's URI (its query can hold a token)
+/// are marked sensitive.
 fn subrequest(
     fa: &ForwardAuth,
     forwarded: &HeaderMap,
@@ -347,6 +354,9 @@ fn subrequest(
     headers.insert(X_FORWARDED_URI, uri);
     headers.insert(X_FORWARDED_HOST, valid.host_header.clone());
     headers.insert(HOST, valid.host_header.clone());
+    // The auth service closes first where it can, so the closed connection does not
+    // wait out its time on anvil's side.
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
 
     let mut req = Request::new(Empty::<Bytes>::new().map_err(Into::into).boxed());
     *req.method_mut() = Method::GET;
@@ -1137,13 +1147,15 @@ mod tests {
         assert_eq!(
             keys(req.headers()),
             [
+                "connection",
                 "host",
                 "x-forwarded-host",
                 "x-forwarded-method",
                 "x-forwarded-uri"
             ]
         );
-        assert_eq!(req.headers().len(), 4, "{:?}", req.headers());
+        assert_eq!(req.headers().len(), 5, "{:?}", req.headers());
+        assert_eq!(all(req.headers(), "connection"), ["close"]);
         assert_eq!(req.headers()["x-forwarded-method"], "POST");
         assert_eq!(req.headers()["x-forwarded-uri"], "/p?q=1");
         assert_eq!(req.headers()["x-forwarded-host"], "a.test");
@@ -1165,7 +1177,7 @@ mod tests {
         assert_eq!(all(req.headers(), "cookie"), ["a=1", "b=2"]);
         assert_eq!(all(req.headers(), "authorization"), ["Bearer t"]);
         assert!(!req.headers().contains_key("x-other"));
-        assert_eq!(req.headers().len(), 7, "{:?}", req.headers());
+        assert_eq!(req.headers().len(), 8, "{:?}", req.headers());
     }
 
     /// [S] Regression caught: a client states the method, URI or host the auth service
@@ -1189,7 +1201,7 @@ mod tests {
         assert_eq!(all(req.headers(), "x-forwarded-uri"), ["/p?q=1"]);
         assert_eq!(all(req.headers(), "x-forwarded-host"), ["a.test"]);
         assert_eq!(all(req.headers(), "host"), ["a.test"]);
-        assert_eq!(req.headers().len(), 4, "{:?}", req.headers());
+        assert_eq!(req.headers().len(), 5, "{:?}", req.headers());
     }
 
     /// Regression caught: the auth service judges a path without its query, a query is

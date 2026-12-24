@@ -70,6 +70,8 @@ struct Opts {
     before: String,
     /// Appended to the config.
     extra: String,
+    /// The site's upstream when it is not `app`.
+    site_upstream: String,
 }
 
 impl Opts {
@@ -309,7 +311,13 @@ async fn rig(proto: Proto, auth: SocketAddr, opts: &Opts) -> Rig {
         top,
         before,
         extra,
+        site_upstream,
     } = opts;
+    let site_upstream = if site_upstream.is_empty() {
+        "app"
+    } else {
+        site_upstream
+    };
     let fa = if fa.is_empty() {
         String::new()
     } else {
@@ -326,7 +334,7 @@ servers = ["{auth}"]
 {auth_keys}
 
 [sites.app]
-upstream = "app"
+upstream = "{site_upstream}"
 
 [[sites.app.rules]]
 match = {{ path = {{ prefix = "/h" }} }}
@@ -1017,5 +1025,297 @@ async fn a_rate_rule_before_the_gate_stops_a_client_before_auth_is_asked() {
         let handled = path.starts_with("/h");
         assert_eq!(rig.ran(), if handled { allowed } else { 0 });
         assert_eq!(rig.app.seen().len(), if handled { 0 } else { allowed });
+    }
+}
+
+// One question per connection: an answer can only be the answer to the one question its
+// connection carried.
+
+/// One request as `conn_upstream` saw it: which connection it came on and how many
+/// requests that connection had carried before it.
+#[derive(Clone, Debug)]
+struct OnConn {
+    conn: usize,
+    nth: usize,
+    req: Recorded,
+}
+
+/// A scripted upstream that knows its connections.
+struct ConnUpstream {
+    addr: SocketAddr,
+    seen: Arc<std::sync::Mutex<Vec<OnConn>>>,
+    /// Requests whose every step has run.
+    done: Arc<AtomicUsize>,
+}
+
+impl ConnUpstream {
+    fn seen(&self) -> Vec<OnConn> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// The auth questions among the requests seen.
+    fn questions(&self) -> Vec<OnConn> {
+        let mut seen = self.seen();
+        seen.retain(|s| s.req.request_line() == "GET /verify HTTP/1.1");
+        seen
+    }
+
+    /// Every question came first on a connection of its own, and there are `n` of them.
+    fn assert_one_question_per_connection(&self, n: usize, what: &str) {
+        let questions = self.questions();
+        assert_eq!(questions.len(), n, "{what}: {questions:?}");
+        let all = self.seen();
+        for q in &questions {
+            assert_eq!(q.nth, 0, "{what}: a question on a used connection: {q:?}");
+            let on_it = all.iter().filter(|s| s.conn == q.conn).count();
+            assert_eq!(on_it, 1, "{what}: a question's connection was used again");
+            let close = q.req.header("connection");
+            assert_eq!(close.as_deref(), Some("close"), "{what}: {q:?}");
+        }
+    }
+}
+
+/// Like `upstream`, with `reply` told how many requests the connection carried before
+/// this one.
+async fn conn_upstream<F>(reply: F) -> ConnUpstream
+where
+    F: Fn(usize, &Recorded) -> Vec<Step> + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicUsize::new(0));
+    let reply = Arc::new(reply);
+    let (all, all_done) = (seen.clone(), done.clone());
+    tokio::spawn(async move {
+        for conn in 0.. {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reply, seen, done) = (reply.clone(), all.clone(), all_done.clone());
+            tokio::spawn(async move {
+                let mut r = Reader::new(stream);
+                let mut nth = 0;
+                'conn: while let Some(head) = r.read_head().await {
+                    let req = Recorded {
+                        head,
+                        body: Vec::new(),
+                    };
+                    seen.lock().unwrap().push(OnConn {
+                        conn,
+                        nth,
+                        req: req.clone(),
+                    });
+                    for step in reply(nth, &req) {
+                        match step {
+                            Step::Write(b) => {
+                                // A stray answer may be written to a connection that
+                                // anvil has closed: that is the point of it.
+                                let _ = r.stream.write_all(&b).await;
+                            }
+                            Step::Sleep(d) => tokio::time::sleep(d).await,
+                            Step::Until(mut open) => {
+                                let _ = open.wait_for(|v| *v).await;
+                            }
+                            Step::Close => break 'conn,
+                        }
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    nth += 1;
+                }
+            });
+        }
+    });
+    ConnUpstream { addr, seen, done }
+}
+
+const ALLOW: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+const DENY: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+
+/// The verdict of the scripted auth services below: a question about a URI that ends
+/// `?ok` is allowed, any other is refused with a 401.
+fn verdict(q: &Recorded) -> &'static [u8] {
+    let ok = q
+        .header("x-forwarded-uri")
+        .is_some_and(|u| u.ends_with("?ok"));
+    if ok { ALLOW } else { DENY }
+}
+
+/// A GET of `path` that the auth service refuses: the client gets its 401 and the log
+/// says `denied`.
+async fn assert_denied(rig: &Rig, path: &str, n: usize) {
+    let what = format!("{:?} {path}", rig.proto);
+    let got = rig.get(path).await;
+    assert_eq!(got.status, 401, "{what}: {got:?}");
+    let line = rig.line(n).await;
+    assert_eq!(line["auth"], "denied", "{what}: {line}");
+    assert!(line["upstream"].is_null(), "{what}: {line}");
+    assert!(line["handler"].is_null(), "{what}: {line}");
+}
+
+/// How many requests reached the app and the handler.
+fn reached(rig: &Rig) -> (usize, usize) {
+    (rig.app.seen().len(), rig.ran())
+}
+
+/// What `reached` is after one allowed request for `path`.
+fn one_allowed(path: &str) -> (usize, usize) {
+    if path.starts_with("/h") {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
+
+/// [S] Regression caught: auth questions share keep-alive connections, so an answer the
+/// auth service writes twice (a retry in front of it, a proxy that duplicates) is read as
+/// the verdict of the next question on that connection: a request whose real answer is
+/// 401 reaches the app. Here every question that arrives on a used connection is answered
+/// with such a duplicate 200 first and its real verdict after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_duplicate_answer_is_not_the_next_verdict() {
+    for (proto, path) in WAYS {
+        let auth = conn_upstream(|nth, q| {
+            let mut out = Vec::new();
+            if nth > 0 {
+                out.extend_from_slice(ALLOW);
+            }
+            out.extend_from_slice(verdict(q));
+            vec![Step::Write(out)]
+        })
+        .await;
+        let rig = rig(proto, auth.addr, &Opts::default()).await;
+        let what = format!("{proto:?} {path}");
+        let got = rig.get(&format!("{path}?ok")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        assert_eq!(reached(&rig), one_allowed(path), "{what}");
+        for n in 1..=3 {
+            assert_denied(&rig, path, n).await;
+        }
+        assert_eq!(
+            reached(&rig),
+            one_allowed(path),
+            "{what}: a refused request went on"
+        );
+        auth.assert_one_question_per_connection(4, &what);
+    }
+}
+
+/// [S] Regression caught: an answer the auth service writes on a connection after its
+/// question was answered waits there for the next question. The stray 200 is written
+/// before the next request is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_answer_on_an_idle_connection_is_not_a_verdict() {
+    for (proto, path) in WAYS {
+        let (release, held) = hold();
+        let auth = conn_upstream(move |_, q| {
+            vec![
+                Step::Write(verdict(q).to_vec()),
+                Step::Until(held.clone()),
+                Step::Write(ALLOW.to_vec()),
+            ]
+        })
+        .await;
+        let rig = rig(proto, auth.addr, &Opts::default()).await;
+        let what = format!("{proto:?} {path}");
+        let got = rig.get(&format!("{path}?ok")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        release.send(true).unwrap();
+        until("the stray answer is written", || {
+            auth.done.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        for n in 1..=3 {
+            assert_denied(&rig, path, n).await;
+        }
+        assert_eq!(
+            reached(&rig),
+            one_allowed(path),
+            "{what}: a refused request went on"
+        );
+        auth.assert_one_question_per_connection(4, &what);
+    }
+}
+
+/// [S] Regression caught: a second answer that arrives in the same write as the first is
+/// kept for the next question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_answer_in_the_same_write_is_not_a_verdict() {
+    for (proto, path) in WAYS {
+        let auth = conn_upstream(|_, q| {
+            let mut out = verdict(q).to_vec();
+            out.extend_from_slice(ALLOW);
+            vec![Step::Write(out)]
+        })
+        .await;
+        let rig = rig(proto, auth.addr, &Opts::default()).await;
+        let what = format!("{proto:?} {path}");
+        let got = rig.get(&format!("{path}?ok")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        for n in 1..=3 {
+            assert_denied(&rig, path, n).await;
+        }
+        assert_eq!(
+            reached(&rig),
+            one_allowed(path),
+            "{what}: a refused request went on"
+        );
+        auth.assert_one_question_per_connection(4, &what);
+    }
+}
+
+/// [S] Regression caught: when the auth upstream also serves the site, a question is
+/// sent on a connection an application request left idle in the pool, and what the
+/// upstream writes there next is read as the verdict. Application requests still share
+/// connections: only the question has one of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_never_shares_a_connection_with_an_application_request() {
+    for (proto, path) in WAYS {
+        // The upstream is the auth service and the app. A question on a used connection
+        // gets a stray 200 before its verdict.
+        let both = conn_upstream(|nth, q| {
+            if q.request_line() != "GET /verify HTTP/1.1" {
+                return ok(APP_BODY);
+            }
+            let mut out = Vec::new();
+            if nth > 0 {
+                out.extend_from_slice(ALLOW);
+            }
+            out.extend_from_slice(verdict(q));
+            vec![Step::Write(out)]
+        })
+        .await;
+        let opts = Opts {
+            site_upstream: "auth".into(),
+            ..Opts::default()
+        };
+        let rig = rig(proto, both.addr, &opts).await;
+        let what = format!("{proto:?} {path}");
+        let app_requests = |up: &ConnUpstream| -> Vec<OnConn> {
+            let mut seen = up.seen();
+            seen.retain(|s| s.req.request_line() != "GET /verify HTTP/1.1");
+            seen
+        };
+        // A proxied request that is allowed, then one the auth service refuses while the
+        // first one's connection is idle in the pool; again, until an application request
+        // is sent on a connection an earlier one left: they still share connections. (A
+        // connection goes back to the pool a moment after its answer is read, so the
+        // next request may open another.)
+        let mut allowed = 0;
+        while !app_requests(&both).iter().any(|s| s.nth > 0) {
+            assert!(
+                allowed < 20,
+                "{what}: application requests share no connection"
+            );
+            let got = rig.get("/account?ok").await;
+            assert_eq!(got.status, 200, "{what}: {got:?}");
+            assert_eq!(got.body, APP_BODY.as_bytes(), "{what}");
+            assert_denied(&rig, path, 2 * allowed + 1).await;
+            allowed += 1;
+        }
+        let proxied = app_requests(&both);
+        assert_eq!(proxied.len(), allowed, "{what}: a refused request went on");
+        assert_eq!(rig.ran(), 0, "{what}: the handler ran");
+        both.assert_one_question_per_connection(2 * allowed, &what);
     }
 }

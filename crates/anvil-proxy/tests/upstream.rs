@@ -464,3 +464,139 @@ async fn client_limit_and_limit_errors_count_in_the_pool_counters() {
     assert_eq!(counters.refused_connections, 1);
     assert_eq!(counters.connections, 1);
 }
+
+/// A raw server: the body of each answer is `<connection>.<requests before it on that
+/// connection>`. A request for `/q` gets its answer twice, the second one unasked. The
+/// second value is how many connections are open now.
+async fn numbered() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let open = Arc::new(AtomicUsize::new(0));
+    let all = open.clone();
+    tokio::spawn(async move {
+        let mut next = 0usize;
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let conn = next;
+            next += 1;
+            let open = all.clone();
+            open.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut nth = 0;
+                loop {
+                    // One bodyless request head.
+                    let end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(i + 4);
+                        }
+                        let mut chunk = [0u8; 1024];
+                        match s.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => break None,
+                        }
+                    };
+                    let Some(end) = end else { break };
+                    let twice = buf.starts_with(b"GET /q ");
+                    buf.drain(..end);
+                    let body = format!("{conn}.{nth}");
+                    let one = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let out = if twice { one.repeat(2) } else { one };
+                    if s.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    nth += 1;
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, open)
+}
+
+/// [S] Regression caught: `send_once` sends on a connection that carried a request
+/// before, or leaves its connection where a later request finds it. Either way an answer
+/// the server wrote twice is read as the answer to somebody else's request. Also: the
+/// pooled `send` stops sharing connections, or a `send_once` connection stays open after
+/// its answer and keeps its place under the connection cap.
+#[tokio::test]
+async fn send_once_is_alone_on_its_connection() {
+    use std::sync::atomic::Ordering;
+    let (addr, open) = numbered().await;
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    let text = |r: Result<http::Response<hyper::body::Incoming>, ProxyError>| async {
+        let body = r.expect("an answer").into_body().collect().await;
+        String::from_utf8(body.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let closed_to = |n: usize| {
+        let open = open.clone();
+        async move {
+            tokio::time::timeout(StdDuration::from_secs(5), async {
+                while open.load(Ordering::SeqCst) != n {
+                    tokio::time::sleep(StdDuration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{} connections open, not {n}", open.load(Ordering::SeqCst))
+            });
+        }
+    };
+
+    // `<connection>.<requests before it>` as numbers.
+    let place = |got: String| -> (usize, usize) {
+        let (conn, nth) = got.split_once('.').expect("conn.nth");
+        (conn.parse().unwrap(), nth.parse().unwrap())
+    };
+    // A pooled request until one is sent on a connection an earlier one used. (A
+    // connection goes back to the pool a moment after its answer is read, so the very
+    // next request may still open another.) Returns how many connections that took.
+    let pooled_until_shared = || async {
+        for sent in 1..=20 {
+            let got = text(ups.send("u", &h, req(Method::GET, "/app", &[], "")).await).await;
+            let (conn, nth) = place(got);
+            if nth > 0 {
+                return conn;
+            }
+            assert!(sent < 20, "the pooled client never shares a connection");
+        }
+        unreachable!()
+    };
+
+    // The pooled client shares connections, as before.
+    pooled_until_shared().await;
+    let pooled = open.load(Ordering::SeqCst);
+    assert!(pooled >= 1);
+    // With those idle in the pool, each `send_once` opens its own connection, is first
+    // on it, and the answer written twice is read by nobody. `/one` is answered once: a
+    // connection kept after it would be whole and ready to be used again. No request
+    // here says `Connection: close`: the client alone is what keeps them apart.
+    let mut newest = pooled - 1;
+    for path in ["/one", "/one", "/q", "/one"] {
+        let got = text(
+            ups.send_once("u", &h, req(Method::GET, path, &[], ""))
+                .await,
+        )
+        .await;
+        let (conn, nth) = place(got);
+        assert!(
+            conn > newest,
+            "{path}: sent on connection {conn}, not a new one"
+        );
+        assert_eq!(nth, 0, "{path}");
+        newest = conn;
+        // Closed once answered: only the pooled connections are left.
+        closed_to(pooled).await;
+    }
+    // The pool was not taken from and not disturbed: a pooled request is again sent on
+    // a pooled connection, never on one `send_once` opened, and finds no second answer.
+    let conn = pooled_until_shared().await;
+    assert!(conn < pooled, "a pooled request on connection {conn}");
+}

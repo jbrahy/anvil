@@ -581,6 +581,7 @@ async fn subrequest_shape() {
         sent,
         [
             "authorization",
+            "connection",
             "cookie",
             "host",
             "x-forwarded-for",
@@ -590,6 +591,8 @@ async fn subrequest_shape() {
         ],
         "{asked:?}"
     );
+    // anvil's own: the question's connection carries nothing else.
+    assert_eq!(values(&asked, "connection"), ["close"]);
     assert_eq!(values(&asked, "cookie"), ["c=1"]);
     assert_eq!(values(&asked, "authorization"), ["Bearer client"]);
     assert_eq!(values(&asked, "x-forwarded-for"), ["127.0.0.1"]);
