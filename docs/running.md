@@ -3508,8 +3508,9 @@ then = [{ proxy = "app" }]
   you forget is then protected.
 - A **listener** rule with `then = [{ site = "..." }]` ends the listener list. A listener gate
   written after it never runs for those requests.
-- A rule skipped because `site = { from_map = "..." }` found nothing takes its `forward_auth`
-  with it, and the request goes on ungated. Put the gate in a rule of its own.
+- A rule cannot hold both `forward_auth` and `site = { from_map = "..." }`: it does not load.
+  A host the map does not list skips the whole rule, so the request would go on ungated. Put
+  the gate in a rule of its own, before the lookup.
 - `validate` refuses one case it can prove (`unreachable`): a gate behind an earlier rule in
   the same list that ends the walk and either has no `match` or has the same `match`. It does
   not compare a listener rule with a site rule, and it does not warn about narrower earlier

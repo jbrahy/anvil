@@ -1133,7 +1133,7 @@ fn two_different_actions_conflict() {
 }
 
 /// `loaded` with map `m` (declared by `src`) holding `entries`.
-fn with_map(src: &str, entries: &[(&str, &str)]) -> Policy {
+fn load_with_map(src: &str, entries: &[(&str, &str)]) -> LoadedConfig {
     let mut l = loaded(&format!("{src}\n[maps.m]\nfile = \"m\"\n"));
     l.data.maps.insert(
         "m".to_string(),
@@ -1150,70 +1150,57 @@ fn with_map(src: &str, entries: &[(&str, &str)]) -> Policy {
                 .collect(),
         },
     );
-    Policy::compile(&l).unwrap_or_else(|e| panic!("{e:?}"))
+    l
 }
 
-/// A rule whose `site = { from_map }` finds nothing did not apply: its mark goes with its
-/// other effects, back to exactly what the walk held before the rule.
+/// The compiled `load_with_map`.
+fn with_map(src: &str, entries: &[(&str, &str)]) -> Policy {
+    Policy::compile(&load_with_map(src, entries)).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+const FROM_MAP: &str = r#"{ site = { from_map = "m" } }"#;
+
+/// [S] Regression caught: a rule that both gates and picks a site from a map loads. A
+/// host the map does not list skips the whole rule, so the request goes on to the default
+/// site with no gate.
 #[test]
-fn a_skipped_rule_rolls_the_mark_back() {
-    let from_map = |gate: &str| format!("then = [{gate}, {{ site = {{ from_map = \"m\" }} }}]");
+fn forward_auth_beside_site_from_map_is_refused() {
     let entries = [("known.example.test", "a")];
-    let at = |p: &Policy, host: &str| {
-        decide_with(
-            p,
+    for rule in [
+        format!("then = [{GATE}, {FROM_MAP}]"),
+        format!("then = [{{ set_var = {{ name = \"v\", value = \"1\" }} }}, {GATE}, {FROM_MAP}]"),
+        format!("match = {{ path = \"/x\" }}\nthen = [{GATE}, {FROM_MAP}]"),
+    ] {
+        let errors =
+            Policy::compile(&load_with_map(&both(&[&rule], &[]), &entries)).expect_err(&rule);
+        assert_eq!(errors.len(), 1, "{rule}: {errors:?}");
+        let message = errors[0].to_string();
+        for part in ["forward_auth", "from_map", "a rule of its own"] {
+            assert!(message.contains(part), "{rule}: {message}");
+        }
+    }
+}
+
+/// A gate in a rule of its own before a map lookup holds on a hit and on a miss, and a
+/// gate behind a skipped rule still marks.
+#[test]
+fn a_gate_in_its_own_rule_holds_on_a_map_miss() {
+    let gate = format!("then = [{GATE}]");
+    let lookup = format!("then = [{FROM_MAP}]");
+    let entries = [("known.example.test", "a")];
+    for rules in [[&gate, &lookup], [&lookup, &gate]] {
+        let p = with_map(&both(&[rules[0], rules[1]], &[]), &entries);
+        let d = decide_with(
+            &p,
             &Ask {
                 method: Method::GET,
-                host,
+                host: "other.example.test",
                 path: "/",
             },
             &NoCounters,
-        )
-    };
-
-    // Nothing before the rule: a miss leaves no mark, a hit leaves the mark.
-    let p = with_map(&both(&[&from_map(GATE)], &[]), &entries);
-    let d = at(&p, "other.example.test");
-    assert_eq!((d.outcome, d.auth), (to_app(), None));
-    let d = at(&p, "known.example.test");
-    assert_eq!((d.outcome, d.auth), (to_app(), gated()));
-
-    // An earlier rule's mark survives a skipped rule with the same action.
-    let p = with_map(
-        &both(&[&format!("then = [{GATE}]"), &from_map(GATE)], &[]),
-        &entries,
-    );
-    assert_eq!(at(&p, "other.example.test").auth, gated());
-
-    // A skipped rule with a different action leaves the earlier gate, not a conflict
-    // and not nothing; when the rule applies, it is a conflict.
-    let p = with_map(
-        &both(&[&format!("then = [{GATE}]"), &from_map(OTHER)], &[]),
-        &entries,
-    );
-    assert_eq!(at(&p, "other.example.test").auth, gated());
-    assert_eq!(at(&p, "known.example.test").auth, Some(AuthPlan::Conflict));
-
-    // A conflict that stood before a skipped rule still stands after it.
-    let p = with_map(
-        &both(
-            &[
-                &format!("then = [{GATE}]"),
-                &format!("then = [{OTHER}]"),
-                &from_map(GATE),
-            ],
-            &[],
-        ),
-        &entries,
-    );
-    assert_eq!(at(&p, "other.example.test").auth, Some(AuthPlan::Conflict));
-
-    // A rule after the skipped one still marks.
-    let p = with_map(
-        &both(&[&from_map(OTHER), &format!("then = [{GATE}]")], &[]),
-        &entries,
-    );
-    assert_eq!(at(&p, "other.example.test").auth, gated());
+        );
+        assert_eq!((d.outcome, d.auth), (to_app(), gated()), "{rules:?}");
+    }
 }
 
 /// A `;` variant of a path cannot slip past a gate rule: when the rule matches both views

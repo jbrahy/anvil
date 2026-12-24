@@ -215,7 +215,7 @@ A listener evaluates its rules in order. All conditions in one `match` table mus
 
 A selected site then evaluates its own ordered rules. If no listener rule selects a site, `default_site` is used. If no site rule produces an outcome, the site's default `upstream` is used. If neither a site nor an upstream can be selected, Anvil returns an empty 404 response.
 
-`site` is valid only in listener rules; `proxy` is valid only in site rules. A `site = { from_map = "..." }` miss rolls back that rule's changes and continues with the next listener rule. Listener response operations run before site response operations.
+`site` is valid only in listener rules; `proxy` is valid only in site rules. A `site = { from_map = "..." }` miss rolls back that rule's changes and continues with the next listener rule. A rule with `site = { from_map }` cannot also hold `forward_auth`: a miss would skip the gate. Listener response operations run before site response operations.
 
 ### Matchers
 

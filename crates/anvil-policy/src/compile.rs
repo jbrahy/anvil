@@ -1284,6 +1284,25 @@ impl Compiler<'_> {
                     ),
                 );
             }
+            // A map miss skips the whole rule, so a gate in it would be skipped too and
+            // the request would go on without it.
+            if rule
+                .then
+                .iter()
+                .any(|a| matches!(a, Action::ForwardAuth(_)))
+                && rule
+                    .then
+                    .iter()
+                    .any(|a| matches!(a, Action::Site(SiteTarget::FromMap { .. })))
+            {
+                self.err(
+                    &ctx,
+                    "forward_auth and site = { from_map } cannot be in one rule: a host the \
+                     map does not list skips the whole rule, the gate included; put \
+                     forward_auth in a rule of its own, before this one"
+                        .to_string(),
+                );
+            }
             if let Some(m) = &matcher
                 && let Some((j, _)) = terminal.iter().find(|(_, t)| t.is_match_all() || t == m)
             {
