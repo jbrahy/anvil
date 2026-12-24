@@ -493,6 +493,10 @@ struct Compiler<'a> {
     /// The handler names a `handler` action may use, and those it did.
     known_handlers: &'a BTreeSet<String>,
     used_handlers: BTreeSet<String>,
+    /// Per upstream name: the first place that sends application requests to it (a site's
+    /// `upstream`, a `proxy` action), and the first `forward_auth` action that names it.
+    app_upstreams: BTreeMap<String, String>,
+    auth_upstreams: BTreeMap<String, String>,
 }
 
 impl Compiler<'_> {
@@ -726,6 +730,34 @@ impl Compiler<'_> {
             max_authorization_seconds,
             replay_capacity: x.replay_capacity,
         })
+    }
+
+    /// An upstream a `forward_auth` action names takes no application requests. Idle
+    /// application connections stay pooled and count under the upstream's
+    /// `max_connections`; a question is always sent on a connection opened for it, so on
+    /// a shared upstream it could find every slot held by idle connections and every
+    /// gated request would be refused. With two names the operator sets each cap
+    /// knowingly; the most connections to the servers is the sum of the two.
+    fn auth_upstreams_serve_nothing_else(&mut self) {
+        let shared: Vec<(String, String)> = self
+            .auth_upstreams
+            .iter()
+            .filter_map(|(name, gate)| {
+                let app = self.app_upstreams.get(name)?;
+                Some((
+                    format!("upstream {name:?}"),
+                    format!(
+                        "{gate} uses it for forward_auth and {app} sends application requests \
+                         to it: a forward_auth upstream serves nothing else. Declare a second \
+                         [upstreams.<name>] with the same servers and name it in one of the \
+                         two places"
+                    ),
+                ))
+            })
+            .collect();
+        for (owner, message) in shared {
+            self.err(&owner, message);
+        }
     }
 
     fn err(&mut self, ctx: &str, message: String) {
@@ -1068,6 +1100,9 @@ impl Compiler<'_> {
                     self.err(ctx, format!("unknown upstream {upstream:?}"));
                     return None;
                 }
+                self.app_upstreams
+                    .entry(upstream.clone())
+                    .or_insert_with(|| ctx.to_string());
                 CompiledAction::Proxy(upstream.clone())
             }
             Action::Redirect { status, location } => {
@@ -1192,6 +1227,11 @@ impl Compiler<'_> {
                 CompiledAction::Handler(name.clone())
             }
             Action::ForwardAuth(a) => {
+                if self.loaded.config.upstreams.contains_key(&a.upstream) {
+                    self.auth_upstreams
+                        .entry(a.upstream.clone())
+                        .or_insert_with(|| ctx.to_string());
+                }
                 match crate::forward_auth::compile(a, &self.loaded.config.upstreams) {
                     Ok(fa) => CompiledAction::ForwardAuth(std::sync::Arc::new(fa)),
                     Err(messages) => {
@@ -1534,6 +1574,8 @@ impl Policy {
             x402: None,
             known_handlers: handlers,
             used_handlers: BTreeSet::new(),
+            app_upstreams: BTreeMap::new(),
+            auth_upstreams: BTreeMap::new(),
         };
         if let Some(x) = &cfg.x402 {
             c.x402 = c.x402_section(x);
@@ -1555,6 +1597,10 @@ impl Policy {
                 && !cfg.upstreams.contains_key(u)
             {
                 c.err(&owner, format!("unknown upstream {u:?}"));
+            } else if let Some(u) = &site.upstream {
+                c.app_upstreams
+                    .entry(u.clone())
+                    .or_insert_with(|| owner.clone());
             }
             sites.insert(
                 name.clone(),
@@ -1613,6 +1659,7 @@ impl Policy {
                 c.err(&owner, "listener name is used more than once".to_string());
             }
         }
+        c.auth_upstreams_serve_nothing_else();
         if !c.errors.is_empty() {
             return Err(c.errors);
         }

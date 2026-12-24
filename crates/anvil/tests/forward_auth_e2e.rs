@@ -1566,3 +1566,169 @@ async fn h2_deny_body_is_reserved_at_the_limit() {
     other_conn.abort();
     t.conn.abort();
 }
+
+/// One server that is the auth service and the app: `/verify` is allowed, anything else
+/// gets the app's page.
+async fn auth_and_app() -> Upstream {
+    upstream(|q| {
+        if q.request_line() == "GET /verify HTTP/1.1" {
+            answer(200, &[], b"")
+        } else {
+            ok(APP_BODY)
+        }
+    })
+    .await
+}
+
+/// The questions and the application requests `server` saw.
+fn questions_and_pages(server: &Upstream) -> (usize, usize) {
+    let seen = server.seen();
+    let questions = seen
+        .iter()
+        .filter(|q| q.request_line() == "GET /verify HTTP/1.1")
+        .count();
+    (questions, seen.len() - questions)
+}
+
+/// Regression caught: two upstreams with one server address share a connection cap, so
+/// the idle connection an application request leaves holds the auth upstream's only
+/// slot and every gated request is refused (the reason a `forward_auth` upstream must
+/// serve nothing else, and what the load tells the operator to declare instead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_of_the_auth_upstream_has_a_cap_of_its_own() {
+    let server = auth_and_app().await;
+    let cfg = format!(
+        r#"[upstreams.app]
+servers = ["{addr}"]
+max_connections = 1
+adaptive_limit = false
+
+[upstreams.auth]
+servers = ["{addr}"]
+max_connections = 1
+adaptive_limit = false
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+
+[[listeners.rules]]
+then = [{{ forward_auth = {{ upstream = "auth", uri = "/verify" }} }}]
+"#,
+        addr = server.addr
+    );
+    let anvil = start(&cfg).await;
+    for i in 0..8 {
+        let r = anvil.roundtrip(&request("GET", "/page", &[])).await;
+        assert_eq!(r.status, 200, "request {i}: {r:?}");
+        assert_eq!(r.body, APP_BODY.as_bytes(), "request {i}");
+        // The application connection of this request is idle in the pool, at the app
+        // upstream's cap, while the next question is asked.
+        until("an application connection stays", || server.live() >= 1).await;
+    }
+    assert_eq!(questions_and_pages(&server), (8, 8));
+}
+
+/// Regression caught: after a reload that makes an application upstream the auth
+/// upstream under the same name, the idle connections of its old role still count
+/// under its connection cap, and questions are refused until they time out. Here a
+/// request of the old role is still in flight across the reload, which keeps the old
+/// configuration, and with it the old pool, alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_to_the_auth_role_frees_the_old_idle_connections() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let server = upstream(move |q| {
+        if q.request_line() == "GET /verify HTTP/1.1" {
+            answer(200, &[], b"")
+        } else if q.request_line() == "GET /held HTTP/1.1" {
+            let mut steps = vec![Step::Until(held.clone())];
+            steps.extend(ok(APP_BODY));
+            steps
+        } else {
+            ok(APP_BODY)
+        }
+    })
+    .await;
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let before = format!(
+        r#"[upstreams.u]
+servers = ["{addr}"]
+max_connections = 2
+max_requests_per_client = 2
+adaptive_limit = false
+
+[sites.app]
+upstream = "u"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+"#,
+        addr = server.addr
+    );
+    let anvil = start(&before).await;
+    // One request of the old role stays in flight; a second leaves its connection idle
+    // in the pool. Together they hold both slots of the upstream.
+    let mut waiting = anvil.connect().await;
+    let held_request = request("GET", "/held", &[]);
+    waiting
+        .stream
+        .write_all(held_request.as_bytes())
+        .await
+        .unwrap();
+    until("the held request reaches the server", || {
+        server.seen().len() == 1
+    })
+    .await;
+    let r = anvil.roundtrip(&request("GET", "/page", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    until("two connections of the old role", || server.live() == 2).await;
+
+    let after = format!(
+        r#"[upstreams.app]
+servers = ["{app}"]
+
+[upstreams.u]
+servers = ["{addr}"]
+max_connections = 2
+max_requests_per_client = 2
+adaptive_limit = false
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "app"
+
+[[listeners.rules]]
+then = [{{ forward_auth = {{ upstream = "u", uri = "/verify" }} }}]
+"#,
+        app = app.addr,
+        addr = server.addr
+    );
+    std::fs::write(&anvil.config_path, after).unwrap();
+    anvil
+        .reload
+        .reload()
+        .await
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    // The request in flight keeps its slot, rightly. The idle connection must not keep
+    // the other: questions are asked and answered.
+    for i in 0..4 {
+        let r = anvil.roundtrip(&request("GET", "/page", &[])).await;
+        assert_eq!(r.status, 200, "gated request {i}: {r:?}");
+    }
+    assert_eq!(questions_and_pages(&server), (4, 2));
+    assert_eq!(app.seen().len(), 4);
+    // The held request ends as it would have.
+    release.send(true).unwrap();
+    let r = read_response(&mut waiting, false).await.expect("an answer");
+    assert_eq!(r.status, 200, "{r:?}");
+}

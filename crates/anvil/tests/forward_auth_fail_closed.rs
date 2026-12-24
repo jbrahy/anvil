@@ -74,8 +74,9 @@ struct Opts {
     before: String,
     /// Appended to the config.
     extra: String,
-    /// The site's upstream when it is not `app`.
-    site_upstream: String,
+    /// The site's upstream is not `app` but `twin`: a second upstream with the auth
+    /// upstream's server. (One upstream for both does not load.)
+    twin: bool,
 }
 
 impl Opts {
@@ -330,12 +331,15 @@ async fn rig_at(
         top,
         before,
         extra,
-        site_upstream,
+        twin,
     } = opts;
-    let site_upstream = if site_upstream.is_empty() {
-        "app"
+    let (site_upstream, twin) = if *twin {
+        (
+            "twin",
+            format!("\n[upstreams.twin]\nservers = [{auth_server}]\n"),
+        )
     } else {
-        site_upstream
+        ("app", String::new())
     };
     let fa = if fa.is_empty() {
         String::new()
@@ -357,7 +361,7 @@ servers = ["{app}"]
 [upstreams.auth]
 servers = [{auth_server}]
 {auth_keys}
-
+{twin}
 [sites.app]
 upstream = "{site_upstream}"
 {handler_rule}
@@ -1387,14 +1391,15 @@ async fn a_second_answer_in_the_same_write_is_not_a_verdict() {
     }
 }
 
-/// [S] Regression caught: when the auth upstream also serves the site, a question is
-/// sent on a connection an application request left idle in the pool, and what the
-/// upstream writes there next is read as the verdict. Application requests still share
-/// connections: only the question has one of its own.
+/// [S] Regression caught: when the auth service's server also serves the site (two
+/// upstreams with one address: one upstream for both does not load), a question is sent
+/// on a connection an application request left idle, and what the server writes there
+/// next is read as the verdict. Application requests still share connections: only the
+/// question has one of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_never_shares_a_connection_with_an_application_request() {
     for (proto, path) in WAYS {
-        // The upstream is the auth service and the app. A question on a used connection
+        // The server is the auth service and the app. A question on a used connection
         // gets a stray 200 before its verdict.
         let both = conn_upstream(|nth, q| {
             if q.request_line() != "GET /verify HTTP/1.1" {
@@ -1409,7 +1414,7 @@ async fn a_question_never_shares_a_connection_with_an_application_request() {
         })
         .await;
         let opts = Opts {
-            site_upstream: "auth".into(),
+            twin: true,
             ..Opts::default()
         };
         let rig = rig(proto, both.addr, &opts).await;

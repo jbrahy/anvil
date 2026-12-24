@@ -236,8 +236,10 @@ servers = ["[::1]:18204"]
 verify = false
 sni = "host"
 
-# The auth service the forward_auth rules below ask. It is an upstream like any other: its
-# health, timeout and connection limits apply to the auth subrequests too.
+# The auth service the forward_auth rules below ask. Its health, timeout and connection
+# limits apply to the auth subrequests as to any upstream. It serves nothing else: a site or
+# a proxy action may not name it (the load refuses that). When one server is both the app
+# and the auth service, declare two upstreams with the same servers.
 [upstreams.auth]
 servers = ["127.0.0.1:18210"]
 

@@ -1548,3 +1548,92 @@ fn explain_names_the_rate_rules_the_walk_reached() {
         ["listener https rule 1", "listener https rule 3"]
     );
 }
+
+/// The messages of a load that must fail.
+fn refusals(src: &str) -> Vec<String> {
+    match compile(src) {
+        Ok(_) => panic!("the config loaded:\n{src}"),
+        Err(ds) => ds.into_iter().map(|d| d.message).collect(),
+    }
+}
+
+const GATE_ON_AUTH: &str =
+    "[[listeners.rules]]\nthen = [{ forward_auth = { upstream = \"auth\", uri = \"/verify\" } }]";
+
+/// [S] Regression caught: an upstream that serves both application requests and
+/// `forward_auth` loads. Its idle application connections then hold every slot of its
+/// connection cap, a question must open a connection of its own and finds none, and
+/// every gated request is refused: nobody can log in.
+#[test]
+fn an_auth_upstream_that_is_a_site_upstream_is_refused() {
+    let src = format!(
+        "[upstreams.auth]\nservers = [\"127.0.0.1:2\"]\n[sites.a]\nupstream = \"auth\"\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\ndefault_site = \"a\"\n\
+         {GATE_ON_AUTH}\n"
+    );
+    assert_eq!(
+        refusals(&src),
+        [
+            "upstream \"auth\": listener \"https\" rule 1 uses it for forward_auth and site \"a\" \
+             sends application requests to it: a forward_auth upstream serves nothing else. \
+             Declare a second [upstreams.<name>] with the same servers and name it in one of \
+             the two places"
+        ]
+    );
+}
+
+/// [S] Regression caught: the same, when the application use is a `proxy` action, before
+/// or after the gate rule.
+#[test]
+fn an_auth_upstream_that_is_proxied_to_is_refused() {
+    let site_rule = format!(
+        "{BASE}\n[[sites.a.rules]]\nmatch = {{ path = \"/x\" }}\nthen = [{{ proxy = \"auth\" }}]\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\ndefault_site = \"a\"\n\
+         {GATE_ON_AUTH}\n"
+    );
+    assert_eq!(
+        refusals(&site_rule),
+        [
+            "upstream \"auth\": listener \"https\" rule 1 uses it for forward_auth and site \"a\" \
+             rule 1 sends application requests to it: a forward_auth upstream serves nothing \
+             else. Declare a second [upstreams.<name>] with the same servers and name it in \
+             one of the two places"
+        ]
+    );
+    // Both in one site's rules, the gate first.
+    let both = format!(
+        "{BASE}\n[[sites.a.rules]]\nmatch = {{ path = {{ prefix = \"/x\" }} }}\n\
+         then = [{{ forward_auth = {{ upstream = \"auth\", uri = \"/verify\" }} }}]\n\
+         [[sites.a.rules]]\nmatch = {{ path = \"/y\" }}\nthen = [{{ proxy = \"auth\" }}]\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\ndefault_site = \"a\"\n"
+    );
+    let got = refusals(&both);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].starts_with(
+            "upstream \"auth\": site \"a\" rule 1 uses it for forward_auth and site \"a\" rule 2 \
+             sends application requests to it: "
+        ),
+        "{got:?}"
+    );
+}
+
+/// Regression caught: the rule refuses what it must allow: several `forward_auth`
+/// actions on one auth upstream, and a second upstream with the auth upstream's servers
+/// that serves the site.
+#[test]
+fn auth_upstreams_may_be_shared_by_gates_and_twinned() {
+    let two_gates = listener(&format!(
+        "{GATE_ON_AUTH}\n[[listeners.rules]]\nmatch = {{ path = \"/x\" }}\n\
+         then = [{{ forward_auth = {{ upstream = \"auth\", uri = \"/other\" }} }}]"
+    ));
+    compile(&two_gates).unwrap_or_else(|d| panic!("{d:?}"));
+    let twin = format!(
+        "[upstreams.app]\nservers = [\"127.0.0.1:2\"]\nmax_connections = 1\n\
+         [upstreams.auth]\nservers = [\"127.0.0.1:2\"]\nmax_connections = 1\n\
+         [sites.a]\nupstream = \"app\"\n\
+         [[listeners]]\nname = \"https\"\nbind = [\"0.0.0.0:443\"]\ndefault_site = \"a\"\n\
+         {GATE_ON_AUTH}\n"
+    );
+    compile(&twin).unwrap_or_else(|d| panic!("{d:?}"));
+}

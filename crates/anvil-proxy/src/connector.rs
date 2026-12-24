@@ -79,9 +79,11 @@ impl UpstreamConnector {
 
     /// This connector, for connections that carry one request and whose response says
     /// whether its head had both a `Content-Length` and a `Transfer-Encoding`
-    /// (`AnswerEnd`).
-    pub(crate) fn one_end(mut self) -> Self {
+    /// (`AnswerEnd`). They are counted in `live`, apart from the pooled connections, under
+    /// the same cap.
+    pub(crate) fn single_use(mut self, live: Arc<AtomicUsize>) -> Self {
         self.one_end = true;
+        self.live = live;
         self
     }
 

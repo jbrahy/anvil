@@ -2010,7 +2010,8 @@ fn validate_v_escapes_control_characters_in_names() {
         &cfg,
         format!(
             "[upstreams.\"{bad}\"]\nservers = [\"127.0.0.1:9\"]\n\
-             [sites.\"{bad}\"]\nupstream = \"{bad}\"\n\
+             [upstreams.app]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.\"{bad}\"]\nupstream = \"app\"\n\
              [[sites.\"{bad}\".rules]]\nmatch = {{ path = \"/s\" }}\n\
              then = [{{ forward_auth = {{ upstream = \"{bad}\", uri = \"/verify\" }} }}]\n\
              [stick_tables.\"{bad}\"]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
