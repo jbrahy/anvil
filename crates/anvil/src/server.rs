@@ -1101,7 +1101,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
     // Connection tasks still hold log handles, so ask the writers to drain and stop. Bounded:
     // stdout or a log file's disk may be stuck.
     if !drain_logs(logs).await {
-        eprintln!("anvil: access log not fully written at shutdown");
+        note_and_wait("anvil: access log not fully written at shutdown".to_string());
     }
     result
 }

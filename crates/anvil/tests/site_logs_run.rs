@@ -1515,6 +1515,11 @@ impl Drop for Unread {
 /// trusts every address, so that each reload writes one warning to stderr. Returns once
 /// the listener and the admin socket are announced and one reload was answered.
 fn spawn_unread(rig: &Rig) -> Unread {
+    spawn_unread_with(rig, Stdio::null())
+}
+
+/// As `spawn_unread`, with the child's stdout given.
+fn spawn_unread_with(rig: &Rig, stdout: Stdio) -> Unread {
     rig.write(true, "");
     let mut text = text_of(&rig.config);
     text.push_str(
@@ -1528,7 +1533,7 @@ fn spawn_unread(rig: &Rig) -> Unread {
     c.arg("run")
         .arg(&rig.config)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::from(writer.try_clone().unwrap()));
     for v in ["LISTEN_PID", "LISTEN_FDS", "NOTIFY_SOCKET"] {
         c.env_remove(v);
@@ -1677,6 +1682,57 @@ fn a_closed_stderr_does_not_change_the_exit_code() {
     assert!(
         took >= EXIT_LIMIT,
         "exited after {took:?}: the stuck reload was not waited for"
+    );
+    assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
+
+/// Starts `anvil run` with a stdout that is a full pipe nobody reads and leaves one line
+/// for it (the admin line of a reload), so that the shutdown step cannot write stdout and
+/// has a line to say about it. The pipe's ends are returned to be kept open.
+fn spawn_with_stuck_stdout(rig: &Rig) -> (Unread, std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let p = spawn_unread_with(rig, Stdio::from(writer.try_clone().unwrap()));
+    fill(&writer);
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}");
+    (p, reader, writer)
+}
+
+/// Stdout and stderr are both full pipes nobody reads: the line that says stdout was not
+/// fully written may not hold the exit.
+/// Regression: that line written with `eprintln!` on the exiting thread, which then waits
+/// for ever for room on stderr.
+#[test]
+fn a_full_stderr_does_not_hold_the_stdout_drain_line() {
+    let rig = Rig::new();
+    let (mut p, _reader, _writer) = spawn_with_stuck_stdout(&rig);
+    fill(&p.writer);
+    let (code, took) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    assert!(
+        took >= EXIT_LIMIT,
+        "exited after {took:?}: stdout was not waited for, so the line was never reached"
+    );
+    assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
+
+/// The reader of stderr is gone and stdout cannot be written: the exit code stays what it
+/// was.
+/// Regression: the line written with `eprintln!`, which panics on EPIPE, so that an
+/// orderly exit answers 101.
+#[test]
+fn a_closed_stderr_at_the_stdout_drain_line_does_not_change_the_exit_code() {
+    let rig = Rig::new();
+    let (mut p, _reader, _writer) = spawn_with_stuck_stdout(&rig);
+    // Both ends for the test are replaced: no reader of the pipe is left.
+    let (reader, writer) = std::io::pipe().unwrap();
+    p.stderr = BufReader::new(reader);
+    p.writer = writer;
+    let (code, took) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    assert!(
+        took >= EXIT_LIMIT,
+        "exited after {took:?}: stdout was not waited for, so the line was never reached"
     );
     assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
 }
