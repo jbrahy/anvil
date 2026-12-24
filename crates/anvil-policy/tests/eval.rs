@@ -1436,6 +1436,45 @@ then = [{ respond = { status = 204 } }]
     assert!(skipped("/healthz/quiet"));
 }
 
+/// Regression: a throttle written as "under the limit" (`not` over a rate), or a rate
+/// condition inside a branch that then fails, leaving the requests over the rate without a
+/// line, because the rate hit is dropped with the branch.
+#[test]
+fn skip_is_false_when_any_rate_condition_was_true() {
+    const RULES: &str = r#"
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/under" } }, { not = { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/failed-all" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }, { path = { prefix = "/never" } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { any = [{ all = [{ path = { prefix = "/healthz/failed-any" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }, { path = { prefix = "/never" } }] }, { path = { prefix = "/never" } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/not-true" } }, { not = { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } } }] }
+then = [{ set_header = { name = "x-under", value = "1" } }]
+"#;
+    let p = logged_policy(HEALTH_LOG, RULES);
+    let decided = |path: &str| {
+        let r = req("a.example", path);
+        p.evaluate("l", &r.facts(&Method::GET), &Nine)
+    };
+    for path in [
+        "/healthz/under",
+        "/healthz/failed-all",
+        "/healthz/failed-any",
+    ] {
+        let d = decided(path);
+        assert!(!d.skip_log, "{path}");
+        // Only the log line changes: no rule applied, and no limit is reported.
+        assert_eq!(d.outcome.to_string(), "proxy site=s upstream=up", "{path}");
+        assert!(d.limited.is_none(), "{path}");
+    }
+    // A rate condition that is not true, under `not` or not, changes nothing.
+    assert!(decided("/healthz/not-true").skip_log);
+}
+
 /// An `[x402]` section and a site rule that gates `/healthz/paid`; the request then goes on
 /// to the upstream. `/healthz/paid-deny` is gated and then denied.
 const PAID_RULES: &str = r#"

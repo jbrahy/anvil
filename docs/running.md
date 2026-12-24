@@ -3353,8 +3353,10 @@ line is left out only when:
 > the request was not denied and matched no rate condition, it did not become a tunnel (an
 > upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run
 
-A rule with a `rate` condition that matched counts whatever it then did (a redirect, a response,
-a header). So a deny, a tarpit, a rate match, an error, a charge and every tunnel are still written. A site has at most 32
+A `rate` condition matched when the request was over its limit, whatever became of the rule: under
+`not` (a throttle written as "under the limit"), in an `all` or `any` that then failed, or in a rule
+that did a redirect, a response or only a header. A condition that was never evaluated does not
+count (`all` stops at the first false one, `any` at the first true one). So a deny, a tarpit, a rate match, an error, a charge and every tunnel are still written. A site has at most 32
 prefixes of at most 1024 bytes. `skip` does not filter stdout.
 
 ### Files, modes and owners

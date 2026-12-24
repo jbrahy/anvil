@@ -258,8 +258,8 @@ struct Walk<'t> {
     tracked: BTreeMap<String, Key>,
     /// The last `rate` matcher that matched on the way to the current rule.
     limit: Option<(String, RateCounter)>,
-    /// A rule matched through a `rate` condition, whatever it then did. Unlike `limit` it
-    /// stays when the rule's effects are rolled back.
+    /// A `rate` condition was true, whatever became of its branch or its rule. Unlike
+    /// `limit` it stays under `not` and when the rule's effects are rolled back.
     rate_matched: bool,
     /// A rule's two path views disagreed: the request is refused.
     ambiguous: bool,
@@ -575,6 +575,7 @@ impl Policy {
                 tracks: &w.tracks,
                 tracked: &w.tracked,
                 hits: Default::default(),
+                any_true: Default::default(),
             };
             // `explain` reads the ASN cache without changing it.
             let read_only = w.trace.is_some();
@@ -614,6 +615,9 @@ impl Policy {
                     }));
                 }
             }
+            // Read before the rule is judged: a throttle under `not`, or in a rule that
+            // then does not match, still leaves its requests their lines.
+            w.rate_matched |= env.any_true.get();
             let last_hit = env.hits.into_inner().pop();
             if !hit {
                 if let Some(t) = w.trace.as_deref_mut() {
@@ -634,7 +638,6 @@ impl Policy {
             );
             if last_hit.is_some() {
                 w.limit = last_hit;
-                w.rate_matched = true;
             }
             let result = self.apply(rule, req, w, listener_phase);
             if let Some(t) = w.trace.as_deref_mut() {
