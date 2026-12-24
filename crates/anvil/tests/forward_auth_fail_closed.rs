@@ -220,9 +220,18 @@ impl Rig {
         }
     }
 
-    /// One GET of `path` and its answer.
+    /// One GET of `path` and its answer, once the request is logged. A request's line is
+    /// written after its answer, by its connection's own task, so without the wait the
+    /// line of the next request (on another connection) can be written first, and
+    /// `line(n)` would then read another request's line.
     async fn get(&self, path: &str) -> Got {
-        self.send(path).await.answer().await
+        let logged = self.log.text().lines().count();
+        let got = self.send(path).await.answer().await;
+        until("the request is logged", || {
+            self.log.text().lines().count() > logged
+        })
+        .await;
+        got
     }
 
     /// How many requests the handler was given.
