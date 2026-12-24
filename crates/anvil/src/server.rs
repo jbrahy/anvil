@@ -65,7 +65,7 @@ pub(crate) struct Wiring {
 /// The config snapshot comes from `reload`, which can replace it while serving and add or
 /// remove listeners; the limits are the ones it started with, shared by every listener,
 /// those a reload adds included. Never returns on its own, even with no listener left.
-/// `log` is where lines go that no site's file takes ([`ReloadHandle::site_logs`]).
+/// `log` is where lines go that no site's file takes (`ReloadHandle::site_logs`).
 pub async fn serve(
     reload: ReloadHandle,
     listeners: Vec<ListenerSpec>,

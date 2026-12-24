@@ -664,7 +664,9 @@ impl ReloadHandle {
 
     /// Like `new`, but writing the log files `logs` holds: the ones `anvil run` opened
     /// before it confined the process. `new` opens them itself. Their writer threads
-    /// start here.
+    /// start here. `logs` must have been opened from this same `loaded`: nothing here
+    /// checks it, and with another config's files the paths a reload compares against
+    /// would not be the files the lines go to.
     #[doc(hidden)]
     pub fn with_site_logs(
         loaded: &LoadedConfig,
