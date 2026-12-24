@@ -1499,7 +1499,8 @@ fn reload_confined(root: bool) {
     rig.write_sites(&["a", "c"], "mode = \"enforce\"\n");
     let (code, said) = reload(&rig.socket);
     assert_eq!(code, 1, "{said}");
-    let reason = if root { "uid 1000" } else { "wider than 0640" };
+    // Root without capabilities cannot even open another user's 0640 file.
+    let reason = if root { "uid 0" } else { "wider than 0640" };
     assert!(said.contains("c.log") && said.contains(reason), "{said}");
     assert_eq!(get(&addr, "c.test", "/refused"), (200, "c".to_string()));
     assert_eq!(text_of(&rig.log("c")), "");
