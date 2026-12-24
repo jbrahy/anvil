@@ -32,8 +32,8 @@ pub use handlers::{HandlerSetup, compile_policy};
 pub use runtime::{ListenerChange, ReloadHandle, ReloadOutcome, reload_on};
 pub use sandbox::{build_envelope, confine, sandbox_preview};
 pub use server::{
-    Http01, ListenerSpec, Listeners, Opened, Prepared, block_hangups, open, prepare, run,
-    run_opened, run_with, serve, spawn_conn,
+    Http01, ListenerSpec, Listeners, Opened, Prepared, block_hangups, block_on_then_stop, open,
+    prepare, run, run_opened, run_with, serve, spawn_conn,
 };
 pub use site_log::OpenedLogs;
 pub use systemd::systemd_listeners;

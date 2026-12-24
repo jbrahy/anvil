@@ -213,7 +213,11 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
                 .worker_threads(workers)
                 .enable_all()
                 .build()
-                .and_then(|rt| rt.block_on(anvil::run_opened(&loaded, policy, opened)))
+                // Not `block_on` alone: dropping the runtime would wait without limit for
+                // a blocking task stuck on a hung disk or name lookup.
+                .and_then(|rt| {
+                    anvil::block_on_then_stop(rt, anvil::run_opened(&loaded, policy, opened))
+                })
         });
     match result {
         Ok(()) => ExitCode::SUCCESS,

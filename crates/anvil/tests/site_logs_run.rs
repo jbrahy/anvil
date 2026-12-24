@@ -591,23 +591,31 @@ fn log_descriptors_are_counted() {
     }
 }
 
-/// The thread of process `pid` named `name` (`/proc/<pid>/task/<tid>/comm`), which must
-/// be the only one: waits for it, since a thread takes its name just after it starts.
+/// The threads of process `pid` named `name` (`/proc/<pid>/task/<tid>/comm`, which holds
+/// the first 15 bytes of a thread's name).
+#[cfg(target_os = "linux")]
+fn threads_named(pid: u32, name: &str) -> BTreeSet<i32> {
+    let mut found = BTreeSet::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let task = task.unwrap();
+        // A thread that ended meanwhile has no `comm` to read.
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        if comm.trim_end() == name {
+            found.insert(task.file_name().to_str().unwrap().parse().unwrap());
+        }
+    }
+    found
+}
+
+/// The thread of process `pid` named `name`, which must be the only one: waits for it,
+/// since a thread takes its name just after it starts.
 #[cfg(target_os = "linux")]
 fn thread_named(pid: u32, name: &str) -> i32 {
     let end = Instant::now() + WAIT;
     loop {
-        let mut found = Vec::new();
-        for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
-            let task = task.unwrap();
-            // A thread that ended meanwhile has no `comm` to read.
-            let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
-            if comm.trim_end() == name {
-                found.push(task.file_name().to_str().unwrap().parse::<i32>().unwrap());
-            }
-        }
-        if let [tid] = found[..] {
-            return tid;
+        let found = threads_named(pid, name);
+        if found.len() == 1 {
+            return found.into_iter().next().unwrap();
         }
         assert!(
             Instant::now() < end,
@@ -765,6 +773,75 @@ fn exit_waits_for_a_stopped_file_writer() {
     // The writer was stopped to the end: no line reached the file or went elsewhere.
     assert_eq!(text_of(&rig.log("a")), "");
     assert_eq!(stdout, Vec::<String>::new());
+    drop(stopped);
+}
+
+/// A thread of the runtime's blocking pool that never ends does not hold the exit of a
+/// real `anvil run`: after SIGTERM the process waits `LOG_DRAIN_WAIT` (5 s) for it, then
+/// exits with code 0 and its usual last messages. This is the check that `main` ends the
+/// runtime through `block_on_then_stop`; the unit tests in `server.rs` hold that
+/// function itself to account.
+///
+/// How the stuck thread is made, with no hook in the process: a reload runs its file
+/// reads on the blocking pool, on a thread the pool starts for it and then keeps, idle,
+/// for some seconds. That thread, the one runtime thread the reload added, is stopped
+/// with ptrace; the runtime cannot end it any more. The shutdown step for the logs
+/// still runs, because it starts two blocking tasks (stdout and the site files): the
+/// pool hands the first to the idle thread, which is stopped, and starts a thread for
+/// the second, which then runs both. That is how tokio 1.54 behaves, not a promise of
+/// its API: should it change, this test fails ("did not exit") and never passes
+/// wrongly.
+/// Regression: `main` running `run_opened` with `block_on` alone, so that the runtime
+/// is dropped, which waits for every thread of the blocking pool without a limit (the
+/// process then never exits, and this test fails once `WAIT` is over).
+#[cfg(target_os = "linux")]
+#[test]
+fn exit_is_not_held_by_a_stopped_blocking_thread() {
+    /// `LOG_DRAIN_WAIT` in `server.rs`.
+    const DRAIN_WAIT: Duration = Duration::from_secs(5);
+    /// The name tokio gives its threads, workers and blocking pool alike.
+    const RUNTIME_THREAD: &str = "tokio-rt-worker";
+    let rig = Rig::new();
+    rig.write(true, "");
+    let mut p = Proc::spawn_with(&rig.config, &[("TOKIO_WORKER_THREADS", "2")]);
+    let addr = p.addr();
+    let before = threads_named(p.pid(), RUNTIME_THREAD);
+    assert!(
+        before.len() >= 2,
+        "the runtime's threads are not named {RUNTIME_THREAD}"
+    );
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}\n{}", p.seen.join("\n"));
+    let after = threads_named(p.pid(), RUNTIME_THREAD);
+    let added: Vec<i32> = after.difference(&before).copied().collect();
+    assert_eq!(
+        added.len(),
+        1,
+        "the reload should add one blocking thread: {before:?} before, {after:?} after"
+    );
+    let stopped = Stopped::stop(added[0]);
+    // Still serving and logging.
+    assert_eq!(get(&addr, "a.test", "/one"), (200, "a".to_string()));
+    assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    let asked = Instant::now();
+    // `exit` gives up, and fails the test, when the process is still there after `WAIT`.
+    let (status, stdout) = p.terminate();
+    let took = asked.elapsed();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    assert!(
+        took >= DRAIN_WAIT,
+        "exited {took:?} after SIGTERM: the stopped thread was not what the exit waited for"
+    );
+    assert!(took < WAIT + DRAIN_WAIT, "exited {took:?} after SIGTERM");
+    // The logs were written in full all the same, and said so by saying nothing.
+    assert_eq!(parsed(&rig.log("a")).len(), 1);
+    assert!(
+        !p.seen.iter().any(|l| l.contains("not fully written")),
+        "{:?}",
+        p.seen
+    );
+    // Stdout has the reload, which belongs to no site, and nothing else.
+    assert_eq!(stdout.len(), 1, "{stdout:?}");
     drop(stopped);
 }
 

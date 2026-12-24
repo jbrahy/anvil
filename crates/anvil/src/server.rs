@@ -1106,6 +1106,21 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
     result
 }
 
+/// Runs `future` on `runtime`, then ends the runtime, waiting at most `LOG_DRAIN_WAIT` for
+/// what is still on its blocking pool.
+///
+/// Dropping a runtime waits without limit for every blocking task that has started, so
+/// one stuck on a hung mount or an unanswered name lookup would hold the process open
+/// for ever. Here such a task gets `LOG_DRAIN_WAIT` after `future` returned and is then
+/// left behind: it ends with the process. With nothing stuck this waits no longer than
+/// the drop did.
+#[doc(hidden)]
+pub fn block_on_then_stop<F: Future>(runtime: tokio::runtime::Runtime, future: F) -> F::Output {
+    let out = runtime.block_on(future);
+    runtime.shutdown_timeout(LOG_DRAIN_WAIT);
+    out
+}
+
 /// The shutdown step for the logs, the same wherever `run_opened` ends: stdout and the
 /// site files are drained side by side, each for at most `LOG_DRAIN_WAIT`
 /// (`RequestLog::shutdown`). Names each file not fully written on stderr. Whether stdout
@@ -1817,6 +1832,107 @@ impl StopSignals {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// `block_on_then_stop` on a thread of its own, over a runtime like `anvil run`'s:
+    /// what it returned and how long it took, or None when it has not returned within
+    /// `within`. A call that never returns fails the test that asked, and hangs nothing.
+    fn stop_within<F>(within: Duration, future: F) -> Option<(F::Output, Duration)>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let out = block_on_then_stop(runtime, future);
+            let _ = done.send((out, start.elapsed()));
+        });
+        returned.recv_timeout(within).ok()
+    }
+
+    /// A blocking task that never ends (a write or a name lookup on a hung mount or
+    /// network) is waited for `LOG_DRAIN_WAIT` and then left behind: the exit is held for
+    /// that long and no longer, and the future's value comes back unchanged.
+    /// Regression: the runtime dropped (`block_on` alone), which waits for the blocking
+    /// pool without a limit, so one stuck task holds the process open for ever; or the
+    /// task given less than the whole limit.
+    #[test]
+    fn a_stuck_blocking_task_does_not_hold_exit() {
+        // Held to the end of the test: the task below never ends before that.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            // Running, not merely queued: a task that never started is not waited for.
+            running.await.unwrap();
+            7
+        });
+        let (out, took) = returned.expect("a stuck blocking task held the exit");
+        assert_eq!(out, 7);
+        assert!(
+            took >= LOG_DRAIN_WAIT,
+            "{took:?}: given less than the limit"
+        );
+        drop(hold);
+    }
+
+    /// A blocking task that ends within the limit is waited for to its end (a certificate
+    /// store write in progress is finished, not cut), and the exit takes no longer than
+    /// the task does.
+    /// Regression: the runtime ended without waiting (`shutdown_background`), or the
+    /// whole limit waited whatever is running.
+    #[test]
+    fn a_blocking_task_that_ends_is_waited_for() {
+        // What the task takes: far below the limit, and long enough that an exit that
+        // does not wait is over first.
+        const WORK: Duration = Duration::from_millis(300);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(WORK);
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            running.await.unwrap();
+        });
+        let ((), took) = returned.expect("the exit was held");
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the exit did not wait for a running blocking task"
+        );
+        assert!(took >= WORK, "{took:?}");
+        assert!(
+            took < LOG_DRAIN_WAIT,
+            "{took:?}: the whole limit was waited"
+        );
+    }
+
+    /// With nothing on the blocking pool the exit does not wait at all: an orderly exit
+    /// is as fast as it was. Also with tasks still spawned on the runtime, which end with
+    /// it as before.
+    /// Regression: the limit waited as a fixed pause at every exit.
+    #[test]
+    fn an_exit_with_nothing_stuck_does_not_wait() {
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async {
+            // A connection task that would never end by itself.
+            tokio::spawn(std::future::pending::<()>());
+            "done"
+        });
+        let (out, took) = returned.expect("the exit was held");
+        assert_eq!(out, "done");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
 
     /// Loops that never end, and the senders that keep them so.
     fn stuck(n: usize) -> (Stopped, Vec<watch::Sender<()>>) {
