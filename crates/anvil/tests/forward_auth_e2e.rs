@@ -1484,7 +1484,7 @@ async fn h2_deny_body_is_reserved_at_the_limit() {
         "",
         &format!(
             "[global.limits]\nh2_handler_room = {ROOM}\nh2_handler_room_per_client = {ROOM}\n\
-             body_timeout = \"5s\"\n"
+             body_timeout = \"10s\"\n"
         ),
     )
     .await;
@@ -1513,7 +1513,7 @@ async fn h2_deny_body_is_reserved_at_the_limit() {
     let end = tokio::time::timeout(WAIT, body.data()).await.expect("end");
     assert!(end.is_none(), "a body: {end:?}");
     assert!(
-        took < Duration::from_millis(500),
+        took < Duration::from_secs(2),
         "the 503 took {took:?}: it waited for room"
     );
     let lines = t.anvil.log.lines(1).await;

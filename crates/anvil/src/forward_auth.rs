@@ -211,8 +211,25 @@ async fn ask(
     if body.size_hint().lower() > MAX_AUTH_BODY as u64 {
         return Err(Term::AuthAnswer);
     }
-    let body = read_body(body, stated, deadline).await?;
+    let body = read_fitted(body, stated, deadline).await?;
     Ok(judge(fa, status, parts.headers, Bytes::from(body)))
+}
+
+/// `read_body`, with the buffer cut down to the body's length. A body with no stated
+/// length is read into a buffer that doubles, so it can hold up to twice what was read,
+/// and a refusal page is kept until the client takes it: what is kept must be what the
+/// page's length says, since that length is what HTTP/2 reserves room for.
+async fn read_fitted<B>(
+    body: B,
+    stated: Option<u64>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, Term>
+where
+    B: Body<Data = Bytes>,
+{
+    let mut buf = read_body(body, stated, deadline).await?;
+    buf.shrink_to_fit();
+    Ok(buf)
 }
 
 /// Reads a whole auth answer body into one buffer, by `deadline`. `stated` is the length
@@ -809,6 +826,37 @@ mod tests {
         assert_eq!(read(over, None).await, Err(Term::AuthAnswer));
         static BIG: [u8; MAX_AUTH_BODY + 1] = [0; MAX_AUTH_BODY + 1];
         assert_eq!(read(vec![data(&BIG)], None).await, Err(Term::AuthAnswer));
+    }
+
+    /// [S] Regression caught: a refusal page read without a stated length keeps the
+    /// spare room its buffer grew by, up to twice the page, while HTTP/2 reserves only the
+    /// page's length for it: clients that take nothing then make anvil hold more than
+    /// `h2_handler_room`.
+    #[tokio::test]
+    async fn a_body_that_is_kept_holds_no_more_than_its_length() {
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // One byte past a doubling: the buffer that read it has room for the limit.
+        let len = MAX_AUTH_BODY / 2 + 1;
+        let ones = || -> Vec<_> { (0..len).map(|_| data(b"x")).collect() };
+        let grown = read(ones(), None).await.unwrap();
+        assert_eq!(grown.capacity(), MAX_AUTH_BODY);
+        let kept = read_fitted(Frames(ones().into()), None, deadline())
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), len);
+        assert_eq!(kept.capacity(), len);
+        assert!(kept.iter().all(|b| *b == b'x'));
+        // A stated length that the body falls short of is not kept either.
+        let frames = Frames(vec![data(b"abc")].into());
+        let kept = read_fitted(frames, Some(u64::MAX), deadline())
+            .await
+            .unwrap();
+        assert_eq!(kept, b"abc");
+        assert_eq!(kept.capacity(), 3);
+        // A failure is still a failure.
+        let cut = Frames(vec![data(b"ab"), Err("cut")].into());
+        let got = read_fitted(cut, None, deadline()).await;
+        assert_eq!(got, Err(Term::UpstreamAbort));
     }
 
     /// Regression caught: trailers are kept or end the read early, or a failed body is

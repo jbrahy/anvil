@@ -3,6 +3,7 @@
 //! the handler's largest answer is reserved before it runs and cut down to the answer's
 //! size after. A connection over its share waits for its own streams. A client address over
 //! its share, or any client once the total is gone, waits up to a limit and is refused.
+//! A refusal page, which is whole in memory before it asks, takes room without waiting.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -336,6 +337,36 @@ mod tests {
             assert_eq!(room.client(client).available_permits(), 0);
             assert_eq!(room.total.available_permits(), MIB - PAGE);
         }
+    }
+
+    /// Regression caught: a page that asks without waiting takes room a waiting answer is
+    /// queued for, so a client can keep a handler's answer waiting for as long as it sends
+    /// refused requests; or room a waiter that gave up had gathered never comes back.
+    #[tokio::test]
+    async fn try_reserve_never_overtakes_a_waiter_on_the_total() {
+        let room = Room::new(PAGE, MIB);
+        let (a, b, c) = (ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3"));
+        let (conn_a, conn_b, conn_c) = (room.conn_room(a), room.conn_room(b), room.conn_room(c));
+        let half = PAGE / 2;
+        let one = room.try_reserve(&conn_a, a, half).expect("the first half");
+        let _two = room.try_reserve(&conn_a, a, half).expect("the second");
+        // `b` waits for a whole page: it has its own shares and is queued on the total.
+        let mut waiter = Box::pin(room.reserve(&conn_b, b, PAGE, Duration::from_secs(60)));
+        let queued = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(waiter.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(queued, "the waiter got room that is not there");
+        // Half the total is given back: it goes to the waiter, which still lacks a half.
+        drop(one);
+        assert_eq!(room.total.available_permits(), 0);
+        assert!(room.try_reserve(&conn_c, c, 1).is_none());
+        assert!(room.try_reserve(&conn_c, c, half).is_none());
+        assert_eq!(conn_c.own.available_permits(), MIB);
+        // The waiter goes away: what it had gathered is there for the next page.
+        drop(waiter);
+        assert_eq!(room.total.available_permits(), half);
+        assert!(room.try_reserve(&conn_c, c, half).is_some());
     }
 
     /// Regression caught: an answer without a body is refused when the room is full.
