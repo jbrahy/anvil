@@ -513,6 +513,9 @@ async fn credential_headers_never_reach_the_file() {
         paths,
         ["/healthz/blocked", "/healthz/blocked", "/pay", "/pay2"]
     );
+    // Both of stdout's lines first: a search of text still being written proves nothing.
+    let stdout = tls.anvil.log.lines(2).await;
+    assert_eq!(stdout.len(), 2, "the listener's deny and the refused head");
     for (place, text) in [
         ("the file", text_of(&logs.join("a.log"))),
         ("stdout", tls.anvil.log.text()),
@@ -523,8 +526,6 @@ async fn credential_headers_never_reach_the_file() {
         }
         assert!(!text.contains('?'), "{place} holds a query string");
     }
-    let stdout = tls.anvil.log.lines(2).await;
-    assert_eq!(stdout.len(), 2, "the listener's deny and the refused head");
     credentials_stay_out_of_a_tunnel_line().await;
 }
 
@@ -714,15 +715,20 @@ async fn full_queue_never_blocks_a_request() {
         let held = reload.site_log_held_for_tests("a").unwrap();
         (dropped, held, write_failed)
     };
+    // On a full queue a line is for a moment counted as dropped and as held, so the sum
+    // can pass 50 and three lines can look held: the reading waited for is the settled
+    // one, and the assertions below are on that same reading.
     let first = counts();
     let deadline = tokio::time::Instant::now() + WAIT;
+    let mut reading = first;
     while {
-        let (dropped, held, _) = counts();
-        dropped + held < 50 && tokio::time::Instant::now() < deadline
+        let (dropped, held, _) = reading;
+        !(dropped + held == 50 && held <= 2) && tokio::time::Instant::now() < deadline
     } {
         tokio::time::sleep(Duration::from_millis(5)).await;
+        reading = counts();
     }
-    let (dropped, held, write_failed) = counts();
+    let (dropped, held, write_failed) = reading;
     assert_eq!(
         dropped + held,
         50,

@@ -1031,8 +1031,7 @@ impl SiteLogs {
 
     /// Lines of the file of `site` that are queued or with its writer.
     pub(crate) fn held_of(&self, site: &str) -> Option<usize> {
-        self.sink_for(site)
-            .map(|sink| sink.log.queued_for_tests().0)
+        self.sink_for(site).map(|sink| sink.log.queued().0)
     }
 
     /// Waits (at most 5 s for each file) until every line queued so far was written or
@@ -1871,7 +1870,7 @@ mod tests {
     /// Waits until every line queued so far was handed to the file.
     fn drained(sink: &Sink) -> bool {
         sink.log.flush_for_tests();
-        sink.log.queued_for_tests() == (0, 0)
+        sink.log.queued() == (0, 0)
     }
 
     /// The fastest of three waits for a generation just asked for, each with a 5 s
@@ -1924,7 +1923,7 @@ mod tests {
             log.push_line(line_n(n));
         }
         log.flush_for_tests();
-        assert_eq!(log.queued_for_tests(), (0, 0));
+        assert_eq!(log.queued(), (0, 0));
         let data = disk.data();
         let rest = data
             .strip_prefix("{\"n\":")
@@ -2382,13 +2381,13 @@ mod tests {
             sink.log.push_line(line.clone());
             assert_eq!(sink.log.counters(), (0, 0), "line {n}");
         }
-        assert_eq!(sink.log.queued_for_tests(), (64, QUEUE_BYTES));
+        assert_eq!(sink.log.queued(), (64, QUEUE_BYTES));
         // The 65th is dropped, and so is a line of one byte.
         sink.log.push_line(line.clone());
         assert_eq!(sink.log.counters(), (1, 0));
         sink.log.push_line(b"\n".to_vec());
         assert_eq!(sink.log.counters(), (2, 0));
-        assert_eq!(sink.log.queued_for_tests(), (64, QUEUE_BYTES));
+        assert_eq!(sink.log.queued(), (64, QUEUE_BYTES));
         drop(release);
         assert!(drained(&sink));
         assert_eq!(

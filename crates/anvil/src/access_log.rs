@@ -414,7 +414,7 @@ impl AccessLog {
     }
 
     /// (lines, bytes of capacity) queued or being written.
-    pub(crate) fn queued_for_tests(&self) -> (usize, usize) {
+    pub(crate) fn queued(&self) -> (usize, usize) {
         let q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
         (q.lines, q.bytes)
     }
@@ -773,7 +773,7 @@ mod tests {
     /// Waits until the queue is empty and says whether it is.
     fn drained(log: &AccessLog) -> bool {
         log.flush_for_tests();
-        log.queued_for_tests() == (0, 0)
+        log.queued() == (0, 0)
     }
 
     /// Regression: a client value closing the JSON string or carrying a line break, and
@@ -859,7 +859,7 @@ mod tests {
             log.push_line(line_of(10));
         }
         assert_eq!(log.dropped_for_tests(), 0);
-        assert_eq!(log.queued_for_tests(), (5, 50));
+        assert_eq!(log.queued(), (5, 50));
         // The next is dropped, at once. A push that waited for the output would never
         // return here; the fastest of three is taken so a busy machine cannot fail it.
         let mut fastest = Duration::MAX;
@@ -868,7 +868,7 @@ mod tests {
             log.push_line(line_of(10));
             fastest = fastest.min(t.elapsed());
             assert_eq!(log.dropped_for_tests(), n);
-            assert_eq!(log.queued_for_tests(), (5, 50));
+            assert_eq!(log.queued(), (5, 50));
         }
         assert!(fastest < Duration::from_millis(50), "{fastest:?}");
         drop(release);
@@ -884,17 +884,17 @@ mod tests {
         // Taken by the writer and still counted until it is written.
         log.push_line(line_of(40));
         entered.recv_timeout(SOON).expect("the writer takes line 1");
-        assert_eq!(log.queued_for_tests(), (1, 40));
+        assert_eq!(log.queued(), (1, 40));
         log.push_line(line_of(40));
-        assert_eq!(log.queued_for_tests(), (2, 80));
+        assert_eq!(log.queued(), (2, 80));
         // 120 is over.
         log.push_line(line_of(40));
         assert_eq!(log.dropped_for_tests(), 1);
-        assert_eq!(log.queued_for_tests(), (2, 80));
+        assert_eq!(log.queued(), (2, 80));
         // Exactly 100 is not.
         log.push_line(line_of(20));
         assert_eq!(log.dropped_for_tests(), 1);
-        assert_eq!(log.queued_for_tests(), (3, 100));
+        assert_eq!(log.queued(), (3, 100));
         // One more byte is.
         log.push_line(line_of(1));
         assert_eq!(log.dropped_for_tests(), 2);
@@ -914,7 +914,7 @@ mod tests {
         log.push_line(line_of(300));
         log.push_line(line_of(300));
         assert_eq!(log.dropped_for_tests(), 1);
-        assert_eq!(log.queued_for_tests(), (2, 600));
+        assert_eq!(log.queued(), (2, 600));
         drop(release);
         assert!(drained(&log));
         assert_eq!(lens(&written), [300, 300]);
@@ -938,7 +938,7 @@ mod tests {
         let (log, written) = kept(true, 8, 64);
         log.push_line(line_of(65));
         assert_eq!(log.counters(), (1, 0));
-        assert_eq!(log.queued_for_tests(), (0, 0));
+        assert_eq!(log.queued(), (0, 0));
         // One of exactly the bound is taken.
         log.push_line(line_of(64));
         assert!(drained(&log));
@@ -955,7 +955,7 @@ mod tests {
         // ends, a moment later. Until then a line still goes into the queue.
         let until = Instant::now() + SOON;
         loop {
-            let before = log.queued_for_tests();
+            let before = log.queued();
             log.push_line(line_of(60));
             // The queue holds 8192 and each turn sleeps at least a millisecond, so at most
             // 5000 lines are pushed before the 5 s run out: it cannot fill. Were it to,
@@ -965,16 +965,16 @@ mod tests {
                 0,
                 "the queue filled while the writer's thread was ending"
             );
-            if log.queued_for_tests() == before {
+            if log.queued() == before {
                 break;
             }
-            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            assert!(Instant::now() < until, "{:?}", log.queued());
             std::thread::sleep(Duration::from_millis(1));
         }
-        let before = log.queued_for_tests();
+        let before = log.queued();
         for _ in 0..5 {
             log.push_line(line_of(60));
-            assert_eq!(log.queued_for_tests(), before);
+            assert_eq!(log.queued(), before);
         }
         // Not a drop at either limit, and nothing was written.
         assert_eq!(log.counters(), (0, 0));
@@ -1131,10 +1131,10 @@ mod tests {
         let (log, written, entered, release) = held(4, cap + cap / 2);
         log.push_line(roomy());
         entered.recv_timeout(SOON).expect("the writer takes line 1");
-        assert_eq!(log.queued_for_tests(), (1, cap));
+        assert_eq!(log.queued(), (1, cap));
         log.push_line(roomy());
         assert_eq!(log.counters(), (1, 0));
-        assert_eq!(log.queued_for_tests(), (1, cap));
+        assert_eq!(log.queued(), (1, cap));
         drop(release);
         assert!(drained(&log));
         assert_eq!(lens(&written), [2]);
@@ -1149,7 +1149,7 @@ mod tests {
         log.push_line(line_of(10));
         log.push_line(roomy());
         assert_eq!(log.counters(), (1, 0));
-        assert_eq!(log.queued_for_tests(), (2, 20));
+        assert_eq!(log.queued(), (2, 20));
         drop(release);
         assert!(drained(&log));
 
@@ -1158,17 +1158,17 @@ mod tests {
         assert!(log.shutdown(SOON));
         let until = Instant::now() + SOON;
         loop {
-            let before = log.queued_for_tests();
+            let before = log.queued();
             log.push_line(roomy());
-            if log.queued_for_tests() == before {
+            if log.queued() == before {
                 break;
             }
-            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            assert!(Instant::now() < until, "{:?}", log.queued());
             std::thread::sleep(Duration::from_millis(1));
         }
-        let before = log.queued_for_tests();
+        let before = log.queued();
         log.push_line(roomy());
-        assert_eq!(log.queued_for_tests(), before);
+        assert_eq!(log.queued(), before);
     }
 
     /// Regression: a line taken into the queue after the writer's last look at it (its
@@ -1205,7 +1205,7 @@ mod tests {
         log.stop();
         leaving.recv_timeout(SOON).expect("the writer is leaving");
         log.push_line(line_of(10));
-        assert_eq!(log.queued_for_tests(), (1, 10));
+        assert_eq!(log.queued(), (1, 10));
         drop(release);
         assert!(!log.shutdown(SOON), "one line was never written");
         assert!(!log.written_by(Instant::now() + SOON));
@@ -1234,22 +1234,22 @@ mod tests {
         // (at most 5000 of them in the 5 s, so the queue of 8192 cannot fill).
         let until = Instant::now() + SOON;
         loop {
-            let before = log.queued_for_tests();
+            let before = log.queued();
             log.push_line(line_of(60));
-            if log.queued_for_tests() == before {
+            if log.queued() == before {
                 break;
             }
             assert_eq!(log.counters(), (0, 0));
-            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            assert!(Instant::now() < until, "{:?}", log.queued());
             std::thread::sleep(Duration::from_millis(1));
         }
         // That one was not queued, and is counted.
         assert_eq!(log.counters(), (1, 0));
-        let before = log.queued_for_tests();
+        let before = log.queued();
         for n in 2..=6 {
             log.push_line(line_of(60));
             assert_eq!(log.counters(), (n, 0));
-            assert_eq!(log.queued_for_tests(), before);
+            assert_eq!(log.queued(), before);
         }
         assert!(written.lock().unwrap().is_empty());
     }
@@ -1292,7 +1292,7 @@ mod tests {
         drop(release);
         assert!(log.written_by(Instant::now() + SOON));
         assert_eq!(lens(&written), [10; 3]);
-        assert_eq!(log.queued_for_tests(), (0, 0));
+        assert_eq!(log.queued(), (0, 0));
     }
 
     /// Without a reporter no thread is started for one and `shutdown` has none to wait for.
