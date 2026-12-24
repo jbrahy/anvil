@@ -454,15 +454,11 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     if decision.ambiguous_path {
         log.term = Term::AmbiguousPath;
     }
+    // The names of the upstream and the handler are logged only once the gate has let
+    // the stream on: until then neither was reached.
     match &decision.outcome {
-        Outcome::Proxy { upstream, .. } => {
-            log.outcome = OutcomeKind::Proxy;
-            log.upstream = Some(upstream.clone());
-        }
-        Outcome::Handler { name } => {
-            log.outcome = OutcomeKind::Handler;
-            log.handler = Some(name.clone());
-        }
+        Outcome::Proxy { .. } => log.outcome = OutcomeKind::Proxy,
+        Outcome::Handler { .. } => log.outcome = OutcomeKind::Handler,
         _ => {}
     }
     // Nothing below may answer a gated request before this returns: no handler, no upstream,
@@ -482,13 +478,15 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             let AuthAnswer { parts, term } = *answer;
             log.term = term;
             log.outcome = parts.outcome;
-            // Neither the app nor a handler was reached.
-            log.upstream = None;
-            log.handler = None;
             // Task 9 reserves this body
             return Ok(local(parts, &method, log, limit));
         }
     };
+    match &decision.outcome {
+        Outcome::Proxy { upstream, .. } => log.upstream = Some(upstream.clone()),
+        Outcome::Handler { name } => log.handler = Some(name.clone()),
+        _ => {}
+    }
     // Room for a handler's answer, which is whole in memory until it is taken. Before the
     // payment gate: no verified payment waits for it.
     let mut held = None;

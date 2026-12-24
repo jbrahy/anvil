@@ -23,12 +23,12 @@ use anvil_policy::{AuthDeny, AuthPlan, Decision, ForwardAuth, RequestFacts};
 use anvil_proxy::{ProxyBody, ProxyError, forwarded_client_headers};
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE, TRANSFER_ENCODING,
-    WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE,
+    TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body::Body;
-use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Empty};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -203,20 +203,71 @@ async fn ask(
         return Err(Term::AuthAnswer);
     }
     let (parts, body) = response.into_parts();
-    if !framed_plainly(&parts.headers) {
+    if !framed_plainly(&parts.headers) || !ends_as_stated(status, &parts.headers) {
         return Err(Term::AuthAnswer);
     }
     // A declared length over the limit is refused unread.
+    let stated = body.size_hint().exact();
     if body.size_hint().lower() > MAX_AUTH_BODY as u64 {
         return Err(Term::AuthAnswer);
     }
-    let body = match timeout_at(deadline, Limited::new(body, MAX_AUTH_BODY).collect()).await {
-        Err(_) => return Err(Term::UpstreamTimeout),
-        Ok(Err(e)) if e.is::<LengthLimitError>() => return Err(Term::AuthAnswer),
-        Ok(Err(_)) => return Err(Term::UpstreamAbort),
-        Ok(Ok(body)) => body.to_bytes(),
-    };
-    Ok(judge(fa, status, parts.headers, body))
+    let body = read_body(body, stated, deadline).await?;
+    Ok(judge(fa, status, parts.headers, Bytes::from(body)))
+}
+
+/// Reads a whole auth answer body into one buffer, by `deadline`. `stated` is the length
+/// the answer declared, if it declared one.
+///
+/// Each data frame is copied and dropped, so what is held is the buffer and the one frame
+/// in hand, never the frames (a body sent a byte at a time would otherwise hold a frame's
+/// overhead per byte). The buffer starts at the stated length and never has room for more
+/// than `MAX_AUTH_BODY` bytes. A body that passes that limit is refused at the frame that
+/// passes it (`AuthAnswer`) and the rest is not read. Trailers are dropped. Past the
+/// deadline: `UpstreamTimeout`. A body that fails: `UpstreamAbort`.
+async fn read_body<B>(
+    body: B,
+    stated: Option<u64>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, Term>
+where
+    B: Body<Data = Bytes>,
+{
+    let room = |want: u64| usize::try_from(want).map_or(MAX_AUTH_BODY, |w| w.min(MAX_AUTH_BODY));
+    let mut buf = Vec::new();
+    buf.reserve_exact(stated.map_or(0, room));
+    let mut body = std::pin::pin!(body);
+    loop {
+        let frame = match timeout_at(deadline, body.frame()).await {
+            Err(_) => return Err(Term::UpstreamTimeout),
+            Ok(None) => return Ok(buf),
+            Ok(Some(Err(_))) => return Err(Term::UpstreamAbort),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        // Not data: trailers, which are no part of the answer.
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let total = buf.len() + data.len();
+        if total > MAX_AUTH_BODY {
+            return Err(Term::AuthAnswer);
+        }
+        if total > buf.capacity() {
+            // Doubling, as `Vec` grows, but never past the limit.
+            let want = total.max(buf.capacity() * 2).min(MAX_AUTH_BODY);
+            buf.reserve_exact(want - buf.len());
+        }
+        buf.extend_from_slice(&data);
+    }
+}
+
+/// True when the answer says where it ends: it has a `Content-Length` or a
+/// `Transfer-Encoding`, or it is a 204, which has no body. An answer with neither ends
+/// when the auth connection closes, so a whole one cannot be told from one that was cut:
+/// anvil takes no verdict from it.
+fn ends_as_stated(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::NO_CONTENT
+        || headers.contains_key(CONTENT_LENGTH)
+        || headers.contains_key(TRANSFER_ENCODING)
 }
 
 /// True when the answer has no `Transfer-Encoding`, or exactly one: `chunked`. The HTTP
@@ -687,6 +738,124 @@ mod tests {
             &["chunked "],
         ] {
             assert!(!with(bad), "{bad:?}");
+        }
+    }
+
+    /// A body that yields scripted frames.
+    struct Frames(std::collections::VecDeque<Result<http_body::Frame<Bytes>, &'static str>>);
+
+    impl Body for Frames {
+        type Data = Bytes;
+        type Error = anvil_proxy::BoxError;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(|f| f.map_err(Into::into)))
+        }
+    }
+
+    fn data(bytes: &'static [u8]) -> Result<http_body::Frame<Bytes>, &'static str> {
+        Ok(http_body::Frame::data(Bytes::from_static(bytes)))
+    }
+
+    async fn read(
+        frames: Vec<Result<http_body::Frame<Bytes>, &'static str>>,
+        stated: Option<u64>,
+    ) -> Result<Vec<u8>, Term> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        read_body(Frames(frames.into()), stated, deadline).await
+    }
+
+    /// [S] Regression caught: the body read keeps every frame it was given (65536
+    /// one-byte frames held megabytes), or its one buffer grows past the limit. Whatever
+    /// the frames and whatever length was stated, the buffer never holds more than
+    /// `MAX_AUTH_BODY` bytes of capacity.
+    #[tokio::test]
+    async fn body_is_read_into_one_buffer_no_larger_than_the_limit() {
+        let ones = || -> Vec<_> { (0..MAX_AUTH_BODY).map(|_| data(b"x")).collect() };
+        // At the limit, one byte a frame, with no length stated: the growth case.
+        let body = read(ones(), None).await.unwrap();
+        assert_eq!(body.len(), MAX_AUTH_BODY);
+        assert!(body.iter().all(|b| *b == b'x'));
+        assert_eq!(body.capacity(), MAX_AUTH_BODY);
+        // A stated length is the whole allocation.
+        let body = read(vec![data(b"abc"), data(b"de")], Some(5))
+            .await
+            .unwrap();
+        assert_eq!(body, b"abcde");
+        assert_eq!(body.capacity(), 5);
+        // A stated length over the limit, or one that is wrong, never sizes the buffer
+        // past the limit.
+        let body = read(vec![data(b"abc")], Some(u64::MAX)).await.unwrap();
+        assert_eq!(body, b"abc");
+        assert_eq!(body.capacity(), MAX_AUTH_BODY);
+        let body = read(vec![], None).await.unwrap();
+        assert!(body.is_empty());
+        assert_eq!(body.capacity(), 0);
+        // One byte over: refused at the frame that passes the limit, the rest unread.
+        let mut over = ones();
+        over.push(data(b"y"));
+        over.push(Err("never polled"));
+        assert_eq!(read(over, None).await, Err(Term::AuthAnswer));
+        static BIG: [u8; MAX_AUTH_BODY + 1] = [0; MAX_AUTH_BODY + 1];
+        assert_eq!(read(vec![data(&BIG)], None).await, Err(Term::AuthAnswer));
+    }
+
+    /// Regression caught: trailers are kept or end the read early, or a failed body is
+    /// taken as a whole one.
+    #[tokio::test]
+    async fn body_read_ignores_trailers_and_fails_on_an_error() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-user", HeaderValue::from_static("root"));
+        let frames = vec![
+            data(b"ab"),
+            Ok(http_body::Frame::trailers(trailers)),
+            data(b"cd"),
+        ];
+        assert_eq!(read(frames, None).await.unwrap(), b"abcd");
+        let cut = vec![data(b"ab"), Err("cut")];
+        assert_eq!(read(cut, None).await, Err(Term::UpstreamAbort));
+    }
+
+    /// Regression caught: a body that never ends holds the request past the deadline.
+    #[tokio::test]
+    async fn body_read_stops_at_the_deadline() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let got = read_body(Stalled, None, deadline).await;
+        assert_eq!(got, Err(Term::UpstreamTimeout));
+    }
+
+    /// A body whose next frame never comes.
+    struct Stalled;
+
+    impl Body for Stalled {
+        type Data = Bytes;
+        type Error = anvil_proxy::BoxError;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Regression caught: an answer with no stated end is read as a whole one, or a
+    /// normal answer is taken for one.
+    #[test]
+    fn an_end_is_stated_by_a_length_a_coding_or_a_204() {
+        let with = |status: u16, pairs: &[(&str, &str)]| {
+            ends_as_stated(StatusCode::from_u16(status).unwrap(), &headers(pairs))
+        };
+        assert!(with(200, &[("content-length", "0")]));
+        assert!(with(401, &[("content-length", "7")]));
+        assert!(with(200, &[("transfer-encoding", "chunked")]));
+        assert!(with(204, &[]));
+        for status in [200, 201, 205, 401, 403] {
+            assert!(!with(status, &[]), "{status}");
+            assert!(!with(status, &[("connection", "close")]), "{status}");
         }
     }
 

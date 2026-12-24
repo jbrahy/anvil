@@ -1268,3 +1268,141 @@ async fn body_sent_while_auth_is_asked_reaches_the_app() {
     assert_eq!(got.body, b"first-rest");
     assert!(only(&t.auth).body.is_empty());
 }
+
+/// [S] Regression caught: a refusal sent in many small chunks is refused or cut although
+/// its body is within the limit, or is read past the limit. 65536 bytes in one-byte
+/// chunks are relayed whole; one more byte is a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_body_in_one_byte_chunks_at_the_limit_and_one_over() {
+    const LIMIT: usize = 65536;
+    let t = setup(
+        |q| {
+            let len = match q.header("x-forwarded-uri").as_deref() {
+                Some("/at") => LIMIT,
+                _ => LIMIT + 1,
+            };
+            let mut out =
+                b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for byte in page(len) {
+                out.extend_from_slice(b"1\r\n");
+                out.push(byte);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+            vec![Step::Write(out)]
+        },
+        "",
+        "",
+    )
+    .await;
+
+    let r = t.anvil.roundtrip(&request("GET", "/at", &[])).await;
+    assert_eq!(r.status, 401);
+    assert!(
+        r.body == page(LIMIT),
+        "the body differs: {} bytes",
+        r.body.len()
+    );
+    let r = t.anvil.roundtrip(&request("GET", "/over", &[])).await;
+    assert_eq!(r.status, 503);
+    assert!(r.body.is_empty(), "{} bytes", r.body.len());
+    let lines = t.anvil.log.lines(2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["auth"], "denied", "{}", lines[0]);
+    assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+}
+
+/// [S] Regression caught: an auth answer with neither `Content-Length` nor
+/// `Transfer-Encoding` is taken as a verdict. It ends when the connection closes, so a
+/// whole answer cannot be told from one that was cut. A 204 has no body and needs no
+/// length; a stated length of zero is a stated end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_without_a_stated_end_is_503() {
+    let t = setup(
+        |q| {
+            let head = match q.header("x-forwarded-uri").as_deref() {
+                Some("/old-401") => "HTTP/1.0 401 Unauthorized\r\n\r\nsign in",
+                Some("/old-200") => "HTTP/1.0 200 OK\r\nX-User: alice\r\n\r\n",
+                Some("/close-401") => {
+                    "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\nsign in"
+                }
+                Some("/close-200") => {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nX-User: alice\r\n\r\n"
+                }
+                Some("/204") => "HTTP/1.1 204 No Content\r\nX-User: alice\r\n\r\n",
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-User: alice\r\n\r\n",
+            };
+            vec![Step::Write(head.as_bytes().to_vec()), Step::Close]
+        },
+        COPY_USER,
+        "",
+    )
+    .await;
+
+    for path in ["/old-401", "/old-200", "/close-401", "/close-200"] {
+        let r = t.anvil.roundtrip(&request("GET", path, &[])).await;
+        assert_eq!(r.status, 503, "{path}: {r:?}");
+        assert!(r.body.is_empty(), "{path}: {r:?}");
+    }
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    for path in ["/204", "/zero"] {
+        let r = t.anvil.roundtrip(&request("GET", path, &[])).await;
+        assert_eq!(r.status, 200, "{path}: {r:?}");
+    }
+    let got = t.app.seen();
+    assert_eq!(got.len(), 2, "{got:?}");
+    for g in &got {
+        assert_eq!(values(g, "x-user"), ["alice"], "{g:?}");
+    }
+    let lines = t.anvil.log.lines(6).await;
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    for line in &lines[..4] {
+        assert_gate_line(line, "error", "auth_answer", Some("auth"));
+    }
+    for line in &lines[4..] {
+        assert_eq!(line["auth"], "allowed", "{line}");
+    }
+}
+
+/// Regression caught: a stream the client resets while the auth service is asked is
+/// logged as if the app had been reached. Neither the app nor a handler ran: the line
+/// names neither, as on HTTP/1, and the question's connection is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_reset_during_the_gate_names_no_upstream() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = h2_setup(
+        move |_| {
+            let mut steps = vec![Step::Until(held.clone())];
+            steps.extend(answer(200, &[], b""));
+            steps
+        },
+        "timeout = \"30s\"",
+    )
+    .await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("https://a.test/account")
+        .body(())
+        .unwrap();
+    let mut send = t.send.clone().ready().await.unwrap();
+    let (resp, mut tx) = send.send_request(req, false).unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    tx.send_reset(h2::Reason::CANCEL);
+    drop(resp);
+
+    // Logged while the auth service still holds its answer.
+    let lines = t.anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["proto"], "h2", "{line}");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    assert!(line["status"].is_null(), "{line}");
+    assert!(line["upstream"].is_null(), "{line}");
+    assert!(line["handler"].is_null(), "{line}");
+    release.send(true).unwrap();
+    until("the auth connection closes", || t.auth.live() == 0).await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    t.conn.abort();
+}
