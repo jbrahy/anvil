@@ -1406,6 +1406,36 @@ fn skip_is_false_for_a_denied_request() {
     }
 }
 
+/// Regression: a limit the operator wrote that answers with a redirect or a response
+/// below 400 (or does anything but deny) leaving its throttled requests without a line.
+#[test]
+fn skip_is_false_for_a_request_that_matched_a_rate_condition() {
+    const RULES: &str = r#"
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/redirect" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ redirect = { location = "https://b.example/", status = 302 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/respond" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/mark" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ set_header = { name = "x-slow", value = "1" } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/quiet" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } }] }
+then = [{ respond = { status = 204 } }]
+"#;
+    let p = logged_policy(HEALTH_LOG, RULES);
+    let skipped = |path: &str| {
+        let r = req("a.example", path);
+        p.evaluate("l", &r.facts(&Method::GET), &Nine).skip_log
+    };
+    for path in ["/healthz/redirect", "/healthz/respond", "/healthz/mark"] {
+        assert!(!skipped(path), "{path}");
+    }
+    // A rate condition that does not match changes nothing.
+    assert!(skipped("/healthz/quiet"));
+}
+
 /// An `[x402]` section and a site rule that gates `/healthz/paid`; the request then goes on
 /// to the upstream. `/healthz/paid-deny` is gated and then denied.
 const PAID_RULES: &str = r#"
@@ -1502,8 +1532,8 @@ fn explain_states_skip_when() {
     use anvil_policy::SKIP_WHEN;
     assert_eq!(
         SKIP_WHEN,
-        "the request was not denied, it did not become a tunnel (an upgrade), term is ok, \
-         the status is from 100 to 399 and the payment gate did not run"
+        "the request was not denied and matched no rate condition, it did not become a tunnel \
+         (an upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run"
     );
     let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
     let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");

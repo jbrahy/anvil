@@ -3337,10 +3337,11 @@ the prefixes. It is a plain string prefix, not a path segment: `/healthz` also c
 `/healthz-anything`. `/healthz/` is narrower, but does not cover `/healthz` itself. A matching
 line is left out only when:
 
-> the request was not denied, it did not become a tunnel (an upgrade), term is ok, the status is
-> from 100 to 399 and the payment gate did not run
+> the request was not denied and matched no rate condition, it did not become a tunnel (an
+> upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run
 
-So a deny, a tarpit, an error, a charge and every tunnel are still written. A site has at most 32
+A rule with a `rate` condition that matched counts whatever it then did (a redirect, a response,
+a header). So a deny, a tarpit, a rate match, an error, a charge and every tunnel are still written. A site has at most 32
 prefixes of at most 1024 bytes. `skip` does not filter stdout.
 
 ### Files, modes and owners

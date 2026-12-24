@@ -123,12 +123,13 @@ pub struct Decision {
 }
 
 /// When a line that matched a `skip` prefix is really left out.
-pub const SKIP_WHEN: &str = "the request was not denied, it did not become a tunnel (an upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run";
+pub const SKIP_WHEN: &str = "the request was not denied and matched no rate condition, it did not become a tunnel (an upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run";
 
 /// The part of `SKIP_WHEN` only the finished line knows. `term_ok`: the line's `term` is
 /// `ok`. `gated`: its `x402` is not null. `tunnel`: its `outcome` is `upgrade`; a tunnel
 /// is never left out, however it ended, because its 101 says nothing of the hours and
-/// bytes that followed. "Not denied" is already in `Decision::skip_log`.
+/// bytes that followed. "Not denied" and "no rate condition" are already in
+/// `Decision::skip_log`.
 pub fn skip_applies(term_ok: bool, status: Option<u16>, gated: bool, tunnel: bool) -> bool {
     term_ok && !gated && !tunnel && status.is_some_and(|s| (100..=399).contains(&s))
 }
@@ -257,6 +258,9 @@ struct Walk<'t> {
     tracked: BTreeMap<String, Key>,
     /// The last `rate` matcher that matched on the way to the current rule.
     limit: Option<(String, RateCounter)>,
+    /// A rule matched through a `rate` condition, whatever it then did. Unlike `limit` it
+    /// stays when the rule's effects are rolled back.
+    rate_matched: bool,
     /// A rule's two path views disagreed: the request is refused.
     ambiguous: bool,
     /// See `Decision::real_ip_header`.
@@ -422,6 +426,7 @@ impl Policy {
             tracks: Vec::new(),
             tracked: BTreeMap::new(),
             limit: None,
+            rate_matched: false,
             ambiguous: false,
             real_ip_header: false,
             trace,
@@ -496,7 +501,9 @@ impl Policy {
         // So is one the payment gate ran on: a charge, or a demand for one, leaves a line.
         let denied = matches!(outcome, Outcome::Deny { .. } | Outcome::Tarpit { .. });
         let skipped_by = match &routed {
-            Some((_, site)) if !denied && w.payment.is_none() => site.skip_prefix(req.path),
+            Some((_, site)) if !denied && !w.rate_matched && w.payment.is_none() => {
+                site.skip_prefix(req.path)
+            }
             _ => None,
         };
         if let Some(t) = w.trace.as_deref_mut() {
@@ -627,6 +634,7 @@ impl Policy {
             );
             if last_hit.is_some() {
                 w.limit = last_hit;
+                w.rate_matched = true;
             }
             let result = self.apply(rule, req, w, listener_phase);
             if let Some(t) = w.trace.as_deref_mut() {
