@@ -1449,10 +1449,11 @@ idle pooled connections or open tunnels fill the cap, since neither is in flight
 from before it, tunnels included, count against the new limit. Old idle ones count too, so
 on a tight cap a reload can cause `upstream_limit` 502s for up to 90s. The count passes
 from one running config to the next only: an upstream removed by one reload and added back
-by a later one starts at 0. A [`forward_auth`](#forward_auth) upstream's connections are
-counted apart, so for up to 90s after a reload that changes an upstream's role under one name
-(longer while old requests still run), up to twice the cap can be open. Past it a new connection fails at once with 502
-(`upstream_limit`; 503 for a `forward_auth` question) instead of queueing. Idle pooled connections are closed after 90s,
+by a later one starts at 0. Past the cap a new connection fails at once with 502
+(`upstream_limit`; 503 for a `forward_auth` question) instead of queueing. A
+[`forward_auth`](#forward_auth) upstream's connections are counted apart, so for up to 90s
+after a reload that changes an upstream's role under one name (longer while old requests still
+run), up to twice the cap can be open. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
 ### max_requests_per_client
@@ -3387,7 +3388,7 @@ never contacted. It fails closed.
 Start with the access log. A gated request's line has `auth`, and `term` says why:
 
 ```sh
-grep '"auth":"error"' access.log | tail
+grep -E '"auth":"(error|conflict)"|"term":"handler_limit"' access.log | tail
 ```
 
 Here `access.log` is wherever you send anvil's standard output. Every row below with
@@ -3395,9 +3396,9 @@ Here `access.log` is wherever you send anvil's standard output. Every row below 
 
 | `term` | What happened | Look first at |
 |---|---|---|
-| `upstream_connect` | anvil could not connect, or the TLS handshake or certificate check failed. | Is the auth service up and reachable? For TLS, see [TLS to the auth service](#tls-to-the-auth-service). |
+| `upstream_connect` | The connection was refused, `connect_timeout` ran out, or the TLS handshake or certificate check failed. | Is the auth service up and reachable? For TLS, see [TLS to the auth service](#tls-to-the-auth-service). |
 | `no_server` | Every server of the auth upstream is marked down, or its name does not resolve. | The auth service, then DNS. |
-| `upstream_timeout` | No whole answer within `timeout` (default 2s), or within the upstream's own limits. | Is the auth service slow or stuck? |
+| `upstream_timeout` | No whole answer within the action's `timeout` (default 2s) or the upstream's `timeout`. | Is the auth service slow or stuck? Or is its host down or firewalled, so that connecting gets no reply? See [Sizing the auth upstream](#sizing-the-auth-upstream). |
 | `upstream_abort` | It closed or reset the connection early, or what it sent is not valid HTTP. | The auth service's own log. |
 | `auth_answer` | It answered, but not with a verdict anvil accepts. | [Verdicts](#verdicts). A redirect, a 404 or a 500 from the auth service ends here. |
 | `upstream_client_limit` | This client already has its share of questions in flight. | [Sizing the auth upstream](#sizing-the-auth-upstream). |
@@ -3424,7 +3425,8 @@ servers = ["10.0.0.5:8080"]
 
 [upstreams.auth]
 servers = ["10.0.0.9:9091"]
-max_requests_per_client = 64
+max_requests_per_client = 32
+connect_timeout = "500ms"   # below the action's timeout: see Sizing the auth upstream
 
 [sites.app]
 upstream = "app"
@@ -3618,7 +3620,8 @@ dropped, `Location` and CORS headers included.
 With `on_deny = { redirect }`: a 302 to the fixed target for both 401 and 403, with
 `Cache-Control: no-store`, an empty body and nothing from the auth answer, so a `Set-Cookie`
 from the auth service is lost. There is no return-to parameter. The target must be public:
-a gated login page redirects to itself forever. So does a signed-in but forbidden user.
+a gated login page redirects to itself forever. A signed-in but forbidden user is also sent
+to the login page, and loops if that page sends them straight back.
 
 Of your response rules, only `set_header` with `always = true` applies to these answers and to
 the gate's 503. Where such a rule sets a header the gate also states (`Content-Type`,
@@ -3655,14 +3658,23 @@ apply to them, and each refusal by a limit is a 503.
 - **Set `max_requests_per_client`.** Left unset it is an eighth of the live limit: 8 at
   startup. One HTTP/2 connection can have 100 requests at once, so a browser loading a gated
   page can get 503 `upstream_client_limit`. Set it to what one client may really have in
-  flight, at most `max_connections` (for example 64 or more for browsers). Clients behind one
-  address share it; behind a balancer or CDN, use `set_real_ip`.
+  flight (for example 32 or more for browsers), at most `max_connections`. The closer it is to
+  the live limit, the less it protects other clients: one client can then fill the limit and
+  everyone else gets `upstream_overload`. Clients behind one address share it; behind a
+  balancer or CDN, use `set_real_ip`.
 - **The live limit** ([adaptive upstream limit](#adaptive-upstream-limit)) starts at 64 and
   learns from how fast the auth service answers.
 - **The connection cap** is `max_connections` when set. Unset, it is the larger of 1024 and 4
   times the live limit, or 1024 with `adaptive_limit = false`.
 - **Time.** `timeout` in the action bounds the whole question. The upstream's `connect_timeout`
   and `timeout` (up to the response head) apply too; the shorter wins.
+- **Set `connect_timeout` below the action's `timeout`.** It defaults to 3s and the action's
+  `timeout` to 2s. So when a server's host is down or a firewall drops the packets, the gate
+  gives up first: the log says `upstream_timeout`, the failed connect is not counted against
+  the server, and it is **never marked down**. With several servers, its share of questions
+  keeps timing out. With `connect_timeout` shorter (for example `"500ms"`), the line says
+  `upstream_connect` and three failures in a row mark the server down. A
+  [health check](#health-checks) finds such a server too.
 - **A rate rule is the brake.** A client that opens gated requests and leaves still costs the
   auth service questions. Limit by `http_req_rate`: `http_err_rate` does not count a request
   that got no answer.
