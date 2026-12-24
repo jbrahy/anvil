@@ -149,3 +149,38 @@ pub async fn until(what: &str, done: impl Fn() -> bool) {
     .await
     .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
 }
+
+/// Like `start`, with the built-in handlers known to the policy (a `handler` rule for a
+/// `[handlers.static_files.<name>]` loads), and, with `http01`, the listener answering
+/// that store's pending HTTP-01 tokens on its own port.
+pub async fn start_full(config: &str, http01: Option<Arc<anvil::AcmeChallenges>>) -> Anvil {
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, config).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    let names = anvil_handlers::builtin(&loaded.config).unwrap().names();
+    let policy = Policy::compile_with_handlers(&loaded, &names).unwrap_or_else(|d| panic!("{d:?}"));
+    let reload = ReloadHandle::new(&loaded, policy, None).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let listeners = vec![ListenerSpec {
+        name: loaded.config.listeners[0].name.clone(),
+        socket,
+        tls: None,
+        http01: http01.map(|challenges| anvil::Http01 {
+            challenges,
+            port: addr.port(),
+        }),
+    }];
+    tokio::spawn(serve(reload.clone(), listeners, access.clone()));
+    Anvil {
+        addr,
+        log,
+        access,
+        reload,
+        config_path: path,
+        _dir: dir,
+    }
+}

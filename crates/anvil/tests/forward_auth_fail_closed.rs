@@ -1959,6 +1959,11 @@ async fn a_question_leaves_no_socket_waiting() {
             auth.assert_one_question_per_connection(4, &what);
             match time_wait(auth.addr.port()) {
                 Some(waiting) => assert_eq!(waiting, 0, "{what}: sockets in TIME_WAIT"),
+                // On Linux the table is `/proc/net/tcp`: a run that cannot read it has
+                // checked nothing, and says so by failing.
+                None if cfg!(target_os = "linux") => {
+                    panic!("{what}: /proc/net/tcp cannot be read, so nothing was checked")
+                }
                 // macOS gives a test binary no TCP sockets to list. The port is printed
                 // so that it can be looked up by hand (`netstat -an | grep TIME_WAIT`)
                 // within the 30 s such a socket would wait.
