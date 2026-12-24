@@ -1845,9 +1845,21 @@ fn validate_v_lists_forward_auth() {
         .filter(|l| !l.starts_with("forward_auth "))
         .collect();
     let dir_of = |p: &Path| p.parent().unwrap().to_str().unwrap().to_owned();
+    // On Linux the sandbox preview grants the process's own `/proc` directory, whose
+    // number differs between the two runs.
+    let without_pid = |out: String| -> Vec<String> {
+        out.lines()
+            .map(|l| match l.split_once("/proc/") {
+                Some((head, pid)) if pid.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("{head}/proc/<pid>")
+                }
+                _ => l.to_owned(),
+            })
+            .collect()
+    };
     assert_eq!(
-        rest.join("\n").replace(&dir_of(&cfg), "<dir>"),
-        without.trim_end().replace(&dir_of(&bare), "<dir>"),
+        without_pid(rest.join("\n").replace(&dir_of(&cfg), "<dir>")),
+        without_pid(without.trim_end().replace(&dir_of(&bare), "<dir>")),
     );
 }
 
