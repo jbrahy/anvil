@@ -1602,6 +1602,20 @@ struct Unread {
     stderr: BufReader<std::io::PipeReader>,
     /// The test's own end for writing to the same pipe.
     writer: std::io::PipeWriter,
+    /// The address of the listener `http`.
+    addr: String,
+}
+
+impl Unread {
+    /// Everything left on stderr, once the process has ended: the test's own end for
+    /// writing is closed first.
+    fn stderr_to_end(&mut self, into: &mut String) {
+        drop(std::mem::replace(
+            &mut self.writer,
+            std::io::pipe().unwrap().1,
+        ));
+        self.stderr.read_to_string(into).unwrap();
+    }
 }
 
 impl Drop for Unread {
@@ -1653,6 +1667,7 @@ fn spawn_unread_on(rig: &Rig, stdout: Stdio, more: &str) -> Unread {
         child,
         stderr: BufReader::new(reader),
         writer,
+        addr: String::new(),
     };
     // Read on a thread of its own: a start that says nothing fails here instead of
     // hanging. The thread hands the pipe back once it has seen both lines.
@@ -1662,19 +1677,21 @@ fn spawn_unread_on(rig: &Rig, stdout: Stdio, more: &str) -> Unread {
     );
     let (seen, started) = channel();
     std::thread::spawn(move || {
-        let (mut socket, mut listener) = (false, false);
+        let (mut socket, mut listener) = (false, String::new());
         let mut line = String::new();
-        while !(socket && listener) {
+        while !socket || listener.is_empty() {
             line.clear();
             if stderr.read_line(&mut line).unwrap_or(0) == 0 {
                 return;
             }
             socket |= line.contains("anvil: admin socket on");
-            listener |= line.contains("anvil: listener");
+            if let Some(addr) = line.strip_prefix("anvil: listener \"http\" on ") {
+                listener = addr.trim().to_string();
+            }
         }
-        let _ = seen.send(stderr);
+        let _ = seen.send((stderr, listener));
     });
-    unread.stderr = started
+    (unread.stderr, unread.addr) = started
         .recv_timeout(WAIT)
         .expect("anvil did not announce its listener and admin socket");
     unread
@@ -2210,6 +2227,113 @@ fn a_full_stderr_does_not_hold_a_reload_with_a_bad_certificate_directory() {
     }
     let answer = answered(&rig.socket, "{\"cmd\":\"reopen-logs\"}");
     assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// Gives the site `a` the answer `a<n>`, sends SIGHUP and waits until it is served: the
+/// `n`th reload asked for that way has then applied. From 1 on.
+fn sighup_and_wait(p: &Unread, rig: &Rig, n: usize) {
+    let answer = |n: usize| match n {
+        0 => "body = \"a\"".to_string(),
+        n => format!("body = \"a{n}\""),
+    };
+    let text = text_of(&rig.config);
+    assert!(text.contains(&answer(n - 1)), "{text}");
+    std::fs::write(&rig.config, text.replace(&answer(n - 1), &answer(n))).unwrap();
+    signal(p.child.id(), Signal::SIGHUP);
+    let end = Instant::now() + WAIT;
+    while get(&p.addr, "x.test", "/").1 != format!("a{n}") {
+        assert!(Instant::now() < end, "SIGHUP {n} did not reload");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stderr is a full pipe nobody reads and SIGHUP has reloaded `hups` times, each with a
+/// warning to write when `warns`: every one of them applied, and SIGTERM still ends the
+/// process in order, within its limit.
+/// Regression: the outcome of a SIGHUP reload written by the main task, which then polls
+/// neither the next SIGHUP nor SIGTERM.
+fn sighup_with_a_full_stderr(hups: usize, warns: bool) {
+    let rig = Rig::new();
+    let mut p = spawn_unread(&rig);
+    if !warns {
+        let list = rig.config.with_file_name("proxies.txt");
+        std::fs::write(list, "10.0.0.0/8\n").unwrap();
+    }
+    fill(&p.writer);
+    for n in 1..=hups {
+        sighup_and_wait(&p, &rig, n);
+    }
+    let (code, took) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    assert!(took < EXIT_LIMIT, "{took:?}");
+    // The outcomes still wait for stderr, and the exit gives them its margin.
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+}
+
+#[test]
+fn a_full_stderr_after_a_sighup_does_not_hold_sigterm() {
+    sighup_with_a_full_stderr(1, false);
+}
+
+#[test]
+fn a_full_stderr_after_five_sighups_does_not_hold_sigterm() {
+    sighup_with_a_full_stderr(5, false);
+}
+
+#[test]
+fn a_full_stderr_after_a_sighup_that_warns_does_not_hold_sigterm() {
+    sighup_with_a_full_stderr(1, true);
+}
+
+#[test]
+fn a_full_stderr_after_five_sighups_that_warn_does_not_hold_sigterm() {
+    sighup_with_a_full_stderr(5, true);
+}
+
+/// With stderr read, each SIGHUP reload writes its certificate lines, its warning and its
+/// outcome once each, in that order, a failed one its errors after its outcome, and the
+/// outcome of a reload that SIGTERM follows at once is there when the process has ended.
+#[test]
+fn sighup_lines_come_once_and_in_order() {
+    let rig = Rig::new();
+    let more = tls_with_a_bad_certificate_directory(&rig);
+    let mut p = spawn_unread_on(&rig, Stdio::null(), &more);
+    let kinds = |lines: &[String]| -> Vec<&'static str> {
+        lines
+            .iter()
+            .filter(|l| !l.starts_with("anvil: listener"))
+            .map(|l| match l.as_str() {
+                l if l.contains("not a certificate directory; skipped") => "stray",
+                l if l.contains("certificate directory failed to load") => "broken",
+                l if l.contains("every address in it") => "proxies",
+                "anvil: reloaded\n" => "reloaded",
+                l => panic!("an unexpected line: {l:?}"),
+            })
+            .collect()
+    };
+    for n in 1..=3 {
+        sighup_and_wait(&p, &rig, n);
+        let mut got = kinds(&lines_until(&mut p, "anvil: reloaded"));
+        // The two directories come in the order the store listed them.
+        got[..2].sort_unstable();
+        assert_eq!(got, ["broken", "stray", "proxies", "reloaded"]);
+    }
+    let good = text_of(&rig.config);
+    std::fs::write(&rig.config, "[[listeners]]\n").unwrap();
+    signal(p.child.id(), Signal::SIGHUP);
+    let failed = "anvil: reload failed, keeping the running config\n";
+    let lines = lines_until(&mut p, "anvil: reload failed");
+    assert_eq!(lines, [failed]);
+    let lines = lines_until(&mut p, "anvil:   ");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    // The next reload's lines follow whatever other errors the failed one had.
+    std::fs::write(&rig.config, good).unwrap();
+    sighup_and_wait(&p, &rig, 4);
+    let (code, _) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    let mut rest = String::new();
+    p.stderr_to_end(&mut rest);
+    assert_eq!(rest.matches("anvil: reloaded\n").count(), 1, "{rest}");
 }
 
 /// Writes the rig's config with `files` sites, `s00` on, each with a log file of its own.

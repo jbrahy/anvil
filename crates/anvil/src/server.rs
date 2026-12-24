@@ -4,7 +4,7 @@ use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
-use crate::drain::warn_aside;
+use crate::drain::{OutcomeWriter, flush_aside, warn_aside};
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
@@ -1131,9 +1131,13 @@ struct Ending(Option<tokio::runtime::Runtime>);
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take()
-            && end_within(runtime, LOG_DRAIN_WAIT)
-        {
+        let Some(runtime) = self.0.take() else {
+            return;
+        };
+        let cut_off = end_within(runtime, LOG_DRAIN_WAIT);
+        // What a reload last had to say, on a stderr that is read.
+        flush_aside(SHUTDOWN_MARGIN);
+        if cut_off {
             note_and_wait(format!(
                 "anvil: work still running {} s after serving ended was cut off at exit",
                 LOG_DRAIN_WAIT.as_secs()
@@ -1853,13 +1857,15 @@ fn hangup_mask(how: nix::sys::signal::SigmaskHow) -> io::Result<()> {
     nix::sys::signal::pthread_sigmask(how, Some(&set), None).map_err(io::Error::from)
 }
 
-/// Reloads on every SIGHUP, reporting to stderr. Never returns.
+/// Reloads on every SIGHUP, reporting to stderr without waiting for it: this runs on the
+/// main task, which also takes the stop signals. Never returns.
 #[cfg(unix)]
 async fn reload_signals(
     reload: ReloadHandle,
     mut hup: tokio::signal::unix::Signal,
 ) -> io::Result<()> {
-    crate::runtime::reload_on(&reload, async || hup.recv().await, &mut io::stderr()).await;
+    let mut out = OutcomeWriter::default();
+    crate::runtime::reload_on(&reload, async || hup.recv().await, &mut out).await;
     std::future::pending().await
 }
 
