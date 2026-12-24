@@ -1389,6 +1389,9 @@ pub(crate) struct LogPlan {
     routes: BTreeMap<String, Arc<Sink>>,
 }
 
+/// A file's path, its counters and what was last reported of them.
+type Report = (PathBuf, LogWatch, Arc<Mutex<(u64, u64)>>);
+
 /// Every site log file of the running process: which site writes where, the writers and
 /// the one reporter.
 pub(crate) struct SiteLogs {
@@ -1725,7 +1728,7 @@ impl SiteLogs {
 
     /// The path, counters and what was last reported of every file in use or draining.
     /// The list's lock is let go before this returns.
-    fn reports(&self) -> Vec<(PathBuf, LogWatch, Arc<Mutex<(u64, u64)>>)> {
+    fn reports(&self) -> Vec<Report> {
         let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
         let active = files
             .active
