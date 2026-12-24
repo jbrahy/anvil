@@ -1,7 +1,8 @@
 //! Per-site access log files end to end, in process: which lines go to a site's file and
-//! which stay on stdout, what `skip` leaves out, what never reaches a file, and that a file
-//! nobody drains holds no request. Each test gets a log directory of its own, made as an
-//! operator makes it (dedicated, mode 0750).
+//! which stay on stdout, what `skip` leaves out, what never reaches a file, that a file
+//! nobody drains holds no request, and what `reopen-logs` does after a rotation. Each
+//! test gets a log directory of its own, made as an operator makes it (dedicated, mode
+//! 0750).
 
 mod common;
 
@@ -1025,4 +1026,382 @@ async fn a_reload_after_the_log_directory_was_replaced_is_refused() {
     std::fs::remove_dir(&logs).unwrap();
     std::fs::rename(&aside, &logs).unwrap();
     reload(config("three")).await.expect("the reload applies");
+}
+
+// `reopen-logs`, sent as an operator sends it: one line on the admin socket.
+
+/// The admin socket of `anvil`, served in this process, in a directory of its own. The
+/// first value keeps the directory.
+async fn admin_socket(anvil: &Anvil) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let socket = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("admin.sock");
+    let serving = anvil::admin_listen(&socket, None, anvil.reload.clone(), anvil.access.clone())
+        .await
+        .unwrap();
+    tokio::spawn(serving);
+    (dir, socket)
+}
+
+/// Sends the command `cmd`, without fields, and reads the answer.
+async fn admin(socket: &Path, cmd: &str) -> serde_json::Value {
+    use tokio::io::AsyncReadExt;
+    let exchange = async {
+        let mut s = tokio::net::UnixStream::connect(socket).await.unwrap();
+        s.write_all(format!("{{\"cmd\":\"{cmd}\"}}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        answer
+    };
+    let answer = tokio::time::timeout(WAIT, exchange)
+        .await
+        .unwrap_or_else(|_| panic!("{cmd} was not answered"));
+    serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{answer:?}: {e}"))
+}
+
+/// The entry of `file` in a `reopen-logs` answer.
+fn entry<'a>(answer: &'a serde_json::Value, file: &Path) -> &'a serde_json::Value {
+    answer["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no files in {answer}"))
+        .iter()
+        .find(|f| f["file"] == file.display().to_string())
+        .unwrap_or_else(|| panic!("no entry for {} in {answer}", file.display()))
+}
+
+/// The `path` of every line of `file`.
+fn paths_in(file: &Path) -> Vec<String> {
+    parsed(file)
+        .iter()
+        .map(|l| l["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+/// The process umask, read without changing it: the mode a file asked for as 0777 gets.
+fn umask_now(scratch: &Path) -> u32 {
+    use std::os::unix::fs::OpenOptionsExt;
+    let probe = scratch.join("umask-probe");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o777)
+        .open(&probe)
+        .unwrap();
+    let mask = 0o777 & !mode_of(&probe);
+    std::fs::remove_file(&probe).unwrap();
+    mask
+}
+
+/// The admin lines on stdout, as (command, outcome); a line that is none panics.
+fn admin_lines(anvil: &Anvil) -> Vec<(String, String)> {
+    anvil
+        .log
+        .text()
+        .lines()
+        .map(|l| {
+            let l: serde_json::Value = serde_json::from_str(l).unwrap();
+            let field = |name: &str| {
+                l[name]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("stdout has a line that is no admin line: {l}"))
+                    .to_string()
+            };
+            (field("command"), field("outcome"))
+        })
+        .collect()
+}
+
+/// The spec's verify item: a rotation loses no accepted line. 100 requests, the file is
+/// renamed as logrotate renames it, 100 more while `reopen-logs` runs, 100 after it has
+/// answered. Every one of the 300 lines is in the old file or the new one, whole and
+/// once; every line of a request made after the answer is in the new file; the new file
+/// has mode 0640; no line went anywhere else.
+/// Regression: a line lost or cut at the switch; a line still written to the old file
+/// after the command said `reopened` (logrotate may compress that file next); the new
+/// file made with another mode; a site's line moved to stdout while its file changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_after_rename_loses_no_accepted_line() {
+    const EACH: usize = 100;
+    let up = upstream(|_| ok("hello")).await;
+    let (tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let (_sock, socket) = admin_socket(&anvil).await;
+    let (new, old) = (logs.join("a.log"), logs.join("a.log.1"));
+    for n in 0..EACH {
+        assert_eq!(get(&anvil, "a.test", &format!("/before/{n}")).await, 200);
+    }
+    std::fs::rename(&new, &old).unwrap();
+    let during = async {
+        for n in 0..EACH {
+            assert_eq!(get(&anvil, "a.test", &format!("/during/{n}")).await, 200);
+        }
+    };
+    let ((), answer) = tokio::join!(during, admin(&socket, "reopen-logs"));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer.get("error"), None, "{answer}");
+    assert_eq!(
+        answer["files"],
+        serde_json::json!([
+            { "file": new.display().to_string(), "result": "reopened",
+              "dropped": 0, "write_errors": 0 },
+            { "file": logs.join("down.log").display().to_string(), "result": "reopened",
+              "dropped": 0, "write_errors": 0 },
+        ])
+    );
+    // The new file is there once the command has answered, with the mode asked for.
+    assert_eq!(mode_of(&new), 0o640 & !umask_now(tmp.path()));
+    for n in 0..EACH {
+        assert_eq!(get(&anvil, "a.test", &format!("/after/{n}")).await, 200);
+    }
+    settle(&anvil).await;
+    let (in_old, in_new) = (paths_in(&old), paths_in(&new));
+    let mut all: Vec<&String> = in_old.iter().chain(&in_new).collect();
+    all.sort();
+    let mut want: Vec<String> = ["before", "during", "after"]
+        .iter()
+        .flat_map(|part| (0..EACH).map(move |n| format!("/{part}/{n}")))
+        .collect();
+    want.sort();
+    assert_eq!(all, want.iter().collect::<Vec<_>>());
+    for n in 0..EACH {
+        let path = format!("/after/{n}");
+        assert!(
+            in_new.contains(&path),
+            "{path} was written to the old file after reopen-logs answered"
+        );
+    }
+    // Which file a line accepted before the answer is in depends on when its writer got
+    // to it: a line queued before the rename may be written after the switch. Only the
+    // lines of requests made after the answer have one place they must be.
+    // Nothing else was made, and stdout has the command's line and no request.
+    assert_eq!(names_in(&logs), ["a.log", "a.log.1", "down.log"]);
+    assert_eq!(
+        admin_lines(&anvil),
+        [("reopen-logs".to_string(), "ok".to_string())]
+    );
+}
+
+/// Review Focus 1: logrotate made the new file with a wider mode (`create 0644`). That
+/// file is refused as it stands (never chmodded), the writer keeps the old file, the
+/// other file reopens all the same, and the answer says so: `ok` false, the count, and
+/// the reason under the file.
+/// Regression: a file with a wider mode written to, or fixed; one refused file failing
+/// the others; a failed reopen answered as `ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_refuses_a_file_owned_or_moded_wrong() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let (_sock, socket) = admin_socket(&anvil).await;
+    let (new, old) = (logs.join("a.log"), logs.join("a.log.1"));
+    assert_eq!(get(&anvil, "a.test", "/before").await, 200);
+    std::fs::rename(&new, &old).unwrap();
+    std::fs::write(&new, "").unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["error"], "1 of 2 log files were not reopened",
+        "{answer}"
+    );
+    let refused = entry(&answer, &new);
+    assert_eq!(refused["result"], "failed", "{answer}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.contains(&new.display().to_string()) && why.contains("0644"),
+        "{why}"
+    );
+    assert_eq!(
+        entry(&answer, &logs.join("down.log"))["result"],
+        "reopened",
+        "{answer}"
+    );
+    // The writer kept the old file, and the refused one is as logrotate left it.
+    assert_eq!(get(&anvil, "a.test", "/after").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&old), ["/before", "/after"]);
+    assert_eq!(text_of(&new), "");
+    assert_eq!(mode_of(&new), 0o644);
+    assert_eq!(
+        admin_lines(&anvil),
+        [("reopen-logs".to_string(), "error".to_string())]
+    );
+    // Fixed by the operator: the same command reopens, and the next line follows.
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(get(&anvil, "a.test", "/fixed").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&new), ["/fixed"]);
+}
+
+/// Security. After the rename, the file's name is a symbolic link to a file outside the
+/// log directory, one that would pass every other check (a regular file of this user,
+/// mode 0640, one link). The reopen is refused, nothing is written through the link,
+/// and the lines go on into the old file.
+/// Regression that fails it: the reopen following a link (`O_NOFOLLOW` lost from
+/// `open_file`, or the file opened by its path): whoever can write the log directory
+/// then points anvil's writes at any file its user can write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_refuses_a_planted_symlink() {
+    let up = upstream(|_| ok("hello")).await;
+    let (tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let (_sock, socket) = admin_socket(&anvil).await;
+    let (new, old) = (logs.join("a.log"), logs.join("a.log.1"));
+    let outside = std::fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("outside.log");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(get(&anvil, "a.test", "/before").await, 200);
+    std::fs::rename(&new, &old).unwrap();
+    std::os::unix::fs::symlink(&outside, &new).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let refused = entry(&answer, &new);
+    assert_eq!(refused["result"], "failed", "{answer}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("symbolic link"), "{why}");
+    assert_eq!(get(&anvil, "a.test", "/after").await, 200);
+    settle(&anvil).await;
+    assert_eq!(text_of(&outside), "", "a line was written through the link");
+    assert_eq!(paths_in(&old), ["/before", "/after"]);
+    assert!(
+        std::fs::symlink_metadata(&new)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link was replaced"
+    );
+    assert_eq!(anvil.log.lines(1).await.len(), 1, "{}", anvil.log.text());
+}
+
+/// Review Focus 4: the log directory itself was replaced (moved aside, a new one made at
+/// its path). Every file fails, with the reason and the fix; nothing is made in the new
+/// directory; the lines go on into the directory held. Put back, the command reopens.
+/// Regression: a reopen that succeeds inside the directory held, which nobody reads any
+/// more, so that the operator is told all is well; or one that opens by path, into a
+/// directory the sandbox grant and the start's checks never covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_fails_when_the_directory_was_replaced() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let (_sock, socket) = admin_socket(&anvil).await;
+    assert_eq!(get(&anvil, "a.test", "/before").await, 200);
+    let aside = logs.with_file_name("logs.old");
+    std::fs::rename(&logs, &aside).unwrap();
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["error"], "2 of 2 log files were not reopened",
+        "{answer}"
+    );
+    for file in ["a.log", "down.log"] {
+        let refused = entry(&answer, &logs.join(file));
+        assert_eq!(refused["result"], "failed", "{answer}");
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            why.contains(&format!(
+                "log directory {} is no longer the directory anvil holds",
+                logs.display()
+            )) && why.contains("restart anvil"),
+            "{why}"
+        );
+    }
+    assert_eq!(names_in(&logs), Vec::<String>::new());
+    assert_eq!(get(&anvil, "a.test", "/after").await, 200);
+    settle(&anvil).await;
+    assert_eq!(paths_in(&aside.join("a.log")), ["/before", "/after"]);
+    assert_eq!(names_in(&logs), Vec::<String>::new());
+    // Put back: the same command reopens.
+    std::fs::remove_dir(&logs).unwrap();
+    std::fs::rename(&aside, &logs).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// A draining process still writes the lines of the requests it is answering, and
+/// logrotate still rotates: `reopen-logs` is not refused once a drain began (a `reload`
+/// is), and the line of a request answered after it goes to the new file.
+/// Regression: `reopen-logs` refused during a drain like `reload`, so that the last
+/// lines of a drain go into a file logrotate has already renamed and may compress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_logs_works_during_a_drain() {
+    let (open, opened) = tokio::sync::watch::channel(false);
+    let up = upstream(move |_| {
+        let mut steps = vec![Step::Until(opened.clone())];
+        steps.extend(ok("hello"));
+        steps
+    })
+    .await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let (_sock, socket) = admin_socket(&anvil).await;
+    let (new, old) = (logs.join("a.log"), logs.join("a.log.1"));
+    // A request the upstream holds: in flight when the drain begins.
+    let mut c = anvil.connect().await;
+    c.stream
+        .write_all(request("a.test", "/held").as_bytes())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while up.seen().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let answer = admin(&socket, "drain").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    // Draining: a reload is refused, which is what `reopen-logs` must not copy.
+    let answer = admin(&socket, "reload").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    std::fs::rename(&new, &old).unwrap();
+    let answer = admin(&socket, "reopen-logs").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(entry(&answer, &new)["result"], "reopened", "{answer}");
+    // The held request is answered now, and its line goes to the new file.
+    open.send(true).unwrap();
+    assert_eq!(
+        read_response(&mut c, false)
+            .await
+            .expect("a response")
+            .status,
+        200
+    );
+    let lines = file_lines(&new, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["path"], "/held");
+    assert_eq!(text_of(&old), "");
+    assert_eq!(
+        admin_lines(&anvil),
+        [
+            ("drain".to_string(), "ok".to_string()),
+            ("reload".to_string(), "error".to_string()),
+            ("reopen-logs".to_string(), "ok".to_string()),
+        ]
+    );
 }

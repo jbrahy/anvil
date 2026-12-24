@@ -1,9 +1,11 @@
 //! Per-site access log files on a real `anvil run`, seen from outside the process: where a
 //! site's line goes, that SIGTERM leaves no answered request without its line, that the
 //! log descriptors are counted against the open-file limit, that the exit waits its limit
-//! for a file writer that does not write (Linux), and that a confined process (Landlock
-//! and seccomp, Linux) still writes its files and accepts a reload. Every child is killed
-//! when its test ends, failed or not. Loopback and temporary directories only.
+//! for a file writer that does not write (Linux), that a confined process (Landlock
+//! and seccomp, Linux) still writes its files and accepts a reload, and `anvil admin
+//! reopen-logs` as logrotate runs it: its exit codes and answer, on a confined process
+//! and with a writer that does not answer (Linux). Every child is killed when its test
+//! ends, failed or not. Loopback and temporary directories only.
 #![cfg(unix)]
 
 mod common;
@@ -332,6 +334,75 @@ fn reload(socket: &Path) -> (i32, String) {
     )
 }
 
+/// `anvil admin reopen-logs` with `fields`, then `--socket`: the exit code, and the
+/// answer it printed on stdout (the JSON object of the admin socket's answer).
+fn reopen_logs(socket: &Path, fields: &[&str]) -> (i32, Value) {
+    let out = ports::output(
+        Command::new(BIN)
+            .args(["admin", "reopen-logs"])
+            .args(fields)
+            .arg("--socket")
+            .arg(socket),
+    )
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let answer = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "reopen-logs printed no JSON answer ({e}): {stdout:?}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code().unwrap_or(-1), answer)
+}
+
+/// (file, result) of each entry of a `reopen-logs` answer, in its order.
+fn results(answer: &Value) -> Vec<(String, String)> {
+    answer["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no files in {answer}"))
+        .iter()
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap().to_string(),
+                f["result"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `results` when every file of `rig` reopened.
+fn all_reopened(rig: &Rig) -> Vec<(String, String)> {
+    SITES
+        .iter()
+        .map(|site| (rig.log(site).display().to_string(), "reopened".to_string()))
+        .collect()
+}
+
+/// The `path` of every line of `file`.
+fn paths_in(file: &Path) -> Vec<String> {
+    parsed(file)
+        .iter()
+        .map(|l| l["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The file `path` renamed as logrotate renames it; the new name.
+fn rotate(path: &Path) -> PathBuf {
+    let rotated = path.with_extension("log.1");
+    std::fs::rename(path, &rotated).unwrap();
+    rotated
+}
+
+/// Waits until something is at `path`.
+#[cfg(target_os = "linux")]
+fn appears(path: &Path) {
+    let end = Instant::now() + WAIT;
+    while std::fs::symlink_metadata(path).is_err() {
+        assert!(Instant::now() < end, "{} never appeared", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// `sockets_held` as `show-capacity` answers it over the admin socket.
 fn sockets_held(socket: &Path) -> u64 {
     let mut s = ports::locked(|| UnixStream::connect(socket)).unwrap();
@@ -622,6 +693,137 @@ fn log_descriptors_are_counted() {
         let (plain_open, logged_open) = (plain_open.unwrap(), logged_open.unwrap());
         assert_eq!(logged_open, plain_open + 4, "open descriptors");
     }
+}
+
+/// `anvil admin reopen-logs` as logrotate's `postrotate` runs it: exit 0 and every file
+/// `reopened` when all reopened, and the next line is in the new file; exit 1, `ok`
+/// false and the file named when one was refused (here a planted symbolic link), with
+/// the other files reopened all the same.
+/// Regression: a failed reopen that exits 0, so that logrotate goes on to compress a
+/// file anvil still writes; an answer that does not say which file failed.
+#[test]
+fn admin_reopen_logs_cli_exit_codes() {
+    let rig = Rig::new();
+    rig.write(true, "");
+    let mut p = Proc::spawn(&rig.config);
+    let addr = p.addr();
+    assert_eq!(get(&addr, "b.test", "/one"), (200, "b".to_string()));
+    assert_eq!(file_lines(&rig.log("b"), 1).len(), 1);
+    let rotated = rotate(&rig.log("b"));
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 0, "{answer}\n{}", p.seen.join("\n"));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(results(&answer), all_reopened(&rig), "{answer}");
+    assert_eq!(get(&addr, "b.test", "/two"), (200, "b".to_string()));
+    assert_eq!(file_lines(&rig.log("b"), 1).len(), 1);
+    assert_eq!(paths_in(&rig.log("b")), ["/two"]);
+    assert_eq!(paths_in(&rotated), ["/one"]);
+    // One file's name is now a link that leads out of the log directory.
+    let outside = rig.logs.with_file_name("outside.log");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let kept = rotate(&rig.log("c"));
+    std::os::unix::fs::symlink(&outside, rig.log("c")).unwrap();
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["error"], "1 of 3 log files were not reopened",
+        "{answer}"
+    );
+    let mut want = all_reopened(&rig);
+    want[2].1 = "failed".to_string();
+    assert_eq!(results(&answer), want, "{answer}");
+    let why = answer["files"][2]["error"].as_str().unwrap();
+    assert!(
+        why.contains(&rig.log("c").display().to_string()) && why.contains("symbolic link"),
+        "{why}"
+    );
+    // Site `c` still logs, to the file it had; nothing went through the link.
+    assert_eq!(get(&addr, "c.test", "/three"), (200, "c".to_string()));
+    assert_eq!(file_lines(&kept, 1).len(), 1);
+    assert_eq!(text_of(&outside), "");
+    let (status, _) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+}
+
+/// `reopen-logs` takes no fields: with one it is refused, exit 1, and nothing is
+/// reopened (the file that was renamed away is not made again).
+/// Regression: a field ignored (a typo for another command's field then looks obeyed).
+#[test]
+fn admin_reopen_logs_takes_no_fields() {
+    let rig = Rig::new();
+    rig.write_sites(&["a"], "");
+    let mut p = Proc::spawn(&rig.config);
+    let addr = p.addr();
+    let rotated = rotate(&rig.log("a"));
+    let (code, answer) = reopen_logs(&rig.socket, &["--file", "a.log"]);
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(
+        answer,
+        serde_json::json!({ "ok": false, "error": "reopen-logs takes no fields" })
+    );
+    assert_eq!(get(&addr, "a.test", "/one"), (200, "a".to_string()));
+    assert_eq!(file_lines(&rotated, 1).len(), 1);
+    assert!(
+        !rig.log("a").exists(),
+        "a refused command reopened the file"
+    );
+}
+
+/// `reopen-logs` changes state, so each one leaves an admin line on stdout, as `reload`
+/// and `drain` do: `ok` when every file reopened, `error` when not. A process without
+/// log files answers `ok` with no files.
+/// Regression: the command not logged; a failed one logged as `ok`.
+#[test]
+fn reopen_logs_writes_an_admin_line_on_stdout() {
+    let rig = Rig::new();
+    rig.write_sites(&["a"], "");
+    let mut p = Proc::spawn(&rig.config);
+    p.addr();
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 0, "{answer}");
+    let (code, _) = reopen_logs(&rig.socket, &["--file", "a.log"]);
+    assert_eq!(code, 1);
+    // The file's name is a directory now: the reopen fails.
+    rotate(&rig.log("a"));
+    std::fs::create_dir(rig.log("a")).unwrap();
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["files"][0]["result"], "failed", "{answer}");
+    let (status, stdout) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    let lines: Vec<Value> = stdout
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let admin: Vec<(&str, &str, &str)> = lines
+        .iter()
+        .map(|l| {
+            (
+                l["event"].as_str().unwrap_or("not an admin line"),
+                l["command"].as_str().unwrap_or(""),
+                l["outcome"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        admin,
+        [
+            ("admin", "reopen-logs", "ok"),
+            ("admin", "reopen-logs", "error"),
+            ("admin", "reopen-logs", "error"),
+        ],
+        "{stdout:?}"
+    );
+    // Without a log file there is nothing to reopen, and that is no failure.
+    let rig = Rig::new();
+    rig.write(false, "");
+    let mut p = Proc::spawn(&rig.config);
+    p.addr();
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer, serde_json::json!({ "ok": true, "files": [] }));
 }
 
 /// The threads of process `pid` named `name` (`/proc/<pid>/task/<tid>/comm`, which holds
@@ -1056,4 +1258,234 @@ fn a_confined_run_logs_and_reloads() {
         "{:?}",
         p.seen
     );
+}
+
+/// With a file's writer thread stopped, so that it answers nothing (as on a disk that
+/// hangs): `reopen-logs` waits `REOPEN_WAIT` (5 s) for it, then exits 1 with `pending`
+/// for the file and the reason; once the writer runs again it switches by itself, and
+/// the next command says `reopened`. The process serves throughout.
+/// Regression: the command waiting for the writer without a limit (it then holds the
+/// reload lock too, and this test fails at the admin client's own limit), or calling a
+/// file reopened that its writer has not opened.
+#[cfg(target_os = "linux")]
+#[test]
+fn reopen_logs_answers_pending_for_a_stopped_writer() {
+    /// `REOPEN_WAIT` in `site_log.rs`.
+    const REOPEN_WAIT: Duration = Duration::from_secs(5);
+    let rig = Rig::new();
+    // One file, so one writer thread: the name says whose it is.
+    rig.write_sites(&["a"], "");
+    let mut p = Proc::spawn(&rig.config);
+    let addr = p.addr();
+    let stopped = Stopped::stop(thread_named(p.pid(), "anvil-site-log"));
+    let rotated = rotate(&rig.log("a"));
+    let asked = Instant::now();
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    let took = asked.elapsed();
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "ok": false,
+            "error": "1 of 1 log files were not reopened",
+            "files": [{
+                "file": rig.log("a").display().to_string(),
+                "result": "pending",
+                "error": "the writer is still busy (a slow write or a slow open); it switches \
+                          when that returns",
+                "dropped": 0,
+                "write_errors": 0,
+            }],
+        })
+    );
+    assert!(took >= REOPEN_WAIT, "answered after {took:?}");
+    assert!(took < 2 * REOPEN_WAIT, "answered after {took:?}");
+    // Requests are answered all the same, and a reload is not held up.
+    assert_eq!(get(&addr, "a.test", "/one"), (200, "a".to_string()));
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}");
+    assert!(!rig.log("a").exists());
+    // The writer runs again: it opens the new file by itself, before the line it held.
+    drop(stopped);
+    appears(&rig.log("a"));
+    assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    assert_eq!(paths_in(&rig.log("a")), ["/one"]);
+    assert_eq!(text_of(&rotated), "");
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 0, "{answer}");
+    let (status, _) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+}
+
+/// The body of the two confined reopen tests. A process confined with Landlock in
+/// enforce, and seccomp where the kernel offers it, reopens its files: `open_file` runs
+/// on a writer thread under both, makes the new file (`MakeReg`) and opens it for
+/// appending (`WriteFile`) beneath the directory handle taken before confinement, and
+/// `still_in_place` looks at the directory's path. A refused file is refused in the same
+/// way as before confinement, and the process is neither killed nor stopped by it.
+/// As root (`root`), the files and the directory belong to root, whose capabilities
+/// were dropped: plain owner mode bits must be enough, and a file that belongs to
+/// another user is refused.
+/// Regression: a reopen refused with EACCES, or the process killed by SIGSYS, because
+/// the open needs a Landlock right or a system call the sandbox does not allow; a
+/// start that needs `CAP_DAC_OVERRIDE` for what a later reopen must do without it.
+#[cfg(target_os = "linux")]
+fn reopen_confined(root: bool) {
+    let rig = Rig::new();
+    rig.write(true, "mode = \"enforce\"\n");
+    let mut p = Proc::spawn(&rig.config);
+    let landlock = p.wait_err("sandbox: Landlock applied");
+    assert!(landlock.contains("1 access log directories"), "{landlock}");
+    let seccomp = match anvil_sandbox::detect().seccomp.reason() {
+        None => {
+            p.wait_err("sandbox: seccomp applied");
+            true
+        }
+        Some(why) => {
+            // An emulator can refuse seccomp; the process must say so, with the reason.
+            let line = p.wait_err("sandbox: seccomp skipped");
+            assert!(line.contains(&why), "{line}");
+            eprintln!(
+                "reopen_confined: seccomp is refused here ({why}): this was the weaker \
+                 run, Landlock only, and proves nothing about the system call list"
+            );
+            false
+        }
+    };
+    let addr = p.addr();
+    assert!(
+        !p.seen.iter().any(|l| {
+            l.contains("Landlock skipped")
+                || l.contains("Landlock applied in part")
+                || l.contains("Landlock applied but unverified")
+        }),
+        "{:?}",
+        p.seen
+    );
+    if root {
+        assert!(
+            p.seen.iter().any(|l| l.contains("runs as root (uid 0)")),
+            "{:?}",
+            p.seen
+        );
+    }
+    assert!(assert_confined(p.pid(), seccomp) > 1);
+    assert_eq!(get(&addr, "a.test", "/first"), (200, "a".to_string()));
+    assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    // Rotated: the confined writer makes the new file and writes to it.
+    let rotated = rotate(&rig.log("a"));
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 0, "{answer}\n{}", p.seen.join("\n"));
+    assert_eq!(results(&answer), all_reopened(&rig), "{answer}");
+    assert_eq!(get(&addr, "a.test", "/second"), (200, "a".to_string()));
+    assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    assert_eq!(paths_in(&rig.log("a")), ["/second"]);
+    assert_eq!(paths_in(&rotated), ["/first"]);
+    assert_modes(&rig);
+    // An existing file, as logrotate's `create` leaves it, is opened as well.
+    let rotated_b = rotate(&rig.log("b"));
+    std::fs::write(rig.log("b"), "").unwrap();
+    std::fs::set_permissions(rig.log("b"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    // And one that must be refused: a link out of the directory, or as root a file of
+    // another user.
+    let rotated_c = rotate(&rig.log("c"));
+    let outside = rig.logs.with_file_name("outside.log");
+    std::fs::write(&outside, "").unwrap();
+    if root {
+        std::fs::write(rig.log("c"), "").unwrap();
+        std::fs::set_permissions(rig.log("c"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::chown(rig.log("c"), Some(1000), Some(1000)).unwrap();
+    } else {
+        std::os::unix::fs::symlink(&outside, rig.log("c")).unwrap();
+    }
+    let (code, answer) = reopen_logs(&rig.socket, &[]);
+    assert_eq!(code, 1, "{answer}");
+    let mut want = all_reopened(&rig);
+    want[2].1 = "failed".to_string();
+    assert_eq!(results(&answer), want, "{answer}");
+    let why = answer["files"][2]["error"].as_str().unwrap();
+    let reason = if root { "uid 0" } else { "symbolic link" };
+    assert!(why.contains(reason), "{why}");
+    assert_eq!(get(&addr, "b.test", "/third"), (200, "b".to_string()));
+    assert_eq!(get(&addr, "c.test", "/fourth"), (200, "c".to_string()));
+    assert_eq!(file_lines(&rig.log("b"), 1).len(), 1);
+    assert_eq!(file_lines(&rotated_c, 1).len(), 1);
+    assert_eq!(text_of(&rotated_b), "");
+    assert_eq!(text_of(&outside), "");
+    // Still confined, every thread, the writers that opened included.
+    assert!(assert_confined(p.pid(), seccomp) > 1);
+    let (status, _) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    assert_eq!(paths_in(&rig.log("b")), ["/third"]);
+    assert_eq!(paths_in(&rotated_c), ["/fourth"]);
+    assert!(
+        !p.seen.iter().any(|l| l.contains("not fully written")),
+        "{:?}",
+        p.seen
+    );
+}
+
+/// `reopen-logs` on a confined process (`reopen_confined`), as the user the tests run as.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+fn reopen_works_once_confined() {
+    #[cfg(target_os = "linux")]
+    reopen_confined(false);
+}
+
+/// `reopen-logs` on a confined process started by root (`reopen_confined`): the log
+/// directory and its files belong to root, and after the capability drop a process of
+/// uid 0 has no `CAP_DAC_OVERRIDE` left to open them with.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root: LINUX_ROOT=1 linux-test.sh ... --test site_logs_run -- --include-ignored"
+)]
+fn reopen_works_as_root_after_capabilities_are_dropped() {
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            nix::unistd::geteuid().is_root(),
+            "run as root (LINUX_ROOT=1); as any other user this proves nothing"
+        );
+        reopen_confined(true);
+    }
+}
+
+/// Root could write into a log directory of any owner while it has `CAP_DAC_OVERRIDE`,
+/// and could not once the capabilities are dropped. So the start refuses a log
+/// directory that is not owned by the user anvil runs as, root included, and says whose
+/// it is.
+/// Regression: the start accepted, with files made by a capability that every later
+/// reopen lacks.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root: LINUX_ROOT=1 linux-test.sh ... --test site_logs_run -- --include-ignored"
+)]
+fn start_refuses_a_log_directory_owned_by_another_user() {
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            nix::unistd::geteuid().is_root(),
+            "run as root (LINUX_ROOT=1); as any other user this proves nothing"
+        );
+        let rig = Rig::new();
+        rig.write(true, "");
+        std::os::unix::fs::chown(&rig.logs, Some(1000), Some(1000)).unwrap();
+        let mut p = Proc::spawn(&rig.config);
+        let (status, stdout) = p.exit();
+        assert!(!status.success(), "{:?}", p.seen);
+        let refusal = format!(
+            "error: log directory {} is not owned by the user anvil runs as: chown it to \
+             that user (it is owned by uid 1000 with mode 0750; anvil runs as uid 0)",
+            rig.logs.display()
+        );
+        assert!(p.seen.contains(&refusal), "{:?}", p.seen);
+        assert_eq!(stdout, Vec::<String>::new());
+        // Nothing was made in it.
+        assert_eq!(std::fs::read_dir(&rig.logs).unwrap().count(), 0);
+    }
 }

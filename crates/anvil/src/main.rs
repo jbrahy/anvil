@@ -41,7 +41,8 @@ enum Command {
     /// Exits 0 when the response says ok, else 1.
     Admin {
         /// show-config, show-certs, show-maps, show-stick, show-server, show-capacity,
-        /// show-upstreams, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
+        /// show-upstreams, reload, reload-map, renew-cert, set-server, drain or reopen-logs.
+        /// (upgrade-handoff is spoken by
         /// `anvil run --upgrade-from`, not by this command.)
         cmd: String,
         /// The command's fields, as `--field value` pairs.

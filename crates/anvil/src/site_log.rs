@@ -384,7 +384,6 @@ pub(crate) fn shown(path: &Path) -> String {
 pub(crate) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long `reopen-logs` waits for each writer, and a reload for each new file.
-#[expect(dead_code, reason = "wired in Task 11")]
 pub(crate) const REOPEN_WAIT: Duration = Duration::from_secs(5);
 
 /// Opens the file again. Production: `dir.still_in_place()` then `dir.open_file(name, euid)`.
@@ -450,7 +449,6 @@ pub(crate) struct Asks {
 }
 
 /// What became of a request to open the file again.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Asked {
     /// The file was opened again after the request was made.
@@ -487,7 +485,6 @@ impl Asks {
 
     /// Asks the writer to open its file again and returns the generation asked for.
     /// Never waits.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub(crate) fn ask(&self) -> u64 {
         let mut state = self.lock();
         state.wanted += 1;
@@ -497,7 +494,6 @@ impl Asks {
     /// Waits until an open has answered `generation` or the writer is gone. Never blocks
     /// past `until`. It answers with the result of the newest open, not of the open that
     /// served the generation asked about; that is the truer answer.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub(crate) fn wait(&self, generation: u64, until: Instant) -> Asked {
         let mut state = self.lock();
         loop {
@@ -669,7 +665,6 @@ impl<W: Write + Send> LineOut for FileOut<W> {
 
 /// One file: its queue, its writer and its counters.
 pub(crate) struct Sink {
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub name: OsString,
     pub path: PathBuf,
     pub sites: Vec<String>,
@@ -715,6 +710,12 @@ impl Sink {
         })
     }
 
+    /// Queues one line as a request's line is queued.
+    #[cfg(test)]
+    pub(crate) fn push_for_tests(&self, line: Vec<u8>) {
+        self.log.push_line(line);
+    }
+
     /// The lines lost since the reporter last looked, as (dropped, write_failed); None
     /// when there are none. The counts are taken as reported before the warning is
     /// written, so a reporter stuck in its warning has already consumed them.
@@ -727,6 +728,70 @@ impl Sink {
         );
         *reported = (dropped, write_failed);
         (new != (0, 0)).then_some(new)
+    }
+}
+
+/// What a file's entry says under `error` when its writer had not answered in time.
+pub(crate) const STILL_BUSY: &str =
+    "the writer is still busy (a slow write or a slow open); it switches when that returns";
+
+/// One file's entry in the answer of `reopen-logs`.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Reopened {
+    /// The file's path, as [`shown`] gives it.
+    pub file: String,
+    /// `reopened`: the writer opened the file again, and every line it takes from now on
+    /// goes to what is at the path now. `failed`: the open was refused and the writer
+    /// keeps the file it had. `pending`: the writer had not answered by the deadline.
+    pub result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Lines dropped at a full queue since the start.
+    pub dropped: u64,
+    /// Lines a write failed or cut short since the start.
+    pub write_errors: u64,
+}
+
+/// A request to open the file again, posted to every writer: each file in use when it
+/// was made, in name order, with the generation asked of its writer.
+#[derive(Clone)]
+pub(crate) struct Reopening(Vec<(Arc<Sink>, u64)>);
+
+impl Reopening {
+    /// No file was asked: the process has no log file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Waits for each writer's answer, for all of them together at most until `until`.
+    /// It blocks, on nothing but the writers' answers and never past `until`: not for an
+    /// async worker.
+    pub(crate) fn wait(&self, until: Instant) -> Vec<Reopened> {
+        self.0
+            .iter()
+            .map(|(sink, generation)| {
+                let (result, error) = match sink.asks.wait(*generation, until) {
+                    Asked::Done => ("reopened", None),
+                    Asked::Failed(why) => ("failed", Some(why)),
+                    Asked::Pending => ("pending", Some(STILL_BUSY.to_string())),
+                };
+                // Read after the wait: what the file lost while it was waited for counts.
+                let (dropped, write_errors) = sink.log.counters();
+                Reopened {
+                    file: shown(&sink.path),
+                    result,
+                    error,
+                    dropped,
+                    write_errors,
+                }
+            })
+            .collect()
+    }
+
+    /// What each writer has answered by now. Never waits: each writer's lock is taken
+    /// only to read its answer.
+    pub(crate) fn so_far(&self) -> Vec<Reopened> {
+        self.wait(Instant::now())
     }
 }
 
@@ -1046,6 +1111,37 @@ impl SiteLogs {
         for sink in self.files() {
             sink.log.flush_for_tests();
         }
+    }
+
+    /// Asks the writer of every file in use to open its file again, and returns what to
+    /// wait on. Opens nothing and never waits: each open happens on the file's own writer
+    /// thread, before the next line it writes, and that writer first checks that the log
+    /// directory is still the one held. The list's lock is let go before any writer is
+    /// asked.
+    pub(crate) fn ask_reopen(&self) -> Reopening {
+        let mut sinks = self.files();
+        sinks.sort_by(|a, b| a.name.cmp(&b.name));
+        Reopening(
+            sinks
+                .into_iter()
+                .map(|sink| {
+                    let generation = sink.asks.ask();
+                    (sink, generation)
+                })
+                .collect(),
+        )
+    }
+
+    /// Has every file opened again (after logrotate renamed it) and says what became of
+    /// each, in name order. It opens nothing itself and blocks on nothing but the
+    /// writers' answers, never past `until`: a file whose writer is stuck in a write or
+    /// an open is `pending`, and holds up neither the answer nor the other files.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reopen-logs asks and waits apart")
+    )]
+    pub(crate) fn reopen(&self, until: Instant) -> Vec<Reopened> {
+        self.ask_reopen().wait(until)
     }
 
     /// Stops every writer and waits at most until `until`. Returns the files not fully
@@ -2816,6 +2912,237 @@ mod tests {
         assert_eq!(bad.log.counters(), (0, 3));
         assert_eq!(fine.log.counters(), (0, 0));
         assert_eq!(started.writers_for_tests(), 0);
+    }
+
+    // Reopening every file: `SiteLogs::reopen`.
+
+    /// `reopen` on a thread of its own, with `deadline` from now: its answer and how
+    /// long it took, or `None` when it has not answered within `within`.
+    fn reopen_within(
+        logs: &Arc<SiteLogs>,
+        deadline: Duration,
+        within: Duration,
+    ) -> Option<(Vec<Reopened>, Duration)> {
+        let (tx, rx) = channel();
+        let logs = logs.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let answer = logs.reopen(start + deadline);
+            let _ = tx.send((answer, start.elapsed()));
+        });
+        rx.recv_timeout(within).ok()
+    }
+
+    /// (file name, result, error) of each entry, in the order answered.
+    fn results(answer: &[Reopened]) -> Vec<(String, &'static str, Option<&str>)> {
+        answer
+            .iter()
+            .map(|r| {
+                let name = Path::new(&r.file).file_name().unwrap();
+                let name = name.to_string_lossy().into_owned();
+                (name, r.result, r.error.as_deref())
+            })
+            .collect()
+    }
+
+    /// I5, Review Focus 3: one file's open never returns (a mount that hangs). `reopen`
+    /// with 100 ms answers within a second, `pending` for that file and `reopened` for
+    /// the others, in name order whatever order the files started in; once the open
+    /// returns, the writer switches by itself and the next `reopen` says so.
+    /// Regression: `reopen` opening the files itself, or waiting for a writer without a
+    /// deadline (it then never answers, and this test fails at its own one second); a
+    /// stuck file holding up the files after it.
+    #[test]
+    fn reopen_returns_within_the_limit_when_open_blocks() {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let (_tmp, _base, logs) = scratch();
+        let config = config(
+            &logs,
+            &pairs(&[("z", "a.log"), ("y", "b.log"), ("x", "c.log")]),
+        );
+        let (opener, entered, release) = blocked(file_opener(
+            &Arc::new(held(&logs)),
+            OsStr::new("b.log"),
+            euid(),
+        ));
+        let (lost, _warned) = losses();
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &openers_with("b.log", opener),
+            DROP_REPORT_EVERY,
+            lost,
+        );
+        let (answer, took) = reopen_within(&started, LIMIT, Duration::from_secs(1))
+            .expect("reopen was held by a file whose open does not return");
+        entered
+            .recv_timeout(SOON)
+            .expect("the writer of b.log opens");
+        assert_eq!(
+            results(&answer),
+            [
+                ("a.log".to_string(), "reopened", None),
+                ("b.log".to_string(), "pending", Some(STILL_BUSY)),
+                ("c.log".to_string(), "reopened", None),
+            ]
+        );
+        assert!(took >= LIMIT, "{took:?}: the stuck file was not waited for");
+        // A line for the stuck file is still accepted, and no other file is held up.
+        started.sink_for("y").unwrap().log.push_line(line_n(1));
+        started.sink_for("x").unwrap().log.push_line(line_n(2));
+        assert!(drained(&started.sink_for("x").unwrap()));
+        assert_eq!(lines_of(&logs.join("c.log")), ["{\"n\":2}"]);
+        // The open returns: the writer switches, and writes what it was given meanwhile.
+        drop(release);
+        let (answer, _) = reopen_within(&started, SOON, SOON + Duration::from_secs(1))
+            .expect("reopen answers once nothing is stuck");
+        assert!(answer.iter().all(|r| r.result == "reopened"), "{answer:?}");
+        assert!(drained(&started.sink_for("y").unwrap()));
+        assert_eq!(lines_of(&logs.join("b.log")), ["{\"n\":1}"]);
+    }
+
+    /// With no log file there is nothing to reopen: an empty answer, at once.
+    #[test]
+    fn reopen_without_files_answers_at_once() {
+        let started = SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap());
+        let start = Instant::now();
+        assert!(started.reopen(start + SOON).is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A file that fails its first write and then takes nothing until the test lets go.
+    struct FailsThenStalls {
+        failed: bool,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Write for FailsThenStalls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(io::Error::from_raw_os_error(ENOSPC));
+            }
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The two counters of a file are in its entry of the answer, whatever the result:
+    /// here after one failed write and three lines dropped at a full queue, first while
+    /// the writer is stuck (`pending`), then once it answers (`failed`: this test's
+    /// output cannot be opened again). The entry is the JSON object the admin answer
+    /// carries: its keys are checked, and `error` is left out of a reopened file's.
+    /// Regression: an entry without the counters, with the two swapped, or with counts
+    /// taken before the wait instead of after it.
+    #[test]
+    fn reopen_answer_carries_the_counters() {
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        let out = FailsThenStalls {
+            failed: false,
+            entered: entered_tx,
+            release: release_rx,
+        };
+        // Two lines queued at most, beside the one the writer holds.
+        let started = SiteLogs::over("a", Box::new(out), 2);
+        let a = started.sink_for("a").unwrap();
+        // Line 0 fails. Line 1 is with the writer, which is stuck in the write; lines 2
+        // and 3 fill the queue; lines 4, 5 and 6 are dropped.
+        a.log.push_line(line_n(0));
+        a.log.push_line(line_n(1));
+        entered
+            .recv_timeout(SOON)
+            .expect("the writer writes line 1");
+        for n in 2..=6 {
+            a.log.push_line(line_n(n));
+        }
+        assert_eq!(started.counters_of("a"), Some((3, 1)));
+        let (answer, _) = reopen_within(&started, Duration::from_millis(100), SOON)
+            .expect("reopen answers at its deadline");
+        assert_eq!(
+            results(&answer),
+            [("a".to_string(), "pending", Some(STILL_BUSY))]
+        );
+        assert_eq!((answer[0].dropped, answer[0].write_errors), (3, 1));
+        // The writer goes on: it answers the request, and this output cannot be opened.
+        drop(release);
+        let (answer, _) =
+            reopen_within(&started, SOON, SOON + Duration::from_secs(1)).expect("reopen answers");
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            serde_json::json!([{
+                "file": "a",
+                "result": "failed",
+                "error": "a test output is not opened again",
+                "dropped": 3,
+                "write_errors": 1,
+            }])
+        );
+        // A file that reopened says nothing under `error`.
+        let (_tmp, _base, logs) = scratch();
+        let fine =
+            SiteLogs::start(OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap());
+        assert_eq!(
+            serde_json::to_value(fine.reopen(Instant::now() + SOON)).unwrap(),
+            serde_json::json!([{
+                "file": logs.join("a.log").display().to_string(),
+                "result": "reopened",
+                "dropped": 0,
+                "write_errors": 0,
+            }])
+        );
+    }
+
+    /// What was asked for before a wait could start is not lost with the wait: `asked`
+    /// alone, without a deadline to wait for, answers for each file what its writer has
+    /// done by now, and never blocks.
+    /// Regression: the fallback of `reopen-logs` (no thread to wait on) calling every
+    /// file reopened, or waiting.
+    #[test]
+    fn what_was_asked_can_be_read_without_waiting() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log"), ("b", "b.log")]));
+        let (opener, entered, release) = blocked(file_opener(
+            &Arc::new(held(&logs)),
+            OsStr::new("b.log"),
+            euid(),
+        ));
+        let (lost, _warned) = losses();
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &openers_with("b.log", opener),
+            DROP_REPORT_EVERY,
+            lost,
+        );
+        let asked = started.ask_reopen();
+        assert!(!asked.is_empty());
+        entered
+            .recv_timeout(SOON)
+            .expect("the writer of b.log opens");
+        // The writer of a.log answers by itself, within its poll and an open.
+        let until = Instant::now() + SOON;
+        let now = loop {
+            let start = Instant::now();
+            let now = asked.so_far();
+            assert!(start.elapsed() < Duration::from_secs(1), "so_far waited");
+            if now[0].result != "pending" || Instant::now() >= until {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(
+            results(&now),
+            [
+                ("a.log".to_string(), "reopened", None),
+                ("b.log".to_string(), "pending", Some(STILL_BUSY)),
+            ]
+        );
+        drop(release);
     }
 
     // Routing and the shutdown step: `RequestLog`.
