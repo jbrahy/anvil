@@ -1325,7 +1325,8 @@ async fn deny_body_in_one_byte_chunks_at_the_limit_and_one_over() {
             out.extend_from_slice(b"0\r\n\r\n");
             vec![Step::Write(out)]
         },
-        "",
+        // Not a test of time: 65536 chunks take a busy machine longer than the default 2 s.
+        "timeout = \"30s\"",
         "",
     )
     .await;
