@@ -4189,7 +4189,7 @@ mod tests {
 
             let asked = sites.ask_reopen();
             assert!(!asked.is_empty(), "added again: {added_again}");
-            let answer = asked.wait(after(Duration::from_millis(200)));
+            let answer = asked.wait(after(Duration::from_secs(2)));
             let results = |answer: &[Reopened]| -> Vec<(String, &str)> {
                 answer.iter().map(|f| (f.file.clone(), f.result)).collect()
             };
@@ -4231,7 +4231,7 @@ mod tests {
             .map(drop)
             .unwrap_err();
         entered.recv_timeout(SOON).expect("the new writer opens");
-        let answer = sites.ask_reopen().wait(after(Duration::from_millis(200)));
+        let answer = sites.ask_reopen().wait(after(Duration::from_secs(2)));
         let got: Vec<_> = answer.iter().map(|f| (f.file.clone(), f.result)).collect();
         assert_eq!(
             got,

@@ -1438,6 +1438,15 @@ async fn reload_removing_a_file_drains_it() {
     for n in 0..20 {
         assert_eq!(get(&anvil, "b.test", &format!("/{n}")).await, 200);
     }
+    // A line is recorded after its answer: all must be the file's before the reload, or
+    // the late ones go to stdout. The writer is healthy, so they show up in the file.
+    tokio::time::timeout(WAIT, async {
+        while text_of(&b).matches('\n').count() < 20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lines were not written");
     reload(
         &anvil,
         respond_sites(&[("a", Some(a.clone())), ("b", None)]),
@@ -1586,6 +1595,25 @@ async fn failed_reload_stops_its_new_writers() {
     kept(&anvil, &file).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sixty_four_files_start_and_sixty_five_are_refused() {
+    let (_tmp, logs) = log_dir();
+    let names: Vec<String> = (0..65).map(|n| format!("s{n:02}")).collect();
+    let config = |n: usize| {
+        let entries: Vec<(&str, Option<PathBuf>)> = names[..n]
+            .iter()
+            .map(|s| (s.as_str(), Some(logs.join(format!("{s}.log")))))
+            .collect();
+        respond_sites(&entries)
+    };
+    let anvil = start(&config(64)).await;
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
+    let errs = reload(&anvil, config(65)).await.unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("at most 64")), "{errs:?}");
+    assert!(!logs.join("s64.log").exists());
+    assert_eq!(anvil.reload.site_log_writers_for_tests(), 64);
+}
+
 /// M5. Regression that fails it: a reload that must fail for another reason still makes
 /// the new files (and can wait 5 s on a hung mount for them).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1687,6 +1715,15 @@ async fn reopen_logs_is_not_ok_while_a_removed_file_is_still_written() {
     tokio::spawn(serve(handle.clone(), listeners, access.clone()));
     let mut c = Reader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
     assert_eq!(exchange(&mut c, &request("a.test", "/held")).await, 200);
+    // The line is recorded after the answer: it must be with the writer before the
+    // reload, or it goes to stdout.
+    tokio::time::timeout(WAIT, async {
+        while handle.site_log_held_for_tests("a") != Some(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the line was not queued");
     // The same config: the stand-in is no file of it, so this removes it.
     handle.reload().await.unwrap();
 
