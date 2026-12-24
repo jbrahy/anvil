@@ -746,7 +746,8 @@ pub(crate) struct Reopened {
     pub result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Lines dropped at a full queue since the start.
+    /// Lines dropped since the start: at a full queue, over the byte limit, or queued
+    /// after the writer had ended.
     pub dropped: u64,
     /// Lines a write failed or cut short since the start.
     pub write_errors: u64,
@@ -1136,10 +1137,9 @@ impl SiteLogs {
     /// each, in name order. It opens nothing itself and blocks on nothing but the
     /// writers' answers, never past `until`: a file whose writer is stuck in a write or
     /// an open is `pending`, and holds up neither the answer nor the other files.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reopen-logs asks and waits apart")
-    )]
+    ///
+    /// For tests: `reopen-logs` asks and waits apart (`ask_reopen`).
+    #[cfg(test)]
     pub(crate) fn reopen(&self, until: Instant) -> Vec<Reopened> {
         self.ask_reopen().wait(until)
     }
@@ -2946,15 +2946,16 @@ mod tests {
     }
 
     /// I5, Review Focus 3: one file's open never returns (a mount that hangs). `reopen`
-    /// with 100 ms answers within a second, `pending` for that file and `reopened` for
-    /// the others, in name order whatever order the files started in; once the open
+    /// with 500 ms answers within a second, `pending` for that file and `reopened` for
+    /// the others, in name order (the files also start in name order, `log_files` sorts
+    /// them, so this does not hold the sort in `ask_reopen`); once the open
     /// returns, the writer switches by itself and the next `reopen` says so.
     /// Regression: `reopen` opening the files itself, or waiting for a writer without a
     /// deadline (it then never answers, and this test fails at its own one second); a
     /// stuck file holding up the files after it.
     #[test]
     fn reopen_returns_within_the_limit_when_open_blocks() {
-        const LIMIT: Duration = Duration::from_millis(100);
+        const LIMIT: Duration = Duration::from_millis(500);
         let (_tmp, _base, logs) = scratch();
         let config = config(
             &logs,
@@ -3033,10 +3034,11 @@ mod tests {
     }
 
     /// The two counters of a file are in its entry of the answer, whatever the result:
-    /// here after one failed write and three lines dropped at a full queue, first while
+    /// here after one failed write and lines dropped at a full queue, first while
     /// the writer is stuck (`pending`), then once it answers (`failed`: this test's
     /// output cannot be opened again). The entry is the JSON object the admin answer
     /// carries: its keys are checked, and `error` is left out of a reopened file's.
+    /// A fourth line is dropped while the first `reopen` waits, and its answer counts it.
     /// Regression: an entry without the counters, with the two swapped, or with counts
     /// taken before the wait instead of after it.
     #[test]
@@ -3062,13 +3064,25 @@ mod tests {
             a.log.push_line(line_n(n));
         }
         assert_eq!(started.counters_of("a"), Some((3, 1)));
-        let (answer, _) = reopen_within(&started, Duration::from_millis(100), SOON)
+        let (tx, answered) = channel();
+        let logs = started.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(logs.reopen(Instant::now() + Duration::from_secs(1)));
+        });
+        // No answer yet: `reopen` waits for the stuck writer. One more line is dropped now.
+        assert!(
+            answered.recv_timeout(Duration::from_millis(200)).is_err(),
+            "reopen answered before its deadline"
+        );
+        a.log.push_line(line_n(7));
+        let answer = answered
+            .recv_timeout(SOON)
             .expect("reopen answers at its deadline");
         assert_eq!(
             results(&answer),
             [("a".to_string(), "pending", Some(STILL_BUSY))]
         );
-        assert_eq!((answer[0].dropped, answer[0].write_errors), (3, 1));
+        assert_eq!((answer[0].dropped, answer[0].write_errors), (4, 1));
         // The writer goes on: it answers the request, and this output cannot be opened.
         drop(release);
         let (answer, _) =
@@ -3079,7 +3093,7 @@ mod tests {
                 "file": "a",
                 "result": "failed",
                 "error": "a test output is not opened again",
-                "dropped": 3,
+                "dropped": 4,
                 "write_errors": 1,
             }])
         );
