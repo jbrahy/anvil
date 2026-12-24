@@ -154,6 +154,15 @@ pub async fn until(what: &str, done: impl Fn() -> bool) {
 /// `[handlers.static_files.<name>]` loads), and, with `http01`, the listener answering
 /// that store's pending HTTP-01 tokens on its own port.
 pub async fn start_full(config: &str, http01: Option<Arc<anvil::AcmeChallenges>>) -> Anvil {
+    start_full_tls(config, http01, None).await
+}
+
+/// `start_full`, serving TLS with `tls` when it is set.
+pub async fn start_full_tls(
+    config: &str,
+    http01: Option<Arc<anvil::AcmeChallenges>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Anvil {
     let log = LogBuf::default();
     let access = AccessLog::new(Box::new(log.clone()));
     let dir = tempfile::tempdir().unwrap();
@@ -168,7 +177,7 @@ pub async fn start_full(config: &str, http01: Option<Arc<anvil::AcmeChallenges>>
     let listeners = vec![ListenerSpec {
         name: loaded.config.listeners[0].name.clone(),
         socket,
-        tls: None,
+        tls,
         http01: http01.map(|challenges| anvil::Http01 {
             challenges,
             port: addr.port(),

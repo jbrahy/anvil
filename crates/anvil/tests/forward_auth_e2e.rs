@@ -3,7 +3,6 @@
 
 mod common;
 
-use anvil::AccessLog;
 use bytes::Bytes;
 use common::forward_auth::*;
 use common::*;
@@ -161,29 +160,9 @@ async fn h2_setup_with(
 ) -> H2 {
     let app = upstream(|_| ok(APP_BODY)).await;
     let auth = upstream(auth_reply).await;
-    let ca = Ca::new();
-    let dir = tempfile::tempdir().unwrap();
-    let certs = dir.path().join("certs");
-    ca.write_leaf(&certs, "a", &["a.test"]);
-    let config = format!(
-        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
-        certs.display(),
-        cfg(app.addr, auth.addr, fa, extra).replace(
-            "bind = [\"127.0.0.1:0\"]",
-            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
-        )
-    );
-    let log = LogBuf::default();
-    let access = AccessLog::new(Box::new(log.clone()));
-    let tls = server_tls(&certs, Some("a"));
-    let anvil = start_with_tls(&config, access, log, Some(tls)).await;
-
-    let c = tls_connect(anvil.addr, ca.client_config(&[b"h2"]), "a.test")
-        .await
-        .unwrap();
-    assert_eq!(c.stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
-    let conn = tokio::spawn(conn);
+    let config = cfg(app.addr, auth.addr, fa, extra);
+    let (anvil, ca, dir) = serve_tls(&config).await;
+    let (send, conn) = h2_connect(anvil.addr, &ca).await;
     H2 {
         anvil,
         app,
@@ -193,6 +172,40 @@ async fn h2_setup_with(
         ca,
         _dir: dir,
     }
+}
+
+/// `config` with its listener serving TLS from the certificates in `certs`.
+fn tlsify(config: &str, certs: &std::path::Path) -> String {
+    format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
+        certs.display(),
+        config.replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+    )
+}
+
+/// anvil serving `config` on a TLS listener with a certificate for `a.test`, handlers
+/// included; the authority that signed it and the directory that holds it.
+async fn serve_tls(config: &str) -> (Anvil, Ca, tempfile::TempDir) {
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let tls = server_tls(&certs, Some("a"));
+    let anvil = start_full_tls(&tlsify(config, &certs), None, Some(tls)).await;
+    (anvil, ca, dir)
+}
+
+/// An HTTP/2 connection to anvil at `addr`.
+async fn h2_connect(addr: std::net::SocketAddr, ca: &Ca) -> H2Conn {
+    let c = tls_connect(addr, ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    assert_eq!(c.stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+    (send, tokio::spawn(conn))
 }
 
 type H2Conn = (
@@ -223,9 +236,20 @@ impl H2 {
         headers: &[(&str, &str)],
         body: Option<&'static [u8]>,
     ) -> (u16, Vec<u8>) {
-        let mut b = Request::builder()
-            .method(method)
-            .uri("https://a.test/account");
+        let uri = "https://a.test/account";
+        let (status, _, data) = self.exchange(method, uri, headers, body).await;
+        (status, data)
+    }
+
+    /// `ask` for `uri`, with the response's header fields.
+    async fn exchange(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<&'static [u8]>,
+    ) -> (u16, http::HeaderMap, Vec<u8>) {
+        let mut b = Request::builder().method(method).uri(uri);
         for (n, v) in headers {
             b = b.header(*n, *v);
         }
@@ -247,6 +271,7 @@ impl H2 {
             .expect("a response")
             .unwrap();
         let status = resp.status().as_u16();
+        let fields = resp.headers().clone();
         let mut body = resp.into_body();
         let mut data = Vec::new();
         while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
@@ -255,7 +280,14 @@ impl H2 {
             data.extend_from_slice(&chunk);
         }
         assert!(body.is_end_stream());
-        (status, data)
+        (status, fields, data)
+    }
+
+    /// Writes `config` (made TLS like the start config) over the config file and reloads.
+    async fn reload(&self, config: &str) -> Result<(), Vec<String>> {
+        let config = tlsify(config, &self._dir.path().join("certs"));
+        std::fs::write(&self.anvil.config_path, config).unwrap();
+        self.anvil.reload.reload().await.map(drop)
     }
 }
 
@@ -2818,4 +2850,725 @@ async fn denied_then_allowed_on_one_connection() {
             vec!["s=broken".to_owned()]
         ]
     );
+}
+
+// HTTP/2, reload and secrets.
+
+/// A header of an HTTP/2 response as text.
+fn field<'a>(fields: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+    fields.get(name).map(|v| v.to_str().unwrap())
+}
+
+/// Regression caught: the three outcomes of the gate differ over HTTP/2 from what they
+/// are over HTTP/1: an allow that does not carry the verdict's headers, a refusal that
+/// loses its challenge or relays more than it may, a broken answer that is not a 503.
+/// Also: the auth service is told a host other than the stream's `:authority`, or gets
+/// the client's split `cookie` fields as several lines, which it may read as one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_allow_deny_and_error() {
+    const URI: &str = "https://a.test:8443/account?q=1";
+    let t = h2_setup(
+        |q| match q.header("cookie").as_deref() {
+            Some("a=1; s=good") => answer(200, &[("X-User", "alice")], b""),
+            Some("a=1; s=none") => answer(
+                401,
+                &[
+                    ("WWW-Authenticate", "Basic realm=\"r\""),
+                    ("Set-Cookie", "flow=1; Path=/"),
+                    ("Content-Type", "text/html"),
+                    ("Location", "https://evil.example.test/"),
+                    ("X-User", "alice"),
+                ],
+                b"<p>sign in</p>",
+            ),
+            _ => answer(500, &[("X-User", "alice")], b"broken"),
+        },
+        BY_COOKIE,
+    )
+    .await;
+    let cookies = |last: &'static str| [("cookie", "a=1"), ("cookie", last), ("x-user", "mallory")];
+
+    let sent = cookies("s=good");
+    let ask = t.exchange("GET", URI, &sent, None);
+    let ((status, fields, body), line) = logged(&t.anvil.log, "/account", ask).await;
+    assert_eq!((status, body.as_slice()), (200, APP_BODY.as_bytes()));
+    assert_eq!(field(&fields, "x-user"), None, "{fields:?}");
+    assert_eq!(line["proto"], "h2", "{line}");
+    assert_eq!(line["auth"], "allowed", "{line}");
+    assert_eq!(line["outcome"], "proxy", "{line}");
+    assert_eq!(line["upstream"], "app", "{line}");
+    assert_eq!(line["auth_upstream"], "auth", "{line}");
+    let got = only(&t.app);
+    assert_eq!(values(&got, "x-user"), ["alice"], "{got:?}");
+    assert_eq!(values(&got, "cookie"), ["a=1; s=good"], "{got:?}");
+
+    let asked = only(&t.auth);
+    assert_eq!(asked.request_line(), "GET /verify HTTP/1.1");
+    assert_eq!(values(&asked, "cookie"), ["a=1; s=good"], "{asked:?}");
+    assert_eq!(values(&asked, "x-forwarded-host"), ["a.test:8443"]);
+    assert_eq!(values(&asked, "host"), ["a.test:8443"]);
+    assert_eq!(values(&asked, "x-forwarded-uri"), ["/account?q=1"]);
+    assert_eq!(values(&asked, "x-forwarded-method"), ["GET"]);
+
+    let sent = cookies("s=none");
+    let ask = t.exchange("GET", URI, &sent, None);
+    let ((status, fields, body), line) = logged(&t.anvil.log, "/account", ask).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (401, b"<p>sign in</p>".as_slice())
+    );
+    assert_eq!(
+        field(&fields, "www-authenticate"),
+        Some("Basic realm=\"r\"")
+    );
+    assert_eq!(field(&fields, "set-cookie"), Some("flow=1; Path=/"));
+    assert_eq!(field(&fields, "content-type"), Some("text/html"));
+    assert_eq!(field(&fields, "cache-control"), Some("no-store"));
+    assert_eq!(field(&fields, "location"), None, "{fields:?}");
+    assert_eq!(field(&fields, "x-user"), None, "{fields:?}");
+    assert_eq!(line["auth"], "denied", "{line}");
+    assert_eq!(line["outcome"], "deny", "{line}");
+    assert_eq!(line["status"], 401, "{line}");
+    assert_eq!(line["term"], "ok", "{line}");
+    assert!(line["upstream"].is_null(), "{line}");
+
+    let sent = cookies("s=broken");
+    let ask = t.exchange("GET", URI, &sent, None);
+    let ((status, fields, body), line) = logged(&t.anvil.log, "/account", ask).await;
+    assert_eq!((status, body.as_slice()), (503, b"".as_slice()));
+    for name in ["www-authenticate", "set-cookie", "location", "x-user"] {
+        assert_eq!(field(&fields, name), None, "{fields:?}");
+    }
+    assert_gate_line(&line, "error", "auth_answer", Some("auth"));
+    assert_eq!(line["proto"], "h2", "{line}");
+
+    t.app.settle().await;
+    assert_eq!(t.app.seen().len(), 1);
+    assert_eq!(t.auth.seen().len(), 3);
+    t.conn.abort();
+}
+
+/// [S] Regression caught: over HTTP/2 a POST's body (or its head) is sent to the app
+/// while the auth service is still asked, or after it refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_denied_post_body_never_reaches_the_app() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = h2_setup(
+        holding_the_refused(held),
+        &format!("{BY_COOKIE}, timeout = \"30s\""),
+    )
+    .await;
+
+    let req = Request::post("https://a.test/upload")
+        .header("content-length", "22")
+        .body(())
+        .unwrap();
+    let mut send = t.send.clone().ready().await.unwrap();
+    let (resp, mut tx) = send.send_request(req, false).unwrap();
+    tx.send_data(Bytes::from_static(b"BODY-SECRET-BODY-SECRE"), true)
+        .unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    // The question is out and the client has sent everything: the app has neither a
+    // connection nor a request.
+    t.app.settle().await;
+    assert_eq!(t.app.live(), 0);
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    release.send(true).unwrap();
+    let resp = tokio::time::timeout(WAIT, resp)
+        .await
+        .expect("a response")
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
+        got.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(got, b"login");
+    assert_eq!(t.app.live(), 0);
+    let q = only(&t.auth);
+    assert!(q.body.is_empty(), "{q:?}");
+    assert!(values(&q, "content-length").is_empty(), "{q:?}");
+    let lines = t.anvil.log.lines(1).await;
+    let upload = line_of(&lines, "/upload");
+    assert_eq!(upload["auth"], "denied", "{upload}");
+    assert!(upload["upstream"].is_null(), "{upload}");
+
+    // One allowed request: it is the only thing the app has ever seen.
+    let (status, body) = t.ask("GET", &[("cookie", "s=good")], None).await;
+    assert_eq!((status, body.as_slice()), (200, APP_BODY.as_bytes()));
+    assert_eq!(reached(&t.app), ["GET /account HTTP/1.1"]);
+    assert_eq!(t.app.aborted(), 0);
+    t.conn.abort();
+}
+
+/// Regression caught: a refused request behind a handler holds the room of the
+/// handler's largest answer (or any room but its refusal page's), so clients who are
+/// not logged in and take nothing keep the logged-in ones from being served.
+///
+/// Ten untaken 100-byte refusals hold 1000 bytes. The allowed request needs the room of
+/// a `static_files` answer before its handler runs, 1048576 bytes whatever the file:
+/// with 1048576 + 1000 of room it is served, and with one byte less it is not, which
+/// shows that the ten hold their 1000 bytes while it asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_refused_handler_request_reserves_only_its_deny_body() {
+    const LARGEST: usize = 1_048_576;
+    const DENY: usize = 100;
+    const SMALL: &[u8] = b"small-file";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::write(www.path().join("big.bin"), vec![b'b'; LARGEST]).unwrap();
+    std::fs::write(www.path().join("small.txt"), SMALL).unwrap();
+
+    for (room, status) in [(LARGEST + 10 * DENY, 200), (LARGEST + 10 * DENY - 1, 503)] {
+        let t = h2_setup_with(
+            |q| match q.header("cookie").as_deref() {
+                Some("s=good") => answer(200, &[], b""),
+                _ => answer(401, &[], &page(DENY)),
+            },
+            "copy_request = [\"Cookie\"]",
+            &format!(
+                "[[listeners.rules]]\nmatch = {{ path = \"/big.bin\" }}\n\
+                 then = [{{ handler = \"files\" }}]\n\n\
+                 [[listeners.rules]]\nmatch = {{ path = \"/small.txt\" }}\n\
+                 then = [{{ handler = \"files\" }}]\n\n\
+                 [handlers.static_files.files]\nroot = {:?}\n\n\
+                 [global.limits]\nh2_handler_room = {room}\n\
+                 h2_handler_room_per_client = {room}\n\
+                 body_timeout = \"2s\"\nidle_timeout = \"30s\"\n",
+                www.path().display().to_string()
+            ),
+        )
+        .await;
+
+        let (stuck, stuck_conn) = t.connect(1).await;
+        let mut untaken = Vec::new();
+        for i in 0..10 {
+            let r = h2_head(&stuck, "GET", "/big.bin").await;
+            assert_eq!(r.status(), 401, "room {room}, stream {i}");
+            untaken.push(r);
+        }
+
+        let uri = "https://a.test/small.txt";
+        let (got, _, body) = t.exchange("GET", uri, &[("cookie", "s=good")], None).await;
+        assert_eq!(got, status, "room {room}");
+        // The ten are cut at `body_timeout` and logged, maybe before this one.
+        until("the request is logged", || {
+            t.anvil.log.text().contains("\"/small.txt\"")
+        })
+        .await;
+        let lines = t.anvil.log.lines(1).await;
+        let line = line_of(&lines, "/small.txt");
+        assert_eq!(line["auth"], "allowed", "{line}");
+        if status == 200 {
+            assert_eq!(body, SMALL);
+            assert_eq!(line["handler"], "files", "{line}");
+        } else {
+            assert!(body.is_empty(), "{} bytes", body.len());
+            assert_eq!(line["term"], "handler_limit", "{line}");
+        }
+        assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+        drop(untaken);
+        stuck_conn.abort();
+        t.conn.abort();
+    }
+}
+
+/// Regression caught: a stream the client resets while the auth service is asked leaves
+/// the question, and its connection, open until the deadline. The auth service here
+/// never answers, and the deadline is far off: only the reset can close the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_reset_cancels_the_subrequest() {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = auth.local_addr().unwrap();
+    let (anvil, ca, _dir) = serve_tls(&cfg(app.addr, addr, "timeout = \"30s\"", "")).await;
+    let (send, conn) = h2_connect(anvil.addr, &ca).await;
+
+    let req = Request::get("https://a.test/account").body(()).unwrap();
+    let mut send = send.ready().await.unwrap();
+    let (resp, mut tx) = send.send_request(req, false).unwrap();
+    let (mut question, head) = accept_at(&auth).await;
+    assert!(head.starts_with("GET /verify HTTP/1.1\r\n"), "{head}");
+    tx.send_reset(h2::Reason::CANCEL);
+    drop(resp);
+    assert!(
+        question.closed().await,
+        "the question's connection stays open after the reset"
+    );
+    let lines = anvil.log.lines(1).await;
+    let line = line_of(&lines, "/account");
+    assert_eq!(line["term"], "client_abort", "{line}");
+    assert_eq!(line["auth_upstream"], "auth", "{line}");
+    assert!(app.seen().is_empty(), "{:?}", app.seen());
+    assert_eq!(app.live(), 0);
+    conn.abort();
+}
+
+/// Regression caught: with `on_deny = { redirect }`, some method or protocol gets a
+/// body, another status, or a `Location` that is not the configured one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_is_fixed_for_every_method_and_protocol() {
+    const TARGET: &str = "https://login.example.test/start";
+    const PATH: &str = "/evil.example.test";
+    const QUERY: &str = "next=https://evil.example.test/";
+    fn refuse(q: &Recorded) -> Vec<Step> {
+        let status = match q.header("cookie").as_deref() {
+            Some("s=forbidden") => 403,
+            _ => 401,
+        };
+        answer(
+            status,
+            &[
+                ("Location", "https://evil.example.test/"),
+                ("Set-Cookie", "flow=1"),
+                ("WWW-Authenticate", "Basic"),
+            ],
+            b"go away",
+        )
+    }
+    let fa = format!("copy_request = [\"Cookie\"], on_deny = {{ redirect = \"{TARGET}\" }}");
+    let cookies = ["s=none", "s=forbidden"];
+
+    let t = setup(refuse, &fa, "").await;
+    let mut sent = 0;
+    for method in ["GET", "HEAD", "POST"] {
+        for cookie in cookies {
+            let body = if method == "POST" { "body" } else { "" };
+            let mut c = t.anvil.connect().await;
+            c.stream
+                .write_all(
+                    format!(
+                        "{method} {PATH}?{QUERY} HTTP/1.1\r\nHost: a.test\r\nCookie: {cookie}\r\n\
+                         Referer: https://evil.example.test/\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // Read to the close: not one byte follows the head.
+            let (bytes, eof) = c.read_until_close().await;
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(eof, "{method}: {text}");
+            assert!(text.starts_with("HTTP/1.1 302 "), "{method}: {text}");
+            assert!(text.ends_with("\r\n\r\n"), "{method}: {text}");
+            assert_eq!(text.matches("\r\n\r\n").count(), 1, "{method}: {text}");
+            assert_eq!(header(&text, "location").as_deref(), Some(TARGET), "{text}");
+            assert_eq!(
+                header(&text, "content-length").as_deref(),
+                Some("0"),
+                "{text}"
+            );
+            assert_eq!(header(&text, "cache-control").as_deref(), Some("no-store"));
+            assert_eq!(header(&text, "set-cookie"), None, "{text}");
+            assert_eq!(header(&text, "www-authenticate"), None, "{text}");
+            assert!(!text.contains("evil"), "{method}: {text}");
+            sent += 1;
+        }
+    }
+    let lines = t.anvil.log.lines(sent).await;
+    assert_eq!(lines.len(), sent, "{lines:?}");
+    for line in &lines {
+        assert_eq!(line["status"], 302, "{line}");
+        assert_eq!(line["auth"], "redirected", "{line}");
+        assert_eq!(line["outcome"], "redirect", "{line}");
+        assert!(line["upstream"].is_null(), "{line}");
+    }
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+
+    let t = h2_setup(refuse, &fa).await;
+    let uri = format!("https://a.test{PATH}?{QUERY}");
+    let mut sent = 0;
+    for method in ["GET", "HEAD"] {
+        for cookie in cookies {
+            let headers = [
+                ("cookie", cookie),
+                ("referer", "https://evil.example.test/"),
+            ];
+            let (status, fields, body) = t.exchange(method, &uri, &headers, None).await;
+            assert_eq!(status, 302, "{method} {cookie}: {fields:?}");
+            assert!(body.is_empty(), "{method}: {} bytes", body.len());
+            assert_eq!(field(&fields, "location"), Some(TARGET), "{fields:?}");
+            assert_eq!(field(&fields, "content-length"), Some("0"), "{fields:?}");
+            assert_eq!(field(&fields, "cache-control"), Some("no-store"));
+            assert_eq!(field(&fields, "set-cookie"), None, "{fields:?}");
+            assert_eq!(field(&fields, "www-authenticate"), None, "{fields:?}");
+            sent += 1;
+        }
+    }
+    let lines = t.anvil.log.lines(sent).await;
+    assert_eq!(lines.len(), sent, "{lines:?}");
+    for line in &lines {
+        assert_eq!(line["proto"], "h2", "{line}");
+        assert_eq!(line["auth"], "redirected", "{line}");
+        assert!(line["upstream"].is_null(), "{line}");
+    }
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    t.conn.abort();
+}
+
+/// `cfg` with no `forward_auth` and no auth upstream.
+fn ungated_cfg(app: std::net::SocketAddr) -> String {
+    format!(
+        "[upstreams.app]\nservers = [\"{app}\"]\n\n[sites.app]\nupstream = \"app\"\n\n\
+         [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n"
+    )
+}
+
+/// Writes `config` over the running anvil's file and reloads.
+async fn reload(anvil: &Anvil, config: &str) -> Result<(), Vec<String>> {
+    std::fs::write(&anvil.config_path, config).unwrap();
+    anvil.reload.reload().await.map(drop)
+}
+
+/// An auth service that holds its first answers until `held` opens, then allows as `ada`.
+fn holding_ada(
+    held: tokio::sync::watch::Receiver<bool>,
+) -> impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static {
+    move |_| {
+        let mut steps = vec![Step::Until(held.clone())];
+        steps.extend(answer(200, &[("X-User", "ada")], b""));
+        steps
+    }
+}
+
+/// Regression caught: a request in flight across a reload that removes its gate reads
+/// part of the new config: it loses the headers its auth service stated (the client's
+/// own reach the app), or is answered without its verdict. The next request is judged by
+/// the new config alone. On both protocols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_with_a_call_in_flight_keeps_the_old_snapshot() {
+    let fa = "copy_response = [\"X-User\"], timeout = \"30s\"";
+    let mine = [("X-User", "mallory")];
+
+    // HTTP/1.
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = setup(holding_ada(held), fa, "").await;
+    let mut c = t.anvil.connect().await;
+    c.stream
+        .write_all(request("GET", "/first", &mine).as_bytes())
+        .await
+        .unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    reload(&t.anvil, &ungated_cfg(t.app.addr)).await.unwrap();
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    release.send(true).unwrap();
+    let r = read_response(&mut c, false).await.expect("a response");
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(values(&only(&t.app), "x-user"), ["ada"]);
+    // The same connection: the next request is ungated.
+    c.stream
+        .write_all(request("GET", "/next", &mine).as_bytes())
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.expect("a response");
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(values(&t.app.seen()[1], "x-user"), ["mallory"]);
+    assert_eq!(t.auth.seen().len(), 1);
+    let lines = t.anvil.log.lines(2).await;
+    assert_eq!(line_of(&lines, "/first")["auth"], "allowed", "{lines:?}");
+    assert_no_auth_keys(line_of(&lines, "/next"));
+
+    // HTTP/2.
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = h2_setup(holding_ada(held), fa).await;
+    let req = Request::get("https://a.test/first")
+        .header("x-user", "mallory")
+        .body(())
+        .unwrap();
+    let mut send = t.send.clone().ready().await.unwrap();
+    let (resp, _) = send.send_request(req, true).unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    t.reload(&ungated_cfg(t.app.addr)).await.unwrap();
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    release.send(true).unwrap();
+    let resp = tokio::time::timeout(WAIT, resp)
+        .await
+        .expect("a response")
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(values(&only(&t.app), "x-user"), ["ada"]);
+    let (status, _, _) = t
+        .exchange("GET", "https://a.test/next", &[("x-user", "mallory")], None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(values(&t.app.seen()[1], "x-user"), ["mallory"]);
+    assert_eq!(t.auth.seen().len(), 1);
+    let lines = t.anvil.log.lines(2).await;
+    assert_no_auth_keys(line_of(&lines, "/next"));
+    t.conn.abort();
+}
+
+/// Regression caught: after a reload that moves the gate to another auth upstream, the
+/// old one is still asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_to_a_new_auth_upstream_applies_to_the_next_request() {
+    let t = setup(|_| answer(200, &[("X-User", "old")], b""), BY_COOKIE, "").await;
+    let second = upstream(|q| match q.header("cookie").as_deref() {
+        Some("s=good") => answer(200, &[("X-User", "new")], b""),
+        _ => answer(401, &[], b"new login"),
+    })
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/first", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(values(&only(&t.app), "x-user"), ["old"]);
+
+    let after = cfg(t.app.addr, second.addr, BY_COOKIE, "")
+        .replace("[upstreams.auth]", "[upstreams.auth2]")
+        .replace("upstream = \"auth\"", "upstream = \"auth2\"");
+    reload(&t.anvil, &after).await.unwrap();
+
+    let r = t.anvil.roundtrip(&request("GET", "/refused", &[])).await;
+    assert_eq!(r.status, 401, "{r:?}");
+    assert_eq!(r.body, b"new login");
+    let r = t.anvil.roundtrip(&request("GET", "/second", &[GOOD])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(values(&t.app.seen()[1], "x-user"), ["new"]);
+    assert_eq!(t.app.seen().len(), 2);
+    assert_eq!(t.auth.seen().len(), 1, "the old auth service was asked");
+    assert_eq!(asked_about(&second), ["/refused", "/second"]);
+    let lines = t.anvil.log.lines(3).await;
+    assert_eq!(line_of(&lines, "/first")["auth_upstream"], "auth");
+    assert_eq!(line_of(&lines, "/refused")["auth_upstream"], "auth2");
+    assert_eq!(line_of(&lines, "/second")["auth_upstream"], "auth2");
+}
+
+/// Regression caught: a reload that names an auth upstream nobody declared is applied,
+/// in whole or in part, and leaves requests ungated or unservable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_names_an_unknown_auth_upstream_is_refused() {
+    let t = setup(by_cookie, BY_COOKIE, "").await;
+    let after = cfg(t.app.addr, t.auth.addr, BY_COOKIE, "")
+        .replace("upstream = \"auth\"", "upstream = \"nowhere\"");
+    let errors = reload(&t.anvil, &after).await.unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("forward_auth upstream \"nowhere\" is not a declared upstream")),
+        "{errors:?}"
+    );
+
+    let r = t.anvil.roundtrip(&request("GET", "/refused", &[])).await;
+    assert_eq!(r.status, 401, "{r:?}");
+    only_these_reached_the_app(&t, "/ok", &["GET /ok HTTP/1.1"]).await;
+    assert_eq!(values(&only(&t.app), "x-user"), ["alice"]);
+    assert_eq!(asked_about(&t.auth), ["/refused", "/ok"]);
+}
+
+/// The client's cookie and token, the auth service's identity header and its cookie.
+const SECRETS: [&str; 4] = ["s3cr3t-cookie", "s3cr3t-token", "s3cr3t-user", "s3cr3t-set"];
+const SENT: [(&str, &str); 2] = [
+    ("Cookie", "session=s3cr3t-cookie"),
+    ("Authorization", "Bearer s3cr3t-token"),
+];
+const SECRET_FA: &str =
+    "copy_request = [\"Cookie\", \"Authorization\"], copy_response = [\"X-User\"]";
+
+/// An auth service that states `s3cr3t-user` and `s3cr3t-set` in every answer it gives,
+/// good or broken; which answer goes by the path asked about.
+fn secretive(q: &Recorded) -> Vec<Step> {
+    const STATED: [(&str, &str); 2] = [("X-User", "s3cr3t-user"), ("Set-Cookie", "sid=s3cr3t-set")];
+    let raw = |text: &str| vec![Step::Write(text.as_bytes().to_vec()), Step::Close];
+    match q.header("x-forwarded-uri").as_deref() {
+        Some("/allow") => answer(200, &STATED, b""),
+        Some("/deny") => answer(401, &STATED, b""),
+        Some("/e500") => answer(500, &STATED, b""),
+        Some("/twice") => answer(200, &[STATED[0], STATED[0], STATED[1]], b""),
+        Some("/framing") => raw(
+            "HTTP/1.1 200 OK\r\nX-User: s3cr3t-user\r\nSet-Cookie: sid=s3cr3t-set\r\n\
+             Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ),
+        Some("/cut") => raw("HTTP/1.1 200 OK\r\nX-User: s3cr3t-user\r\nSet-Cookie: sid=s3cr3t-set"),
+        _ => raw("s3cr3t-cookie s3cr3t-token s3cr3t-user s3cr3t-set\r\n\r\n"),
+    }
+}
+
+/// What the library's diagnostics (`tracing`) say in this test binary, at the level
+/// `anvil run` prints. Set once for the whole binary: a subscriber per thread could
+/// miss a message.
+fn diagnostics() -> LogBuf {
+    static SAID: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| {
+        let said = LogBuf::default();
+        let to = said.clone();
+        tracing_subscriber::fmt()
+            .with_writer(move || to.clone())
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+            .init();
+        said
+    })
+    .clone()
+}
+
+/// No secret is in `text`. The message names the secret, not the text.
+fn assert_no_secret(what: &str, text: &str) {
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "{secret} in {what}");
+    }
+}
+
+/// [S] Regression caught: a credential of the client or of the auth answer is written
+/// to the access log or to a diagnostic, on an allow, a refusal, a redirect or any of
+/// the ways an answer is broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_credential_in_logs() {
+    let said = diagnostics();
+    tracing::warn!("capture probe");
+    assert!(said.text().contains("capture probe"), "nothing is captured");
+
+    let t = setup(secretive, SECRET_FA, "").await;
+    let rows = [
+        ("/allow", 200),
+        ("/deny", 401),
+        ("/e500", 503),
+        ("/twice", 503),
+        ("/framing", 503),
+        ("/cut", 503),
+        ("/garbage", 503),
+    ];
+    for (path, status) in rows {
+        let r = t.anvil.roundtrip(&request("GET", path, &SENT)).await;
+        assert_eq!(r.status, status, "{path}");
+    }
+    // The secrets did pass through anvil: both ways.
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), rows.len());
+    assert_eq!(values(&asked[0], "cookie"), [SENT[0].1]);
+    assert_eq!(values(&asked[0], "authorization"), [SENT[1].1]);
+    assert_eq!(values(&only(&t.app), "x-user"), ["s3cr3t-user"]);
+
+    let redirect = format!("{SECRET_FA}, on_deny = {{ redirect = \"/login\" }}");
+    let r = setup(secretive, &redirect, "").await;
+    let got = r.anvil.roundtrip(&request("GET", "/deny", &SENT)).await;
+    assert_eq!(got.status, 302);
+
+    for (what, log, lines) in [
+        ("the access log", &t.anvil.log, rows.len()),
+        ("the redirect's access log", &r.anvil.log, 1),
+    ] {
+        assert_eq!(log.lines(lines).await.len(), lines);
+        let text = log.text();
+        assert_no_secret(what, &text);
+        let lower = text.to_ascii_lowercase();
+        for name in ["cookie", "authorization", "x-user", "set-cookie"] {
+            assert!(!lower.contains(name), "{name} in {what}");
+        }
+    }
+    assert_no_secret("a diagnostic", &said.text());
+}
+
+/// A running `anvil run`, killed when dropped, and what it has written so far.
+struct Binary {
+    child: std::process::Child,
+    stdout: Output,
+    stderr: Output,
+}
+
+/// One output stream of a child, gathered by a thread of its own until it ends.
+struct Output {
+    text: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Output {
+    fn gather(stream: impl std::io::Read + Send + 'static) -> Output {
+        let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let to = text.clone();
+        let reader = std::thread::spawn(move || {
+            let mut lines = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut lines, &mut line).is_ok_and(|n| n > 0) {
+                to.lock().unwrap().push_str(&line);
+                line.clear();
+            }
+        });
+        Output {
+            text,
+            reader: Some(reader),
+        }
+    }
+
+    fn text(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+}
+
+impl Binary {
+    /// Kills the child and gathers the rest of both streams.
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for output in [&mut self.stdout, &mut self.stderr] {
+            if let Some(reader) = output.reader.take() {
+                reader.join().unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for Binary {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// [S] Regression caught: the program prints a credential on its standard error (or in
+/// its access log, on standard output) for a refused request or a broken auth answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_credential_in_the_binary_output() {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(secretive).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, cfg(app.addr, auth.addr, SECRET_FA, "")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+        .arg("run")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = Output::gather(child.stdout.take().unwrap());
+    let stderr = Output::gather(child.stderr.take().unwrap());
+    let mut anvil = Binary {
+        child,
+        stdout,
+        stderr,
+    };
+    let listening = || {
+        let text = anvil.stderr.text();
+        let line = text
+            .split_inclusive('\n')
+            .find(|l| l.contains("listener") && l.ends_with('\n'))?;
+        Some(line.rsplit(" on ").next()?.trim().to_owned())
+    };
+    until("anvil listens", || listening().is_some()).await;
+    let addr = listening().unwrap();
+
+    for (path, status) in [("/deny", 401), ("/garbage", 503)] {
+        let mut c = Reader::new(tokio::net::TcpStream::connect(&addr).await.unwrap());
+        c.stream
+            .write_all(request("GET", path, &SENT).as_bytes())
+            .await
+            .unwrap();
+        let r = read_response(&mut c, false).await.expect("a response");
+        assert_eq!(r.status, status, "{path}");
+    }
+    until("both requests are logged", || {
+        anvil.stdout.text().lines().count() >= 2
+    })
+    .await;
+    anvil.stop();
+
+    let (out, err) = (anvil.stdout.text(), anvil.stderr.text());
+    assert!(out.contains("\"/deny\"") && out.contains("\"/garbage\""));
+    assert!(err.contains("listener"));
+    assert_eq!(auth.seen().len(), 2);
+    assert_no_secret("standard error", &err);
+    assert_no_secret("standard output", &out);
 }
