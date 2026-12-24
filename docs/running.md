@@ -1945,7 +1945,7 @@ Under systemd, `ExecReload=/usr/bin/anvil reload` exiting 3 makes `systemctl rel
 active and keeps running with the new config. That is the honest signal: the config applied, a certificate needs attention, and
 the journal (or the command's stderr) names the directory. Reloads run one at a time. One sent
 during an upgrade handoff waits for it, and is refused if the handoff commits. A client that disconnects does not stop its reload.
-A reload's warnings, certificate errors and SIGHUP result can be missing from stderr when stderr is stuck or anvil exits at that moment.
+A reload's warnings, certificate errors and SIGHUP result can be missing from stderr when stderr is stuck or very slow, or anvil exits at that moment.
 
 **Listeners.** A reload binds the new addresses, closes the removed ones and leaves the rest
 alone, all or nothing. An address is identified by listener name, `bind` and TLS on or off, so
