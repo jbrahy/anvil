@@ -19,7 +19,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use anvil_capacity::Held;
@@ -700,6 +700,17 @@ struct Files {
     active: Vec<Arc<Sink>>,
     /// Oldest first.
     retired: Vec<Retired>,
+    /// Writers a plan started that no commit has taken: those of a reload under way,
+    /// and of one that gave up, which may still be opening their files.
+    starting: Vec<Starting>,
+}
+
+/// A writer a plan started. The sink is not kept alive: a plan that is dropped lets
+/// its writers end.
+struct Starting {
+    path: PathBuf,
+    log: LogWatch,
+    sink: Weak<Sink>,
 }
 
 impl Files {
@@ -793,9 +804,10 @@ impl Sink {
     }
 }
 
-/// What it says when a writer from before a reload has not ended.
-pub(crate) const STILL_DRAINING: &str = "a writer this file had before a reload is still writing what it \
-     queued; it closes the file once that is done";
+/// What it says when an earlier writer of a file has not ended.
+pub(crate) const STILL_DRAINING: &str = "an earlier writer of this file has not ended (it is \
+     writing what it queued, or a reload that failed left it opening the file); it closes \
+     the file when it ends";
 
 /// What a file's entry says under `error` when its writer had not answered in time.
 pub(crate) const STILL_BUSY: &str =
@@ -1132,6 +1144,7 @@ impl SiteLogs {
         let files = Arc::new(Mutex::new(Files {
             active,
             retired: Vec::new(),
+            starting: Vec::new(),
         }));
         // Without a log directory there is no file now and a reload cannot add the first
         // one: no reporter is ever needed.
@@ -1179,6 +1192,7 @@ impl SiteLogs {
             files: Arc::new(Mutex::new(Files {
                 active: vec![sink],
                 retired: Vec::new(),
+                starting: Vec::new(),
             })),
             routes: ArcSwap::from_pointee(routes),
             writers,
@@ -1293,6 +1307,14 @@ impl SiteLogs {
             );
             match started {
                 Ok(sink) => {
+                    let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+                    files.starting.retain(|writer| !writer.log.ended());
+                    files.starting.push(Starting {
+                        path: path.clone(),
+                        log: sink.log.watch(),
+                        sink: Arc::downgrade(&sink),
+                    });
+                    drop(files);
                     let asked = sink.asks.ask();
                     for site in sites {
                         plan.routes.insert(site.clone(), sink.clone());
@@ -1337,6 +1359,15 @@ impl SiteLogs {
                 files.retired.push(sink.retired());
             }
         }
+        let Files {
+            active, starting, ..
+        } = &mut *files;
+        starting.retain(|writer| {
+            !writer.log.ended()
+                && !active
+                    .iter()
+                    .any(|sink| std::ptr::eq(Arc::as_ptr(sink), writer.sink.as_ptr()))
+        });
         files.prune();
     }
 
@@ -1403,19 +1434,24 @@ impl SiteLogs {
     }
 
     /// Asks the writer of every file in use to open its file again, and returns what to
-    /// wait on: those writers, and the writers still draining after a reload, which
-    /// hold their files until they end. Opens nothing and never waits: each open happens
+    /// wait on: those writers, and the writers still draining after a reload or left by
+    /// one that gave up, which may hold their files until they end. Opens nothing and never waits: each open happens
     /// on the file's own writer thread, before the next line it writes, and that writer
     /// first checks that the log directory is still the one held. The list's lock is let
     /// go before any writer is asked.
     pub(crate) fn ask_reopen(&self) -> Reopening {
         let (active, draining) = {
             let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+            // No reload is under way (the caller holds its lock): what is left in
+            // `starting` belongs to reloads that gave up.
+            let abandoned = files.starting.iter().map(|w| (&w.path, &w.log));
             let draining = files
                 .retired
                 .iter()
-                .filter(|file| !file.log.ended())
-                .map(|file| (file.path.clone(), file.log.clone()))
+                .map(|file| (&file.path, &file.log))
+                .chain(abandoned)
+                .filter(|(_, log)| !log.ended())
+                .map(|(path, log)| (path.clone(), log.clone()))
                 .collect();
             (files.active.clone(), draining)
         };
@@ -2884,6 +2920,7 @@ mod tests {
         Mutex::new(Files {
             active: sinks.iter().map(|sink| (*sink).clone()).collect(),
             retired: Vec::new(),
+            starting: Vec::new(),
         })
     }
 
@@ -4176,6 +4213,48 @@ mod tests {
         }
     }
 
+    /// The writer of a reload that gave up is still in its `open`, and once that
+    /// returns it holds the file for a moment under whatever name it has by then.
+    /// Regression: `reopen-logs` answering `ok` without it, since no commit saw it.
+    #[test]
+    fn reopen_waits_for_the_writer_of_a_dropped_plan() {
+        let (_tmp, _base, logs) = scratch();
+        let both = pairs(&[("a", "a.log"), ("b", "b.log")]);
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        sites
+            .plan_with(
+                &config(&logs, &both),
+                after(Duration::from_millis(100)),
+                &openers_with("b.log", opener),
+            )
+            .map(drop)
+            .unwrap_err();
+        entered.recv_timeout(SOON).expect("the new writer opens");
+        let answer = sites.ask_reopen().wait(after(Duration::from_millis(200)));
+        let got: Vec<_> = answer.iter().map(|f| (f.file.clone(), f.result)).collect();
+        assert_eq!(
+            got,
+            [
+                (shown(&logs.join("a.log")), "reopened"),
+                (shown(&logs.join("b.log")), "pending"),
+            ]
+        );
+        assert_eq!(answer[1].error.as_deref(), Some(STILL_DRAINING));
+        release.send(()).unwrap();
+        let answer = sites.ask_reopen().wait(after(SOON));
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert_eq!(answer[0].result, "reopened");
+        // A plan that opened its files and was then dropped (a later failure of the
+        // reload) leaves nothing to wait for once its writers have ended.
+        drop(sites.plan(&config(&logs, &both), after(SOON)).unwrap());
+        let answer = sites.ask_reopen().wait(after(SOON));
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        // And a committed plan's writers are listed once, as files in use.
+        reload(&sites, &logs, &both).unwrap();
+        assert!(sites.files.lock().unwrap().starting.is_empty());
+    }
+
     /// A writer that panicked has let its file go: it does not fail `reopen-logs` for
     /// ever. And M4: a reload that names its file gives it a new writer, with one entry
     /// in use. Regression: the dead sink kept by every later reload, so that the site's
@@ -4204,5 +4283,9 @@ mod tests {
         let answer = sites.ask_reopen().wait(after(SOON));
         assert_eq!(answer.len(), 1, "{answer:?}");
         assert_eq!(answer[0].result, "reopened");
+        // The dead writer lost what it was given: the path is named, once.
+        dead.log.push_line(line_n(2));
+        drop(dead);
+        assert_eq!(sites.shutdown(after(SOON)), [logs.join("a.log")]);
     }
 }
