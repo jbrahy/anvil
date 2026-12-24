@@ -1058,11 +1058,17 @@ fn exit_is_not_held_by_a_stopped_blocking_thread() {
     rig.write(true, "");
     let mut p = Proc::spawn_with(&rig.config, &[("TOKIO_WORKER_THREADS", "2")]);
     let addr = p.addr();
-    let before = threads_named(p.pid(), RUNTIME_THREAD);
-    assert!(
-        before.len() >= 2,
-        "the runtime's threads are not named {RUNTIME_THREAD}"
-    );
+    // A thread names itself once it runs, which can be after the listener is announced.
+    let end = Instant::now() + WAIT;
+    let mut before = threads_named(p.pid(), RUNTIME_THREAD);
+    while before.len() < 2 {
+        assert!(
+            Instant::now() < end,
+            "the runtime's threads are not named {RUNTIME_THREAD}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        before = threads_named(p.pid(), RUNTIME_THREAD);
+    }
     let (code, said) = reload(&rig.socket);
     assert_eq!(code, 0, "{said}\n{}", p.seen.join("\n"));
     let after = threads_named(p.pid(), RUNTIME_THREAD);
