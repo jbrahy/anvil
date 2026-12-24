@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Lines the queue holds before further lines are dropped.
-const QUEUE_LINES: usize = 8192;
+pub(crate) const QUEUE_LINES: usize = 8192;
 /// Dropped lines are reported at most this often.
-const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
+pub(crate) const DROP_REPORT_EVERY: Duration = Duration::from_secs(10);
 /// How often the writer thread checks for a shutdown request while idle.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
@@ -30,6 +30,8 @@ pub(crate) trait LineOut: Send {
 
 /// What bounds one queue and who reports its losses.
 pub(crate) struct QueueSpec {
+    /// The name of the writer thread.
+    pub name: &'static str,
     /// Lines the queue holds, the one being written not counted.
     pub lines: usize,
     /// Bytes of lines queued or being written; `usize::MAX` for no bound.
@@ -56,6 +58,33 @@ struct Queued {
     bytes: usize,
 }
 
+/// How far the writer thread has come, under one lock.
+#[derive(Default)]
+struct WriterEnd {
+    /// It was asked to stop, or every handle went away, and it wrote all it was given.
+    finished: bool,
+    /// Its thread is done with the log, by a return or by a panic.
+    ended: bool,
+}
+
+/// Owned by the writer thread: marks the writer ended when the thread lets go of it,
+/// whether it returns or unwinds from a panic, so that nobody waits for a writer that is
+/// no longer there.
+struct Ended(Arc<State>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0
+            .writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ended = true;
+        self.0.writer_cv.notify_all();
+        // Every handle is gone, shutdown ran or the writer died: let the reporter finish too.
+        self.0.request_stop();
+    }
+}
+
 /// Counters shared by every handle, the writer thread and the reporter thread.
 struct State {
     /// Lines dropped because the queue was full, not yet reported.
@@ -76,8 +105,8 @@ struct State {
     stop: AtomicBool,
     wake: Mutex<()>,
     wake_cv: Condvar,
-    finished: Mutex<bool>,
-    finished_cv: Condvar,
+    writer: Mutex<WriterEnd>,
+    writer_cv: Condvar,
     reporter_finished: Mutex<bool>,
     reporter_finished_cv: Condvar,
 }
@@ -158,6 +187,7 @@ impl AccessLog {
         AccessLog::with_out(
             Box::new(WriteOut(out)),
             QueueSpec {
+                name: "anvil-access-log",
                 lines,
                 bytes: usize::MAX,
                 reporter: Some((report_every, sink)),
@@ -179,24 +209,25 @@ impl AccessLog {
             stop: AtomicBool::new(false),
             wake: Mutex::new(()),
             wake_cv: Condvar::new(),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
+            writer: Mutex::new(WriterEnd::default()),
+            writer_cv: Condvar::new(),
             // Without a reporter there is none to wait for.
             reporter_finished: Mutex::new(spec.reporter.is_none()),
             reporter_finished_cv: Condvar::new(),
         });
         let thread_state = state.clone();
         std::thread::Builder::new()
-            .name("anvil-access-log".into())
+            .name(spec.name.into())
             .spawn(move || {
-                write_lines(out, &rx, &thread_state);
-                *thread_state
-                    .finished
+                let ended = Ended(thread_state);
+                write_lines(out, &rx, &ended.0);
+                // Not reached when `out` panics: the writer then ends without this.
+                ended
+                    .0
+                    .writer
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = true;
-                thread_state.finished_cv.notify_all();
-                // Every handle is gone or shutdown ran: let the reporter finish too.
-                thread_state.request_stop();
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finished = true;
             })
             .expect("spawn the access log thread");
         if let Some((report_every, sink)) = spec.reporter {
@@ -297,19 +328,8 @@ impl AccessLog {
     /// so this does not rely on every sender being dropped.
     pub fn shutdown(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
-        self.state.request_stop();
-        let guard = self
-            .state
-            .finished
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let (guard, _) = self
-            .state
-            .finished_cv
-            .wait_timeout_while(guard, wait, |done| !*done)
-            .unwrap_or_else(|p| p.into_inner());
-        let writer_done = *guard;
-        drop(guard);
+        self.stop();
+        let writer_done = self.written_by(deadline);
         let guard = self
             .state
             .reporter_finished
@@ -325,6 +345,29 @@ impl AccessLog {
             )
             .unwrap_or_else(|p| p.into_inner());
         writer_done
+    }
+
+    /// Asks the writer to write everything queued and exit, and the reporter to make its
+    /// last report. Never waits.
+    pub(crate) fn stop(&self) {
+        self.state.request_stop();
+    }
+
+    /// Waits until the writer has ended, at most until `until`. True when it ended having
+    /// written all it was given: false when it is still busy at `until`, and false at once
+    /// when it ended by a panic.
+    pub(crate) fn written_by(&self, until: Instant) -> bool {
+        let guard = self.state.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .state
+            .writer_cv
+            .wait_timeout_while(
+                guard,
+                until.saturating_duration_since(Instant::now()),
+                |writer| !writer.ended,
+            )
+            .unwrap_or_else(|p| p.into_inner());
+        guard.finished
     }
 
     /// Waits (at most 5s) until every queued line has been handed to the writer.
@@ -351,9 +394,15 @@ impl AccessLog {
 
     /// (lines, bytes) queued or being written.
     #[cfg(test)]
-    fn queued_for_tests(&self) -> (usize, usize) {
+    pub(crate) fn queued_for_tests(&self) -> (usize, usize) {
         let q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
         (q.lines, q.bytes)
+    }
+
+    /// Whether the writer was asked to stop (or has ended).
+    #[cfg(test)]
+    pub(crate) fn stopping_for_tests(&self) -> bool {
+        self.state.stop.load(Ordering::Relaxed)
     }
 
     /// Dropped lines that a warning has already covered.
@@ -380,22 +429,31 @@ fn done_one(state: &State, len: usize) {
 fn write_lines(mut out: Box<dyn LineOut>, rx: &Receiver<Vec<u8>>, state: &State) {
     loop {
         match rx.recv_timeout(STOP_POLL) {
-            Ok(line) => {
-                out.idle();
-                if !out.line(&line) {
-                    state.write_failed.fetch_add(1, Ordering::Relaxed);
-                }
-                done_one(state, line.len());
-            }
+            Ok(line) => write_one(out.as_mut(), &line, state),
             Err(RecvTimeoutError::Timeout) => {
                 out.idle();
                 if state.stop.load(Ordering::Relaxed) {
+                    // `idle` may have taken long (a file opened again on a slow mount):
+                    // what was queued meanwhile is written before the writer says it
+                    // finished.
+                    while let Ok(line) = rx.try_recv() {
+                        write_one(out.as_mut(), &line, state);
+                    }
                     return;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// Hands one line to `out`, counts it when it was not written whole, and releases it.
+fn write_one(out: &mut dyn LineOut, line: &[u8], state: &State) {
+    out.idle();
+    if !out.line(line) {
+        state.write_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    done_one(state, line.len());
 }
 
 pub(crate) fn millis(d: std::time::Duration) -> u64 {
@@ -615,6 +673,7 @@ mod tests {
 
     fn spec(lines: usize, bytes: usize) -> QueueSpec {
         QueueSpec {
+            name: "anvil-access-log",
             lines,
             bytes,
             reporter: None,
@@ -838,7 +897,7 @@ mod tests {
     /// A line pushed once the writer is gone is released again: nothing more is counted.
     #[test]
     fn a_push_after_the_writer_stopped_releases_its_bytes() {
-        let (log, written) = kept(true, 1024, usize::MAX);
+        let (log, written) = kept(true, 8192, usize::MAX);
         assert!(log.shutdown(SOON));
         // The writer has said it finished; its end of the queue closes as its thread
         // ends, a moment later. Until then a line still goes into the queue.
@@ -846,9 +905,9 @@ mod tests {
         loop {
             let before = log.queued_for_tests();
             log.push_line(line_of(60));
-            // The queue holds 1024: at one line a millisecond it cannot fill before the
-            // 5 s run out, on any machine. Were it to, say so: a line dropped at the
-            // limit also leaves the counts as they were.
+            // The queue holds 8192 and each turn sleeps at least a millisecond, so at most
+            // 5000 lines are pushed before the 5 s run out: it cannot fill. Were it to,
+            // say so: a line dropped at the limit also leaves the counts as they were.
             assert_eq!(
                 log.dropped_for_tests(),
                 0,
@@ -932,6 +991,122 @@ mod tests {
         for i in lines {
             assert_eq!(all[i - 1], Seen::Idle, "{all:?}");
         }
+    }
+
+    /// The writer thread carries the name its `QueueSpec` gives; the stdout log's is
+    /// `anvil-access-log`, as it always was.
+    #[test]
+    fn the_writer_thread_has_the_name_it_was_given() {
+        struct Named(Sender<Option<String>>);
+        impl LineOut for Named {
+            fn line(&mut self, _: &[u8]) -> bool {
+                let _ = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_string));
+                true
+            }
+        }
+        impl Write for Named {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.line(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, name) = channel();
+        let mut given = spec(8, usize::MAX);
+        given.name = "anvil-site-log";
+        let log = AccessLog::with_out(Box::new(Named(tx)), given);
+        log.push_line(line_of(10));
+        assert_eq!(
+            name.recv_timeout(SOON).unwrap().as_deref(),
+            Some("anvil-site-log")
+        );
+        let (tx, name) = channel();
+        let log = AccessLog::with_queue(Box::new(Named(tx)), 8);
+        log.admin("drain", true);
+        assert_eq!(
+            name.recv_timeout(SOON).unwrap().as_deref(),
+            Some("anvil-access-log")
+        );
+    }
+
+    /// A writer that ends by a panic is seen as ended: `shutdown` neither waits out its
+    /// limit nor says that everything was written, and the reporter stops too.
+    #[test]
+    fn a_writer_that_panics_is_seen_as_ended() {
+        struct Panics;
+        impl Write for Panics {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("the output panics (this test asks for it)");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A limit far beyond what the test allows, so that waiting it out cannot pass.
+        const LIMIT: Duration = Duration::from_secs(20);
+        let log = AccessLog::with_queue(Box::new(Panics), 8);
+        log.admin("drain", true);
+        let t = Instant::now();
+        assert!(!log.shutdown(LIMIT), "nothing was written");
+        assert!(t.elapsed() < LIMIT / 2, "{:?}", t.elapsed());
+        assert!(*log.state.reporter_finished.lock().unwrap());
+        // The same before any stop was asked for: the wait ends when the writer does.
+        let log = AccessLog::with_queue(Box::new(Panics), 8);
+        log.admin("drain", true);
+        let t = Instant::now();
+        assert!(!log.written_by(t + LIMIT));
+        assert!(t.elapsed() < LIMIT / 2, "{:?}", t.elapsed());
+        // A writer that ends in the ordinary way has written everything.
+        let (log, written) = kept(true, 8, usize::MAX);
+        log.push_line(line_of(10));
+        log.stop();
+        assert!(log.written_by(Instant::now() + SOON));
+        assert_eq!(lens(&written), [10]);
+    }
+
+    /// Regression: `idle` took long on an empty queue (a file opened again on a slow
+    /// mount), lines were queued meanwhile, and a writer already asked to stop left
+    /// without writing them and still said it had finished.
+    #[test]
+    fn lines_queued_during_a_slow_idle_are_written_before_the_writer_stops() {
+        struct SlowIdle {
+            lines: Lines,
+            entered: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl LineOut for SlowIdle {
+            fn line(&mut self, line: &[u8]) -> bool {
+                self.lines.lock().unwrap().push(line.to_vec());
+                true
+            }
+            fn idle(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+            }
+        }
+        let written = Lines::default();
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        let out = SlowIdle {
+            lines: written.clone(),
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let log = AccessLog::with_out(Box::new(out), spec(8, usize::MAX));
+        // Nothing is queued, so the writer is in the `idle` of an empty queue.
+        entered.recv_timeout(SOON).expect("the writer is idle");
+        for _ in 0..3 {
+            log.push_line(line_of(10));
+        }
+        log.stop();
+        drop(release);
+        assert!(log.written_by(Instant::now() + SOON));
+        assert_eq!(lens(&written), [10; 3]);
+        assert_eq!(log.queued_for_tests(), (0, 0));
     }
 
     /// Without a reporter no thread is started for one and `shutdown` has none to wait for.

@@ -1,22 +1,35 @@
-//! Per-site access log files: judging the log directory and opening a file beneath it.
+//! Per-site access log files: judging the log directory, opening a file beneath it, and
+//! the writers.
 //!
 //! The log directory is opened once, before confinement, and held to exit. Every log file
 //! is opened relative to that handle by [`LogDir::open_file`] and judged on the open
 //! descriptor, never by a second look at its path. Nothing here changes a mode or an
 //! owner, truncates, renames or removes: what does not pass is refused as it stands.
+//!
+//! Each file has a bounded queue and a writer thread of its own ([`Sink`]), and after the
+//! start only that thread writes to the file or opens it again ([`FileOut`]). Everyone
+//! else posts a request and waits until a deadline ([`Asks`]), so a disk that is full or
+//! a mount that hangs holds no request, no other file, no reload and no exit.
 
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anvil_capacity::Held;
-use anvil_config::paths::log_file_name_ok;
+use anvil_config::paths::{MAX_LOG_FILES, log_file_name_ok, log_files};
+use arc_swap::ArcSwap;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
+
+use crate::access_log::{AccessLog, DROP_REPORT_EVERY, LineOut, QUEUE_LINES, QueueSpec};
 
 /// The mode a new log file is asked for. The process umask can only narrow it, and anvil
 /// never changes a mode afterwards.
@@ -358,12 +371,576 @@ fn shown(path: &Path) -> String {
     out
 }
 
+/// Bytes of lines one file's queue holds, the line being written included, before further
+/// lines are dropped. What is counted is each line's length. The memory behind a queued
+/// line is its buffer's capacity, which can be up to about twice its length, so one
+/// file's queue can hold about 8 MiB and [`MAX_LOG_FILES`] files about 512 MiB.
+pub(crate) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long `reopen-logs` waits for each writer, and a reload for each new file.
+pub(crate) const REOPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// Opens the file again. Production: `dir.still_in_place()` then `dir.open_file(name, euid)`.
+pub(crate) type Opener<W = File> = Box<dyn FnMut() -> io::Result<(W, Held)> + Send>;
+
+/// The production [`Opener`] of the file `name` beneath `dir`. It may block on a mount
+/// that hangs, so only a writer thread calls it.
+pub(crate) fn file_opener(dir: &Arc<LogDir>, name: &OsStr, euid: u32) -> Opener {
+    let dir = dir.clone();
+    let name = name.to_os_string();
+    Box::new(move || {
+        dir.still_in_place()?;
+        dir.open_file(&name, euid)
+    })
+}
+
+/// What [`Asks`] guards.
+struct AskState {
+    /// The newest reopen asked for: a count of requests.
+    wanted: u64,
+    /// The newest request an open has answered.
+    done: u64,
+    /// How the last open went.
+    last: Result<(), String>,
+    /// The writer thread has ended and answers nothing more.
+    gone: bool,
+}
+
+/// What the admin or reload side shares with one writer: requests to open the file again
+/// and how the last open went. Its lock is held only to read or change these values,
+/// never across an open, a write or a wait for anything but its own condition.
+pub(crate) struct Asks {
+    state: Mutex<AskState>,
+    changed: Condvar,
+}
+
+/// What became of a request to open the file again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// The file was opened again after the request was made.
+    Done,
+    /// The open failed and the writer kept the file it had, or the writer has stopped.
+    Failed(String),
+    /// The writer had not answered by the deadline: it is in a slow write or a slow open.
+    Pending,
+}
+
+impl Asks {
+    pub(crate) fn new() -> Arc<Asks> {
+        Arc::new(Asks {
+            state: Mutex::new(AskState {
+                wanted: 0,
+                done: 0,
+                last: Ok(()),
+                gone: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// A panic elsewhere must not hide `gone`: a poisoned lock is taken all the same.
+    fn lock(&self) -> MutexGuard<'_, AskState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Asks the writer to open its file again and returns the generation asked for.
+    /// Never waits.
+    pub(crate) fn ask(&self) -> u64 {
+        let mut state = self.lock();
+        state.wanted += 1;
+        state.wanted
+    }
+
+    /// Waits until an open has answered `generation` or the writer is gone. Never blocks
+    /// past `until`.
+    pub(crate) fn wait(&self, generation: u64, until: Instant) -> Asked {
+        let mut state = self.lock();
+        loop {
+            if state.done >= generation {
+                return match &state.last {
+                    Ok(()) => Asked::Done,
+                    Err(why) => Asked::Failed(why.clone()),
+                };
+            }
+            if state.gone {
+                return Asked::Failed("the writer has stopped".to_string());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Asked::Pending;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// The writer's side: the generation to open for, when one is asked for and not yet
+    /// answered.
+    fn unanswered(&self) -> Option<u64> {
+        let state = self.lock();
+        (state.wanted != state.done).then_some(state.wanted)
+    }
+
+    /// The writer's side: the open made for `read` ended with `last`. `read` is what
+    /// [`Asks::unanswered`] gave before the open, never what is wanted by now: a request
+    /// that arrived while the open ran stays unanswered and gets an open of its own.
+    fn answer(&self, read: u64, last: Result<(), String>) {
+        let mut state = self.lock();
+        state.last = last;
+        state.done = read;
+        self.changed.notify_all();
+    }
+
+    /// The writer's side: its thread is ending.
+    fn leave(&self) {
+        self.lock().gone = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Owned by a writer thread, inside its [`FileOut`]: counts the thread while it lives and,
+/// when the thread lets go of it (it was asked to stop, its sink was retired, or it
+/// panicked), takes it off the count and tells everyone waiting on its [`Asks`].
+struct Leaving {
+    asks: Arc<Asks>,
+    writers: Arc<AtomicUsize>,
+}
+
+impl Leaving {
+    fn new(asks: Arc<Asks>, writers: Arc<AtomicUsize>) -> Leaving {
+        writers.fetch_add(1, Ordering::Relaxed);
+        Leaving { asks, writers }
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        // Off the count first: whoever `leave` wakes may look at it.
+        self.writers.fetch_sub(1, Ordering::Relaxed);
+        self.asks.leave();
+    }
+}
+
+/// A `LineOut` over a file it can open again itself, on the writer thread. `W` is a
+/// [`File`] everywhere but in tests of what a failing write does.
+pub(crate) struct FileOut<W = File> {
+    /// None until the first open succeeds, for a sink that starts without a file.
+    file: Option<(W, Held)>,
+    opener: Opener<W>,
+    asks: Arc<Asks>,
+    /// The file may end inside a line: the next write starts with a newline.
+    torn: bool,
+    /// The last field, so that the file is closed before the writer is said to be gone.
+    _leaving: Leaving,
+}
+
+impl<W> FileOut<W> {
+    /// `writers` counts this writer from here until its thread lets go of it.
+    pub(crate) fn new(
+        file: Option<(W, Held)>,
+        opener: Opener<W>,
+        asks: Arc<Asks>,
+        writers: Arc<AtomicUsize>,
+    ) -> FileOut<W> {
+        FileOut {
+            file,
+            opener,
+            _leaving: Leaving::new(asks.clone(), writers),
+            asks,
+            torn: false,
+        }
+    }
+}
+
+impl<W: Write + Send> LineOut for FileOut<W> {
+    /// One `write` call carries the whole line, so that lines appended to one file by two
+    /// processes (a binary upgrade) stay whole. A write that fails or is cut short is not
+    /// tried again: the line is lost and counted. Nothing is synced.
+    fn line(&mut self, line: &[u8]) -> bool {
+        let Some((file, _)) = self.file.as_mut() else {
+            return false;
+        };
+        // After a torn line the newline that closes the fragment goes out in the same
+        // call as this line.
+        let closed;
+        let bytes = if self.torn {
+            let mut with_newline = Vec::with_capacity(line.len() + 1);
+            with_newline.push(b'\n');
+            with_newline.extend_from_slice(line);
+            closed = with_newline;
+            closed.as_slice()
+        } else {
+            line
+        };
+        let written = file.write(bytes).unwrap_or(0).min(bytes.len());
+        // Whatever went out last decides whether the file now ends inside a line. With
+        // nothing written the file is as it was.
+        if let Some(last) = written.checked_sub(1) {
+            self.torn = bytes[last] != b'\n';
+        }
+        written == bytes.len()
+    }
+
+    /// Opens the file again when that was asked for. No lock is held while the open runs.
+    fn idle(&mut self) {
+        let Some(read) = self.asks.unanswered() else {
+            return;
+        };
+        let last = match (self.opener)() {
+            Ok(file) => {
+                // The old file and its `Held` drop here. `torn` stays: the file opened
+                // may be the one that was torn (a reopen with no rotation before it).
+                self.file = Some(file);
+                Ok(())
+            }
+            // The old file is kept.
+            Err(e) => Err(e.to_string()),
+        };
+        self.asks.answer(read, last);
+    }
+}
+
+/// One file: its queue, its writer and its counters.
+pub(crate) struct Sink {
+    pub name: OsString,
+    pub path: PathBuf,
+    pub sites: Vec<String>,
+    log: AccessLog,
+    asks: Arc<Asks>,
+    /// (dropped, write_failed) the reporter has warned about so far. Only the reporter
+    /// takes this lock.
+    reported: Mutex<(u64, u64)>,
+}
+
+impl Sink {
+    /// Starts the writer thread of one file. `file` is None for a file that the writer
+    /// opens itself, on its first request. `writers` counts the thread until it ends.
+    fn start(
+        name: OsString,
+        path: PathBuf,
+        sites: Vec<String>,
+        file: Option<(File, Held)>,
+        opener: Opener,
+        writers: &Arc<AtomicUsize>,
+    ) -> Arc<Sink> {
+        let asks = Asks::new();
+        let out = FileOut::new(file, opener, asks.clone(), writers.clone());
+        let log = AccessLog::with_out(
+            Box::new(out),
+            QueueSpec {
+                name: "anvil-site-log",
+                lines: QUEUE_LINES,
+                bytes: QUEUE_BYTES,
+                reporter: None,
+            },
+        );
+        Arc::new(Sink {
+            name,
+            path,
+            sites,
+            log,
+            asks,
+            reported: Mutex::new((0, 0)),
+        })
+    }
+
+    /// The lines lost since the reporter last looked, as (dropped, write_failed); None
+    /// when there are none.
+    fn newly_lost(&self) -> Option<(u64, u64)> {
+        let (dropped, write_failed) = self.log.counters();
+        let mut reported = self.reported.lock().unwrap_or_else(|p| p.into_inner());
+        let new = (
+            dropped.saturating_sub(reported.0),
+            write_failed.saturating_sub(reported.1),
+        );
+        *reported = (dropped, write_failed);
+        (new != (0, 0)).then_some(new)
+    }
+}
+
+/// One file opened before confinement.
+struct OpenedFile {
+    name: OsString,
+    sites: Vec<String>,
+    file: File,
+    held: Held,
+}
+
+/// Opened before confinement: the directory and one file per distinct name. No thread yet.
+pub struct OpenedLogs {
+    dir: Option<LogDir>,
+    files: Vec<OpenedFile>,
+    warnings: Vec<String>,
+}
+
+impl OpenedLogs {
+    /// Opens the log directory and every site's file, as the user anvil runs as. Empty
+    /// (nothing opened, nothing held) when no site has a file. Starts no thread.
+    pub fn open(config: &anvil_config::schema::Config) -> io::Result<OpenedLogs> {
+        let mut opened = OpenedLogs {
+            dir: None,
+            files: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let Some((path, names)) = log_files(config) else {
+            return Ok(opened);
+        };
+        // The config check refuses this first; checked again where the files are opened
+        // and their threads counted.
+        if names.len() > MAX_LOG_FILES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} distinct access log files are configured, and at most \
+                     {MAX_LOG_FILES} are allowed; have sites share a file",
+                    names.len()
+                ),
+            ));
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        let (dir, warnings) = LogDir::open(&path, euid)?;
+        for (name, sites) in names {
+            let (file, held) = dir.open_file(&name, euid)?;
+            opened.files.push(OpenedFile {
+                name,
+                sites,
+                file,
+                held,
+            });
+        }
+        opened.dir = Some(dir);
+        opened.warnings = warnings;
+        Ok(opened)
+    }
+
+    /// What `LogDir::open` warned about: directories above the log directory.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
+/// Where the reporter sends what one file lost since its last pass: the file, the lines
+/// dropped at a queue limit and the lines a write failed.
+type LossSink = Box<dyn Fn(&Path, u64, u64) + Send>;
+
+fn warn_lost(file: &Path, dropped: u64, write_failed: u64) {
+    tracing::warn!(file = %shown(file), dropped, write_failed, "site access log lines lost");
+}
+
+/// The one reporter thread of all site files.
+struct Reporter {
+    stop: Mutex<bool>,
+    wake: Condvar,
+    /// Reporter threads that have not ended: 1 or 0.
+    running: AtomicUsize,
+}
+
+impl Reporter {
+    /// Asks the reporter to make a last pass and end. Never waits.
+    fn stop(&self) {
+        *self.stop.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Owned by the reporter thread: takes it off the count when it ends, a panic included.
+struct Reporting(Arc<Reporter>);
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One pass of the reporter: names each file that lost lines since the pass before. The
+/// list's lock is let go before `lost` runs, which may block (stderr nobody reads).
+fn report_pass(sinks: &Mutex<Vec<Arc<Sink>>>, lost: &LossSink) {
+    let losses: Vec<(PathBuf, u64, u64)> = sinks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter_map(|sink| {
+            let (dropped, write_failed) = sink.newly_lost()?;
+            Some((sink.path.clone(), dropped, write_failed))
+        })
+        .collect();
+    for (file, dropped, write_failed) in losses {
+        lost(&file, dropped, write_failed);
+    }
+}
+
+/// Body of the reporter thread: a pass every `every`, and a last one when asked to stop.
+fn report_loop(
+    reporter: &Reporter,
+    sinks: &Mutex<Vec<Arc<Sink>>>,
+    every: Duration,
+    lost: &LossSink,
+) {
+    loop {
+        let stopping = {
+            let guard = reporter.stop.lock().unwrap_or_else(|p| p.into_inner());
+            let (guard, _) = reporter
+                .wake
+                .wait_timeout_while(guard, every, |stop| !*stop)
+                .unwrap_or_else(|p| p.into_inner());
+            *guard
+        };
+        report_pass(sinks, lost);
+        if stopping {
+            return;
+        }
+    }
+}
+
+/// Every site log file of the running process: which site writes where, the writers and
+/// the one reporter.
+pub(crate) struct SiteLogs {
+    /// The directory every file is in; None when the process started without log files.
+    dir: Option<Arc<LogDir>>,
+    /// The files in use. Never held across a wait: clone the list and let go.
+    sinks: Arc<Mutex<Vec<Arc<Sink>>>>,
+    /// Site name to its file.
+    routes: ArcSwap<BTreeMap<String, Arc<Sink>>>,
+    /// Writer threads that have not ended, whatever became of their sink. Never more
+    /// than [`MAX_LOG_FILES`].
+    draining: Arc<AtomicUsize>,
+    reporter: Option<Arc<Reporter>>,
+}
+
+impl SiteLogs {
+    /// Spawns one writer per file, and one reporter when there is a log directory. Call
+    /// it after confinement, which needs a process of one thread.
+    pub(crate) fn start(opened: OpenedLogs) -> Arc<SiteLogs> {
+        let euid = nix::unistd::geteuid().as_raw();
+        SiteLogs::start_with(
+            opened,
+            &|dir, name| file_opener(dir, name, euid),
+            DROP_REPORT_EVERY,
+            Box::new(warn_lost),
+        )
+    }
+
+    /// As `start`, with the opener of each file, the reporter's interval and where its
+    /// warnings go chosen.
+    fn start_with(
+        opened: OpenedLogs,
+        opener_for: &dyn Fn(&Arc<LogDir>, &OsStr) -> Opener,
+        report_every: Duration,
+        lost: LossSink,
+    ) -> Arc<SiteLogs> {
+        let draining = Arc::new(AtomicUsize::new(0));
+        let dir = opened.dir.map(Arc::new);
+        let mut sinks = Vec::new();
+        let mut routes = BTreeMap::new();
+        if let Some(dir) = &dir {
+            for OpenedFile {
+                name,
+                sites,
+                file,
+                held,
+            } in opened.files
+            {
+                let sink = Sink::start(
+                    name.clone(),
+                    dir.path.join(&name),
+                    sites,
+                    Some((file, held)),
+                    opener_for(dir, &name),
+                    &draining,
+                );
+                for site in &sink.sites {
+                    routes.insert(site.clone(), sink.clone());
+                }
+                sinks.push(sink);
+            }
+        }
+        let sinks = Arc::new(Mutex::new(sinks));
+        // Without a log directory there is no file now and a reload cannot add the first
+        // one: no reporter is ever needed.
+        let reporter = dir.as_ref().map(|_| {
+            let reporter = Arc::new(Reporter {
+                stop: Mutex::new(false),
+                wake: Condvar::new(),
+                running: AtomicUsize::new(1),
+            });
+            let reporting = Reporting(reporter.clone());
+            let sinks = sinks.clone();
+            std::thread::Builder::new()
+                .name("anvil-site-log-report".into())
+                .spawn(move || report_loop(&reporting.0, &sinks, report_every, &lost))
+                .expect("spawn the site log reporter thread");
+            reporter
+        });
+        Arc::new(SiteLogs {
+            dir,
+            sinks,
+            routes: ArcSwap::from_pointee(routes),
+            draining,
+            reporter,
+        })
+    }
+
+    /// The file of `site`, when it has one.
+    pub(crate) fn sink_for(&self, site: &str) -> Option<Arc<Sink>> {
+        self.routes.load().get(site).cloned()
+    }
+
+    /// Stops every writer and waits at most until `until`. Returns the files not fully
+    /// written: those whose writer had not ended by then (it is left behind, stuck in a
+    /// write or an open), whose writer died, or that lost a line after the stop was asked
+    /// for. No thread is joined and the reporter is not waited for.
+    pub(crate) fn shutdown(&self, until: Instant) -> Vec<PathBuf> {
+        let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let before: Vec<(u64, u64)> = sinks.iter().map(|sink| sink.log.counters()).collect();
+        for sink in &sinks {
+            sink.log.stop();
+        }
+        let mut unwritten = Vec::new();
+        for (sink, before) in sinks.iter().zip(before) {
+            if !sink.log.written_by(until) || sink.log.counters() != before {
+                unwritten.push(sink.path.clone());
+            }
+        }
+        // After the writers, so that its last pass covers what they lost on the way out.
+        if let Some(reporter) = &self.reporter {
+            reporter.stop();
+        }
+        unwritten
+    }
+
+    /// Writer threads that have not ended.
+    #[cfg(test)]
+    fn writers_for_tests(&self) -> usize {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Reporter threads that have not ended.
+    #[cfg(test)]
+    fn reporters_for_tests(&self) -> usize {
+        self.reporter
+            .as_ref()
+            .map_or(0, |reporter| reporter.running.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for SiteLogs {
+    /// Let go without a shutdown (a test, a start that failed later): the reporter must
+    /// not outlive the logs. The writers end by themselves once their sinks are let go.
+    fn drop(&mut self) {
+        if let Some(reporter) = &self.reporter {
+            reporter.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-    use std::time::Duration;
 
     fn euid() -> u32 {
         nix::unistd::geteuid().as_raw()
@@ -968,5 +1545,925 @@ mod tests {
         std::fs::remove_file(&logs).unwrap();
         std::fs::rename(&moved, &logs).unwrap();
         dir.still_in_place().unwrap();
+    }
+
+    // The writers: `FileOut`, `Asks`, `Sink`, `OpenedLogs`, `SiteLogs`.
+
+    use std::collections::VecDeque;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// How long a test waits for something that must happen.
+    const SOON: Duration = Duration::from_secs(5);
+
+    fn line_n(n: usize) -> Vec<u8> {
+        format!("{{\"n\":{n}}}\n").into_bytes()
+    }
+
+    /// What a fake file does with its next write; with nothing scripted it takes it all.
+    enum Step {
+        Take(usize),
+        Fail,
+    }
+
+    #[derive(Default)]
+    struct Disk {
+        data: Vec<u8>,
+        script: VecDeque<Step>,
+    }
+
+    /// A file in memory whose writes can be cut short or failed.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Disk>>);
+
+    impl Fake {
+        fn scripted(steps: impl IntoIterator<Item = Step>) -> Fake {
+            let fake = Fake::default();
+            fake.0.lock().unwrap().script.extend(steps);
+            fake
+        }
+
+        fn data(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().data.clone()).unwrap()
+        }
+    }
+
+    impl Write for Fake {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut disk = self.0.lock().unwrap();
+            let n = match disk.script.pop_front() {
+                Some(Step::Fail) => return Err(io::Error::other("no space left on device")),
+                Some(Step::Take(n)) => n.min(buf.len()),
+                None => buf.len(),
+            };
+            disk.data.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `FileOut` over `disk`, which every reopen hands out again.
+    fn fake_out(disk: &Fake) -> (FileOut<Fake>, Arc<Asks>) {
+        let asks = Asks::new();
+        let again = disk.clone();
+        let out = FileOut::new(
+            Some((disk.clone(), Held::new())),
+            Box::new(move || Ok((again.clone(), Held::new()))),
+            asks.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        (out, asks)
+    }
+
+    fn writers() -> Arc<AtomicUsize> {
+        Arc::new(AtomicUsize::new(0))
+    }
+
+    /// A sink over the file `name` in `dir`, opened as the start does, reopening by `opener`.
+    fn sink(
+        dir: &Arc<LogDir>,
+        name: &str,
+        opener: Opener,
+        writers: &Arc<AtomicUsize>,
+    ) -> Arc<Sink> {
+        let file = dir.open_file(OsStr::new(name), euid()).unwrap();
+        Sink::start(
+            OsString::from(name),
+            dir.path.join(name),
+            vec!["a".to_string()],
+            Some(file),
+            opener,
+            writers,
+        )
+    }
+
+    /// An opener that says when it is entered and stays there until the test lets go (drops
+    /// the sender); then, and in every later call, it does what `then` does.
+    fn blocked(mut then: Opener) -> (Opener, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        let opener: Opener = Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            then()
+        });
+        (opener, entered, release)
+    }
+
+    /// Waits until every line queued so far was handed to the file.
+    fn drained(sink: &Sink) -> bool {
+        sink.log.flush_for_tests();
+        sink.log.queued_for_tests() == (0, 0)
+    }
+
+    /// The fastest of three waits for a generation just asked for, each with a 5 s
+    /// deadline, and what they answered. Three, so that a busy machine cannot fail it.
+    fn asked_now(asks: &Asks) -> (Asked, Duration) {
+        let mut fastest = Duration::MAX;
+        let mut answer = None;
+        for _ in 0..3 {
+            let generation = asks.ask();
+            let t = Instant::now();
+            let now = asks.wait(generation, t + SOON);
+            fastest = fastest.min(t.elapsed());
+            if let Some(before) = &answer {
+                assert_eq!(before, &now);
+            }
+            answer = Some(now);
+        }
+        (answer.unwrap(), fastest)
+    }
+
+    fn stopped() -> Asked {
+        Asked::Failed("the writer has stopped".to_string())
+    }
+
+    /// Regression (Review Focus 2): the disk fills in the middle of a line and the next
+    /// line is glued to the fragment.
+    #[test]
+    fn torn_line_is_closed_before_the_next() {
+        let disk = Fake::scripted([Step::Take(5), Step::Fail]);
+        let asks = Asks::new();
+        let again = disk.clone();
+        let out: FileOut<Fake> = FileOut::new(
+            Some((disk.clone(), Held::new())),
+            Box::new(move || Ok((again.clone(), Held::new()))),
+            asks,
+            writers(),
+        );
+        let log = AccessLog::with_out(
+            Box::new(out),
+            QueueSpec {
+                name: "anvil-site-log",
+                lines: 8,
+                bytes: QUEUE_BYTES,
+                reporter: None,
+            },
+        );
+        // Line 1 is cut after 5 bytes, line 2 fails with nothing written, 3 and 4 pass.
+        for n in 1..=4 {
+            log.push_line(line_n(n));
+        }
+        log.flush_for_tests();
+        assert_eq!(log.queued_for_tests(), (0, 0));
+        let data = disk.data();
+        let rest = data
+            .strip_prefix("{\"n\":")
+            .expect("the fragment of line 1");
+        assert_eq!(rest, "\n{\"n\":3}\n{\"n\":4}\n");
+        let parsed: Vec<serde_json::Value> = rest
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("a whole line"))
+            .collect();
+        assert_eq!(
+            parsed,
+            [serde_json::json!({"n": 3}), serde_json::json!({"n": 4})]
+        );
+        // Both lost lines are counted, and neither as a drop.
+        assert_eq!(log.counters(), (0, 2));
+    }
+
+    /// Whether the file ends inside a line follows the last byte that went out, and one
+    /// `write` call carries the whole line, the closing newline included.
+    #[test]
+    fn torn_state_follows_the_last_byte_written() {
+        // Only the closing newline of the second write goes out: the fragment is closed.
+        let disk = Fake::scripted([Step::Take(5), Step::Take(1)]);
+        let (mut out, _asks) = fake_out(&disk);
+        assert!(!out.line(&line_n(1)));
+        assert!(out.torn);
+        assert!(!out.line(&line_n(2)));
+        assert!(!out.torn);
+        assert!(out.line(&line_n(3)));
+        assert_eq!(disk.data(), "{\"n\":\n{\"n\":3}\n");
+        // The closing newline and two more bytes go out: torn again, closed again.
+        let disk = Fake::scripted([Step::Take(5), Step::Take(3)]);
+        let (mut out, _asks) = fake_out(&disk);
+        assert!(!out.line(&line_n(1)));
+        assert!(!out.line(&line_n(2)));
+        assert!(out.torn);
+        assert!(out.line(&line_n(3)));
+        assert!(!out.torn);
+        assert_eq!(disk.data(), "{\"n\":\n{\"\n{\"n\":3}\n");
+        // A write that takes nothing changes nothing.
+        let disk = Fake::scripted([Step::Take(0), Step::Fail]);
+        let (mut out, _asks) = fake_out(&disk);
+        assert!(!out.line(&line_n(1)));
+        assert!(!out.line(&line_n(2)));
+        assert!(!out.torn);
+        assert!(out.line(&line_n(3)));
+        assert_eq!(disk.data(), "{\"n\":3}\n");
+        // A reopen keeps the state: the file opened may be the one that was torn.
+        let disk = Fake::scripted([Step::Take(5)]);
+        let (mut out, asks) = fake_out(&disk);
+        assert!(!out.line(&line_n(1)));
+        let generation = asks.ask();
+        out.idle();
+        assert_eq!(asks.wait(generation, Instant::now()), Asked::Done);
+        assert!(out.torn);
+        assert!(out.line(&line_n(2)));
+        assert_eq!(disk.data(), "{\"n\":\n{\"n\":2}\n");
+        // A line handed over without its newline does not swallow the next one either.
+        let disk = Fake::default();
+        let (mut out, _asks) = fake_out(&disk);
+        assert!(out.line(b"{\"n\":1}"));
+        assert!(out.line(&line_n(2)));
+        assert_eq!(disk.data(), "{\"n\":1}\n{\"n\":2}\n");
+    }
+
+    /// A real full device (M2): the write fails with nothing written, so nothing is torn.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dev_full_counts_a_write_error() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let asks = Asks::new();
+        let mut out: FileOut = FileOut::new(
+            Some((full, Held::new())),
+            file_opener(&dir, OsStr::new("a.log"), euid()),
+            asks.clone(),
+            writers(),
+        );
+        assert!(!out.line(&line_n(1)));
+        assert!(!out.torn);
+        let generation = asks.ask();
+        out.idle();
+        assert_eq!(asks.wait(generation, Instant::now()), Asked::Done);
+        assert!(out.line(&line_n(2)));
+        assert_eq!(std::fs::read(logs.join("a.log")).unwrap(), line_n(2));
+    }
+
+    /// A sink that starts without a file (a reload's new one) fails every line until its
+    /// first open succeeds.
+    #[test]
+    fn no_file_fails_every_line_until_the_first_open() {
+        let disk = Fake::default();
+        let asks = Asks::new();
+        let again = disk.clone();
+        let mut fail_once = true;
+        let mut out: FileOut<Fake> = FileOut::new(
+            None,
+            Box::new(move || {
+                if std::mem::take(&mut fail_once) {
+                    Err(io::Error::other("not yet"))
+                } else {
+                    Ok((again.clone(), Held::new()))
+                }
+            }),
+            asks.clone(),
+            writers(),
+        );
+        // Nothing asked for: no open, no file.
+        out.idle();
+        assert!(!out.line(&line_n(1)));
+        // An open that fails leaves it without one.
+        let generation = asks.ask();
+        out.idle();
+        assert_eq!(
+            asks.wait(generation, Instant::now()),
+            Asked::Failed("not yet".to_string())
+        );
+        assert!(!out.line(&line_n(2)));
+        assert!(!out.torn);
+        let generation = asks.ask();
+        out.idle();
+        assert_eq!(asks.wait(generation, Instant::now()), Asked::Done);
+        assert!(out.line(&line_n(3)));
+        assert_eq!(disk.data(), "{\"n\":3}\n");
+    }
+
+    #[test]
+    fn reopen_happens_on_the_writer_thread() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let (tx, names) = channel();
+        let mut real = file_opener(&dir, OsStr::new("a.log"), euid());
+        let opener: Opener = Box::new(move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_string));
+            real()
+        });
+        let sink = sink(&dir, "a.log", opener, &writers());
+        // Nothing asked for, nothing opened.
+        sink.log.push_line(line_n(1));
+        assert!(drained(&sink));
+        assert!(names.try_recv().is_err());
+        let generation = sink.asks.ask();
+        assert_eq!(
+            sink.asks.wait(generation, Instant::now() + SOON),
+            Asked::Done
+        );
+        assert_eq!(
+            names.recv_timeout(SOON).unwrap().as_deref(),
+            Some("anvil-site-log")
+        );
+        assert_ne!(std::thread::current().name(), Some("anvil-site-log"));
+        // One ask, one open.
+        sink.log.push_line(line_n(2));
+        assert!(drained(&sink));
+        assert!(names.try_recv().is_err());
+    }
+
+    /// N2: a reopen asked for while an open runs is not answered by that open.
+    #[test]
+    fn ask_during_an_open_gets_a_second_open() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let mut real = file_opener(&dir, OsStr::new("a.log"), euid());
+        let (opener, entered, release) = blocked(Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            real()
+        }));
+        let sink = sink(&dir, "a.log", opener, &writers());
+        let first = sink.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        // The open is running. A second request arrives, and is taken without waiting
+        // for that open (asked from a thread of its own, so that a lock held across the
+        // open fails this test instead of hanging it).
+        let (tx, asked) = channel();
+        let asks = sink.asks.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(asks.ask());
+        });
+        let second = asked
+            .recv_timeout(SOON)
+            .expect("ask never waits for an open");
+        assert_eq!(second, first + 1);
+        assert_eq!(sink.asks.wait(first, Instant::now()), Asked::Pending);
+        drop(release);
+        assert_eq!(sink.asks.wait(first, Instant::now() + SOON), Asked::Done);
+        assert_eq!(sink.asks.wait(second, Instant::now() + SOON), Asked::Done);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // And no third one.
+        sink.log.push_line(line_n(1));
+        assert!(drained(&sink));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// N2: nobody waits out a deadline for a writer that is no longer there.
+    #[test]
+    fn wait_fails_at_once_when_the_writer_is_gone() {
+        const AT_ONCE: Duration = Duration::from_millis(100);
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let real = |name: &str| file_opener(&dir, OsStr::new(name), euid());
+
+        // The sink was stopped.
+        let count = writers();
+        let stopped_sink = sink(&dir, "stopped.log", real("stopped.log"), &count);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        stopped_sink.log.stop();
+        assert!(stopped_sink.log.written_by(Instant::now() + SOON));
+        let (answer, took) = asked_now(&stopped_sink.asks);
+        assert_eq!(answer, stopped());
+        assert!(took < AT_ONCE, "{took:?}");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        // The sink was retired: nothing holds it any more.
+        let count = writers();
+        let retired = sink(&dir, "retired.log", real("retired.log"), &count);
+        let asks = retired.asks.clone();
+        drop(retired);
+        // The writer may still be on its way out: this wait ends when it is gone.
+        let generation = asks.ask();
+        let t = Instant::now();
+        assert_eq!(asks.wait(generation, t + SOON), stopped());
+        assert!(t.elapsed() < SOON / 2, "{:?}", t.elapsed());
+        let (answer, took) = asked_now(&asks);
+        assert_eq!(answer, stopped());
+        assert!(took < AT_ONCE, "{took:?}");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        // The writer panicked, in its opener, with a wait already under way.
+        let count = writers();
+        let (opener, entered, release) = blocked(Box::new(|| {
+            panic!("the opener panics (this test asks for it)")
+        }));
+        let panicked = sink(&dir, "panicked.log", opener, &count);
+        let generation = panicked.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        let asks = panicked.asks.clone();
+        let waiter = std::thread::spawn(move || {
+            let t = Instant::now();
+            (asks.wait(generation, t + SOON), t.elapsed())
+        });
+        drop(release);
+        let (answer, took) = waiter.join().unwrap();
+        assert_eq!(answer, stopped());
+        assert!(took < SOON / 2, "{took:?}");
+        let (answer, took) = asked_now(&panicked.asks);
+        assert_eq!(answer, stopped());
+        assert!(took < AT_ONCE, "{took:?}");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        // And the log does not claim that it wrote everything.
+        assert!(!panicked.log.written_by(Instant::now() + SOON));
+    }
+
+    /// A reopen that was carried out before the writer left is still answered as done.
+    #[test]
+    fn a_reopen_done_before_the_writer_left_stays_done() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let opener = file_opener(&dir, OsStr::new("a.log"), euid());
+        let sink = sink(&dir, "a.log", opener, &writers());
+        let generation = sink.asks.ask();
+        assert_eq!(
+            sink.asks.wait(generation, Instant::now() + SOON),
+            Asked::Done
+        );
+        sink.log.stop();
+        assert!(sink.log.written_by(Instant::now() + SOON));
+        assert_eq!(sink.asks.wait(generation, Instant::now()), Asked::Done);
+    }
+
+    #[test]
+    fn failed_reopen_keeps_the_old_file() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let opener: Opener = Box::new(|| Err(io::Error::other("the new file is refused")));
+        let sink = sink(&dir, "a.log", opener, &writers());
+        sink.log.push_line(line_n(1));
+        let generation = sink.asks.ask();
+        assert_eq!(
+            sink.asks.wait(generation, Instant::now() + SOON),
+            Asked::Failed("the new file is refused".to_string())
+        );
+        sink.log.push_line(line_n(2));
+        assert!(drained(&sink));
+        assert_eq!(
+            std::fs::read_to_string(logs.join("a.log")).unwrap(),
+            "{\"n\":1}\n{\"n\":2}\n"
+        );
+        assert_eq!(sink.log.counters(), (0, 0));
+    }
+
+    #[test]
+    fn wait_returns_pending_at_the_deadline() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let (opener, entered, release) = blocked(file_opener(&dir, OsStr::new("a.log"), euid()));
+        let sink = sink(&dir, "a.log", opener, &writers());
+        let generation = sink.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        let t = Instant::now();
+        let wait = Duration::from_millis(100);
+        assert_eq!(sink.asks.wait(generation, t + wait), Asked::Pending);
+        assert!(t.elapsed() >= wait, "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // A deadline already past answers without waiting.
+        assert_eq!(sink.asks.wait(generation, t), Asked::Pending);
+        drop(release);
+        assert_eq!(
+            sink.asks.wait(generation, Instant::now() + SOON),
+            Asked::Done
+        );
+    }
+
+    /// The byte limit, with the real constant: 64 lines of 64 KiB are 4 MiB.
+    #[test]
+    fn queue_bytes_bound_holds_for_a_file() {
+        assert_eq!(QUEUE_BYTES, 4 * 1024 * 1024);
+        const LINE: usize = 64 * 1024;
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let (opener, entered, release) = blocked(file_opener(&dir, OsStr::new("a.log"), euid()));
+        let sink = sink(&dir, "a.log", opener, &writers());
+        sink.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        let mut line = vec![b'x'; LINE - 1];
+        line.push(b'\n');
+        for n in 1..=64 {
+            sink.log.push_line(line.clone());
+            assert_eq!(sink.log.counters(), (0, 0), "line {n}");
+        }
+        assert_eq!(sink.log.queued_for_tests(), (64, QUEUE_BYTES));
+        // The 65th is dropped, and so is a line of one byte.
+        sink.log.push_line(line.clone());
+        assert_eq!(sink.log.counters(), (1, 0));
+        sink.log.push_line(b"\n".to_vec());
+        assert_eq!(sink.log.counters(), (2, 0));
+        assert_eq!(sink.log.queued_for_tests(), (64, QUEUE_BYTES));
+        drop(release);
+        assert!(drained(&sink));
+        assert_eq!(
+            std::fs::metadata(logs.join("a.log")).unwrap().len(),
+            QUEUE_BYTES as u64
+        );
+        assert_eq!(sink.log.counters(), (2, 0));
+    }
+
+    /// The count of writers goes down when the thread ends, not when its sink is let go.
+    #[test]
+    fn a_retired_writer_counts_until_its_thread_ends() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let count = writers();
+        let (opener, entered, release) = blocked(file_opener(&dir, OsStr::new("a.log"), euid()));
+        let stuck = sink(&dir, "a.log", opener, &count);
+        let other = sink(
+            &dir,
+            "b.log",
+            file_opener(&dir, OsStr::new("b.log"), euid()),
+            &count,
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let asks = stuck.asks.clone();
+        asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        drop(stuck);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        drop(release);
+        let generation = asks.ask();
+        assert_eq!(asks.wait(generation, Instant::now() + SOON), stopped());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        drop(other);
+    }
+
+    /// A config whose sites `files` (site, file name) log into `logs`.
+    fn config(logs: &Path, files: &[(String, String)]) -> anvil_config::schema::Config {
+        let mut src = String::new();
+        for (site, file) in files {
+            let path = logs.join(file).display().to_string();
+            src.push_str(&format!(
+                "[sites.{site}]\naccess_log = {{ file = {path:?} }}\n"
+            ));
+        }
+        src.push_str("[sites.plain]\n[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n");
+        match anvil_config::parse_str(&src, Path::new("anvil.toml")) {
+            Ok(config) => config,
+            Err(e) => panic!("{}", e.message),
+        }
+    }
+
+    fn pairs(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(site, file)| (site.to_string(), file.to_string()))
+            .collect()
+    }
+
+    /// Where a test reads the reporter's warnings: (file, dropped, write_failed).
+    type Losses = Receiver<(PathBuf, u64, u64)>;
+
+    fn losses() -> (LossSink, Losses) {
+        let (tx, rx) = channel();
+        let sink: LossSink = Box::new(move |file, dropped, write_failed| {
+            let _ = tx.send((file.to_path_buf(), dropped, write_failed));
+        });
+        (sink, rx)
+    }
+
+    /// Every file reopens as in production.
+    fn real_openers(dir: &Arc<LogDir>, name: &OsStr) -> Opener {
+        file_opener(dir, name, euid())
+    }
+
+    /// As [`real_openers`], but the file `name` gets `special`.
+    fn openers_with(
+        name: &'static str,
+        special: Opener,
+    ) -> impl Fn(&Arc<LogDir>, &OsStr) -> Opener {
+        let special = Mutex::new(Some(special));
+        move |dir, file| {
+            if file == OsStr::new(name) {
+                special.lock().unwrap().take().expect("asked for once")
+            } else {
+                real_openers(dir, file)
+            }
+        }
+    }
+
+    /// Runs `shutdown` on a thread of its own and gives its answer, or `None` when it has
+    /// not answered within `within`.
+    fn shutdown_within(
+        logs: &Arc<SiteLogs>,
+        deadline: Duration,
+        within: Duration,
+    ) -> Option<Vec<PathBuf>> {
+        let (tx, rx) = channel();
+        let logs = logs.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(logs.shutdown(Instant::now() + deadline));
+        });
+        rx.recv_timeout(within).ok()
+    }
+
+    fn lines_of(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Waits until the reporter thread has ended.
+    fn reporter_ended(reporter: &Arc<Reporter>) {
+        let until = Instant::now() + SOON;
+        while reporter.running.load(Ordering::Relaxed) != 0 {
+            assert!(Instant::now() < until, "the reporter is still running");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn log_dir_and_files_each_hold_a_capacity_slot() {
+        let (_tmp, _base, logs) = scratch();
+        // Three sites, two files: two of the sites share one.
+        let config = config(
+            &logs,
+            &pairs(&[("a", "one.log"), ("b", "two.log"), ("c", "one.log")]),
+        );
+        let opened = OpenedLogs::open(&config).unwrap();
+        let mut held: Vec<&Held> = Vec::new();
+        held.extend(opened.dir.as_ref().map(|dir| &dir._held));
+        held.extend(opened.files.iter().map(|file| &file.held));
+        assert_eq!(held.len(), 3);
+        let names: Vec<(&OsStr, &[String])> = opened
+            .files
+            .iter()
+            .map(|f| (f.name.as_os_str(), f.sites.as_slice()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    OsStr::new("one.log"),
+                    &["a".to_string(), "c".to_string()][..]
+                ),
+                (OsStr::new("two.log"), &["b".to_string()][..]),
+            ]
+        );
+        assert_eq!(mode_of(&logs.join("one.log")), 0o640 & !umask_now(&_base));
+        // No site with a file: nothing is opened and nothing is held.
+        let none = OpenedLogs::open(&super::tests::config(&logs, &[])).unwrap();
+        assert!(none.dir.is_none());
+        assert!(none.files.is_empty());
+        assert!(none.warnings().is_empty());
+        // A file that is refused refuses the start, by name.
+        symlink(logs.join("one.log"), logs.join("link.log")).unwrap();
+        let config = super::tests::config(&logs, &pairs(&[("a", "link.log")]));
+        let err = OpenedLogs::open(&config).map(drop).unwrap_err().to_string();
+        assert!(
+            err.contains("link.log") && err.contains("symbolic link"),
+            "{err}"
+        );
+    }
+
+    /// The limit on files, at the limit: 64 open, 65 are refused before anything is opened.
+    #[test]
+    fn opened_logs_hold_at_most_the_limit() {
+        assert_eq!(MAX_LOG_FILES, 64);
+        let (_tmp, _base, logs) = scratch();
+        let files = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|i| (format!("s{i:02}"), format!("f{i:02}.log")))
+                .collect()
+        };
+        let opened = OpenedLogs::open(&config(&logs, &files(64))).unwrap();
+        assert_eq!(opened.files.len(), 64);
+        let started = SiteLogs::start(opened);
+        assert_eq!(started.writers_for_tests(), 64);
+        assert_eq!(started.reporters_for_tests(), 1);
+        assert!(started.shutdown(Instant::now() + SOON).is_empty());
+        let err = OpenedLogs::open(&config(&logs, &files(65)))
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("65") && err.contains("at most 64"), "{err}");
+        assert!(!logs.join("f64.log").exists());
+    }
+
+    #[test]
+    fn one_reporter_thread_for_many_files() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(
+            &logs,
+            &pairs(&[
+                ("a", "a.log"),
+                ("b", "b.log"),
+                ("c", "c.log"),
+                ("d", "a.log"),
+            ]),
+        );
+        let (lost, warned) = losses();
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &real_openers,
+            Duration::from_millis(10),
+            lost,
+        );
+        assert_eq!(started.writers_for_tests(), 3);
+        assert_eq!(started.reporters_for_tests(), 1);
+        // Sites reach their file, two of them the same one; a site without a file none.
+        let a = started.sink_for("a").expect("a has a file");
+        assert_eq!(a.name, OsStr::new("a.log"));
+        assert_eq!(a.path, logs.join("a.log"));
+        assert_eq!(a.sites, ["a", "d"]);
+        assert!(Arc::ptr_eq(&a, &started.sink_for("d").unwrap()));
+        let b = started.sink_for("b").expect("b has a file");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(started.sink_for("plain").is_none());
+        assert!(started.sink_for("nobody").is_none());
+        // A line over the byte limit is lost: the reporter says so, for that file.
+        b.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        assert_eq!(
+            warned.recv_timeout(SOON).unwrap(),
+            (logs.join("b.log"), 1, 0)
+        );
+        assert!(started.shutdown(Instant::now() + SOON).is_empty());
+        // The reporter's last pass must not run between the passes made by hand below.
+        reporter_ended(started.reporter.as_ref().unwrap());
+
+        // One pass at a time, by hand: a file is named once for what it lost since the
+        // pass before, and a file that lost nothing is not named.
+        let (lost, warned) = losses();
+        let sinks = Mutex::new(vec![a.clone(), b.clone()]);
+        report_pass(&sinks, &lost);
+        assert!(warned.try_recv().is_err());
+        a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        report_pass(&sinks, &lost);
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 1, 0));
+        assert!(warned.try_recv().is_err());
+        report_pass(&sinks, &lost);
+        assert!(warned.try_recv().is_err());
+        for _ in 0..2 {
+            a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        }
+        b.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        report_pass(&sinks, &lost);
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 2, 0));
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("b.log"), 1, 0));
+        assert!(warned.try_recv().is_err());
+    }
+
+    /// P2: a config without log files starts no thread at all.
+    #[test]
+    fn no_log_file_starts_no_thread() {
+        let (_tmp, _base, logs) = scratch();
+        let opened = OpenedLogs::open(&config(&logs, &[])).unwrap();
+        let started = SiteLogs::start(opened);
+        assert_eq!(started.reporters_for_tests(), 0);
+        assert_eq!(started.writers_for_tests(), 0);
+        assert!(started.sink_for("plain").is_none());
+        assert!(started.shutdown(Instant::now() + SOON).is_empty());
+    }
+
+    /// The reporter stops when the logs are shut down, and when they are let go.
+    #[test]
+    fn the_reporter_stops_with_the_logs() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let reporter = started.reporter.clone().unwrap();
+        assert_eq!(started.reporters_for_tests(), 1);
+        assert!(started.shutdown(Instant::now() + SOON).is_empty());
+        reporter_ended(&reporter);
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let reporter = started.reporter.clone().unwrap();
+        drop(started);
+        reporter_ended(&reporter);
+    }
+
+    #[test]
+    fn shutdown_drains_queued_lines_within_the_limit() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let a = started.sink_for("a").unwrap();
+        for n in 0..1000 {
+            a.log.push_line(line_n(n));
+        }
+        assert!(started.shutdown(Instant::now() + SOON).is_empty());
+        let want: Vec<String> = (0..1000).map(|n| format!("{{\"n\":{n}}}")).collect();
+        assert_eq!(lines_of(&logs.join("a.log")), want);
+        assert_eq!(a.log.counters(), (0, 0));
+        assert_eq!(started.writers_for_tests(), 0);
+    }
+
+    /// I5, Review Focus 3: a mount that hangs holds neither the exit nor the other files.
+    #[test]
+    fn shutdown_is_not_held_by_a_blocked_open() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "stuck.log"), ("b", "fine.log")]));
+        // Never let go while the test runs: this open does not return.
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("let go"))));
+        let (lost, _warned) = losses();
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &openers_with("stuck.log", opener),
+            DROP_REPORT_EVERY,
+            lost,
+        );
+        let stuck = started.sink_for("a").unwrap();
+        let fine = started.sink_for("b").unwrap();
+        stuck.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        for n in 0..100 {
+            stuck.log.push_line(line_n(n));
+            fine.log.push_line(line_n(n));
+        }
+        let t = Instant::now();
+        let unwritten =
+            shutdown_within(&started, Duration::from_millis(200), Duration::from_secs(1))
+                .expect("shutdown answers within a second");
+        assert_eq!(unwritten, [logs.join("stuck.log")]);
+        assert!(
+            t.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+        let want: Vec<String> = (0..100).map(|n| format!("{{\"n\":{n}}}")).collect();
+        assert_eq!(lines_of(&logs.join("fine.log")), want);
+        assert!(lines_of(&logs.join("stuck.log")).is_empty());
+        // The stuck writer is still counted, the other is gone.
+        assert_eq!(started.writers_for_tests(), 1);
+        drop(release);
+    }
+
+    /// N7: a reporter stuck in its warning (stderr that nobody reads) does not hold exit.
+    #[test]
+    fn shutdown_does_not_wait_for_the_reporter() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        let lost: LossSink = Box::new(move |_, _, _| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &real_openers,
+            Duration::from_millis(10),
+            lost,
+        );
+        let a = started.sink_for("a").unwrap();
+        a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        entered.recv_timeout(SOON).expect("the reporter warns");
+        a.log.push_line(line_n(1));
+        let unwritten =
+            shutdown_within(&started, Duration::from_millis(200), Duration::from_secs(1))
+                .expect("shutdown answers within a second");
+        assert!(unwritten.is_empty());
+        assert_eq!(lines_of(&logs.join("a.log")), ["{\"n\":1}"]);
+        assert_eq!(started.reporters_for_tests(), 1);
+        drop(release);
+    }
+
+    /// A writer that finished in time but lost lines on the way is not "fully written".
+    #[test]
+    fn shutdown_names_a_file_that_lost_lines_while_draining() {
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "bad.log"), ("b", "fine.log")]));
+        // The reopen hands over a descriptor that cannot be written to, once the test
+        // lets it return.
+        let unwritable = logs.join("bad.log");
+        let (opener, entered, release) = blocked(Box::new(move || {
+            Ok((File::open(&unwritable)?, Held::new()))
+        }));
+        let (lost, _warned) = losses();
+        let started = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &openers_with("bad.log", opener),
+            DROP_REPORT_EVERY,
+            lost,
+        );
+        let bad = started.sink_for("a").unwrap();
+        let fine = started.sink_for("b").unwrap();
+        bad.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        for n in 0..3 {
+            bad.log.push_line(line_n(n));
+            fine.log.push_line(line_n(n));
+        }
+        let (tx, answer) = channel();
+        let logs_handle = started.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(logs_handle.shutdown(Instant::now() + SOON));
+        });
+        // Only once the stop was asked for (the counters were read before it) may the
+        // writer go on and fail its three lines.
+        let until = Instant::now() + SOON;
+        while !bad.log.stopping_for_tests() {
+            assert!(
+                Instant::now() < until,
+                "shutdown never asked the writer to stop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(release);
+        let unwritten = answer.recv_timeout(SOON).expect("shutdown answers");
+        assert_eq!(unwritten, [logs.join("bad.log")]);
+        assert_eq!(bad.log.counters(), (0, 3));
+        assert_eq!(fine.log.counters(), (0, 0));
+        assert_eq!(started.writers_for_tests(), 0);
     }
 }
