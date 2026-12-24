@@ -2971,6 +2971,31 @@ mod tests {
         }
     }
 
+    /// A config that names the log directory through a symbolic link starts: the load
+    /// resolves the path once, `open` holds the directory the link led to, and the plan
+    /// records that same directory under the resolved path.
+    /// Regression: the check comparing the path as written, or the link's own identity,
+    /// and refusing every start whose log directory is reached through a link.
+    #[test]
+    fn log_dir_matches_accepts_a_directory_named_through_a_link() {
+        let (_tmp, dir) = canonical_tempdir();
+        let conf = dir.join("conf");
+        let real = dir.join("real-logs");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("logs")).unwrap();
+        let loaded = loaded_from(&conf, &logs_text(&dir, "logs"));
+        let opened = crate::site_log::OpenedLogs::open(&loaded.config).unwrap();
+        let (held_path, held) = opened.log_dir().unwrap();
+        // The directory itself, not the link.
+        assert_eq!(held_path, real);
+        assert_eq!(Some(held), file_id(&real));
+        for support in [LANDLOCK_ONLY, NO_SANDBOX] {
+            let plan = startup_plan(&loaded, support, None, false).unwrap();
+            log_dir_matches(&plan.envelope, held_path, held).unwrap();
+        }
+    }
+
     /// [security] Regression: a log directory replaced between `open` (which holds it and
     /// opened the files in it) and the sandbox plan (which names the path again) starting
     /// anyway: Landlock's rule would be for the new directory and the files written would

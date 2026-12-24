@@ -1,8 +1,9 @@
 //! Per-site access log files on a real `anvil run`, seen from outside the process: where a
 //! site's line goes, that SIGTERM leaves no answered request without its line, that the
-//! log descriptors are counted against the open-file limit, and that a confined process
-//! (Landlock and seccomp, Linux) still writes its files and accepts a reload. Every child
-//! is killed when its test ends, failed or not. Loopback and temporary directories only.
+//! log descriptors are counted against the open-file limit, that the exit waits its limit
+//! for a file writer that does not write (Linux), and that a confined process (Landlock
+//! and seccomp, Linux) still writes its files and accepts a reload. Every child is killed
+//! when its test ends, failed or not. Loopback and temporary directories only.
 #![cfg(unix)]
 
 mod common;
@@ -202,13 +203,18 @@ impl Rig {
     /// Writes the config: the three sites, each answering with its own name, each with the
     /// log file `<site>.log` when `logged`. `sandbox` is the body of `[global.sandbox]`.
     fn write(&self, logged: bool, sandbox: &str) {
+        self.write_sites(if logged { &SITES } else { &[] }, sandbox);
+    }
+
+    /// As `write`, with a log file for the sites in `logged` only.
+    fn write_sites(&self, logged: &[&str], sandbox: &str) {
         let mut text = format!(
             "[global]\nadmin_socket = {:?}\n\n[global.sandbox]\n{sandbox}\n",
             self.socket.display().to_string()
         );
         for site in SITES {
             text.push_str(&format!("[sites.{site}]\n"));
-            if logged {
+            if logged.contains(&site) {
                 text.push_str(&format!(
                     "access_log = {{ file = {:?} }}\n",
                     self.log(site).display().to_string()
@@ -585,6 +591,183 @@ fn log_descriptors_are_counted() {
     }
 }
 
+/// The thread of process `pid` named `name` (`/proc/<pid>/task/<tid>/comm`), which must
+/// be the only one: waits for it, since a thread takes its name just after it starts.
+#[cfg(target_os = "linux")]
+fn thread_named(pid: u32, name: &str) -> i32 {
+    let end = Instant::now() + WAIT;
+    loop {
+        let mut found = Vec::new();
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+            let task = task.unwrap();
+            // A thread that ended meanwhile has no `comm` to read.
+            let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            if comm.trim_end() == name {
+                found.push(task.file_name().to_str().unwrap().parse::<i32>().unwrap());
+            }
+        }
+        if let [tid] = found[..] {
+            return tid;
+        }
+        assert!(
+            Instant::now() < end,
+            "process {pid} has {} threads named {name}, not one",
+            found.len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// One thread of another process, held stopped by ptrace from outside, with no hook in
+/// the process. Let go when dropped, so a failed test leaves nothing stopped.
+#[cfg(target_os = "linux")]
+struct Stopped {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    tracer: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Stopped {
+    /// Stops thread `tid` and returns once the kernel says it has stopped.
+    ///
+    /// One plain thread, the tracer, makes every ptrace call and every wait for `tid`:
+    /// the kernel takes them from the attaching thread only. It attaches without
+    /// stopping the rest of the process (`seize`), asks for the stop (`interrupt`), and
+    /// from then on leaves the thread where it is, looking every 10 ms for one of two
+    /// ends. The thread is gone (the process exited): the tracer takes its exit status,
+    /// without which the kernel does not report the exit of the process to its parent,
+    /// this test. Or this value is dropped: the tracer detaches and the thread runs on.
+    /// Should the tracer end in any other way, the kernel detaches by itself.
+    ///
+    /// The thread stops wherever it is. A writer is nearly always waiting for a line
+    /// then; were it caught inside its queue's lock instead, requests would wait for
+    /// that lock and the test would fail at a read timeout, never hang.
+    fn stop(tid: i32) -> Stopped {
+        use nix::sys::ptrace;
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        let (said, stopped) = channel::<Result<(), String>>();
+        let (release, released) = channel::<()>();
+        let tracer = std::thread::spawn(move || {
+            let tid = nix::unistd::Pid::from_raw(tid);
+            if let Err(e) =
+                ptrace::seize(tid, ptrace::Options::empty()).and_then(|()| ptrace::interrupt(tid))
+            {
+                let _ = said.send(Err(format!("ptrace of thread {tid}: {e}")));
+                return;
+            }
+            let end = Instant::now() + WAIT;
+            let mut is_stopped = false;
+            loop {
+                match waitpid(tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) => {}
+                    // Gone, and its status taken.
+                    Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => {
+                        let _ = said.send(Err(format!("thread {tid} ended before it stopped")));
+                        return;
+                    }
+                    // The stop asked for. Nothing resumes the thread before the detach.
+                    Ok(_) => {
+                        is_stopped = true;
+                        let _ = said.send(Ok(()));
+                    }
+                }
+                if !is_stopped && Instant::now() >= end {
+                    let _ = said.send(Err(format!("thread {tid} never stopped")));
+                    return;
+                }
+                match released.recv_timeout(Duration::from_millis(10)) {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                        // Fails when the thread is gone already: nothing to let go then.
+                        let _ = ptrace::detach(tid, None);
+                        return;
+                    }
+                }
+            }
+        });
+        let held = Stopped {
+            release: Some(release),
+            tracer: Some(tracer),
+        };
+        match stopped.recv_timeout(WAIT + Duration::from_secs(5)) {
+            Ok(Ok(())) => held,
+            Ok(Err(why)) => panic!("{why}"),
+            Err(e) => panic!("the tracer thread said nothing: {e}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(tracer) = self.tracer.take() {
+            let _ = tracer.join();
+        }
+    }
+}
+
+/// With a site file's writer thread stopped, so that it writes nothing: requests are
+/// still answered, their lines wait in the file's queue, and at SIGTERM the process
+/// waits `LOG_DRAIN_WAIT` (5 s) for that file, names it on stderr as not fully written,
+/// and exits with code 0 all the same. The requests are far fewer than the queue holds
+/// (8192 lines), so each line is queued, not dropped.
+/// Regression: `run_opened` ending without the shutdown step for the site files at its
+/// normal end, the one a SIGTERM reaches (the process then exits at once and says
+/// nothing of the lines it lost); or that step waiting without a limit (the exit is then
+/// held for as long as the writer is, here until this test gives up). `run_opened` has
+/// that step in one more place, where an upgrade was refused by the running anvil: this
+/// test does not reach it.
+#[cfg(target_os = "linux")]
+#[test]
+fn exit_waits_for_a_stopped_file_writer() {
+    /// `LOG_DRAIN_WAIT` in `server.rs`.
+    const DRAIN_WAIT: Duration = Duration::from_secs(5);
+    const REQUESTS: usize = 20;
+    let rig = Rig::new();
+    // One file, so one writer thread: the name says whose it is.
+    rig.write_sites(&["a"], "");
+    let mut p = Proc::spawn(&rig.config);
+    let addr = p.addr();
+    let stopped = Stopped::stop(thread_named(p.pid(), "anvil-site-log"));
+    for n in 0..REQUESTS {
+        assert_eq!(
+            get(&addr, "a.test", &format!("/{n}")),
+            (200, "a".to_string())
+        );
+    }
+    // All answered, and nothing written: the lines are in the queue.
+    assert_eq!(text_of(&rig.log("a")), "");
+    let asked = Instant::now();
+    // `exit` gives up, and fails the test, when the process is still there after `WAIT`.
+    let (status, stdout) = p.terminate();
+    let took = asked.elapsed();
+    let unwritten: Vec<&String> = p
+        .seen
+        .iter()
+        .filter(|l| l.contains("not fully written"))
+        .collect();
+    assert_eq!(
+        unwritten,
+        [&format!(
+            "anvil: access log {} not fully written at shutdown",
+            rig.log("a").display()
+        )],
+        "{:?}",
+        p.seen
+    );
+    assert!(
+        took >= DRAIN_WAIT,
+        "exited {took:?} after SIGTERM: the file's writer was not waited for"
+    );
+    assert!(took < WAIT + DRAIN_WAIT, "exited {took:?} after SIGTERM");
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    // The writer was stopped to the end: no line reached the file or went elsewhere.
+    assert_eq!(text_of(&rig.log("a")), "");
+    assert_eq!(stdout, Vec::<String>::new());
+    drop(stopped);
+}
+
 /// `Seccomp_filters` of a `/proc/<pid>/status` text.
 #[cfg(target_os = "linux")]
 fn seccomp_filters(status: &str) -> usize {
@@ -594,18 +777,37 @@ fn seccomp_filters(status: &str) -> usize {
         .map_or(0, |n| n.trim().parse().unwrap())
 }
 
+/// Whether a `/proc/<pid>/status` text has `NoNewPrivs: 1`.
+#[cfg(target_os = "linux")]
+fn no_new_privs(status: &str) -> bool {
+    status.lines().any(|l| l == "NoNewPrivs:\t1")
+}
+
 /// What the kernel says of every thread of `pid`: `NoNewPrivs: 1`, which Landlock's
 /// restriction sets, and with `seccomp` filter mode with anvil's two filters on top of
 /// this process's own (a container runtime's). The number of threads seen.
+///
+/// `NoNewPrivs` is inherited by every child and can never be cleared. When this test
+/// process has it already (a container started with `no-new-privileges`, a systemd unit
+/// with `NoNewPrivileges=`), anvil's threads have it whether or not anvil confined
+/// itself: the check then proves nothing, and this says so on stderr. It proves that
+/// anvil set the bit only where this process's own value is 0.
 #[cfg(target_os = "linux")]
 fn assert_confined(pid: u32, seccomp: bool) -> usize {
-    let own = seccomp_filters(&std::fs::read_to_string("/proc/self/status").unwrap());
+    let own_status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let own = seccomp_filters(&own_status);
+    if no_new_privs(&own_status) {
+        eprintln!(
+            "assert_confined: this test process has NoNewPrivs set itself, so anvil \
+             inherits it: NoNewPrivs proves nothing in this run"
+        );
+    }
     let mut threads = 0;
     for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
         let Ok(status) = std::fs::read_to_string(task.unwrap().path().join("status")) else {
             continue; // the thread ended meanwhile
         };
-        assert!(status.lines().any(|l| l == "NoNewPrivs:\t1"), "{status}");
+        assert!(no_new_privs(&status), "{status}");
         if seccomp {
             assert!(status.lines().any(|l| l == "Seccomp:\t2"), "{status}");
             assert_eq!(seccomp_filters(&status), own + 2, "{status}");
@@ -617,8 +819,11 @@ fn assert_confined(pid: u32, seccomp: bool) -> usize {
 
 /// A process confined with Landlock in enforce, and seccomp where the kernel offers it,
 /// writes each site's lines after the sandbox was applied, accepts a reload that changes
-/// nothing (the reload looks at the log directory's path again, under both), refuses one
-/// once the directory was replaced, and drains its files at SIGTERM. The sandbox state is
+/// nothing, refuses one once the directory was replaced, and drains its files at SIGTERM.
+/// What the accepted reload proves is the system call list, on the architecture that ran
+/// this test, and nothing about Landlock: the reload looks at the log directory's path
+/// again with `lstat`, a call Landlock does not restrict, and which system call carries it
+/// differs between architectures. The sandbox state is
 /// asserted from what the process logs and from what the kernel reports for its threads,
 /// so a kernel without Landlock fails this instead of passing it unconfined.
 /// Regression: a reload refused, or the process killed by SIGSYS, because the look at the
@@ -642,6 +847,10 @@ fn a_confined_run_logs_and_reloads() {
             // An emulator can refuse seccomp; the process must say so, with the reason.
             let line = p.wait_err("sandbox: seccomp skipped");
             assert!(line.contains(&why), "{line}");
+            eprintln!(
+                "a_confined_run_logs_and_reloads: seccomp is refused here ({why}): this was \
+                 the weaker run, Landlock only, and proves nothing about the system call list"
+            );
             false
         }
     };
