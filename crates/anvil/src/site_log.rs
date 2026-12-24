@@ -11,12 +11,13 @@
 //! else posts a request and waits until a deadline ([`Asks`]), so a disk that is full or
 //! a mount that hangs holds no request, no other file, no reload and no exit.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -301,6 +302,41 @@ impl LogDir {
         judge_file(meta.mode(), meta.uid(), meta.nlink(), euid)
             .map_err(|why| refuse(io::ErrorKind::PermissionDenied, &why))?;
         Ok((file, Held::new()))
+    }
+
+    /// Whether `writing`, the file `name` as [`LogDir::open_file`] gave it, ends inside a
+    /// line, as a full disk can leave it. It reads the last byte through a second,
+    /// read-only handle, opened and judged as the first and required to be the same file.
+    /// When it cannot be read, a file that is not empty counts as ending inside a line:
+    /// the price of that is one blank line. Before confinement only: afterwards no log
+    /// file may be read.
+    fn ends_inside_a_line(&self, name: &OsStr, writing: &File, euid: u32) -> bool {
+        let Ok(written) = writing.metadata() else {
+            return true;
+        };
+        if written.len() == 0 {
+            return false;
+        }
+        let flags = OFlag::O_RDONLY
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_NOCTTY
+            | OFlag::O_CLOEXEC;
+        let last = || -> Option<u8> {
+            let file: File = openat(&self.handle, name, flags, Mode::empty())
+                .ok()?
+                .into();
+            let meta = file.metadata().ok()?;
+            judge_file(meta.mode(), meta.uid(), meta.nlink(), euid).ok()?;
+            if (meta.dev(), meta.ino()) != (written.dev(), written.ino()) {
+                return None;
+            }
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, meta.len().checked_sub(1)?)
+                .ok()?;
+            Some(byte[0])
+        };
+        last() != Some(b'\n')
     }
 }
 
@@ -820,6 +856,13 @@ impl Drop for Leaving {
     }
 }
 
+/// Device and inode of `file`, and whether it is empty; `None` for what is not a [`File`]
+/// (in tests of what a failing write does) or cannot be examined.
+fn found<W: 'static>(file: &W) -> Option<((u64, u64), bool)> {
+    let meta = (file as &dyn Any).downcast_ref::<File>()?.metadata().ok()?;
+    Some(((meta.dev(), meta.ino()), meta.len() == 0))
+}
+
 /// A `LineOut` over a file it can open again itself, on the writer thread. `W` is a
 /// [`File`] everywhere but in tests of what a failing write does.
 pub(crate) struct FileOut<W = File> {
@@ -829,11 +872,13 @@ pub(crate) struct FileOut<W = File> {
     asks: Arc<Asks>,
     /// The file may end inside a line: the next write starts with a newline.
     torn: bool,
+    /// Device and inode of the file last held, which `torn` is about.
+    id: Option<(u64, u64)>,
     /// The last field, so that the file is closed before the writer is said to be gone.
     _leaving: Leaving,
 }
 
-impl<W> FileOut<W> {
+impl<W: 'static> FileOut<W> {
     /// `writers` counts this writer from here until its thread lets go of it.
     pub(crate) fn new(
         file: Option<(W, Held)>,
@@ -842,6 +887,7 @@ impl<W> FileOut<W> {
         writers: Arc<AtomicUsize>,
     ) -> FileOut<W> {
         FileOut {
+            id: file.as_ref().and_then(|(file, _)| Some(found(file)?.0)),
             file,
             opener,
             _leaving: Leaving::new(asks.clone(), writers),
@@ -851,7 +897,7 @@ impl<W> FileOut<W> {
     }
 }
 
-impl<W: Write + Send> LineOut for FileOut<W> {
+impl<W: Write + Send + 'static> LineOut for FileOut<W> {
     /// One `write` call carries the whole line, so that lines appended to one file by two
     /// processes (a binary upgrade) stay whole. A write that fails or is cut short is not
     /// tried again: the line is lost and counted. Nothing is synced.
@@ -901,8 +947,17 @@ impl<W: Write + Send> LineOut for FileOut<W> {
         };
         let last = match (self.opener)() {
             Ok(file) => {
-                // The old file and its `Held` drop here. `torn` stays: the file opened
-                // may be the one that was torn (a reopen with no rotation before it).
+                // The same file keeps what is known of it (a reopen with no rotation
+                // before it). Another one (rotated, or added by a reload) cannot be read
+                // once confined, so one that is not empty gets a newline first: a blank
+                // line at worst, never a line glued to a fragment.
+                if let Some((id, empty)) = found(&file.0)
+                    && self.id != Some(id)
+                {
+                    self.torn = !empty;
+                    self.id = Some(id);
+                }
+                // The old file and its `Held` drop here.
                 self.file = Some(file);
                 Ok(())
             }
@@ -1012,11 +1067,13 @@ impl Sink {
         path: PathBuf,
         file: Option<(W, Held)>,
         opener: Opener<W>,
+        torn: bool,
         lines: usize,
         writers: &Arc<AtomicUsize>,
     ) -> io::Result<Arc<Sink>> {
         let asks = Asks::new();
-        let out = FileOut::new(file, opener, asks.clone(), writers.clone());
+        let mut out = FileOut::new(file, opener, asks.clone(), writers.clone());
+        out.torn = torn;
         let log = AccessLog::try_with_out(
             Box::new(out),
             QueueSpec {
@@ -1161,6 +1218,8 @@ struct OpenedFile {
     sites: Vec<String>,
     file: File,
     held: Held,
+    /// The file ends inside a line ([`LogDir::ends_inside_a_line`]).
+    torn: bool,
 }
 
 /// Opened before confinement: the directory and one file per distinct name. No thread yet.
@@ -1200,11 +1259,13 @@ impl OpenedLogs {
         warnings.extend(judge_written(config, &dir.path, euid, "anvil runs as")?);
         for (name, sites) in names {
             let (file, held) = dir.open_file(&name, euid)?;
+            let torn = dir.ends_inside_a_line(&name, &file, euid);
             opened.files.push(OpenedFile {
                 name,
                 sites,
                 file,
                 held,
+                torn,
             });
         }
         opened.dir = Some(dir);
@@ -1375,6 +1436,7 @@ impl SiteLogs {
                 sites,
                 file,
                 held,
+                torn,
             } in opened.files
             {
                 let sink = Sink::start(
@@ -1382,6 +1444,7 @@ impl SiteLogs {
                     dir.path.join(&name),
                     Some((file, held)),
                     opener_for(dir, &name),
+                    torn,
                     QUEUE_LINES,
                     &writers,
                 )
@@ -1433,6 +1496,7 @@ impl SiteLogs {
             PathBuf::from(site),
             Some((out, Held::new())),
             opener,
+            false,
             lines,
             &writers,
         )
@@ -1553,6 +1617,7 @@ impl SiteLogs {
                 path.clone(),
                 None,
                 opener_for(dir, name),
+                false,
                 QUEUE_LINES,
                 &self.writers,
             );
@@ -2720,6 +2785,7 @@ mod tests {
             dir.path.join(name),
             Some(file),
             opener,
+            false,
             QUEUE_LINES,
             writers,
         )
@@ -4383,6 +4449,99 @@ mod tests {
             .map_err(|e| e.join("\n"))?;
         sites.commit(plan);
         Ok(())
+    }
+
+    /// Queues `line` for `site` and waits until it is written.
+    fn put(sites: &SiteLogs, site: &str, line: &str) {
+        sites
+            .sink_for(site)
+            .unwrap()
+            .log
+            .push_line(line.as_bytes().to_vec());
+        sites.flush_for_tests();
+    }
+
+    /// `name` in `logs` with `content`, mode 0640 unless given.
+    fn left(logs: &Path, name: &str, content: &str, mode: u32) -> PathBuf {
+        let path = logs.join(name);
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Regression: a new process gluing its first line to the fragment a full disk left,
+    /// so that an accepted line cannot be read and nothing counts it.
+    #[test]
+    fn a_start_closes_the_line_a_file_ends_inside() {
+        for (before, mode, after_one) in [
+            ("{\"cut", 0o640, "{\"cut\none\n"),
+            ("whole\n", 0o640, "whole\none\n"),
+            ("", 0o640, "one\n"),
+            // A file that can be written and not read: its end is not known.
+            ("whole\n", 0o200, "whole\n\none\n"),
+            ("", 0o200, "one\n"),
+        ] {
+            let (_tmp, _base, logs) = scratch();
+            let path = left(&logs, "a.log", before, mode);
+            let sites = started(&logs, &pairs(&[("a", "a.log")]));
+            put(&sites, "a", "one\n");
+            assert_eq!(text(&path), after_one, "{before:?} {mode:o}");
+        }
+    }
+
+    /// Regression: the same for a file a reload adds, which cannot be read once confined:
+    /// a blank line at worst, never a glued one.
+    #[test]
+    fn a_file_a_reload_adds_starts_on_a_line_of_its_own() {
+        let (_tmp, _base, logs) = scratch();
+        let cut = left(&logs, "cut.log", "{\"cut", 0o640);
+        let whole = left(&logs, "whole.log", "whole\n", 0o640);
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let all = pairs(&[
+            ("a", "a.log"),
+            ("b", "cut.log"),
+            ("c", "whole.log"),
+            ("d", "new.log"),
+        ]);
+        reload(&sites, &logs, &all).unwrap();
+        for site in ["b", "c", "d"] {
+            put(&sites, site, "one\n");
+            put(&sites, site, "two\n");
+        }
+        assert_eq!(text(&cut), "{\"cut\none\ntwo\n");
+        assert_eq!(text(&whole), "whole\n\none\ntwo\n");
+        assert_eq!(text(&logs.join("new.log")), "one\ntwo\n");
+    }
+
+    /// Regression: a reopen forgetting that the file it finds is the one it left inside a
+    /// line, or closing a line in a file it has never written.
+    #[test]
+    fn a_reopen_keeps_what_it_knows_of_the_same_file_only() {
+        let (_tmp, _base, logs) = scratch();
+        let path = left(&logs, "a.log", "", 0o640);
+        let sites = started(&logs, &pairs(&[("a", "a.log")]));
+        let reopen = || assert_eq!(sites.reopen(after(SOON))[0].result, "reopened");
+        put(&sites, "a", "one\n");
+        // The same file, ending in a whole line: nothing is added.
+        reopen();
+        put(&sites, "a", "two\n");
+        assert_eq!(text(&path), "one\ntwo\n");
+        // Another file, not empty: its end is not known.
+        std::fs::rename(&path, logs.join("a.log.1")).unwrap();
+        left(&logs, "a.log", "{\"cut", 0o640);
+        reopen();
+        put(&sites, "a", "three\n");
+        assert_eq!(text(&path), "{\"cut\nthree\n");
+        // Another file, empty.
+        std::fs::rename(&path, logs.join("a.log.2")).unwrap();
+        reopen();
+        put(&sites, "a", "four\n");
+        assert_eq!(text(&path), "four\n");
     }
 
     fn writers_become(sites: &SiteLogs, n: usize) {

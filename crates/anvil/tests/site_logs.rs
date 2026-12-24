@@ -1474,7 +1474,13 @@ async fn reload_removing_a_file_drains_it() {
     .unwrap();
     assert_eq!(get(&anvil, "b.test", "/again").await, 200);
     settle(&anvil).await;
-    assert_eq!(paths_in(&b).last().unwrap(), "/again");
+    // The file is not empty and a reload cannot read where it ends, so its new writer
+    // starts with a newline: a blank line here, never a glued one.
+    let text = text_of(&b);
+    let (kept, added) = text.split_once("\n\n").expect("one blank line");
+    assert_eq!(kept.lines().count(), 20, "{text}");
+    let added: serde_json::Value = serde_json::from_str(added).expect("one whole line");
+    assert_eq!(added["path"], "/again");
 }
 
 /// A site that moves to another file takes its lines with it, and no other site's do.

@@ -1921,8 +1921,16 @@ fn upgrade_keeps_lines_whole() {
             p.seen
         );
     }
-    // `paths_in` parses every line: a torn one fails there.
-    let mut got = paths_in(&rig.log("a"));
+    // Every line is parsed: a torn or glued one fails here. A blank one is allowed: the
+    // new process reads where the file ends while the old one writes to it.
+    let mut got: Vec<String> = text_of(&rig.log("a"))
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).expect("every line is whole");
+            line["path"].as_str().unwrap().to_string()
+        })
+        .collect();
     got.sort();
     sent.sort();
     assert_eq!(got.len(), sent.len());
@@ -2045,4 +2053,26 @@ fn upgrade_reopens_a_file_rotated_before_the_commit() {
         let (status, _) = new.terminate();
         assert!(status.success(), "{status:?}\n{}", new.seen.join("\n"));
     }
+}
+
+/// A file left ending inside a line (a full disk, then a stop): the first line after the
+/// restart is a line of its own.
+/// Regression: the fragment and the next accepted line glued into one that cannot be read.
+#[test]
+fn a_restart_does_not_glue_a_line_to_a_fragment() {
+    let rig = Rig::new();
+    rig.write(true, "");
+    std::fs::write(rig.log("a"), "{\"ts\":\"cut").unwrap();
+    std::fs::set_permissions(rig.log("a"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mut p = Proc::spawn(&rig.config);
+    let addr = p.addr();
+    assert_eq!(get(&addr, "a.test", "/first"), (200, "a".to_string()));
+    let (status, _) = p.terminate();
+    assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    let text = text_of(&rig.log("a"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "{\"ts\":\"cut");
+    let line: Value = serde_json::from_str(lines[1]).expect("the accepted line parses");
+    assert_eq!(line["path"], "/first");
 }
