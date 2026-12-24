@@ -60,6 +60,28 @@ pub(crate) fn judge_dir(owner: u32, mode: u32, euid: u32) -> Result<(), &'static
     }
 }
 
+/// Why the log directory `meta` describes is refused, with what was found: the answer of
+/// [`judge_dir`], for the open (on its handle) and the preflight (on a `stat`) alike.
+/// `who` says whose uid `euid` is.
+fn dir_refusal(meta: &std::fs::Metadata, euid: u32, who: &str) -> Option<String> {
+    judge_dir(meta.uid(), meta.mode(), euid).err().map(|why| {
+        format!(
+            "{why} (it is owned by uid {} with mode {:04o}; {who} uid {euid})",
+            meta.uid(),
+            meta.mode() & 0o7777
+        )
+    })
+}
+
+/// What a system without `O_PATH` says of a log directory its owner cannot read: there the
+/// directory is held open for reading.
+const NEEDS_OWNER_READ: &str = "cannot be opened (permission denied): on this system it needs \
+     owner read as well as write and search; chmod it to 0750";
+
+/// What the open says of a link or a non-directory at the log directory's path.
+const NOT_A_DIRECTORY: &str =
+    "is not a directory, or is a symbolic link to one: name the directory itself";
+
 /// What [`judge_above`] makes of a directory above the log directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Above {
@@ -166,16 +188,8 @@ impl LogDir {
                         .to_string(),
                     // `O_NOFOLLOW` answers a link with ELOOP, or with ENOTDIR where the
                     // link itself is what `O_PATH` would open.
-                    Errno::ELOOP | Errno::ENOTDIR => {
-                        "is not a directory, or is a symbolic link to one: name the \
-                         directory itself"
-                            .to_string()
-                    }
-                    Errno::EACCES if cfg!(not(target_os = "linux")) => {
-                        "cannot be opened (permission denied): on this system it needs owner \
-                         read as well as write and search; chmod it to 0750"
-                            .to_string()
-                    }
+                    Errno::ELOOP | Errno::ENOTDIR => NOT_A_DIRECTORY.to_string(),
+                    Errno::EACCES if cfg!(not(target_os = "linux")) => NEEDS_OWNER_READ.to_string(),
                     e => format!("cannot be opened: {e}"),
                 };
                 return Err(refuse(io::Error::from(e).kind(), &why));
@@ -188,15 +202,8 @@ impl LogDir {
         if !meta.is_dir() {
             return Err(refuse(io::ErrorKind::InvalidInput, "is not a directory"));
         }
-        if let Err(why) = judge_dir(meta.uid(), meta.mode(), euid) {
-            return Err(refuse(
-                io::ErrorKind::PermissionDenied,
-                &format!(
-                    "{why} (it is owned by uid {} with mode {:04o}; anvil runs as uid {euid})",
-                    meta.uid(),
-                    meta.mode() & 0o7777
-                ),
-            ));
+        if let Some(why) = dir_refusal(&meta, euid, "anvil runs as") {
+            return Err(refuse(io::ErrorKind::PermissionDenied, &why));
         }
         let id = (meta.dev(), meta.ino());
         let warnings = judge_way(path, id, euid)?;
@@ -373,6 +380,107 @@ pub(crate) fn shown(path: &Path) -> String {
         }
     }
     out
+}
+
+/// What [`OpenedLogs::open`] would refuse or warn about for the user calling, one line
+/// each, for `anvil validate`; empty when it finds nothing. It looks with `stat` alone:
+/// nothing is created and nothing is opened, so it cannot see what only an open finds (a
+/// read-only or full file system, an ACL, an immutable file). It decides with the open's
+/// own functions, `judge_dir`, `judge_above` and `judge_file`. Unlike the open it goes on
+/// after a refusal, so that one run says all it can, and it also says which files the
+/// user calling cannot look at.
+pub fn site_log_preflight(config: &anvil_config::schema::Config) -> Vec<String> {
+    preflight_as(config, nix::unistd::geteuid().as_raw())
+}
+
+/// [`site_log_preflight`] as the user `euid`.
+fn preflight_as(config: &anvil_config::schema::Config, euid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some((path, names)) = log_files(config) else {
+        return out;
+    };
+    let dir = |why: String| format!("log directory {} {why}", shown(&path));
+    // A directory of another user is one finding: its files would be judged against the
+    // wrong user.
+    let mut ours = true;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_dir() => {
+            out.push(dir(NOT_A_DIRECTORY.to_string()));
+            return out;
+        }
+        Ok(meta) => {
+            ours = meta.uid() == euid;
+            // Root reads any directory, and so does the open.
+            let unreadable =
+                cfg!(not(target_os = "linux")) && euid != 0 && meta.mode() & 0o400 == 0;
+            if let Some(why) = dir_refusal(&meta, euid, "checked as") {
+                out.push(dir(why));
+            } else if unreadable {
+                out.push(dir(NEEDS_OWNER_READ.to_string()));
+            } else {
+                match judge_way(&path, (meta.dev(), meta.ino()), euid) {
+                    Ok(warnings) => out.extend(
+                        warnings
+                            .iter()
+                            .map(|why| format!("access log directory: {why}")),
+                    ),
+                    Err(e) => out.push(e.to_string()),
+                }
+            }
+        }
+        Err(e) => {
+            out.push(dir(format!("cannot be looked at ({e})")));
+            if e.kind() != io::ErrorKind::PermissionDenied {
+                return out;
+            }
+        }
+    }
+    for (name, _) in names {
+        let file = path.join(name);
+        let why = match std::fs::symlink_metadata(&file) {
+            // The open creates it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => format!("cannot be looked at ({e}), so it is not checked here"),
+            Ok(_) if !ours => continue,
+            Ok(meta) => match judge_file(meta.mode(), meta.uid(), meta.nlink(), euid) {
+                Err(why) => why,
+                // `judge_file` judges an open descriptor; the open itself needs this bit
+                // of anyone but root.
+                Ok(()) if euid != 0 && meta.mode() & 0o200 == 0 => format!(
+                    "has mode {:04o}, without owner write, so it cannot be opened for \
+                     writing: chmod it to 0640",
+                    meta.mode() & 0o7777
+                ),
+                Ok(()) => continue,
+            },
+        };
+        out.push(format!("log file {} {why}", shown(&file)));
+    }
+    out
+}
+
+/// One line per distinct log file, for `anvil validate -v`: the file, the sites that use
+/// it, and how many `skip` prefixes those sites have between them.
+pub fn site_log_summary(config: &anvil_config::schema::Config) -> Vec<String> {
+    let Some((dir, names)) = log_files(config) else {
+        return Vec::new();
+    };
+    names
+        .into_iter()
+        .map(|(name, sites)| {
+            let skip: usize = sites
+                .iter()
+                .filter_map(|site| config.sites.get(site)?.access_log.as_ref())
+                .map(|log| log.skip.len())
+                .sum();
+            let sites: Vec<String> = sites.iter().map(|s| shown(Path::new(s))).collect();
+            format!(
+                "log {}: sites {}; skip {skip} prefixes",
+                shown(&dir.join(name)),
+                sites.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// Bytes the lines of one file's queue may hold, the line being written included, before
@@ -2974,6 +3082,175 @@ mod tests {
             assert!(Instant::now() < until, "the reporter is still running");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The preflight and the open answer alike, tree by tree: what the open refuses the
+    /// preflight reports, and what it opens without a word the preflight says nothing of.
+    /// The preflight goes first, and leaves a missing file missing.
+    ///
+    /// Regression that fails it: a preflight that judges less than the open (the file
+    /// without owner write, which `judge_file` passes and `openat` refuses), that judges
+    /// more, or that creates or opens what it looks at.
+    #[test]
+    fn preflight_refuses_what_the_open_refuses() {
+        type Stage = fn(&Path, &Path);
+        let none: Stage = |_, _| {};
+        // (name, what is wrong, the stage, needs a user that is not root)
+        let cases: &[(&str, bool, Stage, bool)] = &[
+            ("no file yet", false, none, false),
+            (
+                "a good file",
+                false,
+                |_, l| drop(existing(l, "a.log", "", 0o640)),
+                false,
+            ),
+            (
+                "mode 0644",
+                true,
+                |_, l| drop(existing(l, "a.log", "", 0o644)),
+                false,
+            ),
+            (
+                "mode 0400",
+                true,
+                |_, l| drop(existing(l, "a.log", "", 0o400)),
+                true,
+            ),
+            (
+                "mode 0000",
+                true,
+                |_, l| drop(existing(l, "a.log", "", 0o000)),
+                true,
+            ),
+            (
+                "a hard link",
+                true,
+                |b, l| {
+                    let file = existing(l, "a.log", "", 0o640);
+                    std::fs::hard_link(file, b.join("other")).unwrap();
+                },
+                false,
+            ),
+            (
+                "a symlink",
+                true,
+                |b, l| symlink(b.join("x"), l.join("a.log")).unwrap(),
+                false,
+            ),
+            (
+                "a FIFO",
+                true,
+                |_, l| {
+                    let mode = nix::sys::stat::Mode::from_bits_truncate(0o640);
+                    nix::unistd::mkfifo(&l.join("a.log"), mode).unwrap();
+                },
+                false,
+            ),
+            (
+                "a directory",
+                true,
+                |_, l| std::fs::create_dir(l.join("a.log")).unwrap(),
+                false,
+            ),
+            ("directory 0770", true, |_, l| chmod(l, 0o770), false),
+            ("directory 0500", true, |_, l| chmod(l, 0o500), false),
+            (
+                "directory without owner read",
+                cfg!(not(target_os = "linux")),
+                |_, l| chmod(l, 0o300),
+                true,
+            ),
+            ("world-writable above", true, |b, _| chmod(b, 0o757), false),
+        ];
+        for &(name, wrong, stage, unprivileged) in cases {
+            if unprivileged && euid() == 0 {
+                continue;
+            }
+            let (_tmp, base, logs) = scratch();
+            stage(&base, &logs);
+            let config = config(&logs, &pairs(&[("a", "a.log")]));
+            let there = std::fs::symlink_metadata(logs.join("a.log")).is_ok();
+            let found = site_log_preflight(&config);
+            assert_eq!(
+                std::fs::symlink_metadata(logs.join("a.log")).is_ok(),
+                there,
+                "{name}: the preflight made or removed the file"
+            );
+            let found = ours(&found, &base);
+            assert_eq!(!found.is_empty(), wrong, "{name}: {found:?}");
+            let opened = OpenedLogs::open(&config);
+            assert_eq!(opened.is_err(), wrong, "{name}: {:?}", opened.err());
+            // For the scratch directory to be removed.
+            chmod(&base, 0o700);
+            chmod(&logs, 0o700);
+        }
+    }
+
+    /// A group-writable directory above is a warning to both, in the same words.
+    #[test]
+    fn preflight_warns_as_the_open_does() {
+        let (_tmp, base, logs) = scratch();
+        chmod(&base, 0o775);
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let found = site_log_preflight(&config);
+        assert!(!logs.join("a.log").exists());
+        let opened = OpenedLogs::open(&config).unwrap();
+        let want: Vec<String> = ours(opened.warnings(), &base)
+            .into_iter()
+            .map(|w| format!("access log directory: {w}"))
+            .collect();
+        assert_eq!(want.len(), 1, "{want:?}");
+        assert_eq!(ours(&found, &base), want.iter().collect::<Vec<_>>());
+    }
+
+    /// A directory that belongs to another user is one line: the files in it are not then
+    /// judged against the wrong user, which would advise handing them to that user.
+    #[test]
+    fn preflight_does_not_judge_files_against_another_owner() {
+        let (_tmp, _base, logs) = scratch();
+        existing(&logs, "a.log", "", 0o644);
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let found = preflight_as(&config, euid() + 1);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("is not owned by the user anvil runs as"),
+            "{found:?}"
+        );
+        assert!(
+            found[0].contains(&format!("checked as uid {}", euid() + 1)),
+            "{found:?}"
+        );
+    }
+
+    /// The file lines of `validate -v`: one per distinct file, with its sites and the
+    /// prefixes they skip between them.
+    #[test]
+    fn summary_names_each_file_once() {
+        let (_tmp, _base, logs) = scratch();
+        let mut config = config(
+            &logs,
+            &pairs(&[("a", "one.log"), ("b", "two.log"), ("c", "one.log")]),
+        );
+        for site in ["a", "c"] {
+            let log = config
+                .sites
+                .get_mut(site)
+                .unwrap()
+                .access_log
+                .as_mut()
+                .unwrap();
+            log.skip.push(anvil_config::schema::LogSkip {
+                path_prefix: "/healthz".to_string(),
+            });
+        }
+        let logs = logs.display();
+        assert_eq!(
+            site_log_summary(&config),
+            [
+                format!("log {logs}/one.log: sites a, c; skip 2 prefixes"),
+                format!("log {logs}/two.log: sites b; skip 0 prefixes"),
+            ]
+        );
     }
 
     #[test]

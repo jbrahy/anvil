@@ -35,5 +35,5 @@ pub use server::{
     Http01, ListenerSpec, Listeners, Opened, Prepared, block_hangups, block_on_then_stop, open,
     prepare, run, run_opened, run_with, serve, spawn_conn,
 };
-pub use site_log::OpenedLogs;
+pub use site_log::{OpenedLogs, site_log_preflight, site_log_summary};
 pub use systemd::systemd_listeners;

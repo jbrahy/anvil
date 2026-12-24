@@ -1599,3 +1599,270 @@ fn validate_warns_when_max_connections_cannot_be_reached() {
              of this shell leaves room for about {room} connections\n"
         ));
 }
+
+/// A scratch tree for site log files: `conf/anvil.toml` and `parent/logs` (0750), in a
+/// directory that is not hidden (a log directory may not be beneath one).
+struct LogTree {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    logs: std::path::PathBuf,
+    config: std::path::PathBuf,
+}
+
+const LOG_LISTENER: &str =
+    "[[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"a\"\n";
+
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+impl LogTree {
+    fn new() -> LogTree {
+        let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let logs = root.join("parent/logs");
+        std::fs::create_dir(root.join("conf")).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        chmod(&root.join("parent"), 0o755);
+        chmod(&logs, 0o750);
+        let config = root.join("conf/anvil.toml");
+        LogTree {
+            _tmp: tmp,
+            root,
+            logs,
+            config,
+        }
+    }
+
+    /// Writes the config: `top`, then each site logging to its file, then the listener.
+    fn write(&self, top: &str, sites: &[(&str, &Path)]) -> &str {
+        let mut text = top.to_string();
+        for (site, file) in sites {
+            text.push_str(&format!(
+                "[sites.{site}]\naccess_log = {{ file = {:?}, skip = [{{ path_prefix = \"/healthz\" }}] }}\n",
+                file.to_str().unwrap()
+            ));
+        }
+        text.push_str(LOG_LISTENER);
+        std::fs::write(&self.config, text).unwrap();
+        self.config.to_str().unwrap()
+    }
+}
+
+fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+}
+
+const AS_THAT_USER: &str =
+    "warning: anvil run checks this as the user it runs as; validate as that user\n";
+
+#[test]
+fn validate_refuses_a_log_file_outside_one_directory() {
+    let tree = LogTree::new();
+    let other = tree.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    chmod(&other, 0o750);
+    let (a, b) = (tree.logs.join("a.log"), other.join("b.log"));
+    let path = tree.write("", &[("a", &a), ("b", &b)]);
+    let out = anvil().args(["validate", path]).assert().code(1).stdout("");
+    let why = stderr_of(&out);
+    let want = format!(
+        "site \"b\" access_log file {}: is in the directory {}, but site \"a\" logs to {}; \
+         put every site's log file in one directory",
+        b.display(),
+        other.display(),
+        tree.logs.display()
+    );
+    assert!(why.contains(&want), "{why}");
+}
+
+#[test]
+fn validate_refuses_dot_dot_in_a_log_path() {
+    let tree = LogTree::new();
+    let file = tree.logs.join("../logs/a.log");
+    let path = tree.write("", &[("a", &file)]);
+    let out = anvil().args(["validate", path]).assert().code(1).stdout("");
+    let why = stderr_of(&out);
+    let want = format!("site \"a\" access_log file {}: ", file.display());
+    assert!(why.contains(&want), "{why}");
+    assert!(why.contains("`..`"), "{why}");
+}
+
+/// Plain `validate`, no `-v`: the overlap is a refusal of the config itself.
+#[test]
+fn validate_refuses_a_log_directory_inside_extra_read_write() {
+    let tree = LogTree::new();
+    let parent = tree.root.join("parent");
+    let top = format!(
+        "[global.sandbox]\nextra_read_write = [{:?}]\n",
+        parent.to_str().unwrap()
+    );
+    let path = tree.write(&top, &[("a", &tree.logs.join("a.log"))]);
+    let out = anvil().args(["validate", path]).assert().code(1).stdout("");
+    let why = stderr_of(&out);
+    let want = format!(
+        "is inside [global.sandbox] extra_read_write {}",
+        parent.display()
+    );
+    assert!(why.contains(&want), "{why}");
+}
+
+#[test]
+fn validate_v_prints_the_log_directory_grant() {
+    let tree = LogTree::new();
+    let file = tree.logs.join("a.log");
+    let path = tree.write("", &[("a", &file), ("b", &file)]);
+    let out = anvil().args(["validate", "-v", path]).assert().success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let want = format!("log {}: sites a, b; skip 2 prefixes\n", file.display());
+    assert!(text.contains(&want), "{text}");
+    let at = text
+        .find("access log directory (create and write; no read, list, delete or rename) (1):")
+        .unwrap_or_else(|| panic!("{text}"));
+    let entry = text[at..].lines().nth(1).unwrap();
+    assert!(
+        entry.trim_start().starts_with("directory") && entry.ends_with(tree.logs.to_str().unwrap()),
+        "{entry}"
+    );
+    // Without `-v` neither is printed.
+    let out = anvil().args(["validate", path]).assert().success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(!text.contains("log "), "{text}");
+    // Nothing was made: `validate` only looks.
+    assert!(!file.exists());
+}
+
+#[test]
+fn validate_warns_about_a_group_writable_log_directory() {
+    let tree = LogTree::new();
+    chmod(&tree.logs, 0o770);
+    let path = tree.write("", &[("a", &tree.logs.join("a.log"))]);
+    let out = anvil().args(["validate", path]).assert().success();
+    let why = stderr_of(&out);
+    let want = format!(
+        "warning: log directory {} is writable by group or others: chmod it to 0750",
+        tree.logs.display()
+    );
+    assert!(why.contains(&want), "{why}");
+    // Said once, after the lines it is about.
+    assert_eq!(why.matches(AS_THAT_USER).count(), 1, "{why}");
+    assert!(
+        why.find(&want).unwrap() < why.find(AS_THAT_USER).unwrap(),
+        "{why}"
+    );
+    assert!(!tree.logs.join("a.log").exists());
+}
+
+/// A group-writable directory above is a warning, and `anvil run` on the same tree starts.
+#[test]
+fn validate_warns_about_a_group_writable_ancestor() {
+    use std::io::{BufRead, BufReader};
+    let tree = LogTree::new();
+    let parent = tree.root.join("parent");
+    chmod(&parent, 0o775);
+    let file = tree.logs.join("a.log");
+    let path = tree.write("", &[("a", &file)]);
+    let warning = format!(
+        "access log directory: {} is writable by its group",
+        parent.display()
+    );
+    let out = anvil().args(["validate", path]).assert().success();
+    let why = stderr_of(&out);
+    assert!(why.contains(&format!("warning: {warning}")), "{why}");
+    assert!(!file.exists());
+
+    let mut run = std::process::Command::new(assert_cmd::cargo::cargo_bin("anvil"))
+        .args(["run", path])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = run.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut seen = Vec::new();
+    let serving = loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(line) => {
+                let listening = line.starts_with("anvil: listener");
+                seen.push(line);
+                if listening {
+                    break true;
+                }
+            }
+            Err(_) => break false,
+        }
+    };
+    let _ = run.kill();
+    let _ = run.wait();
+    assert!(serving, "{seen:?}");
+    assert!(seen.iter().any(|l| l.contains(&warning)), "{seen:?}");
+    assert!(file.exists());
+}
+
+/// A user who cannot search the log directory is told that the file was not looked at,
+/// and the config is still valid.
+#[test]
+fn validate_warns_about_a_log_file_it_cannot_look_at() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root searches every directory
+    }
+    let tree = LogTree::new();
+    let file = tree.logs.join("a.log");
+    std::fs::write(&file, "").unwrap();
+    let path = tree.write("", &[("a", &file)]);
+    chmod(&tree.logs, 0o600);
+    let out = anvil().args(["validate", path]).assert();
+    chmod(&tree.logs, 0o750);
+    let out = out.success();
+    let why = stderr_of(&out);
+    let want = format!("warning: log file {} cannot be looked at (", file.display());
+    assert!(why.contains(&want), "{why}");
+    assert!(why.contains(AS_THAT_USER), "{why}");
+}
+
+/// A config with nothing wrong draws no line about logs.
+#[test]
+fn validate_says_nothing_about_good_log_files() {
+    let tree = LogTree::new();
+    let path = tree.write("", &[("a", &tree.logs.join("a.log"))]);
+    let out = anvil().args(["validate", path]).assert().success();
+    let why = stderr_of(&out);
+    let base = tree.root.to_str().unwrap();
+    assert!(
+        !why.contains(base) && !why.contains("validate as that user"),
+        "{why}"
+    );
+}
+
+#[test]
+fn explain_names_the_log_file() {
+    let tree = LogTree::new();
+    let file = tree.logs.join("a.log");
+    let path = tree.write("", &[("a", &file)]);
+    let explain = |request: &str| {
+        let out = anvil()
+            .args(["explain", path, "--listener", "web", "--host", "a.test"])
+            .args(["--path", request])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    let want = format!(
+        "access log: {}; not written when {} (path_prefix \"/healthz\")\n",
+        file.display(),
+        anvil_policy::SKIP_WHEN
+    );
+    let text = explain("/healthz");
+    assert!(text.contains(&want), "{text}");
+    let text = explain("/");
+    assert!(
+        text.contains(&format!("access log: {}\n", file.display())),
+        "{text}"
+    );
+}

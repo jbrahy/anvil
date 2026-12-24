@@ -1361,11 +1361,7 @@ fn skip_matches_prefix_on_every_view() {
 /// prefix never set `skip_log`.
 #[test]
 fn skip_false_without_prefixes() {
-    for log in [
-        "",
-        "access_log = {}",
-        r#"access_log = { file = "/var/log/anvil/s.log" }"#,
-    ] {
+    for log in ["", r#"access_log = { file = "/var/log/anvil/s.log" }"#] {
         let p = logged_policy(log, "");
         let d = req("a.example", "/healthz/x").eval(&p, "l");
         assert_eq!(d.site.as_deref(), Some("s"), "{log}");
@@ -1549,12 +1545,10 @@ fn explain_is_unchanged_without_a_log_file() {
             "{host}{path}: {trace:?}"
         );
     };
-    // A site without `access_log`, and one with an `access_log` that names no file.
-    for log in ["", "access_log = {}"] {
-        let p = logged_policy(log, HEALTH_RULES);
-        unchanged(&p, "a.example", "/healthz/x");
-        unchanged(&p, "a.example", "/healthz/deny");
-    }
+    // A site without `access_log`.
+    let p = logged_policy("", HEALTH_RULES);
+    unchanged(&p, "a.example", "/healthz/x");
+    unchanged(&p, "a.example", "/healthz/deny");
     // Another site has a file: a listener-level decision, a site without one and an
     // unknown listener still get no line.
     let p = logged_policy(HEALTH_LOG, HEALTH_RULES);

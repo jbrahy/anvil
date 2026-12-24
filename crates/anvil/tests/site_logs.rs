@@ -1424,8 +1424,9 @@ async fn reload_keeps_an_open_file_open() {
     assert!(!file.exists(), "the file was opened again");
 }
 
-/// Regression that fails it: a removed file's queued lines are dropped, its writer stays
-/// for ever, or the site's later lines still go there.
+/// Regression that fails it: a removed file's writer stays for ever, or the site's later
+/// lines still go there. That queued lines are not dropped is held by
+/// `a_file_added_again_while_its_writer_drains_keeps_every_line` (`site_log.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_removing_a_file_drains_it() {
     let (_tmp, logs) = log_dir();

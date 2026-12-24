@@ -2081,22 +2081,35 @@ fn skip_entries(n: usize) -> String {
     format!("skip = [{}]", entries.join(", "))
 }
 
-/// `Policy::compile` takes a site's `access_log` (the server's own compile refuses the key
-/// until site files are written, `crates/anvil/src/handlers.rs`), and a config without the
-/// key compiles as before.
+/// `Policy::compile` takes a site's `access_log`, and a config without the key compiles
+/// as before.
 #[test]
 fn access_log_compiles() {
     for value in [
         r#"{ file = "/var/log/anvil/b.log", skip = [{ path_prefix = "/healthz" }] }"#,
         r#"{ file = "/var/log/anvil/b.log", skip = [] }"#,
         r#"{ file = "/var/log/anvil/b.log" }"#,
-        "{ skip = [] }",
-        "{}",
     ] {
         assert_eq!(access_log_errors(value), [""; 0], "{value}");
     }
     let src = format!("{BASE}\n[[listeners]]\nname = \"l\"\nbind = [\"0.0.0.0:80\"]\n");
     assert!(compile(&src, FILES).is_ok());
+}
+
+/// Regression caught: an `access_log` with neither a file nor a prefix loads and does
+/// nothing, and the operator believes the site has a log of its own.
+#[test]
+fn empty_access_log_is_refused() {
+    for value in ["{}", "{ skip = [] }"] {
+        assert_eq!(
+            access_log_errors(value),
+            [
+                "site \"b\": access_log: neither file nor skip is set, so the key does \
+              nothing: set file, or remove access_log"
+            ],
+            "{value}"
+        );
+    }
 }
 
 /// Regression caught: `skip` on a site without `file` loads and does nothing, because

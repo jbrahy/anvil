@@ -12,8 +12,9 @@ pub use memory::{FixedMemory, MemorySource, parse_inactive_file, parse_meminfo, 
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
-/// One socket held by the process. Create it when the socket opens; dropping
-/// it releases the count.
+/// One descriptor held by the process that admission counts: a socket, or a site log
+/// file or the log directory. Create it when the descriptor opens; dropping it releases
+/// the count.
 #[derive(Debug)]
 pub struct Held;
 

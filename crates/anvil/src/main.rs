@@ -22,7 +22,7 @@ enum Command {
     Validate {
         config: PathBuf,
         /// Also print table memory, every certificate name (and why one cannot be
-        /// issued) and what `run` would sandbox on this host.
+        /// issued), every site log file and what `run` would sandbox on this host.
         #[arg(short, long)]
         verbose: bool,
     },
@@ -631,7 +631,19 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
                 eprintln!("warning: {w}");
             }
+            let logs = anvil::site_log_preflight(&loaded.config);
+            for w in &logs {
+                eprintln!("warning: {w}");
+            }
+            if !logs.is_empty() {
+                eprintln!(
+                    "warning: anvil run checks this as the user it runs as; validate as that user"
+                );
+            }
             if verbose {
+                for line in anvil::site_log_summary(&loaded.config) {
+                    println!("{line}");
+                }
                 for line in anvil::sandbox_preview(&loaded) {
                     println!("{line}");
                 }

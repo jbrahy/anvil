@@ -746,7 +746,8 @@ impl Compiler<'_> {
     }
 
     /// A site's `access_log`: its file as written and its `skip` prefixes, each a valid
-    /// request path compared decoded, as a rule's `path = { prefix }` is. `skip` needs
+    /// request path compared decoded, as a rule's `path = { prefix }` is. One with
+    /// neither is refused. `skip` needs
     /// `file`, holds at most [`MAX_SKIP`] prefixes, none over [`MAX_SKIP_PREFIX`] bytes as
     /// written and none holding `;`, which no path could match in every view. Whether the
     /// file may be written is the config loader's check
@@ -761,6 +762,14 @@ impl Compiler<'_> {
         };
         let mut skip = Vec::new();
         if log.skip.is_empty() {
+            if log.file.is_none() {
+                self.err(
+                    owner,
+                    "access_log: neither file nor skip is set, so the key does nothing: set \
+                     file, or remove access_log"
+                        .to_string(),
+                );
+            }
             return (log.file.clone(), skip);
         }
         if log.file.is_none() {
