@@ -16,6 +16,36 @@ pub(crate) fn note(line: String) {
     std::thread::spawn(move || eprintln!("{line}"));
 }
 
+/// The most `warn_aside` threads there may be at once: one that cannot write to stderr
+/// stays for as long as stderr stays full.
+const MAX_WARNING_THREADS: usize = 4;
+static WARNING_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Logs each line of `warnings` with `tracing::warn!` on one thread of its own, without
+/// waiting: for a warning from a place that may not block on a stderr nobody reads (under
+/// the reload lock, on an async worker). While [`MAX_WARNING_THREADS`] such threads have
+/// not finished, or when none can be started, the lines are not logged.
+pub(crate) fn warn_aside(warnings: Vec<String>) {
+    aside(&WARNING_THREADS, warnings, |w| tracing::warn!("{w}"));
+}
+
+fn aside(running: &'static AtomicUsize, lines: Vec<String>, write: impl Fn(&str) + Send + 'static) {
+    if lines.is_empty() {
+        return;
+    }
+    if running.fetch_add(1, Ordering::SeqCst) >= MAX_WARNING_THREADS {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let spawned = std::thread::Builder::new().spawn(move || {
+        lines.iter().for_each(|line| write(line));
+        running.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct Drain {
     /// `Some` once draining. A reload holds this lock while it commits, so it commits
     /// entirely before the drain starts (which then closes its listeners) or is refused.
@@ -106,5 +136,36 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// Regression: a thread for every reload while stderr is full, without end.
+    #[test]
+    fn warnings_stuck_on_stderr_hold_a_bounded_number_of_threads() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let (started, starts) = channel();
+        let gate = Arc::new(Mutex::new(()));
+        let shut = gate.lock().unwrap();
+        for _ in 0..MAX_WARNING_THREADS + 3 {
+            let (started, gate) = (started.clone(), gate.clone());
+            aside(&RUNNING, vec!["w".to_string()], move |_| {
+                let _ = started.send(());
+                drop(gate.lock());
+            });
+        }
+        for _ in 0..MAX_WARNING_THREADS {
+            starts.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), MAX_WARNING_THREADS);
+        drop(started);
+        drop(shut);
+        // No further thread was started: the channel closes with nothing more on it.
+        assert!(starts.recv_timeout(Duration::from_secs(10)).is_err());
     }
 }

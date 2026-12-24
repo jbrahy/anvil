@@ -11,6 +11,7 @@
 mod common;
 
 use common::ports;
+use nix::sys::signal::Signal;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -188,8 +189,12 @@ fn cut_off(p: &Proc) -> Vec<&String> {
 }
 
 fn sigterm(pid: u32) {
+    signal(pid, Signal::SIGTERM);
+}
+
+fn signal(pid: u32, signal: Signal) {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    nix::sys::signal::kill(pid, signal).unwrap();
 }
 
 /// One scratch tree: `conf/anvil.toml`, the admin socket in `sock` (a directory of its
@@ -405,7 +410,6 @@ fn rotate(path: &Path) -> PathBuf {
 }
 
 /// Waits until something is at `path`.
-#[cfg(target_os = "linux")]
 fn appears(path: &Path) {
     let end = Instant::now() + WAIT;
     while std::fs::symlink_metadata(path).is_err() {
@@ -1975,5 +1979,70 @@ fn start_refuses_a_log_link_owned_by_another_user() {
         let addr = p.addr();
         assert_eq!(get(&addr, "a.test", "/"), (200, "a".to_string()));
         assert_eq!(file_lines(&rig.log("a"), 1).len(), 1);
+    }
+}
+
+/// An upgrade whose log file is rotated while the new process waits for the old one: the
+/// new process has opened the file, the old one (stopped) has not committed, and the
+/// rename happens in between. Once the new process has taken over it opens the file at
+/// the path again, with an admin socket in its config and without one; a file it cannot
+/// open again (here a link planted at the path) is named in a warning.
+/// Regression: the new process writing into the renamed file until the next rotation,
+/// which with `compress` loses those lines and says nothing.
+#[test]
+fn upgrade_reopens_a_file_rotated_before_the_commit() {
+    for (socket, planted) in [(true, false), (false, false), (true, true)] {
+        let rig = Rig::new();
+        // The old process logs site `a`; the new one `a` and `b`, so that `b.log` shows
+        // that the new one has opened its files (in name order).
+        rig.write_sites(&["a"], "");
+        let text = text_of(&rig.config).replace(
+            "bind = [\"127.0.0.1:0\"]",
+            &format!("bind = [\"127.0.0.1:{}\"]", ports::free_port()),
+        );
+        std::fs::write(&rig.config, text).unwrap();
+        let mut old = Proc::spawn(&rig.config);
+        let addr = old.addr();
+        assert_eq!(get(&addr, "a.test", "/before"), (200, "a".to_string()));
+        file_lines(&rig.log("a"), 1);
+
+        let next = rig.config.with_file_name("next.toml");
+        let mut text = text_of(&rig.config).replace(
+            "[sites.b]\n",
+            &format!(
+                "[sites.b]\naccess_log = {{ file = {:?} }}\n",
+                rig.log("b").display().to_string()
+            ),
+        );
+        if !socket {
+            let line = format!("admin_socket = {:?}\n", rig.socket.display().to_string());
+            assert!(text.contains(&line));
+            text = text.replace(&line, "");
+        }
+        std::fs::write(&next, text).unwrap();
+
+        signal(old.pid(), Signal::SIGSTOP);
+        let mut new = Proc::upgrade(&next, &rig.socket);
+        appears(&rig.log("b"));
+        let rotated = rotate(&rig.log("a"));
+        if planted {
+            std::os::unix::fs::symlink(&rotated, rig.log("a")).unwrap();
+        }
+        signal(old.pid(), Signal::SIGCONT);
+
+        new.wait_err("anvil: listener");
+        if planted {
+            let said = new.wait_err("not reopened after the upgrade (failed)");
+            assert!(said.contains(&rig.log("a").display().to_string()), "{said}");
+        } else {
+            appears(&rig.log("a"));
+            assert_eq!(get(&addr, "a.test", "/after"), (200, "a".to_string()));
+            assert_eq!(file_lines(&rig.log("a"), 1)[0]["path"], "/after");
+            assert_eq!(paths_in(&rotated), ["/before"]);
+        }
+        let (status, _) = old.exit();
+        assert!(status.success(), "{status:?}\n{}", old.seen.join("\n"));
+        let (status, _) = new.terminate();
+        assert!(status.success(), "{status:?}\n{}", new.seen.join("\n"));
     }
 }

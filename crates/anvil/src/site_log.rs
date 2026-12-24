@@ -1693,8 +1693,9 @@ impl SiteLogs {
     pub(crate) fn ask_reopen(&self) -> Reopening {
         let (active, draining) = {
             let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
-            // No reload is under way (the caller holds its lock): what is left in
-            // `starting` belongs to reloads that gave up.
+            // With the reload lock held by the caller (`reopen-logs`) no reload is under
+            // way, and what is left in `starting` belongs to reloads that gave up. Without
+            // it (after an upgrade) it may hold the files a reload is still opening.
             let abandoned = files.starting.iter().map(|w| (&w.path, &w.log));
             let draining = files
                 .retired

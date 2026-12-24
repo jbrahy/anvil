@@ -4,10 +4,11 @@ use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
+use crate::drain::warn_aside;
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
-use crate::site_log::{OpenedLogs, RequestLog, SHUTDOWN_MARGIN};
+use crate::site_log::{OpenedLogs, REOPEN_WAIT, RequestLog, SHUTDOWN_MARGIN};
 use anvil_capacity::{Capacity, Held, MemorySource, Refusal};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
@@ -1028,7 +1029,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
                 // Announced once the old process no longer accepts (bounded: it says so
                 // within its own wait).
                 let closed = h.closed(OLD_CLOSE_WAIT).await;
-                take_over.run();
+                take_over.after_upgrade();
                 announce(bound);
                 notify_main_pid();
                 let wait = limits.upgrade_timeout.0;
@@ -1224,6 +1225,17 @@ struct TakeOver {
 }
 
 impl TakeOver {
+    /// `run` at the end of a binary upgrade, and then every log file opened again: this
+    /// process opened them before it asked for the handoff, and until now a
+    /// `reopen-logs` reached the old one only, so a rotation in between would leave this
+    /// one writing into the renamed file. Asked after the admin socket is placed, so that
+    /// no later rotation is missed. Never waits.
+    fn after_upgrade(self) {
+        let reload = self.reload.clone();
+        self.run();
+        reopen_after_upgrade(&reload);
+    }
+
     /// Puts the admin socket in place and serves it.
     fn run(self) {
         let Some((path, placed)) = self.admin else {
@@ -1246,6 +1258,43 @@ impl TakeOver {
             ),
         }
     }
+}
+
+/// Asks every log writer to open its file again and returns: each does so before the next
+/// line it writes. A task then waits for the answers, at most `REOPEN_WAIT` and off the
+/// runtime's workers, and warns for each file that was not reopened. It does not take the
+/// reload lock, which would delay the ask behind a reload: a file that a reload under way
+/// is adding can then be named as pending.
+fn reopen_after_upgrade(reload: &ReloadHandle) {
+    let asked = reload.site_logs().ask_reopen();
+    if asked.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let until = std::time::Instant::now() + REOPEN_WAIT;
+        let waiting = {
+            let asked = asked.clone();
+            tokio::task::spawn_blocking(move || asked.wait(until))
+        };
+        let limit = REOPEN_WAIT + SHUTDOWN_MARGIN;
+        let files = match tokio::time::timeout(limit, waiting).await {
+            Ok(Ok(files)) => files,
+            Ok(Err(_)) | Err(_) => asked.so_far(),
+        };
+        let warnings = files
+            .into_iter()
+            .filter(|file| file.result != "reopened")
+            .map(|file| {
+                format!(
+                    "access log {} not reopened after the upgrade ({}): {}",
+                    file.file,
+                    file.result,
+                    file.error.unwrap_or_default()
+                )
+            })
+            .collect();
+        warn_aside(warnings);
+    });
 }
 
 /// After an upgrade whose outcome is unknown: watches the old process (its pid, and its
@@ -1288,7 +1337,7 @@ async fn resolve(
                          socket now, ACME once it (pid {}) has exited",
                         shown_pid(&old)
                     );
-                    t.run();
+                    t.after_upgrade();
                     notify_main_pid();
                 }
             }
@@ -1305,7 +1354,7 @@ async fn resolve(
     }
     if let Some(t) = take_over {
         eprintln!("anvil: the old anvil is gone; taking over");
-        t.run();
+        t.after_upgrade();
         notify_main_pid();
     }
     serve_alone(acme_go);
