@@ -769,7 +769,7 @@ impl ReloadHandle {
         // that is returned. With no log file this starts no thread.
         let site_logs = match logs {
             Logs::Running(running) => running,
-            Logs::Opened(opened) => SiteLogs::start(opened),
+            Logs::Opened(opened) => SiteLogs::start(opened).map_err(|e| e.to_string())?,
             Logs::Open => unreachable!("opened above"),
         };
         Ok(ReloadHandle {

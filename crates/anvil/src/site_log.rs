@@ -1411,7 +1411,10 @@ pub(crate) struct SiteLogs {
 impl SiteLogs {
     /// Spawns one writer per file, and one reporter when there is a log directory. Call
     /// it after confinement, which needs a process of one thread.
-    pub(crate) fn start(opened: OpenedLogs) -> Arc<SiteLogs> {
+    ///
+    /// Err, naming the file, when a thread cannot be started (a task limit): the writers
+    /// started before it are let go of and end.
+    pub(crate) fn start(opened: OpenedLogs) -> io::Result<Arc<SiteLogs>> {
         let euid = nix::unistd::geteuid().as_raw();
         SiteLogs::start_with(
             opened,
@@ -1428,7 +1431,7 @@ impl SiteLogs {
         opener_for: &dyn Fn(&Arc<LogDir>, &OsStr) -> Opener,
         report_every: Duration,
         lost: LossSink,
-    ) -> Arc<SiteLogs> {
+    ) -> io::Result<Arc<SiteLogs>> {
         let writers = Arc::new(AtomicUsize::new(0));
         let dir = opened.dir.map(Arc::new);
         let mut active = Vec::new();
@@ -1442,16 +1445,25 @@ impl SiteLogs {
                 torn,
             } in opened.files
             {
+                let path = dir.path.join(&name);
                 let sink = Sink::start(
                     name.clone(),
-                    dir.path.join(&name),
+                    path.clone(),
                     Some((file, held)),
                     opener_for(dir, &name),
                     torn,
                     QUEUE_LINES,
                     &writers,
                 )
-                .expect("spawn a site log writer thread");
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "log file {}: its writer thread cannot be started: {e}",
+                            shown(&path)
+                        ),
+                    )
+                })?;
                 for site in sites {
                     routes.insert(site, sink.clone());
                 }
@@ -1465,7 +1477,7 @@ impl SiteLogs {
         }));
         // Without a log directory there is no file now and a reload cannot add the first
         // one: no reporter is ever needed.
-        let reporter = dir.as_ref().map(|_| {
+        let reporter = if let Some(dir) = &dir {
             let reporter = Arc::new(Reporter {
                 stop: Mutex::new(false),
                 wake: Condvar::new(),
@@ -1476,16 +1488,27 @@ impl SiteLogs {
             std::thread::Builder::new()
                 .name("anvil-site-log-report".into())
                 .spawn(move || report_loop(&reporting.0, &files, report_every, &lost))
-                .expect("spawn the site log reporter thread");
-            reporter
-        });
-        Arc::new(SiteLogs {
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "log directory {}: the thread that reports lost lines cannot \
+                             be started: {e}",
+                            shown(&dir.path)
+                        ),
+                    )
+                })?;
+            Some(reporter)
+        } else {
+            None
+        };
+        Ok(Arc::new(SiteLogs {
             dir,
             files,
             routes: ArcSwap::from_pointee(routes),
             writers,
             reporter,
-        })
+        }))
     }
 
     /// For tests of a file that takes nothing: `site` logs to `out` over a queue of
@@ -3708,7 +3731,7 @@ mod tests {
         };
         let opened = OpenedLogs::open(&config(&logs, &files(64))).unwrap();
         assert_eq!(opened.files.len(), 64);
-        let started = SiteLogs::start(opened);
+        let started = SiteLogs::start(opened).unwrap();
         assert_eq!(started.writers_for_tests(), 64);
         assert_eq!(started.reporters_for_tests(), 1);
         assert!(started.shutdown(Instant::now() + SOON).is_empty());
@@ -3738,7 +3761,8 @@ mod tests {
             &real_openers,
             Duration::from_millis(10),
             lost,
-        );
+        )
+        .unwrap();
         assert_eq!(started.writers_for_tests(), 3);
         assert_eq!(started.reporters_for_tests(), 1);
         // Sites reach their file, two of them the same one; a site without a file none.
@@ -3787,7 +3811,7 @@ mod tests {
     fn no_log_file_starts_no_thread() {
         let (_tmp, _base, logs) = scratch();
         let opened = OpenedLogs::open(&config(&logs, &[])).unwrap();
-        let started = SiteLogs::start(opened);
+        let started = SiteLogs::start(opened).unwrap();
         assert_eq!(started.reporters_for_tests(), 0);
         assert_eq!(started.writers_for_tests(), 0);
         assert!(started.sink_for("plain").is_none());
@@ -3799,12 +3823,12 @@ mod tests {
     fn the_reporter_stops_with_the_logs() {
         let (_tmp, _base, logs) = scratch();
         let config = config(&logs, &pairs(&[("a", "a.log")]));
-        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
         let reporter = started.reporter.clone().unwrap();
         assert_eq!(started.reporters_for_tests(), 1);
         assert!(started.shutdown(Instant::now() + SOON).is_empty());
         reporter_ended(&reporter);
-        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
         let reporter = started.reporter.clone().unwrap();
         drop(started);
         reporter_ended(&reporter);
@@ -3814,7 +3838,7 @@ mod tests {
     fn shutdown_drains_queued_lines_within_the_limit() {
         let (_tmp, _base, logs) = scratch();
         let config = config(&logs, &pairs(&[("a", "a.log")]));
-        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let started = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
         let a = started.sink_for("a").unwrap();
         for n in 0..1000 {
             a.log.push_line(line_n(n));
@@ -3839,7 +3863,8 @@ mod tests {
             &openers_with("stuck.log", opener),
             DROP_REPORT_EVERY,
             lost,
-        );
+        )
+        .unwrap();
         let stuck = started.sink_for("a").unwrap();
         let fine = started.sink_for("b").unwrap();
         stuck.asks.ask();
@@ -3877,7 +3902,8 @@ mod tests {
             &real_openers,
             Duration::from_millis(10),
             lost,
-        );
+        )
+        .unwrap();
         let a = started.sink_for("a").unwrap();
         a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         entered.recv_timeout(SOON).expect("the reporter warns");
@@ -3907,7 +3933,8 @@ mod tests {
             &openers_with("bad.log", opener),
             DROP_REPORT_EVERY,
             lost,
-        );
+        )
+        .unwrap();
         let bad = started.sink_for("a").unwrap();
         let fine = started.sink_for("b").unwrap();
         bad.asks.ask();
@@ -3997,7 +4024,8 @@ mod tests {
             &openers_with("b.log", opener),
             DROP_REPORT_EVERY,
             lost,
-        );
+        )
+        .unwrap();
         let (answer, took) = reopen_within(&started, LIMIT, Duration::from_secs(1))
             .expect("reopen was held by a file whose open does not return");
         entered
@@ -4029,7 +4057,8 @@ mod tests {
     /// With no log file there is nothing to reopen: an empty answer, at once.
     #[test]
     fn reopen_without_files_answers_at_once() {
-        let started = SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap());
+        let started =
+            SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap()).unwrap();
         let start = Instant::now();
         assert!(started.reopen(start + SOON).is_empty());
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -4125,7 +4154,8 @@ mod tests {
         // A file that reopened says nothing under `error`.
         let (_tmp, _base, logs) = scratch();
         let fine =
-            SiteLogs::start(OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap());
+            SiteLogs::start(OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap())
+                .unwrap();
         assert_eq!(
             serde_json::to_value(fine.reopen(Instant::now() + SOON)).unwrap(),
             serde_json::json!([{
@@ -4157,7 +4187,8 @@ mod tests {
             &openers_with("b.log", opener),
             DROP_REPORT_EVERY,
             lost,
-        );
+        )
+        .unwrap();
         let asked = started.ask_reopen();
         assert!(!asked.is_empty());
         entered
@@ -4215,7 +4246,7 @@ mod tests {
         let wait = crate::server::LOG_DRAIN_WAIT;
         let (_tmp, _base, logs) = scratch();
         let config = config(&logs, &pairs(&[("a", "a.log")]));
-        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
         let log = RequestLog {
             stdout: stuck_stdout(),
             sites: sites.clone(),
@@ -4253,7 +4284,8 @@ mod tests {
             &openers_with("a.log", opener),
             DROP_REPORT_EVERY,
             lost,
-        );
+        )
+        .unwrap();
         let a = sites.sink_for("a").unwrap();
         a.asks.ask();
         entered.recv_timeout(SOON).expect("the writer opens");
@@ -4274,7 +4306,8 @@ mod tests {
     /// Without `access_log` nothing is added to the shutdown: stdout alone is waited for.
     #[tokio::test]
     async fn shutdown_without_files_is_the_stdout_shutdown() {
-        let sites = SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap());
+        let sites =
+            SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap()).unwrap();
         assert!(!sites.has_files());
         let (stdout, written) = {
             let lines = Arc::new(Mutex::new(Vec::new()));
@@ -4305,8 +4338,9 @@ mod tests {
             .unwrap();
         let (_tmp, _base, logs) = scratch();
         let config = config(&logs, &pairs(&[("a", "a.log"), ("b", "b.log")]));
-        let with_files = SiteLogs::start(OpenedLogs::open(&config).unwrap());
-        let without = SiteLogs::start(OpenedLogs::open(&self::config(&logs, &[])).unwrap());
+        let with_files = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
+        let without =
+            SiteLogs::start(OpenedLogs::open(&self::config(&logs, &[])).unwrap()).unwrap();
         let quiet = || AccessLog::with_queue(Box::new(io::sink()), 8);
         // Held until the checks are made: the pool's one thread is taken.
         let (hold, held) = std::sync::mpsc::channel::<()>();
@@ -4372,7 +4406,7 @@ mod tests {
         use crate::access_log::{Term, X402Log};
         let (_tmp, _base, logs) = scratch();
         let config = config(&logs, &pairs(&[("a", "a.log")]));
-        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap()).unwrap();
         let stdout_text = Arc::new(Mutex::new(Vec::new()));
         let stdout = AccessLog::with_queue(Box::new(SharedBuf(stdout_text.clone())), 64);
         let log = RequestLog {
@@ -4464,6 +4498,7 @@ mod tests {
             DROP_REPORT_EVERY,
             losses().0,
         )
+        .unwrap()
     }
 
     /// A reload of `files` with the production openers, committed.
@@ -4589,6 +4624,23 @@ mod tests {
         assert_eq!(sites.shutdown(after(SOON)), [logs.join("b.log")]);
     }
 
+    /// Regression: a writer thread that cannot be started at start (a task limit) ending
+    /// the process in a panic that names no file.
+    #[test]
+    fn a_writer_thread_that_cannot_be_started_stops_the_start_by_name() {
+        let (_tmp, _base, logs) = scratch();
+        let opened = OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap();
+        crate::access_log::fail_next_spawn_for_tests();
+        let why = SiteLogs::start(opened).map(drop).unwrap_err().to_string();
+        assert_eq!(
+            why,
+            format!(
+                "log file {}: its writer thread cannot be started: a test refuses this thread",
+                logs.join("a.log").display()
+            )
+        );
+    }
+
     fn writers_become(sites: &SiteLogs, n: usize) {
         let until = after(SOON);
         while sites.writers_for_tests() != n {
@@ -4679,7 +4731,8 @@ mod tests {
             &openers_with("f00.log", opener),
             DROP_REPORT_EVERY,
             losses().0,
-        );
+        )
+        .unwrap();
         sites.sink_for("s00").unwrap().asks.ask();
         entered.recv_timeout(SOON).expect("the writer opens");
         // One out and one in at the limit: refused, and said how to do it.
@@ -4793,7 +4846,8 @@ mod tests {
             &openers_with("a.log", opener),
             DROP_REPORT_EVERY,
             losses().0,
-        );
+        )
+        .unwrap();
         let a = sites.sink_for("a").unwrap();
         a.asks.ask();
         entered.recv_timeout(SOON).expect("the writer opens");
@@ -4930,7 +4984,8 @@ mod tests {
             &openers_with("a.log", opener),
             DROP_REPORT_EVERY,
             losses().0,
-        );
+        )
+        .unwrap();
         let old = sites.sink_for("a").unwrap();
         old.asks.ask();
         entered.recv_timeout(SOON).expect("the writer opens");
@@ -4965,7 +5020,8 @@ mod tests {
                 &openers_with("a.log", opener),
                 DROP_REPORT_EVERY,
                 losses().0,
-            );
+            )
+            .unwrap();
             let old = sites.sink_for("a").unwrap();
             old.asks.ask();
             entered.recv_timeout(SOON).expect("the writer opens");
@@ -5058,7 +5114,8 @@ mod tests {
             &openers_with("a.log", Box::new(|| panic!("a test opener panics"))),
             DROP_REPORT_EVERY,
             losses().0,
-        );
+        )
+        .unwrap();
         let dead = sites.sink_for("a").unwrap();
         dead.asks.ask();
         ended(&dead.log.watch());
