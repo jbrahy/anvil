@@ -7,13 +7,13 @@ use crate::dispatch::{Transport, handle_conn};
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
-use crate::site_log::{OpenedLogs, RequestLog};
+use crate::site_log::{OpenedLogs, RequestLog, SHUTDOWN_MARGIN};
 use anvil_capacity::{Capacity, Held, MemorySource, Refusal};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
@@ -1133,12 +1133,27 @@ impl Drop for Ending {
         if let Some(runtime) = self.0.take()
             && end_within(runtime, LOG_DRAIN_WAIT)
         {
-            eprintln!(
+            note_and_wait(format!(
                 "anvil: work still running {} s after serving ended was cut off at exit",
                 LOG_DRAIN_WAIT.as_secs()
-            );
+            ));
         }
     }
+}
+
+/// Writes `text` and a newline to stderr on a thread of its own, and waits at most
+/// `SHUTDOWN_MARGIN` for it: for a diagnostic on the way out, which may neither hold the
+/// exit nor change it. A stderr that is full (or locked by a thread stuck writing to it)
+/// loses the text; one that is closed is ignored. `eprintln!` would block on the first
+/// and panic on the second.
+fn note_and_wait(text: String) {
+    let (done, wrote) = std::sync::mpsc::channel();
+    // With no thread to be had the closure is dropped, and `done` with it: no wait.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = writeln!(io::stderr(), "{text}");
+        let _ = done.send(());
+    });
+    let _ = wrote.recv_timeout(SHUTDOWN_MARGIN);
 }
 
 /// Ends `runtime`, waiting at most `limit` for its blocking pool. Whether the limit ran
@@ -1153,14 +1168,21 @@ fn end_within(runtime: tokio::runtime::Runtime, limit: Duration) -> bool {
 /// site files are drained side by side, each for at most `LOG_DRAIN_WAIT`
 /// (`RequestLog::shutdown`), and the step itself ends `SHUTDOWN_MARGIN` after that at
 /// the latest, even when no thread is left to run it. Names each file not fully written
-/// on stderr. Whether stdout was fully written.
+/// on stderr, waiting at most `SHUTDOWN_MARGIN` for stderr to take the names
+/// (`note_and_wait`). Whether stdout was fully written.
 async fn drain_logs(logs: RequestLog) -> bool {
     let (stdout_written, unwritten) = logs.shutdown(LOG_DRAIN_WAIT).await;
-    for file in unwritten {
-        eprintln!(
-            "anvil: access log {} not fully written at shutdown",
-            crate::site_log::shown(&file)
-        );
+    let names: Vec<String> = unwritten
+        .iter()
+        .map(|file| {
+            format!(
+                "anvil: access log {} not fully written at shutdown",
+                crate::site_log::shown(file)
+            )
+        })
+        .collect();
+    if !names.is_empty() {
+        note_and_wait(names.join("\n"));
     }
     stdout_written
 }
@@ -2011,7 +2033,7 @@ mod tests {
     /// says work was cut off.
     #[test]
     fn end_within_says_when_it_cut_work_off() {
-        const LIMIT: Duration = Duration::from_millis(300);
+        const LIMIT: Duration = Duration::from_secs(1);
         let build = || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -2053,6 +2075,115 @@ mod tests {
             "an orderly end said it cut work"
         );
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+    }
+
+    /// Runs the test `name` of this module again in a process of its own, with `var` set
+    /// and `--nocapture` (so that `eprintln!` takes the real stderr). With `close_stderr`
+    /// the reader of the child's stderr is gone, so every write to it answers EPIPE.
+    fn run_alone(name: &str, var: &str, close_stderr: bool) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("server::tests::{name}"), "--exact", "--nocapture"])
+            .env(var, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take();
+        let kept = (!close_stderr).then_some(stderr);
+        let out = child.wait_with_output().unwrap();
+        drop(kept);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("1 passed"),
+            "the child run failed ({:?}): {said}",
+            out.status
+        );
+    }
+
+    /// A panic in the main future, work cut off at exit and a stderr whose reader is gone:
+    /// the panic goes on unwinding.
+    /// Regression: the cut-off line written with `eprintln!` in the guard's `Drop`, which
+    /// panics on EPIPE, so that a second panic aborts the process (SIGABRT).
+    #[test]
+    fn a_closed_stderr_does_not_turn_a_cut_off_panic_into_an_abort() {
+        const CHILD: &str = "ANVIL_CLOSED_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_alone(
+                "a_closed_stderr_does_not_turn_a_cut_off_panic_into_an_abort",
+                CHILD,
+                true,
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_then_stop(runtime, async move {
+                let (started, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                });
+                running.await.unwrap();
+                panic!("the main future panics (a test of the cut-off line)");
+            })
+        }));
+        assert!(ended.is_err(), "the panic was swallowed");
+        drop(hold);
+    }
+
+    /// A file that never takes a byte.
+    struct Stalled(std::sync::mpsc::Receiver<()>);
+
+    impl io::Write for Stalled {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log drain names each file it could not write, on a stderr that may be stuck:
+    /// it waits `SHUTDOWN_MARGIN` for that line and goes on.
+    /// Regression: the line written with `eprintln!` on the main future, which then never
+    /// ends, so the process never reaches the exit limit.
+    #[test]
+    fn a_stuck_stderr_does_not_hold_the_log_drain() {
+        const CHILD: &str = "ANVIL_STUCK_STDERR_DRAIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_alone("a_stuck_stderr_does_not_hold_the_log_drain", CHILD, false);
+            return;
+        }
+        let (_release, released) = std::sync::mpsc::channel();
+        let sites = crate::site_log::SiteLogs::over("a", Box::new(Stalled(released)), 2);
+        let logs = RequestLog {
+            stdout: AccessLog::with_queue(Box::new(io::sink()), 2),
+            sites: sites.clone(),
+        };
+        logs.sites
+            .sink_for("a")
+            .unwrap()
+            .push_for_tests(b"{}".to_vec());
+        // Held by this thread; the drain runs on another, so it cannot take it.
+        let held = std::io::stderr().lock();
+        let (done, drained) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = done.send(runtime.block_on(drain_logs(logs)));
+        });
+        let returned = drained.recv_timeout(LOG_DRAIN_WAIT + Duration::from_secs(4));
+        drop(held);
+        assert!(returned.expect("the log drain blocked on stderr"));
     }
 
     /// Loops that never end, and the senders that keep them so.

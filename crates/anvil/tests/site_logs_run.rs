@@ -1489,3 +1489,194 @@ fn start_refuses_a_log_directory_owned_by_another_user() {
         assert_eq!(std::fs::read_dir(&rig.logs).unwrap().count(), 0);
     }
 }
+
+/// `LOG_DRAIN_WAIT` in `server.rs`.
+const EXIT_LIMIT: Duration = Duration::from_secs(5);
+/// `SHUTDOWN_MARGIN` in `site_log.rs`, plus what a loaded machine may add.
+const EXIT_SLACK: Duration = Duration::from_secs(4);
+
+/// A running `anvil run` whose stderr nobody reads once it has started. Killed when
+/// dropped.
+struct Unread {
+    child: Child,
+    stderr: BufReader<std::io::PipeReader>,
+    /// The test's own end for writing to the same pipe.
+    writer: std::io::PipeWriter,
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts `anvil run` on a rig whose config also has a `[trusted_proxies]` list that
+/// trusts every address, so that each reload writes one warning to stderr. Returns once
+/// the listener and the admin socket are announced and one reload was answered.
+fn spawn_unread(rig: &Rig) -> Unread {
+    rig.write(true, "");
+    let mut text = text_of(&rig.config);
+    text.push_str(
+        "\n[lists.proxies]\nfile = \"proxies.txt\"\nkind = \"cidr\"\n\n\
+         [trusted_proxies.edge]\nlist = \"proxies\"\nheader = \"X-Real\"\n",
+    );
+    std::fs::write(&rig.config, text).unwrap();
+    std::fs::write(rig.config.with_file_name("proxies.txt"), "0.0.0.0/0\n").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut c = Command::new(BIN);
+    c.arg("run")
+        .arg(&rig.config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(writer.try_clone().unwrap()));
+    for v in ["LISTEN_PID", "LISTEN_FDS", "NOTIFY_SOCKET"] {
+        c.env_remove(v);
+    }
+    let child = ports::spawn(&mut c).unwrap();
+    // The command holds a write end of its own until it is gone.
+    drop(c);
+    let mut unread = Unread {
+        child,
+        stderr: BufReader::new(reader),
+        writer,
+    };
+    // Read on a thread of its own: a start that says nothing fails here instead of
+    // hanging. The thread hands the pipe back once it has seen both lines.
+    let mut stderr = std::mem::replace(
+        &mut unread.stderr,
+        BufReader::new(std::io::pipe().unwrap().0),
+    );
+    let (seen, started) = channel();
+    std::thread::spawn(move || {
+        let (mut socket, mut listener) = (false, false);
+        let mut line = String::new();
+        while !(socket && listener) {
+            line.clear();
+            if stderr.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            socket |= line.contains("anvil: admin socket on");
+            listener |= line.contains("anvil: listener");
+        }
+        let _ = seen.send(stderr);
+    });
+    unread.stderr = started
+        .recv_timeout(WAIT)
+        .expect("anvil did not announce its listener and admin socket");
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 0, "{said}");
+    unread
+}
+
+/// Asks for a reload over the admin socket and returns the connection, without waiting
+/// for the answer.
+fn ask_reload(socket: &Path) -> UnixStream {
+    let mut admin = UnixStream::connect(socket).unwrap();
+    admin.write_all(b"{\"cmd\":\"reload\"}\n").unwrap();
+    admin
+}
+
+/// Fills the pipe to the last byte. The writer is left blocking again, as the child has it
+/// (the two share the flag).
+fn fill(writer: &std::io::PipeWriter) {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let was = OFlag::from_bits_retain(fcntl(writer, FcntlArg::F_GETFL).unwrap());
+    fcntl(writer, FcntlArg::F_SETFL(was | OFlag::O_NONBLOCK)).unwrap();
+    for chunk in [4096, 1] {
+        let bytes = vec![b'x'; chunk];
+        let mut to = writer;
+        let full = loop {
+            if let Err(e) = to.write(&bytes) {
+                break e;
+            }
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock, "{full}");
+    }
+    fcntl(writer, FcntlArg::F_SETFL(was)).unwrap();
+}
+
+/// SIGTERM, then the exit code and how long the exit took. Fails when the process is still
+/// there after `WAIT`.
+fn terminate_unread(p: &mut Unread) -> (Option<i32>, Duration) {
+    let asked = Instant::now();
+    sigterm(p.child.id());
+    loop {
+        if let Some(status) = p.child.try_wait().unwrap() {
+            return (status.code(), asked.elapsed());
+        }
+        assert!(
+            asked.elapsed() < WAIT,
+            "anvil did not exit {WAIT:?} after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Stderr is a full pipe nobody reads and a runtime thread is stuck writing a warning to
+/// it, holding std's lock on stderr: the exit still ends at its limit.
+/// Regression: the cut-off line written by the exiting thread itself, which then waits for
+/// that lock for ever.
+#[test]
+fn a_full_stderr_does_not_hold_the_exit() {
+    let rig = Rig::new();
+    let mut p = spawn_unread(&rig);
+    fill(&p.writer);
+    let mut admin = ask_reload(&rig.socket);
+    admin
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let answered = admin.read(&mut [0; 1]);
+    assert!(
+        answered.is_err(),
+        "the reload was answered ({answered:?}): nothing is stuck in its warning"
+    );
+    let (code, took) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    assert!(
+        took >= EXIT_LIMIT,
+        "exited after {took:?}: the stuck thread was not waited for"
+    );
+    assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
+
+/// The reader of stderr is gone and a reload is stuck (its list file was replaced by a
+/// FIFO that nothing writes to), so the exit cuts work off and cannot say so: the exit
+/// code stays what it was.
+/// Regression: the cut-off line written with `eprintln!`, which panics on EPIPE, so that
+/// an orderly exit answers 101.
+#[test]
+fn a_closed_stderr_does_not_change_the_exit_code() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let rig = Rig::new();
+    let mut p = spawn_unread(&rig);
+    // Both ends for the test are replaced: no reader of the pipe is left.
+    let (reader, writer) = std::io::pipe().unwrap();
+    p.stderr = BufReader::new(reader);
+    p.writer = writer;
+    let list = rig.config.with_file_name("proxies.txt");
+    std::fs::remove_file(&list).unwrap();
+    nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+    let _admin = ask_reload(&rig.socket);
+    // Opening the FIFO to write succeeds once the reload has it open to read. Held open
+    // and never written, it keeps the reload's read waiting for ever.
+    let end = Instant::now() + WAIT;
+    let _held = loop {
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&list);
+        match open {
+            Ok(held) => break held,
+            Err(e) => assert!(Instant::now() < end, "the reload never read the list: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let (code, took) = terminate_unread(&mut p);
+    assert_eq!(code, Some(0));
+    assert!(
+        took >= EXIT_LIMIT,
+        "exited after {took:?}: the stuck reload was not waited for"
+    );
+    assert!(took < EXIT_LIMIT + EXIT_SLACK, "exited after {took:?}");
+}
