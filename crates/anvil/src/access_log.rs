@@ -356,7 +356,6 @@ pub(crate) enum Term {
     /// A rule gave different answers for the path with and without its `;` parameters: 400.
     AmbiguousPath,
     /// The auth service's answer was not one anvil accepts: 503.
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by Task 8"))]
     AuthAnswer,
 }
 
@@ -366,13 +365,10 @@ pub(crate) enum Term {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuthLog {
     /// The auth service answered 2xx: the request went on.
-    #[expect(dead_code, reason = "constructed by Task 8")]
     Allowed,
     /// The auth service answered 401 or 403, which the client was sent.
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by Task 8"))]
     Denied,
     /// The auth service answered 401 or 403 and the client was sent the fixed redirect.
-    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by Task 8"))]
     Redirected,
     /// No answer anvil accepts as a verdict: 503. `term` says why.
     Error,

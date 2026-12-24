@@ -72,3 +72,80 @@ pub fn answer(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<Step> {
     out.extend_from_slice(body);
     vec![Step::Write(out)]
 }
+
+/// Like `setup`, with the config passed through `edit` first (a rule before the gate, a
+/// site key).
+pub async fn setup_edited(
+    auth_reply: impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static,
+    fa: &str,
+    edit: impl Fn(String) -> String,
+) -> T {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(auth_reply).await;
+    let anvil = start(&edit(cfg(app.addr, auth.addr, fa, ""))).await;
+    T { anvil, app, auth }
+}
+
+/// The text of the gate rule in `cfg`'s output, for an `edit` that puts a rule before it.
+pub const GATE_RULE: &str = "[[listeners.rules]]\nthen = [{ forward_auth";
+
+/// `answer`, with the body in chunked framing: one chunk and the last chunk.
+pub fn answer_chunked(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<Step> {
+    let mut out = format!("HTTP/1.1 {status} Status\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("Transfer-Encoding: chunked\r\n\r\n");
+    let mut out = out.into_bytes();
+    if !body.is_empty() {
+        out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    vec![Step::Write(out)]
+}
+
+/// A request for `path` on `a.test` with `headers` and no body.
+pub fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// Every value of header `name` in a recorded request, in order.
+pub fn values(seen: &Recorded, name: &str) -> Vec<String> {
+    seen.head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_owned())
+        })
+        .collect()
+}
+
+/// The header names of a recorded request, lower-case, in order.
+pub fn names(seen: &Recorded) -> Vec<String> {
+    seen.head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| Some(line.split_once(':')?.0.trim().to_ascii_lowercase()))
+        .collect()
+}
+
+/// Waits until `done`, at most `WAIT`.
+pub async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
+}

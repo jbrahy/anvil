@@ -1405,3 +1405,121 @@ async fn h2_room_is_kept_for_the_resolved_client() {
     let same = get(send, "192.0.2.1", "/s/small.bin").await;
     assert_eq!(same.status(), 503);
 }
+
+/// Options for a server whose listener gates every request with `forward_auth` (`fa` is
+/// the inside of its table after `upstream` and `uri`), before `rules`.
+fn gated(proto: Proto, auth: SocketAddr, fa: &str, top: &str, rules: &str) -> Opts {
+    let mut opts = Opts::new(proto);
+    opts.top = format!("{top}\n[upstreams.auth]\nservers = [\"{auth}\"]\n");
+    opts.extra = format!(
+        "[[listeners.rules]]\n\
+         then = [{{ forward_auth = {{ upstream = \"auth\", uri = \"/verify\", {fa} }} }}]\n\n{rules}"
+    );
+    opts
+}
+
+/// A scripted auth answer with no body.
+fn auth_answer(status: u16, headers: &[(&str, &str)]) -> Vec<Step> {
+    let mut out = format!("HTTP/1.1 {status} Status\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("Content-Length: 0\r\n\r\n");
+    vec![Step::Write(out.into_bytes())]
+}
+
+/// [S] Regression caught: a handler behind a `forward_auth` gate is not given the auth
+/// result, or is given the client's own copy of a trusted header beside it. A handler
+/// gets the client's headers as sent, `_` names included, so the removal and the `_`
+/// fold of `Allowed::apply` are the only protection on this path. On both protocols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_gets_the_auth_result_and_no_client_copy() {
+    for proto in PROTOS {
+        let auth = upstream(|_| auth_answer(200, &[("X-User", "alice")])).await;
+        let opts = gated(
+            proto,
+            auth.addr,
+            "copy_response = [\"X-User\", \"X-Email\"]",
+            "",
+            "",
+        );
+        let t = start(opts).await;
+        let sent = [
+            ("x-user", "mallory"),
+            ("x_user", "mallory"),
+            ("x-email", "m@example.test"),
+            ("user-agent", "ua/1"),
+        ];
+        let r = t.send(proto, "GET", "/h/a", &sent).await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(r.body, "echo one", "{proto:?}");
+
+        let seen = t.probe.seen();
+        assert_eq!(seen.len(), 1, "{proto:?}");
+        let headers = &seen[0].headers;
+        let users: Vec<_> = headers.get_all("x-user").iter().collect();
+        assert_eq!(users, ["alice"], "{proto:?}: {headers:?}");
+        assert!(!headers.contains_key("x_user"), "{proto:?}: {headers:?}");
+        assert!(!headers.contains_key("x-email"), "{proto:?}: {headers:?}");
+        // The rest of the client's headers are the handler's as before.
+        assert_eq!(headers.get("user-agent").unwrap(), "ua/1");
+        assert_eq!(auth.seen().len(), 1);
+        assert!(t.up.seen().is_empty());
+        let line = t.line(1).await;
+        assert_eq!(line["auth"], "allowed", "{line}");
+        assert_eq!(line["outcome"], "handler", "{line}");
+        assert_eq!(line["handler"], "echo", "{line}");
+        assert_eq!(line["auth_upstream"], "auth", "{line}");
+    }
+}
+
+/// Regression caught: a handler's answer (a file of `static_files` here) is served to a
+/// client the auth service refused, or is not served to one it allowed; or the log names
+/// a handler that never ran. On both protocols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_outcome_gets_the_auth_result() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::write(www.path().join("ok.txt"), "the protected file").unwrap();
+    for proto in PROTOS {
+        let auth = upstream(|q| match q.header("cookie").as_deref() {
+            Some("s=good") => auth_answer(200, &[]),
+            Some("s=none") => auth_answer(401, &[("WWW-Authenticate", "Basic")]),
+            _ => auth_answer(500, &[]),
+        })
+        .await;
+        let opts = gated(
+            proto,
+            auth.addr,
+            "copy_request = [\"Cookie\"]",
+            &format!(
+                "[handlers.static_files.files]\nroot = {:?}\n",
+                www.path().display().to_string()
+            ),
+            "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+             then = [{ handler = \"files\" }]\n",
+        );
+        let t = start(opts).await;
+
+        for (n, (cookie, status)) in [("s=none", 401), ("s=bad", 503)].into_iter().enumerate() {
+            let r = t.send(proto, "GET", "/ok.txt", &[("cookie", cookie)]).await;
+            assert_eq!(r.status, status, "{proto:?}: {r:?}");
+            assert!(r.body.is_empty(), "{proto:?}: {r:?}");
+            let line = t.line(n + 1).await;
+            assert_eq!(line["status"], status, "{line}");
+            assert!(line["handler"].is_null(), "{line}");
+            assert!(line["upstream"].is_null(), "{line}");
+            assert_ne!(line["outcome"], "handler", "{line}");
+        }
+        let r = t
+            .send(proto, "GET", "/ok.txt", &[("cookie", "s=good")])
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        assert_eq!(r.body, "the protected file", "{proto:?}");
+        let line = t.line(3).await;
+        assert_eq!(line["auth"], "allowed", "{line}");
+        assert_eq!(line["outcome"], "handler", "{line}");
+        assert_eq!(line["handler"], "files", "{line}");
+        assert_eq!(auth.seen().len(), 3);
+        assert!(t.up.seen().is_empty());
+    }
+}

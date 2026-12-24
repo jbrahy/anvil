@@ -10,28 +10,27 @@ use common::*;
 use http::Request;
 use tokio::io::AsyncWriteExt;
 
-/// `setup` with the config passed through `edit` first. The auth service would allow.
-async fn setup_edited(edit: impl Fn(String) -> String) -> T {
-    let app = upstream(|_| ok(APP_BODY)).await;
-    let auth = upstream(|_| answer(200, &[("X-User", "ada")], b"")).await;
-    let anvil = start(&edit(cfg(app.addr, auth.addr, "", ""))).await;
-    T { anvil, app, auth }
+/// An auth service that never gives a verdict: every request is a 500.
+fn refusing(_: &Recorded) -> Vec<Step> {
+    answer(500, &[("X-User", "ada")], b"")
 }
 
-/// The access log line of a request the closed gate answered: anvil's own 503, the auth
-/// keys, and no app. `upstream` is the auth upstream's name, absent for a conflict.
-fn assert_gate_line(line: &serde_json::Value, auth: &str, upstream: Option<&str>) {
+/// The access log line of a request the gate answered with anvil's own 503: the auth keys,
+/// the `term` that says why, and no app. `upstream` is the auth upstream's name, absent
+/// for a conflict.
+fn assert_gate_line(line: &serde_json::Value, auth: &str, term: &str, upstream: Option<&str>) {
     assert_eq!(line["status"], 503, "{line}");
     assert_eq!(line["outcome"], "error", "{line}");
-    assert_eq!(line["term"], "internal", "{line}");
+    assert_eq!(line["term"], term, "{line}");
     assert_eq!(line["auth"], auth, "{line}");
     match upstream {
         Some(name) => assert_eq!(line["auth_upstream"], name, "{line}"),
         None => assert!(line.get("auth_upstream").is_none(), "{line}"),
     }
     assert!(line["auth_ms"].is_u64(), "{line}");
-    // The app was never contacted, and the gate's 503 is not a rate limit.
+    // The app was never contacted, no handler ran, and the gate's 503 is not a rate limit.
     assert!(line["upstream"].is_null(), "{line}");
+    assert!(line["handler"].is_null(), "{line}");
     assert!(line["limited"].is_null(), "{line}");
 }
 
@@ -42,18 +41,21 @@ fn assert_no_auth_keys(line: &serde_json::Value) {
     }
 }
 
-/// [S] Regression caught: a gated request reaches the app before an auth service has
-/// allowed it. The auth service here would answer 200; the gate does not ask it yet, so
-/// every gated request is 503 with no body, whatever its method or body, no interim
-/// response is written, and bytes left on the connection are never read as a request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gated_request_is_503_and_nothing_reaches_the_app() {
-    let t = setup(|_| answer(200, &[("X-User", "ada")], b""), "", "").await;
+/// The one request the upstream recorded.
+fn only(up: &Upstream) -> Recorded {
+    let seen = up.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    seen[0].clone()
+}
 
-    let r = t
-        .anvil
-        .roundtrip("GET /account HTTP/1.1\r\nHost: a.test\r\n\r\n")
-        .await;
+/// [S] Regression caught: a request the auth service gave no verdict on reaches the app,
+/// an interim response is written for it, or bytes left on its connection are read as a
+/// request. Whatever the method or body, the answer is a 503 with no body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_request_is_503_and_nothing_reaches_the_app() {
+    let t = setup(refusing, "", "").await;
+
+    let r = t.anvil.roundtrip(&request("GET", "/account", &[])).await;
     assert_eq!(r.status, 503, "{r:?}");
     assert!(r.body.is_empty(), "{r:?}");
 
@@ -92,23 +94,36 @@ async fn gated_request_is_503_and_nothing_reaches_the_app() {
 
     t.app.settle().await;
     assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
-    // The closed gate asks nobody.
-    t.auth.settle().await;
-    assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
+    // One question per request, each a bodyless GET of the fixed URI.
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    for q in &asked {
+        assert_eq!(q.request_line(), "GET /verify HTTP/1.1");
+        assert!(q.body.is_empty(), "{q:?}");
+    }
     let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
     for line in &lines {
-        assert_gate_line(line, "error", Some("auth"));
+        assert_gate_line(line, "error", "auth_answer", Some("auth"));
     }
 }
 
-/// [S] The same over TLS and HTTP/2: a gated stream is answered 503 with no body by the
-/// gate, with no interim response, the app and the auth service see nothing, and a POST's
-/// body is never forwarded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_gated_request_is_503() {
+/// anvil serving `cfg` over TLS, and an HTTP/2 connection to it.
+struct H2 {
+    anvil: Anvil,
+    app: Upstream,
+    auth: Upstream,
+    send: h2::client::SendRequest<Bytes>,
+    conn: tokio::task::JoinHandle<Result<(), h2::Error>>,
+    _dir: tempfile::TempDir,
+}
+
+async fn h2_setup(
+    auth_reply: impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static,
+    fa: &str,
+) -> H2 {
     let app = upstream(|_| ok(APP_BODY)).await;
-    let auth = upstream(|_| answer(200, &[("X-User", "ada")], b"")).await;
+    let auth = upstream(auth_reply).await;
     let ca = Ca::new();
     let dir = tempfile::tempdir().unwrap();
     let certs = dir.path().join("certs");
@@ -116,7 +131,7 @@ async fn h2_gated_request_is_503() {
     let config = format!(
         "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
         certs.display(),
-        cfg(app.addr, auth.addr, "", "").replace(
+        cfg(app.addr, auth.addr, fa, "").replace(
             "bind = [\"127.0.0.1:0\"]",
             "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
         )
@@ -132,55 +147,76 @@ async fn h2_gated_request_is_503() {
     assert_eq!(c.stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
     let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
     let conn = tokio::spawn(conn);
+    H2 {
+        anvil,
+        app,
+        auth,
+        send,
+        conn,
+        _dir: dir,
+    }
+}
 
-    // One request: the status, whether an interim response came first, the whole body,
-    // and whether the stream ended cleanly.
-    let ask = |method: &'static str,
-               headers: &'static [(&'static str, &'static str)],
-               body: Option<&'static [u8]>| {
-        let send = send.clone();
-        async move {
-            let mut b = Request::builder()
-                .method(method)
-                .uri("https://a.test/account");
-            for (n, v) in headers {
-                b = b.header(*n, *v);
-            }
-            let mut send = send.ready().await.unwrap();
-            let (mut resp, mut tx) = send
-                .send_request(b.body(()).unwrap(), body.is_none())
-                .unwrap();
-            if let Some(body) = body {
-                // A stream the server already answered may refuse the data.
-                let _ = tx.send_data(Bytes::from_static(body), true);
-            }
-            let interim =
-                tokio::time::timeout(WAIT, std::future::poll_fn(|cx| resp.poll_informational(cx)))
-                    .await
-                    .expect("the final response");
-            assert!(interim.is_none(), "an interim response: {interim:?}");
-            let resp = tokio::time::timeout(WAIT, resp)
-                .await
-                .expect("a response")
-                .unwrap();
-            let status = resp.status().as_u16();
-            let mut body = resp.into_body();
-            let mut data = Vec::new();
-            while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
-                data.extend_from_slice(&chunk.expect("the stream ends without a reset"));
-            }
-            assert!(body.is_end_stream());
-            (status, data)
+impl H2 {
+    /// One request: the status and the whole body. No interim response may come first
+    /// and the stream must end cleanly.
+    async fn ask(
+        &self,
+        method: &str,
+        headers: &[(&str, &str)],
+        body: Option<&'static [u8]>,
+    ) -> (u16, Vec<u8>) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri("https://a.test/account");
+        for (n, v) in headers {
+            b = b.header(*n, *v);
         }
-    };
+        let mut send = self.send.clone().ready().await.unwrap();
+        let (mut resp, mut tx) = send
+            .send_request(b.body(()).unwrap(), body.is_none())
+            .unwrap();
+        if let Some(body) = body {
+            // A stream the server already answered may refuse the data.
+            let _ = tx.send_data(Bytes::from_static(body), true);
+        }
+        let interim =
+            tokio::time::timeout(WAIT, std::future::poll_fn(|cx| resp.poll_informational(cx)))
+                .await
+                .expect("the final response");
+        assert!(interim.is_none(), "an interim response: {interim:?}");
+        let resp = tokio::time::timeout(WAIT, resp)
+            .await
+            .expect("a response")
+            .unwrap();
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
+            let chunk = chunk.expect("the stream ends without a reset");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        assert!(body.is_end_stream());
+        (status, data)
+    }
+}
 
-    assert_eq!(ask("GET", &[], None).await, (503, Vec::new()));
+/// [S] The same over TLS and HTTP/2: a stream the auth service gave no verdict on is
+/// answered 503 with no body, with no interim response, the app sees nothing, and a
+/// POST's body is never forwarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_refused_request_is_503() {
+    let t = h2_setup(refusing, "").await;
+
+    assert_eq!(t.ask("GET", &[], None).await, (503, Vec::new()));
     assert_eq!(
-        ask("POST", &[("content-length", "4")], Some(b"body")).await,
+        t.ask("POST", &[("content-length", "4")], Some(b"body"))
+            .await,
         (503, Vec::new())
     );
     assert_eq!(
-        ask(
+        t.ask(
             "POST",
             &[("content-length", "4"), ("expect", "100-continue")],
             Some(b"body")
@@ -189,24 +225,83 @@ async fn h2_gated_request_is_503() {
         (503, Vec::new())
     );
 
-    app.settle().await;
-    assert!(app.seen().is_empty(), "{:?}", app.seen());
-    auth.settle().await;
-    assert!(auth.seen().is_empty(), "{:?}", auth.seen());
-    let lines = anvil.log.lines(3).await;
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    for q in &asked {
+        assert_eq!(q.request_line(), "GET /verify HTTP/1.1");
+        assert!(q.body.is_empty(), "{q:?}");
+    }
+    let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
     for line in &lines {
         assert_eq!(line["proto"], "h2", "{line}");
-        assert_gate_line(line, "error", Some("auth"));
+        assert_gate_line(line, "error", "auth_answer", Some("auth"));
     }
-    conn.abort();
+    t.conn.abort();
 }
 
-/// A request no `forward_auth` rule applies to is served as before, and its log line has
-/// no auth key; the next request, to the gated path, is closed.
+/// [S] Regression caught: over HTTP/2 the auth result is not applied to the proxied
+/// request, so the client's own copy of a trusted header reaches the app, or the auth
+/// service's value does not. Also: the auth service is told the scheme and the method of
+/// the stream, and a deny is relayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_allow_and_deny() {
+    let t = h2_setup(
+        |q| match q.header("cookie").as_deref() {
+            Some("s=good") => answer(200, &[("X-User", "alice")], b""),
+            _ => answer(401, &[("WWW-Authenticate", "Basic")], b"sign in"),
+        },
+        "copy_request = [\"Cookie\", \"X-Forwarded-Proto\"], copy_response = [\"X-User\", \"X-Email\"]",
+    )
+    .await;
+
+    let sent = [
+        ("cookie", "s=good"),
+        ("x-user", "mallory"),
+        ("x-email", "m@example.test"),
+    ];
+    let (status, body) = t.ask("POST", &sent, Some(b"body")).await;
+    assert_eq!((status, body.as_slice()), (200, APP_BODY.as_bytes()));
+    let got = only(&t.app);
+    assert_eq!(got.request_line(), "POST /account HTTP/1.1");
+    assert_eq!(got.body, b"body");
+    assert_eq!(values(&got, "x-user"), ["alice"], "{got:?}");
+    assert!(values(&got, "x-email").is_empty(), "{got:?}");
+    let asked = only(&t.auth);
+    assert_eq!(values(&asked, "x-forwarded-proto"), ["https"], "{asked:?}");
+    assert_eq!(values(&asked, "x-forwarded-method"), ["POST"], "{asked:?}");
+    assert_eq!(values(&asked, "x-forwarded-uri"), ["/account"], "{asked:?}");
+
+    let (status, body) = t.ask("GET", &[("cookie", "s=bad")], None).await;
+    assert_eq!((status, body.as_slice()), (401, b"sign in".as_slice()));
+    t.app.settle().await;
+    assert_eq!(t.app.seen().len(), 1);
+
+    let lines = t.anvil.log.lines(2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["auth"], "allowed", "{}", lines[0]);
+    assert_eq!(lines[0]["outcome"], "proxy", "{}", lines[0]);
+    assert_eq!(lines[0]["upstream"], "app", "{}", lines[0]);
+    assert_eq!(lines[1]["auth"], "denied", "{}", lines[1]);
+    assert_eq!(lines[1]["outcome"], "deny", "{}", lines[1]);
+    assert_eq!(lines[1]["status"], 401, "{}", lines[1]);
+    assert!(lines[1]["upstream"].is_null(), "{}", lines[1]);
+    for line in &lines {
+        assert_eq!(line["proto"], "h2", "{line}");
+        assert_eq!(line["auth_upstream"], "auth", "{line}");
+        assert!(line["auth_ms"].is_u64(), "{line}");
+    }
+    t.conn.abort();
+}
+
+/// A request no `forward_auth` rule applies to is served as before, the auth service is
+/// not asked about it and its log line has no auth key; the next request, to the gated
+/// path, is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ungated_request_has_no_auth_keys() {
-    let t = setup_edited(|c| {
+    let t = setup_edited(refusing, "", |c| {
         c.replace(
             "[[listeners.rules]]\nthen",
             "[[listeners.rules]]\nmatch = { path = { prefix = \"/private\" } }\nthen",
@@ -238,15 +333,18 @@ async fn ungated_request_has_no_auth_keys() {
     let seen = t.app.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].request_line(), "GET /public HTTP/1.1");
-    t.auth.settle().await;
-    assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
+    // Asked about the two gated requests only, with the path as the client wrote it.
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(values(&asked[0], "x-forwarded-uri"), ["/private/x"]);
+    assert_eq!(values(&asked[1], "x-forwarded-uri"), ["/private;x/y"]);
     let lines = t.anvil.log.lines(3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0]["status"], 200, "{}", lines[0]);
     assert_eq!(lines[0]["upstream"], "app", "{}", lines[0]);
     assert_no_auth_keys(&lines[0]);
-    assert_gate_line(&lines[1], "error", Some("auth"));
-    assert_gate_line(&lines[2], "error", Some("auth"));
+    assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+    assert_gate_line(&lines[2], "error", "auth_answer", Some("auth"));
 }
 
 /// [S] Two different `forward_auth` actions on one request (a listener rule and a site
@@ -273,50 +371,66 @@ async fn conflict_is_503_and_logged() {
     assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
     let lines = t.anvil.log.lines(1).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_gate_line(&lines[0], "conflict", None);
+    assert_gate_line(&lines[0], "conflict", "internal", None);
 }
 
 /// [S] Regression caught: the gate guards only the proxy path, so a site rule's `respond`
 /// behind a listener gate hands its body to a client no auth service allowed. The body is
-/// the protected content here: the answer is the gate's 503 with no body.
+/// the protected content here: a refused client gets the gate's answer with nothing of
+/// it, and an allowed one gets the page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_respond_behind_the_gate_is_503_with_no_body() {
+async fn a_respond_behind_the_gate_waits_for_the_verdict() {
     let t = setup(
-        |_| answer(200, &[("X-User", "ada")], b""),
-        "",
+        |q| match q.header("cookie").as_deref() {
+            Some("s=good") => answer(200, &[], b""),
+            Some("s=none") => answer(401, &[], b""),
+            _ => answer(500, &[], b""),
+        },
+        "copy_request = [\"Cookie\"]",
         "[[sites.app.rules]]\nthen = [{ respond = { status = 200, body = \"secret\" } }]\n",
     )
     .await;
 
-    for method in ["GET", "HEAD"] {
-        let r = t
-            .anvil
-            .roundtrip(&format!(
-                "{method} /account HTTP/1.1\r\nHost: a.test\r\n\r\n"
-            ))
-            .await;
-        assert_eq!(r.status, 503, "{method}: {r:?}");
-        assert!(r.body.is_empty(), "{method}: {r:?}");
-        // Not even the length of the page is stated.
-        assert_eq!(r.header("content-length").as_deref(), Some("0"), "{r:?}");
+    for (cookie, status) in [("s=bad", 503), ("s=none", 401)] {
+        for method in ["GET", "HEAD"] {
+            let r = t
+                .anvil
+                .roundtrip(&request(method, "/account", &[("Cookie", cookie)]))
+                .await;
+            assert_eq!(r.status, status, "{method}: {r:?}");
+            assert!(r.body.is_empty(), "{method}: {r:?}");
+            // Not even the length of the page is stated.
+            assert_eq!(r.header("content-length").as_deref(), Some("0"), "{r:?}");
+        }
     }
+    let r = t
+        .anvil
+        .roundtrip(&request("GET", "/account", &[("Cookie", "s=good")]))
+        .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body, b"secret");
 
     t.app.settle().await;
     assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
-    t.auth.settle().await;
-    assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
-    let lines = t.anvil.log.lines(2).await;
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    for line in &lines {
-        assert_gate_line(line, "error", Some("auth"));
+    assert_eq!(t.auth.seen().len(), 5);
+    let lines = t.anvil.log.lines(5).await;
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    for line in &lines[..2] {
+        assert_gate_line(line, "error", "auth_answer", Some("auth"));
     }
+    for line in &lines[2..4] {
+        assert_eq!(line["auth"], "denied", "{line}");
+        assert_eq!(line["outcome"], "deny", "{line}");
+    }
+    assert_eq!(lines[4]["auth"], "allowed", "{}", lines[4]);
+    assert_eq!(lines[4]["outcome"], "respond", "{}", lines[4]);
 }
 
 /// A gate rule reached through a `rate` matcher: the gate's 503 is logged as an auth
 /// answer, never as `limited`, and requests under the rate are not gated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_matched_gate_503_is_not_logged_as_limited() {
-    let t = setup_edited(|c| {
+    let t = setup_edited(refusing, "", |c| {
         let c = c.replace(
             "[[listeners.rules]]\nthen",
             "[[listeners.rules]]\nthen = [{ track = \"per_ip\" }]\n\n[[listeners.rules]]\n\
@@ -352,8 +466,7 @@ async fn rate_matched_gate_503_is_not_logged_as_limited() {
 
     t.app.settle().await;
     assert_eq!(t.app.seen().len(), first);
-    t.auth.settle().await;
-    assert!(t.auth.seen().is_empty(), "{:?}", t.auth.seen());
+    assert_eq!(t.auth.seen().len(), 4 - first);
     let lines = t.anvil.log.lines(4).await;
     assert_eq!(lines.len(), 4, "{lines:?}");
     for (i, line) in lines.iter().enumerate() {
@@ -361,7 +474,797 @@ async fn rate_matched_gate_503_is_not_logged_as_limited() {
             assert_eq!(line["status"], 200, "{line}");
             assert_no_auth_keys(line);
         } else {
-            assert_gate_line(line, "error", Some("auth"));
+            assert_gate_line(line, "error", "auth_answer", Some("auth"));
         }
     }
+}
+
+// The open gate: what the auth service is asked, and what each of its answers does.
+
+const COPY_USER: &str = "copy_response = [\"X-User\", \"X-Email\"]";
+
+/// Regression caught: an allowed request does not reach the app, reaches it without the
+/// headers the auth service stated, or is logged as anything but an allowed proxy request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_request_reaches_the_app_with_the_copied_headers() {
+    let t = setup(
+        |_| {
+            answer(
+                200,
+                &[("X-User", "alice"), ("X-Email", "a@example.test")],
+                b"",
+            )
+        },
+        COPY_USER,
+        "",
+    )
+    .await;
+
+    let r = t.anvil.roundtrip(&request("GET", "/account", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body, APP_BODY.as_bytes());
+
+    let got = only(&t.app);
+    assert_eq!(got.request_line(), "GET /account HTTP/1.1");
+    assert_eq!(values(&got, "x-user"), ["alice"], "{got:?}");
+    assert_eq!(values(&got, "x-email"), ["a@example.test"], "{got:?}");
+    assert_eq!(t.auth.seen().len(), 1);
+    let lines = t.anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["status"], 200, "{line}");
+    assert_eq!(line["auth"], "allowed", "{line}");
+    assert_eq!(line["outcome"], "proxy", "{line}");
+    assert_eq!(line["upstream"], "app", "{line}");
+    assert_eq!(line["auth_upstream"], "auth", "{line}");
+    assert!(line["auth_ms"].is_u64(), "{line}");
+    assert_eq!(line["term"], "ok", "{line}");
+}
+
+/// [S] Regression caught: the auth service is sent the client's method, body or framing,
+/// a header that is not listed, or the client's own word for its address, method, URI or
+/// host. It gets a bodyless GET of the fixed URI, the listed headers, and anvil's typed
+/// values for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subrequest_shape() {
+    let t = setup(
+        |_| answer(200, &[], b""),
+        "copy_request = [\"Cookie\", \"Authorization\", \"X-Forwarded-For\"]",
+        "",
+    )
+    .await;
+
+    let req = "POST /p?q=1 HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\
+               Cookie: c=1\r\nAuthorization: Bearer client\r\nX-Other: o\r\n\
+               X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Method: DELETE\r\n\
+               X-Forwarded-Uri: /admin\r\nX-Forwarded-Host: evil.example.test\r\n\r\nbody";
+    let r = t.anvil.roundtrip(req).await;
+    assert_eq!(r.status, 200, "{r:?}");
+
+    let asked = only(&t.auth);
+    assert_eq!(asked.request_line(), "GET /verify HTTP/1.1");
+    assert!(asked.body.is_empty(), "{asked:?}");
+    let mut sent = names(&asked);
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "authorization",
+            "cookie",
+            "host",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-method",
+            "x-forwarded-uri",
+        ],
+        "{asked:?}"
+    );
+    assert_eq!(values(&asked, "cookie"), ["c=1"]);
+    assert_eq!(values(&asked, "authorization"), ["Bearer client"]);
+    assert_eq!(values(&asked, "x-forwarded-for"), ["127.0.0.1"]);
+    assert_eq!(values(&asked, "x-forwarded-method"), ["POST"]);
+    assert_eq!(values(&asked, "x-forwarded-uri"), ["/p?q=1"]);
+    assert_eq!(values(&asked, "x-forwarded-host"), ["a.test"]);
+    assert_eq!(values(&asked, "host"), ["a.test"]);
+
+    // The app gets the request itself, body and all.
+    let got = only(&t.app);
+    assert_eq!(got.request_line(), "POST /p?q=1 HTTP/1.1");
+    assert_eq!(got.body, b"body");
+}
+
+/// Regression caught: anvil's forwarding values are sent to the auth service unasked, or
+/// are missing or the client's when they are listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarding_values_reach_auth_only_when_listed() {
+    let client = [
+        ("Cookie", "c=1"),
+        ("X-Forwarded-For", "203.0.113.9"),
+        ("X-Forwarded-Proto", "https"),
+        ("X-Real-IP", "203.0.113.9"),
+    ];
+    let t = setup(|_| answer(200, &[], b""), "copy_request = [\"Cookie\"]", "").await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &client)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let asked = only(&t.auth);
+    assert_eq!(values(&asked, "cookie"), ["c=1"]);
+    for name in ["x-forwarded-for", "x-forwarded-proto", "x-real-ip"] {
+        assert!(values(&asked, name).is_empty(), "{name}: {asked:?}");
+    }
+
+    let t = setup(
+        |_| answer(200, &[], b""),
+        "copy_request = [\"Cookie\", \"X-Forwarded-For\", \"X-Forwarded-Proto\", \"X-Real-IP\"]",
+        "",
+    )
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &client)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let asked = only(&t.auth);
+    assert_eq!(values(&asked, "x-forwarded-for"), ["127.0.0.1"]);
+    assert_eq!(values(&asked, "x-forwarded-proto"), ["http"]);
+    assert_eq!(values(&asked, "x-real-ip"), ["127.0.0.1"]);
+}
+
+/// [S] Regression caught: the auth service is told the address of the proxy in front of
+/// anvil instead of the client `set_real_ip` resolved, so an auth service that allows by
+/// address judges the wrong one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_is_told_the_resolved_client_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = trusted_loopback(&dir);
+    let t = setup_edited(
+        |_| answer(200, &[], b""),
+        "copy_request = [\"X-Forwarded-For\", \"X-Real-IP\"]",
+        |c| {
+            let c = c.replace(
+                GATE_RULE,
+                &format!(
+                    "[[listeners.rules]]\nthen = [{{ set_real_ip = \"proxies\" }}]\n\n{GATE_RULE}"
+                ),
+            );
+            format!("{trusted}\n{c}")
+        },
+    )
+    .await;
+
+    let r = t
+        .anvil
+        .roundtrip(&request("GET", "/", &[("X-Real", "198.51.100.7")]))
+        .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let asked = only(&t.auth);
+    assert_eq!(values(&asked, "x-forwarded-for"), ["198.51.100.7"]);
+    assert_eq!(values(&asked, "x-real-ip"), ["198.51.100.7"]);
+    // The proxy's own header is not a listed name.
+    assert!(values(&asked, "x-real").is_empty(), "{asked:?}");
+}
+
+/// [S] (R1) Regression caught: a rule's `set_header` or `del_header` changes what the
+/// auth service judges. With a rule that sets a service credential for the app, every
+/// client would then be allowed on the rule's credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_set_header_does_not_change_what_auth_sees() {
+    let t = setup_edited(
+        |q| match q.header("authorization") {
+            Some(_) => answer(200, &[], b""),
+            None => answer(401, &[], b""),
+        },
+        "copy_request = [\"Authorization\", \"Cookie\"]",
+        |c| {
+            c.replace(
+                GATE_RULE,
+                &format!(
+                    "[[listeners.rules]]\nthen = [\n  \
+                     {{ set_header = {{ name = \"Authorization\", value = \"Bearer service-token\" }} }},\n  \
+                     {{ del_header = \"Cookie\" }},\n]\n\n{GATE_RULE}"
+                ),
+            )
+        },
+    )
+    .await;
+
+    // (a) The auth service sees what the client sent; the app sees what the rule made.
+    let sent = [("Authorization", "Bearer client"), ("Cookie", "c=1")];
+    let r = t.anvil.roundtrip(&request("GET", "/", &sent)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let asked = only(&t.auth);
+    assert_eq!(values(&asked, "authorization"), ["Bearer client"]);
+    assert_eq!(values(&asked, "cookie"), ["c=1"]);
+    let got = only(&t.app);
+    assert_eq!(values(&got, "authorization"), ["Bearer service-token"]);
+    assert!(values(&got, "cookie").is_empty(), "{got:?}");
+
+    // (b) A client with no credential is asked about with none, and refused.
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 401, "{r:?}");
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(values(&asked[1], "authorization").is_empty(), "{asked:?}");
+    assert!(values(&asked[1], "cookie").is_empty(), "{asked:?}");
+    t.app.settle().await;
+    assert_eq!(t.app.seen().len(), 1);
+}
+
+/// [S] (the spec's "never recurse") Regression caught: the subrequest passes through the
+/// listener's rules, so a rule denies or gates it, and a stick table counts each client
+/// request twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subrequest_skips_the_policy() {
+    let t = setup_edited(
+        |_| answer(200, &[], b""),
+        "",
+        |c| {
+            let c = c.replace(
+                GATE_RULE,
+                &format!(
+                    "[[listeners.rules]]\nthen = [{{ track = \"t\" }}]\n\n\
+                     [[listeners.rules]]\nmatch = {{ path = \"/verify\" }}\nthen = [{{ deny = 403 }}]\n\n\
+                     {GATE_RULE}"
+                ),
+            );
+            format!(
+                "{c}\n[stick_tables.t]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+                 size = 1000\nexpire = \"2m\"\n"
+            )
+        },
+    )
+    .await;
+
+    for i in 0..5 {
+        let r = t.anvil.roundtrip(&request("GET", "/page", &[])).await;
+        assert_eq!(r.status, 200, "request {i}: {r:?}");
+    }
+    let asked = t.auth.seen();
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    for q in &asked {
+        assert_eq!(q.request_line(), "GET /verify HTTP/1.1");
+    }
+    assert_eq!(t.app.seen().len(), 5);
+    let loopback = anvil_stick::Key::from(vec![127, 0, 0, 1]);
+    assert_eq!(
+        t.anvil
+            .reload
+            .stick_read_for_tests("t", &loopback, anvil_stick::Counter::ReqRate),
+        5,
+        "the subrequests were counted"
+    );
+    // The rule itself works: a client asking for the auth URI is denied, unasked.
+    let r = t.anvil.roundtrip(&request("GET", "/verify", &[])).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    assert_eq!(t.auth.seen().len(), 5);
+}
+
+/// Regression caught: a header the client's `Connection` names (hop-by-hop, by the
+/// client's own word) is copied to the auth service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_named_header_is_not_copied() {
+    let t = setup(|_| answer(200, &[], b""), "copy_request = [\"Cookie\"]", "").await;
+    let sent = [("Connection", "close, Cookie"), ("Cookie", "c=1")];
+    let r = t.anvil.roundtrip(&request("GET", "/", &sent)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let asked = only(&t.auth);
+    assert!(values(&asked, "cookie").is_empty(), "{asked:?}");
+}
+
+/// [S] (the spec's header-injection test) Regression caught: a header of the auth answer
+/// that is not listed reaches the app, replaces a value anvil states, or reaches the
+/// client (R18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_cannot_inject_headers() {
+    let t = setup(
+        |_| {
+            answer(
+                200,
+                &[
+                    ("X-User", "alice"),
+                    ("X-Admin", "1"),
+                    ("X-Forwarded-For", "10.0.0.1"),
+                    ("Set-Cookie", "a=b"),
+                ],
+                b"",
+            )
+        },
+        "copy_response = [\"X-User\"]",
+        "",
+    )
+    .await;
+
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.header("set-cookie"), None, "{r:?}");
+    let got = only(&t.app);
+    assert_eq!(values(&got, "x-user"), ["alice"]);
+    assert!(values(&got, "x-admin").is_empty(), "{got:?}");
+    assert!(values(&got, "set-cookie").is_empty(), "{got:?}");
+    assert_eq!(values(&got, "x-forwarded-for"), ["127.0.0.1"]);
+}
+
+/// [S] (the spec's test) Regression caught: the auth service's value is added beside the
+/// client's own copies, so an app that reads the first value reads the client's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_copy_is_overwritten_not_appended() {
+    let t = setup(|_| answer(200, &[("X-User", "alice")], b""), COPY_USER, "").await;
+    let sent = [("X-User", "mallory"), ("X-User", "mallory")];
+    let r = t.anvil.roundtrip(&request("GET", "/", &sent)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let got = only(&t.app);
+    assert_eq!(values(&got, "x-user"), ["alice"], "{got:?}");
+}
+
+/// [S] Regression caught: a listed header the auth service did not return reaches the app
+/// with the client's value: the client names its own identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_copy_removed_when_auth_returns_none() {
+    let t = setup(|_| answer(200, &[], b""), COPY_USER, "").await;
+    let sent = [("X-User", "mallory"), ("x-EMAIL", "m@example.test")];
+    let r = t.anvil.roundtrip(&request("GET", "/", &sent)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let got = only(&t.app);
+    assert!(values(&got, "x-user").is_empty(), "{got:?}");
+    assert!(values(&got, "x-email").is_empty(), "{got:?}");
+}
+
+/// The end result on the proxy path for the spellings a CGI-style app reads as one name.
+/// (The proxy drops `_` names from clients anyway; the proof of the fold is the unit test
+/// `apply_folds_underscores` and, end to end, the handler test in `handler_e2e.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn underscore_and_case_variants_never_reach_the_app() {
+    let t = setup(|_| answer(200, &[("X-User", "alice")], b""), COPY_USER, "").await;
+    let sent = [
+        ("X_User", "mallory"),
+        ("x-USER", "mallory"),
+        ("X_USER", "mallory"),
+    ];
+    let r = t.anvil.roundtrip(&request("GET", "/", &sent)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let got = only(&t.app);
+    assert_eq!(values(&got, "x-user"), ["alice"], "{got:?}");
+    assert!(values(&got, "x_user").is_empty(), "{got:?}");
+    assert!(!got.head.contains("mallory"), "{got:?}");
+}
+
+/// (R2) Regression caught: a rule's `set_header` of a listed name stands in for a value
+/// the auth service did not state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_set_header_of_a_copied_name_loses_to_auth() {
+    let t = setup_edited(
+        |_| answer(200, &[], b""),
+        COPY_USER,
+        |c| {
+            c.replace(
+                GATE_RULE,
+                &format!(
+                    "[[listeners.rules]]\n\
+                     then = [{{ set_header = {{ name = \"X-User\", value = \"rule\" }} }}]\n\n{GATE_RULE}"
+                ),
+            )
+        },
+    )
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let got = only(&t.app);
+    assert!(values(&got, "x-user").is_empty(), "{got:?}");
+}
+
+/// (R3) Regression caught: an auth answer that states a listed header twice is taken as
+/// one of the two identities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_from_auth_is_503() {
+    let t = setup(
+        |_| answer(200, &[("X-User", "alice"), ("X-User", "root")], b""),
+        COPY_USER,
+        "",
+    )
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 503, "{r:?}");
+    assert!(r.body.is_empty(), "{r:?}");
+    t.app.settle().await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    let lines = t.anvil.log.lines(1).await;
+    assert_gate_line(&lines[0], "error", "auth_answer", Some("auth"));
+}
+
+/// [S] Regression caught: a refusal is not relayed (its status, body, challenge or
+/// cookie is lost), or more of the auth answer than that reaches the client, or the app
+/// is asked anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_401_and_403_are_relayed() {
+    for status in [401u16, 403] {
+        let t = setup(
+            move |_| {
+                answer(
+                    status,
+                    &[
+                        ("WWW-Authenticate", "Basic realm=\"r\""),
+                        ("Set-Cookie", "flow=1; Path=/"),
+                        ("Content-Type", "text/html"),
+                        ("Location", "https://evil.example.test/"),
+                        ("X-User", "alice"),
+                    ],
+                    b"<p>sign in</p>",
+                )
+            },
+            COPY_USER,
+            "",
+        )
+        .await;
+
+        let r = t.anvil.roundtrip(&request("GET", "/account", &[])).await;
+        assert_eq!(r.status, status, "{r:?}");
+        assert_eq!(r.body, b"<p>sign in</p>");
+        assert_eq!(
+            r.header("www-authenticate").as_deref(),
+            Some("Basic realm=\"r\"")
+        );
+        assert_eq!(r.header("set-cookie").as_deref(), Some("flow=1; Path=/"));
+        assert_eq!(r.header("content-type").as_deref(), Some("text/html"));
+        assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
+        assert_eq!(r.header("location"), None, "{r:?}");
+        assert_eq!(r.header("x-user"), None, "{r:?}");
+
+        t.app.settle().await;
+        assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+        let lines = t.anvil.log.lines(1).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["status"], status, "{line}");
+        assert_eq!(line["auth"], "denied", "{line}");
+        assert_eq!(line["outcome"], "deny", "{line}");
+        assert!(line["upstream"].is_null(), "{line}");
+        assert_eq!(line["term"], "ok", "{line}");
+        assert_eq!(line["auth_upstream"], "auth", "{line}");
+    }
+}
+
+/// Regression caught: a site's `replace_header` (or `del_header`) rewrites the cookie of
+/// a relayed refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_header_rules_do_not_touch_a_relayed_set_cookie() {
+    let t = setup_edited(
+        |_| answer(401, &[("Set-Cookie", "flow=1; Path=/")], b""),
+        "",
+        |c| {
+            c.replace(
+                "[sites.app]\nupstream = \"app\"\n",
+                "[sites.app]\nupstream = \"app\"\nresponse = [\n  \
+                 { replace_header = { name = \"Set-Cookie\", regex = \"flow=1\", replace = \"flow=2\" } },\n  \
+                 { del_header = \"Set-Cookie\" },\n]\n",
+            )
+        },
+    )
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 401, "{r:?}");
+    assert_eq!(r.header("set-cookie").as_deref(), Some("flow=1; Path=/"));
+}
+
+/// A body of `len` bytes that is not all one byte.
+fn page(len: usize) -> Vec<u8> {
+    (0..len).map(|i| b'a' + (i % 23) as u8).collect()
+}
+
+/// [S] Regression caught: a refusal's body over 65536 bytes is relayed, cut short, or
+/// read without bound; or one of exactly 65536 bytes is refused. With a declared length,
+/// with chunked framing, and with a chunked body that passes the limit and never ends
+/// (the read must stop at the limit, not at the deadline).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_body_at_the_limit_and_one_over() {
+    const LIMIT: usize = 65536;
+    type Reply = fn(u16, &[(&str, &str)], &[u8]) -> Vec<Step>;
+    let framings: [(&str, Reply); 2] = [("content-length", answer), ("chunked", answer_chunked)];
+    for (framing, reply) in framings {
+        let t = setup(
+            move |q| {
+                let len = match q.header("x-forwarded-uri").as_deref() {
+                    Some("/at") => LIMIT,
+                    _ => LIMIT + 1,
+                };
+                reply(401, &[("Content-Type", "text/plain")], &page(len))
+            },
+            "",
+            "",
+        )
+        .await;
+
+        let r = t.anvil.roundtrip(&request("GET", "/at", &[])).await;
+        assert_eq!(r.status, 401, "{framing}");
+        assert_eq!(r.body.len(), LIMIT, "{framing}");
+        assert!(r.body == page(LIMIT), "{framing}: the body differs");
+
+        let r = t.anvil.roundtrip(&request("GET", "/over", &[])).await;
+        assert_eq!(r.status, 503, "{framing}");
+        assert!(r.body.is_empty(), "{framing}: {} bytes", r.body.len());
+        let lines = t.anvil.log.lines(2).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["auth"], "denied", "{framing}: {}", lines[0]);
+        assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+    }
+
+    // One byte over the limit and no end: refused when the limit is passed.
+    let (_hold, held) = tokio::sync::watch::channel(false);
+    let t = setup(
+        move |_| {
+            let mut out =
+                b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            out.extend_from_slice(format!("{:x}\r\n", LIMIT + 1).as_bytes());
+            out.extend_from_slice(&page(LIMIT + 1));
+            out.extend_from_slice(b"\r\n");
+            vec![Step::Write(out), Step::Until(held.clone())]
+        },
+        "timeout = \"30s\"",
+        "",
+    )
+    .await;
+    let r = t.anvil.roundtrip(&request("GET", "/", &[])).await;
+    assert_eq!(r.status, 503, "{r:?}");
+    assert!(r.body.is_empty(), "{} bytes", r.body.len());
+    let lines = t.anvil.log.lines(1).await;
+    assert_gate_line(&lines[0], "error", "auth_answer", Some("auth"));
+}
+
+/// (R4) Regression caught: an allow with a body over the limit is taken, or one at the
+/// limit is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_body_at_the_limit_and_one_over() {
+    const LIMIT: usize = 65536;
+    type Reply = fn(u16, &[(&str, &str)], &[u8]) -> Vec<Step>;
+    let framings: [(&str, Reply); 2] = [("content-length", answer), ("chunked", answer_chunked)];
+    for (framing, reply) in framings {
+        let t = setup(
+            move |q| {
+                let len = match q.header("x-forwarded-uri").as_deref() {
+                    Some("/at") => LIMIT,
+                    _ => LIMIT + 1,
+                };
+                reply(200, &[], &page(len))
+            },
+            "",
+            "",
+        )
+        .await;
+        let r = t.anvil.roundtrip(&request("GET", "/at", &[])).await;
+        assert_eq!(r.status, 200, "{framing}");
+        assert_eq!(r.body, APP_BODY.as_bytes(), "{framing}");
+        let r = t.anvil.roundtrip(&request("GET", "/over", &[])).await;
+        assert_eq!(r.status, 503, "{framing}");
+        assert!(r.body.is_empty(), "{framing}");
+        t.app.settle().await;
+        assert_eq!(t.app.seen().len(), 1, "{framing}");
+        let lines = t.anvil.log.lines(2).await;
+        assert_gate_line(&lines[1], "error", "auth_answer", Some("auth"));
+    }
+}
+
+/// [S] Regression caught: the redirect of a refusal is built from the request or from
+/// the auth answer, so a client or the auth service chooses where the browser goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_on_deny_is_the_fixed_target() {
+    const TARGET: &str = "https://login.example.test/start";
+    for status in [401u16, 403] {
+        let t = setup(
+            move |_| {
+                answer(
+                    status,
+                    &[
+                        ("Location", "https://evil.example.test/"),
+                        ("Set-Cookie", "flow=1"),
+                        ("WWW-Authenticate", "Basic"),
+                    ],
+                    b"go away",
+                )
+            },
+            &format!("on_deny = {{ redirect = \"{TARGET}\" }}"),
+            "",
+        )
+        .await;
+
+        let req = "GET /evil.example.test?next=https://evil.example.test/ HTTP/1.1\r\n\
+                   Host: evil.example.test\r\nReferer: https://evil.example.test/\r\n\
+                   X-Forwarded-Host: evil.example.test\r\n\r\n";
+        let r = t.anvil.roundtrip(req).await;
+        assert_eq!(r.status, 302, "{r:?}");
+        assert_eq!(r.header("location").as_deref(), Some(TARGET), "{r:?}");
+        assert!(r.body.is_empty(), "{r:?}");
+        assert!(!r.head.contains("evil"), "{r:?}");
+        assert_eq!(r.header("set-cookie"), None, "{r:?}");
+        assert_eq!(r.header("www-authenticate"), None, "{r:?}");
+        assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
+
+        t.app.settle().await;
+        assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+        let lines = t.anvil.log.lines(1).await;
+        let line = &lines[0];
+        assert_eq!(line["status"], 302, "{line}");
+        assert_eq!(line["auth"], "redirected", "{line}");
+        assert_eq!(line["outcome"], "redirect", "{line}");
+        assert!(line["upstream"].is_null(), "{line}");
+    }
+}
+
+/// Regression caught: a listener's `always` response header is missing from the gate's
+/// answers, or one that is not `always` is on them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_response_ops_apply_to_gate_answers() {
+    let t = setup(
+        |q| match q.header("x-forwarded-uri").as_deref() {
+            Some("/denied") => answer(401, &[], b"no"),
+            _ => answer(500, &[], b""),
+        },
+        "",
+        "[[listeners.response]]\nset_header = { name = \"X-Always\", value = \"yes\", always = true }\n\n\
+         [[listeners.response]]\nset_header = { name = \"X-Sometimes\", value = \"no\" }\n",
+    )
+    .await;
+    for (path, status) in [("/denied", 401), ("/broken", 503)] {
+        let r = t.anvil.roundtrip(&request("GET", path, &[])).await;
+        assert_eq!(r.status, status, "{r:?}");
+        assert_eq!(r.header("x-always").as_deref(), Some("yes"), "{r:?}");
+        assert_eq!(r.header("x-sometimes"), None, "{r:?}");
+    }
+}
+
+/// Regression caught: a client that leaves while the auth service is asked keeps the
+/// question, and its connection to the auth service, alive until the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_leaving_cancels_the_subrequest() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = setup(
+        move |_| {
+            let mut steps = vec![Step::Until(held.clone())];
+            steps.extend(answer(200, &[], b""));
+            steps
+        },
+        "timeout = \"30s\"",
+        "",
+    )
+    .await;
+
+    let mut c = t.anvil.connect().await;
+    c.stream
+        .write_all(request("GET", "/account", &[]).as_bytes())
+        .await
+        .unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    assert_eq!(t.auth.live(), 1);
+    drop(c);
+
+    // Logged while the auth service still holds its answer: the gate did not wait.
+    let lines = t.anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["term"], "client_abort", "{line}");
+    assert!(line["status"].is_null(), "{line}");
+    assert!(line["upstream"].is_null(), "{line}");
+    // The question's connection is closed, not kept: once the auth service looks at it
+    // again, it is gone.
+    release.send(true).unwrap();
+    until("the auth connection closes", || t.auth.live() == 0).await;
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+}
+
+/// [S] Regression caught: an auth answer whose `Transfer-Encoding` is not exactly
+/// `chunked` is taken as a verdict. Its body is framed in a way anvil does not read, so
+/// where the answer ends is the auth connection's word, not the message's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_encoding_other_than_chunked_is_503() {
+    let t = setup(
+        |q| {
+            let coding = match q.header("x-forwarded-uri").as_deref() {
+                Some("/gzip") => "gzip",
+                Some("/both") => "gzip, chunked",
+                Some("/twice") => "chunked\r\nTransfer-Encoding: chunked",
+                _ => "chunked",
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: {coding}\r\nX-User: alice\r\n\r\n0\r\n\r\n"
+            );
+            vec![Step::Write(head.into_bytes()), Step::Close]
+        },
+        COPY_USER,
+        "",
+    )
+    .await;
+
+    let r = t.anvil.roundtrip(&request("GET", "/plain", &[])).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    for path in ["/gzip", "/both", "/twice"] {
+        let r = t.anvil.roundtrip(&request("GET", path, &[])).await;
+        assert_eq!(r.status, 503, "{path}: {r:?}");
+        assert!(r.body.is_empty(), "{path}: {r:?}");
+    }
+    t.app.settle().await;
+    assert_eq!(t.app.seen().len(), 1);
+    let lines = t.anvil.log.lines(4).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0]["auth"], "allowed", "{}", lines[0]);
+    for line in &lines[1..] {
+        assert_gate_line(line, "error", "auth_answer", Some("auth"));
+    }
+}
+
+/// The whole header block of an auth answer is bounded by the HTTP client's own limits
+/// (hyper's HTTP/1 defaults, which `anvil-proxy` does not change): at most 100 header
+/// fields, and a read buffer of 417792 bytes. The client gives up on a head once that
+/// many bytes are buffered without its end, and one read adds at most as many again, so a
+/// head under 417792 bytes is read and none of twice that is. An answer over either bound
+/// is no answer: 503. Regression caught: one of those bounds is lifted and the gate reads
+/// an unbounded head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_answer_head_over_the_client_bounds_is_503() {
+    const MAX_FIELDS: usize = 100;
+    const MAX_HEAD: usize = 8192 + 4096 * 100;
+    let t = setup(
+        |q| {
+            let filler = |fields: usize, each: usize| -> Vec<(String, String)> {
+                (0..fields)
+                    .map(|i| (format!("X-Pad-{i}"), "p".repeat(each)))
+                    .collect()
+            };
+            // `Content-Length` is one of the fields.
+            let pad = match q.header("x-forwarded-uri").as_deref() {
+                Some("/fields-at") => filler(MAX_FIELDS - 2, 1),
+                Some("/fields-over") => filler(MAX_FIELDS - 1, 1),
+                Some("/bytes-under") => filler(50, MAX_HEAD / 50 - 200),
+                _ => filler(50, 2 * MAX_HEAD / 50 + 200),
+            };
+            let mut headers: Vec<(&str, &str)> = vec![("X-User", "alice")];
+            headers.extend(pad.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+            answer(200, &headers, b"")
+        },
+        COPY_USER,
+        "",
+    )
+    .await;
+
+    for (path, status) in [
+        ("/fields-at", 200),
+        ("/fields-over", 503),
+        ("/bytes-under", 200),
+        ("/bytes-over", 503),
+    ] {
+        let r = t.anvil.roundtrip(&request("GET", path, &[])).await;
+        assert_eq!(r.status, status, "{path}: {r:?}");
+    }
+    t.app.settle().await;
+    assert_eq!(t.app.seen().len(), 2);
+    let lines = t.anvil.log.lines(4).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for line in [&lines[1], &lines[3]] {
+        assert_gate_line(line, "error", "upstream_abort", Some("auth"));
+    }
+}
+
+/// Regression caught: body bytes the client sends while the auth service is asked are
+/// lost or reordered (the watch for a departed client reads the connection meanwhile).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_sent_while_auth_is_asked_reaches_the_app() {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let t = setup(
+        move |_| {
+            let mut steps = vec![Step::Until(held.clone())];
+            steps.extend(answer(200, &[], b""));
+            steps
+        },
+        "timeout = \"30s\"",
+        "",
+    )
+    .await;
+
+    let mut c = t.anvil.connect().await;
+    c.stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nfirst")
+        .await
+        .unwrap();
+    until("the auth service is asked", || t.auth.seen().len() == 1).await;
+    c.stream.write_all(b"-rest").await.unwrap();
+    release.send(true).unwrap();
+    let r = read_response(&mut c, false).await.expect("a response");
+    assert_eq!(r.status, 200, "{r:?}");
+    let got = only(&t.app);
+    assert_eq!(got.request_line(), "POST /upload HTTP/1.1");
+    assert_eq!(got.body, b"first-rest");
+    assert!(only(&t.auth).body.is_empty());
 }

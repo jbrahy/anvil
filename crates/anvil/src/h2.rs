@@ -10,13 +10,13 @@ use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
     send_upstream, tarpit_delay,
 };
-use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate};
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
-use anvil_policy::{AuthPlan, Decision, Outcome, RequestFacts};
+use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::ProxyBody;
 use bytes::{Buf, Bytes};
 use http::header::{CONTENT_LENGTH, COOKIE};
@@ -467,30 +467,28 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     }
     // Nothing below may answer a gated request before this returns: no handler, no upstream,
     // no interim response, and (phase 5) no cache lookup.
-    let asked = std::time::Instant::now();
-    let auth = forward_auth::gate(&rt, &decision, &facts, &valid, "https").await;
-    if let Some(plan) = &decision.auth {
-        if let AuthPlan::Gate(fa) = plan {
-            log.auth_upstream = Some(fa.upstream.clone());
-        }
-        log.auth_ms = Some(millis(asked.elapsed()));
+    // A reset stream or a closed connection makes hyper drop this future, which abandons
+    // the question and closes its connection to the auth service.
+    let Gated { gate, note } = forward_auth::gate(&rt, &decision, &facts, &valid, "https").await;
+    if let Some(note) = note {
+        log.auth = Some(note.log);
+        log.auth_upstream = note.upstream.map(str::to_owned);
+        log.auth_ms = Some(note.ms);
     }
-    match auth {
-        AuthGate::Open => {}
+    let allowed = match gate {
+        AuthGate::Open => None,
+        AuthGate::Allowed(allowed) => Some(allowed),
         AuthGate::Answer(answer) => {
-            let AuthAnswer {
-                parts,
-                log: auth,
-                term,
-            } = *answer;
-            log.auth = Some(auth);
+            let AuthAnswer { parts, term } = *answer;
             log.term = term;
             log.outcome = parts.outcome;
-            // The app was never contacted.
+            // Neither the app nor a handler was reached.
             log.upstream = None;
+            log.handler = None;
+            // Task 9 reserves this body
             return Ok(local(parts, &method, log, limit));
         }
-    }
+    };
     // Room for a handler's answer, which is whole in memory until it is taken. Before the
     // payment gate: no verified payment waits for it.
     let mut held = None;
@@ -545,14 +543,15 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 decision: &decision,
                 upstream,
                 paid: paid.as_ref(),
-                auth: None,
+                auth: allowed.as_ref(),
             };
             proxy(&ctx.shared, &rt, req, body, log).await
         }
         // A reset stream or a closed connection makes hyper drop this future, which
         // cancels the handler.
         Outcome::Handler { name } => {
-            match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts, None).await {
+            let handlers = &ctx.shared.handlers;
+            match handler_parts(handlers, &rt, name, &decision, &facts, allowed.as_ref()).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
                         let (settled, x402, payer) =

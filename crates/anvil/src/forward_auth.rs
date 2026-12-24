@@ -4,76 +4,236 @@
 //! handler, any upstream call and any interim response. A request the `forward_auth` action
 //! marked is answered here or not at all: nothing after the gate may answer it first.
 //!
-//! The gate is closed: it asks no auth service yet, so every marked request is answered
-//! 503 and the app is never contacted.
+//! The gate asks the action's auth upstream one question per request and lets the request
+//! on only for a clean 2xx. A 401 or a 403 is relayed (or redirected); everything else,
+//! a failure to ask included, is anvil's own 503. The question goes straight to
+//! `Upstreams::send`: it is never given to the policy, a listener or a stick table.
 //!
-//! The parts of the open gate that do no I/O are here and tested: `subrequest` builds the
-//! question, `judge` reads the answer, `Allowed::apply` and `deny_parts` build what follows.
+//! The parts that do no I/O are tested here: `subrequest` builds the question, `judge`
+//! reads the answer, `Allowed::apply` and `deny_parts` build what follows.
 
-use crate::access_log::{AuthLog, OutcomeKind, Term};
-use crate::core::{LocalParts, error_parts};
+use crate::access_log::{AuthLog, OutcomeKind, Term, millis};
+use crate::core::{
+    LocalParts, classify, client_slot, error_parts, log_overload_refusals, log_tier_change,
+    proxy_term,
+};
 use crate::runtime::Runtime;
 use anvil_message::{ValidRequest, strip_hop_by_hop};
 use anvil_policy::{AuthDeny, AuthPlan, Decision, ForwardAuth, RequestFacts};
-use anvil_proxy::ProxyBody;
+use anvil_proxy::{ProxyBody, ProxyError, forwarded_client_headers};
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE, WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, SET_COOKIE, TRANSFER_ENCODING,
+    WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body::Body;
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
+use tokio::time::timeout_at;
 
 /// What the gate decided for one request.
 pub(crate) enum AuthGate {
     /// No `forward_auth` rule marked the request.
     Open,
+    /// The auth service allowed the request: it goes on, carrying these headers.
+    Allowed(Allowed),
     /// An answer instead of the resource. Boxed: it is the rare case and the large one.
     Answer(Box<AuthAnswer>),
 }
 
-/// The gate's own answer, with what the access log records for it.
+/// The gate's own answer, with the `term` the access log records for it.
 pub(crate) struct AuthAnswer {
     pub parts: LocalParts,
-    pub log: AuthLog,
     pub term: Term,
 }
 
-/// Judges the request against its `forward_auth` mark. A request with no mark is `Open`.
-/// A marked one is never `Open`: no auth service is asked yet, so the answer is anvil's
-/// own 503 (empty body, only the decision's `always` response ops), for a single gate and
-/// for a conflict alike.
+/// What the access log says of a gated request: the three `auth` keys.
+pub(crate) struct AuthNote<'a> {
+    pub log: AuthLog,
+    /// The auth upstream's name; `None` for a conflict, which asks nobody.
+    pub upstream: Option<&'a str>,
+    /// How long the gate took.
+    pub ms: u64,
+}
+
+/// What `gate` returns: the verdict, and what to log when the request was gated at all.
+pub(crate) struct Gated<'a> {
+    pub gate: AuthGate,
+    pub note: Option<AuthNote<'a>>,
+}
+
+/// Judges the request against its `forward_auth` mark. A request with no mark is `Open`,
+/// with no note. A marked one is `Allowed` only when its auth service answered a clean
+/// 2xx; every other end is an `Answer`: the auth service's 401 or 403 (or the fixed
+/// redirect), or anvil's own 503 (empty body, only the decision's `always` response ops).
+/// A conflict asks nobody and is a 503.
 ///
-/// The snapshot, the validated request and the client-facing scheme are what the
-/// subrequest is built from; the closed gate reads none of them.
-pub(crate) async fn gate(
-    _rt: &Arc<Runtime>,
-    decision: &Decision,
+/// `valid` and `scheme` (the client-facing `http` or `https`) are what the question is
+/// built from. Dropping the future abandons the question and closes its connection.
+/// Nothing here logs a header name or value.
+pub(crate) async fn gate<'a>(
+    rt: &Arc<Runtime>,
+    decision: &'a Decision,
     facts: &RequestFacts<'_>,
-    _valid: &ValidRequest,
-    _scheme: &'static str,
-) -> AuthGate {
+    valid: &ValidRequest,
+    scheme: &'static str,
+) -> Gated<'a> {
     let Some(plan) = &decision.auth else {
-        return AuthGate::Open;
+        return Gated {
+            gate: AuthGate::Open,
+            note: None,
+        };
     };
-    let log = match plan {
-        AuthPlan::Gate(_) => AuthLog::Error,
-        AuthPlan::Conflict => AuthLog::Conflict,
+    let asked = Instant::now();
+    let (gate, log, upstream) = match plan {
+        AuthPlan::Conflict => (
+            unavailable(Term::Internal, decision, facts),
+            AuthLog::Conflict,
+            None,
+        ),
+        AuthPlan::Gate(fa) => {
+            let (gate, log) = match ask(rt, fa, decision, facts, valid, scheme).await {
+                Ok(Verdict::Allow(allowed)) => (AuthGate::Allowed(allowed), AuthLog::Allowed),
+                Ok(Verdict::Deny {
+                    status,
+                    relay,
+                    body,
+                }) => {
+                    let (parts, log) = deny_parts(fa, status, relay, body, decision, facts);
+                    // `deny_parts` answers its own 503 for a status that is no refusal.
+                    let term = match log {
+                        AuthLog::Denied | AuthLog::Redirected => Term::Ok,
+                        AuthLog::Allowed | AuthLog::Error | AuthLog::Conflict => Term::Internal,
+                    };
+                    let answer = AuthAnswer { parts, term };
+                    (AuthGate::Answer(Box::new(answer)), log)
+                }
+                Ok(Verdict::Bad) => (
+                    unavailable(Term::AuthAnswer, decision, facts),
+                    AuthLog::Error,
+                ),
+                Err(term) => (unavailable(term, decision, facts), AuthLog::Error),
+            };
+            (gate, log, Some(fa.upstream.as_str()))
+        }
     };
+    Gated {
+        gate,
+        note: Some(AuthNote {
+            log,
+            upstream,
+            ms: millis(asked.elapsed()),
+        }),
+    }
+}
+
+/// anvil's own refusal: 503, an empty body, `Date` and the decision's `always` ops.
+fn unavailable(term: Term, decision: &Decision, facts: &RequestFacts<'_>) -> AuthGate {
     let status = StatusCode::SERVICE_UNAVAILABLE;
     AuthGate::Answer(Box::new(AuthAnswer {
         parts: error_parts(status, Some(decision), Some(facts)),
-        log,
-        term: Term::Internal,
+        term,
     }))
 }
 
+/// The log term of a question the auth upstream did not take or did not answer. Every
+/// such failure is a 503 here, whatever status a proxied request would get for it.
+fn refused(e: ProxyError) -> Term {
+    proxy_term(e)
+}
+
+/// Asks the auth service and reads its whole answer. `Err` is the log term of a 503: the
+/// question could not be built or sent, the answer did not come inside `fa.timeout`, or it
+/// is not one anvil reads. One deadline covers the client's slot, the connection, the
+/// request, the response head and the body.
+///
+/// The question is built from the client's headers as anvil forwards them, with no rule
+/// operation applied (a rule's `set_header` must not become every client's credential),
+/// and from the client address the policy resolved, never the peer's.
+async fn ask(
+    rt: &Arc<Runtime>,
+    fa: &ForwardAuth,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+    valid: &ValidRequest,
+    scheme: &'static str,
+) -> Result<Verdict, Term> {
+    let deadline = tokio::time::Instant::now() + fa.timeout;
+    let forwarded = forwarded_client_headers(facts.headers, valid, decision.client_ip, scheme);
+    let request = subrequest(fa, &forwarded, facts, valid).ok_or(Term::Internal)?;
+    // The client's slot of the auth upstream's share, held until the answer is read.
+    let _slot = client_slot(rt, &fa.upstream, decision, facts).map_err(refused)?;
+    // Then the auth upstream's live limit. The ticket is finished at the response head;
+    // dropped (a cancelled question), it gives no sample and no signal.
+    let ticket = match rt.upstreams.admit(&fa.upstream) {
+        Ok(ticket) => ticket,
+        Err(e) => {
+            if e == ProxyError::Overload {
+                log_overload_refusals(&rt.upstreams);
+            }
+            return Err(refused(e));
+        }
+    };
+    let admitted = Instant::now();
+    let sent = timeout_at(
+        deadline,
+        rt.upstreams.send(&fa.upstream, &valid.host, request),
+    )
+    .await;
+    log_tier_change(&rt.upstreams, &fa.upstream);
+    // The question has no body, so all of it went out: `body_done` is true.
+    let response = match sent {
+        Err(_) => {
+            classify(Err(ProxyError::Timeout), true).finish(ticket, admitted);
+            return Err(Term::UpstreamTimeout);
+        }
+        Ok(Err(e)) => {
+            classify(Err(e), true).finish(ticket, admitted);
+            return Err(refused(e));
+        }
+        Ok(Ok(response)) => response,
+    };
+    let status = response.status();
+    classify(Ok(status), true).finish(ticket, admitted);
+    // Every return below drops the response, and with it an unread body's connection.
+    if !accepted(status) {
+        return Err(Term::AuthAnswer);
+    }
+    let (parts, body) = response.into_parts();
+    if !framed_plainly(&parts.headers) {
+        return Err(Term::AuthAnswer);
+    }
+    // A declared length over the limit is refused unread.
+    if body.size_hint().lower() > MAX_AUTH_BODY as u64 {
+        return Err(Term::AuthAnswer);
+    }
+    let body = match timeout_at(deadline, Limited::new(body, MAX_AUTH_BODY).collect()).await {
+        Err(_) => return Err(Term::UpstreamTimeout),
+        Ok(Err(e)) if e.is::<LengthLimitError>() => return Err(Term::AuthAnswer),
+        Ok(Err(_)) => return Err(Term::UpstreamAbort),
+        Ok(Ok(body)) => body.to_bytes(),
+    };
+    Ok(judge(fa, status, parts.headers, body))
+}
+
+/// True when the answer has no `Transfer-Encoding`, or exactly one: `chunked`. The HTTP
+/// client reads any other coding as a body that runs until the connection closes, so
+/// where such an answer ends is the connection's word; anvil takes no verdict from it.
+fn framed_plainly(headers: &HeaderMap) -> bool {
+    let mut codings = headers.get_all(TRANSFER_ENCODING).iter();
+    match (codings.next(), codings.next()) {
+        (None, _) => true,
+        (Some(only), None) => only.as_bytes().eq_ignore_ascii_case(b"chunked"),
+        (Some(_), Some(_)) => false,
+    }
+}
+
 /// The most bytes of an auth response body anvil reads. A longer one is a bad answer.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 pub(crate) const MAX_AUTH_BODY: usize = 65536;
 /// The most bytes, names plus values, anvil takes from the headers of one auth answer.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 pub(crate) const MAX_AUTH_HEADER_BYTES: usize = 8192;
 
 const X_FORWARDED_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
@@ -88,7 +248,6 @@ const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host")
 /// the host of the typed request. Those four are inserted, never appended, so no copied
 /// value of the same name survives beside them. Nothing else is sent. Copied values and
 /// the client's URI (its query can hold a token) are marked sensitive.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn subrequest(
     fa: &ForwardAuth,
     forwarded: &HeaderMap,
@@ -189,7 +348,6 @@ impl fmt::Debug for Allowed {
 }
 
 /// What an auth answer means. `Debug` prints no header value and no body.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 enum Verdict {
     Allow(Allowed),
     /// The auth service's refusal: its status, the three kinds of header a client may be
@@ -223,7 +381,6 @@ impl fmt::Debug for Verdict {
 }
 
 /// The statuses the gate takes as a verdict: 2xx, 401 and 403. Every other is a 503.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn accepted(status: StatusCode) -> bool {
     status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
 }
@@ -236,7 +393,6 @@ fn accepted(status: StatusCode) -> bool {
 /// field is not part of the answer. One thing is read before they go: a refusal's
 /// `Content-Encoding`. Its body is coded whether or not `Connection` names the header, and
 /// anvil relays no coding header, so such a refusal is bad.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn judge(fa: &ForwardAuth, status: StatusCode, mut headers: HeaderMap, body: Bytes) -> Verdict {
     let coded = headers.contains_key(CONTENT_ENCODING);
     strip_hop_by_hop(&mut headers);
@@ -320,7 +476,6 @@ fn deny(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Verdict {
 ///
 /// Only a 401 or a 403 is a refusal. Any other status is a caller's mistake and is
 /// answered 503 with nothing of the auth answer, never relayed and never redirected.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the gate: Task 8"))]
 fn deny_parts(
     fa: &ForwardAuth,
     status: StatusCode,
@@ -373,10 +528,9 @@ mod tests {
         DEFAULT_FORWARD_AUTH_TIMEOUT, Host, NoCounters, NormalizedPath, Outcome, Policy,
         ResponseOp, Template,
     };
-    use http_body::Body;
 
-    /// A runtime with the upstreams `app` and `auth`. Nothing listens on either port and
-    /// the closed gate dials neither. The handle is kept so the runtime stays whole.
+    /// A runtime with the upstreams `app` and `auth`. Nothing listens on either port. The
+    /// handle is kept so the runtime stays whole.
     fn rig() -> (ReloadHandle, Arc<Runtime>) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("anvil.toml");
@@ -434,8 +588,9 @@ mod tests {
         }))
     }
 
-    /// Runs the gate for a GET of `/` on `a.test`.
-    async fn run(decision: &Decision) -> AuthGate {
+    /// Runs the gate for a GET of `/` on `a.test`: the answer if there was one, and the
+    /// note's `log` and upstream.
+    async fn run(decision: &Decision) -> (AuthGate, Option<(AuthLog, Option<String>)>) {
         let (_handle, rt) = rig();
         let host = Host::parse("a.test").unwrap();
         let path = NormalizedPath::parse("/").unwrap();
@@ -454,11 +609,13 @@ mod tests {
             path: path.clone(),
             query: None,
         };
-        gate(&rt, decision, &facts, &valid, "http").await
+        let Gated { gate, note } = gate(&rt, decision, &facts, &valid, "http").await;
+        let note = note.map(|n| (n.log, n.upstream.map(str::to_owned)));
+        (gate, note)
     }
 
-    /// The whole of a closed answer: 503, an error outcome, no body, `Date`, and of the
-    /// decision's response ops only the `always` one.
+    /// The whole of anvil's own refusal: 503, an error outcome, no body, `Date`, and of
+    /// the decision's response ops only the `always` one.
     fn assert_closed(answer: &AuthAnswer) {
         let parts = &answer.parts;
         assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -470,34 +627,67 @@ mod tests {
         assert_eq!(parts.headers.len(), 2, "{:?}", parts.headers);
     }
 
-    /// Regression caught: a request no `forward_auth` rule marked is answered by the gate.
+    /// Regression caught: a request no `forward_auth` rule marked is answered by the gate,
+    /// or is logged as gated.
     #[tokio::test]
     async fn no_mark_is_open() {
-        assert!(matches!(run(&decision(None)).await, AuthGate::Open));
+        let (gate, note) = run(&decision(None)).await;
+        assert!(matches!(gate, AuthGate::Open));
+        assert!(note.is_none());
     }
 
-    /// [S] Regression caught: a marked request passes a gate that asked no auth service,
-    /// and reaches the app unauthenticated.
+    /// [S] Regression caught: a marked request passes the gate when its auth service
+    /// cannot be reached, and reaches the app unauthenticated.
     #[tokio::test]
-    async fn closed_gate_answers_503_for_a_gate() {
-        let AuthGate::Answer(answer) = run(&decision(Some(plan()))).await else {
-            panic!("a marked request passed the closed gate");
+    async fn an_unreachable_auth_service_is_503() {
+        let (gate, note) = run(&decision(Some(plan()))).await;
+        let AuthGate::Answer(answer) = gate else {
+            panic!("a marked request passed a gate that got no answer");
         };
         assert_closed(&answer);
-        assert_eq!(answer.log, AuthLog::Error);
-        assert_eq!(answer.term, Term::Internal);
+        assert_eq!(answer.term, Term::UpstreamConnect);
+        assert_eq!(note, Some((AuthLog::Error, Some("auth".to_owned()))));
     }
 
     /// [S] Regression caught: a request two different `forward_auth` actions marked is
     /// let through, or is judged by one of them.
     #[tokio::test]
     async fn a_conflict_is_503() {
-        let AuthGate::Answer(answer) = run(&decision(Some(AuthPlan::Conflict))).await else {
+        let (gate, note) = run(&decision(Some(AuthPlan::Conflict))).await;
+        let AuthGate::Answer(answer) = gate else {
             panic!("a conflict passed the gate");
         };
         assert_closed(&answer);
-        assert_eq!(answer.log, AuthLog::Conflict);
         assert_eq!(answer.term, Term::Internal);
+        assert_eq!(note, Some((AuthLog::Conflict, None)));
+    }
+
+    /// Regression caught: an answer with a `Transfer-Encoding` other than one `chunked` is
+    /// read as a verdict.
+    #[test]
+    fn only_chunked_is_a_plain_framing() {
+        let with = |values: &[&str]| {
+            let mut map = HeaderMap::new();
+            for v in values {
+                map.append(TRANSFER_ENCODING, HeaderValue::from_str(v).unwrap());
+            }
+            framed_plainly(&map)
+        };
+        assert!(with(&[]));
+        assert!(with(&["chunked"]));
+        assert!(with(&["Chunked"]));
+        for bad in [
+            &["gzip"][..],
+            &["gzip, chunked"],
+            &["chunked, gzip"],
+            &["chunked, chunked"],
+            &["chunked", "chunked"],
+            &["identity"],
+            &[""],
+            &["chunked "],
+        ] {
+            assert!(!with(bad), "{bad:?}");
+        }
     }
 
     // The pure parts: the question, the judgment and the refusal.

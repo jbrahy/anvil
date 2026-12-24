@@ -7,7 +7,7 @@ use crate::core::{
     fail, handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream,
     tarpit_delay,
 };
-use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate};
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -15,7 +15,7 @@ use crate::tarpit::Held;
 use anvil_h1::{
     BodyFraming, ConnError, H1Conn, RequestHead, ResponseFraming, body_channel, response_framing,
 };
-use anvil_policy::{AuthPlan, Decision, Outcome, RequestFacts};
+use anvil_policy::{Decision, Outcome, RequestFacts};
 use anvil_proxy::tunnel::{self, Meter, TunnelEnd};
 use anvil_proxy::{ClientSlot, PendingUpgrade, ProxyBody};
 use bytes::Bytes;
@@ -210,22 +210,36 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     let scheme = transport.scheme();
     // Nothing below may answer a gated request before this returns: no handler, no upstream,
     // no interim response, and (phase 5) no cache lookup.
-    let asked = Instant::now();
-    let auth = forward_auth::gate(&rt, &decision, &facts, &head.valid, scheme).await;
-    if let Some(plan) = &decision.auth {
-        if let AuthPlan::Gate(fa) = plan {
-            entry.auth_upstream = Some(&fa.upstream);
-        }
-        entry.auth_ms = Some(millis(asked.elapsed()));
+    // The question races the client going away: dropping it closes its connection to the
+    // auth service. What a client still here sends meanwhile is kept for the request.
+    let gated = tokio::select! {
+        biased;
+        gated = forward_auth::gate(&rt, &decision, &facts, &head.valid, scheme) => Some(gated),
+        () = conn.peer_closed() => None,
+    };
+    let Some(Gated { gate, note }) = gated else {
+        // Nothing is written: no status, the client left. Neither the app nor a handler
+        // was reached.
+        entry.term = Term::ClientAbort;
+        entry.upstream = None;
+        entry.handler = None;
+        shared.log.record(entry, start);
+        return true;
+    };
+    if let Some(note) = note {
+        entry.auth = Some(note.log);
+        entry.auth_upstream = note.upstream;
+        entry.auth_ms = Some(note.ms);
     }
-    match auth {
-        AuthGate::Open => {}
+    let allowed = match gate {
+        AuthGate::Open => None,
+        AuthGate::Allowed(allowed) => Some(allowed),
         AuthGate::Answer(answer) => {
-            let AuthAnswer { parts, log, term } = *answer;
-            entry.auth = Some(log);
+            let AuthAnswer { parts, term } = *answer;
             entry.term = term;
-            // The app was never contacted.
+            // Neither the app nor a handler was reached.
             entry.upstream = None;
+            entry.handler = None;
             // A body the client may still send is never read: close after answering, so
             // its bytes are never taken for a new request.
             let close = !head.keep_alive || unread_body(head);
@@ -234,7 +248,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             shared.log.record(entry, start);
             return close;
         }
-    }
+    };
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
         Gate::Free => None,
@@ -280,7 +294,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts: &facts,
         decision: &decision,
         paid: paid.as_ref(),
-        auth: None,
+        auth: allowed.as_ref(),
         force_close: held,
     };
     let after = match &decision.outcome {
