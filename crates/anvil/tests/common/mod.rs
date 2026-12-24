@@ -648,10 +648,22 @@ pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
     Arc::new(cfg)
 }
 
-/// How many TCP sockets of this machine are in TIME_WAIT with loopback `port` at either
-/// end: closed, and keeping their port pair until the wait is over. Read from the system
-/// (`/proc/net/tcp` on Linux, `netstat` on macOS); `None` where neither is there.
-pub fn time_wait(port: u16) -> Option<usize> {
+/// The TCP sockets of this machine that are in TIME_WAIT with loopback `port` at either
+/// end (closed, and keeping their port pair until the wait is over), each as its local
+/// and remote port. Read from the system (`/proc/net/tcp` on Linux, `netstat` on macOS);
+/// `None` where neither is there.
+///
+/// A port number alone does not say whose socket it is: a listener bound to "any port"
+/// can be given a port that an earlier listener had, and that one's closed connections
+/// may still be waiting. A caller that asks about its own connections compares the other
+/// port of each pair with the ports its connections came from.
+pub fn time_wait(port: u16) -> Option<Vec<(u16, u16)>> {
+    let at_port = |pairs: Vec<(u16, u16)>| -> Vec<(u16, u16)> {
+        pairs
+            .into_iter()
+            .filter(|(local, remote)| *local == port || *remote == port)
+            .collect()
+    };
     if cfg!(target_os = "linux") {
         // "sl local_address rem_address st ...": addresses as HEXIP:HEXPORT, state 06.
         let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
@@ -660,18 +672,19 @@ pub fn time_wait(port: u16) -> Option<usize> {
         if table.lines().count() < 2 {
             return None;
         }
-        let hex = format!("{port:04X}");
-        let at_port = |addr: &str| addr.rsplit(':').next() == Some(hex.as_str());
-        Some(
+        let hex_port = |addr: &str| u16::from_str_radix(addr.rsplit(':').next()?, 16).ok();
+        Some(at_port(
             table
                 .lines()
                 .skip(1)
-                .filter(|line| {
+                .filter_map(|line| {
                     let f: Vec<&str> = line.split_whitespace().collect();
-                    f.len() > 3 && f[3] == "06" && (at_port(f[1]) || at_port(f[2]))
+                    (f.len() > 3 && f[3] == "06")
+                        .then(|| Some((hex_port(f[1])?, hex_port(f[2])?)))
+                        .flatten()
                 })
-                .count(),
-        )
+                .collect(),
+        ))
     } else if cfg!(target_os = "macos") {
         // "tcp4 0 0 127.0.0.1.50000 127.0.0.1.8080 TIME_WAIT". (Asked for every
         // protocol: with `-p tcp` it prints nothing when run from a test binary.)
@@ -690,12 +703,13 @@ pub fn time_wait(port: u16) -> Option<usize> {
         if !out.status.success() || tcp.is_empty() {
             return None;
         }
-        let end = format!(".{port}");
-        Some(
+        let dot_port = |addr: &str| addr.rsplit('.').next()?.parse::<u16>().ok();
+        Some(at_port(
             tcp.iter()
-                .filter(|f| f[5] == "TIME_WAIT" && (f[3].ends_with(&end) || f[4].ends_with(&end)))
-                .count(),
-        )
+                .filter(|f| f[5] == "TIME_WAIT")
+                .filter_map(|f| Some((dot_port(f[3])?, dot_port(f[4])?)))
+                .collect(),
+        ))
     } else {
         None
     }

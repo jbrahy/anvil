@@ -1169,6 +1169,8 @@ struct ConnUpstream {
     /// closed or reset, or the script closed).
     accepted: Arc<AtomicUsize>,
     ended: Arc<AtomicUsize>,
+    /// The port each accepted connection came from.
+    peers: Arc<std::sync::Mutex<Vec<u16>>>,
 }
 
 impl ConnUpstream {
@@ -1222,14 +1224,18 @@ where
     let accepted = Arc::new(AtomicUsize::new(0));
     let ended = Arc::new(AtomicUsize::new(0));
     let (all_accepted, all_ended) = (accepted.clone(), ended.clone());
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let all_peers = peers.clone();
     tokio::spawn(async move {
         let mut next = 0;
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 return;
             };
             let conn = next;
             next += 1;
+            // Before the count: whoever sees `accepted` reach a number has the ports too.
+            all_peers.lock().unwrap().push(peer.port());
             all_accepted.fetch_add(1, Ordering::SeqCst);
             let (reply, seen, done) = (reply.clone(), all.clone(), all_done.clone());
             let (tls, ended) = (tls.clone(), all_ended.clone());
@@ -1253,6 +1259,7 @@ where
         done,
         accepted,
         ended,
+        peers,
     }
 }
 
@@ -1958,7 +1965,26 @@ async fn a_question_leaves_no_socket_waiting() {
             assert_eq!(auth.accepted.load(Ordering::SeqCst), 4, "{what}");
             auth.assert_one_question_per_connection(4, &what);
             match time_wait(auth.addr.port()) {
-                Some(waiting) => assert_eq!(waiting, 0, "{what}: sockets in TIME_WAIT"),
+                Some(waiting) => {
+                    // The questions' own sockets: the pairs of the auth port and a port
+                    // one of the four accepted connections came from. Any other socket
+                    // waiting at this port number is a connection of a listener that had
+                    // the number before (the system hands a freed port out again).
+                    let peers = auth.peers.lock().unwrap().clone();
+                    assert_eq!(peers.len(), 4, "{what}: {peers:?}");
+                    let (ours, others): (Vec<_>, Vec<_>) =
+                        waiting.into_iter().partition(|(local, remote)| {
+                            peers.contains(local) || peers.contains(remote)
+                        });
+                    if !others.is_empty() {
+                        eprintln!(
+                            "{what}: not counted, sockets of an earlier listener on port {}: \
+                             {others:?} (this one's connections came from {peers:?})",
+                            auth.addr.port()
+                        );
+                    }
+                    assert!(ours.is_empty(), "{what}: sockets in TIME_WAIT: {ours:?}");
+                }
                 // On Linux the table is `/proc/net/tcp`: a run that cannot read it has
                 // checked nothing, and says so by failing.
                 None if cfg!(target_os = "linux") => {
