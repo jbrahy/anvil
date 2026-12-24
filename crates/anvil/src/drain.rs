@@ -2,6 +2,8 @@
 //! once their in-flight requests are answered, and what is left when the cap passes is
 //! cut. One-way: nothing accepts again. `ReloadHandle::graceful_drain` runs it.
 
+use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
@@ -16,40 +18,89 @@ pub(crate) fn note(line: String) {
     std::thread::spawn(move || eprintln!("{line}"));
 }
 
-/// The most `warn_aside` threads there may be at once: one that cannot write to stderr
-/// stays for as long as stderr stays full.
-const MAX_WARNING_THREADS: usize = 4;
-static WARNING_THREADS: AtomicUsize = AtomicUsize::new(0);
+/// The most warnings (each a batch of lines) that may wait for stderr, the one being
+/// written included.
+const MAX_WAITING_WARNINGS: usize = 4;
 
-/// Logs each line of `warnings` with `tracing::warn!` on one thread of its own, without
-/// waiting: for a warning from a place that may not block on a stderr nobody reads (under
-/// the reload lock, on an async worker). While [`MAX_WARNING_THREADS`] such threads have
-/// not finished, or when none can be started, the lines are not logged.
-pub(crate) fn warn_aside(warnings: Vec<String>) {
-    aside(&WARNING_THREADS, warnings, |w| tracing::warn!("{w}"));
+type Job = Box<dyn FnOnce() + Send>;
+
+/// What waits to be written to stderr, in the order it was posted.
+struct Aside(Mutex<Queue>);
+
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// The jobs not yet ended: those in `jobs` and the one being written.
+    held: usize,
+    /// A writer thread runs. It ends once `jobs` is empty.
+    writing: bool,
 }
 
-fn aside(running: &'static AtomicUsize, lines: Vec<String>, write: impl Fn(&str) + Send + 'static) {
-    if lines.is_empty() {
-        return;
+static ASIDE: Aside = Aside::new();
+
+impl Aside {
+    const fn new() -> Aside {
+        Aside(Mutex::new(Queue {
+            jobs: VecDeque::new(),
+            held: 0,
+            writing: false,
+        }))
     }
-    if running.fetch_add(1, Ordering::SeqCst) >= MAX_WARNING_THREADS {
-        running.fetch_sub(1, Ordering::SeqCst);
-        return;
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
-    // Given back when the thread ends, by a panic too (a closed stderr), and when the
-    // closure is dropped because no thread could be started.
-    struct Slot(&'static AtomicUsize);
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
+
+    /// Has `job` run after those already posted, on the one writer thread there is while
+    /// any wait, and never waits. While [`MAX_WAITING_WARNINGS`] jobs have not ended, or
+    /// when no thread can be started, `job` is dropped.
+    fn post(&'static self, job: impl FnOnce() + Send + 'static) {
+        let mut queue = self.queue();
+        if queue.held >= MAX_WAITING_WARNINGS {
+            return;
+        }
+        queue.held += 1;
+        queue.jobs.push_back(Box::new(job));
+        if !queue.writing {
+            queue.writing = std::thread::Builder::new()
+                .spawn(|| self.write_all())
+                .is_ok();
+            if !queue.writing {
+                queue.jobs.clear();
+                queue.held = 0;
+            }
         }
     }
-    let slot = Slot(running);
-    let _ = std::thread::Builder::new().spawn(move || {
-        let _slot = slot;
-        lines.iter().for_each(|line| write(line));
-    });
+
+    fn write_all(&self) {
+        loop {
+            let job = {
+                let mut queue = self.queue();
+                let Some(job) = queue.jobs.pop_front() else {
+                    queue.writing = false;
+                    return;
+                };
+                job
+            };
+            // A closed stderr panics inside `tracing`: the jobs behind it still run.
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(job));
+            self.queue().held -= 1;
+        }
+    }
+}
+
+/// Logs each line of `warnings` with `tracing::warn!`, without waiting (`aside`).
+pub(crate) fn warn_aside(warnings: Vec<String>) {
+    if !warnings.is_empty() {
+        aside(move || warnings.iter().for_each(|w| tracing::warn!("{w}")));
+    }
+}
+
+/// Runs `report`, which writes to stderr, without waiting: for a report from a place that
+/// may not block on a stderr nobody reads (under the reload lock, on an async worker).
+/// Reports are written one at a time, in the order asked for, and at most
+/// [`MAX_WAITING_WARNINGS`] of them wait; further ones are not written.
+pub(crate) fn aside(report: impl FnOnce() + Send + 'static) {
+    ASIDE.post(report);
 }
 
 pub(crate) struct Drain {
@@ -151,27 +202,56 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    /// Regression: a thread for every reload while stderr is full, without end.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Regression: a thread for every reload while stderr is full, without end; or what
+    /// waits growing with each reload.
     #[test]
     fn warnings_stuck_on_stderr_hold_a_bounded_number_of_threads() {
-        static RUNNING: AtomicUsize = AtomicUsize::new(0);
-        let (started, starts) = channel();
+        static QUEUE: Aside = Aside::new();
+        let (ran, runs) = channel();
         let gate = Arc::new(Mutex::new(()));
         let shut = gate.lock().unwrap();
-        for _ in 0..MAX_WARNING_THREADS + 3 {
-            let (started, gate) = (started.clone(), gate.clone());
-            aside(&RUNNING, vec!["w".to_string()], move |_| {
-                let _ = started.send(());
+        for n in 0..MAX_WAITING_WARNINGS + 3 {
+            let (ran, gate) = (ran.clone(), gate.clone());
+            QUEUE.post(move || {
+                let _ = ran.send((n, std::thread::current().id()));
                 drop(gate.lock());
             });
         }
-        for _ in 0..MAX_WARNING_THREADS {
-            starts.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (first, writer) = runs.recv_timeout(WAIT).unwrap();
+        assert_eq!(first, 0);
+        {
+            let queue = QUEUE.queue();
+            assert_eq!(queue.held, MAX_WAITING_WARNINGS);
+            assert_eq!(queue.jobs.len(), MAX_WAITING_WARNINGS - 1);
         }
-        assert_eq!(RUNNING.load(Ordering::SeqCst), MAX_WARNING_THREADS);
-        drop(started);
+        drop(ran);
         drop(shut);
-        // No further thread was started: the channel closes with nothing more on it.
-        assert!(starts.recv_timeout(Duration::from_secs(10)).is_err());
+        // The rest in order, all on the first one's thread, and no more than that: the
+        // channel closes with nothing more on it.
+        for n in 1..MAX_WAITING_WARNINGS {
+            assert_eq!(runs.recv_timeout(WAIT).unwrap(), (n, writer));
+        }
+        assert_eq!(
+            runs.recv_timeout(WAIT),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// Regression: a report that panics (a closed stderr) ending the writer, so that
+    /// nothing posted afterwards is ever written.
+    #[test]
+    fn a_report_that_panics_does_not_stop_the_ones_behind_it() {
+        static QUEUE: Aside = Aside::new();
+        let (ran, runs) = channel();
+        QUEUE.post(|| panic!("a report panics (a test of the writer)"));
+        for n in 0..2 * MAX_WAITING_WARNINGS {
+            let ran = ran.clone();
+            QUEUE.post(move || {
+                let _ = ran.send(n);
+            });
+            assert_eq!(runs.recv_timeout(WAIT), Ok(n));
+        }
     }
 }

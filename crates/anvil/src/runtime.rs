@@ -3,7 +3,7 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
-use crate::drain::{Drain, note, warn_aside};
+use crate::drain::{Drain, aside, note, warn_aside};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
 use crate::site_log::{LogPlan, OpenedLogs, REOPEN_WAIT, SiteLogs};
@@ -263,37 +263,47 @@ pub(crate) fn load_certs(
     CertStore::load_keeping(dir, default, previous).map_err(|e| e.to_string())
 }
 
-/// Logs each certificate directory a reload could not load, at error level, and returns
-/// the same as diagnostic lines (`error: ...`). A stray entry (a file such as a README, or
-/// a name starting with a dot) is not a broken certificate: it is logged at warn level and
-/// returned as `warning: ...`, as startup reports it. The reason is a file name and an I/O
-/// or parse error, never key material.
-pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) -> Vec<String> {
+/// Logs each certificate directory a reload could not load, at error level. A stray entry
+/// (a file such as a README, or a name starting with a dot) is not a broken certificate:
+/// it is logged at warn level, as startup reports it. The reason is a file name and an I/O
+/// or parse error, never key material. Writes to stderr, so it waits on one nobody reads:
+/// see [`report_aside`].
+pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) {
+    for e in errors {
+        if e.stray && !e.kept {
+            tracing::warn!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "not a certificate directory; skipped"
+            );
+        } else if e.kept {
+            tracing::error!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "certificate directory failed to load; keeping the certificate loaded from it before"
+            );
+        } else {
+            tracing::error!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "certificate directory failed to load; not served, its names get another certificate that covers them or the default certificate"
+            );
+        }
+    }
+}
+
+/// `errors` as a reload's diagnostic lines: `error: ...`, or `warning: ...` for a stray
+/// entry.
+fn cert_diagnostics(errors: &[anvil_tls::LoadError]) -> Vec<String> {
     errors
         .iter()
         .map(|e| {
-            if e.stray && !e.kept {
-                tracing::warn!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "not a certificate directory; skipped"
-                );
-                return format!("warning: {e}");
-            }
-            if e.kept {
-                tracing::error!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "certificate directory failed to load; keeping the certificate loaded from it before"
-                );
+            let level = if e.stray && !e.kept {
+                "warning"
             } else {
-                tracing::error!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "certificate directory failed to load; not served, its names get another certificate that covers them or the default certificate"
-                );
-            }
-            format!("error: {e}")
+                "error"
+            };
+            format!("{level}: {e}")
         })
         .collect()
 }
@@ -1675,7 +1685,11 @@ impl Inner {
                     &self.served_from(&dir, resolver),
                 ) {
                     Ok((store, skipped)) => {
-                        diagnostics.extend(report_cert_errors(&skipped));
+                        diagnostics.extend(cert_diagnostics(&skipped));
+                        // Aside, as every warning here: the reload lock is held.
+                        if !skipped.is_empty() {
+                            aside(move || report_cert_errors(&skipped));
+                        }
                         Some(store)
                     }
                     Err(e) => {

@@ -1620,12 +1620,20 @@ fn spawn_unread(rig: &Rig) -> Unread {
 
 /// As `spawn_unread`, with the child's stdout given.
 fn spawn_unread_with(rig: &Rig, stdout: Stdio) -> Unread {
+    let mut unread = spawn_unread_on(rig, stdout, "");
+    reload_and_read_its_warning(&mut unread, &rig.socket);
+    unread
+}
+
+/// As `spawn_unread_with`, with `more` appended to the config and no reload asked for.
+fn spawn_unread_on(rig: &Rig, stdout: Stdio, more: &str) -> Unread {
     rig.write(true, "");
     let mut text = text_of(&rig.config);
     text.push_str(
         "\n[lists.proxies]\nfile = \"proxies.txt\"\nkind = \"cidr\"\n\n\
          [trusted_proxies.edge]\nlist = \"proxies\"\nheader = \"X-Real\"\n",
     );
+    text.push_str(more);
     std::fs::write(&rig.config, text).unwrap();
     std::fs::write(rig.config.with_file_name("proxies.txt"), "0.0.0.0/0\n").unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
@@ -1669,7 +1677,6 @@ fn spawn_unread_with(rig: &Rig, stdout: Stdio) -> Unread {
     unread.stderr = started
         .recv_timeout(WAIT)
         .expect("anvil did not announce its listener and admin socket");
-    reload_and_read_its_warning(&mut unread, &rig.socket);
     unread
 }
 
@@ -2119,6 +2126,87 @@ fn a_full_stderr_does_not_hold_a_reload_that_warns() {
             assert_eq!(answer["ok"], true, "{request}: {answer}");
             assert!(answer.to_string().contains("warning: "), "{answer}");
         }
+    }
+    let answer = answered(&rig.socket, "{\"cmd\":\"reopen-logs\"}");
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// A TLS listener over a certificate store that holds one good certificate, a directory
+/// that is not one (an error at each reload) and a stray file (a warning).
+fn tls_with_a_bad_certificate_directory(rig: &Rig) -> String {
+    let store = rig.config.parent().unwrap().with_file_name("certs");
+    let good = store.join("good.test");
+    std::fs::create_dir_all(&good).unwrap();
+    let pair = rcgen::generate_simple_self_signed(vec!["good.test".to_string()]).unwrap();
+    std::fs::write(good.join("fullchain.pem"), pair.cert.pem()).unwrap();
+    std::fs::write(good.join("privkey.pem"), pair.signing_key.serialize_pem()).unwrap();
+    let key = good.join("privkey.pem");
+    std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::create_dir(store.join("broken.test")).unwrap();
+    std::fs::write(store.join("README"), "notes").unwrap();
+    format!(
+        "\n[tls]\ncert_dir = {:?}\n\n[[listeners]]\nname = \"https\"\n\
+         bind = [\"127.0.0.1:0\"]\ntls = \"auto\"\ndefault_site = \"a\"\n",
+        store.display().to_string()
+    )
+}
+
+/// Stderr lines of `p`, up to and with the one that holds `last`.
+fn lines_until(p: &mut Unread, last: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(p.stderr.read_line(&mut line).unwrap(), 0, "no {last:?}");
+        let done = line.contains(last);
+        lines.push(line);
+        if done {
+            return lines;
+        }
+    }
+}
+
+/// A certificate directory a reload cannot load is logged once, at its level and with its
+/// fields, before the warnings that follow it. With stderr full the reload answers all the
+/// same, the answer names the directory, and `reopen-logs` after it answers ok.
+/// Regression: those lines written while the reload lock is held.
+#[test]
+fn a_full_stderr_does_not_hold_a_reload_with_a_bad_certificate_directory() {
+    let rig = Rig::new();
+    let more = tls_with_a_bad_certificate_directory(&rig);
+    let mut p = spawn_unread_on(&rig, Stdio::null(), &more);
+    let (code, said) = reload(&rig.socket);
+    assert_eq!(code, 3, "{said}");
+    let mut lines = lines_until(&mut p, "every address in it may set its own client address");
+    // The second listener's line, when the start's two were not both read yet.
+    lines.retain(|l| !l.starts_with("anvil: listener"));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let has = |level: &str, text: &str, dir: &str| {
+        let found = lines[..2].iter().filter(|l| {
+            l.contains(level)
+                && l.contains(&format!("anvil::runtime: {text} dir="))
+                && l.contains(dir)
+                && l.contains("reason=")
+        });
+        assert_eq!(found.count(), 1, "{level} {text}: {lines:?}");
+    };
+    has(
+        " WARN ",
+        "not a certificate directory; skipped",
+        "certs/README",
+    );
+    has(
+        " ERROR ",
+        "certificate directory failed to load; not served, its names get another \
+         certificate that covers them or the default certificate",
+        "certs/broken.test",
+    );
+    fill(&p.writer);
+    // More than there may be warnings waiting for stderr.
+    for _ in 0..6 {
+        let answer = answered(&rig.socket, "{\"cmd\":\"reload\"}");
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert!(answer.to_string().contains("error: "), "{answer}");
+        assert!(answer.to_string().contains("broken.test"), "{answer}");
     }
     let answer = answered(&rig.socket, "{\"cmd\":\"reopen-logs\"}");
     assert_eq!(answer["ok"], true, "{answer}");
