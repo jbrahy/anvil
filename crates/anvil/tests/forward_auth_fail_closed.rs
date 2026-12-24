@@ -41,16 +41,20 @@ const WAYS: [(Proto, &str); 4] = [
 /// every bound it judges, so a late answer fails on its bound and names its time.
 const LONG: Duration = Duration::from_secs(15);
 
-/// Counts the requests that reach it.
-struct Probe(Arc<AtomicUsize>);
+/// Counts the requests that reach it and keeps their headers.
+struct Probe(
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<http::HeaderMap>>>,
+);
 
 impl Handler for Probe {
     fn largest_body(&self) -> usize {
         HANDLER_BODY.len()
     }
 
-    fn handle<'a>(&'a self, _: &'a HandlerRequest) -> HandlerFuture<'a> {
+    fn handle<'a>(&'a self, req: &'a HandlerRequest) -> HandlerFuture<'a> {
         Box::pin(async move {
+            self.1.lock().unwrap().push(req.headers().clone());
             self.0.fetch_add(1, Ordering::SeqCst);
             http::Response::new(Bytes::from_static(HANDLER_BODY.as_bytes()))
         })
@@ -93,6 +97,8 @@ struct Rig {
     app: Upstream,
     /// How many requests the handler was given.
     ran: Arc<AtomicUsize>,
+    /// The headers of each request the handler was given.
+    handled: Arc<std::sync::Mutex<Vec<http::HeaderMap>>>,
     ca: Ca,
     _reload: ReloadHandle,
     _dir: tempfile::TempDir,
@@ -290,6 +296,19 @@ fn assert_gate_line(line: &Value, proto: Proto, terms: &[&str]) -> String {
 
 /// A server for `proto` whose gate asks the auth service at `auth`.
 async fn rig(proto: Proto, auth: SocketAddr, opts: &Opts) -> Rig {
+    rig_at(proto, &format!("\"{auth}\""), opts, None).await
+}
+
+/// `rig`, with the auth upstream's one server written as `auth_server` (a TOML value).
+/// With `dns`, names that set `dns_ttl` are looked up through it and never through the
+/// system's resolver; that constructor takes no handlers, so the site then has none and
+/// only the proxied path can be asked for.
+async fn rig_at(
+    proto: Proto,
+    auth_server: &str,
+    opts: &Opts,
+    dns: Option<Arc<dyn anvil_proxy::Resolve>>,
+) -> Rig {
     let app = upstream(|_| ok(APP_BODY)).await;
     let ca = Ca::new();
     let dir = tempfile::tempdir().unwrap();
@@ -323,6 +342,12 @@ async fn rig(proto: Proto, auth: SocketAddr, opts: &Opts) -> Rig {
     } else {
         format!(", {fa}")
     };
+    let handler_rule = if dns.is_some() {
+        ""
+    } else {
+        "\n[[sites.app.rules]]\nmatch = { path = { prefix = \"/h\" } }\n\
+         then = [{ handler = \"probe\" }]\n"
+    };
     let text = format!(
         r#"{tls}
 {top}
@@ -330,16 +355,12 @@ async fn rig(proto: Proto, auth: SocketAddr, opts: &Opts) -> Rig {
 servers = ["{app}"]
 
 [upstreams.auth]
-servers = ["{auth}"]
+servers = [{auth_server}]
 {auth_keys}
 
 [sites.app]
 upstream = "{site_upstream}"
-
-[[sites.app.rules]]
-match = {{ path = {{ prefix = "/h" }} }}
-then = [{{ handler = "probe" }}]
-
+{handler_rule}
 [[listeners]]
 name = "web"
 bind = ["127.0.0.1:0"]
@@ -357,21 +378,33 @@ then = [{{ forward_auth = {{ upstream = "auth", uri = "/verify"{fa} }} }}]
     let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
     let ran = Arc::new(AtomicUsize::new(0));
     let counter = ran.clone();
+    let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let headers = handled.clone();
     let build: Builder = Arc::new(move |config| {
         let mut registry = anvil_handlers::builtin(config)?;
         registry
-            .register("probe", Arc::new(Probe(counter.clone())))
+            .register("probe", Arc::new(Probe(counter.clone(), headers.clone())))
             .map_err(|e| e.to_string())?;
         Ok(registry)
     });
-    let names = build(&loaded.config).unwrap().names();
-    let policy = Policy::compile_with_handlers(&loaded, &names).unwrap_or_else(|d| panic!("{d:?}"));
-    let setup = HandlerSetup {
-        build,
-        max_in_flight: 8,
-        time_limit: Duration::from_secs(5),
-    };
-    let reload = ReloadHandle::with_handlers(&loaded, policy, None, None, setup).unwrap();
+    let reload = match dns {
+        None => {
+            let names = build(&loaded.config).unwrap().names();
+            let policy =
+                Policy::compile_with_handlers(&loaded, &names).unwrap_or_else(|d| panic!("{d:?}"));
+            let setup = HandlerSetup {
+                build,
+                max_in_flight: 8,
+                time_limit: Duration::from_secs(5),
+            };
+            ReloadHandle::with_handlers(&loaded, policy, None, None, setup)
+        }
+        Some(dns) => {
+            let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+            ReloadHandle::with_dns_resolver(&loaded, policy, None, dns)
+        }
+    }
+    .unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let log = LogBuf::default();
@@ -393,34 +426,76 @@ then = [{{ forward_auth = {{ upstream = "auth", uri = "/verify"{fa} }} }}]
         log,
         app,
         ran,
+        handled,
         ca,
         _reload: reload,
         _dir: dir,
     }
 }
 
+/// `reply`, except that a question about a URI that ends `?allow` is answered 200.
+fn or_allow<F>(reply: F) -> impl Fn(&Recorded) -> Vec<Step> + Clone + Send + Sync + 'static
+where
+    F: Fn(&Recorded) -> Vec<Step> + Clone + Send + Sync + 'static,
+{
+    move |q| {
+        let allow = q
+            .header("x-forwarded-uri")
+            .is_some_and(|u| u.ends_with("?allow"));
+        if allow {
+            answer(200, &[], b"")
+        } else {
+            reply(q)
+        }
+    }
+}
+
+/// Ends a way: after the refusals, one request the auth service allows (its script is
+/// wrapped in `or_allow`) is served, and it is the only request the app or the handler
+/// ever saw on this server. So the refusals above were refusals of this gate on this
+/// path, and a request that got through would have been seen.
+async fn one_allowed_round_trip(rig: &Rig, path: &str) {
+    let what = format!("{:?} {path}", rig.proto);
+    rig.assert_nothing_reached(&what);
+    let got = rig.get(&format!("{path}?allow")).await;
+    assert_eq!(got.status, 200, "{what}: {got:?}");
+    assert_eq!(got.body, allowed_body(path).as_bytes(), "{what}");
+    assert_eq!(reached(rig), one_allowed(path), "{what}");
+}
+
 /// The matrix row in its plain form. For each of the four ways: a new auth service that
 /// runs `reply`, a new server, and one request for each of `queries` (appended to the
-/// path), each of which must be refused with one of `terms`. Returns every term seen.
+/// path), each of which must be refused with one of `terms`; then one allowed round
+/// trip. Returns every term seen.
 async fn each_way_refused<F>(reply: F, opts: &Opts, queries: &[&str], terms: &[&str]) -> Vec<String>
 where
     F: Fn(&Recorded) -> Vec<Step> + Clone + Send + Sync + 'static,
 {
     let mut seen = Vec::new();
     for (proto, path) in WAYS {
-        let auth = upstream(reply.clone()).await;
+        let auth = upstream(or_allow(reply.clone())).await;
         let rig = rig(proto, auth.addr, opts).await;
         for (n, query) in queries.iter().enumerate() {
             seen.push(rig.refused(&format!("{path}{query}"), n, terms).await);
         }
         // One question per request, each a bodyless GET of the fixed URI.
         let asked = auth.seen();
-        assert!(asked.len() >= queries.len(), "{proto:?} {path}: {asked:?}");
+        assert_eq!(asked.len(), queries.len(), "{proto:?} {path}: {asked:?}");
         for q in &asked {
             assert_eq!(q.request_line(), "GET /verify HTTP/1.1");
         }
+        one_allowed_round_trip(&rig, path).await;
     }
     seen
+}
+
+/// A loopback address where nothing listens and nothing will: the discard port, below
+/// the range the system hands out, so no test or other process that asks for "any port"
+/// can be given it and start answering there. (A port that was bound and released can be
+/// taken at once. A socket that is bound and never listens keeps its port, but is not
+/// refused everywhere: macOS drops the connection attempt, which then times out.)
+fn nothing_listens() -> SocketAddr {
+    "127.0.0.1:9".parse().unwrap()
 }
 
 /// A step that holds until the returned sender says `true`, or is dropped.
@@ -618,7 +693,7 @@ async fn fail_closed_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fail_closed_connect_failure() {
     for (proto, path) in WAYS {
-        let rig = rig(proto, closed_port().await, &Opts::default()).await;
+        let rig = rig(proto, nothing_listens(), &Opts::default()).await;
         rig.refused(path, 0, &["upstream_connect"]).await;
     }
 }
@@ -629,9 +704,10 @@ async fn fail_closed_connect_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fail_closed_no_healthy_server() {
     for (proto, path) in WAYS {
-        let rig = rig(proto, closed_port().await, &Opts::default()).await;
+        let rig = rig(proto, nothing_listens(), &Opts::default()).await;
         let mut terms = Vec::new();
-        // `PASSIVE_FAILS` is 3: the fourth request at the latest finds no server.
+        // Three failed connections (`PASSIVE_FAILS`) mark the server down: the fourth
+        // request finds no server. Six are allowed for, in case a mark is counted late.
         for n in 0..6 {
             let term = rig
                 .refused(path, n, &["upstream_connect", "no_server"])
@@ -689,6 +765,8 @@ async fn second_is_refused_while_the_first_is_held(opts: impl Fn() -> Opts, term
         let got = first.answer().await;
         assert_eq!(got.status, 200, "{proto:?} {path}: {got:?}");
         assert_eq!(got.body, allowed_body(path).as_bytes(), "{proto:?} {path}");
+        // The held request is the only one the app or the handler ever saw.
+        assert_eq!(reached(&rig), one_allowed(path), "{proto:?} {path}");
     }
 }
 
@@ -759,12 +837,13 @@ async fn timeout_covers_the_body() {
         steps
     };
     for (proto, path) in WAYS {
-        let auth = upstream(drip).await;
+        let auth = upstream(or_allow(drip)).await;
         let rig = rig(proto, auth.addr, &Opts::timeout("300ms")).await;
         let asked = Instant::now();
         rig.refused(path, 0, &["upstream_timeout"]).await;
         let took = asked.elapsed();
         assert!(took < BOUND, "{proto:?} {path}: the 503 took {took:?}");
+        one_allowed_round_trip(&rig, path).await;
     }
 }
 
@@ -776,10 +855,12 @@ async fn default_timeout_is_2s() {
     let (_keep, held) = hold();
     for (proto, path) in WAYS {
         let held = held.clone();
-        let auth = upstream(move |_| vec![Step::Until(held.clone())]).await;
+        let auth = upstream(or_allow(move |_| vec![Step::Until(held.clone())])).await;
         let rig = rig(proto, auth.addr, &Opts::default()).await;
-        // The clock starts before the request is sent, so the gate's 2 s cannot end
-        // before the lower bound; the connection is made first, so its cost is not timed.
+        // The clock starts before the client connects and sends, so the gate's 2 s
+        // cannot end before the lower bound. The time to connect (on HTTP/2 a TLS
+        // handshake too) is inside the measurement: it can only add to it, and the upper
+        // bound has room for it.
         let asked = Instant::now();
         let sent = rig.send(path).await;
         let got = sent.answer().await;
@@ -791,6 +872,7 @@ async fn default_timeout_is_2s() {
             took > Duration::from_millis(1800) && took < Duration::from_secs(6),
             "{proto:?} {path}: the 503 took {took:?}"
         );
+        one_allowed_round_trip(&rig, path).await;
     }
 }
 
@@ -808,12 +890,13 @@ async fn shorter_upstream_timeout_wins() {
     };
     for (proto, path) in WAYS {
         let held = held.clone();
-        let auth = upstream(move |_| vec![Step::Until(held.clone())]).await;
+        let auth = upstream(or_allow(move |_| vec![Step::Until(held.clone())])).await;
         let rig = rig(proto, auth.addr, &opts).await;
         let asked = Instant::now();
         rig.refused(path, 0, &["upstream_timeout"]).await;
         let took = asked.elapsed();
         assert!(took < BOUND, "{proto:?} {path}: the 503 took {took:?}");
+        one_allowed_round_trip(&rig, path).await;
     }
 }
 
@@ -846,6 +929,8 @@ async fn limits_at_the_limit() {
             let got = held.answer().await;
             assert_eq!(got.status, 200, "{proto:?} {path}: {got:?}");
         }
+        // Each question's connection is closed once it is answered.
+        until("the questions' connections close", || auth.live() == 0).await;
         // The slots came back: two more are admitted and allowed, at once.
         let (third, fourth) = (rig.send(path).await, rig.send(path).await);
         for next in [third, fourth] {
@@ -854,6 +939,9 @@ async fn limits_at_the_limit() {
             assert_eq!(got.body, allowed_body(path).as_bytes(), "{proto:?} {path}");
         }
         assert_eq!(auth.seen().len(), 4, "{proto:?} {path}");
+        // The four allowed requests, and nothing of the refused one.
+        let (app, ran) = one_allowed(path);
+        assert_eq!(reached(&rig), (4 * app, 4 * ran), "{proto:?} {path}");
     }
 }
 
@@ -1081,6 +1169,15 @@ async fn conn_upstream<F>(reply: F) -> ConnUpstream
 where
     F: Fn(usize, &Recorded) -> Vec<Step> + Send + Sync + 'static,
 {
+    conn_upstream_on(None, reply).await
+}
+
+/// `conn_upstream`, serving TLS when `tls` is set. A connection whose handshake fails is
+/// counted and carries no request.
+async fn conn_upstream_on<F>(tls: Option<tokio_rustls::TlsAcceptor>, reply: F) -> ConnUpstream
+where
+    F: Fn(usize, &Recorded) -> Vec<Step> + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1088,45 +1185,71 @@ where
     let reply = Arc::new(reply);
     let (all, all_done) = (seen.clone(), done.clone());
     tokio::spawn(async move {
-        for conn in 0.. {
+        let mut next = 0;
+        loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            let conn = next;
+            next += 1;
             let (reply, seen, done) = (reply.clone(), all.clone(), all_done.clone());
+            let tls = tls.clone();
             tokio::spawn(async move {
-                let mut r = Reader::new(stream);
-                let mut nth = 0;
-                'conn: while let Some(head) = r.read_head().await {
-                    let req = Recorded {
-                        head,
-                        body: Vec::new(),
-                    };
-                    seen.lock().unwrap().push(OnConn {
-                        conn,
-                        nth,
-                        req: req.clone(),
-                    });
-                    for step in reply(nth, &req) {
-                        match step {
-                            Step::Write(b) => {
-                                // A stray answer may be written to a connection that
-                                // anvil has closed: that is the point of it.
-                                let _ = r.stream.write_all(&b).await;
-                            }
-                            Step::Sleep(d) => tokio::time::sleep(d).await,
-                            Step::Until(mut open) => {
-                                let _ = open.wait_for(|v| *v).await;
-                            }
-                            Step::Close => break 'conn,
+                match tls {
+                    None => serve_conn(stream, conn, &*reply, &seen, &done).await,
+                    Some(tls) => {
+                        if let Ok(stream) = tls.accept(stream).await {
+                            serve_conn(stream, conn, &*reply, &seen, &done).await;
                         }
                     }
-                    done.fetch_add(1, Ordering::SeqCst);
-                    nth += 1;
                 }
             });
         }
     });
     ConnUpstream { addr, seen, done }
+}
+
+/// Reads requests from one connection of a `ConnUpstream` and runs `reply` for each.
+async fn serve_conn<S, F>(
+    stream: S,
+    conn: usize,
+    reply: &F,
+    seen: &std::sync::Mutex<Vec<OnConn>>,
+    done: &AtomicUsize,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(usize, &Recorded) -> Vec<Step>,
+{
+    let mut r = Reader::new(stream);
+    let mut nth = 0;
+    while let Some(head) = r.read_head().await {
+        let req = Recorded {
+            head,
+            body: Vec::new(),
+        };
+        seen.lock().unwrap().push(OnConn {
+            conn,
+            nth,
+            req: req.clone(),
+        });
+        for step in reply(nth, &req) {
+            match step {
+                Step::Write(b) => {
+                    // A stray answer may be written to a connection that anvil has
+                    // closed: that is the point of it.
+                    let _ = r.stream.write_all(&b).await;
+                    let _ = r.stream.flush().await;
+                }
+                Step::Sleep(d) => tokio::time::sleep(d).await,
+                Step::Until(mut open) => {
+                    let _ = open.wait_for(|v| *v).await;
+                }
+                Step::Close => return,
+            }
+        }
+        done.fetch_add(1, Ordering::SeqCst);
+        nth += 1;
+    }
 }
 
 const ALLOW: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -1317,5 +1440,356 @@ async fn a_question_never_shares_a_connection_with_an_application_request() {
         assert_eq!(proxied.len(), allowed, "{what}: a refused request went on");
         assert_eq!(rig.ran(), 0, "{what}: the handler ran");
         both.assert_one_question_per_connection(2 * allowed, &what);
+    }
+}
+
+// The broken answers a login service can give. Each is refused; none is a verdict.
+
+/// Each of `cases` (a name and the bytes the auth service writes in answer to a
+/// question) is refused with `term`, on the four ways. `X-User` is a `copy_response`
+/// name, so a case that got through would also show what it carried.
+async fn answers_are_refused(cases: &[(&str, &str)], term: &str) {
+    let opts = Opts {
+        fa: "timeout = \"5s\", copy_response = [\"X-User\"]".into(),
+        ..Opts::default()
+    };
+    for (name, bytes) in cases {
+        let bytes = bytes.as_bytes().to_vec();
+        let seen = each_way_refused(
+            move |_| vec![Step::Write(bytes.clone())],
+            &opts,
+            &[""],
+            &[term, "upstream_timeout"],
+        )
+        .await;
+        // Refused for what it is, at once: not by waiting out the timeout.
+        assert!(seen.iter().all(|t| t == term), "{name}: {seen:?}");
+    }
+}
+
+/// [S] Regression caught: an answer that starts with two status lines is read as a 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_two_status_lines() {
+    answers_are_refused(
+        &[(
+            "two status lines",
+            "HTTP/1.1 200 OK\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        )],
+        "upstream_abort",
+    )
+    .await;
+}
+
+/// [S] Regression caught: a 200 whose header lines are broken is read with the broken
+/// line dropped or repaired, and a header anvil would copy to the app (`X-User` here) is
+/// taken from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_broken_headers() {
+    answers_are_refused(
+        &[
+            (
+                "no colon",
+                "HTTP/1.1 200 OK\r\nX-User ada\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "NUL in a value",
+                "HTTP/1.1 200 OK\r\nX-User: a\0b\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "space in a name",
+                "HTTP/1.1 200 OK\r\nX User: a\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "space before the colon",
+                "HTTP/1.1 200 OK\r\nX-User : a\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "a folded line",
+                "HTTP/1.1 200 OK\r\nX-User: a\r\n b\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ],
+        "upstream_abort",
+    )
+    .await;
+}
+
+/// [S] Regression caught: a 200 whose `Content-Length` is not one plain number is read
+/// with a length anvil guessed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_bad_content_length() {
+    answers_are_refused(
+        &[
+            (
+                "two that differ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+            ),
+            (
+                "not a number",
+                "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            ),
+            ("negative", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n"),
+            ("signed", "HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n"),
+        ],
+        "upstream_abort",
+    )
+    .await;
+}
+
+/// [S] Regression caught: a chunked 200 whose chunk size is not hexadecimal is read as
+/// a whole answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_bad_chunk_size() {
+    answers_are_refused(
+        &[(
+            "not hexadecimal",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n",
+        )],
+        "upstream_abort",
+    )
+    .await;
+}
+
+/// [S] Regression caught: a status line with a status that is not three digits, or a
+/// version that is not HTTP/1, is read as a 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_bad_status_or_version() {
+    answers_are_refused(
+        &[
+            ("no version", "200 OK\r\n\r\n"),
+            (
+                "HTTP/2.0 in text",
+                "HTTP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "four digits",
+                "HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            ("two digits", "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("below 100", "HTTP/1.1 099 OK\r\nContent-Length: 0\r\n\r\n"),
+        ],
+        "upstream_abort",
+    )
+    .await;
+}
+
+/// [S] Regression caught: an answer that states its end twice, with a `Content-Length`
+/// and a `Transfer-Encoding`, is read by one of them (RFC 9112 section 6.3: such a
+/// message may be an attempt at smuggling). Where the answer ends is then a matter of
+/// which reader is asked, so anvil takes no verdict from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_length_and_coding_together() {
+    answers_are_refused(
+        &[
+            (
+                "length then coding",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+            (
+                "coding then length",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+            ),
+            (
+                "on a 401",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+        ],
+        "auth_answer",
+    )
+    .await;
+}
+
+/// [S] Regression caught: a chunked answer that stops between chunks holds the request
+/// for ever, or is taken for an allow on the strength of its head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_stall_between_chunks() {
+    let (_keep, held) = hold();
+    each_way_refused(
+        move |_| {
+            vec![
+                Step::Write(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".to_vec(),
+                ),
+                Step::Until(held.clone()),
+            ]
+        },
+        &Opts::timeout("300ms"),
+        &[""],
+        &["upstream_timeout"],
+    )
+    .await;
+}
+
+/// A TLS auth service with a certificate for `a.test` from an authority of its own, which
+/// nothing trusts. It answers `verdict`, and a question on a used connection gets a stray
+/// 200 first.
+async fn tls_auth() -> ConnUpstream {
+    let certs = tempfile::tempdir().unwrap();
+    Ca::new().write_leaf(certs.path(), "up", &["a.test"]);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(certs.path(), None));
+    conn_upstream_on(Some(acceptor), |nth, q| {
+        let mut out = Vec::new();
+        if nth > 0 {
+            out.extend_from_slice(ALLOW);
+        }
+        out.extend_from_slice(verdict(q));
+        vec![Step::Write(out)]
+    })
+    .await
+}
+
+/// [S] Regression caught: an auth service whose certificate anvil cannot verify is
+/// asked anyway, or its answer is believed: whoever can answer on that address would
+/// then decide who gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_tls_unknown_issuer() {
+    let opts = Opts {
+        auth_keys: "\n[upstreams.auth.tls]\n".into(),
+        ..Opts::default()
+    };
+    for (proto, path) in WAYS {
+        let auth = tls_auth().await;
+        let rig = rig(proto, auth.addr, &opts).await;
+        // Even a request the auth service would allow.
+        rig.refused(&format!("{path}?ok"), 0, &["upstream_connect"])
+            .await;
+        // The handshake was refused by anvil: no question was ever sent.
+        assert!(
+            auth.seen().is_empty(),
+            "{proto:?} {path}: {:?}",
+            auth.seen()
+        );
+    }
+}
+
+/// [S] Regression caught: a TLS auth upstream keeps its connections, so the rule of one
+/// question per connection holds for plain auth services only. Also the other half of
+/// `fail_closed_tls_unknown_issuer`: the same auth service is asked and believed once
+/// the operator turns verification off, so that refusal was about the issuer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_questions_are_one_per_connection() {
+    let opts = Opts {
+        auth_keys: "\n[upstreams.auth.tls]\nverify = false\n".into(),
+        ..Opts::default()
+    };
+    for (proto, path) in WAYS {
+        let auth = tls_auth().await;
+        let rig = rig(proto, auth.addr, &opts).await;
+        let what = format!("{proto:?} {path}");
+        let got = rig.get(&format!("{path}?ok")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        for n in 1..=3 {
+            assert_denied(&rig, path, n).await;
+        }
+        assert_eq!(
+            reached(&rig),
+            one_allowed(path),
+            "{what}: a refused request went on"
+        );
+        auth.assert_one_question_per_connection(4, &what);
+    }
+}
+
+/// A resolver that knows no name, and keeps the names it was asked for.
+#[derive(Default)]
+struct NoSuchName(std::sync::Mutex<Vec<String>>);
+
+impl anvil_proxy::Resolve for NoSuchName {
+    fn resolve(&self, host: &str) -> anvil_proxy::Lookup {
+        self.0.lock().unwrap().push(host.to_owned());
+        Box::pin(async { Err(std::io::Error::other("no such host")) })
+    }
+}
+
+/// [S] Regression caught: an auth upstream whose name does not resolve lets requests
+/// through. The lookup goes to a resolver in the test, never to the system's (which may
+/// answer for any name), so this is the proxied path only: the constructor that takes a
+/// resolver takes no handlers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_name_does_not_resolve() {
+    for proto in [Proto::H1, Proto::H2] {
+        let dns = Arc::new(NoSuchName::default());
+        let server = "{ addr = \"auth.example.test:8080\", dns_ttl = \"5s\" }";
+        let rig = rig_at(proto, server, &Opts::default(), Some(dns.clone())).await;
+        for n in 0..2 {
+            rig.refused("/account", n, &["no_server"]).await;
+        }
+        let asked = dns.0.lock().unwrap().clone();
+        assert!(!asked.is_empty(), "{proto:?}: the resolver was not asked");
+        assert!(
+            asked.iter().all(|name| name == "auth.example.test"),
+            "{proto:?}: {asked:?}"
+        );
+    }
+}
+
+/// The `x-user` values of every request the app and the handler were given.
+fn users_seen(rig: &Rig) -> Vec<String> {
+    let mut users = Vec::new();
+    for req in rig.app.seen() {
+        users.extend(common::forward_auth::values(&req, "x-user"));
+    }
+    for headers in rig.handled.lock().unwrap().iter() {
+        for value in headers.get_all("x-user") {
+            users.push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+        }
+    }
+    users
+}
+
+/// [S] Regression caught: an interim response is taken for the answer, or lends its
+/// headers to it: a 103 that names a user, before a 200 that names none, makes the app
+/// see that user; a 100 before a 401 lets the request through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interim_responses_are_not_the_answer() {
+    let opts = Opts {
+        fa: "copy_response = [\"X-User\"]".into(),
+        ..Opts::default()
+    };
+    for (proto, path) in WAYS {
+        let auth = conn_upstream(|_, q| {
+            let uri = q.header("x-forwarded-uri").unwrap_or_default();
+            let (_, case) = uri.split_once('?').expect("a case");
+            let bytes: &[u8] = match case {
+                "100-200" => {
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                }
+                "103-200" => {
+                    b"HTTP/1.1 103 Early Hints\r\nX-User: early\r\n\r\n\
+                      HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                }
+                "100-401" => {
+                    b"HTTP/1.1 100 Continue\r\nX-User: early\r\n\r\n\
+                      HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                }
+                "named" => b"HTTP/1.1 200 OK\r\nX-User: ada\r\nContent-Length: 0\r\n\r\n",
+                other => panic!("no case {other}"),
+            };
+            vec![Step::Write(bytes.to_vec())]
+        })
+        .await;
+        let rig = rig(proto, auth.addr, &opts).await;
+        let what = format!("{proto:?} {path}");
+        let (app, ran) = one_allowed(path);
+
+        // A 100, then the 200: allowed, by the 200.
+        let got = rig.get(&format!("{path}?100-200")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        // A 103 that names a user, then a 200 that names none: allowed, as nobody.
+        let got = rig.get(&format!("{path}?103-200")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        assert_eq!(reached(&rig), (2 * app, 2 * ran), "{what}");
+        assert_eq!(
+            users_seen(&rig),
+            [""; 0],
+            "{what}: a user from an interim response"
+        );
+        // A 100, then the 401: refused, by the 401.
+        assert_denied(&rig, &format!("{path}?100-401"), 2).await;
+        assert_eq!(reached(&rig), (2 * app, 2 * ran), "{what}");
+        // The final answer's own header does reach the app: the check above can see one.
+        let got = rig.get(&format!("{path}?named")).await;
+        assert_eq!(got.status, 200, "{what}: {got:?}");
+        assert_eq!(users_seen(&rig), ["ada"], "{what}");
+        auth.assert_one_question_per_connection(4, &what);
     }
 }
