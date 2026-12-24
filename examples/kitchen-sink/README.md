@@ -14,7 +14,8 @@ All commands run from the repository root (`ca_roots_file` and upstream `tls.ca_
 to the working directory).
 
 ```bash
-mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra
+mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra \
+  /tmp/anvil-kitchen-sink/logs
 cargo run -q -p anvil -- validate examples/kitchen-sink/anvil.toml       # prints "ok: ..."
 cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # tables, certificates, sandbox
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml

@@ -114,62 +114,60 @@ fn an_unregistered_handler_is_refused_by_validate_explain_and_run() {
     }
 }
 
-/// Regression caught: a config that sets `[sites.<name>] access_log` is accepted by
-/// `validate`, `explain` or `run` while nothing writes the file yet, so the operator would
-/// believe a file is being written while the lines go to stdout. Each form is refused by
-/// each command, naming the site; the task that routes lines to site files removes this.
+/// Regression caught: `anvil run` starts although a site's log file cannot be opened
+/// safely (here an existing file readable by everyone), and logs somewhere else or into a
+/// file it should have refused; or the error does not name the file and the reason.
+/// `validate` and `explain` accept the same config: they open no log file.
 #[test]
-fn access_log_is_refused_by_validate_explain_and_run() {
+fn run_refuses_a_log_file_it_cannot_open_safely() {
+    use std::os::unix::fs::PermissionsExt;
     // Not a hidden directory: the log directory may not be beneath one.
     let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
-    let conf = dir.path().join("conf");
-    let logs = dir.path().join("logs");
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let conf = root.join("conf");
+    let logs = root.join("logs");
     std::fs::create_dir(&conf).unwrap();
     std::fs::create_dir(&logs).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
-    }
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
     let file = logs.join("b.log");
-    let file = file.to_str().unwrap();
+    std::fs::write(&file, "kept\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let path = conf.join("anvil.toml");
-    let explain = ["--listener", "web", "--host", "a.test", "--path", "/"];
-    for value in [
-        format!("{{ file = {file:?}, skip = [{{ path_prefix = \"/healthz\" }}] }}"),
-        format!("{{ file = {file:?} }}"),
-        "{ skip = [{ path_prefix = \"/healthz\" }] }".to_string(),
-        "{}".to_string(),
-    ] {
-        std::fs::write(
-            &path,
-            format!(
-                "[sites.b]\naccess_log = {value}\n[[sites.b.rules]]\n\
-                 then = [{{ respond = {{ status = 200, body = \"ok\" }} }}]\n\
-                 [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"b\"\n"
-            ),
-        )
-        .unwrap();
-        for (command, rest) in [
-            ("validate", &[][..]),
-            ("explain", &explain[..]),
-            ("run", &[][..]),
-        ] {
-            anvil()
-                .args([command, path.to_str().unwrap()])
-                .args(rest)
-                .timeout(std::time::Duration::from_secs(10))
-                .assert()
-                .code(1)
-                .stdout("")
-                .stderr(predicates::str::contains(
-                    "site \"b\": access_log is not available in this build: per-site log \
-                     files are not written yet, so this site's lines would still go to \
-                     stdout; remove the key",
-                ));
-        }
-    }
-    // Nothing was created in the log directory.
-    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
+    std::fs::write(
+        &path,
+        format!(
+            "[sites.b]\naccess_log = {{ file = {:?}, skip = [{{ path_prefix = \"/healthz\" }}] }}\n\
+             [[sites.b.rules]]\nthen = [{{ respond = {{ status = 200, body = \"ok\" }} }}]\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"b\"\n",
+            file.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    anvil().args(["validate", path]).assert().success();
+    anvil()
+        .args(["explain", path, "--listener", "web", "--host", "a.test"])
+        .args(["--path", "/"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!(
+            "access log: {}",
+            file.display()
+        )));
+    anvil()
+        .args(["run", path])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(format!(
+            "error: log file {} has mode 0644, wider than 0640",
+            file.display()
+        )));
+    // Refused as it stood: not truncated, not appended to, its mode not changed.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept\n");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o644);
 }
 
 /// Regression: `click_redirect` is registered without its `[handlers.click_redirect]`

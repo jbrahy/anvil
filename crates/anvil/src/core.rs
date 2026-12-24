@@ -1,9 +1,10 @@
 //! Protocol-neutral request handling: the rules HTTP/1 and HTTP/2 share. Nothing here
 //! names an HTTP/1 connection type; the drivers (`dispatch` today) own the wire.
 
-use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
+use crate::access_log::{Entry, OutcomeKind, Term};
 use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
+use crate::site_log::RequestLog;
 use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_handlers::{Failure, HandlerRequest, Runner};
@@ -32,7 +33,8 @@ pub(crate) struct Shared {
     /// The config snapshot. A request loads it once (`load_full`) at its start and uses
     /// only that snapshot to its end; a reload stores a new one.
     pub runtime: Arc<ArcSwap<Runtime>>,
-    pub log: AccessLog,
+    /// Where request lines go: the site's file when it has one, else stdout.
+    pub log: RequestLog,
     pub limits: ConnLimits,
     /// The HTTP/2 connection receive window, from `h2_connection_window`.
     pub h2_connection_window: u32,
@@ -474,6 +476,8 @@ pub(crate) fn log_entry<'a>(
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
     entry.limited = crate::stick::limited_label(decision);
+    entry.site = decision.site.as_deref();
+    entry.skip = decision.skip_log;
     if decision.ambiguous_path {
         entry.term = Term::AmbiguousPath;
     }

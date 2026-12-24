@@ -3,7 +3,7 @@
 //! validated, checked against the certificate's names, evaluated, and answered locally or
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
-use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
+use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
 use crate::body_room::{ConnRoom, Held};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
@@ -12,6 +12,7 @@ use crate::core::{
 };
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
+use crate::site_log::RequestLog;
 use crate::stick::{Applied, ConnTables};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_message::{expect_continue, strip_hop_by_hop, validate_h2_request};
@@ -261,7 +262,7 @@ impl Drop for OpenGuard {
 /// it never answered (the client reset it), otherwise by the response body once it is
 /// sent or abandoned.
 struct StreamLog {
-    log: AccessLog,
+    log: RequestLog,
     listener: Arc<str>,
     peer: IpAddr,
     start: std::time::Instant,
@@ -281,6 +282,10 @@ struct StreamLog {
     limited: Option<String>,
     /// The handler the stream was given to.
     handler: Option<String>,
+    /// The site the stream was routed to: it picks the line's output, and is not written.
+    site: Option<String>,
+    /// The site's `access_log.skip` covers the path and the request was not denied.
+    skip: bool,
     /// Error accounting owed once the status is known.
     applied: Applied,
     /// A response was handed to hyper.
@@ -313,6 +318,8 @@ impl StreamLog {
             payer: None,
             limited: None,
             handler: None,
+            site: None,
+            skip: false,
             applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
@@ -362,6 +369,8 @@ impl Drop for StreamLog {
         entry.payer = self.payer.take();
         entry.limited = self.limited.take();
         entry.handler = self.handler.as_deref();
+        entry.site = self.site.as_deref();
+        entry.skip = self.skip;
         self.log.record(entry, self.start);
     }
 }
@@ -438,6 +447,8 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     };
     log.applied = applied;
     log.limited = crate::stick::limited_label(&decision);
+    log.site.clone_from(&decision.site);
+    log.skip = decision.skip_log;
     log.client_ip = decision.client_ip;
     if decision.ambiguous_path {
         log.term = Term::AmbiguousPath;

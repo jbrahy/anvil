@@ -22,9 +22,7 @@ const EXAMPLE: &str = concat!(
 /// walk asserts they are absent, and the example says why in a comment): `global.admin_group`,
 /// `tls.cert_dir`, `x402.credentials_file`, x402 `auth = "cdp"`, DNS `credentials_file` and
 /// `compartment`, the cloudflare and route53 providers, and sandbox modes other than
-/// best-effort. Also not listed yet: `site.access_log.file` and `site.access_log.skip`, which
-/// the policy refuses until per-site log files are written; the walk records them, so they
-/// must be listed here as soon as the example sets the key.
+/// best-effort.
 const EXPECTED: &str = "
     global.user global.admin_socket
     limits.header_timeout limits.idle_timeout limits.body_timeout limits.body_min_rate
@@ -57,7 +55,7 @@ const EXPECTED: &str = "
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
     health.kind=http health.kind=tcp health.path health.interval health.timeout health.method
     health.host health.headers health.expect_status health.rise health.fall
-    site.upstream site.rules site.response
+    site.upstream site.rules site.response site.access_log.file site.access_log.skip
     listener.name listener.bind listener.tls listener.cleartext listener.default_site
     listener.upgrade_idle_timeout listener.rules listener.response
     rule.match rule.then
@@ -170,8 +168,6 @@ impl Walk {
             self.see("site.upstream", upstream.is_some());
             self.see("site.rules", !rules.is_empty());
             self.see("site.response", !response.is_empty());
-            // Not in `EXPECTED` while `anvil` refuses the key: the day the example sets
-            // it, this test fails until both labels are listed there.
             if let Some(SiteAccessLog { file, skip }) = access_log {
                 self.see("site.access_log.file", file.is_some());
                 for LogSkip { path_prefix } in skip {

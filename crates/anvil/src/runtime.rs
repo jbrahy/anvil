@@ -6,6 +6,7 @@
 use crate::drain::{Drain, note};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
+use crate::site_log::{OpenedLogs, SiteLogs};
 use anvil_capacity::Capacity;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Limits, Listener};
@@ -507,6 +508,69 @@ struct Inner {
     /// The live admission check, read by every accept. Built from the host at startup,
     /// not from the config: a reload keeps it.
     capacity: Arc<ArcSwap<Capacity>>,
+    /// Every site log file: its writer, and which site writes where.
+    site_logs: Arc<SiteLogs>,
+    /// Each site's log file as started; changing one takes a restart.
+    log_files: BTreeMap<String, PathBuf>,
+}
+
+/// Where a new handle gets its site log files from.
+enum Logs {
+    /// Opened by `build` itself, from the config.
+    Open,
+    /// Opened already, before the process was confined (`anvil run`).
+    Opened(OpenedLogs),
+    /// Already running: a test's stand-in.
+    Running(Arc<SiteLogs>),
+}
+
+/// Each site with a log file and that file's path, as `config` has them.
+fn site_log_files(config: &anvil_config::schema::Config) -> BTreeMap<String, PathBuf> {
+    let mut files = BTreeMap::new();
+    if let Some((dir, names)) = anvil_config::paths::log_files(config) {
+        for (name, sites) in names {
+            for site in sites {
+                files.insert(site, dir.join(&name));
+            }
+        }
+    }
+    files
+}
+
+/// One refusal for each site whose log file `now` differs from the one `started` with:
+/// added, removed or another file. A reload opens no file and retires none, so applying
+/// such a config would leave the site's lines where they went before (stdout, or the old
+/// file) without a word.
+fn log_file_changes(
+    started: &BTreeMap<String, PathBuf>,
+    now: &BTreeMap<String, PathBuf>,
+) -> Vec<String> {
+    const RESTART: &str = "a log file change takes a restart";
+    let shown = |path: &Path| crate::site_log::shown(path);
+    let mut refused = Vec::new();
+    for (site, old) in started {
+        match now.get(site) {
+            Some(new) if new == old => {}
+            Some(new) => refused.push(format!(
+                "site {site:?}: access_log file changed from {} to {}; {RESTART}",
+                shown(old),
+                shown(new)
+            )),
+            None => refused.push(format!(
+                "site {site:?}: access_log file {} was removed; {RESTART}",
+                shown(old)
+            )),
+        }
+    }
+    for (site, new) in now {
+        if !started.contains_key(site) {
+            refused.push(format!(
+                "site {site:?}: access_log file {} was added; {RESTART}",
+                shown(new)
+            ));
+        }
+    }
+    refused
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -594,7 +658,46 @@ impl ReloadHandle {
             None,
             None,
             HandlerSetup::default(),
+            Logs::Open,
         )
+    }
+
+    /// Like `new`, but writing the log files `logs` holds: the ones `anvil run` opened
+    /// before it confined the process. `new` opens them itself. Their writer threads
+    /// start here.
+    #[doc(hidden)]
+    pub fn with_site_logs(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        logs: OpenedLogs,
+    ) -> Result<ReloadHandle, String> {
+        let handlers = HandlerSetup::default();
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            None,
+            None,
+            handlers,
+            Logs::Opened(logs),
+        )
+    }
+
+    /// Like `new`, but the lines of `site` go to `out` over a queue of `lines` lines, and
+    /// no log file is opened (tests of an output that takes nothing).
+    #[doc(hidden)]
+    pub fn with_site_log_over(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        site: &str,
+        out: Box<dyn Write + Send>,
+        lines: usize,
+    ) -> Result<ReloadHandle, String> {
+        let handlers = HandlerSetup::default();
+        let logs = Logs::Running(SiteLogs::over(site, out, lines));
+        ReloadHandle::build(loaded, policy, resolver, None, None, handlers, logs)
     }
 
     /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
@@ -607,7 +710,15 @@ impl ReloadHandle {
         roots: RootCertStore,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, Some(roots), None, handlers)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            Some(roots),
+            None,
+            handlers,
+            Logs::Open,
+        )
     }
 
     /// Like `new`, but hosts with `dns_ttl` are looked up through `dns`, at startup and
@@ -620,7 +731,15 @@ impl ReloadHandle {
         dns: Arc<dyn Resolve>,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, None, Some(dns), handlers)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            None,
+            Some(dns),
+            handlers,
+            Logs::Open,
+        )
     }
 
     /// Like `new`, but with `handlers` in place of the built-in ones, their cap and time
@@ -633,7 +752,15 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
         handlers: HandlerSetup,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::build(loaded, policy, resolver, facilitator_roots, None, handlers)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            facilitator_roots,
+            None,
+            handlers,
+            Logs::Open,
+        )
     }
 
     fn build(
@@ -643,7 +770,20 @@ impl ReloadHandle {
         facilitator_roots: Option<RootCertStore>,
         dns: Option<Arc<dyn Resolve>>,
         handlers: HandlerSetup,
+        logs: Logs,
     ) -> Result<ReloadHandle, String> {
+        // Before anything is started: a log file that cannot be opened safely stops the
+        // start, and the error names it.
+        let logs = match logs {
+            Logs::Open => {
+                let opened = OpenedLogs::open(&loaded.config).map_err(|e| e.to_string())?;
+                for warning in opened.warnings() {
+                    tracing::warn!("access log directory: {warning}");
+                }
+                Logs::Opened(opened)
+            }
+            given => given,
+        };
         let registry = (handlers.build)(&loaded.config).map_err(|e| format!("handlers: {e}"))?;
         // A policy compiled against other names must not start: its requests would fail.
         if let Some(name) = policy
@@ -674,6 +814,13 @@ impl ReloadHandle {
             .config
             .cert_store()
             .map(|(dir, default)| (dir, default.map(str::to_owned)));
+        // After every step that can fail: the writer threads start only for a handle
+        // that is returned. With no log file this starts no thread.
+        let site_logs = match logs {
+            Logs::Running(running) => running,
+            Logs::Opened(opened) => SiteLogs::start(opened),
+            Logs::Open => unreachable!("opened above"),
+        };
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
                 path: loaded.config_path.clone(),
@@ -705,8 +852,27 @@ impl ReloadHandle {
                 sandbox: loaded.config.global.sandbox.clone(),
                 guard: OnceLock::new(),
                 capacity: Arc::new(ArcSwap::from_pointee(Capacity::unchecked())),
+                site_logs,
+                log_files: site_log_files(&loaded.config),
             }),
         })
+    }
+
+    /// Every site log file of this process: which site writes where, and the writers.
+    pub(crate) fn site_logs(&self) -> Arc<SiteLogs> {
+        self.inner.site_logs.clone()
+    }
+
+    /// Waits until every line queued for a site log file so far was written or failed.
+    #[doc(hidden)]
+    pub fn flush_site_logs_for_tests(&self) {
+        self.inner.site_logs.flush_for_tests();
+    }
+
+    /// (dropped, write_failed) of the log file of `site`; `None` when it has none.
+    #[doc(hidden)]
+    pub fn site_log_counters_for_tests(&self, site: &str) -> Option<(u64, u64)> {
+        self.inner.site_logs.counters_of(site)
     }
 
     /// The live admission check in force.
@@ -1496,6 +1662,10 @@ impl Inner {
         if loaded.config.acme != self.acme_config {
             errors.push("[acme] changed; an [acme] change takes a restart".to_string());
         }
+        errors.extend(log_file_changes(
+            &self.log_files,
+            &site_log_files(&loaded.config),
+        ));
         let source = loaded
             .config
             .cert_store()

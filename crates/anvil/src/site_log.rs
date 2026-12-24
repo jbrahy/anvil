@@ -29,7 +29,9 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
 
-use crate::access_log::{AccessLog, DROP_REPORT_EVERY, LineOut, QUEUE_LINES, QueueSpec};
+use crate::access_log::{
+    AccessLog, DROP_REPORT_EVERY, Entry, LineOut, QUEUE_LINES, QueueSpec, Term, encode,
+};
 
 /// The mode a new log file is asked for. The process umask can only narrow it, and anvil
 /// never changes a mode afterwards.
@@ -359,7 +361,7 @@ fn judge_way(path: &Path, id: (u64, u64), euid: u32) -> io::Result<Vec<String>> 
 
 /// `path` for a message, with control characters escaped: a line break in a path must not
 /// start a line of its own in the operator's log.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     let mut out = String::new();
     for c in path.to_string_lossy().chars() {
         if c.is_control() {
@@ -381,6 +383,7 @@ fn shown(path: &Path) -> String {
 pub(crate) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long `reopen-logs` waits for each writer, and a reload for each new file.
+#[expect(dead_code, reason = "wired in Task 11")]
 pub(crate) const REOPEN_WAIT: Duration = Duration::from_secs(5);
 
 /// Opens the file again. Production: `dir.still_in_place()` then `dir.open_file(name, euid)`.
@@ -446,6 +449,7 @@ pub(crate) struct Asks {
 }
 
 /// What became of a request to open the file again.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Asked {
     /// The file was opened again after the request was made.
@@ -482,6 +486,7 @@ impl Asks {
 
     /// Asks the writer to open its file again and returns the generation asked for.
     /// Never waits.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub(crate) fn ask(&self) -> u64 {
         let mut state = self.lock();
         state.wanted += 1;
@@ -489,7 +494,9 @@ impl Asks {
     }
 
     /// Waits until an open has answered `generation` or the writer is gone. Never blocks
-    /// past `until`.
+    /// past `until`. It answers with the result of the newest open, not of the open that
+    /// served the generation asked about; that is the truer answer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub(crate) fn wait(&self, generation: u64, until: Instant) -> Asked {
         let mut state = self.lock();
         loop {
@@ -661,6 +668,7 @@ impl<W: Write + Send> LineOut for FileOut<W> {
 
 /// One file: its queue, its writer and its counters.
 pub(crate) struct Sink {
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 11"))]
     pub name: OsString,
     pub path: PathBuf,
     pub sites: Vec<String>,
@@ -672,14 +680,16 @@ pub(crate) struct Sink {
 }
 
 impl Sink {
-    /// Starts the writer thread of one file. `file` is None for a file that the writer
-    /// opens itself, on its first request. `writers` counts the thread until it ends.
-    fn start(
+    /// Starts the writer thread of one file, over a queue of `lines` lines. `file` is
+    /// None for a file that the writer opens itself, on its first request. `writers`
+    /// counts the thread until it ends. `W` is a [`File`] everywhere but in tests.
+    fn start<W: Write + Send + 'static>(
         name: OsString,
         path: PathBuf,
         sites: Vec<String>,
-        file: Option<(File, Held)>,
-        opener: Opener,
+        file: Option<(W, Held)>,
+        opener: Opener<W>,
+        lines: usize,
         writers: &Arc<AtomicUsize>,
     ) -> Arc<Sink> {
         let asks = Asks::new();
@@ -688,7 +698,7 @@ impl Sink {
             Box::new(out),
             QueueSpec {
                 name: "anvil-site-log",
-                lines: QUEUE_LINES,
+                lines,
                 bytes: QUEUE_BYTES,
                 reporter: None,
                 count_late: true,
@@ -705,7 +715,8 @@ impl Sink {
     }
 
     /// The lines lost since the reporter last looked, as (dropped, write_failed); None
-    /// when there are none.
+    /// when there are none. The counts are taken as reported before the warning is
+    /// written, so a reporter stuck in its warning has already consumed them.
     fn newly_lost(&self) -> Option<(u64, u64)> {
         let (dropped, write_failed) = self.log.counters();
         let mut reported = self.reported.lock().unwrap_or_else(|p| p.into_inner());
@@ -874,6 +885,7 @@ fn report_loop(
 /// the one reporter.
 pub(crate) struct SiteLogs {
     /// The directory every file is in; None when the process started without log files.
+    #[expect(dead_code, reason = "read in Task 12")]
     dir: Option<Arc<LogDir>>,
     /// The files in use. Never held across a wait: clone the list and let go.
     sinks: Arc<Mutex<Vec<Arc<Sink>>>>,
@@ -881,6 +893,7 @@ pub(crate) struct SiteLogs {
     routes: ArcSwap<BTreeMap<String, Arc<Sink>>>,
     /// Writer threads that have not ended, whatever became of their sink. Never more
     /// than [`MAX_LOG_FILES`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired in Task 12"))]
     draining: Arc<AtomicUsize>,
     reporter: Option<Arc<Reporter>>,
 }
@@ -924,6 +937,7 @@ impl SiteLogs {
                     sites,
                     Some((file, held)),
                     opener_for(dir, &name),
+                    QUEUE_LINES,
                     &draining,
                 );
                 for site in &sink.sites {
@@ -958,9 +972,62 @@ impl SiteLogs {
         })
     }
 
+    /// For tests of a file that takes nothing: `site` logs to `out` over a queue of
+    /// `lines` lines. No directory, no file and no reporter.
+    pub(crate) fn over(site: &str, out: Box<dyn Write + Send>, lines: usize) -> Arc<SiteLogs> {
+        let draining = Arc::new(AtomicUsize::new(0));
+        let opener: Opener<Box<dyn Write + Send>> =
+            Box::new(|| Err(io::Error::other("a test output is not opened again")));
+        let sink = Sink::start(
+            OsString::from(site),
+            PathBuf::from(site),
+            vec![site.to_string()],
+            Some((out, Held::new())),
+            opener,
+            lines,
+            &draining,
+        );
+        let routes = BTreeMap::from([(site.to_string(), sink.clone())]);
+        Arc::new(SiteLogs {
+            dir: None,
+            sinks: Arc::new(Mutex::new(vec![sink])),
+            routes: ArcSwap::from_pointee(routes),
+            draining,
+            reporter: None,
+        })
+    }
+
     /// The file of `site`, when it has one.
     pub(crate) fn sink_for(&self, site: &str) -> Option<Arc<Sink>> {
         self.routes.load().get(site).cloned()
+    }
+
+    /// Whether any file is in use: false for a process started without `access_log`.
+    pub(crate) fn has_files(&self) -> bool {
+        !self.files().is_empty()
+    }
+
+    /// The files in use. The list's lock is let go before this returns.
+    fn files(&self) -> Vec<Arc<Sink>> {
+        self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The path of every file in use.
+    fn paths(&self) -> Vec<PathBuf> {
+        self.files().iter().map(|sink| sink.path.clone()).collect()
+    }
+
+    /// (dropped, write_failed) of the file of `site`, since the start.
+    pub(crate) fn counters_of(&self, site: &str) -> Option<(u64, u64)> {
+        self.sink_for(site).map(|sink| sink.log.counters())
+    }
+
+    /// Waits (at most 5 s for each file) until every line queued so far was written or
+    /// failed to be.
+    pub(crate) fn flush_for_tests(&self) {
+        for sink in self.files() {
+            sink.log.flush_for_tests();
+        }
     }
 
     /// Stops every writer and waits at most until `until`. Returns the files not fully
@@ -968,7 +1035,7 @@ impl SiteLogs {
     /// write or an open), whose writer died or left a line in its queue, or that lost a
     /// line after the stop was asked for. No thread is joined and the reporter is not waited for.
     pub(crate) fn shutdown(&self, until: Instant) -> Vec<PathBuf> {
-        let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let sinks = self.files();
         let before: Vec<(u64, u64)> = sinks.iter().map(|sink| sink.log.counters()).collect();
         for sink in &sinks {
             sink.log.stop();
@@ -1008,6 +1075,61 @@ impl Drop for SiteLogs {
         if let Some(reporter) = &self.reporter {
             reporter.stop();
         }
+    }
+}
+
+/// What request code logs to: the site's file when it has one, else stdout.
+#[derive(Clone)]
+pub(crate) struct RequestLog {
+    pub stdout: AccessLog,
+    pub sites: Arc<SiteLogs>,
+}
+
+impl RequestLog {
+    /// Queues the line of one request, in one place: the file of the site the request was
+    /// routed to, or stdout when that site has no file or no site was reached (a head
+    /// anvil refused, a listener rule's answer, an ACME challenge). Never waits.
+    ///
+    /// A line for a file is left out, and written nowhere, only when the site's `skip`
+    /// covers it (`Entry::skip`) and the finished line is one `anvil_policy::SKIP_WHEN`
+    /// allows: `term` is `ok`, the status is from 100 to 399 and the payment gate did
+    /// not run. A line bound for stdout is never left out.
+    pub(crate) fn record(&self, entry: Entry<'_>, start: Instant) {
+        let Some(sink) = entry.site.and_then(|site| self.sites.sink_for(site)) else {
+            self.stdout.record(entry, start);
+            return;
+        };
+        let term_ok = entry.term == Term::Ok;
+        if entry.skip && anvil_policy::skip_applies(term_ok, entry.status, entry.x402.is_some()) {
+            return;
+        }
+        // A line the queue has no room for is dropped and counted there, never moved to
+        // stdout: where a site's lines go does not depend on load.
+        if let Some(line) = encode(entry, start) {
+            sink.log.push_line(line);
+        }
+    }
+
+    /// The shutdown step for every log: asks the stdout writer and each file's writer to
+    /// write what is queued and end, and waits at most `wait` for all of them together.
+    /// Stdout and the files are waited for side by side, each with the whole of `wait`,
+    /// so a stdout nobody reads takes none of the files' time. Returns whether stdout was
+    /// fully written, and the files that were not.
+    pub(crate) async fn shutdown(self, wait: Duration) -> (bool, Vec<PathBuf>) {
+        let RequestLog { stdout, sites } = self;
+        let stdout = tokio::task::spawn_blocking(move || stdout.shutdown(wait));
+        // Without a file there is nothing more to wait for, and no task to start for it.
+        if !sites.has_files() {
+            return (matches!(stdout.await, Ok(true)), Vec::new());
+        }
+        let files = {
+            let sites = sites.clone();
+            tokio::task::spawn_blocking(move || sites.shutdown(Instant::now() + wait))
+        };
+        let (stdout, files) = tokio::join!(stdout, files);
+        // A wait that died says nothing about its files: all of them are named.
+        let unwritten = files.unwrap_or_else(|_| sites.paths());
+        (matches!(stdout, Ok(true)), unwritten)
     }
 }
 
@@ -1712,6 +1834,7 @@ mod tests {
             vec!["a".to_string()],
             Some(file),
             opener,
+            QUEUE_LINES,
             writers,
         )
     }
@@ -2660,5 +2783,203 @@ mod tests {
         assert_eq!(bad.log.counters(), (0, 3));
         assert_eq!(fine.log.counters(), (0, 0));
         assert_eq!(started.writers_for_tests(), 0);
+    }
+
+    // Routing and the shutdown step: `RequestLog`.
+
+    /// A stdout whose `write` never returns: a pipe nobody reads.
+    struct NeverReturns;
+
+    impl Write for NeverReturns {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            loop {
+                std::thread::park();
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stdout log whose writer is stuck inside a write.
+    fn stuck_stdout() -> AccessLog {
+        let stdout = AccessLog::with_queue(Box::new(NeverReturns), 8);
+        stdout.push_line(line_n(0));
+        stdout
+    }
+
+    /// N7. Regression that fails it: stdout and the files are shut down one after the
+    /// other under one deadline, so a stdout nobody reads uses the whole wait and every
+    /// file is reported as not written, or left with lines in its queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stuck_stdout_does_not_take_the_files_drain_time() {
+        let wait = crate::server::LOG_DRAIN_WAIT;
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let log = RequestLog {
+            stdout: stuck_stdout(),
+            sites: sites.clone(),
+        };
+        let a = sites.sink_for("a").unwrap();
+        for n in 0..1000 {
+            a.log.push_line(line_n(n));
+        }
+        let start = Instant::now();
+        let (stdout_written, unwritten) = log.shutdown(wait).await;
+        let took = start.elapsed();
+        assert!(!stdout_written, "the stuck stdout was said to be written");
+        assert_eq!(unwritten, Vec::<PathBuf>::new());
+        let want: Vec<String> = (0..1000).map(|n| format!("{{\"n\":{n}}}")).collect();
+        assert_eq!(lines_of(&logs.join("a.log")), want);
+        assert!(
+            took >= wait,
+            "stdout was not given its whole wait: {took:?}"
+        );
+        assert!(took <= wait + Duration::from_secs(1), "{took:?}");
+    }
+
+    /// The limit of the shutdown step. Regression that fails it: stdout and the files each
+    /// wait in turn, so with both stuck the step takes twice its limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shutdown_step_ends_within_one_wait_when_all_is_stuck() {
+        // Long enough that two waits in a row cannot pass for one.
+        let wait = Duration::from_secs(2);
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let (opener, entered, _release) = blocked(Box::new(|| Err(io::Error::other("never"))));
+        let (lost, _warned) = losses();
+        let sites = SiteLogs::start_with(
+            OpenedLogs::open(&config).unwrap(),
+            &openers_with("a.log", opener),
+            DROP_REPORT_EVERY,
+            lost,
+        );
+        let a = sites.sink_for("a").unwrap();
+        a.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        a.log.push_line(line_n(0));
+        let log = RequestLog {
+            stdout: stuck_stdout(),
+            sites: sites.clone(),
+        };
+        let start = Instant::now();
+        let (stdout_written, unwritten) = log.shutdown(wait).await;
+        let took = start.elapsed();
+        assert!(!stdout_written);
+        assert_eq!(unwritten, [logs.join("a.log")]);
+        assert!(took >= wait, "{took:?}");
+        assert!(took <= wait + Duration::from_secs(1), "{took:?}");
+    }
+
+    /// Without `access_log` nothing is added to the shutdown: stdout alone is waited for.
+    #[tokio::test]
+    async fn shutdown_without_files_is_the_stdout_shutdown() {
+        let sites = SiteLogs::start(OpenedLogs::open(&config(Path::new("/"), &[])).unwrap());
+        assert!(!sites.has_files());
+        let (stdout, written) = {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let out = SharedBuf(lines.clone());
+            (AccessLog::with_queue(Box::new(out), 8), lines)
+        };
+        stdout.push_line(line_n(7));
+        let log = RequestLog { stdout, sites };
+        assert_eq!(log.shutdown(SOON).await, (true, Vec::new()));
+        assert_eq!(*written.lock().unwrap(), line_n(7));
+    }
+
+    /// A writer into a buffer the test reads.
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn entry_for<'a>(site: Option<&'a str>, path: &'a str) -> crate::access_log::Entry<'a> {
+        let mut entry = crate::access_log::Entry::new("http", "192.0.2.1".parse().unwrap());
+        entry.site = site;
+        entry.path = Some(path);
+        entry.status = Some(200);
+        entry
+    }
+
+    /// The routing rule of `RequestLog::record`, case by case. Regression that fails it: a
+    /// line goes to two places or to none, a skipped line that states an error, a payment
+    /// or no answer is left out, or a site without a file is skipped.
+    #[test]
+    fn record_routes_each_line_to_one_place() {
+        use crate::access_log::{Term, X402Log};
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log")]));
+        let sites = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let stdout_text = Arc::new(Mutex::new(Vec::new()));
+        let stdout = AccessLog::with_queue(Box::new(SharedBuf(stdout_text.clone())), 64);
+        let log = RequestLog {
+            stdout: stdout.clone(),
+            sites: sites.clone(),
+        };
+        let start = Instant::now();
+        // To the file: the site has one.
+        log.record(entry_for(Some("a"), "/file"), start);
+        // To stdout: no site, a site without a file, a site nobody configured.
+        log.record(entry_for(None, "/none"), start);
+        log.record(entry_for(Some("plain"), "/plain"), start);
+        log.record(entry_for(Some("unknown"), "/unknown"), start);
+        // Skipped: written nowhere.
+        let mut skipped = entry_for(Some("a"), "/skipped");
+        skipped.skip = true;
+        log.record(skipped, start);
+        // `skip` set, but the line states something: each is written to the file.
+        let mut error = entry_for(Some("a"), "/kept-status");
+        error.skip = true;
+        error.status = Some(503);
+        log.record(error, start);
+        let mut cut = entry_for(Some("a"), "/kept-term");
+        cut.skip = true;
+        cut.term = Term::ClientAbort;
+        log.record(cut, start);
+        let mut unanswered = entry_for(Some("a"), "/kept-no-status");
+        unanswered.skip = true;
+        unanswered.status = None;
+        log.record(unanswered, start);
+        let mut paid = entry_for(Some("a"), "/kept-paid");
+        paid.skip = true;
+        paid.x402 = Some(X402Log::Paid);
+        log.record(paid, start);
+        // `skip` on a line that has no file to be skipped from: stdout, as ever.
+        let mut plain = entry_for(Some("plain"), "/plain-skip");
+        plain.skip = true;
+        log.record(plain, start);
+        assert!(sites.shutdown(Instant::now() + SOON).is_empty());
+        assert!(stdout.shutdown(SOON));
+        let paths = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| {
+                    let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                    v["path"].as_str().unwrap().to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            paths(&std::fs::read_to_string(logs.join("a.log")).unwrap()),
+            [
+                "/file",
+                "/kept-status",
+                "/kept-term",
+                "/kept-no-status",
+                "/kept-paid"
+            ]
+        );
+        let stdout_text = String::from_utf8(stdout_text.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            paths(&stdout_text),
+            ["/none", "/plain", "/unknown", "/plain-skip"]
+        );
     }
 }

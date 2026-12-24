@@ -738,47 +738,6 @@ async fn a_reload_that_serves_the_config_directory_is_refused() {
     assert_eq!(s.body().await, "one");
 }
 
-/// Regression caught: a reload to a config that sets `[sites.<name>] access_log` applies
-/// while nothing writes the file yet, so the site's lines would go to stdout with no word
-/// to the operator. Each form is refused, naming the site, and the running config is kept;
-/// the task that routes lines to site files removes this.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reload_to_a_config_with_access_log_is_refused() {
-    let s = Srv::start(&respond("", "one"), false).await;
-    // Not a hidden directory: the log directory may not be beneath one.
-    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
-    let logs = dir.path().join("logs");
-    std::fs::create_dir(&logs).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
-    }
-    let file = logs.join("b.log");
-    let file = file.to_str().unwrap();
-    for value in [
-        format!("{{ file = {file:?}, skip = [{{ path_prefix = \"/healthz\" }}] }}"),
-        format!("{{ file = {file:?} }}"),
-        "{ skip = [{ path_prefix = \"/healthz\" }] }".to_string(),
-        "{}".to_string(),
-    ] {
-        let bad = respond(&format!("[sites.b]\naccess_log = {value}"), "two");
-        let errs = s.reload(&bad).await.unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains(
-                "site \"b\": access_log is not available in this build: per-site log files \
-                 are not written yet, so this site's lines would still go to stdout; remove \
-                 the key"
-            )),
-            "{value}: {errs:?}"
-        );
-        assert_eq!(s.body().await, "one", "{value}");
-    }
-    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
-    // Positive control: the same config without the key applies.
-    s.reload(&respond("[sites.b]", "two")).await.unwrap();
-    assert_eq!(s.body().await, "two");
-}
-
 /// A reload of a config `anvil import` marked INCOMPLETE is refused with the load error,
 /// naming the file and line, and the running config is kept. With the line deleted, the
 /// same config applies.

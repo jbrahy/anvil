@@ -1,0 +1,870 @@
+//! Per-site access log files end to end, in process: which lines go to a site's file and
+//! which stay on stdout, what `skip` leaves out, what never reaches a file, and that a file
+//! nobody drains holds no request. Each test gets a log directory of its own, made as an
+//! operator makes it (dedicated, mode 0750).
+
+mod common;
+
+use anvil::{AccessLog, ListenerSpec, OpenedLogs, ReloadHandle, serve};
+use anvil_policy::Policy;
+use bytes::Bytes;
+use common::*;
+use http::Request;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// A log directory: resolved, not beneath a hidden directory, mode 0750. The first value
+/// keeps it.
+fn log_dir() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let logs = std::fs::canonicalize(tmp.path()).unwrap().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+    (tmp, logs)
+}
+
+/// Sites `a` (file `a.log`, skips `/healthz`, denies `/healthz/blocked` with a 204),
+/// `down` (file `down.log`, skips `/healthz`, its upstream is `down`) and `plain` (no
+/// file), on listener `http`: `a` is the default site, `down.test` and `plain.test` name
+/// the others, and the listener itself denies `/listener-deny`.
+fn sites(up: SocketAddr, down: SocketAddr, logs: &Path) -> String {
+    format!(
+        r#"
+[upstreams.app]
+servers = ["{up}"]
+timeout = "5s"
+
+[upstreams.gone]
+servers = ["{down}"]
+timeout = "5s"
+
+[sites.a]
+upstream = "app"
+access_log = {{ file = "{a}", skip = [{{ path_prefix = "/healthz" }}] }}
+
+[[sites.a.rules]]
+match = {{ path = {{ prefix = "/healthz/blocked" }} }}
+then = [{{ deny = 204 }}]
+
+[sites.down]
+upstream = "gone"
+access_log = {{ file = "{d}", skip = [{{ path_prefix = "/healthz" }}] }}
+
+[sites.plain]
+upstream = "app"
+
+[[listeners]]
+name = "http"
+bind = ["127.0.0.1:0"]
+default_site = "a"
+
+[[listeners.rules]]
+match = {{ path = "/listener-deny" }}
+then = [{{ deny = 403 }}]
+
+[[listeners.rules]]
+match = {{ host = "down.test" }}
+then = [{{ site = "down" }}]
+
+[[listeners.rules]]
+match = {{ host = "plain.test" }}
+then = [{{ site = "plain" }}]
+"#,
+        a = logs.join("a.log").display(),
+        d = logs.join("down.log").display(),
+    )
+}
+
+/// What `path` holds; empty when it does not exist.
+fn text_of(path: &Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).unwrap(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+
+/// Every line of `path`, parsed.
+fn parsed(path: &Path) -> Vec<serde_json::Value> {
+    text_of(path)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l:?}: {e}")))
+        .collect()
+}
+
+/// Waits until `path` holds at least `n` lines (at most `WAIT`), then parses every line.
+async fn file_lines(path: &Path, n: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if text_of(path).lines().count() >= n || tokio::time::Instant::now() >= deadline {
+            return parsed(path);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until every line queued so far, for stdout and for every file, was written.
+async fn settle(anvil: &Anvil) {
+    let (reload, access) = (anvil.reload.clone(), anvil.access.clone());
+    tokio::task::spawn_blocking(move || {
+        reload.flush_site_logs_for_tests();
+        access.flush_for_tests();
+    })
+    .await
+    .unwrap();
+}
+
+/// Sends `request` (which asks for the connection to close) and reads the answer and then
+/// the close. The request's line is queued before the server closes, so after this and
+/// `settle` it is written, wherever it goes.
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(c: &mut Reader<S>, request: &str) -> u16 {
+    c.stream.write_all(request.as_bytes()).await.unwrap();
+    c.stream.flush().await.unwrap();
+    let status = read_response(c, false).await.expect("a response").status;
+    let (_, closed) = c.read_until_close().await;
+    assert!(closed, "the connection stayed open after {request:?}");
+    status
+}
+
+fn request(host: &str, path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+/// One `GET` on a connection of its own, read to the close.
+async fn get(anvil: &Anvil, host: &str, path: &str) -> u16 {
+    exchange(&mut anvil.connect().await, &request(host, path)).await
+}
+
+/// The same server over TLS, with a certificate for `a.test` only.
+struct Tls {
+    anvil: Anvil,
+    ca: Ca,
+    _certs: tempfile::TempDir,
+}
+
+async fn start_tls(config: &str) -> Tls {
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let config = format!(
+        "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
+        certs.display(),
+        config.replace(
+            "bind = [\"127.0.0.1:0\"]",
+            "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
+        )
+    );
+    let log = LogBuf::default();
+    let access = AccessLog::new(Box::new(log.clone()));
+    let tls = server_tls(&certs, Some("a"));
+    Tls {
+        anvil: start_with_tls(&config, access, log, Some(tls)).await,
+        ca,
+        _certs: dir,
+    }
+}
+
+impl Tls {
+    /// An HTTP/1 connection with SNI `a.test`.
+    async fn h1(&self) -> Reader<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        tls_connect(self.anvil.addr, self.ca.client_config(&[]), "a.test")
+            .await
+            .unwrap()
+    }
+
+    /// One HTTP/2 request for `a.test` on a connection of its own; the status.
+    async fn h2(&self, path: &str, headers: &[(&str, &str)]) -> u16 {
+        let c = tls_connect(self.anvil.addr, self.ca.client_config(&[b"h2"]), "a.test")
+            .await
+            .unwrap();
+        let (send, conn) = h2::client::handshake(c.stream).await.unwrap();
+        let conn = tokio::spawn(conn);
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(format!("https://a.test{path}"));
+        for (name, value) in headers {
+            b = b.header(*name, *value);
+        }
+        let mut send: h2::client::SendRequest<Bytes> = send.ready().await.unwrap();
+        let (response, _) = send.send_request(b.body(()).unwrap(), true).unwrap();
+        let response = tokio::time::timeout(WAIT, response)
+            .await
+            .expect("a response")
+            .unwrap();
+        let (parts, mut body) = response.into_parts();
+        while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        drop(send);
+        conn.abort();
+        parts.status.as_u16()
+    }
+}
+
+/// The keys of an ordinary line, in the order they are written: the "Log fields" table of
+/// docs/running.md, and nothing that names the site or says a line could be skipped.
+const KEYS: [&str; 18] = [
+    "ts",
+    "listener",
+    "peer_ip",
+    "proto",
+    "client_ip",
+    "method",
+    "host",
+    "path",
+    "status",
+    "bytes",
+    "outcome",
+    "upstream",
+    "term",
+    "dur_ms",
+    "upstream_ms",
+    "x402",
+    "payer",
+    "limited",
+];
+
+fn keys(line: &serde_json::Value) -> Vec<&str> {
+    line.as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// Regression that fails it: a site with `access_log.file` still logs to stdout, to both
+/// places, or with a changed line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn site_line_goes_to_its_file_not_stdout() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    assert_eq!(get(&anvil, "a.test", "/x?q=1").await, 200);
+    settle(&anvil).await;
+    let lines = parsed(&logs.join("a.log"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["host"], "a.test");
+    assert_eq!(line["path"], "/x");
+    assert_eq!(line["status"], 200);
+    assert_eq!(line["outcome"], "proxy");
+    assert_eq!(line["upstream"], "app");
+    assert_eq!(line["proto"], "http/1.1");
+    assert_eq!(line["listener"], "http");
+    // serde_json keeps an object's keys sorted, so the order is checked on the text.
+    let text = text_of(&logs.join("a.log"));
+    let mut at = 0;
+    for key in KEYS {
+        let found = text[at..]
+            .find(&format!("\"{key}\":"))
+            .unwrap_or_else(|| panic!("{key} is missing or out of order: {text}"));
+        at += found;
+    }
+    let mut sorted = KEYS.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(keys(line), sorted);
+    assert_eq!(anvil.log.text(), "", "the line also went to stdout");
+    // The file is the one the start made: mode 0640 at most, never wider.
+    let mode = std::fs::metadata(logs.join("a.log")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o7777 & !0o640, 0, "{:o}", mode.mode());
+}
+
+/// Regression that fails it: a site without `file` loses its lines, or they land in
+/// another site's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn site_without_file_stays_on_stdout() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    assert_eq!(get(&anvil, "plain.test", "/y").await, 200);
+    settle(&anvil).await;
+    let lines = anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["host"], "plain.test");
+    assert_eq!(lines[0]["path"], "/y");
+    assert_eq!(lines[0]["status"], 200);
+    assert_eq!(keys(&lines[0]).len(), KEYS.len());
+    assert_eq!(text_of(&logs.join("a.log")), "");
+    assert_eq!(text_of(&logs.join("down.log")), "");
+}
+
+/// Regression that fails it: an answer no site gave (a listener rule's deny, a request
+/// head anvil refused, a host the certificate does not cover) is written to the default
+/// site's file, or to none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_level_answers_stay_on_stdout() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    assert_eq!(get(&anvil, "a.test", "/listener-deny").await, 403);
+    let bad = "GET / HTTP/1.1\r\nHost: a.test\r\nNo Colon Here\r\n\r\n";
+    assert_eq!(exchange(&mut anvil.connect().await, bad).await, 400);
+    settle(&anvil).await;
+    let lines = anvil.log.lines(2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["status"], 403);
+    assert_eq!(lines[0]["outcome"], "deny");
+    assert_eq!(lines[0]["path"], "/listener-deny");
+    assert_eq!(lines[1]["status"], 400);
+    assert_eq!(lines[1]["term"], "bad_request");
+    assert_eq!(text_of(&logs.join("a.log")), "");
+
+    // A host the connection's certificate does not cover, then one it does.
+    let (_tmp, logs) = log_dir();
+    let tls = start_tls(&sites(up.addr, closed_port().await, &logs)).await;
+    assert_eq!(
+        exchange(&mut tls.h1().await, &request("plain.test", "/m")).await,
+        421
+    );
+    assert_eq!(
+        exchange(&mut tls.h1().await, &request("a.test", "/served")).await,
+        200
+    );
+    settle(&tls.anvil).await;
+    let lines = tls.anvil.log.lines(1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["status"], 421);
+    assert_eq!(lines[0]["host"], "plain.test");
+    let lines = parsed(&logs.join("a.log"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["path"], "/served");
+}
+
+/// I9, N4. Regression that fails it: `skip` hides a line that states an error or a denial
+/// (a 503 from a down upstream, a rule's `deny 204`), or a skipped line still goes to
+/// stdout, or a path beside the prefix is skipped too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_drops_only_what_skip_when_states() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    // Answered 200 by the upstream: written nowhere.
+    assert_eq!(get(&anvil, "a.test", "/healthz").await, 200);
+    assert_eq!(get(&anvil, "a.test", "/healthz/deep?x=1").await, 200);
+    settle(&anvil).await;
+    assert_eq!(up.seen().len(), 2, "the skipped requests were not served");
+    assert_eq!(text_of(&logs.join("a.log")), "");
+    assert_eq!(anvil.log.text(), "");
+    // The same path, answered with an error by a site whose upstream is down: written.
+    let status = get(&anvil, "down.test", "/healthz").await;
+    assert!(status >= 500, "{status}");
+    // A rule's plain `deny 204` beneath the prefix, with no `rate` match: written.
+    assert_eq!(get(&anvil, "a.test", "/healthz/blocked").await, 204);
+    // A path that is not beneath the prefix: written.
+    assert_eq!(get(&anvil, "a.test", "/health").await, 200);
+    settle(&anvil).await;
+    let down = parsed(&logs.join("down.log"));
+    assert_eq!(down.len(), 1, "{down:?}");
+    assert_eq!(down[0]["path"], "/healthz");
+    assert_eq!(down[0]["status"], status);
+    assert_ne!(down[0]["term"], "ok");
+    let a = parsed(&logs.join("a.log"));
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!(a[0]["path"], "/healthz/blocked");
+    assert_eq!(a[0]["status"], 204);
+    assert_eq!(a[0]["outcome"], "deny");
+    assert_eq!(a[0]["limited"], serde_json::Value::Null);
+    assert_eq!(a[1]["path"], "/health");
+    assert_eq!(anvil.log.text(), "");
+}
+
+/// Two sites, `a` (the default) and `b` (`b.test`), that answer by themselves and share
+/// the file `shared.log`.
+fn shared(logs: &Path) -> String {
+    let file = logs.join("shared.log");
+    let site = |name: &str| {
+        format!(
+            "[sites.{name}]\naccess_log = {{ file = \"{}\" }}\n[[sites.{name}.rules]]\n\
+             then = [{{ respond = {{ status = 200, body = \"{name}\" }} }}]\n",
+            file.display()
+        )
+    };
+    format!(
+        "{}{}[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"a\"\n\
+         [[listeners.rules]]\nmatch = {{ host = \"b.test\" }}\nthen = [{{ site = \"b\" }}]\n",
+        site("a"),
+        site("b")
+    )
+}
+
+/// Review Focus 5. Regression that fails it: two sites naming one file get two writers,
+/// whose lines interleave or tear; or a line is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_sites_share_one_file() {
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&shared(&logs)).await;
+    // The connections first, one after the other: 200 connects at one moment overflow
+    // the listener's accept queue on a host whose limit is 128, and that is not what is
+    // tested. Then every request at the same moment.
+    let mut conns = Vec::new();
+    for _ in 0..200 {
+        conns.push(anvil.connect().await);
+    }
+    let go = std::sync::Arc::new(tokio::sync::Barrier::new(conns.len()));
+    let mut tasks = Vec::new();
+    for (n, mut c) in conns.into_iter().enumerate() {
+        let go = go.clone();
+        tasks.push(tokio::spawn(async move {
+            let host = if n % 2 == 0 { "a.test" } else { "b.test" };
+            go.wait().await;
+            exchange(&mut c, &request(host, &format!("/r/{n}"))).await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 200);
+    }
+    settle(&anvil).await;
+    // `parsed` fails on a line that is not one whole JSON object.
+    let lines = parsed(&logs.join("shared.log"));
+    assert_eq!(lines.len(), 200);
+    let mut seen: Vec<(String, String)> = lines
+        .iter()
+        .map(|l| {
+            (
+                l["path"].as_str().unwrap().to_string(),
+                l["host"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    seen.sort();
+    let mut want: Vec<(String, String)> = (0..200)
+        .map(|n| {
+            let host = if n % 2 == 0 { "a.test" } else { "b.test" };
+            (format!("/r/{n}"), host.to_string())
+        })
+        .collect();
+    want.sort();
+    assert_eq!(seen, want);
+    assert_eq!(anvil.log.text(), "");
+    assert_eq!(
+        std::fs::read_dir(&logs).unwrap().count(),
+        1,
+        "one file for the two sites"
+    );
+}
+
+const SECRET_HEADERS: [(&str, &str); 4] = [
+    ("authorization", "Bearer s3cr3t-A"),
+    ("cookie", "sid=s3cr3t-B"),
+    ("x-payment", "s3cr3t-C"),
+    ("proxy-authorization", "s3cr3t-D"),
+];
+
+/// [security] The spec's verify item. Regression that fails it: a line carries a request
+/// header, a query string or any part of one, on a proxied answer, an error or a denial,
+/// over HTTP/1 or HTTP/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_headers_never_reach_the_file() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let tls = start_tls(&sites(up.addr, closed_port().await, &logs)).await;
+    let h1 = |path: &str| {
+        format!(
+            "GET {path}?token=s3cr3t-E HTTP/1.1\r\nHost: a.test\r\n\
+             Authorization: Bearer s3cr3t-A\r\nCookie: sid=s3cr3t-B\r\nX-PAYMENT: s3cr3t-C\r\n\
+             Proxy-Authorization: s3cr3t-D\r\nConnection: close\r\n\r\n"
+        )
+    };
+    // Proxied, denied by a site rule, and denied by the listener (stdout).
+    assert_eq!(exchange(&mut tls.h1().await, &h1("/pay")).await, 200);
+    assert_eq!(
+        exchange(&mut tls.h1().await, &h1("/healthz/blocked")).await,
+        204
+    );
+    assert_eq!(
+        exchange(&mut tls.h1().await, &h1("/listener-deny")).await,
+        403
+    );
+    assert_eq!(
+        tls.h2("/pay2?token=s3cr3t-E", &SECRET_HEADERS).await,
+        200,
+        "the HTTP/2 request"
+    );
+    assert_eq!(
+        tls.h2("/healthz/blocked?token=s3cr3t-E", &SECRET_HEADERS)
+            .await,
+        204
+    );
+    // The upstream did get the credentials: the requests really carried them.
+    let seen = up.seen();
+    assert_eq!(seen.len(), 2, "{}", seen.len());
+    assert!(
+        seen.iter()
+            .all(|r| r.header("authorization").as_deref() == Some("Bearer s3cr3t-A")),
+        "a request reached the upstream without its Authorization header"
+    );
+    let lines = file_lines(&logs.join("a.log"), 4).await;
+    settle(&tls.anvil).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let mut paths: Vec<&str> = lines.iter().map(|l| l["path"].as_str().unwrap()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        ["/healthz/blocked", "/healthz/blocked", "/pay", "/pay2"]
+    );
+    for (place, text) in [
+        ("the file", text_of(&logs.join("a.log"))),
+        ("stdout", tls.anvil.log.text()),
+    ] {
+        let lower = text.to_ascii_lowercase();
+        for banned in ["s3cr3t", "authorization", "cookie", "x-payment", "token"] {
+            assert!(!lower.contains(banned), "{place} holds {banned:?}");
+        }
+        assert!(!text.contains('?'), "{place} holds a query string");
+    }
+}
+
+/// [security] Regression that fails it: a client forges a second line, or a field of its
+/// own line, through its path: an encoded newline or quote that is decoded before it is
+/// written, or a raw quote written without escaping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encoded_newline_in_a_path_is_one_line() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(up.addr, closed_port().await, &logs)).await;
+    let forged = "{\"ts\":\"forged\",\"status\":200}";
+    for path in [
+        "/a%0Ab".to_string(),
+        "/a%0D%0Ab".to_string(),
+        "/a%22,%22status%22:200".to_string(),
+        "/a\",\"status\":299,\"x\":\"".to_string(),
+        format!("/a%0A{}", forged.replace('"', "%22")),
+    ] {
+        let before = (
+            text_of(&logs.join("a.log")).lines().count(),
+            anvil.log.text().lines().count(),
+        );
+        // Refused (400) or served: either way one line, wherever it goes.
+        let status = get(&anvil, "a.test", &path).await;
+        settle(&anvil).await;
+        let file = text_of(&logs.join("a.log"));
+        let stdout = anvil.log.text();
+        let new: Vec<&str> = file
+            .lines()
+            .skip(before.0)
+            .chain(stdout.lines().skip(before.1))
+            .collect();
+        assert_eq!(new.len(), 1, "{path:?} made {new:?}");
+        let line: serde_json::Value = serde_json::from_str(new[0]).expect("one JSON object");
+        assert_eq!(line["status"], status, "{path:?}: {line}");
+        assert_eq!(keys(&line).len(), KEYS.len(), "{path:?}: {line}");
+        // The path as received, when the head was parsed that far.
+        if !line["path"].is_null() {
+            assert_eq!(line["path"], path.as_str(), "{line}");
+        }
+        assert!(!file.contains("forged\",") && !stdout.contains("\"ts\":\"forged\""));
+    }
+    // At least the encoded quote is served and so reaches the site's file.
+    let file = parsed(&logs.join("a.log"));
+    assert!(
+        file.iter()
+            .any(|l| l["path"] == "/a%22,%22status%22:200" && l["status"] == 200),
+        "{file:?}"
+    );
+}
+
+/// Regression that fails it: only the HTTP/1 driver routes its lines; an HTTP/2 stream's
+/// line stays on stdout, and its skipped paths are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_lines_go_to_the_site_file() {
+    let up = upstream(|_| ok("hello")).await;
+    let (_tmp, logs) = log_dir();
+    let tls = start_tls(&sites(up.addr, closed_port().await, &logs)).await;
+    assert_eq!(tls.h2("/healthz", &[]).await, 200);
+    assert_eq!(tls.h2("/h2?q=1", &[]).await, 200);
+    assert_eq!(tls.h2("/healthz/blocked", &[]).await, 204);
+    let lines = file_lines(&logs.join("a.log"), 2).await;
+    settle(&tls.anvil).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let mut paths: Vec<&str> = lines.iter().map(|l| l["path"].as_str().unwrap()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/h2", "/healthz/blocked"]);
+    for line in &lines {
+        assert_eq!(line["proto"], "h2");
+        assert_eq!(line["host"], "a.test");
+        assert_eq!(keys(line).len(), KEYS.len());
+    }
+    assert_eq!(parsed(&logs.join("a.log")).len(), 2);
+    assert_eq!(tls.anvil.log.text(), "");
+}
+
+/// A writer whose `write` never returns: a disk or a mount that hangs.
+struct Stuck;
+
+impl std::io::Write for Stuck {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        loop {
+            std::thread::park();
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The spec's verify item. Regression that fails it: a request waits for room in its
+/// site's queue, or a line that found none is lost without being counted, or is moved to
+/// stdout instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn full_queue_never_blocks_a_request() {
+    let (_tmp, logs) = log_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, shared(&logs)).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+    // Site `a` writes to an output that never takes a byte, over a queue of one line.
+    let reload =
+        ReloadHandle::with_site_log_over(&loaded, policy, None, "a", Box::new(Stuck), 1).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let listeners = vec![ListenerSpec {
+        name: "http".into(),
+        socket,
+        tls: None,
+        http01: None,
+    }];
+    let stdout = LogBuf::default();
+    let access = AccessLog::new(Box::new(stdout.clone()));
+    tokio::spawn(serve(reload.clone(), listeners, access.clone()));
+    // On a plain thread: a tokio timer could not fire if the runtime's worker were blocked.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..50 {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 512];
+            while !got.ends_with(b"\r\n\r\na") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "closed before the response ended");
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(WAIT)
+        .expect("50 requests must finish while the site's file takes nothing");
+    // One line is with the writer and one is queued: every other one is counted as
+    // dropped (49 when the writer took its line only after the last request).
+    let (dropped, write_failed) = reload.site_log_counters_for_tests("a").unwrap();
+    assert!((48..=49).contains(&dropped), "{dropped} of 50 dropped");
+    assert_eq!(write_failed, 0);
+    tokio::task::spawn_blocking(move || access.flush_for_tests())
+        .await
+        .unwrap();
+    assert_eq!(stdout.text(), "", "a dropped line was moved to stdout");
+}
+
+/// [security] Regression that fails it: a link planted at a log file's name after the
+/// config was checked is followed, so anvil appends to a file outside its log directory.
+#[tokio::test]
+async fn start_refuses_a_symlinked_log_file() {
+    let (tmp, logs) = log_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anvil.toml");
+    std::fs::write(&path, shared(&logs)).unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+    // A file of the right owner, mode and link count, outside the log directory.
+    let outside = std::fs::canonicalize(tmp.path())
+        .unwrap()
+        .join("outside.log");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&outside, logs.join("shared.log")).unwrap();
+    let Err(e) = OpenedLogs::open(&loaded.config) else {
+        panic!("the log file was opened through a link");
+    };
+    let text = e.to_string();
+    assert!(
+        text.contains(&format!("log file {}", logs.join("shared.log").display())),
+        "{text}"
+    );
+    assert!(text.contains("symbolic link"), "{text}");
+    assert_eq!(text_of(&outside), "");
+    // The handle refuses the same start: no server comes up beside the link.
+    let policy = Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+    let Err(text) = ReloadHandle::new(&loaded, policy, None).map(|_| ()) else {
+        panic!("a handle was built over a linked log file");
+    };
+    assert!(text.contains("symbolic link"), "{text}");
+    // Positive control: with the link gone the same config opens.
+    std::fs::remove_file(logs.join("shared.log")).unwrap();
+    assert!(OpenedLogs::open(&loaded.config).is_ok());
+}
+
+const UPGRADE: &str = "GET /healthz/ws HTTP/1.1\r\nHost: a.test\r\n\
+Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n";
+
+const SWITCH: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+Upgrade: websocket\r\nSec-WebSocket-Accept: accepted\r\n\r\n";
+
+/// An open tunnel beneath the `skip` prefix: the client's and the upstream's ends.
+async fn tunnel(anvil: &Anvil, backend: &TcpListener) -> (Reader, Reader) {
+    let mut c = anvil.connect().await;
+    c.stream.write_all(UPGRADE.as_bytes()).await.unwrap();
+    let (stream, _) = tokio::time::timeout(WAIT, backend.accept())
+        .await
+        .expect("an upstream connection")
+        .unwrap();
+    let mut u = Reader::new(stream);
+    tokio::time::timeout(WAIT, u.read_head())
+        .await
+        .expect("the upgrade request in time")
+        .expect("the upgrade request");
+    u.stream.write_all(SWITCH.as_bytes()).await.unwrap();
+    let answer = tokio::time::timeout(WAIT, c.read_head())
+        .await
+        .expect("the 101 in time")
+        .expect("the 101");
+    assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+    (c, u)
+}
+
+/// Closes `r` with a reset instead of a clean close.
+fn reset(r: Reader) {
+    rustix::net::sockopt::set_socket_linger(&r.stream, Some(Duration::ZERO)).unwrap();
+    drop(r);
+}
+
+/// A WebSocket beneath a `skip` prefix is a 101, a status `skip` covers. Regression that
+/// fails it: a tunnel that ended by its idle timeout, a client abort or an upstream error
+/// is left out with the ones that ended cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_tunnel_that_ends_badly_is_logged() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_tmp, logs) = log_dir();
+    let config = sites(backend.local_addr().unwrap(), closed_port().await, &logs).replace(
+        "default_site = \"a\"",
+        "default_site = \"a\"\nupgrade_idle_timeout = \"1s\"",
+    );
+    let anvil = start(&config).await;
+    let file = logs.join("a.log");
+
+    // Closed cleanly by the client: a 101 with term `ok`, which `skip` leaves out.
+    let (mut c, mut u) = tunnel(&anvil, &backend).await;
+    c.stream.shutdown().await.unwrap();
+    assert!(u.closed().await, "the close was not passed on");
+    drop(u);
+    assert!(c.closed().await, "the tunnel stayed open");
+
+    // Ended by the idle timeout.
+    let (mut c, mut u) = tunnel(&anvil, &backend).await;
+    assert!(c.closed().await, "the idle tunnel's client side stays open");
+    assert!(u.closed().await);
+    let lines = file_lines(&file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["term"], "timeout");
+
+    // Reset by the client.
+    let (c, mut u) = tunnel(&anvil, &backend).await;
+    reset(c);
+    assert!(u.closed().await);
+    let lines = file_lines(&file, 2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["term"], "client_abort");
+
+    // Reset by the upstream.
+    let (mut c, u) = tunnel(&anvil, &backend).await;
+    reset(u);
+    assert!(c.closed().await);
+    let lines = file_lines(&file, 3).await;
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[2]["term"], "upstream_abort");
+
+    settle(&anvil).await;
+    let lines = parsed(&file);
+    assert_eq!(lines.len(), 3, "the cleanly closed tunnel was written");
+    for line in &lines {
+        assert_eq!(line["outcome"], "upgrade");
+        assert_eq!(line["status"], 101);
+        assert_eq!(line["path"], "/healthz/ws");
+    }
+    assert_eq!(anvil.log.text(), "");
+}
+
+/// Until a reload can open and retire files itself. Regression that fails it: a reload
+/// that adds, removes or moves a site's log file applies, and the site's lines go on to
+/// stdout or to the old file without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_changes_a_log_file_is_refused() {
+    let (_tmp, logs) = log_dir();
+    let site = |name: &str, log: Option<&str>, body: &str| {
+        let log = log.map_or(String::new(), |l| format!("access_log = {l}\n"));
+        format!(
+            "[sites.{name}]\n{log}[[sites.{name}.rules]]\n\
+             then = [{{ respond = {{ status = 200, body = \"{body}\" }} }}]\n"
+        )
+    };
+    let listener = "[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n\
+                    default_site = \"a\"\n[[listeners.rules]]\n\
+                    match = { host = \"b.test\" }\nthen = [{ site = \"b\" }]\n";
+    let file = |name: &str| format!("{{ file = \"{}\" }}", logs.join(name).display());
+    let config = |a: Option<&str>, b: Option<&str>, body: &str| {
+        format!("{}{}{listener}", site("a", a, body), site("b", b, body))
+    };
+    let anvil = start(&config(Some(&file("a.log")), None, "one")).await;
+    let body = |anvil: &Anvil| {
+        let addr = anvil.addr;
+        async move {
+            let mut c = Reader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+            c.stream
+                .write_all(request("a.test", "/").as_bytes())
+                .await
+                .unwrap();
+            String::from_utf8(read_response(&mut c, false).await.unwrap().body).unwrap()
+        }
+    };
+    let refused = |errs: Vec<String>, site: &str| {
+        assert!(
+            errs.iter().any(|e| e.contains(&format!("site {site:?}"))
+                && e.contains("access_log")
+                && e.contains("takes a restart")),
+            "{errs:?}"
+        );
+    };
+    let reload = |text: String| {
+        std::fs::write(&anvil.config_path, text).unwrap();
+        anvil.reload.reload()
+    };
+    // Added to a site that had none.
+    let errs = reload(config(Some(&file("a.log")), Some(&file("b.log")), "two"))
+        .await
+        .unwrap_err();
+    refused(errs, "b");
+    assert_eq!(body(&anvil).await, "one");
+    // Removed.
+    let errs = reload(config(None, None, "two")).await.unwrap_err();
+    refused(errs, "a");
+    // Moved to another file.
+    let errs = reload(config(Some(&file("other.log")), None, "two"))
+        .await
+        .unwrap_err();
+    refused(errs, "a");
+    assert_eq!(body(&anvil).await, "one");
+    // Nothing was created for a refused reload.
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1);
+    // Positive control: the same file with a `skip` added, and another answer, applies.
+    let skipping = format!(
+        "{{ file = \"{}\", skip = [{{ path_prefix = \"/healthz\" }}] }}",
+        logs.join("a.log").display()
+    );
+    reload(config(Some(&skipping), None, "two"))
+        .await
+        .expect("a reload that leaves the files alone applies");
+    assert_eq!(body(&anvil).await, "two");
+    // And the lines still reach the file.
+    settle(&anvil).await;
+    let lines = file_lines(&logs.join("a.log"), 3).await;
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(anvil.log.text(), "");
+}

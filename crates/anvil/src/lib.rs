@@ -17,8 +17,6 @@ mod payment;
 mod runtime;
 mod sandbox;
 mod server;
-#[cfg_attr(not(test), expect(dead_code, reason = "wired in the routing task"))]
-#[cfg_attr(test, allow(dead_code))]
 mod site_log;
 mod stick;
 mod systemd;
@@ -37,4 +35,5 @@ pub use server::{
     Http01, ListenerSpec, Listeners, Opened, Prepared, block_hangups, open, prepare, run,
     run_opened, run_with, serve, spawn_conn,
 };
+pub use site_log::OpenedLogs;
 pub use systemd::systemd_listeners;

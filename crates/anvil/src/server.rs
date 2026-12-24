@@ -7,6 +7,7 @@ use crate::dispatch::{Transport, handle_conn};
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
+use crate::site_log::{OpenedLogs, RequestLog};
 use anvil_capacity::{Capacity, Held, MemorySource, Refusal};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
@@ -23,8 +24,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Semaphore, watch};
 
-/// How long shutdown waits for the access log writer to finish.
-const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// How long shutdown waits for the access log writers to finish: stdout's and every site
+/// file's, side by side under this one limit.
+pub(crate) const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept (for example out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -63,6 +65,7 @@ pub(crate) struct Wiring {
 /// The config snapshot comes from `reload`, which can replace it while serving and add or
 /// remove listeners; the limits are the ones it started with, shared by every listener,
 /// those a reload adds included. Never returns on its own, even with no listener left.
+/// `log` is where lines go that no site's file takes ([`ReloadHandle::site_logs`]).
 pub async fn serve(
     reload: ReloadHandle,
     listeners: Vec<ListenerSpec>,
@@ -107,7 +110,10 @@ pub(crate) fn start_serving(
             limits.h2_handler_room_per_client,
         ),
         runtime: reload.runtime(),
-        log,
+        log: RequestLog {
+            stdout: log,
+            sites: reload.site_logs(),
+        },
         limits: conn_limits,
         h2_connection_window: limits.h2_connection_window,
         tables: reload.tables(),
@@ -777,6 +783,9 @@ pub struct Opened {
     /// The host's admission check: the open-file limit and memory source, read before
     /// `confine`.
     capacity: Arc<Capacity>,
+    /// The log directory and every site's log file, opened; their writer threads start
+    /// only once the process is confined.
+    site_logs: OpenedLogs,
 }
 
 impl Opened {
@@ -811,9 +820,16 @@ struct Certs {
 /// The first half of `run_with`, needing no async runtime and starting no thread: the
 /// listening sockets are bound (or taken from systemd; a binary upgrade takes them later),
 /// the certificate store is loaded, the DNS-01 credentials and the ACME trust roots are
-/// read, and the admin socket is made (not yet placed). Everything here may need a
-/// capability the process gives up afterwards.
+/// read, the admin socket is made (not yet placed), and the log directory and every site's
+/// log file are opened; a log file that cannot be opened safely stops the start, with an
+/// error that names it. Everything here may need a capability the process gives up
+/// afterwards.
 pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Result<Opened> {
+    // First: a start that fails here has bound nothing and made nothing else.
+    let site_logs = OpenedLogs::open(&loaded.config)?;
+    for warning in site_logs.warnings() {
+        tracing::warn!("access log directory: {warning}");
+    }
     let (sockets, upgrade_from) = match from {
         Listeners::Bind => (Sockets::Ready(bind_all(loaded)?), None),
         Listeners::Systemd(passed) => (Sockets::Ready(from_systemd(loaded, passed)?), None),
@@ -844,6 +860,7 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         guard: None,
         confined: false,
         capacity,
+        site_logs,
     })
 }
 
@@ -902,6 +919,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         guard,
         confined,
         capacity,
+        site_logs,
     } = opened;
     let limits = &loaded.config.global.limits;
     let mut handoff = None;
@@ -937,12 +955,19 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         }
         None => (None, None),
     };
-    let Prepared { reload, listeners } = prepare_with(loaded, policy, certs, sockets, acme_gate)?;
+    // The process is confined by now: the site files' writer threads start here.
+    let Prepared { reload, listeners } =
+        prepare_with(loaded, policy, certs, sockets, acme_gate, Some(site_logs))?;
     reload.set_capacity(capacity);
     if let Some(guard) = guard {
         reload.set_guard(guard);
     }
     let log = AccessLog::new(Box::new(io::stdout()));
+    // Every log the shutdown step ends: stdout and the site files.
+    let logs = RequestLog {
+        stdout: log.clone(),
+        sites: reload.site_logs(),
+    };
     let admin = match admin {
         // Without a handoff it is put in place now, before anything is accepted.
         Some((path, staged)) => match handoff {
@@ -987,7 +1012,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
                 drop(serving);
                 reload.shutdown_tarpits().await;
                 reload.shutdown_acme().await;
-                let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
+                drain_logs(logs).await;
                 return Err(io::Error::other(format!(
                     "upgrade handoff refused by the running anvil, which serves on: {why}"
                 )));
@@ -1066,13 +1091,27 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
     handle.shutdown_tarpits().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
     handle.shutdown_acme().await;
-    // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
-    // stdout may be stuck.
-    let drained = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
-    if !matches!(drained, Ok(true)) {
+    // Connection tasks still hold log handles, so ask the writers to drain and stop. Bounded:
+    // stdout or a log file's disk may be stuck.
+    if !drain_logs(logs).await {
         eprintln!("anvil: access log not fully written at shutdown");
     }
     result
+}
+
+/// The shutdown step for the logs, the same wherever `run_opened` ends: stdout and the
+/// site files are drained side by side, each for at most `LOG_DRAIN_WAIT`
+/// (`RequestLog::shutdown`). Names each file not fully written on stderr. Whether stdout
+/// was fully written.
+async fn drain_logs(logs: RequestLog) -> bool {
+    let (stdout_written, unwritten) = logs.shutdown(LOG_DRAIN_WAIT).await;
+    for file in unwritten {
+        eprintln!(
+            "anvil: access log {} not fully written at shutdown",
+            crate::site_log::shown(&file)
+        );
+    }
+    stdout_written
 }
 
 /// How long a new process waits, after `committed`, for the old one to say it no longer
@@ -1420,7 +1459,7 @@ pub fn prepare(
     sockets: Vec<(String, TcpListener)>,
 ) -> io::Result<Prepared> {
     let certs = open_certs(loaded, &policy)?;
-    prepare_with(loaded, policy, certs, sockets, None)
+    prepare_with(loaded, policy, certs, sockets, None, None)
 }
 
 /// The part of `prepare` that needs no async runtime and starts no thread: the ACME store
@@ -1469,13 +1508,16 @@ fn open_certs(loaded: &LoadedConfig, policy: &Policy) -> io::Result<Certs> {
 }
 
 /// `prepare` with `certs` already opened; with `acme_gate`, the ACME scheduler waits for it
-/// before it loads its account, and never starts if it is dropped unsent.
+/// before it loads its account, and never starts if it is dropped unsent. With
+/// `site_logs`, the log files `open` opened are the ones written; without, they are
+/// opened here.
 fn prepare_with(
     loaded: &LoadedConfig,
     policy: Policy,
     certs: Certs,
     sockets: Vec<(String, TcpListener)>,
     acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    site_logs: Option<OpenedLogs>,
 ) -> io::Result<Prepared> {
     let Certs {
         acme,
@@ -1517,7 +1559,11 @@ fn prepare_with(
         })
         .collect();
     let plan = crate::runtime::acme_plan(&policy);
-    let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
+    let reload = match site_logs {
+        Some(logs) => ReloadHandle::with_site_logs(loaded, policy, resolver, logs),
+        None => ReloadHandle::new(loaded, policy, resolver),
+    }
+    .map_err(io::Error::other)?;
     reload.set_wiring(wiring);
     if let (Some(settings), Some(store), Some(challenges), Some(roots)) =
         (acme, store, challenges, acme_roots)

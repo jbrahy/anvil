@@ -257,14 +257,10 @@ impl AccessLog {
 
     /// Stamps `ts` and `dur_ms` (from `start`) and queues the entry as one line.
     /// A full queue or a failed write drops the line: logging never ends a connection.
-    pub(crate) fn record(&self, mut entry: Entry<'_>, start: Instant) {
-        entry.ts = rfc3339_millis(time::OffsetDateTime::now_utc());
-        entry.dur_ms = millis(start.elapsed());
-        let Ok(mut line) = serde_json::to_vec(&entry) else {
-            return;
-        };
-        line.push(b'\n');
-        self.push_line(line);
+    pub(crate) fn record(&self, entry: Entry<'_>, start: Instant) {
+        if let Some(line) = encode(entry, start) {
+            self.push_line(line);
+        }
     }
 
     /// Queues the line of one state-changing admin command: its name and outcome only,
@@ -482,6 +478,17 @@ fn write_one(out: &mut dyn LineOut, line: &Vec<u8>, state: &State) {
     done_one(state, line.capacity());
 }
 
+/// Stamps `ts` and `dur_ms` (from `start`) and gives the entry as one line, its newline
+/// included; `None` when it cannot be written as JSON. The same line whichever output it
+/// goes to.
+pub(crate) fn encode(mut entry: Entry<'_>, start: Instant) -> Option<Vec<u8>> {
+    entry.ts = rfc3339_millis(time::OffsetDateTime::now_utc());
+    entry.dur_ms = millis(start.elapsed());
+    let mut line = serde_json::to_vec(&entry).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
 pub(crate) fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
@@ -619,6 +626,14 @@ pub(crate) struct Entry<'a> {
     pub bytes_upstream_to_client: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_ms: Option<u64>,
+    /// The site the request was routed to. Never written: it only picks the output
+    /// (`RequestLog`), and the line is the same wherever it goes.
+    #[serde(skip)]
+    pub site: Option<&'a str>,
+    /// The site's `access_log.skip` covers the path and the request was not denied. Never
+    /// written. Whether the line is left out is decided once it is complete.
+    #[serde(skip)]
+    pub skip: bool,
 }
 
 impl<'a> Entry<'a> {
@@ -646,6 +661,8 @@ impl<'a> Entry<'a> {
             bytes_client_to_upstream: None,
             bytes_upstream_to_client: None,
             tunnel_ms: None,
+            site: None,
+            skip: false,
         }
     }
 }
@@ -1292,5 +1309,96 @@ mod tests {
         assert!(!*with.state.reporter_finished.lock().unwrap());
         assert!(with.shutdown(SOON));
         assert!(*with.state.reporter_finished.lock().unwrap());
+    }
+
+    /// The keys the "Log fields" section of docs/running.md documents, from both tables.
+    fn documented_keys() -> std::collections::BTreeSet<String> {
+        let doc = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/running.md"
+        ));
+        let section = doc
+            .split_once("\n## Log fields\n")
+            .expect("the Log fields section")
+            .1;
+        let section = section.split_once("\n## ").map_or(section, |(s, _)| s);
+        let mut keys = std::collections::BTreeSet::new();
+        for row in section.lines().filter(|l| l.starts_with("| `")) {
+            let cell = row[1..].split('|').next().unwrap();
+            // Every second piece between backticks is a name.
+            for name in cell.split('`').skip(1).step_by(2) {
+                keys.insert(name.to_string());
+            }
+        }
+        keys
+    }
+
+    /// An entry with every key a line can have, as a request to a site would fill it.
+    fn full_entry<'a>() -> Entry<'a> {
+        let mut entry = Entry::new("http", "192.0.2.1".parse().unwrap());
+        entry.ts = "2026-11-18T11:06:40.007Z".to_string();
+        entry.method = Some("GET");
+        entry.host = Some("a.test");
+        entry.path = Some("/p");
+        entry.status = Some(200);
+        entry.upstream = Some("app");
+        entry.handler = Some("h");
+        entry.bytes_client_to_upstream = Some(1);
+        entry.bytes_upstream_to_client = Some(2);
+        entry.tunnel_ms = Some(3);
+        entry
+    }
+
+    /// "The line format is the existing JSON line, unchanged." Regression that fails it:
+    /// the site a line belongs to, or whether it could be skipped, is written into the
+    /// line, or a key is added, lost or moved.
+    #[test]
+    fn line_format_is_unchanged() {
+        let plain = serde_json::to_vec(&full_entry()).unwrap();
+        let mut routed = full_entry();
+        routed.site = Some("a");
+        routed.skip = true;
+        assert_eq!(serde_json::to_vec(&routed).unwrap(), plain);
+        assert_eq!(
+            String::from_utf8(plain.clone()).unwrap(),
+            "{\"ts\":\"2026-11-18T11:06:40.007Z\",\"listener\":\"http\",\
+             \"peer_ip\":\"192.0.2.1\",\"proto\":\"http/1.1\",\"client_ip\":\"192.0.2.1\",\
+             \"method\":\"GET\",\"host\":\"a.test\",\"path\":\"/p\",\"status\":200,\"bytes\":0,\
+             \"outcome\":\"error\",\"upstream\":\"app\",\"term\":\"ok\",\"dur_ms\":0,\
+             \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"limited\":null,\
+             \"handler\":\"h\",\"bytes_client_to_upstream\":1,\
+             \"bytes_upstream_to_client\":2,\"tunnel_ms\":3}"
+        );
+        let line: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        let keys: std::collections::BTreeSet<String> =
+            line.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, documented_keys());
+        assert!(!keys.contains("site") && !keys.contains("skip"));
+    }
+
+    /// `encode` is what `record` queues: the stamped entry as one line.
+    #[test]
+    fn encode_is_the_line_record_queues() {
+        let (log, written) = kept(true, 8, usize::MAX);
+        let start = Instant::now();
+        let mut entry = full_entry();
+        entry.site = Some("a");
+        entry.skip = true;
+        let line = encode(entry, start).expect("a line");
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
+        log.record(full_entry(), start);
+        assert!(log.shutdown(SOON));
+        let recorded = written.lock().unwrap().remove(0);
+        // Only the two stamps can differ between the two.
+        let stamped = |bytes: &[u8]| {
+            let mut v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let line = v.as_object_mut().unwrap();
+            assert_ne!(line["ts"], "2026-11-18T11:06:40.007Z", "ts was not stamped");
+            line.remove("ts");
+            line.remove("dur_ms");
+            v
+        };
+        assert_eq!(stamped(&line), stamped(&recorded));
     }
 }
