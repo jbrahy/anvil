@@ -647,3 +647,56 @@ pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
         .with_no_client_auth();
     Arc::new(cfg)
 }
+
+/// How many TCP sockets of this machine are in TIME_WAIT with loopback `port` at either
+/// end: closed, and keeping their port pair until the wait is over. Read from the system
+/// (`/proc/net/tcp` on Linux, `netstat` on macOS); `None` where neither is there.
+pub fn time_wait(port: u16) -> Option<usize> {
+    if cfg!(target_os = "linux") {
+        // "sl local_address rem_address st ...": addresses as HEXIP:HEXPORT, state 06.
+        let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+        // A table without one socket is a table that was not read: this process has
+        // listeners.
+        if table.lines().count() < 2 {
+            return None;
+        }
+        let hex = format!("{port:04X}");
+        let at_port = |addr: &str| addr.rsplit(':').next() == Some(hex.as_str());
+        Some(
+            table
+                .lines()
+                .skip(1)
+                .filter(|line| {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    f.len() > 3 && f[3] == "06" && (at_port(f[1]) || at_port(f[2]))
+                })
+                .count(),
+        )
+    } else if cfg!(target_os = "macos") {
+        // "tcp4 0 0 127.0.0.1.50000 127.0.0.1.8080 TIME_WAIT". (Asked for every
+        // protocol: with `-p tcp` it prints nothing when run from a test binary.)
+        let out = std::process::Command::new("netstat")
+            .arg("-an")
+            .output()
+            .ok()?;
+        let table = String::from_utf8_lossy(&out.stdout);
+        let tcp: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<&str>>())
+            .filter(|f| f.len() > 5 && f[0].starts_with("tcp"))
+            .collect();
+        // A table without one TCP socket is a table that was not read: this process
+        // has listeners.
+        if !out.status.success() || tcp.is_empty() {
+            return None;
+        }
+        let end = format!(".{port}");
+        Some(
+            tcp.iter()
+                .filter(|f| f[5] == "TIME_WAIT" && (f[3].ends_with(&end) || f[4].ends_with(&end)))
+                .count(),
+        )
+    } else {
+        None
+    }
+}

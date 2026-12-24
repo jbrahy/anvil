@@ -1138,6 +1138,10 @@ struct ConnUpstream {
     seen: Arc<std::sync::Mutex<Vec<OnConn>>>,
     /// Requests whose every step has run.
     done: Arc<AtomicUsize>,
+    /// Connections accepted, and connections this side is finished with (the peer
+    /// closed or reset, or the script closed).
+    accepted: Arc<AtomicUsize>,
+    ended: Arc<AtomicUsize>,
 }
 
 impl ConnUpstream {
@@ -1188,6 +1192,9 @@ where
     let done = Arc::new(AtomicUsize::new(0));
     let reply = Arc::new(reply);
     let (all, all_done) = (seen.clone(), done.clone());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(AtomicUsize::new(0));
+    let (all_accepted, all_ended) = (accepted.clone(), ended.clone());
     tokio::spawn(async move {
         let mut next = 0;
         loop {
@@ -1196,8 +1203,9 @@ where
             };
             let conn = next;
             next += 1;
+            all_accepted.fetch_add(1, Ordering::SeqCst);
             let (reply, seen, done) = (reply.clone(), all.clone(), all_done.clone());
-            let tls = tls.clone();
+            let (tls, ended) = (tls.clone(), all_ended.clone());
             tokio::spawn(async move {
                 match tls {
                     None => serve_conn(stream, conn, &*reply, &seen, &done).await,
@@ -1207,10 +1215,18 @@ where
                         }
                     }
                 }
+                // The stream is dropped, and so closed, before this is counted.
+                ended.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
-    ConnUpstream { addr, seen, done }
+    ConnUpstream {
+        addr,
+        seen,
+        done,
+        accepted,
+        ended,
+    }
 }
 
 /// Reads requests from one connection of a `ConnUpstream` and runs `reply` for each.
@@ -1796,5 +1812,104 @@ async fn interim_responses_are_not_the_answer() {
         assert_eq!(got.status, 200, "{what}: {got:?}");
         assert_eq!(users_seen(&rig), ["ada"], "{what}");
         auth.assert_one_question_per_connection(4, &what);
+    }
+}
+
+// No closed connection is left waiting on a port.
+
+impl Sent {
+    /// The client gives the request up before it is answered: an HTTP/1 client closes
+    /// its connection, an HTTP/2 client resets the stream and keeps the connection.
+    fn leave(self) -> Option<tokio::task::JoinHandle<Result<(), h2::Error>>> {
+        match self {
+            Sent::H1(_) => None,
+            Sent::H2(response, conn) => {
+                drop(response);
+                Some(conn)
+            }
+        }
+    }
+}
+
+/// [S] Regression caught: a question's connection is closed in the ordinary way, so
+/// whenever anvil is the side that closes first (the auth service keeps connections
+/// open, the question timed out, its client left) the connection's local port is held
+/// for the TCP wait time, 30 to 60 s. Clients who are not logged in can then use up the
+/// local ports towards the auth service, and every gated request is a 503. A question's
+/// connection is reset instead: here answered, timed-out and abandoned questions, to a
+/// plain and to a TLS auth service that never closes first, leave no socket waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_leaves_no_socket_waiting() {
+    for tls in [false, true] {
+        for (proto, path) in WAYS {
+            let what = format!("{proto:?} {path} tls={tls}");
+            let (release, held) = hold();
+            let script = move |_: usize, q: &Recorded| {
+                let uri = q.header("x-forwarded-uri").unwrap_or_default();
+                let mut steps = Vec::new();
+                if uri.ends_with("?hold") {
+                    steps.push(Step::Until(held.clone()));
+                }
+                steps.push(Step::Write(verdict(q).to_vec()));
+                steps
+            };
+            let (auth, auth_keys) = if tls {
+                let certs = tempfile::tempdir().unwrap();
+                Ca::new().write_leaf(certs.path(), "up", &["a.test"]);
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_tls(certs.path(), None));
+                let keys = "\n[upstreams.auth.tls]\nverify = false\n";
+                (conn_upstream_on(Some(acceptor), script).await, keys)
+            } else {
+                (conn_upstream(script).await, "")
+            };
+            let opts = Opts {
+                fa: "timeout = \"300ms\"".into(),
+                auth_keys: auth_keys.into(),
+                ..Opts::default()
+            };
+            let rig = rig(proto, auth.addr, &opts).await;
+            let asked = |n: usize| {
+                let auth = &auth;
+                async move {
+                    until("the question arrives", || auth.questions().len() == n).await;
+                }
+            };
+
+            // Timed out: anvil gives the question up.
+            rig.refused(&format!("{path}?hold"), 0, &["upstream_timeout"])
+                .await;
+            // The client leaves while the question is out.
+            let left = rig.send(&format!("{path}?hold")).await;
+            asked(2).await;
+            let conn = left.leave();
+            // anvil has dealt with the request: its line is written.
+            rig.line(1).await;
+            // Answered: allowed, then refused by the auth service.
+            let got = rig.get(&format!("{path}?ok")).await;
+            assert_eq!(got.status, 200, "{what}: {got:?}");
+            assert_denied(&rig, path, 3).await;
+            // Now the auth service answers the two it held, to nobody, and sees its
+            // connections ended by anvil: it was never the first to close.
+            release.send(true).unwrap();
+            until("the auth service's connections end", || {
+                auth.ended.load(Ordering::SeqCst) == 4
+            })
+            .await;
+            assert_eq!(auth.accepted.load(Ordering::SeqCst), 4, "{what}");
+            auth.assert_one_question_per_connection(4, &what);
+            match time_wait(auth.addr.port()) {
+                Some(waiting) => assert_eq!(waiting, 0, "{what}: sockets in TIME_WAIT"),
+                // macOS gives a test binary no TCP sockets to list. The port is printed
+                // so that it can be looked up by hand (`netstat -an | grep TIME_WAIT`)
+                // within the 30 s such a socket would wait.
+                None => eprintln!(
+                    "{what}: the socket table cannot be read here; not checked (auth port {})",
+                    auth.addr.port()
+                ),
+            }
+            if let Some(conn) = conn {
+                conn.abort();
+            }
+        }
     }
 }

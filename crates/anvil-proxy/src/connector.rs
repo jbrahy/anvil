@@ -53,10 +53,11 @@ pub(crate) struct UpstreamConnector {
     live: Arc<AtomicUsize>,
     /// `None` is cleartext.
     tls: Option<(TlsConnector, Sni)>,
-    /// Whether each connection looks for an answer head that states its end twice (see
-    /// `HeadCheck`) and says what it found in the response (`AnswerEnd`). Off for the
-    /// pooled client.
-    one_end: bool,
+    /// Whether a connection carries one request and nothing else (`send_once`). Such a
+    /// connection looks for an answer head that states its end twice (see `HeadCheck`)
+    /// and says what it found in the response (`AnswerEnd`), and it is closed with a
+    /// reset (see `Checked`). Off for the pooled client.
+    single_use: bool,
 }
 
 impl UpstreamConnector {
@@ -73,16 +74,16 @@ impl UpstreamConnector {
             limiter,
             live,
             tls,
-            one_end: false,
+            single_use: false,
         }
     }
 
     /// This connector, for connections that carry one request and whose response says
     /// whether its head had both a `Content-Length` and a `Transfer-Encoding`
     /// (`AnswerEnd`). They are counted in `live`, apart from the pooled connections, under
-    /// the same cap.
+    /// the same cap, and each is closed with a reset.
     pub(crate) fn single_use(mut self, live: Arc<AtomicUsize>) -> Self {
-        self.one_end = true;
+        self.single_use = true;
         self.live = live;
         self
     }
@@ -160,6 +161,11 @@ impl Service<Uri> for UpstreamConnector {
             let tcp = match tokio::time::timeout(this.connect_timeout, server.dial()).await {
                 Ok(Ok(t)) => {
                     server.connect_succeeded();
+                    if this.single_use {
+                        // Reset when it is dropped (see `Checked`). Set before a byte
+                        // is sent; a connection that cannot have it is not used.
+                        t.set_zero_linger()?;
+                    }
                     t
                 }
                 Ok(Err(e)) => {
@@ -187,7 +193,7 @@ impl Service<Uri> for UpstreamConnector {
             };
             let open = Open::new(&server.operator);
             let check = this
-                .one_end
+                .single_use
                 .then(|| (HeadCheck::default(), AnswerEnd::default()));
             let stream = Checked { stream, check };
             Ok(Conn(TokioIo::new(stream), permit, open, held))
@@ -255,7 +261,26 @@ impl AnswerEnd {
 }
 
 /// A `Stream` whose answer heads are read by a `HeadCheck` on their way to the HTTP
-/// client, when it has one.
+/// client, when it has one: then it is a `send_once` connection.
+///
+/// A `send_once` connection is closed with a reset, never with the ordinary exchange. It
+/// is used once, so anvil closes one per request, and it closes first whenever the
+/// request is given up (its client left, the time ran out, the answer was refused) or
+/// the server keeps connections open. A socket closed first in the ordinary way keeps
+/// its local port for the TCP wait time, 30 to 60 s; a client that is not logged in
+/// could use up the ports towards the server that way, and every request after that
+/// would fail to connect. So the socket has zero linger, set at the dial: when it is
+/// dropped it is reset and gone. And the shutdown the HTTP client asks for before it
+/// drops a connection does nothing here. A real shutdown sends a FIN; a server that
+/// answers it with its own FIN before the drop puts the socket into the wait all the
+/// same (measured on Linux: 66 of 40000 connections were left waiting with the shutdown
+/// in place, none without it). Nothing unsent is lost for a request that was answered,
+/// since the server has read it; an abandoned request is abandoned.
+///
+/// The cost: the server sees a reset where it would see a close, a TLS server gets no
+/// close notice, and the wait that guards a port pair against segments of the old
+/// connection is given up (sequence numbers make a false match very unlikely, and TLS
+/// rules it out).
 pub(crate) struct Checked {
     stream: Stream,
     check: Option<(HeadCheck, AnswerEnd)>,
@@ -293,7 +318,13 @@ impl AsyncWrite for Checked {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        if this.check.is_some() {
+            // A `send_once` connection is not shut down: the drop resets it (see
+            // `Checked`).
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 

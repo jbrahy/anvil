@@ -693,3 +693,61 @@ async fn send_once_reports_an_end_stated_twice() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"ok");
 }
+
+/// Regression caught: a `send_once` connection is reset when it is dropped, and a
+/// request larger than one segment (here about 400 kB of headers, read slowly by the
+/// server) is cut by that reset before the server has it all, or its answer is lost.
+/// The server never closes first, so every connection here is closed by the reset.
+#[tokio::test]
+async fn send_once_sends_a_large_request_whole_before_it_resets() {
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                // The head, a few kilobytes at a time, letting other tasks run between.
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0u8; 4096];
+                    match s.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let body = buf.len().to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if s.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Until the client ends the connection.
+                let mut rest = [0u8; 64];
+                while matches!(s.read(&mut rest).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    let value: &'static str = Box::leak("v".repeat(8000).into_boxed_str());
+    let names: Vec<String> = (0..50).map(|i| format!("x-large-{i}")).collect();
+    let headers: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), value)).collect();
+    for i in 0..20 {
+        let resp = ups
+            .send_once("u", &h, req(Method::GET, "/q", &headers, ""))
+            .await
+            .unwrap_or_else(|e| panic!("request {i}: {e:?}"));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let seen: usize = std::str::from_utf8(&body).unwrap().parse().unwrap();
+        // Every header arrived: 50 values of 8000 bytes, plus names and the rest.
+        assert!(
+            seen > 50 * 8000,
+            "request {i}: the server read {seen} bytes"
+        );
+    }
+}
