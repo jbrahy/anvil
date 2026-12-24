@@ -478,8 +478,23 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             let AuthAnswer { parts, term } = *answer;
             log.term = term;
             log.outcome = parts.outcome;
-            // Task 9 reserves this body
-            return Ok(local(parts, &method, log, limit));
+            // A refusal page is whole in memory until the client takes it, and a client
+            // can open many streams and take nothing: its room is reserved, without
+            // waiting, since a stream that waited would hold the page uncounted. An answer
+            // that sends no body (none, or a HEAD's) holds nothing and needs no room.
+            if parts.body.is_empty() || bodyless(&method, parts.status) {
+                return Ok(local(parts, &method, log, limit));
+            }
+            let room = &ctx.shared.room;
+            let Some(held) = room.try_reserve(&ctx.room, decision.client_ip, parts.body.len())
+            else {
+                drop(parts);
+                log.fail(Term::HandlerLimit);
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                let parts = error_parts(status, Some(&decision), Some(&facts));
+                return Ok(local(parts, &method, log, limit));
+            };
+            return Ok(local_held(parts, &method, log, limit, Some(held)));
         }
     };
     match &decision.outcome {

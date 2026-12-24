@@ -8,6 +8,7 @@ use bytes::Bytes;
 use common::forward_auth::*;
 use common::*;
 use http::Request;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 /// An auth service that never gives a verdict: every request is a 500.
@@ -115,12 +116,22 @@ struct H2 {
     auth: Upstream,
     send: h2::client::SendRequest<Bytes>,
     conn: tokio::task::JoinHandle<Result<(), h2::Error>>,
+    ca: Ca,
     _dir: tempfile::TempDir,
 }
 
 async fn h2_setup(
     auth_reply: impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static,
     fa: &str,
+) -> H2 {
+    h2_setup_with(auth_reply, fa, "").await
+}
+
+/// `h2_setup`, with `extra` appended to the config.
+async fn h2_setup_with(
+    auth_reply: impl Fn(&Recorded) -> Vec<Step> + Send + Sync + 'static,
+    fa: &str,
+    extra: &str,
 ) -> H2 {
     let app = upstream(|_| ok(APP_BODY)).await;
     let auth = upstream(auth_reply).await;
@@ -131,7 +142,7 @@ async fn h2_setup(
     let config = format!(
         "[tls]\ncert_dir = \"{}\"\ndefault_cert = \"a\"\n\n{}",
         certs.display(),
-        cfg(app.addr, auth.addr, fa, "").replace(
+        cfg(app.addr, auth.addr, fa, extra).replace(
             "bind = [\"127.0.0.1:0\"]",
             "bind = [\"127.0.0.1:0\"]\ntls = \"auto\"",
         )
@@ -153,11 +164,31 @@ async fn h2_setup(
         auth,
         send,
         conn,
+        ca,
         _dir: dir,
     }
 }
 
+type H2Conn = (
+    h2::client::SendRequest<Bytes>,
+    tokio::task::JoinHandle<Result<(), h2::Error>>,
+);
+
 impl H2 {
+    /// One more connection, whose streams take `window` bytes of a body and then no more
+    /// unless the test releases them.
+    async fn connect(&self, window: u32) -> H2Conn {
+        let c = tls_connect(self.anvil.addr, self.ca.client_config(&[b"h2"]), "a.test")
+            .await
+            .unwrap();
+        let (send, conn) = h2::client::Builder::new()
+            .initial_window_size(window)
+            .handshake::<_, Bytes>(c.stream)
+            .await
+            .unwrap();
+        (send, tokio::spawn(conn))
+    }
+
     /// One request: the status and the whole body. No interim response may come first
     /// and the stream must end cleanly.
     async fn ask(
@@ -1404,5 +1435,131 @@ async fn h2_reset_during_the_gate_names_no_upstream() {
     release.send(true).unwrap();
     until("the auth connection closes", || t.auth.live() == 0).await;
     assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    t.conn.abort();
+}
+
+/// The response head of one request without a body on `send`, its body left untaken.
+async fn h2_head(
+    send: &h2::client::SendRequest<Bytes>,
+    method: &str,
+    path: &str,
+) -> http::Response<h2::RecvStream> {
+    h2_head_within(send, method, path, WAIT).await
+}
+
+/// `h2_head`, waiting up to `wait` for the response.
+async fn h2_head_within(
+    send: &h2::client::SendRequest<Bytes>,
+    method: &str,
+    path: &str,
+    wait: Duration,
+) -> http::Response<h2::RecvStream> {
+    let req = Request::builder()
+        .method(method)
+        .uri(format!("https://a.test{path}"))
+        .body(())
+        .unwrap();
+    let mut send = send.clone().ready().await.unwrap();
+    let (resp, _) = send.send_request(req, true).unwrap();
+    tokio::time::timeout(wait, resp)
+        .await
+        .expect("a response")
+        .unwrap()
+}
+
+/// [S] (R19) Regression caught: a refusal page on HTTP/2 is held for a client that does
+/// not take it without being counted, so a client that opens streams and takes nothing
+/// makes anvil hold more than `h2_handler_room`; or a refusal waits for room, holding its
+/// page uncounted while it waits; or a refusal without a body is refused for want of room
+/// it does not need; or the room never comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_deny_body_is_reserved_at_the_limit() {
+    const PAGE: usize = 65536;
+    const ROOM: usize = 1_048_576;
+    let t = h2_setup_with(
+        |q| match q.header("x-forwarded-uri").as_deref() {
+            Some("/empty") => answer(401, &[], b""),
+            _ => answer(401, &[("Content-Type", "text/html")], &page(PAGE)),
+        },
+        "",
+        &format!(
+            "[global.limits]\nh2_handler_room = {ROOM}\nh2_handler_room_per_client = {ROOM}\n\
+             body_timeout = \"5s\"\n"
+        ),
+    )
+    .await;
+
+    // Sixteen pages, the whole room, on streams that take one byte each.
+    let (stuck, stuck_conn) = t.connect(1).await;
+    let mut untaken = Vec::new();
+    for i in 0..ROOM / PAGE {
+        let r = h2_head(&stuck, "GET", "/page").await;
+        assert_eq!(r.status(), 401, "stream {i}");
+        untaken.push(r);
+    }
+    assert_eq!(untaken.len(), 16);
+
+    // The seventeenth, on another connection: refused at once, not after a wait for room.
+    // A wait for room would end at `body_timeout`, so the answer is waited for longer
+    // than that and its time is what is judged.
+    let (other, other_conn) = t.connect(65_535).await;
+    let asked = std::time::Instant::now();
+    let r = h2_head_within(&other, "GET", "/page", 3 * WAIT).await;
+    let took = asked.elapsed();
+    assert_eq!(r.status(), 503);
+    assert!(r.headers().get("www-authenticate").is_none(), "{r:?}");
+    assert_eq!(r.headers()["content-length"], "0", "{r:?}");
+    let mut body = r.into_body();
+    let end = tokio::time::timeout(WAIT, body.data()).await.expect("end");
+    assert!(end.is_none(), "a body: {end:?}");
+    assert!(
+        took < Duration::from_millis(500),
+        "the 503 took {took:?}: it waited for room"
+    );
+    let lines = t.anvil.log.lines(1).await;
+    let line = lines
+        .iter()
+        .find(|l| l["status"] == 503)
+        .unwrap_or_else(|| panic!("no 503 in {lines:?}"));
+    assert_gate_line(line, "denied", "handler_limit", Some("auth"));
+    assert_eq!(line["proto"], "h2", "{line}");
+
+    // A refusal that sends no body needs no room.
+    let r = h2_head(&other, "GET", "/empty").await;
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["content-length"], "0", "{r:?}");
+    let r = h2_head(&other, "HEAD", "/page").await;
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["content-length"], "65536", "{r:?}");
+    assert!(r.into_body().is_end_stream());
+    // Neither took any: a page is still refused.
+    assert_eq!(h2_head(&other, "GET", "/page").await.status(), 503);
+
+    // The sixteen go away and their room comes back.
+    drop(untaken);
+    drop(stuck);
+    stuck_conn.abort();
+    let back = tokio::time::timeout(WAIT, async {
+        loop {
+            let r = h2_head(&other, "GET", "/page").await;
+            if r.status() == 401 {
+                return r;
+            }
+            assert_eq!(r.status(), 503);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the room comes back");
+    let mut body = back.into_body();
+    let mut got = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(WAIT, body.data()).await.expect("body") {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        got.extend_from_slice(&chunk);
+    }
+    assert!(got == page(PAGE), "the page differs: {} bytes", got.len());
+    assert!(t.app.seen().is_empty(), "{:?}", t.app.seen());
+    other_conn.abort();
     t.conn.abort();
 }

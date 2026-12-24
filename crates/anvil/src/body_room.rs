@@ -93,6 +93,35 @@ impl Room {
             _client: Some(client),
         })
     }
+
+    /// Like `reserve`, without waiting: `None` at once when the connection's share, the
+    /// client's share or the total is short. Whatever it took before the short one is
+    /// given back. For an answer that is already whole in memory: waiting for room would
+    /// hold it uncounted.
+    pub fn try_reserve(&self, conn: &ConnRoom, client: IpAddr, len: usize) -> Option<Held> {
+        let len = len.min(anvil_handlers::MAX_RESPONSE_BODY);
+        if len == 0 {
+            return Some(Held {
+                permits: None,
+                _client: None,
+            });
+        }
+        let n = u32::try_from(len).expect("1 MiB fits");
+        // As `reserve`: a proxy's connection carries many clients.
+        let own = if anvil_proxy::client_share(conn.peer) == anvil_proxy::client_share(client) {
+            Some(conn.own.clone().try_acquire_many_owned(n).ok()?)
+        } else {
+            None
+        };
+        let client = self.client(client);
+        // A `?` below drops the permits taken above it, which gives them back.
+        let mine = client.clone().try_acquire_many_owned(n).ok()?;
+        let total = self.total.clone().try_acquire_many_owned(n).ok()?;
+        Some(Held {
+            permits: Some([own, Some(mine), Some(total)]),
+            _client: Some(client),
+        })
+    }
 }
 
 /// One connection's share, for the client at its other end.
@@ -259,6 +288,97 @@ mod tests {
         assert_eq!(room.total.available_permits(), TOTAL - 10);
         held.shrink(0);
         assert_eq!(room.total.available_permits(), TOTAL);
+    }
+
+    /// The largest refusal page `try_reserve` is asked for.
+    const PAGE: usize = 65536;
+
+    /// Regression caught: more is handed out without waiting than the room has, or room
+    /// given back is not handed out again. No runtime: a call that waited would panic.
+    #[test]
+    fn try_reserve_at_the_limit() {
+        let room = Room::new(2 * PAGE, 2 * PAGE);
+        let client = ip("192.0.2.1");
+        let conn = room.conn_room(client);
+        let one = room.try_reserve(&conn, client, PAGE).expect("the first");
+        let _two = room.try_reserve(&conn, client, PAGE).expect("the second");
+        assert_eq!(room.total.available_permits(), 0);
+        assert!(room.try_reserve(&conn, client, PAGE).is_none());
+        assert!(room.try_reserve(&conn, client, 1).is_none());
+        drop(one);
+        assert!(room.try_reserve(&conn, client, PAGE).is_some());
+    }
+
+    /// [S] Regression caught: a refused reservation keeps what it took before the step
+    /// that was short, so every refusal shrinks the connection's or the client's share
+    /// until nothing is left of it.
+    #[test]
+    fn try_reserve_gives_back_what_it_took_when_a_later_step_is_short() {
+        // Short on the total: the connection's and the client's share come back.
+        let room = Room::new(PAGE, 2 * PAGE);
+        let client = ip("192.0.2.1");
+        let conn = room.conn_room(client);
+        let _held = room.try_reserve(&conn, client, PAGE).expect("the first");
+        for _ in 0..3 {
+            assert!(room.try_reserve(&conn, client, PAGE).is_none());
+            assert_eq!(conn.own.available_permits(), 2 * PAGE - PAGE);
+            assert_eq!(room.client(client).available_permits(), 2 * PAGE - PAGE);
+            assert_eq!(room.total.available_permits(), 0);
+        }
+        // Short on the client's share: the second connection's own share comes back.
+        let room = Room::new(MIB, PAGE);
+        let first = room.conn_room(client);
+        let second = room.conn_room(client);
+        let _held = room.try_reserve(&first, client, PAGE).expect("the first");
+        for _ in 0..3 {
+            assert!(room.try_reserve(&second, client, PAGE).is_none());
+            assert_eq!(second.own.available_permits(), PAGE);
+            assert_eq!(room.client(client).available_permits(), 0);
+            assert_eq!(room.total.available_permits(), MIB - PAGE);
+        }
+    }
+
+    /// Regression caught: an answer without a body is refused when the room is full.
+    #[test]
+    fn try_reserve_of_nothing_needs_no_room() {
+        let room = Room::new(PAGE, PAGE);
+        let client = ip("192.0.2.1");
+        let conn = room.conn_room(client);
+        let _held = room.try_reserve(&conn, client, PAGE).expect("all of it");
+        assert!(room.try_reserve(&conn, client, 1).is_none());
+        assert!(room.try_reserve(&conn, client, 0).is_some());
+        assert_eq!(conn.own.available_permits(), 0);
+    }
+
+    /// Regression caught: a client behind a proxy uses up the proxy connection's own
+    /// share, so the proxy's other clients are refused; or its own share is not counted.
+    #[test]
+    fn try_reserve_skips_the_connection_share_for_another_client() {
+        let room = Room::new(MIB, 2 * PAGE);
+        let (proxy, client) = (ip("198.51.100.1"), ip("192.0.2.1"));
+        let conn = room.conn_room(proxy);
+        let _one = room.try_reserve(&conn, client, PAGE).expect("the first");
+        let _two = room.try_reserve(&conn, client, PAGE).expect("the second");
+        assert_eq!(conn.own.available_permits(), 2 * PAGE);
+        assert_eq!(room.client(client).available_permits(), 0);
+        assert_eq!(room.total.available_permits(), MIB - 2 * PAGE);
+        assert!(room.try_reserve(&conn, client, PAGE).is_none());
+        assert_eq!(conn.own.available_permits(), 2 * PAGE);
+        // The proxy's next client is not kept out by the first.
+        assert!(room.try_reserve(&conn, ip("192.0.2.2"), PAGE).is_some());
+    }
+
+    /// Regression caught: a length over the largest answer breaks the count.
+    #[test]
+    fn try_reserve_caps_the_length_as_reserve_does() {
+        let room = default_room();
+        let client = ip("192.0.2.1");
+        let conn = room.conn_room(client);
+        let _held = room.try_reserve(&conn, client, usize::MAX).expect("room");
+        assert_eq!(
+            room.total.available_permits(),
+            TOTAL - anvil_handlers::MAX_RESPONSE_BODY
+        );
     }
 
     /// Regression caught: clients that came and went stay in the map.
