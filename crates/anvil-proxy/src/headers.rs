@@ -25,8 +25,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// `X-Forwarded-For` and `X-Forwarded-Proto`, removes `Forwarded` and the
 /// `CLIENT_FORWARDING_HEADERS`, sets Host from the validated request, then
 /// applies the decision's request ops. With `upgrade`
-/// (an upgrade candidate, see `is_upgrade_request`) the client's `Connection` and
-/// `Upgrade` are kept as sent.
+/// (an upgrade candidate, see `is_upgrade_request`) the client's `Upgrade` is kept as
+/// sent and `Connection` is anvil's own `upgrade`, never the client's.
 pub fn upstream_request_headers(
     client: &HeaderMap,
     valid: &ValidRequest,
@@ -71,7 +71,7 @@ pub fn forwarded_client_headers(
 /// The sanitizing both views share: the client's headers without names that contain `_`,
 /// hop-by-hop fields, framing, `Forwarded` and the `CLIENT_FORWARDING_HEADERS`, with
 /// `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP` and Host as anvil states them.
-/// With `upgrade` the client's `Connection` and `Upgrade` are kept as sent.
+/// With `upgrade` the client's `Upgrade` is kept as sent and `Connection: upgrade` is set.
 fn sanitized(
     client: &HeaderMap,
     valid: &ValidRequest,
@@ -87,10 +87,12 @@ fn sanitized(
     }
     strip_hop_by_hop(&mut h);
     if upgrade {
-        for name in [CONNECTION, UPGRADE] {
-            for value in client.get_all(&name) {
-                h.append(name.clone(), value.clone());
-            }
+        // anvil states the switch itself. The client's `Connection` never goes upstream:
+        // a token in it could name a header anvil, a rule or an auth service states, and
+        // an app that obeys `Connection` would drop that header (RFC 9110 section 7.6.1).
+        h.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        for value in client.get_all(UPGRADE) {
+            h.append(UPGRADE, value.clone());
         }
     }
     h.remove(CONTENT_LENGTH);
@@ -693,10 +695,66 @@ mod tests {
                 "x-forwarded-for: 203.0.113.9",
                 "upgrade: websocket",
                 "x-forwarded-proto: https",
-                "connection: x-secret, upgrade",
+                "connection: upgrade",
                 "x-real-ip: 203.0.113.9",
             ]
         );
+    }
+
+    /// [S] Regression caught: on an upgrade the client's `Connection` goes upstream as
+    /// sent, so a token in it names a header anvil, a rule or the auth service states
+    /// (`X-Forwarded-For`, `X-User`) and an app that obeys `Connection` drops that header
+    /// (RFC 9110 section 7.6.1). anvil states the switch itself: one `Connection` with
+    /// the one token `upgrade`, however the client spelled, spread or padded its own,
+    /// and the client's `Upgrade` values as sent.
+    #[test]
+    fn upgrade_connection_is_anvils_own() {
+        for connection in [
+            &["upgrade"][..],
+            &["Upgrade"],
+            &["keep-alive, Upgrade"],
+            &["UPGRADE , close"],
+            &["keep-alive", "Upgrade"],
+            &["upgrade", "upgrade"],
+            &["Upgrade, X-User"],
+            &["x-forwarded-for, upgrade, x-real-ip, x-rule, host"],
+            &["x-user", "upgrade"],
+        ] {
+            let mut c = hm(&[
+                ("host", "a.test"),
+                ("upgrade", "WebSocket"),
+                ("upgrade", "IRC/6.9"),
+                ("x-user", "mallory"),
+            ]);
+            for value in connection {
+                c.append("connection", HeaderValue::from_str(value).unwrap());
+            }
+            let ops = vec![HeaderOp::Set(
+                HeaderName::from_static("x-rule"),
+                Template::parse("r").unwrap(),
+            )];
+            let h = upstream_request_headers(&c, &valid("a.test"), &decision(ops), "http", true)
+                .unwrap();
+            let all = |name: &str| -> Vec<&str> {
+                h.get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect()
+            };
+            assert_eq!(all("connection"), ["upgrade"], "{connection:?}");
+            assert_eq!(all("upgrade"), ["WebSocket", "IRC/6.9"], "{connection:?}");
+            // What anvil and the rule state is there, and nothing names it.
+            assert_eq!(all("x-forwarded-for"), ["203.0.113.9"], "{connection:?}");
+            assert_eq!(all("x-real-ip"), ["203.0.113.9"], "{connection:?}");
+            assert_eq!(all("x-rule"), ["r"], "{connection:?}");
+            assert_eq!(all("host"), ["a.test"], "{connection:?}");
+        }
+        // Without the flag neither header goes upstream.
+        let c = hm(&[("connection", "upgrade"), ("upgrade", "websocket")]);
+        let h = upstream_request_headers(&c, &valid("a.test"), &decision(vec![]), "http", false)
+            .unwrap();
+        assert!(h.get("connection").is_none());
+        assert!(h.get("upgrade").is_none());
     }
 
     /// With no rule op the two views are one: same headers, same values, same order.

@@ -2772,7 +2772,8 @@ A request is an upgrade candidate when all of these hold. Otherwise `Connection`
 - No payment is required of it (the [x402 payment gate](#x402-payment-gate) never tunnels).
 
 A candidate is an ordinary request until the upstream answers: rules, rate limits and header
-operations apply, `Connection` and `Upgrade` go upstream as the client sent them, and the
+operations apply, `Upgrade` goes upstream as the client sent it with anvil's own
+`Connection: upgrade` (never the client's `Connection`), and the
 upstream's `timeout` bounds the wait for the response head. Any answer other than 101 is
 relayed as usual and the connection stays open. A 101 is relayed only when it is HTTP/1.1,
 its `Connection` names `upgrade`, and its `Upgrade` lists only protocols the client listed

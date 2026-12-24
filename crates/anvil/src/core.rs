@@ -559,8 +559,8 @@ pub(crate) struct UpstreamReq<'a> {
     facts: &'a RequestFacts<'a>,
     /// The request's validated Host: the upstream TLS SNI when `sni = "host"`.
     host: Host,
-    /// An upgrade candidate: `Connection` and `Upgrade` go upstream and a matching 101
-    /// is accepted.
+    /// An upgrade candidate: the client's `Upgrade` and anvil's own `Connection: upgrade`
+    /// go upstream and a matching 101 is accepted.
     upgrade: bool,
 }
 
@@ -591,7 +591,8 @@ impl<'a> UpstreamReq<'a> {
         }
         // Last: after the rule operations, and after the headers the client's `Connection`
         // names were stripped, so neither a rule nor the client decides or removes what
-        // the auth service stated.
+        // the auth service stated. That holds on an upgrade too: the `Connection` that
+        // goes upstream is then anvil's own `upgrade`, never the client's.
         if let Some(auth) = auth {
             auth.apply(&mut headers);
         }
@@ -1271,6 +1272,58 @@ mod tests {
         assert_eq!(all(&upstream, "x-email"), ["a@example.test"]);
         assert_eq!(all(&handler, "x-user"), ["alice"]);
         assert_eq!(all(&handler, "x-email"), ["a@example.test"]);
+    }
+
+    /// [S] Regression caught: on an upgrade the client's `Connection` goes upstream as
+    /// sent, beside the identity the auth service stated, so an app that obeys
+    /// `Connection` drops a header the client named there. An upgrade candidate carries
+    /// anvil's own `Connection: upgrade` and the auth result; a request whose
+    /// `Connection` names anything else is no candidate and carries no `Connection`.
+    #[test]
+    fn an_upgrade_carries_the_auth_result_and_anvils_own_connection() {
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let valid = ValidRequest {
+            host: host.clone(),
+            host_header: HeaderValue::from_static("a.test"),
+            path: path.clone(),
+            query: None,
+        };
+        let auth = Allowed::for_tests(&["x-user"], &[("x-user", "alice")]);
+        let decision = proxy_decision(vec![]);
+        for (connection, candidate) in [
+            (&["keep-alive, Upgrade"][..], true),
+            (&["UPGRADE"], true),
+            (&["keep-alive", "upgrade", "close"], true),
+            (&["Upgrade, X-User"], false),
+            (&["upgrade", "x-user"], false),
+        ] {
+            let mut headers = client(&[("upgrade", "websocket"), ("x-user", "mallory")]);
+            for value in connection {
+                headers.append("connection", HeaderValue::from_static(value));
+            }
+            let facts = RequestFacts {
+                method: &Method::GET,
+                host: &host,
+                path: &path,
+                query: None,
+                headers: &headers,
+                peer_ip: "203.0.113.9".parse().unwrap(),
+            };
+            let Ok(req) = UpstreamReq::new(&valid, &facts, &decision, "http", true, Some(&auth))
+            else {
+                panic!("the request builds");
+            };
+            assert_eq!(req.upgrade, candidate, "{connection:?}");
+            assert_eq!(all(&req.headers, "x-user"), ["alice"], "{connection:?}");
+            if candidate {
+                assert_eq!(all(&req.headers, "connection"), ["upgrade"]);
+                assert_eq!(all(&req.headers, "upgrade"), ["websocket"]);
+            } else {
+                assert!(all(&req.headers, "connection").is_empty());
+                assert!(all(&req.headers, "upgrade").is_empty());
+            }
+        }
     }
 
     /// Regression caught: a handler gets the client's raw headers, so without the auth
