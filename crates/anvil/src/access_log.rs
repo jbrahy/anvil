@@ -100,6 +100,46 @@ impl Drop for Ended {
     }
 }
 
+/// The writer thread's end of the queue. When the thread lets go of it, by a return or
+/// by a panic, a log that counts late lines counts what is still queued as dropped. A
+/// line pushed between that and the queue's closing, microseconds, is not counted. For
+/// stdout the lines stay counted as queued, which says it was not fully written.
+struct Unread {
+    rx: Receiver<Vec<u8>>,
+    state: Arc<State>,
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        if !self.state.count_late {
+            return;
+        }
+        while let Ok(line) = self.rx.try_recv() {
+            self.state.note_drop();
+            done_one(&self.state, line.capacity());
+        }
+    }
+}
+
+/// The line the writer has in hand, holding `held` bytes: released when it is dropped,
+/// and counted as dropped when a panic is what drops it.
+struct InHand<'a> {
+    state: &'a State,
+    held: usize,
+}
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if !self.state.count_late {
+                return;
+            }
+            self.state.note_drop();
+        }
+        done_one(self.state, self.held);
+    }
+}
+
 /// Counters shared by every handle, the writer thread and the reporter thread.
 struct State {
     /// Lines dropped because the queue was full, not yet reported.
@@ -304,7 +344,13 @@ impl AccessLog {
             .name(spec.name.into())
             .spawn(move || {
                 let ended = Ended(thread_state);
-                write_lines(out, &rx, &ended.0);
+                // Declared after `ended`, so that what is left is counted before anyone
+                // is told the writer is gone.
+                let left = Unread {
+                    rx,
+                    state: ended.0.clone(),
+                };
+                write_lines(out, &left.rx, &ended.0);
                 // Not reached when `out` panics: the writer then ends without this.
                 ended
                     .0
@@ -527,11 +573,14 @@ fn write_lines(mut out: Box<dyn LineOut>, rx: &Receiver<Vec<u8>>, state: &State)
 
 /// Hands one line to `out`, counts it when it was not written whole, and releases it.
 fn write_one(out: &mut dyn LineOut, line: &Vec<u8>, state: &State) {
+    let _in_hand = InHand {
+        state,
+        held: line.capacity(),
+    };
     out.idle();
     if !out.line(line) {
         state.write_failed.fetch_add(1, Ordering::Relaxed);
     }
-    done_one(state, line.capacity());
 }
 
 /// Stamps `ts` and `dur_ms` (from `start`) and gives the entry as one line, its newline
@@ -1226,6 +1275,78 @@ mod tests {
         let before = log.queued();
         log.push_line(roomy());
         assert_eq!(log.queued(), before);
+    }
+
+    /// Regression: the lines queued in a writer that panicked, and the one it was
+    /// writing, neither written nor counted.
+    #[test]
+    fn a_writer_that_panics_counts_what_it_held() {
+        struct Panics {
+            entered: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl LineOut for Panics {
+            fn line(&mut self, _: &[u8]) -> bool {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                panic!("a test panics the writer");
+            }
+        }
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        let out = Panics {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let log = AccessLog::with_out(
+            Box::new(out),
+            QueueSpec {
+                count_late: true,
+                ..spec(8, usize::MAX)
+            },
+        );
+        log.push_line(line_of(10));
+        entered.recv_timeout(SOON).expect("the writer has the line");
+        for _ in 0..3 {
+            log.push_line(line_of(10));
+        }
+        drop(release);
+        assert!(!log.written_by(Instant::now() + SOON));
+        assert_eq!(log.counters(), (4, 0));
+        assert_eq!(log.queued(), (0, 0));
+    }
+
+    /// Regression: a line taken into the queue after the writer's last look at it,
+    /// neither written nor counted, for a log that counts late lines.
+    #[test]
+    fn a_line_pushed_after_the_last_look_is_counted() {
+        /// Pushes one line as the writer lets go of it, on its way out.
+        struct PushesAtEnd(Arc<Mutex<Option<AccessLog>>>);
+        impl LineOut for PushesAtEnd {
+            fn line(&mut self, _: &[u8]) -> bool {
+                true
+            }
+        }
+        impl Drop for PushesAtEnd {
+            fn drop(&mut self) {
+                if let Some(log) = self.0.lock().unwrap().take() {
+                    log.push_line(line_of(10));
+                }
+            }
+        }
+        let own = Arc::new(Mutex::new(None));
+        let log = AccessLog::with_out(
+            Box::new(PushesAtEnd(own.clone())),
+            QueueSpec {
+                count_late: true,
+                ..spec(8, usize::MAX)
+            },
+        );
+        *own.lock().unwrap() = Some(log.clone());
+        log.stop();
+        assert!(log.written_by(Instant::now() + SOON));
+        assert_eq!(log.counters(), (1, 0));
+        assert_eq!(log.queued(), (0, 0));
     }
 
     /// Regression: a line taken into the queue after the writer's last look at it (its
