@@ -207,6 +207,14 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
 ///
 /// Its connections also look for an answer that states its end with both a
 /// `Content-Length` and a `Transfer-Encoding`, and say so in the response (`AnswerEnd`).
+///
+/// Response heads must stay parsed strictly here: never turn on
+/// `http1_allow_spaces_after_header_name_in_responses`,
+/// `http1_allow_obsolete_multiline_headers_in_responses` or
+/// `http1_ignore_invalid_headers_in_responses`. The check for a length beside a coding
+/// compares exact field names; a lenient client would take `Content-Length : 0` for a
+/// length that the check does not see. `fail_closed_spaced_length_beside_a_coding`
+/// pins this end to end.
 fn once_client(connector: UpstreamConnector, live: Arc<AtomicUsize>) -> PoolClient {
     Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)

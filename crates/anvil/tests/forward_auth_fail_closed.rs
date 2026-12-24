@@ -502,6 +502,31 @@ fn nothing_listens() -> SocketAddr {
     "127.0.0.1:9".parse().unwrap()
 }
 
+/// A listener rule for `Opts::before`: `/public` goes to the site ungated.
+const PUBLIC_RULE: &str =
+    "[[listeners.rules]]\nmatch = { path = \"/public\" }\nthen = [{ site = \"app\" }]\n";
+
+/// Ends a way whose auth service cannot answer: after the refusals, a request for the
+/// public path (`PUBLIC_RULE`) is served by the app, and it is the only request the app
+/// or the handler ever saw. So the server and the app worked all along, and the
+/// refusals were the gate's.
+async fn public_round_trip(rig: &Rig) {
+    let what = format!("{:?}", rig.proto);
+    rig.assert_nothing_reached(&what);
+    let got = rig.get("/public").await;
+    assert_eq!(got.status, 200, "{what}: {got:?}");
+    assert_eq!(got.body, APP_BODY.as_bytes(), "{what}");
+    assert_eq!(reached(rig), (1, 0), "{what}");
+}
+
+/// Options with the public rule before the gate.
+fn with_public() -> Opts {
+    Opts {
+        before: PUBLIC_RULE.into(),
+        ..Opts::default()
+    }
+}
+
 /// A step that holds until the returned sender says `true`, or is dropped.
 fn hold() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     watch::channel(false)
@@ -697,8 +722,9 @@ async fn fail_closed_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fail_closed_connect_failure() {
     for (proto, path) in WAYS {
-        let rig = rig(proto, nothing_listens(), &Opts::default()).await;
+        let rig = rig(proto, nothing_listens(), &with_public()).await;
         rig.refused(path, 0, &["upstream_connect"]).await;
+        public_round_trip(&rig).await;
     }
 }
 
@@ -708,7 +734,7 @@ async fn fail_closed_connect_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fail_closed_no_healthy_server() {
     for (proto, path) in WAYS {
-        let rig = rig(proto, nothing_listens(), &Opts::default()).await;
+        let rig = rig(proto, nothing_listens(), &with_public()).await;
         let mut terms = Vec::new();
         // Three failed connections (`PASSIVE_FAILS`) mark the server down: the fourth
         // request finds no server. Six are allowed for, in case a mark is counted late.
@@ -728,6 +754,7 @@ async fn fail_closed_no_healthy_server() {
             "{proto:?} {path}: {terms:?}"
         );
         assert!(!before.is_empty(), "{proto:?} {path}: {terms:?}");
+        public_round_trip(&rig).await;
     }
 }
 
@@ -1315,6 +1342,13 @@ fn one_allowed(path: &str) -> (usize, usize) {
 /// the verdict of the next question on that connection: a request whose real answer is
 /// 401 reaches the app. Here every question that arrives on a used connection is answered
 /// with such a duplicate 200 first and its real verdict after.
+///
+/// It passes because no question arrives on a used connection any more: each is sent on
+/// a connection opened for it (`Upstreams::send_once`), which anvil never uses again, so
+/// the script's duplicate branch is never taken and a duplicate written after the
+/// verdict has no reader. The assertion that N questions came on N connections, each
+/// first on its own, is what holds the design; the 401s alone would also pass if the
+/// auth service simply never wrote a duplicate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_duplicate_answer_is_not_the_next_verdict() {
     for (proto, path) in WAYS {
@@ -1619,6 +1653,29 @@ async fn fail_closed_length_and_coding_together() {
     .await;
 }
 
+/// [S] Regression caught: the HTTP client is set to read response heads leniently, takes
+/// `Content-Length : 0` (a space before the colon) for a length, and reads the answer by
+/// the coding beside it, while the check that looks for a length beside a coding
+/// compares exact names and sees none: the answer is a verdict. Strict, the client
+/// refuses the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_spaced_length_beside_a_coding() {
+    answers_are_refused(
+        &[
+            (
+                "space before the colon",
+                "HTTP/1.1 200 OK\r\nContent-Length : 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+            (
+                "the coding spaced",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+            ),
+        ],
+        "upstream_abort",
+    )
+    .await;
+}
+
 /// [S] Regression caught: a chunked answer that stops between chunks holds the request
 /// for ever, or is taken for an allow on the strength of its head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1665,6 +1722,7 @@ async fn tls_auth() -> ConnUpstream {
 async fn fail_closed_tls_unknown_issuer() {
     let opts = Opts {
         auth_keys: "\n[upstreams.auth.tls]\n".into(),
+        before: PUBLIC_RULE.into(),
         ..Opts::default()
     };
     for (proto, path) in WAYS {
@@ -1679,6 +1737,7 @@ async fn fail_closed_tls_unknown_issuer() {
             "{proto:?} {path}: {:?}",
             auth.seen()
         );
+        public_round_trip(&rig).await;
     }
 }
 
@@ -1730,7 +1789,7 @@ async fn fail_closed_name_does_not_resolve() {
     for proto in [Proto::H1, Proto::H2] {
         let dns = Arc::new(NoSuchName::default());
         let server = "{ addr = \"auth.example.test:8080\", dns_ttl = \"5s\" }";
-        let rig = rig_at(proto, server, &Opts::default(), Some(dns.clone())).await;
+        let rig = rig_at(proto, server, &with_public(), Some(dns.clone())).await;
         for n in 0..2 {
             rig.refused("/account", n, &["no_server"]).await;
         }
@@ -1740,6 +1799,7 @@ async fn fail_closed_name_does_not_resolve() {
             asked.iter().all(|name| name == "auth.example.test"),
             "{proto:?}: {asked:?}"
         );
+        public_round_trip(&rig).await;
     }
 }
 
