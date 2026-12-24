@@ -187,6 +187,15 @@ impl LogWatch {
         )
     }
 
+    /// Whether the writer's thread is done with the log, by a return or by a panic.
+    pub(crate) fn ended(&self) -> bool {
+        self.0
+            .writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ended
+    }
+
     /// `AccessLog::stop`.
     pub(crate) fn stop(&self) {
         self.0.request_stop();

@@ -704,11 +704,13 @@ struct Files {
 
 impl Files {
     /// Forgets the retired files that are over. A reporter that is stuck warns of
-    /// nothing, so beyond that at most [`MAX_LOG_FILES`] ended files are kept (those
-    /// still draining are bounded by the writer count).
+    /// nothing, and a writer that panicked never wrote all it was given (its entry is
+    /// kept so that shutdown names the file), so beyond that at most [`MAX_LOG_FILES`]
+    /// ended files are kept, the newest (those still draining are bounded by the writer
+    /// count).
     fn prune(&mut self) {
         self.retired.retain(|file| !file.is_over());
-        let ended = |file: &Retired| file.log.written_by(Instant::now());
+        let ended = |file: &Retired| file.log.ended();
         let mut excess = self
             .retired
             .iter()
@@ -3806,37 +3808,37 @@ mod tests {
 
     /// N8, second part. Regression that fails it: the writer of a dropped plan, still
     /// stuck in `open`, is not counted, so each retry of a reload on a hung mount adds a
-    /// thread.
+    /// thread; or it is counted so that no reload adds a file while it is stuck.
     #[test]
     fn a_dropped_plan_stuck_in_open_counts_toward_the_limit() {
         let (_tmp, _base, logs) = scratch();
-        let sites = started(&logs, &numbered(0..63));
+        let sites = started(&logs, &numbered(0..62));
         let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("never"))));
         sites
             .plan_with(
-                &config(&logs, &numbered(0..64)),
+                &config(&logs, &numbered(0..63)),
                 after(Duration::from_millis(100)),
-                &openers_with("f63.log", opener),
+                &openers_with("f62.log", opener),
             )
             .map(drop)
             .unwrap_err();
         entered.recv_timeout(SOON).expect("the new writer opens");
-        assert_eq!(sites.writers_for_tests(), 64 - 1 + 1);
-        let healthy = |last: usize| {
-            let mut files = numbered(0..63);
-            files.extend(numbered(last..last + 1));
-            files
-        };
-        // 64 with the stuck one: a plan adding one more healthy file is one too many.
-        let mut two_more = healthy(64);
-        two_more.extend(numbered(65..66));
-        let err = reload(&sites, &logs, &two_more).unwrap_err();
-        assert!(err.starts_with("64 access log writers"), "{err}");
-        let err = reload(&sites, &logs, &healthy(64)).unwrap_err();
-        assert!(err.starts_with("64 access log writers"), "{err}");
+        assert_eq!(sites.writers_for_tests(), 63);
+        // A healthy file beside the stuck writer: the 64th.
+        let mut files = numbered(0..62);
+        files.extend(numbered(63..64));
+        reload(&sites, &logs, &files).unwrap();
+        assert_eq!(sites.writers_for_tests(), 64);
+        files.extend(numbered(64..65));
+        let err = reload(&sites, &logs, &files).unwrap_err();
+        assert_eq!(
+            err,
+            "64 access log writers have not finished; retry once they have"
+        );
+        assert!(!logs.join("f64.log").exists());
         release.send(()).unwrap();
         writers_become(&sites, 63);
-        reload(&sites, &logs, &healthy(64)).unwrap();
+        reload(&sites, &logs, &files).unwrap();
         assert_eq!(sites.writers_for_tests(), 64);
     }
 
@@ -3970,5 +3972,69 @@ mod tests {
         assert!(sites.sink_for("b").is_none());
         writers_become(&sites, 1);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
+    }
+
+    /// A writer that panicked has ended without writing all it was given. Its entry is
+    /// kept, so that shutdown names the file, but no more of them than any ended files.
+    /// Regression: such an entry taken for one still draining, and so never dropped: the
+    /// list grows with every reload.
+    #[test]
+    fn entries_of_writers_that_panicked_are_bounded() {
+        let (_tmp, _base, logs) = scratch();
+        let sites = started(&logs, &[]);
+        assert!(!sites.has_files());
+        let sites = started(&logs, &pairs(&[("keep", "keep.log")]));
+        let both = pairs(&[("keep", "keep.log"), ("a", "a.log")]);
+        for _ in 0..MAX_LOG_FILES + 3 {
+            let mut first = true;
+            let opener: Opener = Box::new(move || {
+                if std::mem::take(&mut first) {
+                    return Ok((File::open("/dev/null")?, Held::new()));
+                }
+                panic!("a test opener panics");
+            });
+            let plan = sites
+                .plan_with(
+                    &config(&logs, &both),
+                    after(SOON),
+                    &openers_with("a.log", opener),
+                )
+                .unwrap();
+            sites.commit(plan);
+            sites.sink_for("a").unwrap().asks.ask();
+            writers_become(&sites, 1);
+            reload(&sites, &logs, &pairs(&[("keep", "keep.log")])).unwrap();
+        }
+        assert_eq!(sites.files.lock().unwrap().retired.len(), MAX_LOG_FILES);
+        assert_eq!(sites.shutdown(Instant::now() + SOON), [logs.join("a.log")]);
+    }
+
+    /// Ruling 42. Regression that fails it: a file added again while its old writer is
+    /// stuck is refused, shares that writer, or a line of either is lost or torn.
+    #[test]
+    fn a_file_added_again_while_its_writer_drains_keeps_every_line() {
+        let (_tmp, _base, logs) = scratch();
+        let (opener, entered, release) = blocked(Box::new(|| Err(io::Error::other("kept"))));
+        let sites = SiteLogs::start_with(
+            OpenedLogs::open(&config(&logs, &pairs(&[("a", "a.log")]))).unwrap(),
+            &openers_with("a.log", opener),
+            DROP_REPORT_EVERY,
+            losses().0,
+        );
+        let old = sites.sink_for("a").unwrap();
+        old.asks.ask();
+        entered.recv_timeout(SOON).expect("the writer opens");
+        old.log.push_line(line_n(1));
+        drop(old);
+        reload(&sites, &logs, &[]).unwrap();
+        reload(&sites, &logs, &pairs(&[("a", "a.log")])).unwrap();
+        assert_eq!(sites.writers_for_tests(), 2);
+        sites.sink_for("a").unwrap().log.push_line(line_n(2));
+        sites.flush_for_tests();
+        release.send(()).unwrap();
+        writers_become(&sites, 1);
+        let mut lines = lines_of(&logs.join("a.log"));
+        lines.sort();
+        assert_eq!(lines, ["{\"n\":1}", "{\"n\":2}"]);
     }
 }
