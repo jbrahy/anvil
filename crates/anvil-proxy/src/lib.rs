@@ -15,7 +15,7 @@ mod upstream;
 pub use adaptive::{UpstreamCounters, UpstreamTicket};
 pub use anvil_limiter::LimiterReport;
 pub use client_share::{ClientSlot, client_share};
-pub use connector::Stream;
+pub use connector::{AnswerEnd, Stream};
 pub use dns::{Lookup, Resolve, SystemResolver};
 pub use headers::{
     PendingUpgrade, accept_upgrade, apply_response_ops, check_upstream_response,

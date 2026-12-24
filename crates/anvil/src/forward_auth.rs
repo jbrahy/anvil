@@ -211,6 +211,17 @@ async fn ask(
     if !framed_plainly(&parts.headers) || !ends_as_stated(status, &parts.headers) {
         return Err(Term::AuthAnswer);
     }
+    // An answer with both a `Content-Length` and a `Transfer-Encoding` states its end
+    // twice (RFC 9112 section 6.3): which one holds depends on who reads it, so it is
+    // no verdict. The HTTP client drops the length from the headers; the connection
+    // reports that it was there. A response without that report is refused too.
+    if parts
+        .extensions
+        .get::<anvil_proxy::AnswerEnd>()
+        .is_none_or(|end| end.stated_twice())
+    {
+        return Err(Term::AuthAnswer);
+    }
     // A declared length over the limit is refused unread.
     let stated = body.size_hint().exact();
     if body.size_hint().lower() > MAX_AUTH_BODY as u64 {

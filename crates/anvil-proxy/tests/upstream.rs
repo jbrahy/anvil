@@ -600,3 +600,96 @@ async fn send_once_is_alone_on_its_connection() {
     let conn = pooled_until_shared().await;
     assert!(conn < pooled, "a pooled request on connection {conn}");
 }
+
+/// A raw server that answers each connection's one request with the bytes `answer` has
+/// for its path, then closes.
+async fn canned(answer: fn(&str) -> &'static str) -> String {
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    match s.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or_default();
+                let _ = s.write_all(answer(path).as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// [S] Regression caught: an answer to `send_once` with both a `Content-Length` and a
+/// `Transfer-Encoding` looks like any chunked answer: the HTTP client drops the length,
+/// and the response does not say that it was there. Also: an answer that states its end
+/// once is reported as stating it twice, or a response comes without the report.
+#[tokio::test]
+async fn send_once_reports_an_end_stated_twice() {
+    let addr = canned(|path| match path {
+        "/length" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "/chunked" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "/both" => {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        "/both-reversed" => {
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        "/both-after-100" => {
+            "HTTP/1.1 100 Continue\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        // The body only looks like the two fields.
+        "/in-body" => {
+            "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n\
+             Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+        }
+        other => panic!("no answer for {other}"),
+    })
+    .await;
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    for (path, twice) in [
+        ("/length", false),
+        ("/chunked", false),
+        ("/both", true),
+        ("/both-reversed", true),
+        ("/both-after-100", true),
+        ("/in-body", false),
+    ] {
+        let resp = ups
+            .send_once("u", &h, req(Method::GET, path, &[], ""))
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let end = resp
+            .extensions()
+            .get::<anvil_proxy::AnswerEnd>()
+            .unwrap_or_else(|| panic!("{path}: no report"));
+        assert_eq!(end.stated_twice(), twice, "{path}");
+        // The client has dropped the length: the headers alone do not show it.
+        if twice {
+            assert!(!resp.headers().contains_key("content-length"), "{path}");
+        }
+    }
+    // The pooled client is as it was: it reads such an answer by the coding and reports
+    // nothing.
+    let resp = ups
+        .send("u", &h, req(Method::GET, "/both", &[], ""))
+        .await
+        .unwrap();
+    assert!(resp.extensions().get::<anvil_proxy::AnswerEnd>().is_none());
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+}

@@ -201,12 +201,15 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
 /// request dials, nothing it opens is ever checked out again, and the connection closes
 /// when its one response is done. There is no retry: the only request hyper-util resends
 /// is one that found its pooled connection closed, and nothing here is pooled.
+///
+/// Its connections also look for an answer that states its end with both a
+/// `Content-Length` and a `Transfer-Encoding`, and say so in the response (`AnswerEnd`).
 fn once_client(connector: UpstreamConnector) -> PoolClient {
     Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)
         .retry_canceled_requests(false)
         .http1_max_buf_size(MAX_ANSWER_HEAD_BUFFER)
-        .build(connector)
+        .build(connector.one_end())
 }
 
 /// The client of one server whose address can change. Pool keys do not name the address,
@@ -630,6 +633,11 @@ impl Upstreams {
     /// read on it can only be the answer to `req`, whatever else the server writes, and
     /// whenever. Everything else is `send`'s: the server choice, health, the connection
     /// cap, the timeouts, the TLS settings and the answer head limits.
+    ///
+    /// The response carries an `AnswerEnd` in its extensions: whether its head had both a
+    /// `Content-Length` and a `Transfer-Encoding`. The HTTP client reads such an answer
+    /// by the coding and drops the length from the headers, so this is the only trace of
+    /// it; the caller decides.
     ///
     /// For a question whose answer decides something (the `forward_auth` verdict). It
     /// costs a connection, and for a TLS upstream a handshake, per request.
