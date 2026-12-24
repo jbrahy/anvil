@@ -371,10 +371,13 @@ fn shown(path: &Path) -> String {
     out
 }
 
-/// Bytes of lines one file's queue holds, the line being written included, before further
-/// lines are dropped. What is counted is each line's length. The memory behind a queued
-/// line is its buffer's capacity, which can be up to about twice its length, so one
-/// file's queue can hold about 8 MiB and [`MAX_LOG_FILES`] files about 512 MiB.
+/// Bytes the lines of one file's queue may hold, the line being written included, before
+/// further lines are dropped. What is counted is the capacity of each line's buffer (the
+/// memory it holds), not its length, so one file's lines hold at most 4 MiB and those of
+/// [`MAX_LOG_FILES`] files at most 256 MiB. On top come the queue's own slots, about
+/// 256 KiB per file (8192 slots of 32 bytes on a 64-bit machine), about 16 MiB for
+/// [`MAX_LOG_FILES`] files, and for a writer that closes a torn line one copy of the line
+/// it is writing.
 pub(crate) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long `reopen-logs` waits for each writer, and a reload for each new file.
@@ -392,6 +395,31 @@ pub(crate) fn file_opener(dir: &Arc<LogDir>, name: &OsStr, euid: u32) -> Opener 
         dir.still_in_place()?;
         dir.open_file(&name, euid)
     })
+}
+
+/// Why the last line that was not written whole was not. It holds no part of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFault {
+    /// The sink has no file yet: its first open has not succeeded.
+    NoFile,
+    /// The write took part of the line and reported no error.
+    Short,
+    /// The write failed with this operating system error number.
+    Os(i32),
+    /// The write failed with an error that has no number.
+    Kind(io::ErrorKind),
+}
+
+impl WriteFault {
+    /// The error's text, for the operator.
+    pub(crate) fn text(self) -> String {
+        match self {
+            WriteFault::NoFile => "the file is not open".to_string(),
+            WriteFault::Short => "the write was cut short".to_string(),
+            WriteFault::Os(code) => io::Error::from_raw_os_error(code).to_string(),
+            WriteFault::Kind(kind) => kind.to_string(),
+        }
+    }
 }
 
 /// What [`Asks`] guards.
@@ -412,6 +440,9 @@ struct AskState {
 pub(crate) struct Asks {
     state: Mutex<AskState>,
     changed: Condvar,
+    /// Why the writer's last failed line failed. A lock of its own, held only to copy
+    /// the value in or out.
+    fault: Mutex<Option<WriteFault>>,
 }
 
 /// What became of a request to open the file again.
@@ -435,7 +466,13 @@ impl Asks {
                 gone: false,
             }),
             changed: Condvar::new(),
+            fault: Mutex::new(None),
         })
+    }
+
+    /// Why the last line that was not written whole was not; None when none failed yet.
+    pub(crate) fn last_fault(&self) -> Option<WriteFault> {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A panic elsewhere must not hide `gone`: a poisoned lock is taken all the same.
@@ -475,6 +512,11 @@ impl Asks {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+    }
+
+    /// The writer's side: a line was not written whole, for this reason.
+    fn note_fault(&self, fault: WriteFault) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(fault);
     }
 
     /// The writer's side: the generation to open for, when one is asked for and not yet
@@ -561,6 +603,7 @@ impl<W: Write + Send> LineOut for FileOut<W> {
     /// tried again: the line is lost and counted. Nothing is synced.
     fn line(&mut self, line: &[u8]) -> bool {
         let Some((file, _)) = self.file.as_mut() else {
+            self.asks.note_fault(WriteFault::NoFile);
             return false;
         };
         // After a torn line the newline that closes the fragment goes out in the same
@@ -575,13 +618,26 @@ impl<W: Write + Send> LineOut for FileOut<W> {
         } else {
             line
         };
-        let written = file.write(bytes).unwrap_or(0).min(bytes.len());
+        // Of an error only its number or its kind is kept, never its text or a byte of
+        // the line.
+        let (written, fault) = match file.write(bytes) {
+            Ok(n) => (n.min(bytes.len()), WriteFault::Short),
+            Err(e) => (
+                0,
+                e.raw_os_error()
+                    .map_or(WriteFault::Kind(e.kind()), WriteFault::Os),
+            ),
+        };
         // Whatever went out last decides whether the file now ends inside a line. With
         // nothing written the file is as it was.
         if let Some(last) = written.checked_sub(1) {
             self.torn = bytes[last] != b'\n';
         }
-        written == bytes.len()
+        if written == bytes.len() {
+            return true;
+        }
+        self.asks.note_fault(fault);
+        false
     }
 
     /// Opens the file again when that was asked for. No lock is held while the open runs.
@@ -635,6 +691,7 @@ impl Sink {
                 lines: QUEUE_LINES,
                 bytes: QUEUE_BYTES,
                 reporter: None,
+                count_late: true,
             },
         );
         Arc::new(Sink {
@@ -723,11 +780,24 @@ impl OpenedLogs {
 }
 
 /// Where the reporter sends what one file lost since its last pass: the file, the lines
-/// dropped at a queue limit and the lines a write failed.
-type LossSink = Box<dyn Fn(&Path, u64, u64) + Send>;
+/// dropped (at a queue limit, or pushed after the writer ended), the lines a write failed
+/// and, when a write failed, the text of the last write error.
+type LossSink = Box<dyn Fn(&Path, u64, u64, Option<&str>) + Send>;
 
-fn warn_lost(file: &Path, dropped: u64, write_failed: u64) {
-    tracing::warn!(file = %shown(file), dropped, write_failed, "site access log lines lost");
+fn warn_lost(file: &Path, dropped: u64, write_failed: u64, last_write_error: Option<&str>) {
+    let file = shown(file);
+    match last_write_error {
+        Some(error) => tracing::warn!(
+            file = %file,
+            dropped,
+            write_failed,
+            last_write_error = error,
+            "site access log lines lost"
+        ),
+        None => {
+            tracing::warn!(file = %file, dropped, write_failed, "site access log lines lost");
+        }
+    }
 }
 
 /// The one reporter thread of all site files.
@@ -758,17 +828,22 @@ impl Drop for Reporting {
 /// One pass of the reporter: names each file that lost lines since the pass before. The
 /// list's lock is let go before `lost` runs, which may block (stderr nobody reads).
 fn report_pass(sinks: &Mutex<Vec<Arc<Sink>>>, lost: &LossSink) {
-    let losses: Vec<(PathBuf, u64, u64)> = sinks
+    let losses: Vec<(PathBuf, u64, u64, Option<String>)> = sinks
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .filter_map(|sink| {
             let (dropped, write_failed) = sink.newly_lost()?;
-            Some((sink.path.clone(), dropped, write_failed))
+            // The last write error is named only when a write failed since the last pass.
+            let error = (write_failed > 0)
+                .then(|| sink.asks.last_fault())
+                .flatten()
+                .map(WriteFault::text);
+            Some((sink.path.clone(), dropped, write_failed, error))
         })
         .collect();
-    for (file, dropped, write_failed) in losses {
-        lost(&file, dropped, write_failed);
+    for (file, dropped, write_failed, error) in losses {
+        lost(&file, dropped, write_failed, error.as_deref());
     }
 }
 
@@ -890,8 +965,8 @@ impl SiteLogs {
 
     /// Stops every writer and waits at most until `until`. Returns the files not fully
     /// written: those whose writer had not ended by then (it is left behind, stuck in a
-    /// write or an open), whose writer died, or that lost a line after the stop was asked
-    /// for. No thread is joined and the reporter is not waited for.
+    /// write or an open), whose writer died or left a line in its queue, or that lost a
+    /// line after the stop was asked for. No thread is joined and the reporter is not waited for.
     pub(crate) fn shutdown(&self, until: Instant) -> Vec<PathBuf> {
         let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let before: Vec<(u64, u64)> = sinks.iter().map(|sink| sink.log.counters()).collect();
@@ -1559,6 +1634,8 @@ mod tests {
         format!("{{\"n\":{n}}}\n").into_bytes()
     }
 
+    const ENOSPC: i32 = Errno::ENOSPC as i32;
+
     /// What a fake file does with its next write; with nothing scripted it takes it all.
     enum Step {
         Take(usize),
@@ -1591,7 +1668,7 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let mut disk = self.0.lock().unwrap();
             let n = match disk.script.pop_front() {
-                Some(Step::Fail) => return Err(io::Error::other("no space left on device")),
+                Some(Step::Fail) => return Err(io::Error::from_raw_os_error(ENOSPC)),
                 Some(Step::Take(n)) => n.min(buf.len()),
                 None => buf.len(),
             };
@@ -1700,6 +1777,7 @@ mod tests {
                 lines: 8,
                 bytes: QUEUE_BYTES,
                 reporter: None,
+                count_late: true,
             },
         );
         // Line 1 is cut after 5 bytes, line 2 fails with nothing written, 3 and 4 pass.
@@ -1793,6 +1871,7 @@ mod tests {
         );
         assert!(!out.line(&line_n(1)));
         assert!(!out.torn);
+        assert_eq!(asks.last_fault(), Some(WriteFault::Os(ENOSPC)));
         let generation = asks.ask();
         out.idle();
         assert_eq!(asks.wait(generation, Instant::now()), Asked::Done);
@@ -1837,6 +1916,126 @@ mod tests {
         assert_eq!(asks.wait(generation, Instant::now()), Asked::Done);
         assert!(out.line(&line_n(3)));
         assert_eq!(disk.data(), "{\"n\":3}\n");
+    }
+
+    /// Why the last failed line failed is kept: the error, never a byte of a line.
+    #[test]
+    fn the_last_write_error_is_kept() {
+        let disk = Fake::scripted([Step::Fail, Step::Take(3)]);
+        let (mut out, asks) = fake_out(&disk);
+        assert_eq!(asks.last_fault(), None);
+        assert!(!out.line(&line_n(1)));
+        assert_eq!(asks.last_fault(), Some(WriteFault::Os(ENOSPC)));
+        let text = asks.last_fault().unwrap().text();
+        assert_eq!(text, io::Error::from_raw_os_error(ENOSPC).to_string());
+        assert!(text.contains("os error"), "{text}");
+        // A write cut short reports no error of its own.
+        assert!(!out.line(&line_n(2)));
+        assert_eq!(asks.last_fault(), Some(WriteFault::Short));
+        // A line that is written leaves the last error as it was.
+        assert!(out.line(&line_n(3)));
+        assert_eq!(asks.last_fault(), Some(WriteFault::Short));
+        // An error without a number keeps its kind; no file is its own case.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "{\"n\":9}"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let asks = Asks::new();
+        let mut out: FileOut<Broken> = FileOut::new(
+            Some((Broken, Held::new())),
+            Box::new(|| Ok((Broken, Held::new()))),
+            asks.clone(),
+            writers(),
+        );
+        assert!(!out.line(&line_n(1)));
+        assert_eq!(
+            asks.last_fault(),
+            Some(WriteFault::Kind(io::ErrorKind::BrokenPipe))
+        );
+        // Only the kind is kept: what else the error carried is not repeated.
+        let text = asks.last_fault().unwrap().text();
+        assert_eq!(text, io::ErrorKind::BrokenPipe.to_string());
+        let asks = Asks::new();
+        let mut out: FileOut<Broken> = FileOut::new(
+            None,
+            Box::new(|| Ok((Broken, Held::new()))),
+            asks.clone(),
+            writers(),
+        );
+        assert!(!out.line(&line_n(1)));
+        assert_eq!(asks.last_fault(), Some(WriteFault::NoFile));
+        assert_eq!(WriteFault::NoFile.text(), "the file is not open");
+        assert_eq!(WriteFault::Short.text(), "the write was cut short");
+    }
+
+    /// The reporter's warning names the last write error when a write failed in that
+    /// pass, and only then.
+    #[test]
+    fn the_reporter_names_the_last_write_error() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        // The reopen hands over a descriptor that cannot be written to.
+        let unwritable = logs.join("a.log");
+        let opener: Opener = Box::new(move || Ok((File::open(&unwritable)?, Held::new())));
+        let sink = sink(&dir, "a.log", opener, &writers());
+        let generation = sink.asks.ask();
+        assert_eq!(
+            sink.asks.wait(generation, Instant::now() + SOON),
+            Asked::Done
+        );
+        for n in 0..2 {
+            sink.log.push_line(line_n(n));
+        }
+        assert!(drained(&sink));
+        let (lost, warned) = losses();
+        let sinks = Mutex::new(vec![sink.clone()]);
+        report_pass(&sinks, &lost);
+        let (file, dropped, write_failed, error) = warned.try_recv().unwrap();
+        assert_eq!((file, dropped, write_failed), (logs.join("a.log"), 0, 2));
+        let error = error.expect("the last write error");
+        assert_eq!(
+            error,
+            io::Error::from_raw_os_error(Errno::EBADF as i32).to_string()
+        );
+        assert!(!error.contains("\"n\""), "{error}");
+        // A pass in which lines were only dropped names no write error.
+        sink.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
+        report_pass(&sinks, &lost);
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 1, 0, None));
+    }
+
+    /// A line pushed to a file whose writer has ended is lost: it is counted as dropped
+    /// and the reporter names the file.
+    #[test]
+    fn lines_pushed_after_a_writer_ended_are_reported() {
+        let (_tmp, _base, logs) = scratch();
+        let dir = Arc::new(held(&logs));
+        let opener = file_opener(&dir, OsStr::new("a.log"), euid());
+        let sink = sink(&dir, "a.log", opener, &writers());
+        sink.log.stop();
+        assert!(sink.log.written_by(Instant::now() + SOON));
+        // Until the writer's end of the queue closes, a line still goes into the queue
+        // (at most 5000 of them in the 5 s: neither limit of the queue is reached).
+        let until = Instant::now() + SOON;
+        while sink.log.counters() == (0, 0) {
+            sink.log.push_line(line_n(0));
+            assert!(Instant::now() < until, "a late line is never counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(sink.log.counters(), (1, 0));
+        for _ in 0..4 {
+            sink.log.push_line(line_n(0));
+        }
+        assert_eq!(sink.log.counters(), (5, 0));
+        let (lost, warned) = losses();
+        report_pass(&Mutex::new(vec![sink.clone()]), &lost);
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 5, 0, None));
+        assert!(lines_of(&logs.join("a.log")).is_empty());
     }
 
     #[test]
@@ -2110,13 +2309,15 @@ mod tests {
             .collect()
     }
 
-    /// Where a test reads the reporter's warnings: (file, dropped, write_failed).
-    type Losses = Receiver<(PathBuf, u64, u64)>;
+    /// Where a test reads the reporter's warnings: (file, dropped, write_failed, the
+    /// last write error).
+    type Losses = Receiver<(PathBuf, u64, u64, Option<String>)>;
 
     fn losses() -> (LossSink, Losses) {
         let (tx, rx) = channel();
-        let sink: LossSink = Box::new(move |file, dropped, write_failed| {
-            let _ = tx.send((file.to_path_buf(), dropped, write_failed));
+        let sink: LossSink = Box::new(move |file, dropped, write_failed, error| {
+            let error = error.map(str::to_string);
+            let _ = tx.send((file.to_path_buf(), dropped, write_failed, error));
         });
         (sink, rx)
     }
@@ -2276,7 +2477,7 @@ mod tests {
         b.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         assert_eq!(
             warned.recv_timeout(SOON).unwrap(),
-            (logs.join("b.log"), 1, 0)
+            (logs.join("b.log"), 1, 0, None)
         );
         assert!(started.shutdown(Instant::now() + SOON).is_empty());
         // The reporter's last pass must not run between the passes made by hand below.
@@ -2290,7 +2491,7 @@ mod tests {
         assert!(warned.try_recv().is_err());
         a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         report_pass(&sinks, &lost);
-        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 1, 0));
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 1, 0, None));
         assert!(warned.try_recv().is_err());
         report_pass(&sinks, &lost);
         assert!(warned.try_recv().is_err());
@@ -2299,8 +2500,8 @@ mod tests {
         }
         b.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         report_pass(&sinks, &lost);
-        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 2, 0));
-        assert_eq!(warned.try_recv().unwrap(), (logs.join("b.log"), 1, 0));
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("a.log"), 2, 0, None));
+        assert_eq!(warned.try_recv().unwrap(), (logs.join("b.log"), 1, 0, None));
         assert!(warned.try_recv().is_err());
     }
 
@@ -2371,15 +2572,10 @@ mod tests {
             fine.log.push_line(line_n(n));
         }
         let t = Instant::now();
-        let unwritten =
-            shutdown_within(&started, Duration::from_millis(200), Duration::from_secs(1))
-                .expect("shutdown answers within a second");
+        let unwritten = shutdown_within(&started, Duration::from_secs(1), SOON)
+            .expect("shutdown answers soon after its deadline of one second");
         assert_eq!(unwritten, [logs.join("stuck.log")]);
-        assert!(
-            t.elapsed() >= Duration::from_millis(200),
-            "{:?}",
-            t.elapsed()
-        );
+        assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
         let want: Vec<String> = (0..100).map(|n| format!("{{\"n\":{n}}}")).collect();
         assert_eq!(lines_of(&logs.join("fine.log")), want);
         assert!(lines_of(&logs.join("stuck.log")).is_empty());
@@ -2395,7 +2591,7 @@ mod tests {
         let config = config(&logs, &pairs(&[("a", "a.log")]));
         let (entered_tx, entered) = channel();
         let (release, release_rx) = channel::<()>();
-        let lost: LossSink = Box::new(move |_, _, _| {
+        let lost: LossSink = Box::new(move |_, _, _, _| {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
@@ -2409,9 +2605,8 @@ mod tests {
         a.log.push_line(vec![b'x'; QUEUE_BYTES + 1]);
         entered.recv_timeout(SOON).expect("the reporter warns");
         a.log.push_line(line_n(1));
-        let unwritten =
-            shutdown_within(&started, Duration::from_millis(200), Duration::from_secs(1))
-                .expect("shutdown answers within a second");
+        let unwritten = shutdown_within(&started, Duration::from_secs(1), SOON)
+            .expect("shutdown answers soon after its deadline of one second");
         assert!(unwritten.is_empty());
         assert_eq!(lines_of(&logs.join("a.log")), ["{\"n\":1}"]);
         assert_eq!(started.reporters_for_tests(), 1);

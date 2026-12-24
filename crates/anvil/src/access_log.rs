@@ -34,10 +34,14 @@ pub(crate) struct QueueSpec {
     pub name: &'static str,
     /// Lines the queue holds, the one being written not counted.
     pub lines: usize,
-    /// Bytes of lines queued or being written; `usize::MAX` for no bound.
+    /// Bytes the lines queued or being written may hold, counted as each buffer's
+    /// capacity (the memory it holds), not its length; `usize::MAX` for no bound.
     pub bytes: usize,
     /// How often dropped lines are reported and where to; `None` starts no reporter.
     pub reporter: Option<(Duration, DropSink)>,
+    /// Whether a line pushed after the writer ended counts as dropped. True for a file,
+    /// whose reporter then speaks up; false for stdout, which stays as it always was.
+    pub count_late: bool,
 }
 
 /// A plain writer as a [`LineOut`]: what `new`, `with_queue` and `with_reporter` take.
@@ -95,8 +99,10 @@ struct State {
     reported_total: AtomicU64,
     /// Lines the output did not write whole, since the start.
     write_failed: AtomicU64,
-    /// The most bytes `pending` may count (`QueueSpec::bytes`).
+    /// The most bytes of capacity `pending` may count (`QueueSpec::bytes`).
     max_bytes: usize,
+    /// `QueueSpec::count_late`.
+    count_late: bool,
     /// Lines queued or being written, and their bytes.
     pending: Mutex<Queued>,
     idle: Condvar,
@@ -191,6 +197,7 @@ impl AccessLog {
                 lines,
                 bytes: usize::MAX,
                 reporter: Some((report_every, sink)),
+                count_late: false,
             },
         )
     }
@@ -204,6 +211,7 @@ impl AccessLog {
             reported_total: AtomicU64::new(0),
             write_failed: AtomicU64::new(0),
             max_bytes: spec.bytes,
+            count_late: spec.count_late,
             pending: Mutex::new(Queued::default()),
             idle: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -285,15 +293,18 @@ impl AccessLog {
     }
 
     /// Queues bytes that are already one whole line. Never waits: a line that would pass
-    /// the byte limit or the line limit is dropped and counted. A single line longer than
-    /// the byte limit is always dropped. A line counts, in lines and bytes, from here until
-    /// its one `done_one`: after it was written or failed to be, or right here when it
-    /// could not be queued.
+    /// the byte limit or the line limit is dropped and counted. A single line whose buffer
+    /// holds more than the byte limit is always dropped. A line counts, as one line and
+    /// the capacity of its buffer, from here until its one `done_one`: after it was
+    /// written or failed to be, or right here when it could not be queued. With
+    /// `count_late`, a line pushed after the writer ended is counted as dropped too.
     pub(crate) fn push_line(&self, line: Vec<u8>) {
-        let len = line.len();
+        // What the line holds, not how long it is: the bound is on memory. The buffer is
+        // moved, never copied, so the writer releases the same number.
+        let held = line.capacity();
         {
             let mut q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
-            match q.bytes.checked_add(len) {
+            match q.bytes.checked_add(held) {
                 Some(bytes) if bytes <= self.state.max_bytes => {
                     q.lines += 1;
                     q.bytes = bytes;
@@ -308,9 +319,14 @@ impl AccessLog {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.state.note_drop();
-                done_one(&self.state, len);
+                done_one(&self.state, held);
             }
-            Err(TrySendError::Disconnected(_)) => done_one(&self.state, len),
+            Err(TrySendError::Disconnected(_)) => {
+                if self.state.count_late {
+                    self.state.note_drop();
+                }
+                done_one(&self.state, held);
+            }
         }
     }
 
@@ -324,8 +340,8 @@ impl AccessLog {
 
     /// Asks the writer to write everything queued and exit, and the reporter to report any
     /// dropped lines not yet reported, waiting at most `wait` for both (stdout or stderr may
-    /// be stuck). True when the writer finished in time. Handles live in connection tasks,
-    /// so this does not rely on every sender being dropped.
+    /// be stuck). True when the writer finished in time and left no line behind. Handles
+    /// live in connection tasks, so this does not rely on every sender being dropped.
     pub fn shutdown(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         self.stop();
@@ -354,8 +370,9 @@ impl AccessLog {
     }
 
     /// Waits until the writer has ended, at most until `until`. True when it ended having
-    /// written all it was given: false when it is still busy at `until`, and false at once
-    /// when it ended by a panic.
+    /// written all it was given: false when it is still busy at `until`, false at once
+    /// when it ended by a panic, and false when a line is still counted after it ended
+    /// (one taken into the queue after the writer's last look at it).
     pub(crate) fn written_by(&self, until: Instant) -> bool {
         let guard = self.state.writer.lock().unwrap_or_else(|p| p.into_inner());
         let (guard, _) = self
@@ -367,7 +384,15 @@ impl AccessLog {
                 |writer| !writer.ended,
             )
             .unwrap_or_else(|p| p.into_inner());
-        guard.finished
+        let finished = guard.finished;
+        drop(guard);
+        let left = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lines;
+        finished && left == 0
     }
 
     /// Waits (at most 5s) until every queued line has been handed to the writer.
@@ -392,7 +417,7 @@ impl AccessLog {
         self.counters().1
     }
 
-    /// (lines, bytes) queued or being written.
+    /// (lines, bytes of capacity) queued or being written.
     #[cfg(test)]
     pub(crate) fn queued_for_tests(&self) -> (usize, usize) {
         let q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -412,12 +437,13 @@ impl AccessLog {
     }
 }
 
-/// One line of `len` bytes is no longer queued or being written. The only place a line
-/// and its bytes are released, once per line `push_line` counted.
-fn done_one(state: &State, len: usize) {
+/// One line whose buffer holds `held` bytes is no longer queued or being written. The
+/// only place a line and its bytes are released, once per line `push_line` counted and
+/// with the number it was counted with.
+fn done_one(state: &State, held: usize) {
     let mut q = state.pending.lock().unwrap_or_else(|p| p.into_inner());
     q.lines = q.lines.saturating_sub(1);
-    q.bytes = q.bytes.saturating_sub(len);
+    q.bytes = q.bytes.saturating_sub(held);
     if q.lines == 0 {
         state.idle.notify_all();
     }
@@ -448,12 +474,12 @@ fn write_lines(mut out: Box<dyn LineOut>, rx: &Receiver<Vec<u8>>, state: &State)
 }
 
 /// Hands one line to `out`, counts it when it was not written whole, and releases it.
-fn write_one(out: &mut dyn LineOut, line: &[u8], state: &State) {
+fn write_one(out: &mut dyn LineOut, line: &Vec<u8>, state: &State) {
     out.idle();
     if !out.line(line) {
         state.write_failed.fetch_add(1, Ordering::Relaxed);
     }
-    done_one(state, line.len());
+    done_one(state, line.capacity());
 }
 
 pub(crate) fn millis(d: std::time::Duration) -> u64 {
@@ -677,6 +703,7 @@ mod tests {
             lines,
             bytes,
             reporter: None,
+            count_late: false,
         }
     }
 
@@ -707,10 +734,19 @@ mod tests {
         )
     }
 
-    /// One whole line of `len` bytes, the newline included.
+    /// One whole line of `len` bytes, the newline included, in a buffer of exactly that
+    /// size: what it holds is what it is long.
     fn line_of(len: usize) -> Vec<u8> {
-        let mut line = vec![b'x'; len - 1];
-        line.push(b'\n');
+        let mut line = vec![b'x'; len];
+        line[len - 1] = b'\n';
+        assert_eq!(line.capacity(), len);
+        line
+    }
+
+    /// A line of 2 bytes in a buffer that holds 1000 or more.
+    fn roomy() -> Vec<u8> {
+        let mut line = Vec::with_capacity(1000);
+        line.extend_from_slice(b"x\n");
         line
     }
 
@@ -1066,6 +1102,140 @@ mod tests {
         log.stop();
         assert!(log.written_by(Instant::now() + SOON));
         assert_eq!(lens(&written), [10]);
+    }
+
+    /// The byte bound is on the memory the lines hold (each buffer's capacity), not on
+    /// their length, and a line is released by the number it was counted with on every
+    /// path: written, dropped at the line limit, pushed after the writer ended.
+    #[test]
+    fn a_line_is_counted_by_the_memory_it_holds() {
+        let cap = roomy().capacity();
+        assert!(cap >= 1000);
+        // Written. The bound holds one such line and not two, though two are 4 bytes long.
+        let (log, written, entered, release) = held(4, cap + cap / 2);
+        log.push_line(roomy());
+        entered.recv_timeout(SOON).expect("the writer takes line 1");
+        assert_eq!(log.queued_for_tests(), (1, cap));
+        log.push_line(roomy());
+        assert_eq!(log.counters(), (1, 0));
+        assert_eq!(log.queued_for_tests(), (1, cap));
+        drop(release);
+        assert!(drained(&log));
+        assert_eq!(lens(&written), [2]);
+        // The whole bound is free again.
+        log.push_line(line_of(cap + cap / 2));
+        assert_eq!(log.counters(), (1, 0));
+
+        // Dropped at the line limit.
+        let (log, _written, entered, release) = held(1, usize::MAX);
+        log.push_line(line_of(10));
+        entered.recv_timeout(SOON).expect("the writer takes line 1");
+        log.push_line(line_of(10));
+        log.push_line(roomy());
+        assert_eq!(log.counters(), (1, 0));
+        assert_eq!(log.queued_for_tests(), (2, 20));
+        drop(release);
+        assert!(drained(&log));
+
+        // Pushed after the writer ended (its end of the queue closes a moment later).
+        let (log, _written) = kept(true, 8192, usize::MAX);
+        assert!(log.shutdown(SOON));
+        let until = Instant::now() + SOON;
+        loop {
+            let before = log.queued_for_tests();
+            log.push_line(roomy());
+            if log.queued_for_tests() == before {
+                break;
+            }
+            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = log.queued_for_tests();
+        log.push_line(roomy());
+        assert_eq!(log.queued_for_tests(), before);
+    }
+
+    /// Regression: a line taken into the queue after the writer's last look at it (its
+    /// thread was still ending) was never written, and `shutdown` answered true.
+    #[test]
+    fn a_line_the_writer_left_behind_is_not_called_written() {
+        /// Says when the writer lets go of it, on its way out, and holds it there.
+        struct SlowEnd {
+            leaving: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl LineOut for SlowEnd {
+            fn line(&mut self, _: &[u8]) -> bool {
+                true
+            }
+        }
+        impl Drop for SlowEnd {
+            fn drop(&mut self) {
+                let _ = self.leaving.send(());
+                let _ = self.release.recv();
+            }
+        }
+        let slow_end = || {
+            let (leaving_tx, leaving) = channel();
+            let (release, release_rx) = channel();
+            let out = SlowEnd {
+                leaving: leaving_tx,
+                release: release_rx,
+            };
+            let log = AccessLog::with_out(Box::new(out), spec(8, usize::MAX));
+            (log, leaving, release)
+        };
+        let (log, leaving, release) = slow_end();
+        log.stop();
+        leaving.recv_timeout(SOON).expect("the writer is leaving");
+        log.push_line(line_of(10));
+        assert_eq!(log.queued_for_tests(), (1, 10));
+        drop(release);
+        assert!(!log.shutdown(SOON), "one line was never written");
+        assert!(!log.written_by(Instant::now() + SOON));
+        // With nothing left behind the same writer has written everything.
+        let (log, leaving, release) = slow_end();
+        log.stop();
+        leaving.recv_timeout(SOON).expect("the writer is leaving");
+        drop(release);
+        assert!(log.shutdown(SOON));
+    }
+
+    /// For a file (`count_late`), a line pushed after the writer ended is a dropped line.
+    /// Stdout's log does not count it: `a_push_after_the_writer_stopped_releases_its_bytes`.
+    #[test]
+    fn a_push_after_a_file_writer_ended_is_counted_as_dropped() {
+        let written = Lines::default();
+        let out = Keep {
+            lines: written.clone(),
+            ok: true,
+        };
+        let mut file = spec(8192, usize::MAX);
+        file.count_late = true;
+        let log = AccessLog::with_out(Box::new(out), file);
+        assert!(log.shutdown(SOON));
+        // Until the writer's end of the queue closes, a line still goes into the queue
+        // (at most 5000 of them in the 5 s, so the queue of 8192 cannot fill).
+        let until = Instant::now() + SOON;
+        loop {
+            let before = log.queued_for_tests();
+            log.push_line(line_of(60));
+            if log.queued_for_tests() == before {
+                break;
+            }
+            assert_eq!(log.counters(), (0, 0));
+            assert!(Instant::now() < until, "{:?}", log.queued_for_tests());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // That one was not queued, and is counted.
+        assert_eq!(log.counters(), (1, 0));
+        let before = log.queued_for_tests();
+        for n in 2..=6 {
+            log.push_line(line_of(60));
+            assert_eq!(log.counters(), (n, 0));
+            assert_eq!(log.queued_for_tests(), before);
+        }
+        assert!(written.lock().unwrap().is_empty());
     }
 
     /// Regression: `idle` took long on an empty queue (a file opened again on a slow
