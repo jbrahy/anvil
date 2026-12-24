@@ -2846,6 +2846,10 @@ verification, nothing to tune.
 No [static root](#static_files) may be, hold or sit inside the directory of `cert`, `key` or `ca`, or,
 for one that is a symbolic link, the directory holding the file it leads to: `validate`, startup and every reload refuse
 such a config.
+Relative `cert`, `key` and `ca` paths are taken from the working directory, not from the config file's
+directory, so run `anvil validate` from the directory the service starts in. The check is made when a
+config is loaded, so a link repointed later is not seen until the next load, which checks where the link
+leads then, not the file a running node read at start.
 
 - `anvil validate` checks the names and addresses and that the three files exist. It does not open them:
   a certificate without the node's name, a key that does not match and a CA file that does not parse are

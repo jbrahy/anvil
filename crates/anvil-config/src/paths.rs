@@ -518,8 +518,15 @@ mod tests {
             fs::create_dir_all(dir.join(f).join("real/d/sub")).unwrap();
             fs::create_dir_all(dir.join(f).join("links")).unwrap();
             fs::write(dir.join(f).join("real/d/x.pem"), "made up").unwrap();
+            // Two links: `links/x.pem` -> `mid/x.pem` -> the file.
+            fs::create_dir_all(dir.join(f).join("mid")).unwrap();
             std::os::unix::fs::symlink(
                 dir.join(f).join("real/d/x.pem"),
+                dir.join(f).join("mid/x.pem"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                dir.join(f).join("mid/x.pem"),
                 dir.join(f).join("links/x.pem"),
             )
             .unwrap();
