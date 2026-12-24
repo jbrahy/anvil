@@ -267,7 +267,7 @@ pub(crate) fn load_certs(
 /// (a file such as a README, or a name starting with a dot) is not a broken certificate:
 /// it is logged at warn level, as startup reports it. The reason is a file name and an I/O
 /// or parse error, never key material. Writes to stderr, so it waits on one nobody reads:
-/// see [`report_aside`].
+/// see `drain::aside`.
 pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) {
     for e in errors {
         if e.stray && !e.kept {
