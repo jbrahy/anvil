@@ -117,17 +117,20 @@ pub struct Decision {
     /// Every view of the path starts with one of the site's `access_log.skip` prefixes.
     /// Never set for a `Deny` or `Tarpit`, nor when `payment` is set: a refused request
     /// and one the payment gate ran on are always logged. Whether
-    /// the line is really left out is [`skip_applies`], once the response is known.
+    /// the line is really left out is [`skip_applies`], once the response is known: a
+    /// request that became a tunnel is always logged too.
     pub skip_log: bool,
 }
 
 /// When a line that matched a `skip` prefix is really left out.
-pub const SKIP_WHEN: &str = "the request was not denied, term is ok, the status is from 100 to 399 and the payment gate did not run";
+pub const SKIP_WHEN: &str = "the request was not denied, it did not become a tunnel (an upgrade), term is ok, the status is from 100 to 399 and the payment gate did not run";
 
 /// The part of `SKIP_WHEN` only the finished line knows. `term_ok`: the line's `term` is
-/// `ok`. `gated`: its `x402` is not null. "Not denied" is already in `Decision::skip_log`.
-pub fn skip_applies(term_ok: bool, status: Option<u16>, gated: bool) -> bool {
-    term_ok && !gated && status.is_some_and(|s| (100..=399).contains(&s))
+/// `ok`. `gated`: its `x402` is not null. `tunnel`: its `outcome` is `upgrade`; a tunnel
+/// is never left out, however it ended, because its 101 says nothing of the hours and
+/// bytes that followed. "Not denied" is already in `Decision::skip_log`.
+pub fn skip_applies(term_ok: bool, status: Option<u16>, gated: bool, tunnel: bool) -> bool {
+    term_ok && !gated && !tunnel && status.is_some_and(|s| (100..=399).contains(&s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

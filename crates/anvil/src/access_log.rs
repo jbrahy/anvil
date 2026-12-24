@@ -414,7 +414,6 @@ impl AccessLog {
     }
 
     /// (lines, bytes of capacity) queued or being written.
-    #[cfg(test)]
     pub(crate) fn queued_for_tests(&self) -> (usize, usize) {
         let q = self.state.pending.lock().unwrap_or_else(|p| p.into_inner());
         (q.lines, q.bytes)

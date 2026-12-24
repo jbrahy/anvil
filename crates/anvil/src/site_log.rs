@@ -30,7 +30,7 @@ use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::Mode;
 
 use crate::access_log::{
-    AccessLog, DROP_REPORT_EVERY, Entry, LineOut, QUEUE_LINES, QueueSpec, Term, encode,
+    AccessLog, DROP_REPORT_EVERY, Entry, LineOut, OutcomeKind, QUEUE_LINES, QueueSpec, Term, encode,
 };
 
 /// The mode a new log file is asked for. The process umask can only narrow it, and anvil
@@ -211,7 +211,8 @@ impl LogDir {
     }
 
     /// Err when `path` no longer names the directory held. May block on a hung mount:
-    /// after start, call it only on a writer thread.
+    /// after start, call it only on a writer thread, or where a look at the same path
+    /// already blocks (a reload, whose config load resolves the log directory first).
     pub(crate) fn still_in_place(&self) -> io::Result<()> {
         let moved = |why: &str| {
             io::Error::other(format!(
@@ -885,7 +886,6 @@ fn report_loop(
 /// the one reporter.
 pub(crate) struct SiteLogs {
     /// The directory every file is in; None when the process started without log files.
-    #[expect(dead_code, reason = "read in Task 12")]
     dir: Option<Arc<LogDir>>,
     /// The files in use. Never held across a wait: clone the list and let go.
     sinks: Arc<Mutex<Vec<Arc<Sink>>>>,
@@ -1002,6 +1002,13 @@ impl SiteLogs {
         self.routes.load().get(site).cloned()
     }
 
+    /// Err when the log directory's path no longer names the directory held from the
+    /// start (`LogDir::still_in_place`); Ok without a log directory. May block on a mount
+    /// that hangs: never call it on a request path or an async worker.
+    pub(crate) fn dir_in_place(&self) -> io::Result<()> {
+        self.dir.as_ref().map_or(Ok(()), |dir| dir.still_in_place())
+    }
+
     /// Whether any file is in use: false for a process started without `access_log`.
     pub(crate) fn has_files(&self) -> bool {
         !self.files().is_empty()
@@ -1020,6 +1027,12 @@ impl SiteLogs {
     /// (dropped, write_failed) of the file of `site`, since the start.
     pub(crate) fn counters_of(&self, site: &str) -> Option<(u64, u64)> {
         self.sink_for(site).map(|sink| sink.log.counters())
+    }
+
+    /// Lines of the file of `site` that are queued or with its writer.
+    pub(crate) fn held_of(&self, site: &str) -> Option<usize> {
+        self.sink_for(site)
+            .map(|sink| sink.log.queued_for_tests().0)
     }
 
     /// Waits (at most 5 s for each file) until every line queued so far was written or
@@ -1092,15 +1105,18 @@ impl RequestLog {
     ///
     /// A line for a file is left out, and written nowhere, only when the site's `skip`
     /// covers it (`Entry::skip`) and the finished line is one `anvil_policy::SKIP_WHEN`
-    /// allows: `term` is `ok`, the status is from 100 to 399 and the payment gate did
-    /// not run. A line bound for stdout is never left out.
+    /// allows: the request did not become a tunnel, `term` is `ok`, the status is from
+    /// 100 to 399 and the payment gate did not run. A line bound for stdout is never left
+    /// out.
     pub(crate) fn record(&self, entry: Entry<'_>, start: Instant) {
         let Some(sink) = entry.site.and_then(|site| self.sites.sink_for(site)) else {
             self.stdout.record(entry, start);
             return;
         };
         let term_ok = entry.term == Term::Ok;
-        if entry.skip && anvil_policy::skip_applies(term_ok, entry.status, entry.x402.is_some()) {
+        let gated = entry.x402.is_some();
+        let tunnel = entry.outcome == OutcomeKind::Upgrade;
+        if entry.skip && anvil_policy::skip_applies(term_ok, entry.status, gated, tunnel) {
             return;
         }
         // A line the queue has no room for is dropped and counted there, never moved to
@@ -2952,6 +2968,12 @@ mod tests {
         paid.skip = true;
         paid.x402 = Some(X402Log::Paid);
         log.record(paid, start);
+        // A tunnel is always written, a clean one included.
+        let mut tunnel = entry_for(Some("a"), "/kept-tunnel");
+        tunnel.skip = true;
+        tunnel.status = Some(101);
+        tunnel.outcome = crate::access_log::OutcomeKind::Upgrade;
+        log.record(tunnel, start);
         // `skip` on a line that has no file to be skipped from: stdout, as ever.
         let mut plain = entry_for(Some("plain"), "/plain-skip");
         plain.skip = true;
@@ -2973,7 +2995,8 @@ mod tests {
                 "/kept-status",
                 "/kept-term",
                 "/kept-no-status",
-                "/kept-paid"
+                "/kept-paid",
+                "/kept-tunnel"
             ]
         );
         let stdout_text = String::from_utf8(stdout_text.lock().unwrap().clone()).unwrap();

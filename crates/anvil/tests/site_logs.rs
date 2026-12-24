@@ -491,6 +491,11 @@ async fn credential_headers_never_reach_the_file() {
             .await,
         204
     );
+    // A request head anvil refuses, carrying the same credentials (stdout).
+    let refused = "GET /bad?token=s3cr3t-E HTTP/1.1\r\nHost: a.test\r\n\
+                   Authorization: Bearer s3cr3t-A\r\nCookie: sid=s3cr3t-B\r\n\
+                   X-PAYMENT: s3cr3t-C\r\nProxy-Authorization: s3cr3t-D\r\nNo Colon Here\r\n\r\n";
+    assert_eq!(exchange(&mut tls.h1().await, refused).await, 400);
     // The upstream did get the credentials: the requests really carried them.
     let seen = up.seen();
     assert_eq!(seen.len(), 2, "{}", seen.len());
@@ -518,6 +523,52 @@ async fn credential_headers_never_reach_the_file() {
         }
         assert!(!text.contains('?'), "{place} holds a query string");
     }
+    let stdout = tls.anvil.log.lines(2).await;
+    assert_eq!(stdout.len(), 2, "the listener's deny and the refused head");
+    credentials_stay_out_of_a_tunnel_line().await;
+}
+
+/// The same credentials on a request that becomes a tunnel, and in the bytes it carries.
+async fn credentials_stay_out_of_a_tunnel_line() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_tmp, logs) = log_dir();
+    let anvil = start(&sites(
+        backend.local_addr().unwrap(),
+        closed_port().await,
+        &logs,
+    ))
+    .await;
+    let upgrade = "GET /ws?token=s3cr3t-E HTTP/1.1\r\nHost: a.test\r\n\
+                   Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Key: s3cr3t-K\r\nSec-WebSocket-Protocol: s3cr3t-P\r\n\
+                   Authorization: Bearer s3cr3t-A\r\nCookie: sid=s3cr3t-B\r\n\
+                   X-PAYMENT: s3cr3t-C\r\nProxy-Authorization: s3cr3t-D\r\n\r\n";
+    let (mut c, mut u) = tunnel_with(&anvil, &backend, upgrade).await;
+    c.stream.write_all(b"s3cr3t-payload").await.unwrap();
+    let got = tokio::time::timeout(WAIT, u.read_exact(14)).await.unwrap();
+    assert_eq!(got.as_deref(), Some(&b"s3cr3t-payload"[..]));
+    c.stream.shutdown().await.unwrap();
+    assert!(u.closed().await);
+    drop(u);
+    assert!(c.closed().await);
+    let lines = file_lines(&logs.join("a.log"), 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["outcome"], "upgrade");
+    assert_eq!(lines[0]["path"], "/ws");
+    assert_eq!(lines[0]["bytes_client_to_upstream"], 14);
+    let text = text_of(&logs.join("a.log")).to_ascii_lowercase();
+    for banned in [
+        "s3cr3t",
+        "authorization",
+        "cookie",
+        "x-payment",
+        "token",
+        "websocket",
+        "?",
+    ] {
+        assert!(!text.contains(banned), "the tunnel's line holds {banned:?}");
+    }
+    assert_eq!(anvil.log.text(), "");
 }
 
 /// [security] Regression that fails it: a client forges a second line, or a field of its
@@ -654,11 +705,38 @@ async fn full_queue_never_blocks_a_request() {
     finished
         .recv_timeout(WAIT)
         .expect("50 requests must finish while the site's file takes nothing");
-    // One line is with the writer and one is queued: every other one is counted as
-    // dropped (49 when the writer took its line only after the last request).
-    let (dropped, write_failed) = reload.site_log_counters_for_tests("a").unwrap();
-    assert!((48..=49).contains(&dropped), "{dropped} of 50 dropped");
+    // A client has its answer before the request's line is recorded, so the counts are
+    // waited for, not read at once: every one of the 50 lines must turn up, as dropped
+    // or as held (queued, or with the writer that never returns). A line lost without
+    // being counted leaves the sum short for good, and this fails at the deadline.
+    let counts = || {
+        let (dropped, write_failed) = reload.site_log_counters_for_tests("a").unwrap();
+        let held = reload.site_log_held_for_tests("a").unwrap();
+        (dropped, held, write_failed)
+    };
+    let first = counts();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while {
+        let (dropped, held, _) = counts();
+        dropped + held < 50 && tokio::time::Instant::now() < deadline
+    } {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (dropped, held, write_failed) = counts();
+    assert_eq!(
+        dropped + held,
+        50,
+        "{dropped} dropped and {held} held of 50 lines (at first {first:?})"
+    );
+    // One line is with the writer and at most one more is queued; the rest were dropped.
+    assert!(
+        (1..=2).contains(&held),
+        "{held} lines held by a queue of one"
+    );
     assert_eq!(write_failed, 0);
+    // No line is counted twice or made up: the sum stays where it is.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(counts(), (dropped, held, 0));
     tokio::task::spawn_blocking(move || access.flush_for_tests())
         .await
         .unwrap();
@@ -708,10 +786,10 @@ Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\
 const SWITCH: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
 Upgrade: websocket\r\nSec-WebSocket-Accept: accepted\r\n\r\n";
 
-/// An open tunnel beneath the `skip` prefix: the client's and the upstream's ends.
-async fn tunnel(anvil: &Anvil, backend: &TcpListener) -> (Reader, Reader) {
+/// An open tunnel asked for with `upgrade`: the client's and the upstream's ends.
+async fn tunnel_with(anvil: &Anvil, backend: &TcpListener, upgrade: &str) -> (Reader, Reader) {
     let mut c = anvil.connect().await;
-    c.stream.write_all(UPGRADE.as_bytes()).await.unwrap();
+    c.stream.write_all(upgrade.as_bytes()).await.unwrap();
     let (stream, _) = tokio::time::timeout(WAIT, backend.accept())
         .await
         .expect("an upstream connection")
@@ -730,6 +808,11 @@ async fn tunnel(anvil: &Anvil, backend: &TcpListener) -> (Reader, Reader) {
     (c, u)
 }
 
+/// An open tunnel beneath the `skip` prefix.
+async fn tunnel(anvil: &Anvil, backend: &TcpListener) -> (Reader, Reader) {
+    tunnel_with(anvil, backend, UPGRADE).await
+}
+
 /// Closes `r` with a reset instead of a clean close.
 fn reset(r: Reader) {
     rustix::net::sockopt::set_socket_linger(&r.stream, Some(Duration::ZERO)).unwrap();
@@ -737,10 +820,11 @@ fn reset(r: Reader) {
 }
 
 /// A WebSocket beneath a `skip` prefix is a 101, a status `skip` covers. Regression that
-/// fails it: a tunnel that ended by its idle timeout, a client abort or an upstream error
-/// is left out with the ones that ended cleanly.
+/// fails it: a tunnel is left out of the log, however it ended (cleanly, by its idle
+/// timeout, by a client abort or by an upstream error): a tunnel can run for hours and
+/// carry any number of bytes, and would leave no trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_skipped_tunnel_that_ends_badly_is_logged() {
+async fn a_tunnel_under_a_skip_prefix_is_always_logged() {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_tmp, logs) = log_dir();
     let config = sites(backend.local_addr().unwrap(), closed_port().await, &logs).replace(
@@ -750,40 +834,43 @@ async fn a_skipped_tunnel_that_ends_badly_is_logged() {
     let anvil = start(&config).await;
     let file = logs.join("a.log");
 
-    // Closed cleanly by the client: a 101 with term `ok`, which `skip` leaves out.
+    // Closed cleanly by the client: a 101 with term `ok`.
     let (mut c, mut u) = tunnel(&anvil, &backend).await;
     c.stream.shutdown().await.unwrap();
     assert!(u.closed().await, "the close was not passed on");
     drop(u);
     assert!(c.closed().await, "the tunnel stayed open");
+    let lines = file_lines(&file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["term"], "ok");
 
     // Ended by the idle timeout.
     let (mut c, mut u) = tunnel(&anvil, &backend).await;
     assert!(c.closed().await, "the idle tunnel's client side stays open");
     assert!(u.closed().await);
-    let lines = file_lines(&file, 1).await;
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["term"], "timeout");
+    let lines = file_lines(&file, 2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["term"], "timeout");
 
     // Reset by the client.
     let (c, mut u) = tunnel(&anvil, &backend).await;
     reset(c);
     assert!(u.closed().await);
-    let lines = file_lines(&file, 2).await;
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[1]["term"], "client_abort");
+    let lines = file_lines(&file, 3).await;
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[2]["term"], "client_abort");
 
     // Reset by the upstream.
     let (mut c, u) = tunnel(&anvil, &backend).await;
     reset(u);
     assert!(c.closed().await);
-    let lines = file_lines(&file, 3).await;
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[2]["term"], "upstream_abort");
+    let lines = file_lines(&file, 4).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[3]["term"], "upstream_abort");
 
     settle(&anvil).await;
     let lines = parsed(&file);
-    assert_eq!(lines.len(), 3, "the cleanly closed tunnel was written");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     for line in &lines {
         assert_eq!(line["outcome"], "upgrade");
         assert_eq!(line["status"], 101);
@@ -851,6 +938,23 @@ async fn a_reload_that_changes_a_log_file_is_refused() {
         .unwrap_err();
     refused(errs, "a");
     assert_eq!(body(&anvil).await, "one");
+    // The same file name in another directory.
+    let (_other_tmp, other_logs) = log_dir();
+    let elsewhere = format!("{{ file = \"{}\" }}", other_logs.join("a.log").display());
+    let errs = reload(config(Some(&elsewhere), None, "two"))
+        .await
+        .unwrap_err();
+    refused(errs, "a");
+    assert_eq!(std::fs::read_dir(&other_logs).unwrap().count(), 0);
+    // The site deleted outright, with its file.
+    let without_a = format!(
+        "{}{}",
+        site("b", None, "two"),
+        listener.replace("default_site = \"a\"", "default_site = \"b\"")
+    );
+    let errs = reload(without_a).await.unwrap_err();
+    refused(errs, "a");
+    assert_eq!(body(&anvil).await, "one");
     // Nothing was created for a refused reload.
     assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1);
     // Positive control: the same file with a `skip` added, and another answer, applies.
@@ -863,8 +967,52 @@ async fn a_reload_that_changes_a_log_file_is_refused() {
         .expect("a reload that leaves the files alone applies");
     assert_eq!(body(&anvil).await, "two");
     // And the lines still reach the file.
-    settle(&anvil).await;
-    let lines = file_lines(&logs.join("a.log"), 3).await;
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    let lines = file_lines(&logs.join("a.log"), 4).await;
+    assert_eq!(lines.len(), 4, "{lines:?}");
     assert_eq!(anvil.log.text(), "");
+}
+
+/// Regression that fails it: the log directory was replaced in place (the same path, now
+/// another directory) and a reload applies as if nothing were wrong, while anvil keeps
+/// writing into the directory it holds, which nobody reads any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_after_the_log_directory_was_replaced_is_refused() {
+    let (_tmp, logs) = log_dir();
+    let config = |body: &str| {
+        format!(
+            "[sites.a]\naccess_log = {{ file = \"{}\" }}\n[[sites.a.rules]]\n\
+             then = [{{ respond = {{ status = 200, body = \"{body}\" }} }}]\n\
+             [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"a\"\n",
+            logs.join("a.log").display()
+        )
+    };
+    let anvil = start(&config("one")).await;
+    let reload = |text: String| {
+        std::fs::write(&anvil.config_path, text).unwrap();
+        anvil.reload.reload()
+    };
+    // Positive control: with the directory in place a reload applies.
+    reload(config("two")).await.expect("the reload applies");
+    // Moved aside, and a new directory made at its path.
+    let aside = logs.with_file_name("logs.old");
+    std::fs::rename(&logs, &aside).unwrap();
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let errs = reload(config("three")).await.unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains(&format!(
+            "log directory {} is no longer the directory anvil holds",
+            logs.display()
+        )) && e.contains("restart anvil")),
+        "{errs:?}"
+    );
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
+    // The running config is kept, and its lines go on into the directory held.
+    assert_eq!(get(&anvil, "a.test", "/kept").await, 200);
+    settle(&anvil).await;
+    assert_eq!(parsed(&aside.join("a.log")).len(), 1);
+    // Put back, the same reload applies.
+    std::fs::remove_dir(&logs).unwrap();
+    std::fs::rename(&aside, &logs).unwrap();
+    reload(config("three")).await.expect("the reload applies");
 }

@@ -1469,22 +1469,27 @@ fn explain_prints_the_skip_prefix_as_written() {
 }
 
 /// `skip_applies` at each edge of `SKIP_WHEN` (I9): only an `ok` line with a status from
-/// 100 to 399 that the payment gate did not touch is left out.
+/// 100 to 399 that the payment gate did not touch, and that is not a tunnel's, is left out.
 #[test]
 fn skip_applies_at_each_edge() {
     use anvil_policy::skip_applies;
-    assert!(skip_applies(true, Some(100), false));
-    assert!(skip_applies(true, Some(200), false));
-    assert!(skip_applies(true, Some(399), false));
-    assert!(!skip_applies(true, Some(400), false));
-    assert!(!skip_applies(true, Some(99), false));
-    assert!(!skip_applies(true, Some(599), false));
-    assert!(!skip_applies(true, None, false));
+    assert!(skip_applies(true, Some(100), false, false));
+    assert!(skip_applies(true, Some(200), false, false));
+    assert!(skip_applies(true, Some(399), false, false));
+    assert!(!skip_applies(true, Some(400), false, false));
+    assert!(!skip_applies(true, Some(99), false, false));
+    assert!(!skip_applies(true, Some(599), false, false));
+    assert!(!skip_applies(true, None, false, false));
     // A paid 200.
-    assert!(!skip_applies(true, Some(200), true));
+    assert!(!skip_applies(true, Some(200), true, false));
     // A response that did not end well.
-    assert!(!skip_applies(false, Some(200), false));
-    assert!(!skip_applies(false, None, true));
+    assert!(!skip_applies(false, Some(200), false, false));
+    assert!(!skip_applies(false, None, true, false));
+    // A tunnel, however it ended: its 101 is a status a skip would otherwise cover.
+    assert!(!skip_applies(true, Some(101), false, true));
+    assert!(!skip_applies(false, Some(101), false, true));
+    // A 101 that is no tunnel's is like any other status.
+    assert!(skip_applies(true, Some(101), false, false));
 }
 
 /// `explain` on host `host` and `path`: the decision and the trace.
@@ -1501,8 +1506,8 @@ fn explain_states_skip_when() {
     use anvil_policy::SKIP_WHEN;
     assert_eq!(
         SKIP_WHEN,
-        "the request was not denied, term is ok, the status is from 100 to 399 and the \
-         payment gate did not run"
+        "the request was not denied, it did not become a tunnel (an upgrade), term is ok, \
+         the status is from 100 to 399 and the payment gate did not run"
     );
     let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
     let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");

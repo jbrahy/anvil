@@ -869,6 +869,13 @@ impl ReloadHandle {
         self.inner.site_logs.flush_for_tests();
     }
 
+    /// Lines of the log file of `site` that are queued or with its writer: accepted, and
+    /// neither written nor failed yet. `None` when the site has no file.
+    #[doc(hidden)]
+    pub fn site_log_held_for_tests(&self, site: &str) -> Option<u64> {
+        self.inner.site_logs.held_of(site).map(|n| n as u64)
+    }
+
     /// (dropped, write_failed) of the log file of `site`; `None` when it has none.
     #[doc(hidden)]
     pub fn site_log_counters_for_tests(&self, site: &str) -> Option<(u64, u64)> {
@@ -1666,6 +1673,13 @@ impl Inner {
             &self.log_files,
             &site_log_files(&loaded.config),
         ));
+        // The same path, another directory: the comparison above cannot see it, and the
+        // files would go on into a directory nobody reads. This looks at the path only,
+        // as the config load just did (it resolves the log directory), on this blocking
+        // thread: it adds no place where a mount that hangs can hold a reload.
+        if let Err(e) = self.site_logs.dir_in_place() {
+            errors.push(format!("{e}; the reload is refused"));
+        }
         let source = loaded
             .config
             .cert_store()
