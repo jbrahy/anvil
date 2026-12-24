@@ -578,6 +578,22 @@ pub(crate) struct Old {
     blind_wait: Duration,
 }
 
+#[cfg(test)]
+impl Old {
+    /// An old process of this user with `pid` and the instance id `instance`, asked on
+    /// `socket` (tests of what follows each of its states).
+    pub(crate) fn for_tests(pid: u32, instance: &str, socket: std::path::PathBuf) -> Old {
+        Old {
+            pid: i32::try_from(pid).ok(),
+            uid: euid(),
+            instance: instance.to_string(),
+            socket,
+            going: None,
+            blind_wait: BLIND_WAIT,
+        }
+    }
+}
+
 /// The peer pid as the kernel gave it, when it names one process: 0 (a peer in another
 /// pid namespace) and below are no pid (signal 0 to them reaches a process group, which
 /// would read as alive forever).

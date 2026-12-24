@@ -2313,4 +2313,58 @@ mod tests {
         drop(held);
         returned.expect("the wait blocked on stderr");
     }
+
+    /// Runs `resolve` for `old` over a handle whose site log was renamed away, as a
+    /// rotation during the upgrade leaves it, and returns once a file is at the log's
+    /// name again. `resolve` is then stopped: it may still be waiting for `old`.
+    async fn resolve_opens_the_log_again(old: crate::upgrade::Old) {
+        let (_tmp, reload, file) = crate::admin::tests::logged();
+        std::fs::rename(&file, file.with_extension("log.1")).unwrap();
+        let take_over = TakeOver {
+            admin: None,
+            reload,
+            log: AccessLog::with_queue(Box::new(io::sink()), 2),
+        };
+        let (give_up, _gave_up) = tokio::sync::oneshot::channel();
+        let resolving = tokio::spawn(resolve(old, take_over, None, give_up));
+        let end = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < end, "the log file was not opened again");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        resolving.abort();
+    }
+
+    /// Regression that fails it: the takeover from an old anvil that is found gone leaves
+    /// the log files as they were opened before the handoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_takeover_from_a_gone_anvil_opens_the_logs_again() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let nowhere = PathBuf::from("/nonexistent/anvil-test.sock");
+        resolve_opens_the_log_again(crate::upgrade::Old::for_tests(child.id(), "x", nowhere)).await;
+    }
+
+    /// Regression that fails it: the takeover from an old anvil found committed (it is
+    /// still running, so the takeover once it is gone does not come) leaves the log files
+    /// as they were opened before the handoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_takeover_from_a_committed_anvil_opens_the_logs_again() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut asked = String::new();
+                let _ = stream.read_line(&mut asked).await;
+                let answer = b"{\"ok\":true,\"instance\":\"x\",\"upgrade\":\"committed\"}\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        // This process: alive for as long as the test runs.
+        let old = crate::upgrade::Old::for_tests(std::process::id(), "x", socket);
+        resolve_opens_the_log_again(old).await;
+    }
 }

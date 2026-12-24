@@ -1106,13 +1106,13 @@ pub fn admin_send(socket: &Path, request: &AdminRequest) -> io::Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A handle over a config whose site `a` logs to `a.log` in a log directory made as
     /// an operator makes it (dedicated, mode 0750), and that file's path. The first
     /// value keeps the directory. Needs a tokio runtime.
-    fn logged() -> (tempfile::TempDir, ReloadHandle, PathBuf) {
+    pub(crate) fn logged() -> (tempfile::TempDir, ReloadHandle, PathBuf) {
         let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let logs = base.join("logs");
