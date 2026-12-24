@@ -61,7 +61,8 @@ tempfile = "3.27.0"
 url = "2.5.9"
 x509-parser = "0.18.1"
 
-# For one test, `exit_waits_for_a_stopped_file_writer`: it stops a writer thread of a child
-# anvil from outside. Test builds on Linux only; the shipped binary does not get the feature.
+# For two tests in `tests/site_logs_run.rs`, `exit_waits_for_a_stopped_file_writer` and
+# `exit_is_not_held_by_a_stopped_blocking_thread`: each stops one thread of a child anvil
+# from outside. Test builds on Linux only; the shipped binary does not get the feature.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["ptrace"] }

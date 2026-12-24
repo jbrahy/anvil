@@ -164,6 +164,16 @@ impl Proc {
     }
 }
 
+/// What `anvil run` says on stderr when its exit left work behind that was still running
+/// when the limit ran out (`block_on_then_stop` in `server.rs`).
+#[cfg(target_os = "linux")]
+const CUT_OFF: &str = "anvil: work still running 5 s after serving ended was cut off at exit";
+
+/// The stderr lines of `p` that say work was cut off at exit.
+fn cut_off(p: &Proc) -> Vec<&String> {
+    p.seen.iter().filter(|l| l.contains("cut off")).collect()
+}
+
 fn sigterm(pid: u32) {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
@@ -427,6 +437,8 @@ fn run_logs_to_the_site_file() {
         "{:?}",
         p.seen
     );
+    // An orderly exit cut nothing off and says nothing of it.
+    assert_eq!(cut_off(&p), Vec::<&String>::new());
 }
 
 /// What one client of `sigterm_writes_every_accepted_line` did.
@@ -789,8 +801,14 @@ fn exit_waits_for_a_stopped_file_writer() {
         took >= DRAIN_WAIT,
         "exited {took:?} after SIGTERM: the file's writer was not waited for"
     );
-    assert!(took < WAIT + DRAIN_WAIT, "exited {took:?} after SIGTERM");
+    // One limit, not one after another: `exit` itself gives up only after `WAIT`.
+    assert!(
+        took < 2 * DRAIN_WAIT,
+        "exited {took:?} after SIGTERM: more than one limit was waited"
+    );
     assert!(status.success(), "{status:?}\n{}", p.seen.join("\n"));
+    // The writer is no thread of the runtime: the runtime itself ended in order.
+    assert_eq!(cut_off(&p), Vec::<&String>::new());
     // The writer was stopped to the end: no line reached the file or went elsewhere.
     assert_eq!(text_of(&rig.log("a")), "");
     assert_eq!(stdout, Vec::<String>::new());
@@ -799,7 +817,8 @@ fn exit_waits_for_a_stopped_file_writer() {
 
 /// A thread of the runtime's blocking pool that never ends does not hold the exit of a
 /// real `anvil run`: after SIGTERM the process waits `LOG_DRAIN_WAIT` (5 s) for it, then
-/// exits with code 0 and its usual last messages. This is the check that `main` ends the
+/// exits with code 0, its usual last messages and one line that says work was cut off.
+/// This is the check that `main` ends the
 /// runtime through `block_on_then_stop`; the unit tests in `server.rs` hold that
 /// function itself to account.
 ///
@@ -853,7 +872,13 @@ fn exit_is_not_held_by_a_stopped_blocking_thread() {
         took >= DRAIN_WAIT,
         "exited {took:?} after SIGTERM: the stopped thread was not what the exit waited for"
     );
-    assert!(took < WAIT + DRAIN_WAIT, "exited {took:?} after SIGTERM");
+    // One limit, not one after another: `exit` itself gives up only after `WAIT`.
+    assert!(
+        took < 2 * DRAIN_WAIT,
+        "exited {took:?} after SIGTERM: more than one limit was waited"
+    );
+    // The process says, once, that it left work behind.
+    assert_eq!(cut_off(&p), [&CUT_OFF.to_string()], "{:?}", p.seen);
     // The logs were written in full all the same, and said so by saying nothing.
     assert_eq!(parsed(&rig.log("a")).len(), 1);
     assert!(

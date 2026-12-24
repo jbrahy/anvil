@@ -1112,19 +1112,48 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
 /// Dropping a runtime waits without limit for every blocking task that has started, so
 /// one stuck on a hung mount or an unanswered name lookup would hold the process open
 /// for ever. Here such a task gets `LOG_DRAIN_WAIT` after `future` returned and is then
-/// left behind: it ends with the process. With nothing stuck this waits no longer than
-/// the drop did.
+/// left behind: it ends with the process, and one line on stderr says that work was cut
+/// off. With nothing stuck this waits no longer than the drop did and prints nothing.
+/// The same holds when `future` panics: the panic unwinds through here within the limit.
 #[doc(hidden)]
 pub fn block_on_then_stop<F: Future>(runtime: tokio::runtime::Runtime, future: F) -> F::Output {
-    let out = runtime.block_on(future);
-    runtime.shutdown_timeout(LOG_DRAIN_WAIT);
-    out
+    let ending = Ending(Some(runtime));
+    match &ending.0 {
+        Some(runtime) => runtime.block_on(future),
+        None => unreachable!("the runtime is held until `ending` is dropped"),
+    }
+}
+
+/// Holds the runtime of `block_on_then_stop` and ends it when dropped, at the normal end
+/// or while a panic unwinds, so that no way out of `block_on` drops the runtime itself.
+struct Ending(Option<tokio::runtime::Runtime>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take()
+            && end_within(runtime, LOG_DRAIN_WAIT)
+        {
+            eprintln!(
+                "anvil: work still running {} s after serving ended was cut off at exit",
+                LOG_DRAIN_WAIT.as_secs()
+            );
+        }
+    }
+}
+
+/// Ends `runtime`, waiting at most `limit` for its blocking pool. Whether the limit ran
+/// out, so that something still running was left behind.
+fn end_within(runtime: tokio::runtime::Runtime, limit: Duration) -> bool {
+    let start = std::time::Instant::now();
+    runtime.shutdown_timeout(limit);
+    start.elapsed() >= limit
 }
 
 /// The shutdown step for the logs, the same wherever `run_opened` ends: stdout and the
 /// site files are drained side by side, each for at most `LOG_DRAIN_WAIT`
-/// (`RequestLog::shutdown`). Names each file not fully written on stderr. Whether stdout
-/// was fully written.
+/// (`RequestLog::shutdown`), and the step itself ends `SHUTDOWN_MARGIN` after that at
+/// the latest, even when no thread is left to run it. Names each file not fully written
+/// on stderr. Whether stdout was fully written.
 async fn drain_logs(logs: RequestLog) -> bool {
     let (stdout_written, unwritten) = logs.shutdown(LOG_DRAIN_WAIT).await;
     for file in unwritten {
@@ -1932,6 +1961,98 @@ mod tests {
         let (out, took) = returned.expect("the exit was held");
         assert_eq!(out, "done");
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A panic in the future does not leave the runtime to be dropped, which waits for
+    /// the blocking pool without a limit: the panic unwinds through `block_on_then_stop`
+    /// within the same limit as an orderly exit, and is still a panic to the caller.
+    /// Regression: the runtime ended only on the way out of `block_on`, so that a panic
+    /// drops it and a stuck blocking task holds the process open for ever.
+    #[test]
+    fn a_panic_beside_a_stuck_blocking_task_unwinds_within_the_limit() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Held to the end of the test: the task below never ends before that.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (done, unwound) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on_then_stop(runtime, async move {
+                    let (started, running) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = held.recv();
+                    });
+                    running.await.unwrap();
+                    panic!("the main future panics (a test of the exit limit)");
+                })
+            }));
+            let _ = done.send((ended.is_err(), start.elapsed()));
+        });
+        let (panicked, took) = unwound
+            .recv_timeout(LOG_DRAIN_WAIT + Duration::from_secs(2))
+            .expect("a panic left a stuck blocking task holding the exit");
+        assert!(panicked, "the panic was swallowed");
+        assert!(
+            took >= LOG_DRAIN_WAIT,
+            "{took:?}: given less than the limit"
+        );
+        drop(hold);
+    }
+
+    /// `end_within` at its limit: with a blocking task that never ends it waits the
+    /// limit, no longer, and says that it cut something off; with nothing running it
+    /// returns at once and says nothing was cut.
+    /// Regression: a stuck exit that looks like an orderly one, or an orderly exit that
+    /// says work was cut off.
+    #[test]
+    fn end_within_says_when_it_cut_work_off() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        let build = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let runtime = build();
+        runtime.block_on(async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            running.await.unwrap();
+        });
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let _ = done.send((end_within(runtime, LIMIT), start.elapsed()));
+        });
+        let (cut, took) = ended
+            .recv_timeout(LIMIT + Duration::from_secs(2))
+            .expect("a stuck blocking task held the end of the runtime");
+        assert!(cut, "a stuck task was cut off and nothing said so");
+        assert!(took >= LIMIT, "{took:?}: given less than the limit");
+        drop(hold);
+
+        let runtime = build();
+        runtime.block_on(async {
+            // A blocking task that ran and ended, and a task that never ends by itself.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            tokio::spawn(std::future::pending::<()>());
+        });
+        let start = Instant::now();
+        assert!(
+            !end_within(runtime, LIMIT),
+            "an orderly end said it cut work"
+        );
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
     }
 
     /// Loops that never end, and the senders that keep them so.

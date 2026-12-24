@@ -1096,6 +1096,9 @@ impl Drop for SiteLogs {
     }
 }
 
+/// How long past its wait the shutdown step gives its two blocking tasks to answer.
+pub(crate) const SHUTDOWN_MARGIN: Duration = Duration::from_secs(1);
+
 /// What request code logs to: the site's file when it has one, else stdout.
 #[derive(Clone)]
 pub(crate) struct RequestLog {
@@ -1136,18 +1139,27 @@ impl RequestLog {
     /// Stdout and the files are waited for side by side, each with the whole of `wait`,
     /// so a stdout nobody reads takes none of the files' time. Returns whether stdout was
     /// fully written, and the files that were not.
+    ///
+    /// Both waits run on the blocking pool. When no thread of the pool takes them (every
+    /// one is stuck), this gives up [`SHUTDOWN_MARGIN`] after `wait` and answers that
+    /// nothing was fully written: what it could not learn it does not call written.
     pub(crate) async fn shutdown(self, wait: Duration) -> (bool, Vec<PathBuf>) {
         let RequestLog { stdout, sites } = self;
+        let limit = wait.saturating_add(SHUTDOWN_MARGIN);
         let stdout = tokio::task::spawn_blocking(move || stdout.shutdown(wait));
         // Without a file there is nothing more to wait for, and no task to start for it.
         if !sites.has_files() {
-            return (matches!(stdout.await, Ok(true)), Vec::new());
+            let stdout = tokio::time::timeout(limit, stdout).await;
+            return (matches!(stdout, Ok(Ok(true))), Vec::new());
         }
         let files = {
             let sites = sites.clone();
             tokio::task::spawn_blocking(move || sites.shutdown(Instant::now() + wait))
         };
-        let (stdout, files) = tokio::join!(stdout, files);
+        let both = tokio::time::timeout(limit, async { tokio::join!(stdout, files) }).await;
+        let Ok((stdout, files)) = both else {
+            return (false, sites.paths());
+        };
         // A wait that died says nothing about its files: all of them are named.
         let unwritten = files.unwrap_or_else(|_| sites.paths());
         (matches!(stdout, Ok(true)), unwritten)
@@ -2907,6 +2919,62 @@ mod tests {
         let log = RequestLog { stdout, sites };
         assert_eq!(log.shutdown(SOON).await, (true, Vec::new()));
         assert_eq!(*written.lock().unwrap(), line_n(7));
+    }
+
+    /// The shutdown step has a limit of its own when no thread of the blocking pool is
+    /// free to run its waits (every thread of the pool is stuck): it gives up `wait` plus
+    /// `SHUTDOWN_MARGIN` after it began, and says that nothing was fully written, with
+    /// files and without.
+    /// Regression: the step awaiting its blocking tasks without a limit, so that a pool
+    /// with no free thread holds the exit for ever; or its running out taken for
+    /// "everything was written".
+    #[test]
+    fn the_shutdown_step_ends_when_no_pool_thread_runs_it() {
+        const WAIT: Duration = Duration::from_millis(200);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_tmp, _base, logs) = scratch();
+        let config = config(&logs, &pairs(&[("a", "a.log"), ("b", "b.log")]));
+        let with_files = SiteLogs::start(OpenedLogs::open(&config).unwrap());
+        let without = SiteLogs::start(OpenedLogs::open(&self::config(&logs, &[])).unwrap());
+        let quiet = || AccessLog::with_queue(Box::new(io::sink()), 8);
+        // Held until the checks are made: the pool's one thread is taken.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let answers = runtime.block_on(async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            running.await.unwrap();
+            let mut answers = Vec::new();
+            for sites in [with_files, without] {
+                let log = RequestLog {
+                    stdout: quiet(),
+                    sites,
+                };
+                let start = Instant::now();
+                let answer = tokio::time::timeout(SOON, log.shutdown(WAIT)).await;
+                answers.push((answer, start.elapsed()));
+            }
+            answers
+        });
+        // Let the pool's thread go, so that the runtime can end.
+        drop(hold);
+        let want = [vec![logs.join("a.log"), logs.join("b.log")], Vec::new()];
+        for ((answer, took), unwritten) in answers.into_iter().zip(want) {
+            let answer = answer.expect("the shutdown step waited for a pool thread");
+            assert_eq!(answer, (false, unwritten));
+            assert!(took >= WAIT + SHUTDOWN_MARGIN, "{took:?}");
+            assert!(
+                took < WAIT + SHUTDOWN_MARGIN + Duration::from_secs(1),
+                "{took:?}"
+            );
+        }
     }
 
     /// A writer into a buffer the test reads.
