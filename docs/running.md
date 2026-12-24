@@ -1701,7 +1701,9 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   [ASN database](#asn-blocking) (read again, with an empty cache), upstreams (with fresh
   health state: the old health checks stop and new ones start, servers start up;
   `set-server` states and [`dns_ttl` addresses](#hostname-servers-and-dns_ttl) are kept),
-  listeners, and the certificate store with its default certificate.
+  listeners, and the certificate store with its default certificate. Which
+  [site log file](#per-site-access-log-files) each site writes to: new files are opened, removed
+  ones are let go, and one already open is not reopened.
 - **A broken certificate directory keeps its certificate.** A directory that loaded before
   and now fails (a certbot renewal caught half way through its per-file links, a key left
   group-readable, a chain half written, only one of the two files removed) keeps serving
@@ -1745,7 +1747,8 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   directory keeps its certificate as on a reload.
 - **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
   `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
-  listener when anvil started without one; and any reload once a
+  listener when anvil started without one; another log directory, or a first
+  [site log file](#per-site-access-log-files); and any reload once a
   [process drain](#process-drain) has begun. A change to `[global.sandbox]`, and on Linux a
   new port or path outside the [sandbox](#what-a-reload-can-no-longer-do), is refused too.
 - **Any error keeps the old config, certificates and listeners**: a config that does not
@@ -1878,12 +1881,13 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
 | `show-server` | none | `servers`: `upstream`, `address`, `role` (`normal` or `backup`), `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
 | `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server that is still usable answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
-| `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held`, `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
+| `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held` (which also counts the log directory and each open [site log file](#per-site-access-log-files)), `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
 | `reload` | none | The same reload as SIGHUP. Answers `diagnostics` (warnings, and an `error:` line per certificate directory that failed to load) and `listener_changes`. |
 | `reload-map` | `map` or `list` | Reads that one file again and swaps only it in. Answers `entries` and `diagnostics` (warnings, such as a `[trusted_proxies]` list made too broad). |
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
 | `drain` | none | Starts the [process drain](#process-drain). The process does not exit. |
+| `reopen-logs` | none | Opens every [site log file](#per-site-access-log-files) again, after a rotation. Answers `files` (`file`, `result`: `reopened`, `failed` or `pending`, `error`, `dropped`, `write_errors`); `ok` is false unless every one is `reopened`, and when a reload holds it up. Answers within 10 seconds (see [Rotation](#rotation)); works during a drain. |
 | `upgrade-handoff` | none | The [binary upgrade](#binary-upgrade) protocol, spoken by `anvil run --upgrade-from`. `anvil admin` refuses to send it. |
 
 Notes:
@@ -1910,7 +1914,7 @@ Notes:
 #### Admin log lines
 
 Each state-changing command (`reload`, `reload-map`, `renew-cert`, `set-server`, `drain`,
-`upgrade-handoff`) writes one line to stdout, beside the access log, whether it succeeded or
+`reopen-logs`, `upgrade-handoff`) writes one line to stdout, beside the access log, whether it succeeded or
 not. `reload` also counts its diagnostics (warnings on success, errors on failure). No argument
 is logged. `show-*` commands, unknown commands and unreadable requests write nothing, and
 neither does a SIGHUP reload (it reports on stderr).
@@ -2010,7 +2014,7 @@ handoff treats idle connections differently, see [Binary upgrade](#binary-upgrad
   `show-config` shows `drain` going from `draining` to `drained`, and `client_connections`. A
   second `drain` answers `ok`. Send SIGTERM to exit.
 - It is one-way. A reload (command or SIGHUP) and an upgrade are refused afterwards; to serve
-  again, restart anvil. `reload-map` still works.
+  again, restart anvil. `reload-map` and `reopen-logs` still work.
 - ACME keeps running on a drained process, but orders that need HTTP-01 or TLS-ALPN-01 cannot
   be validated with the listeners closed.
 
@@ -2097,10 +2101,11 @@ Every accepted client connection is checked against what the host can hold at th
 connection that fails the check is closed at once, with no response.
 
 - **Descriptors.** anvil counts the sockets it holds: client connections, upstream connections
-  (idle pooled ones included), health checks, handler fetches and the x402 facilitator client. A
+  (idle pooled ones included), health checks, handler fetches and the x402 facilitator client, and the
+  [site log directory and files](#per-site-access-log-files). A
   connection is admitted only when `held + 2 <= fd_limit - reserve`, where `reserve` is
   `max(64, fd_limit / 10)`. The 2 is the client socket and the upstream socket it may open. Not
-  counted: ACME, the admin socket, listeners, files, logs, and a socket while it is still
+  counted: ACME, the admin socket, listeners, other files, stdout, and a socket while it is still
   connecting. They fall in the reserve, which is why it exists. A few concurrent accepts can pass
   the check together, so the count can pass the threshold by about the number of accept loops
   running at once on separate workers, and the reserve absorbs that.
@@ -2124,6 +2129,8 @@ connection that fails the check is closed at once, with no response.
   `memory check: reading failed, admitting without a memory check` at most once a minute. The
   memory check gates admission only: it does not limit what a connection buffers once admitted
   (see [HTTP/2 notes](#http2-notes)).
+- **Listen backlog.** anvil asks for 1024. macOS caps it at `kern.ipc.somaxconn` (128 unless
+  raised), whatever anvil asks for.
 - **`max_connections`.** Optional. Unset means no fixed cap. Set, it is a hard ceiling on open
   client connections, and the live check can still refuse below it. It takes a restart to change.
   When the open-file limit cannot reach it anvil warns at startup:
@@ -2272,7 +2279,8 @@ startup and reload check this in every mode); `/` is refused.
 ### Startup order
 
 1. The config is loaded and compiled.
-2. Listeners are bound, or taken from systemd. Ports below 1024 need their privilege here.
+2. The [log directory and every site's log file](#per-site-access-log-files) are opened, missing
+   files created. Then listeners are bound, or taken from systemd. Ports below 1024 need their privilege here.
 3. The certificate store is loaded (the `[acme] store` is created if absent), the DNS provider
    credentials and ACME trust roots are read, and the admin socket is made.
 4. While the process still has one thread: the envelope is built and checked; with glibc, unless
@@ -2282,7 +2290,7 @@ startup and reload check this in every mode); `/` is refused.
    resolver's own `timeout` and `attempts`, and it never stops a start; `validate -v` announces it
    but never makes it); every capability is dropped, then Landlock and then seccomp are applied, and the result
    is logged.
-5. The async runtime starts. A binary upgrade takes the sockets over now; the x402 credentials are
+5. The log files' writer threads and the async runtime start. A binary upgrade takes the sockets over now; the x402 credentials are
    read, health checks start, anvil serves and sends `READY=1`.
 
 The sandbox is applied once. Nothing changes it until the process ends: not a reload, not SIGHUP.
@@ -2318,6 +2326,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
+| Access log directory | The directory of the `[sites.*] access_log` files and everything beneath it: create files and write to them. No reading, listing, deleting or renaming. **Not append-only**: see below. |
 | Bind TCP | Every port in a listener's `bind` (port 0 allows any ephemeral port). |
 
 System paths (those that exist): `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`,
@@ -2360,7 +2369,12 @@ How paths are granted:
 - Relative paths resolve as anvil opens them: map, list, `[x402]` and `[asn]` files and
   `static_files` roots against the config's directory, the others against the working directory.
 - Nothing grants executing a program. The only document roots are `static_files` roots, granted
-  read-only. The config has no log files: the access log is stdout, opened before anvil starts.
+  read-only. Stdout is opened before anvil starts.
+- **The log directory grant is not append-only.** Landlock has no such right. Code running in
+  anvil could overwrite what is in a log file, and below ABI 3 empty it. Landlock would also let it
+  give a file a second name inside the directory, or shrink one with `fallocate`; seccomp blocks
+  both (`link`, `linkat`, `fallocate` and `ftruncate` are not allowed). Ship logs that must survive
+  a compromised edge off the host. Without Landlock (macOS) there is no such limit at all.
 
 Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
 arbitrary addresses.
@@ -2420,7 +2434,7 @@ WARN anvil::sandbox: sandbox: seccomp skipped: not Linux
 |---|---|
 | `name service warmed up before confinement ...` | glibc, mode not `off`: the one lookup of step 4 was made (whatever its answer). |
 | `capabilities dropped` | Every capability set is empty (Linux). |
-| `Landlock applied (...)` | The counts of the envelope now enforced. |
+| `Landlock applied (...)` | The counts of the envelope now enforced. With site log files it also counts `access log directories`. |
 | `Landlock applied in part: ...` | An older kernel: the named things are not restricted. Ports need ABI 4 (Linux 6.7), Unix socket connects ABI 9. |
 | `seccomp applied (N system calls allowed for ARCH with LIBC; ...)` | The system call filter is on. |
 | `seccomp applied but unverified: ...` | Only printed on an architecture without a real-kernel run behind it (none, as of 2026-11-29: aarch64 and x86_64, glibc and musl, have all run the Linux suite). It is applied and kills anvil on any call outside it; do not run on an unverified architecture, or set `mode = "off"` there. |
@@ -2458,6 +2472,8 @@ envelope is refused as a whole, naming it, and the running config stays:
 | A granted directory renamed away and a new one made in its place | `was replaced by a new one since startup` |
 | A file granted alone that was replaced | `was replaced by a new file since startup` |
 | A moved admin socket | `moving the admin socket takes a restart` |
+| Another [log directory](#per-site-access-log-files), or a first log file | `is not the log directory fixed at startup; changing it takes a restart` |
+| The log directory renamed away and a new one made in its place | `was replaced by a new directory since startup` |
 | A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
 | Any change to `[global.sandbox]` (refused in every mode, with or without Landlock) | `[global.sandbox] changed` |
 
@@ -3183,6 +3199,275 @@ closed), `timeout` (idle, or cut at the drain's cap), `client_abort` or `upstrea
 | `tunnel_ms` | From the 101 to the end of the tunnel. |
 
 Idle keep-alive connections that close without a request are not logged.
+
+A line in a [site log file](#per-site-access-log-files) has the same fields as on stdout.
+
+## Per-site access log files
+
+By default every access log line goes to stdout. A site can have a file of its own instead:
+
+```toml
+[sites.shop]
+access_log = { file = "/var/log/anvil/shop.log", skip = [{ path_prefix = "/healthz" }] }
+
+[sites.blog]
+access_log = { file = "/var/log/anvil/blog.log" }
+```
+
+`access_log` takes a table with `file` and, optionally, `skip`. One that sets neither is
+refused. Create the directory before anvil starts, owned by the user anvil runs as; anvil
+never creates it:
+
+```sh
+install -d -o anvil -g anvil -m 0750 /var/log/anvil
+anvil validate -v /etc/anvil/anvil.toml    # run as that user
+```
+
+### When something is wrong
+
+| What you see | What it means | Do first |
+|---|---|---|
+| `reopen-logs` answers `"result": "failed"` | The file at the path was refused. anvil still writes to the file it had, after a rotation the renamed one. | Do not compress or delete the rotated file. Fix what `error` says, then run `reopen-logs` again until `ok` is true. |
+| `"result": "pending"`, `the writer is still busy` | A write or an open has not returned: a slow or hung disk. | Check the mount. Run `reopen-logs` again. |
+| `"result": "pending"`, `an earlier writer of this file has not ended` | A writer from before a reload still holds the file. | Run `reopen-logs` again. |
+| `"result": "failed"`, `the writer has stopped` | The writer thread died. Lines for that file are dropped. | `anvil reload`: it starts a new writer. |
+| `a reload is in progress; log files were not reopened` | Nothing was reopened. A second `reopen-logs` behind a stuck one says this too. | Run it again. |
+| `site access log lines lost` on stderr | Lines were dropped, or a write failed. `last_write_error` names the last error. | Check free space, inodes and the mount. |
+| anvil does not start: `error: log file ...` or `error: log directory ...` | The file or directory is not safe to write. anvil changes nothing. | Fix what the message says, as in [the refusals](#refusals). |
+
+### One directory, made for the logs
+
+Every `access_log` file of the config is in the same directory, and that directory holds log
+files and nothing else anvil uses. A link on the way to it is followed when the config is
+loaded; anvil holds the directory it leads to.
+
+It cannot be, or be inside, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/dev`,
+`/proc`, `/sys`, `/etc`, `/root` or `/run` (`/usr/local/var` is treated as `/var` is). It cannot
+be one of the shared directories `/var/log`, `/var/lib`, `/var/cache`, `/var/spool`,
+`/var/tmp`, `/var/run`, `/var/db`, `/opt` or `/srv`; a directory of its own beneath one, such as
+`/var/log/anvil`, is what to use. It cannot be or hold `/`, `/home`, `/var`, `/tmp` or `$HOME`,
+and nothing on the way to it may start with `.`. It cannot be, hold or sit inside anything else
+the config has anvil read, write or serve: the config directory and `conf.d`, the `[acme]` store,
+`[tls] cert_dir` and where its links lead, the admin socket's directory, a credentials file's
+directory, a `static_files` root, the directory of a map, list, `[asn]`, `[x402]` or CA file, and
+`extra_read` and `extra_read_write`. `run` also checks it against what only it knows, such as
+`SSL_CERT_DIR` (`sandbox: [sites] access_log directory ... also holds or is inside ...`);
+`validate -v` shows that as `anvil run would stop with: ...`.
+
+At most 64 distinct files; sites may share one. A file name is at most 255 bytes of ASCII
+letters, digits, `.`, `_` and `-`, not starting with `.`.
+
+### Refusals
+
+A bad config is refused by `validate`, `run` and a reload. A message about a path reads
+`site "shop" access_log file <path>: ...`:
+
+| The message goes on | Fix |
+|---|---|
+| `is not an absolute path` | Write the full path. |
+| `` has the component `..` `` (or `` `.` ``, or `an empty component (a doubled or trailing `/`)`) | Write the path one way. |
+| `the file name starts with ...`, `... is longer than 255 bytes`, `... has a character other than ...` | Rename the file. |
+| `the directory <dir> does not exist; create it` | Create it, as above. |
+| `is in the directory <dir>, but site "blog" logs to <other>` | Put every file in one directory. |
+| `the directory <dir> is too broad`, `... the system directory ...`, `... the shared system directory ...`, `... beneath the hidden directory ...` | Use a directory made for the logs. |
+| `the directory <dir> is inside ...` or `... holds ...` (naming what) | Move the logs, or the other thing. |
+| `is a symbolic link` or `is not a regular file` | Remove what is at the path, or name another file. |
+| `differs only in letter case from ...` | Use one spelling, or two names that differ in more than case. |
+| `is one distinct log file too many, at most 64 are allowed` | Have sites share a file. |
+
+A message about the key reads `site "shop": access_log: ...`:
+
+- `neither file nor skip is set, so the key does nothing: set file, or remove access_log`
+- `skip needs file: without a file the line goes to stdout, which is not filtered`
+- `skip has 33 entries, at most 32`
+- `skip entry 2: path_prefix is 2000 bytes, at most 1024`
+- `skip entry 2: path_prefix "/a;b" holds ';': no path matches it once parameters are removed`
+- `skip entry 2: bad path "<prefix>": <why>`
+
+A list or a string in place of a table is refused with `access_log takes a table` or
+`an access_log skip entry takes a table`.
+
+`anvil run` then judges the directory and the files as they are on disk, and does not start on:
+
+| Message | Fix |
+|---|---|
+| `log directory <dir> is not owned by the user anvil runs as` | `chown` it to that user. |
+| `log directory <dir> is writable by group or others`, or `lacks owner write and search` | `chmod 0750`. |
+| `log directory <dir> cannot be opened (permission denied): ... owner read` (not Linux) | `chmod 0750`. |
+| `log directory <dir>: <above> above it is owned by another user` | The directories above must be root's or anvil's user's. |
+| `log directory <dir>: <above> above it is writable by others without the sticky bit` | `chmod o-w` on that directory. |
+| `log file <path> is owned by uid <n>, not the user anvil runs as` | `chown` it to that user. |
+| `log file <path> has mode 0644, wider than 0640` | `chmod 0640`. |
+| `log file <path> has 2 hard links` | Remove the other names, or the file. |
+| `log file <path> is a symbolic link` (or a FIFO, a directory) | Remove it. |
+| `log file <path> cannot be opened for writing` | The file and directory must be anvil's user's, with owner write. |
+
+A group-writable directory above the log directory (a `/var/log` owned by root with mode 0775
+on some systems) is a warning, not a refusal: `access log directory: <above> is writable by its
+group`. A member of that group can move the log directory aside. anvil then keeps writing to the
+directory it holds, not to a new one at the old path, and `reopen-logs` and a reload fail until
+that directory is back or anvil is restarted.
+
+`anvil validate` warns about what `run` would refuse or warn about, for the user running it, and
+still exits 0 when the config is valid. So run it as the user anvil runs as. It looks with `stat`
+only and creates nothing, so it cannot see a read-only or full file system, an ACL or an immutable
+file: the start is what decides. With `-v` it prints a line per file,
+`log <file>: sites <a>, <b>; skip <n> prefixes`, where `<n>` adds up the prefixes of those sites.
+`anvil explain` prints `access log: <file>` for a request whose site has a file.
+
+### What goes where
+
+A request that reached a site with a `file` is written to that file and **not** to stdout: a
+consumer of stdout stops seeing that site. Requests of other sites, requests that reached no site
+(a rejected head, an answer by a listener rule before a site was chosen, an ACME challenge) and
+the [admin lines](#admin-log-lines) stay on stdout. A line in a file has the same
+[fields](#log-fields) as on stdout.
+
+A request or tunnel that began before a reload logs where its site **name** points when it ends,
+which can be hours later: stdout if the site is gone or has lost its `file`, the new file if the
+name was reused. Do not reuse a site name for another customer. A lost or full file never moves
+lines to stdout.
+
+### `skip`
+
+`skip` leaves lines out of the file. An entry matches like a rule's `path = { prefix }`: every
+view of the path (see [Paths with `;` parameters](#paths-with--parameters)) must start with one of
+the prefixes. It is a plain string prefix, not a path segment: `/healthz` also covers
+`/healthz-anything`. `/healthz/` is narrower, but does not cover `/healthz` itself. A matching
+line is left out only when:
+
+> the request was not denied, it did not become a tunnel (an upgrade), term is ok, the status is
+> from 100 to 399 and the payment gate did not run
+
+So a deny, a tarpit, an error, a charge and every tunnel are still written. A site has at most 32
+prefixes of at most 1024 bytes. `skip` does not filter stdout.
+
+### Files, modes and owners
+
+anvil creates a missing file with mode 0640, which the umask can only narrow, owned by the user
+it runs as, and appends to it. An existing file must be a regular file, owned by that user, with
+one name (no hard links), no mode bit outside 0640 and, unless anvil runs as root, owner write.
+anvil never renames, removes, truncates, `chmod`s or `chown`s a log file or the directory.
+
+Each file has its own queue and writer thread. Requests never wait for a disk.
+
+| Limit | Value |
+|---|---|
+| Distinct files | 64 |
+| Lines queued per file | 8192 |
+| Bytes queued per file | 4 MiB, so at most 256 MiB over 64 files (queue slots come on top, about 16 MiB) |
+| `skip` prefixes per site, bytes per prefix | 32, 1024 |
+
+A line that does not fit is dropped and counted as `dropped`. A write that fails or is cut short
+is not tried again and counts in `write_errors` (`write_failed` in the stderr warning); a cut line
+is closed with a newline, so one unparseable fragment can appear. The warning
+`site access log lines lost` is written at most every 10 seconds. anvil does not `fsync`: a power
+loss can lose the last seconds. All files are in one directory, so a hung mount stalls every
+writer: requests, `reopen-logs` and exit still return, lines queue and then drop, but a reload
+reads the config's paths, the log directory included, and can block on that mount.
+
+Each open file, and the directory, counts in `sockets_held` for
+[connection admission](#connection-admission): each file lowers the connection room by half a
+connection.
+
+At shutdown stdout and the files are written out side by side, at most 5 seconds each (6 seconds
+for the step when anvil's threads are stuck), and the runtime then ends within 5 seconds more. A
+file not fully written is named on stderr:
+`anvil: access log <file> not fully written at shutdown`.
+
+### Reload, restart and upgrade
+
+The log directory is fixed when anvil starts, on every platform. A reload can add, remove or share
+files in it. It does not reopen a file already open; only `reopen-logs` does. It is refused, and
+the running config kept, when:
+
+- it moves the logs to another directory;
+- it adds the first log file to an anvil that started with none;
+- the directory was renamed or replaced since the start;
+- a new file is refused, or is not opened within 5 seconds;
+- running writers plus new ones would be more than 64. A removed file's writer still counts in the
+  same reload, so swapping files at the limit takes two reloads: remove, then add. In between, a
+  site without its file logs to stdout.
+
+The first two take a restart or a [binary upgrade](#binary-upgrade). Where Landlock applies they
+are refused as `sandbox: [sites] access_log directory ... is not the log directory fixed at
+startup`; elsewhere as `the log directory is not ...` or `anvil started without an access log
+file`.
+
+A reload that fails can leave a new log file behind, empty (it failed on another file, or after
+the files were opened, on a listener it could not bind). anvil does not remove it.
+
+In a binary upgrade the new process opens the files before it takes the sockets, so a file it
+refuses fails the upgrade and the old process serves on. Both append to the same files until the
+old one exits. Lines stay whole, except after a failed write, where a fragment can run into the
+other process's line.
+
+### Rotation
+
+`anvil admin reopen-logs --socket /run/anvil/admin.sock` opens every file again. It needs
+`[global] admin_socket`, and whoever can open the socket (root, anvil's user, `admin_group`) can
+run it. It exits 0 only when `ok` is true:
+
+```json
+{"ok":false,"error":"1 of 2 log files were not reopened","files":[{"file":"/var/log/anvil/blog.log","result":"reopened","dropped":0,"write_errors":0},{"file":"/var/log/anvil/shop.log","result":"failed","error":"log file /var/log/anvil/shop.log has mode 0644, wider than 0640: chmod it to 0640, as logrotate's `create 0640 <user> <group>` does","dropped":0,"write_errors":0}]}
+```
+
+`reopened`: new lines go to the file now at the path. `ok` true means no writer of **this
+process** still holds a file under its old name. The counters are since that file's writer
+started. The command waits at most 5 seconds for a reload in progress and 5 seconds for the
+writers, so it answers within 10 (11 if anvil's blocking threads are stuck). A reload, a SIGHUP
+reload, `reload-map` or an upgrade handoff sent meanwhile waits for it, up to 6 seconds. It works
+during a drain.
+
+A logrotate configuration (`/etc/logrotate.d/anvil`):
+
+```
+/var/log/anvil/*.log {
+    su anvil anvil
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 anvil anvil
+    sharedscripts
+    firstaction
+        /usr/bin/anvil admin reopen-logs --socket /run/anvil/admin.sock
+    endscript
+    postrotate
+        /usr/bin/anvil admin reopen-logs --socket /run/anvil/admin.sock
+    endscript
+}
+```
+
+This has **not been run with a real logrotate**, and neither `su` nor the user that runs the
+scripts has been checked. What it relies on, from logrotate's manual:
+
+- `delaycompress` leaves the newest rotated file uncompressed until the next rotation, so a
+  writer that has not let go of it loses nothing yet.
+- `firstaction` runs before anything is rotated or compressed, and when it fails nothing else is
+  done. So a rotated file is compressed only after anvil has let go of it. While anvil is stopped
+  this also stops the rotation of these files.
+- `postrotate` makes anvil switch to the new files. A non-zero exit means a file was **not**
+  reopened.
+- `create` must give anvil's user and a mode within 0640, or the reopen is refused. Do not use
+  `copytruncate`: it can lose lines.
+- Keep all the files in one stanza with `sharedscripts`: a second `reopen-logs` behind a stuck one
+  is told a reload is in progress.
+
+**If `reopen-logs` fails**, anvil is still writing to the renamed file (`shop.log.1`). Leave it
+alone: do not compress, move or delete it. Fix what the answer says and run `reopen-logs` until
+`ok` is true. Only then compress by hand, or let the next rotation do it. Without the
+`firstaction` script, do this before the next rotation, which would compress a file still being
+written and lose lines.
+
+**During a binary upgrade**, `ok` speaks only for the new process, which answers. The old one
+keeps writing to the files it opened, renamed or not, until it exits, and no command reaches it.
+The `upgrade complete: serving alone` line does not mean it has exited. Before compressing, check
+that `pgrep -fl 'anvil run'` shows only the new process (it is gone at about `drain_cap` after the
+handoff, plus its shutdown). Do not rotate during an upgrade: `firstaction` cannot see the old
+process.
 
 ## HTTP/2 notes
 

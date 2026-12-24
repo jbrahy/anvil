@@ -1866,3 +1866,41 @@ fn explain_names_the_log_file() {
         "{text}"
     );
 }
+
+/// Every config example in the operator docs' section on log files loads: its directory is
+/// swapped for a real one, and a listener is added.
+#[test]
+fn the_log_file_examples_in_running_md_validate() {
+    let doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/running.md"
+    ))
+    .unwrap();
+    let section = doc
+        .split_once("\n## Per-site access log files\n")
+        .expect("the section")
+        .1;
+    let section = section.split_once("\n## ").map_or(section, |(s, _)| s);
+    let examples: Vec<&str> = section
+        .split("\n```toml\n")
+        .skip(1)
+        .map(|rest| rest.split_once("\n```").expect("a closed block").0)
+        .collect();
+    assert!(!examples.is_empty());
+    for example in examples {
+        let tree = LogTree::new();
+        let text = format!(
+            "{}\n[[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\n",
+            example.replace("/var/log/anvil", tree.logs.to_str().unwrap())
+        );
+        std::fs::write(&tree.config, text).unwrap();
+        let out = anvil()
+            .args(["validate", "-v", tree.config.to_str().unwrap()])
+            .assert()
+            .success();
+        let why = stderr_of(&out);
+        assert!(!why.contains("validate as that user"), "{example}: {why}");
+        let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(text.contains("\nlog "), "{example}: {text}");
+    }
+}

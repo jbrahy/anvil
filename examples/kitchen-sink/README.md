@@ -21,9 +21,12 @@ cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # table
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml
 ```
 
-`validate` needs the admin socket's parent and the `extra_read_write` path to exist. The directories
-must belong to you and not be writable by group or others. The socket has a directory of its own
+`validate` needs the admin socket's parent, the `extra_read_write` path and the `logs` directory to
+exist. The directories must belong to you and not be writable by group or others. The socket has a directory of its own
 because a sandboxed `run` on Linux refuses a socket directory that holds anything else anvil uses.
+
+Site `app` writes its access log to `logs/app.log`, not to stdout (see
+[Per-site access log files](../../docs/running.md#per-site-access-log-files)).
 
 Origins are optional. Without them proxied requests answer 502 or 503 while everything anvil
 answers itself works. For the plain ones, in other terminals:
