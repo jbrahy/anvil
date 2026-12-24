@@ -1889,13 +1889,14 @@ async fn ipv6_clients_in_one_64_share_a_slot_pool() {
     }
 }
 
-/// Pins the bounds on an upstream answer's head, which `anvil-proxy` states in
-/// `pool_client` (`MAX_ANSWER_FIELDS`, `MAX_ANSWER_HEAD_BUFFER`): 100 header fields are
-/// relayed and 101 are a 502; a head that fits the 417792-byte read buffer is relayed and
-/// one of twice that is a 502. (The client gives up once the buffer is full without the
-/// head's end, and one read adds at most as much again, so the exact byte in between
-/// depends on read sizes.) Regression caught: a dependency update or an edit changes
-/// either bound unnoticed.
+/// Pins the two bounds on an upstream answer's head. 100 header fields are relayed and
+/// 101 are a 502: that count is hyper's default, which `anvil-proxy` leaves unstated
+/// because stating it costs a heap allocation per response, so a hyper upgrade that moves
+/// it fails here. A head that fits the 417792-byte read buffer (`MAX_ANSWER_HEAD_BUFFER`
+/// in `anvil-proxy`'s `pool_client`) is relayed and one of twice that is a 502. (The
+/// client gives up once the buffer is full without the head's end, and one read adds at
+/// most as much again, so the exact byte in between depends on read sizes.) Regression
+/// caught: a dependency update or an edit changes either bound unnoticed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upstream_answer_head_bounds() {
     const MAX_FIELDS: usize = 100;
