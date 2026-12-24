@@ -1235,8 +1235,8 @@ access-control `var` check from `{path}`; use a `path` matcher, which reads the 
 `/` runs merged and with `;` parameters handled as above. A stick table keyed on such a var
 counts each spelling of a path apart, so a limit on `/login` can be spread over `/login;a`,
 `/login;b` and so on; key it on `src_ip` or a header instead. `anvil validate` warns for each
-rule that checks such a var and denies, tarpits, redirects, responds, answers with a handler or
-gates payment, and for each stick table keyed on one.
+rule that checks such a var and denies, tarpits, redirects, responds, answers with a handler,
+gates payment or asks `forward_auth`, and for each stick table keyed on one.
 
 ### Header values
 
@@ -1449,8 +1449,10 @@ idle pooled connections or open tunnels fill the cap, since neither is in flight
 from before it, tunnels included, count against the new limit. Old idle ones count too, so
 on a tight cap a reload can cause `upstream_limit` 502s for up to 90s. The count passes
 from one running config to the next only: an upstream removed by one reload and added back
-by a later one starts at 0. Past it a new connection fails at once with 502
-(`upstream_limit`) instead of queueing. Idle pooled connections are closed after 90s,
+by a later one starts at 0. A [`forward_auth`](#forward_auth) upstream's connections are
+counted apart, so for up to 90s after a reload that changes an upstream's role under one name
+(longer while old requests still run), up to twice the cap can be open. Past it a new connection fails at once with 502
+(`upstream_limit`; 503 for a `forward_auth` question) instead of queueing. Idle pooled connections are closed after 90s,
 with at most 32 idle per pool key.
 
 ### max_requests_per_client
@@ -1761,7 +1763,9 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   so until then the old connections leave less room for new ones, and the old health
   checks keep running for as long.
   A long response (a big download or a slow stream) keeps the old config and its upstream
-  client alive until it finishes.
+  client alive until it finishes. One exception to the shared count: when the reload changes
+  whether an upstream is a [`forward_auth`](#forward_auth) upstream, the two roles are counted
+  apart, and up to twice the cap can be open for up to 90s (longer while old requests run).
 
 Try it with the loopback demo, using a scratch copy of the config under `/tmp` (no
 upstream is needed for `/healthz`):
@@ -2834,6 +2838,7 @@ Fixed limits, for all handlers together:
 |---|---|---|
 | 1024 calls in flight in the process | 503 | `handler_limit` |
 | (HTTP/2) no room for the answer from `h2_handler_room_per_client` or `h2_handler_room` within `body_timeout` | 503 | `handler_limit` |
+| (HTTP/2) no room, at once, for a [`forward_auth`](#forward_auth) refusal page: a full room, or a handler answer waiting for room | 503 | `handler_limit`, with `auth` `denied` |
 | 10s per call | 504 | `handler_timeout` |
 | 1 MiB response body, status 200 to 599 (a panic counts here too) | 500 | `internal` |
 
@@ -3164,14 +3169,17 @@ frames; when a gap runs out the client connection is closed and the log says
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `tarpit`, `handler` (see [Handlers and click_redirect](#handlers-and-click_redirect)), `error` (anvil generated an error) or `upgrade` (see [WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)). |
-| `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. |
-| `upstream` | Upstream name, or null. |
-| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_client_limit` (the client is over the upstream's [`max_requests_per_client`](#max_requests_per_client) share, status 503), `upstream_overload` (the upstream's [live limit](#adaptive-upstream-limit) is reached, status 503), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `handler_limit` (too many handler calls in flight, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
+| `handler` | The name of the handler the policy chose for the request; absent when the decision was not a handler. It is there even when the handler did not answer: a 402 from the payment gate, which never called it (check the `x402` field), an `error` line where anvil answered in its place, or a client that left first. It is absent when [`forward_auth`](#forward_auth) answered the request or the client left while it was asking. |
+| `upstream` | Upstream name, or null. Null too when [`forward_auth`](#forward_auth) answered or the client left while it was asking. |
+| `term` | `ok`, `bad_request`, `internal` (anvil could not build its own response), `timeout`, `client_abort`, `upstream_connect`, `upstream_limit` (the upstream's `max_connections` cap is reached, status 502), `upstream_client_limit` (the client is over the upstream's [`max_requests_per_client`](#max_requests_per_client) share, status 503), `upstream_overload` (the upstream's [live limit](#adaptive-upstream-limit) is reached, status 503), `upstream_timeout`, `upstream_abort`, `no_server` (every server of the upstream is down, status 503), `auth_answer` (the [`forward_auth`](#forward_auth) service's answer was not one anvil accepts, 503; when the question to it fails for one of the upstream reasons here, the status is also 503), `handler_limit` (too many handler calls in flight, or on HTTP/2 no room for an answer or a `forward_auth` refusal page, 503), `handler_timeout` (504) or `ambiguous_path` (the path with and without its `;` parameters gave a rule different answers, 400; see [Paths with `;` parameters](#paths-with--parameters)). |
 | `dur_ms` | From the end of the request head to the end of the response; on an `upgrade` line, to the end of the tunnel. |
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
+| `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`; absent when no [`forward_auth`](#forward_auth) rule applied, or the client left before the answer. |
+| `auth_upstream` | The auth upstream asked; absent when none was. |
+| `auth_ms` | How long the gate took; absent when `auth` is. |
 
 An `upgrade` line, written when the tunnel ends, also has these three keys; no other line
 has them. Its `dur_ms` includes the tunnel, `bytes` is 0, and `term` is `ok` (a side
@@ -3348,7 +3356,8 @@ Changes an operator can notice after an upgrade, newest first.
   every user arrives as the balancer's address and all of them share one client share, so file
   answers can start to see 503 under load: set `set_real_ip` for the proxy, or raise
   `h2_handler_room_per_client` (up to `h2_handler_room`). Proxied answers and `click_redirect`
-  need no room.
+  need no room. A [`forward_auth`](#forward_auth) refusal page takes room of its own size from
+  the same three limits, without waiting.
 - **An HTTP/2 response the client stops taking is cut.** A stream is cut when neither it nor
   its connection moved 16 KiB (or a whole frame) in `body_timeout`, or the stream did not in four
   times that; it is logged then, with term `timeout`. Its data stays with the connection, which
@@ -3365,6 +3374,455 @@ Changes an operator can notice after an upgrade, newest first.
   the proxy under `[trusted_proxies]`, or set `max_connections_per_ip` explicitly. Setting it
   equal to `max_connections` removes the cap. Like all `[global.limits]` values it takes a
   restart; which peers are trusted follows a reload.
+
+## forward_auth
+
+`forward_auth` asks a login service about a request before anything answers it. anvil sends
+that service a small `GET`. A 2xx lets the request on. A 401 or a 403 goes to the client (or a
+redirect to your login page does). Anything else, including no answer, is a 503 and the app is
+never contacted. It fails closed.
+
+### When gated requests fail
+
+Start with the access log. A gated request's line has `auth`, and `term` says why:
+
+```sh
+grep '"auth":"error"' access.log | tail
+```
+
+Here `access.log` is wherever you send anvil's standard output. Every row below with
+`auth: error` or `conflict` is a 503 to the client.
+
+| `term` | What happened | Look first at |
+|---|---|---|
+| `upstream_connect` | anvil could not connect, or the TLS handshake or certificate check failed. | Is the auth service up and reachable? For TLS, see [TLS to the auth service](#tls-to-the-auth-service). |
+| `no_server` | Every server of the auth upstream is marked down, or its name does not resolve. | The auth service, then DNS. |
+| `upstream_timeout` | No whole answer within `timeout` (default 2s), or within the upstream's own limits. | Is the auth service slow or stuck? |
+| `upstream_abort` | It closed or reset the connection early, or what it sent is not valid HTTP. | The auth service's own log. |
+| `auth_answer` | It answered, but not with a verdict anvil accepts. | [Verdicts](#verdicts). A redirect, a 404 or a 500 from the auth service ends here. |
+| `upstream_client_limit` | This client already has its share of questions in flight. | [Sizing the auth upstream](#sizing-the-auth-upstream). |
+| `upstream_limit` | The auth upstream's `max_connections` is reached. | The same. |
+| `upstream_overload` | The auth upstream's [live limit](#adaptive-upstream-limit) is full: it is answering slower than before. | The auth service's load. |
+| `internal`, with `auth: conflict` | Two different `forward_auth` actions applied to one request. | `anvil explain` for that path. |
+| `internal`, with `auth: error` | anvil could not build the question from this request. | Report it as a bug. |
+
+Other things you may see:
+
+- `auth: denied` with status 503 and `term: handler_limit` (HTTP/2 only): the auth service
+  refused, and there was no room to hold its refusal page. See
+  [Sizing the auth upstream](#sizing-the-auth-upstream).
+- `auth: allowed` and an error status: the gate is not the problem. Look at the app.
+- `term: client_abort` with `auth_upstream` but no `auth`: the client left before the answer.
+
+Do not remove the gate rule to get the site back. Without it the app is open to everyone.
+
+### A full example
+
+```toml
+[upstreams.app]
+servers = ["10.0.0.5:8080"]
+
+[upstreams.auth]
+servers = ["10.0.0.9:9091"]
+max_requests_per_client = 64
+
+[sites.app]
+upstream = "app"
+
+[[listeners]]
+name = "web"
+bind = ["0.0.0.0:80"]
+default_site = "app"
+
+# On every request, public ones too: no client may state its own identity.
+[[sites.app.rules]]
+then = [{ del_header = "X-User" }, { del_header = "X-Email" }]
+
+# Public on purpose: it stands before the gate and ends the walk.
+[[sites.app.rules]]
+match = { path = { prefix = "/static/" } }
+then = [{ proxy = "app" }]
+
+# Everything else is gated.
+[[sites.app.rules]]
+then = [{ forward_auth = { upstream = "auth", uri = "/verify", copy_request = ["Cookie", "Authorization"], copy_response = ["X-User", "X-Email"], on_deny = { redirect = "https://login.example.test/" }, timeout = "1s" } }]
+```
+
+A real deployment serves this over TLS; the gate is configured the same way there.
+
+### Keys
+
+| Key | Default | Range and meaning |
+|---|---|---|
+| `upstream` | required | A declared `[upstreams.<name>]` that [serves nothing else](#a-forward_auth-upstream-serves-nothing-else). |
+| `uri` | required | The fixed path, and query if any, asked of the auth service. Starts with one `/`, at most 2048 bytes. |
+| `copy_request` | `[]` | Request headers the auth service is shown. At most 32 names of at most 256 bytes. |
+| `copy_response` | `[]` | Headers of an allowing answer that are set on the request. The same limits. |
+| `on_deny` | `"respond"` | `"respond"` relays the auth service's 401 or 403. `{ redirect = "<target>" }` sends a 302 there instead. |
+| `timeout` | `"2s"` | 100ms to 30s. Bounds the whole question: connecting, TLS, sending, the response head and the body. |
+
+`uri` and `redirect` are fixed text: nothing from the request is put into them. They hold ASCII
+letters, digits and `-._~!$&'()*+,;=:@/?%[]`, and `redirect` may also hold `#`. A `redirect`
+is a path that starts with one `/`, or a URL that starts with `http://` or `https://` (lower
+case) with a host, optionally a port from 1 to 65535, and no user name. At most 2048 bytes.
+
+Neither list takes a name with `_`, an invalid name or the same name twice. Also refused:
+
+- In both lists: `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
+  `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Expect`, `Host` and `Payment-Signature`.
+- In `copy_request`: `X-Forwarded-Method`, `X-Forwarded-Uri` and `X-Forwarded-Host`.
+- In `copy_response`: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP` and
+  every client header anvil drops for overriding the path, method, host, scheme or client.
+
+An unknown key, or an `upstream` that is not declared, is a load error.
+
+### Where to put the rule
+
+Rules run in order, listener rules first and then the site's. A terminal action (`proxy`,
+`site`, `redirect`, `respond`, `deny`, `tarpit`, `handler`) ends its list, so a rule that
+answers before the `forward_auth` rule is **not gated**. `forward_auth` itself is not
+terminal. These are the same two rules in each order.
+
+```toml
+# WRONG: /app/... is proxied by rule 1 and the gate in rule 2 never runs for it.
+[[sites.app.rules]]
+match = { path = { prefix = "/app" } }
+then = [{ proxy = "app" }]
+[[sites.app.rules]]
+then = [{ forward_auth = { upstream = "auth", uri = "/verify" } }]
+```
+
+```toml
+# RIGHT: the gate first; it is not terminal, so the walk goes on to the proxy rule.
+[[sites.app.rules]]
+then = [{ forward_auth = { upstream = "auth", uri = "/verify" } }]
+[[sites.app.rules]]
+match = { path = { prefix = "/app" } }
+then = [{ proxy = "app" }]
+```
+
+- A path is made public on purpose the same way: a narrower rule before the gate. Gating
+  everything and listing the public paths in front is safer than gating by path, since a path
+  you forget is then protected.
+- A **listener** rule with `then = [{ site = "..." }]` ends the listener list. A listener gate
+  written after it never runs for those requests.
+- A rule skipped because `site = { from_map = "..." }` found nothing takes its `forward_auth`
+  with it, and the request goes on ungated. Put the gate in a rule of its own.
+- `validate` refuses one case it can prove (`unreachable`): a gate behind an earlier rule in
+  the same list that ends the walk and either has no `match` or has the same `match`. It does
+  not compare a listener rule with a site rule, and it does not warn about narrower earlier
+  rules, because that is also how public paths are written.
+
+### Checking what is gated
+
+```sh
+anvil explain anvil.toml --listener web --host app.example.test --path /app/x
+```
+
+An `auth:` line is printed only when the gate applies to that request:
+
+```text
+auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond
+```
+
+No `auth:` line means no auth service is asked. That is also so for a request a rule denies or
+tarpits. `explain` counts no traffic, so a `rate` matcher may send a busy client another way;
+it prints a `note:` naming each such rule. Check every path you care about, in both the public
+and the protected set. `auth: conflict (...)` means the request will get 503.
+
+`anvil validate -v anvil.toml` lists every `forward_auth` action:
+
+```text
+forward_auth site "app" rule 1: GET /verify on upstream "auth", timeout 2s, copies 0 request and 0 response headers, on deny: respond
+```
+
+### What the auth service receives
+
+A `GET` for `uri`, with no body, and these headers only:
+
+- `Host` and `X-Forwarded-Host`: the request's Host as the client sent it (HTTP/2:
+  `:authority`), port and letter case included.
+- `X-Forwarded-Method`: the request's method.
+- `X-Forwarded-Uri`: the path and query exactly as received. It is **not** normalized:
+  `/admin;x`, `/%61dmin` and `//admin` arrive as written. An auth service that decides by path
+  must read paths the way your app does.
+- `Connection: close`.
+- Every value of each `copy_request` header, as anvil would forward it: names with `_`,
+  hop-by-hop headers, headers the client's `Connection` names, framing headers, `Forwarded` and
+  the override headers are already gone, so listing one of those copies nothing.
+- `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Real-IP` only when listed in `copy_request`,
+  and then with anvil's values (the client address after `set_real_ip`; `http` or `https` as
+  the client reached anvil). What the client sent under those names is never passed on.
+
+A rule's `set_header` and `del_header` do not apply to the question. The auth service judges
+what the client sent. So a rule cannot give the auth service a credential.
+
+The question goes straight to the auth upstream: no rules run for it and nothing is counted in
+a stick table. A browser's CORS preflight is gated like any request, and the auth service sees
+`X-Forwarded-Method: OPTIONS`. If it refuses preflights, cross-origin calls fail.
+
+### Verdicts
+
+| The auth service answers | The request | `auth` | `term` |
+|---|---|---|---|
+| 2xx | goes on | `allowed` | of the request itself |
+| 401 or 403 | refused with its answer | `denied` | `ok` |
+| 401 or 403, `on_deny = { redirect }` | 302 | `redirected` | `ok` |
+| Any other status (101, 3xx, 404, 500, ...) | 503 | `error` | `auth_answer` |
+| A broken answer, or none | 503 | `error` | see below |
+
+Interim responses (100, 103) are skipped; the final status is the verdict.
+
+A 2xx, 401 or 403 is still a 503 with `auth_answer` when:
+
+- it does not say where it ends: it needs `Content-Length` or chunked framing (a 204 needs
+  neither). An answer that ends by closing the connection could have been cut, and a cut
+  login page is never relayed as whole. The rule is the same for every status;
+- it has both `Content-Length` and `Transfer-Encoding`, or a `Transfer-Encoding` other than
+  one `chunked`;
+- its body is over 65536 bytes, allow or refusal;
+- the headers anvil takes from it (names plus values) are over 8192 bytes;
+- a 2xx states a `copy_response` header twice (send a list as one comma-joined value);
+- a 401 or 403 has `Content-Encoding`. Turn compression off for the refusal page.
+
+These apply with `on_deny = { redirect }` too: it does not rescue a refusal that is too large
+or compressed.
+
+A connection refused, a timeout, a reset or a malformed answer gives the `term` in the table
+under [When gated requests fail](#when-gated-requests-fail). anvil never retries a question.
+
+### What the app receives
+
+On an allowed request, every `copy_response` name is **removed** from the request, then set to
+the auth answer's value if it had one. So a name the auth service did not return reaches the
+app absent, whatever the client sent. Letter case does not matter, and `_` counts as `-`
+(`X_User` is `X-User`). This happens after the rules' header actions, so a `set_header` of a
+copied name loses. It applies to proxied requests, upgrades and handlers.
+
+- **Only listed names are protected.** If your app trusts `X-Groups` and you do not list it,
+  a client can send it. List every identity header the app reads.
+- **Public paths get no removal.** On a request the gate does not cover, a client's `X-User`
+  reaches the app. Delete identity headers with a match-all `del_header` rule, as in the
+  [full example](#a-full-example) (`del_header` acts on proxied requests).
+- `copy_response` may list `Authorization` and `Cookie`. The auth service's value then
+  replaces the client's own toward the app.
+- Nothing of a 2xx answer reaches the client, its `Set-Cookie` included.
+
+### What a refused client receives
+
+With `on_deny = "respond"`: the auth service's status and body, every `WWW-Authenticate` and
+`Set-Cookie`, and its first `Content-Type` (`application/octet-stream` when there is a body and
+no type). anvil adds `Cache-Control: no-store`. Everything else the auth service sent is
+dropped, `Location` and CORS headers included.
+
+With `on_deny = { redirect }`: a 302 to the fixed target for both 401 and 403, with
+`Cache-Control: no-store`, an empty body and nothing from the auth answer, so a `Set-Cookie`
+from the auth service is lost. There is no return-to parameter. The target must be public:
+a gated login page redirects to itself forever. So does a signed-in but forbidden user.
+
+Of your response rules, only `set_header` with `always = true` applies to these answers and to
+the gate's 503. Where such a rule sets a header the gate also states (`Content-Type`,
+`Cache-Control`, `Location`), the gate's value wins. A `replace_header` rule, for example one
+that rewrites `Set-Cookie` attributes on app responses, does not touch the `Set-Cookie`
+relayed from the auth service.
+
+A refusal comes before any `100 Continue`. On HTTP/1, if the request has a body anvil has not
+read, the connection closes after the refusal.
+
+### Order
+
+1. anvil's own checks. A rejected request (400, 413, 417, 421) and a pending ACME HTTP-01
+   challenge are answered here and are **not gated**.
+2. Listener and site rules, rate limits and `track`. A request that is denied or tarpitted,
+   or a 400 for an ambiguous path, ends here and costs no question.
+3. `forward_auth`.
+4. HTTP/2 only: room for a handler's answer.
+5. The [x402 payment gate](#x402-payment-gate). A client that is not logged in gets the auth
+   refusal, never a 402, and no facilitator is called.
+6. The handler, the upstream, or anvil's own answer.
+
+Proxied requests, upgrades, handlers, `respond`, `redirect` and anvil's own 404 for a request
+with no route all wait for the verdict. A WebSocket handshake that is refused gets the refusal,
+never a 101. A request whose `Connection` names anything besides `upgrade`, `keep-alive` and
+`close` is a plain request, never a tunnel (see
+[WebSocket and HTTP/1 upgrades](#websocket-and-http1-upgrades)).
+
+### Sizing the auth upstream
+
+Every gated request is one question, pages and assets alike. The auth upstream's own limits
+apply to them, and each refusal by a limit is a 503.
+
+- **Set `max_requests_per_client`.** Left unset it is an eighth of the live limit: 8 at
+  startup. One HTTP/2 connection can have 100 requests at once, so a browser loading a gated
+  page can get 503 `upstream_client_limit`. Set it to what one client may really have in
+  flight, at most `max_connections` (for example 64 or more for browsers). Clients behind one
+  address share it; behind a balancer or CDN, use `set_real_ip`.
+- **The live limit** ([adaptive upstream limit](#adaptive-upstream-limit)) starts at 64 and
+  learns from how fast the auth service answers.
+- **The connection cap** is `max_connections` when set. Unset, it is the larger of 1024 and 4
+  times the live limit, or 1024 with `adaptive_limit = false`.
+- **Time.** `timeout` in the action bounds the whole question. The upstream's `connect_timeout`
+  and `timeout` (up to the response head) apply too; the shorter wins.
+- **A rate rule is the brake.** A client that opens gated requests and leaves still costs the
+  auth service questions. Limit by `http_req_rate`: `http_err_rate` does not count a request
+  that got no answer.
+
+```toml
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(10s)"]
+size = 100_000
+expire = "1m"
+
+[[listeners.rules]]
+then = [{ track = "per_ip" }]
+[[listeners.rules]]
+match = { rate = { table = "per_ip", counter = "http_req_rate", above = 200 } }
+then = [{ deny = 429 }]
+[[listeners.rules]]
+then = [{ forward_auth = { upstream = "auth", uri = "/verify" } }]
+```
+
+Pick your own numbers. If you also limit on `http_err_rate`, note that 401s and the gate's own
+503s count toward it, so an auth outage can get clients limited.
+
+**Memory.** For each auth connection with an answer being read, anvil can hold a response head
+of under 835584 bytes and a body of 65536 bytes. That is in no room: at worst that sum
+times the connection cap, about 880 MiB at a cap of 1024. A real auth answer is a few hundred
+bytes. Set `max_connections` to fix the bound; raising it raises this.
+
+A refusal page stays in memory until the client takes it. On HTTP/1 that is at most one per
+client connection. On HTTP/2 it is taken from the handler room (16 MiB per connection,
+`h2_handler_room_per_client`, `h2_handler_room`) and never waits for it: a full room, or a
+handler answer already waiting for room, turns the refusal into an immediate 503
+`handler_limit` with `auth: denied`. A redirect, a `HEAD` and an empty page need no room.
+
+### A `forward_auth` upstream serves nothing else
+
+The auth upstream may not also be a site's `upstream` or the target of a `proxy` action. The
+load refuses it:
+
+```text
+upstream "auth": listener "web" rule 2 uses it for forward_auth and site "login" sends application requests to it: a forward_auth upstream serves nothing else. Declare a second [upstreams.<name>] with the same servers and name it in one of the two places
+```
+
+Several `forward_auth` actions may share one auth upstream. When one service has both the login
+pages and `/verify`, declare it twice:
+
+```toml
+[upstreams.app]
+servers = ["10.0.0.5:8080"]
+
+# The login pages: ordinary requests.
+[upstreams.authweb]
+servers = ["10.0.0.9:9091"]
+
+# The same server, asked questions only.
+[upstreams.auth]
+servers = ["10.0.0.9:9091"]
+
+[sites.app]
+upstream = "app"
+
+[sites.login]
+upstream = "authweb"
+
+[[listeners]]
+name = "web"
+bind = ["0.0.0.0:80"]
+default_site = "app"
+
+# The login host is public: this ends the listener walk before the gate.
+[[listeners.rules]]
+match = { host = "login.example.test" }
+then = [{ site = "login" }]
+
+[[listeners.rules]]
+then = [{ forward_auth = { upstream = "auth", uri = "/verify" } }]
+```
+
+Each of the two has its own limits, health state and counters, so the most connections anvil
+opens to that server is the **sum** of the two caps. Health checks set on both run twice.
+
+### TLS to the auth service
+
+An upstream's default `sni = "host"` sends the **client's** Host as the SNI name and checks the
+certificate against it. An auth service usually has its own name, so set it:
+
+```toml
+[upstreams.auth]
+servers = ["10.0.0.9:9443"]
+
+[upstreams.auth.tls]
+sni = "auth.example.test"
+```
+
+The `Host` header of the question is still the client's Host, so an auth service that picks its
+virtual host by name needs to be reached by address, or to accept your sites' names.
+
+**Never set `verify = false` on an auth upstream** outside a test: anyone on the path can then
+answer for your auth service and let every request in.
+
+### One connection per question
+
+anvil opens a new connection for each question, sends one `GET` on it and never uses it again.
+On a shared connection an answer is matched to a question only by order, so an answer sent
+twice or late would be read as the next client's verdict.
+
+anvil ends that connection with a TCP **reset**, not a normal close. The auth service can see
+the reset (for example when it keeps the connection open after answering), and over TLS it
+gets no close notice. Nothing is wrong. It means no local port is held after a question, so
+abandoned questions cannot use the ports up.
+
+The cost is a connection per gated request, and a TLS handshake on a TLS auth upstream. Keep
+the auth service close: same host or same network. Measured, not promised: a release build on
+a busy 14-core Mac, everything on loopback, a plain auth service that answers at once, 16
+clients. It did about 12,500 to 17,000 gated requests a second when anvil closed first, and
+7,600 to 11,000 when the auth service did. In an earlier run on the same machine, a reused
+connection gave about 32,000 and one connection per question 16,000 to 20,000. TLS was not
+measured.
+
+### Logs
+
+A gated request's line has three more keys. Unlike `x402`, which is `null` on other lines,
+these are **absent** when the gate did not run.
+
+| Key | Meaning |
+|---|---|
+| `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`. |
+| `auth_upstream` | The auth upstream. Absent for `conflict`, which asks nobody. |
+| `auth_ms` | How long the gate took. |
+
+A line for a client that left during the question has `term: client_abort` and `auth_upstream`
+only. When the gate answered, `upstream` is null and `handler` is absent: the app was not
+reached. `outcome` is then `deny`, `redirect` or `error`.
+
+No header name or value of the exchange is logged: no cookie, token, identity, or refusal
+page, and no query string. The path is logged, as for any request.
+
+On HTTP/1 a client that closes its sending side while the auth service is asked gets no answer
+(`client_abort`). On HTTP/2 a reset stream or a closed connection ends the question.
+
+### Reload
+
+A request keeps the config it started with. The next request, or HTTP/2 stream, uses the new
+one. A reload that names an undeclared auth upstream is refused and the old config keeps
+serving. If a reload changes what an upstream name is used for (application to auth, or back),
+up to twice its connection cap can be open until the old role's connections close: idle ones
+within 90s, busy ones when their requests end.
+
+### Do not
+
+- Do not point the auth upstream at an anvil listener that applies the same rule. anvil does
+  not detect the loop; each hop is only bounded by `timeout` and the limits.
+- Do not expect a return-to parameter on the redirect.
+- Do not layer two different gates on one request: it is a 503. The same action reached twice
+  is one gate; any difference between two actions is a conflict.
+- Do not rely on a rule's `set_header` to give the auth service a credential. It never gets it.
+- Do not give the auth upstream `verify = false`.
+
+For future work on anvil: a response cache must be consulted only after `forward_auth::gate`
+returns allowed, and must never store an answer the gate wrote.
 
 ## x402 payment gate
 
@@ -3443,6 +3901,9 @@ one, `bot_list`, `bot_list_extra`) resolve against the directory of the config f
 directory.
 
 ### The gate flow
+
+A [`forward_auth`](#forward_auth) gate on the same request runs first: nothing below happens
+until it has allowed the request.
 
 1. A bot's `GET` or `HEAD` with no `PAYMENT-SIGNATURE`: `402` with a `PAYMENT-REQUIRED` header (base64
    JSON offer for `scheme://host[:port]/path`, no query string) and a short JSON note. The upstream is

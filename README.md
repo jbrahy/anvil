@@ -15,6 +15,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Listener-level and site-level ordered rules for routing, local responses, redirects, denial, variables, and header changes.
 - Exact, suffix, map, list, regex, header, query, method, source-IP, variable, and bot matchers, composable with `all`, `any`, and `not`.
 - Exact and longest-suffix host maps loaded from external files.
+- [`forward_auth`](docs/running.md#forward_auth): ask a login service about each request before anything answers it, failing closed.
 - Trusted-proxy client IP extraction guarded by a source CIDR list.
 - Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, [backup servers](docs/running.md#backup-servers), active health checks, and passive connect-failure handling.
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
@@ -247,6 +248,7 @@ Regular expressions use Rust's linear-time `regex` crate, are limited to 1024 ch
 | Synthetic response | `{ respond = { status = 200, content_type = "text/plain", body = "ok" } }`. `content_type` is optional and `body` defaults to empty; statuses may be 200 through 599. |
 | Deny | `{ deny = 403 }`, producing an empty response with the chosen status from 200 through 599. |
 | Handler | `{ handler = "click_redirect" }` or `{ handler = "<name>" }` for a `[handlers.static_files.<name>]` block, answering with a [built-in handler](docs/running.md#handlers-and-click_redirect). Terminal. |
+| Ask a login service | `{ forward_auth = { upstream = "auth", uri = "/verify", copy_request = ["Cookie"], copy_response = ["X-User"] } }`. Non-terminal; the request waits for the auth upstream's answer; see [forward_auth](docs/running.md#forward_auth) for where to put the rule. |
 | Mark x402 payment | `{ x402 = {} }` or `{ x402 = { price = "0.10" } }`. Non-terminal; marks the request for the payment gate and shows in `explain`; see [x402 payment gate](#x402-payment-gate). |
 
 Actions in one `then` array execute in order, and no action may follow a terminal action. Framing and hop-by-hop headers cannot be rewritten by rules. Deleting `Host` does not remove it from the proxied request; setting it replaces the upstream Host header.
@@ -258,7 +260,7 @@ Header values, redirect locations, and `set_var` values support these placeholde
 | Placeholder | Value |
 |---|---|
 | `{host}` | Normalized host, lowercase with no port or trailing dot. |
-| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect, respond, handler or x402 rule checks a var set from `{path}`, and when a stick table is keyed on one. |
+| `{path}` | Original request path without the query string, exactly as received (not decoded or normalized). Never feed an access-control `var` check from it: `/admin;x`, `/%61dmin` and `//admin` all differ from `/admin` there. Use a `path` matcher; `anvil validate` warns when a deny, tarpit, redirect, respond, handler, x402 or forward_auth rule checks a var set from `{path}`, and when a stick table is keyed on one. |
 | `{query}` | Raw query string without `?`, or empty when absent. |
 | `{uri}` | Original request path, then `?` and the raw query when the request target had a `?`, exactly as received: `/a?x=1` gives `/a?x=1`, `/a?` gives `/a?`, `/a` gives `/a`. Like HAProxy's `%[url]` for an origin-form target. It carries the raw path, so the `{path}` warning about access-control `var` checks applies to it too. |
 | `{src_ip}` | Effective client IP at the point the action runs. |
@@ -567,15 +569,18 @@ Example:
 | `status` | Status written to the client, or null if no response was written. |
 | `bytes` | Response body bytes sent. |
 | `outcome` | `proxy`, `redirect`, `respond`, `deny`, `handler`, `upgrade`, or `error`. An `upgrade` line has [three more keys](docs/running.md#websocket-and-http1-upgrades). |
-| `handler` | The handler the policy chose, or absent. Present even when the handler did not answer, for example a 402 from the payment gate (see `x402`). |
-| `upstream` | Selected upstream name or null. |
+| `handler` | The handler the policy chose, or absent. Present even when the handler did not answer, for example a 402 from the payment gate (see `x402`); absent when `forward_auth` answered the request or the client left while it was asking. |
+| `upstream` | Selected upstream name or null; null too when `forward_auth` answered or the client left while it was asking. |
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling; on an `upgrade` line this includes the tunnel. |
 | `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
 | `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
 | `payer` | The payer address the facilitator reported, or null. |
+| `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`; absent when no [`forward_auth`](docs/running.md#forward_auth) rule applied, or the client left before the answer. |
+| `auth_upstream` | The auth upstream asked; absent when none was. |
+| `auth_ms` | How long the gate took; absent when `auth` is. |
 
-`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_overload`, `upstream_timeout`, `upstream_abort`, `no_server`, `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
+`term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_overload`, `upstream_timeout`, `upstream_abort`, `no_server`, `auth_answer` (the auth service's answer was not one anvil accepts, 503), `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
 Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
 
@@ -721,7 +726,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
-- FastCGI, response caching, compression, and authentication subrequests. Static files are served whole, without range or conditional requests, and only up to 1 MiB each.
+- FastCGI, response caching and compression. Static files are served whole, without range or conditional requests, and only up to 1 MiB each.
 - Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
 - WebSocket over HTTP/2 (extended CONNECT). Upgrades over HTTP/1.1 are passed through.
 - Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.

@@ -56,6 +56,7 @@ curl -s -o /dev/null -w '%{http_code} %{time_total}\n' http://127.0.0.1:18200/sl
 curl -i  -A 'kitchenbot' http://127.0.0.1:18200/paid                             # x402: 402 for a bot
 curl -i  http://127.0.0.1:18200/paid                                             # free for people
 curl -i  http://127.0.0.1:18200/go/abc123                                        # click_redirect: 502, no click server
+curl -i  http://127.0.0.1:18200/account                                          # forward_auth: 503, no auth service
 curl -i  -H 'Host: static.localhost' http://127.0.0.1:18200/                     # host matcher
 curl -I  -H 'Host: mapped.localhost' http://127.0.0.1:18200/anvil.toml           # map
 cargo run -q -p anvil -- admin show-server --socket /tmp/anvil-kitchen-sink/admin/admin.sock
@@ -113,6 +114,10 @@ gets 402 and no call is made. A request carrying a payment header would call the
 address, where nothing listens. `bot_list` replaces the built-in bot list (so only `kitchenbot`,
 plus `sinkspider` from `bot_list_extra`, are bots here). `auth = "cdp"` needs `credentials_file`
 and is a comment.
+
+**`forward_auth`**: `/account` and `/console` wait for the auth service on port 18210. With
+none running both answer 503. `/account` relays the service's 401 or 403; `/console` redirects
+on them. See [forward_auth](../../docs/running.md#forward_auth).
 
 **`[handlers.click_redirect]`**: paths `/go/<token>` ask a click server for the destination,
 sending the token as both `click_id` and `token` (`token_params`). With none running the
