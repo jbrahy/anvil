@@ -1709,3 +1709,24 @@ fn a_connect_timeout_not_below_the_gates_timeout_is_refused() {
         &["connect_timeout 1500ms", "the upstream's timeout 1s"],
     );
 }
+
+/// Regression caught: an auth upstream keeps the adaptive limit, which never gets a
+/// latency sample from it (every question dials) and so can only cut: a short burst of
+/// 503s from the auth service leaves one client one request at a time.
+#[test]
+fn an_auth_upstream_has_no_adaptive_limit_unless_asked_for() {
+    let gate = format!("then = [{GATE}]");
+    let adaptive = |src: &str, name: &str| {
+        let p = compile(src).unwrap_or_else(|e| panic!("{e:?}"));
+        p.upstreams()[name].adaptive_limit
+    };
+    let gated = both(&[&gate], &[]);
+    assert_eq!(adaptive(&gated, "auth"), Some(false));
+    for set in [true, false] {
+        let src = with_auth_keys(&gated, &format!("adaptive_limit = {set}"));
+        assert_eq!(adaptive(&src, "auth"), Some(set));
+    }
+    // Upstreams of other kinds are as written.
+    assert_eq!(adaptive(&gated, "app"), None);
+    assert_eq!(adaptive(&both(&[], &[]), "auth"), None);
+}

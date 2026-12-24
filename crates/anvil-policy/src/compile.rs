@@ -765,7 +765,7 @@ impl Compiler<'_> {
     }
 
     /// The upstreams as they run: as written, except that one a `forward_auth` action
-    /// names has its `connect_timeout` below the deadline of every question to it. A dial
+    /// names has `adaptive_limit` off unless it says otherwise, and has its `connect_timeout` below the deadline of every question to it. A dial
     /// the deadline abandons never counts against its server, so with a longer one a server
     /// that drops connects would never be marked down. A set value that is not below is
     /// refused, never changed.
@@ -776,6 +776,9 @@ impl Compiler<'_> {
             let Some(u) = upstreams.get_mut(name) else {
                 continue;
             };
+            // Every question dials, so this upstream never gives the adaptive limit a
+            // latency sample: left on, it could only cut.
+            u.adaptive_limit.get_or_insert(false);
             // The upstream's own `timeout` bounds the question too: the shorter wins.
             let (deadline, what) = match u.timeout {
                 Some(t) if t.0 < *gate_timeout => {

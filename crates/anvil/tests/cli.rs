@@ -1805,7 +1805,7 @@ fn validate_v_lists_forward_auth() {
              timeout 750ms, copies 0 request and 1 response headers, on deny: redirect to \
              https://login.example.test/in",
             // 3/4 of the shorter gate's 750 ms.
-            "forward_auth upstream \"auth\": connect_timeout 562ms",
+            "forward_auth upstream \"auth\": connect_timeout 562ms, adaptive_limit false",
         ],
         "{verbose}"
     );

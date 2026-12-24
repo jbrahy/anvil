@@ -4039,3 +4039,71 @@ async fn a_client_that_leaves_during_the_connect_marks_no_server_down() {
         "{lines:?}"
     );
 }
+
+/// Regression caught: a short burst of 503s from the auth service cuts its upstream's
+/// live limit and each client's share of it to 1, and they stay there: long after the
+/// service is well again, a client's second request at a time is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_auth_503s_leaves_no_lasting_cut() {
+    const BURST: usize = 25;
+    let (release, held) = tokio::sync::watch::channel(false);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let t = setup(
+        move |_| {
+            if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < BURST {
+                return answer(503, &[], b"");
+            }
+            let mut steps = vec![Step::Until(held.clone())];
+            steps.extend(answer(200, &[], b""));
+            steps
+        },
+        "timeout = \"30s\"",
+        "",
+    )
+    .await;
+    for n in 0..BURST {
+        let get = request("GET", &format!("/down{n}"), &[]);
+        assert_eq!(t.anvil.roundtrip(&get).await.status, 503);
+        // A live limit is cut at most once per window of 100 ms.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let mut waiting = Vec::new();
+    for n in 0..4 {
+        let mut c = t.anvil.connect().await;
+        let get = request("GET", &format!("/up{n}"), &[]);
+        c.stream.write_all(get.as_bytes()).await.unwrap();
+        waiting.push(c);
+    }
+    // All four are at the auth service at once, or were already refused and logged.
+    until("four requests are asked about or refused", || {
+        t.auth.seen().len() + t.anvil.log.text().lines().count() >= 2 * BURST + 4
+    })
+    .await;
+    release.send(true).unwrap();
+    for mut c in waiting {
+        let r = read_response(&mut c, false).await.expect("a response");
+        assert_eq!(r.status, 200, "{r:?}");
+    }
+}
+
+/// Regression caught: an upstream that a reload turns into the auth upstream keeps the
+/// live limit it had as an application upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_to_the_auth_role_turns_the_live_limit_off() {
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(|_| answer(200, &[], b"")).await;
+    let gated = cfg(app.addr, auth.addr, "", "");
+    let at = gated.find("[[listeners.rules]]").unwrap();
+    let ungated = gated[..at].to_owned();
+    let anvil = start(&ungated).await;
+    let limit = || {
+        let all = anvil.reload.upstream_limiters();
+        all.iter().find(|(name, _)| name == "auth").unwrap().1.limit
+    };
+    assert_eq!(limit(), 64);
+    reload(&anvil, &gated).await.unwrap();
+    assert_eq!(limit(), 1024);
+    reload(&anvil, &ungated).await.unwrap();
+    assert_eq!(limit(), 64);
+}

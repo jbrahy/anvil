@@ -656,15 +656,15 @@ fn print_forward_auths(policy: &Policy) {
         .map(|(_, fa)| fa.upstream.clone())
         .collect();
     for name in named {
-        let Some(connect) = policy
-            .upstreams()
-            .get(&name)
-            .and_then(|u| u.connect_timeout)
-        else {
+        let Some(u) = policy.upstreams().get(&name) else {
+            continue;
+        };
+        // Both are always set on an upstream a gate names.
+        let (Some(connect), Some(adaptive)) = (u.connect_timeout, u.adaptive_limit) else {
             continue;
         };
         say!(
-            "forward_auth upstream {name:?}: connect_timeout {}",
+            "forward_auth upstream {name:?}: connect_timeout {}, adaptive_limit {adaptive}",
             duration_text(connect.0)
         );
     }
