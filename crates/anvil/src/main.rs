@@ -3,6 +3,7 @@
 use anvil_config::LoadedConfig;
 use anvil_policy::{
     AuthDeny, AuthPlan, HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp,
+    duration_text,
 };
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
@@ -627,18 +628,9 @@ fn ceiling_warning(max_connections: Option<usize>) -> Option<String> {
     })
 }
 
-/// A `forward_auth` timeout as a config writes it: whole seconds as `2s`, anything else in
-/// milliseconds (`750ms`). The loaded range is 100 ms to 30 s.
-fn timeout_text(d: std::time::Duration) -> String {
-    if d.subsec_nanos() == 0 {
-        format!("{}s", d.as_secs())
-    } else {
-        format!("{}ms", d.as_millis())
-    }
-}
-
-/// `validate -v`: one line per `forward_auth` action. The header lists are counted, not
-/// named: the line states how much is copied, and the names are in the config.
+/// `validate -v`: one line per `forward_auth` action, then one per upstream they name with
+/// the settings it runs with. The header lists are counted, not named: the line states how
+/// much is copied, and the names are in the config.
 fn print_forward_auths(policy: &Policy) {
     for (rule, fa) in policy.forward_auths() {
         let on_deny = match &fa.on_deny {
@@ -653,9 +645,27 @@ fn print_forward_auths(policy: &Policy) {
              response headers, on deny: {on_deny}",
             fa.uri,
             fa.upstream,
-            timeout_text(fa.timeout),
+            duration_text(fa.timeout),
             fa.copy_request.len(),
             fa.copy_response.len(),
+        );
+    }
+    let named: std::collections::BTreeSet<_> = policy
+        .forward_auths()
+        .into_iter()
+        .map(|(_, fa)| fa.upstream.clone())
+        .collect();
+    for name in named {
+        let Some(connect) = policy
+            .upstreams()
+            .get(&name)
+            .and_then(|u| u.connect_timeout)
+        else {
+            continue;
+        };
+        say!(
+            "forward_auth upstream {name:?}: connect_timeout {}",
+            duration_text(connect.0)
         );
     }
 }
@@ -853,7 +863,7 @@ fn main() -> ExitCode {
                     "auth: forward_auth upstream={} uri={} timeout={} on_deny={}",
                     fa.upstream,
                     fa.uri,
-                    timeout_text(fa.timeout),
+                    duration_text(fa.timeout),
                     match fa.on_deny {
                         AuthDeny::Respond => "respond",
                         AuthDeny::Redirect(_) => "redirect",

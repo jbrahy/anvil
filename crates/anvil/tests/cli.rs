@@ -1804,6 +1804,8 @@ fn validate_v_lists_forward_auth() {
             "forward_auth site \"app\" rule 2: GET /check?area=admin on upstream \"auth\", \
              timeout 750ms, copies 0 request and 1 response headers, on deny: redirect to \
              https://login.example.test/in",
+            // 3/4 of the shorter gate's 750 ms.
+            "forward_auth upstream \"auth\": connect_timeout 562ms",
         ],
         "{verbose}"
     );
@@ -2046,12 +2048,16 @@ fn validate_v_escapes_control_characters_in_names() {
         .lines()
         .filter(|l| l.starts_with("forward_auth "))
         .collect();
-    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(lines.len(), 3, "{out}");
     assert!(
         lines[0].starts_with("forward_auth listener \"n\\n"),
         "{out}"
     );
     assert!(lines[1].starts_with("forward_auth site \"n\\n"), "{out}");
+    assert!(
+        lines[2].starts_with("forward_auth upstream \"n\\n"),
+        "{out}"
+    );
     assert!(
         lines
             .iter()

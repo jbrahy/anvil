@@ -3925,3 +3925,117 @@ async fn a_tunnel_does_not_keep_a_removed_table() {
     c.stream.write_all(b"ping").await.unwrap();
     expect_bytes(&mut u, b"ping").await;
 }
+
+/// A loopback address that never answers a connect: a listener with the shortest queue,
+/// never accepted from, filled until a probe hangs. The listener and the connections that
+/// fill it must be kept. `None` when this system answers or refuses a connect to a full
+/// queue.
+async fn never_answers() -> Option<(std::net::SocketAddr, Vec<Box<dyn Send>>)> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut held: Vec<Box<dyn Send>> = vec![Box::new(listener)];
+    for _ in 0..16 {
+        let connect = tokio::net::TcpStream::connect(addr);
+        match tokio::time::timeout(Duration::from_millis(500), connect).await {
+            Ok(Ok(filler)) => held.push(Box::new(filler)),
+            Ok(Err(_)) => return None,
+            Err(_) => return Some((addr, held)),
+        }
+    }
+    None
+}
+
+/// Says that `test` did not run: written past the test harness's capture, so it shows on a
+/// passing run.
+fn skipped(test: &str) {
+    let why = "this system does not leave a connect to a full listen queue unanswered";
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("SKIPPED {test}: {why}\n"),
+    );
+}
+
+/// `cfg` with `servers` as the auth upstream's.
+fn auth_servers(config: String, auth: std::net::SocketAddr, servers: &str) -> String {
+    let one = format!("[upstreams.auth]\nservers = [\"{auth}\"]");
+    assert!(config.contains(&one), "{config}");
+    config.replace(&one, &format!("[upstreams.auth]\nservers = [{servers}]"))
+}
+
+/// Regression caught: an auth server that drops connects is never marked down, because the
+/// question's deadline (2 s) abandons the dial before `connect_timeout` (3 s) fails it:
+/// half of all gated requests are refused for as long as it is like that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_auth_server_that_never_answers_a_connect_is_marked_down() {
+    let Some((hung, _held)) = never_answers().await else {
+        skipped("an_auth_server_that_never_answers_a_connect_is_marked_down");
+        return;
+    };
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(|_| answer(200, &[], b"")).await;
+    let servers = format!("\"{}\", \"{hung}\"", auth.addr);
+    let config = auth_servers(cfg(app.addr, auth.addr, "", ""), auth.addr, &servers);
+    let anvil = start(&config).await;
+
+    // The two servers take turns: three failed connects mark the hung one down.
+    let mut statuses = Vec::new();
+    for n in 0..6 {
+        let r = anvil
+            .roundtrip(&request("GET", &format!("/{n}"), &[]))
+            .await;
+        statuses.push(r.status);
+    }
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 503).count(),
+        3,
+        "{statuses:?}"
+    );
+    for n in 6..12 {
+        let r = anvil
+            .roundtrip(&request("GET", &format!("/{n}"), &[]))
+            .await;
+        assert_eq!(r.status, 200, "request {n} after {statuses:?}");
+    }
+    let lines = anvil.log.lines(12).await;
+    for line in lines_with(&lines, "status", 503) {
+        assert_eq!(line["term"], "upstream_connect", "{line}");
+    }
+}
+
+/// Regression caught: a connect that the client's leaving abandons is counted against the
+/// server, so clients that connect and leave mark healthy auth servers down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_during_the_connect_marks_no_server_down() {
+    let Some((hung, _held)) = never_answers().await else {
+        skipped("a_client_that_leaves_during_the_connect_marks_no_server_down");
+        return;
+    };
+    let app = upstream(|_| ok(APP_BODY)).await;
+    let auth = upstream(|_| answer(200, &[], b"")).await;
+    let config = cfg(app.addr, auth.addr, "timeout = \"2s\"", "");
+    let config = auth_servers(config, auth.addr, &format!("\"{hung}\""));
+    let anvil = start(&config).await;
+
+    for n in 0..4 {
+        let mut c = anvil.connect().await;
+        c.stream
+            .write_all(request("GET", &format!("/gone{n}"), &[]).as_bytes())
+            .await
+            .unwrap();
+        // Long enough for the dial to start, well short of its 1.5 s.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(c);
+        anvil.log.lines(n + 1).await;
+    }
+    // Still dialed: a server marked down would be `no_server`.
+    let r = anvil.roundtrip(&request("GET", "/last", &[])).await;
+    assert_eq!(r.status, 503, "{r:?}");
+    let lines = anvil.log.lines(5).await;
+    assert_eq!(
+        line_of(&lines, "/last")["term"],
+        "upstream_connect",
+        "{lines:?}"
+    );
+}

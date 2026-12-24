@@ -1624,3 +1624,88 @@ fn auth_upstreams_may_be_shared_by_gates_and_twinned() {
     );
     compile(&twin).unwrap_or_else(|d| panic!("{d:?}"));
 }
+
+/// `both(..)` with `extra` under `[upstreams.auth]`.
+fn with_auth_keys(src: &str, extra: &str) -> String {
+    let head = "[upstreams.auth]\nservers = [\"127.0.0.1:2\"]\n";
+    assert!(src.contains(head), "{src}");
+    src.replace(head, &format!("{head}{extra}\n"))
+}
+
+/// The gate with `timeout`.
+fn timed(timeout: &str) -> String {
+    format!(
+        "then = [{{ forward_auth = {{ upstream = \"auth\", uri = \"/verify\", \
+         timeout = \"{timeout}\" }} }}]"
+    )
+}
+
+fn connect_of(src: &str, name: &str) -> Option<Duration> {
+    let p = compile(src).unwrap_or_else(|e| panic!("{e:?}"));
+    p.upstreams()[name].connect_timeout.map(|d| d.0)
+}
+
+/// Regression caught: an auth upstream keeps a `connect_timeout` that is not below the
+/// question's own deadline (3s against 2s by default). The dial of a server that drops
+/// connects is then abandoned before it fails, so the server is never marked down.
+#[test]
+fn an_auth_upstream_gets_a_connect_timeout_below_its_gates() {
+    let ms = |n| Some(Duration::from_millis(n));
+    let gate = format!("then = [{GATE}]");
+    // 3/4 of the default 2s; never over 3s; 3/4 of the shortest of the gates that name it.
+    assert_eq!(connect_of(&both(&[&gate], &[]), "auth"), ms(1500));
+    assert_eq!(connect_of(&both(&[&timed("30s")], &[]), "auth"), ms(3000));
+    assert_eq!(connect_of(&both(&[&timed("100ms")], &[]), "auth"), ms(75));
+    let two = both(
+        &[&format!("match = {{ path = \"/a\" }}\n{}", timed("10s"))],
+        &[&format!("match = {{ path = \"/b\" }}\n{}", timed("1s"))],
+    );
+    assert_eq!(connect_of(&two, "auth"), ms(750));
+    // The upstream's own `timeout` bounds the question too.
+    let short = with_auth_keys(&both(&[&gate], &[]), "timeout = \"1s\"");
+    assert_eq!(connect_of(&short, "auth"), ms(750));
+    // A set value below the deadline stays.
+    let set = with_auth_keys(&both(&[&gate], &[]), "connect_timeout = \"1999ms\"");
+    assert_eq!(connect_of(&set, "auth"), ms(1999));
+    // Other upstreams are as written.
+    assert_eq!(connect_of(&both(&[&gate], &[]), "app"), None);
+    assert_eq!(connect_of(&both(&[], &[]), "auth"), None);
+}
+
+#[test]
+fn a_connect_timeout_not_below_the_gates_timeout_is_refused() {
+    let gate = format!("then = [{GATE}]");
+    let two = [
+        format!("match = {{ path = \"/a\" }}\n{}", timed("10s")),
+        format!("match = {{ path = \"/b\" }}\n{}", timed("1s")),
+    ];
+    let refused = |src: String, parts: &[&str]| {
+        let errors = compile(&src).expect_err(&src);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let message = errors[0].to_string();
+        for part in parts {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+    };
+    refused(
+        with_auth_keys(&both(&[&gate], &[]), "connect_timeout = \"2s\""),
+        &[
+            "upstream \"auth\"",
+            "connect_timeout 2s",
+            "forward_auth timeout 2s",
+            "listener \"https\" rule 1",
+            "below",
+        ],
+    );
+    refused(
+        with_auth_keys(&both(&[&two[0], &two[1]], &[]), "connect_timeout = \"3s\""),
+        &["connect_timeout 3s", "forward_auth timeout 1s", "rule 2"],
+    );
+    refused(
+        with_auth_keys(
+            &both(&[&gate], &[]),
+            "timeout = \"1s\"\nconnect_timeout = \"1500ms\"",
+        ),
+        &["connect_timeout 1500ms", "the upstream's timeout 1s"],
+    );
+}

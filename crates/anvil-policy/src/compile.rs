@@ -20,6 +20,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The per-address connection cap when `max_connections_per_ip` is unset.
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
@@ -497,6 +498,9 @@ struct Compiler<'a> {
     /// `upstream`, a `proxy` action), and the first `forward_auth` action that names it.
     app_upstreams: BTreeMap<String, String>,
     auth_upstreams: BTreeMap<String, String>,
+    /// Per auth upstream: the shortest `timeout` of the gates that name it, and the rule
+    /// that has it.
+    auth_timeouts: BTreeMap<String, (Duration, String)>,
 }
 
 impl Compiler<'_> {
@@ -758,6 +762,57 @@ impl Compiler<'_> {
         for (owner, message) in shared {
             self.err(&owner, message);
         }
+    }
+
+    /// The upstreams as they run: as written, except that one a `forward_auth` action
+    /// names has its `connect_timeout` below the deadline of every question to it. A dial
+    /// the deadline abandons never counts against its server, so with a longer one a server
+    /// that drops connects would never be marked down. A set value that is not below is
+    /// refused, never changed.
+    fn upstream_settings(&mut self) -> BTreeMap<String, anvil_config::schema::Upstream> {
+        let mut upstreams = self.loaded.config.upstreams.clone();
+        let mut refused = Vec::new();
+        for (name, (gate_timeout, gate)) in &self.auth_timeouts {
+            let Some(u) = upstreams.get_mut(name) else {
+                continue;
+            };
+            // The upstream's own `timeout` bounds the question too: the shorter wins.
+            let (deadline, what) = match u.timeout {
+                Some(t) if t.0 < *gate_timeout => {
+                    let text = duration_text(t.0);
+                    (t.0, format!("the upstream's timeout {text}"))
+                }
+                _ => {
+                    let text = duration_text(*gate_timeout);
+                    (
+                        *gate_timeout,
+                        format!("forward_auth timeout {text} ({gate})"),
+                    )
+                }
+            };
+            match u.connect_timeout {
+                None => {
+                    // Whole milliseconds, as a config writes one, and never 0.
+                    let ms = (deadline.as_millis() as u64 * 3 / 4).max(1);
+                    let derived = Duration::from_millis(ms).min(MAX_DERIVED_AUTH_CONNECT);
+                    u.connect_timeout = Some(anvil_config::Duration(derived));
+                }
+                Some(c) if c.0 < deadline => {}
+                Some(c) => refused.push((
+                    format!("upstream {name:?}"),
+                    format!(
+                        "connect_timeout {} must be below {what}: a server that does not \
+                         answer a connect would never be marked down. Lower connect_timeout, \
+                         or leave it out for 3/4 of that timeout (at most 3s)",
+                        duration_text(c.0)
+                    ),
+                )),
+            }
+        }
+        for (owner, message) in refused {
+            self.err(&owner, message);
+        }
+        upstreams
     }
 
     fn err(&mut self, ctx: &str, message: String) {
@@ -1233,7 +1288,16 @@ impl Compiler<'_> {
                         .or_insert_with(|| ctx.to_string());
                 }
                 match crate::forward_auth::compile(a, &self.loaded.config.upstreams) {
-                    Ok(fa) => CompiledAction::ForwardAuth(std::sync::Arc::new(fa)),
+                    Ok(fa) => {
+                        let shortest = self
+                            .auth_timeouts
+                            .entry(fa.upstream.clone())
+                            .or_insert_with(|| (fa.timeout, ctx.to_string()));
+                        if fa.timeout < shortest.0 {
+                            *shortest = (fa.timeout, ctx.to_string());
+                        }
+                        CompiledAction::ForwardAuth(std::sync::Arc::new(fa))
+                    }
                     Err(messages) => {
                         // A refusal with no message would drop the rule, and its gate,
                         // without failing the load.
@@ -1595,6 +1659,7 @@ impl Policy {
             used_handlers: BTreeSet::new(),
             app_upstreams: BTreeMap::new(),
             auth_upstreams: BTreeMap::new(),
+            auth_timeouts: BTreeMap::new(),
         };
         if let Some(x) = &cfg.x402 {
             c.x402 = c.x402_section(x);
@@ -1655,7 +1720,7 @@ impl Policy {
             }
             // The duration type already refuses zero and over 24h.
             let upgrade_idle = l.upgrade_idle_timeout.map_or(DEFAULT_UPGRADE_IDLE, |d| d.0);
-            if upgrade_idle < std::time::Duration::from_secs(1) {
+            if upgrade_idle < Duration::from_secs(1) {
                 c.err(
                     &owner,
                     "upgrade_idle_timeout must be from 1s to 24h".to_string(),
@@ -1679,6 +1744,7 @@ impl Policy {
             }
         }
         c.auth_upstreams_serve_nothing_else();
+        let upstreams = c.upstream_settings();
         if !c.errors.is_empty() {
             return Err(c.errors);
         }
@@ -1741,11 +1807,24 @@ impl Policy {
                 },
             ),
             trusted_lists,
-            upstreams: cfg.upstreams.clone(),
+            upstreams,
             x402,
             acme: cfg.acme.clone(),
             handlers: used_handlers,
         })
+    }
+}
+
+/// The longest `connect_timeout` derived for an auth upstream that sets none: the default
+/// of every other upstream.
+const MAX_DERIVED_AUTH_CONNECT: Duration = Duration::from_secs(3);
+
+/// A duration as a config writes it: whole seconds as `2s`, anything else in milliseconds.
+pub fn duration_text(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
     }
 }
 

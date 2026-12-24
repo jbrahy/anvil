@@ -22,7 +22,7 @@ pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{
     CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, X402Auth,
-    check_replace_header, compile_data, upstream_client_share,
+    check_replace_header, compile_data, duration_text, upstream_client_share,
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
 pub use forward_auth::{
