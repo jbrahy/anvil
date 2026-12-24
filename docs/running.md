@@ -1888,7 +1888,7 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `renew-cert` | `name` | Asks for a certificate order now. Answers `started`. |
 | `set-server` | `upstream`, `addr`, `state` | [Per-server drain](#per-server-drain). `state` is `up`, `down` or `drain`. |
 | `drain` | none | Starts the [process drain](#process-drain). The process does not exit. |
-| `reopen-logs` | none | Opens every [site log file](#per-site-access-log-files) again, after a rotation. Answers `files` (`file`, `result`: `reopened`, `failed` or `pending`, `error`, `dropped`, `write_errors`); `ok` is false unless every one is `reopened`, and when a reload holds it up. Answers within 10 seconds (see [Rotation](#rotation)); works during a drain. |
+| `reopen-logs` | none | Opens every [site log file](#per-site-access-log-files) again, after a rotation. Answers `files` (`file`, `result`: `reopened`, `failed` or `pending`, `error`, `dropped`, `write_errors`); `ok` is false unless every one is `reopened`, and when a reload holds it up. Answers within 10 seconds, 11 if anvil's blocking threads are stuck (see [Rotation](#rotation)); works during a drain. |
 | `upgrade-handoff` | none | The [binary upgrade](#binary-upgrade) protocol, spoken by `anvil run --upgrade-from`. `anvil admin` refuses to send it. |
 
 Notes:
@@ -2375,7 +2375,8 @@ How paths are granted:
   anvil could overwrite what is in a log file, and below ABI 3 empty it. Landlock would also let it
   give a file a second name inside the directory, or shrink one with `fallocate`; seccomp blocks
   both (`link`, `linkat`, `fallocate` and `ftruncate` are not allowed). Ship logs that must survive
-  a compromised edge off the host. Without Landlock (macOS) there is no such limit at all.
+  a compromised edge off the host. Where Landlock is not applied (macOS, `mode = "off"`, or a kernel
+  without it) there is no such limit at all.
 
 Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
 arbitrary addresses.
@@ -3240,7 +3241,11 @@ anvil validate -v /etc/anvil/anvil.toml    # run as that user
 
 Every `access_log` file of the config is in the same directory, and that directory holds log
 files and nothing else anvil uses. A link on the way to it is followed when the config is
-loaded; anvil holds the directory it leads to.
+loaded, and anvil opens and grants the directory it led to then. At start (and in `validate`)
+every link on each file's written path must belong to root or to the user anvil runs as, every
+directory on the way, the one holding a link included, must pass the rule for
+[directories above the log directory](#refusals), and the path must still lead to that
+directory. A root-owned link such as `/var` or `/tmp` on macOS is fine.
 
 It cannot be, or be inside, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/dev`,
 `/proc`, `/sys`, `/etc`, `/root` or `/run` (`/usr/local/var` is treated as `/var` is). It cannot
@@ -3266,9 +3271,11 @@ A bad config is refused by `validate`, `run` and a reload. A message about a pat
 | The message goes on | Fix |
 |---|---|
 | `is not an absolute path` | Write the full path. |
+| `has no file name` | Name a file in the directory. |
 | `` has the component `..` `` (or `` `.` ``, or `an empty component (a doubled or trailing `/`)`) | Write the path one way. |
 | `the file name starts with ...`, `... is longer than 255 bytes`, `... has a character other than ...` | Rename the file. |
 | `the directory <dir> does not exist; create it` | Create it, as above. |
+| `the directory <dir> cannot be resolved (...)`, `<dir> is not a directory`, `cannot be looked at (...)` | Fix what is at that path, or use a directory made for the logs. |
 | `is in the directory <dir>, but site "blog" logs to <other>` | Put every file in one directory. |
 | `the directory <dir> is too broad`, `... the system directory ...`, `... the shared system directory ...`, `... beneath the hidden directory ...` | Use a directory made for the logs. |
 | `the directory <dir> is inside ...` or `... holds ...` (naming what) | Move the logs, or the other thing. |
@@ -3297,17 +3304,22 @@ A list or a string in place of a table is refused with `access_log takes a table
 | `log directory <dir> cannot be opened (permission denied): ... owner read` (not Linux) | `chmod 0750`. |
 | `log directory <dir>: <above> above it is owned by another user` | The directories above must be root's or anvil's user's. |
 | `log directory <dir>: <above> above it is writable by others without the sticky bit` | `chmod o-w` on that directory. |
+| `log directory path <written>: <above> on the way is ...` (owned by another user, or writable by others) | The same two rules, for a directory on the way through a link. Fix the directory, or write the path without the link. |
+| `log directory path <written>: <link> is a symbolic link owned by uid <n>, ...` | `chown -h` the link to root or anvil's user, or write the path without it. |
+| `log directory path <written> leads to <x>, not to <dir>, ...`, or `sandbox: ... it now leads to <x>` | A link changed while anvil was starting. Start again. |
 | `log file <path> is owned by uid <n>, not the user anvil runs as` | `chown` it to that user. |
 | `log file <path> has mode 0644, wider than 0640` | `chmod 0640`. |
 | `log file <path> has 2 hard links` | Remove the other names, or the file. |
-| `log file <path> is a symbolic link` (or a FIFO, a directory) | Remove it. |
+| `log file <path> is a symbolic link` (or a FIFO, a directory), from `reopen-logs`; a start says it as `site ... access_log file` above | Remove it. |
 | `log file <path> cannot be opened for writing` | The file and directory must be anvil's user's, with owner write. |
 
 A group-writable directory above the log directory (a `/var/log` owned by root with mode 0775
 on some systems) is a warning, not a refusal: `access log directory: <above> is writable by its
 group`. A member of that group can move the log directory aside. anvil then keeps writing to the
 directory it holds, not to a new one at the old path, and `reopen-logs` and a reload fail until
-that directory is back or anvil is restarted.
+that directory is back or anvil is restarted. A group-writable directory that a link on the way
+goes through is a warning too (`<dir> is writable by its group: a member can point the way to
+the log directory somewhere else before the next start`).
 
 `anvil validate` warns about what `run` would refuse or warn about, for the user running it, and
 still exits 0 when the config is valid. So run it as the user anvil runs as. It looks with `stat`
@@ -3322,7 +3334,8 @@ A request that reached a site with a `file` is written to that file and **not** 
 consumer of stdout stops seeing that site. Requests of other sites, requests that reached no site
 (a rejected head, an answer by a listener rule before a site was chosen, an ACME challenge) and
 the [admin lines](#admin-log-lines) stay on stdout. A line in a file has the same
-[fields](#log-fields) as on stdout.
+[fields](#log-fields) as on stdout. A request the HTTP/2 library rejects by itself has no line
+anywhere (see [HTTP/2 notes](#http2-notes)).
 
 A request or tunnel that began before a reload logs where its site **name** points when it ends,
 which can be hours later: stdout if the site is gone or has lost its `file`, the new file if the
@@ -3362,7 +3375,12 @@ Each file has its own queue and writer thread. Requests never wait for a disk.
 
 A line that does not fit is dropped and counted as `dropped`. A write that fails or is cut short
 is not tried again and counts in `write_errors` (`write_failed` in the stderr warning); a cut line
-is closed with a newline, so one unparseable fragment can appear. The warning
+is closed with a newline, so one unparseable fragment can appear. This also holds across a
+restart: before it is confined anvil reads the last byte of each file and, when the file ends
+inside a line (or cannot be read), writes a newline first. A file a reload adds, or one
+`reopen-logs` finds in place of the file anvil held, cannot be read by then, so when it is not
+empty it gets one newline first: a blank line is possible, so have what reads the files skip
+empty lines. The warning
 `site access log lines lost` is written at most every 10 seconds. anvil does not `fsync`: a power
 loss can lose the last seconds. All files are in one directory, so a hung mount stalls every
 writer: requests, `reopen-logs` and exit still return, lines queue and then drop, but a reload
@@ -3374,7 +3392,7 @@ connection.
 
 At shutdown stdout and the files are written out side by side, at most 5 seconds each (6 seconds
 for the step when anvil's threads are stuck), and the runtime then ends within 5 seconds more. A
-file not fully written is named on stderr:
+file not fully written, or with lost lines not yet reported, is named on stderr:
 `anvil: access log <file> not fully written at shutdown`. If something is still running when the
 last 5 seconds are up, such as a task on a hung mount, anvil abandons it and says
 `anvil: work still running 5 s after serving ended was cut off at exit`.
@@ -3404,7 +3422,8 @@ the files were opened, on a listener it could not bind). anvil does not remove i
 In a binary upgrade the new process opens the files before it takes the sockets, so a file it
 refuses fails the upgrade and the old process serves on. Both append to the same files until the
 old one exits. Lines stay whole, except after a failed write, where a fragment can run into the
-other process's line.
+other process's line; a blank line is possible too. Once the new process has taken over it opens
+every file again, so a rotation made before then does not leave it writing into the renamed file.
 
 ### Rotation
 
@@ -3431,7 +3450,7 @@ A logrotate configuration (`/etc/logrotate.d/anvil`):
     daily
     rotate 14
     missingok
-    notifempty
+    ifempty
     compress
     delaycompress
     create 0640 anvil anvil
@@ -3445,14 +3464,24 @@ A logrotate configuration (`/etc/logrotate.d/anvil`):
 }
 ```
 
-This has **not been run with a real logrotate**, and neither `su` nor the user that runs the
-scripts has been checked. What it relies on, from logrotate's manual:
+The pattern matches only names ending in `.log`: give every `access_log` file such a name, or
+list the others in the stanza.
+
+This has **not been run with a real logrotate**, so `su` has not been tried. What it relies on,
+from logrotate's manual (which also says the scripts run as the user logrotate was started by,
+not the `su` user):
 
 - `delaycompress` leaves the newest rotated file uncompressed until the next rotation, so a
   writer that has not let go of it loses nothing yet.
 - `firstaction` runs before anything is rotated or compressed, and when it fails nothing else is
   done. So a rotated file is compressed only after anvil has let go of it. While anvil is stopped
-  this also stops the rotation of these files.
+  this also stops the rotation of these files (nothing is being written then). While any one file
+  is not `reopened`, no file of the stanza is rotated and every site's file keeps growing: act on
+  a failing logrotate run. Fix the file the answer names; for a writer that stays `pending`, fix
+  its mount, or restart anvil.
+- `ifempty`, not `notifempty`: after a failed `reopen-logs` the new files stay empty while anvil
+  writes to the renamed ones. With `notifempty` logrotate would then rotate nothing, run neither
+  script and never try the reopen again. The price is an empty file for a day without requests.
 - `postrotate` makes anvil switch to the new files. A non-zero exit means a file was **not**
   reopened.
 - `create` must give anvil's user and a mode within 0640, or the reopen is refused. Do not use
@@ -3460,25 +3489,30 @@ scripts has been checked. What it relies on, from logrotate's manual:
 - Keep all the files in one stanza with `sharedscripts`: a second `reopen-logs` behind a stuck one
   is told a reload is in progress.
 
-**If `reopen-logs` fails**, anvil is still writing to the renamed file (`shop.log.1`). Leave it
-alone: do not compress, move or delete it. Fix what the answer says and run `reopen-logs` until
+**If `reopen-logs` fails**, anvil is still writing to the renamed file (`shop.log.1`, or
+`shop.log-<date>` when `dateext` is set globally; when it was `firstaction` that failed, nothing
+was rotated and there is nothing to leave alone). Leave it alone: do not compress, move or delete it. Fix what the answer says and run `reopen-logs` until
 `ok` is true. Only then compress by hand, or let the next rotation do it. Without the
 `firstaction` script, do this before the next rotation, which would compress a file still being
 written and lose lines.
 
-**During a binary upgrade**, `ok` speaks only for the new process, which answers. The old one
-keeps writing to the files it opened, renamed or not, until it exits, and no command reaches it.
-The `upgrade complete: serving alone` line does not mean it has exited. Before compressing, check
+**Do not rotate during a binary upgrade.** `reopen-logs` reaches one process only: the old one
+until it has handed over, the new one after. The new process opens every file again once it has
+taken over (and warns `access log <file> not reopened after the upgrade` for any it cannot), but
+the old one keeps writing to the files it opened, renamed or not, until it exits, and no command
+reaches it then. The `upgrade complete: serving alone` line does not mean it has exited. Before compressing, check
 that `pgrep -fl 'anvil run'` shows only the new process (it is gone at about `drain_cap` after the
-handoff, plus its shutdown). Do not rotate during an upgrade: `firstaction` cannot see the old
-process.
+handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 ## HTTP/2 notes
 
 - A request rejected inside the HTTP/2 library (431 over the header list size,
   `PROTOCOL_ERROR` resets for connection-specific fields, `REFUSED_STREAM`, and a GOAWAY
   for a rapid-reset or CONTINUATION flood) leaves no access log line, unlike the same
-  rejections over HTTP/1. Only requests that reach anvil's own handler are logged.
+  rejections over HTTP/1. The same holds for a request whose `:path` or `:authority` the
+  library refuses (a control byte such as ESC, CR or NUL, or bytes that are not UTF-8): it is
+  answered with a reset or a GOAWAY and leaves no line, in a site's file or on stdout. Only
+  requests that reach anvil's own handler are logged.
 - `Expect: 100-continue` is accepted but no `100 Continue` is sent (hyper's HTTP/2 server
   has no support for it), so a client that waits for the 100 before sending its body waits
   out its own timeout. Clients that send the body anyway are served normally.
