@@ -1193,6 +1193,8 @@ enum AfterReady {
     Silent,
     /// An explicit refusal.
     Refuse,
+    /// An explicit refusal, once stdin says `refuse`.
+    RefuseWhenTold,
 }
 
 /// How long `AfterReady::Silent` says nothing: well past the new process's 1 s
@@ -1218,6 +1220,7 @@ fn fake_old_process() {
         "CommittedThenEof" => AfterReady::CommittedThenEof,
         "Eof" => AfterReady::Eof,
         "Silent" => AfterReady::Silent,
+        "RefuseWhenTold" => AfterReady::RefuseWhenTold,
         _ => AfterReady::Refuse,
     };
     let held = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1229,6 +1232,8 @@ fn fake_old_process() {
         "fake-old".to_string(),
     )));
     let shared = state.clone();
+    let (refuse, told) = channel::<()>();
+    let mut told = Some(told);
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -1239,6 +1244,7 @@ fn fake_old_process() {
                     s.1 = upgrade.to_string();
                 }
                 ["instance", id] => shared.lock().unwrap().2 = id.to_string(),
+                ["refuse"] => refuse.send(()).unwrap(),
                 _ => std::process::exit(0),
             }
         }
@@ -1260,13 +1266,17 @@ fn fake_old_process() {
                 json!({ "listener": "web", "bind": format!("127.0.0.1:{port}"), "tls": false });
             d.send_with_fd(&record.to_string(), &held);
             assert_eq!(d.recv().unwrap().0, json!({ "ack": true }));
+            let told = told.take().unwrap();
             std::thread::spawn(move || {
                 assert_eq!(d.recv().unwrap().0, json!({ "ready": true }));
                 match after {
                     AfterReady::CommittedThenEof => d.send(r#"{"committed":true}"#),
                     AfterReady::Eof => {}
                     AfterReady::Silent => std::thread::sleep(SILENCE),
-                    AfterReady::Refuse => {
+                    AfterReady::Refuse | AfterReady::RefuseWhenTold => {
+                        if after == AfterReady::RefuseWhenTold {
+                            told.recv().unwrap();
+                        }
                         d.send(r#"{"ok":false,"error":"refused by the fake"}"#);
                     }
                 }
@@ -2054,4 +2064,55 @@ fn admin_cli_refuses_upgrade_handoff() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("anvil run <config> --upgrade-from"), "{err}");
+}
+
+/// A refused upgrade ends through the shutdown step for the logs, like any other exit:
+/// the new process served beside the old one until the refusal, and what it logged then
+/// is waited for. Its stdout here is a pipe nobody reads, so the step takes its whole
+/// limit (`LOG_DRAIN_WAIT`, 5 s).
+/// Regression: the refused branch of `run_opened` returning without `drain_logs`, so that
+/// the process ends at once with the lines still in the queues.
+#[test]
+fn a_refused_upgrade_waits_for_the_logs() {
+    let rig = Rig::new();
+    let backend = Backend::new();
+    // The new process's own admin socket path is the fake's: it takes nothing over.
+    let mut fake = FakeOld::start(&rig.socket, AfterReady::RefuseWhenTold, ("serving", "none"));
+    let config = rig.write(
+        "b.toml",
+        &rig.socket,
+        // Long enough that the refusal is what ends the wait, not the timeout.
+        "upgrade_timeout = \"30s\"",
+        &(site(backend.port) + &listener("web", fake.port, "B", false)),
+    );
+    let mut c = upgrade(&config, &rig.socket);
+    let (unread, stdout) = std::io::pipe().unwrap();
+    let mut child = ports::spawn(c.stdout(stdout).stderr(Stdio::piped())).unwrap();
+    // The command holds a write end of its own until it is gone.
+    drop(c);
+    let err = lines_of(child.stderr.take().unwrap());
+    let (_no_stdout, out) = channel();
+    let mut b = Proc {
+        child,
+        err,
+        out,
+        seen: Vec::new(),
+        log: Vec::new(),
+    };
+    // It accepts beside the fake, which never does. More is logged than the pipe holds.
+    let long = "x".repeat(2000);
+    for n in 0..100 {
+        assert_eq!(get(fake.port, &format!("/{n}/{long}")).unwrap().0, 200);
+    }
+    assert!(b.running(), "{}", b.stderr());
+    let told = Instant::now();
+    fake.tell("refuse");
+    assert_eq!(b.exit().code(), Some(1), "{}", b.stderr());
+    let took = told.elapsed();
+    b.saw("refused by the running anvil");
+    assert!(
+        took >= Duration::from_secs(5),
+        "exited {took:?} after the refusal: stdout was not waited for"
+    );
+    drop(unread);
 }

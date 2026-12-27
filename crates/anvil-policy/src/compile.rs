@@ -5,12 +5,15 @@ use crate::admin::DataFile;
 use crate::bots::BotTokens;
 use crate::eval::{
     CompiledAction, CompiledListener, CompiledRule, CompiledSite, Payment, Policy, ResponseOp,
-    Summary,
+    SkipPrefix, Summary,
 };
 use crate::matcher::{Matcher, build_regex};
+use crate::path::NormalizedPath;
 use crate::template::Template;
 use anvil_config::LoadedConfig;
-use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth};
+use anvil_config::schema::{
+    Action, Rule, SiteAccessLog, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth,
+};
 use anvil_config::schema::{ListKind, MapMatch, StoreItem};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::header::{CONTENT_LOCATION, LOCATION};
@@ -36,6 +39,12 @@ pub fn upstream_client_share(u: &anvil_config::schema::Upstream) -> Option<usize
 
 /// A listener's `upgrade_idle_timeout` when the config sets none.
 const DEFAULT_UPGRADE_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The most `[sites.<name>] access_log.skip` prefixes one site may have.
+pub const MAX_SKIP: usize = 32;
+
+/// The most bytes one `access_log.skip` prefix may have, as written.
+pub const MAX_SKIP_PREFIX: usize = 1024;
 
 /// Host to site-name map. Values are site names.
 #[derive(Debug, Clone, Default)]
@@ -955,6 +964,86 @@ impl Compiler<'_> {
         });
     }
 
+    /// A site's `access_log`: its file as written and its `skip` prefixes, each a valid
+    /// request path compared decoded, as a rule's `path = { prefix }` is. One with
+    /// neither is refused. `skip` needs
+    /// `file`, holds at most [`MAX_SKIP`] prefixes, none over [`MAX_SKIP_PREFIX`] bytes as
+    /// written and none holding `;`, which no path could match in every view. Whether the
+    /// file may be written is the config loader's check
+    /// (`anvil_config::paths::access_log_problems`), not this one.
+    fn access_log(
+        &mut self,
+        owner: &str,
+        access_log: Option<&SiteAccessLog>,
+    ) -> (Option<PathBuf>, Vec<SkipPrefix>) {
+        let Some(log) = access_log else {
+            return (None, Vec::new());
+        };
+        let mut skip = Vec::new();
+        if log.skip.is_empty() {
+            if log.file.is_none() {
+                self.err(
+                    owner,
+                    "access_log: neither file nor skip is set, so the key does nothing: set \
+                     file, or remove access_log"
+                        .to_string(),
+                );
+            }
+            return (log.file.clone(), skip);
+        }
+        if log.file.is_none() {
+            self.err(
+                owner,
+                "access_log: skip needs file: without a file the line goes to stdout, which \
+                 is not filtered"
+                    .to_string(),
+            );
+        }
+        if log.skip.len() > MAX_SKIP {
+            let n = log.skip.len();
+            self.err(
+                owner,
+                format!("access_log: skip has {n} entries, at most {MAX_SKIP}"),
+            );
+            return (log.file.clone(), skip);
+        }
+        for (i, entry) in log.skip.iter().enumerate() {
+            let (n, prefix) = (i + 1, &entry.path_prefix);
+            if prefix.len() > MAX_SKIP_PREFIX {
+                // Not repeated: it is over a kilobyte long.
+                let len = prefix.len();
+                self.err(
+                    owner,
+                    format!(
+                        "access_log: skip entry {n}: path_prefix is {len} bytes, at most \
+                         {MAX_SKIP_PREFIX}"
+                    ),
+                );
+                continue;
+            }
+            match NormalizedPath::parse(prefix) {
+                // A path under such a prefix holds `;` too, so it has a view without its
+                // parameters, which holds no `;` and is never under the prefix.
+                Ok(p) if p.decoded().contains(';') => self.err(
+                    owner,
+                    format!(
+                        "access_log: skip entry {n}: path_prefix {prefix:?} holds ';': no \
+                         path matches it once parameters are removed"
+                    ),
+                ),
+                Ok(p) => skip.push(SkipPrefix {
+                    written: prefix.clone(),
+                    decoded: p.decoded().to_owned(),
+                }),
+                Err(e) => self.err(
+                    owner,
+                    format!("access_log: skip entry {n}: bad path {prefix:?}: {e}"),
+                ),
+            }
+        }
+        (log.file.clone(), skip)
+    }
+
     /// `[tls]` needs a `cert_dir` unless `[acme]` supplies the store, and `[acme]` fields
     /// must be in range.
     fn tls_and_acme(&mut self) {
@@ -1819,12 +1908,15 @@ impl Policy {
                     .entry(u.clone())
                     .or_insert_with(|| owner.clone());
             }
+            let (log_file, skip) = c.access_log(&owner, site.access_log.as_ref());
             sites.insert(
                 name.clone(),
                 CompiledSite {
                     upstream: site.upstream.clone(),
                     rules: c.rules(&owner, &site.rules, false),
                     response: c.response(&owner, &site.response),
+                    log_file,
+                    skip,
                 },
             );
         }

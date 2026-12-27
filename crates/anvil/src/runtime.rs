@@ -3,9 +3,10 @@
 //! and the `ReloadHandle` that replaces them (and the certificate store) from the config
 //! file. Every request loads the snapshot once and uses only it to the end.
 
-use crate::drain::{Drain, note};
+use crate::drain::{Drain, aside, note, warn_aside};
 use crate::handlers::{HandlerSetup, compile_with};
 use crate::server::{ListenerSupervisor, Wiring, wait_closed};
+use crate::site_log::{LogPlan, OpenedLogs, REOPEN_WAIT, SiteLogs};
 use crate::stick::TableMap;
 use anvil_capacity::Capacity;
 use anvil_config::LoadedConfig;
@@ -24,7 +25,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 
 /// Default upstream `timeout`, also the default gap allowed between response body frames.
@@ -371,37 +372,47 @@ pub(crate) fn load_certs(
     CertStore::load_keeping(dir, default, previous).map_err(|e| e.to_string())
 }
 
-/// Logs each certificate directory a reload could not load, at error level, and returns
-/// the same as diagnostic lines (`error: ...`). A stray entry (a file such as a README, or
-/// a name starting with a dot) is not a broken certificate: it is logged at warn level and
-/// returned as `warning: ...`, as startup reports it. The reason is a file name and an I/O
-/// or parse error, never key material.
-pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) -> Vec<String> {
+/// Logs each certificate directory a reload could not load, at error level. A stray entry
+/// (a file such as a README, or a name starting with a dot) is not a broken certificate:
+/// it is logged at warn level, as startup reports it. The reason is a file name and an I/O
+/// or parse error, never key material. Writes to stderr, so it waits on one nobody reads:
+/// see `drain::aside`.
+pub(crate) fn report_cert_errors(errors: &[anvil_tls::LoadError]) {
+    for e in errors {
+        if e.stray && !e.kept {
+            tracing::warn!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "not a certificate directory; skipped"
+            );
+        } else if e.kept {
+            tracing::error!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "certificate directory failed to load; keeping the certificate loaded from it before"
+            );
+        } else {
+            tracing::error!(
+                dir = %e.dir.display(),
+                reason = %e.reason,
+                "certificate directory failed to load; not served, its names get another certificate that covers them or the default certificate"
+            );
+        }
+    }
+}
+
+/// `errors` as a reload's diagnostic lines: `error: ...`, or `warning: ...` for a stray
+/// entry.
+fn cert_diagnostics(errors: &[anvil_tls::LoadError]) -> Vec<String> {
     errors
         .iter()
         .map(|e| {
-            if e.stray && !e.kept {
-                tracing::warn!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "not a certificate directory; skipped"
-                );
-                return format!("warning: {e}");
-            }
-            if e.kept {
-                tracing::error!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "certificate directory failed to load; keeping the certificate loaded from it before"
-                );
+            let level = if e.stray && !e.kept {
+                "warning"
             } else {
-                tracing::error!(
-                    dir = %e.dir.display(),
-                    reason = %e.reason,
-                    "certificate directory failed to load; not served, its names get another certificate that covers them or the default certificate"
-                );
-            }
-            format!("error: {e}")
+                "error"
+            };
+            format!("{level}: {e}")
         })
         .collect()
 }
@@ -624,6 +635,18 @@ struct Inner {
     /// The live admission check, read by every accept. Built from the host at startup,
     /// not from the config: a reload keeps it.
     capacity: Arc<ArcSwap<Capacity>>,
+    /// Every site log file: its writer, and which site writes where.
+    site_logs: Arc<SiteLogs>,
+}
+
+/// Where a new handle gets its site log files from.
+enum Logs {
+    /// Opened by `build` itself, from the config.
+    Open,
+    /// Opened already, before the process was confined (`anvil run`).
+    Opened(OpenedLogs),
+    /// Already running: a test's stand-in.
+    Running(Arc<SiteLogs>),
 }
 
 /// The old process's side of a handoff, as `run` follows it.
@@ -704,20 +727,53 @@ impl ReloadHandle {
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
     ) -> Result<ReloadHandle, String> {
-        ReloadHandle::with_peers(loaded, policy, resolver, None)
+        ReloadHandle::with_opened(loaded, policy, resolver, None, None)
     }
 
-    /// Like `new`, and with `peers` (what `open` bound and read for `[peers]`) starts the
-    /// peer links over the shared tables. Without it a `shared` table still counts as one
-    /// (wall-clock buckets, this process's origin) but is exchanged with no one.
-    pub(crate) fn with_peers(
+    /// Like `new`, with what `anvil run` opened before it confined the process.
+    ///
+    /// With `peers` (what `open` bound and read for `[peers]`) the peer links start here,
+    /// over the shared tables. Without it a `shared` table still counts as one (wall-clock
+    /// buckets, this process's origin) but is exchanged with no one.
+    ///
+    /// With `logs` those log files are written, and their writer threads start here;
+    /// without, they are opened here. `logs` must have been opened from this same
+    /// `loaded`: nothing here checks it, and with another config's files the lines would go
+    /// where that config says until a reload.
+    pub(crate) fn with_opened(
         loaded: &LoadedConfig,
         policy: Policy,
         resolver: Option<Arc<SniResolver>>,
         peers: Option<crate::server::PeersOpened>,
+        logs: Option<OpenedLogs>,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, None, None, handlers, peers)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            None,
+            None,
+            handlers,
+            peers,
+            logs.map_or(Logs::Open, Logs::Opened),
+        )
+    }
+
+    /// Like `new`, but the lines of `site` go to `out` over a queue of `lines` lines, and
+    /// no log file is opened (tests of an output that takes nothing).
+    #[doc(hidden)]
+    pub fn with_site_log_over(
+        loaded: &LoadedConfig,
+        policy: Policy,
+        resolver: Option<Arc<SniResolver>>,
+        site: &str,
+        out: Box<dyn Write + Send>,
+        lines: usize,
+    ) -> Result<ReloadHandle, String> {
+        let handlers = HandlerSetup::default();
+        let logs = Logs::Running(SiteLogs::over(site, out, lines));
+        ReloadHandle::build(loaded, policy, resolver, None, None, handlers, None, logs)
     }
 
     /// Like `new`, but the x402 facilitator trusts only `roots`, at startup and on every
@@ -730,7 +786,16 @@ impl ReloadHandle {
         roots: RootCertStore,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, Some(roots), None, handlers, None)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            Some(roots),
+            None,
+            handlers,
+            None,
+            Logs::Open,
+        )
     }
 
     /// Like `new`, but hosts with `dns_ttl` are looked up through `dns`, at startup and
@@ -743,7 +808,16 @@ impl ReloadHandle {
         dns: Arc<dyn Resolve>,
     ) -> Result<ReloadHandle, String> {
         let handlers = HandlerSetup::default();
-        ReloadHandle::build(loaded, policy, resolver, None, Some(dns), handlers, None)
+        ReloadHandle::build(
+            loaded,
+            policy,
+            resolver,
+            None,
+            Some(dns),
+            handlers,
+            None,
+            Logs::Open,
+        )
     }
 
     /// Like `new`, but with `handlers` in place of the built-in ones, their cap and time
@@ -764,9 +838,11 @@ impl ReloadHandle {
             None,
             handlers,
             None,
+            Logs::Open,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         loaded: &LoadedConfig,
         policy: Policy,
@@ -775,7 +851,20 @@ impl ReloadHandle {
         dns: Option<Arc<dyn Resolve>>,
         handlers: HandlerSetup,
         peers: Option<crate::server::PeersOpened>,
+        logs: Logs,
     ) -> Result<ReloadHandle, String> {
+        // Before anything is started: a log file that cannot be opened safely stops the
+        // start, and the error names it.
+        let logs = match logs {
+            Logs::Open => {
+                let opened = OpenedLogs::open(&loaded.config).map_err(|e| e.to_string())?;
+                for warning in opened.warnings() {
+                    tracing::warn!("access log directory: {warning}");
+                }
+                Logs::Opened(opened)
+            }
+            given => given,
+        };
         let registry = (handlers.build)(&loaded.config).map_err(|e| format!("handlers: {e}"))?;
         // A policy compiled against other names must not start: its requests would fail.
         if let Some(name) = policy
@@ -812,11 +901,11 @@ impl ReloadHandle {
             .config
             .cert_store()
             .map(|(dir, default)| (dir, default.map(str::to_owned)));
-        // Last: the peers socket starts listening and the accept and dial loops start
-        // here, and nothing after `Mesh::start` fails, so links that started are never
-        // dropped by an error in this function.
+        // The steps that can fail come first, the log writers' threads next and the peer
+        // links last: nothing after the threads start or `Mesh::start` fails, so neither
+        // is ever dropped by an error in this function.
         let peers_files = peers.as_ref().map(|p| p.files.clone());
-        let (mesh, peers_addr) = match (peers, &loaded.config.peers) {
+        let mesh = match (peers, &loaded.config.peers) {
             (Some(opened), Some(p)) => {
                 // `open` bound the address; what can fail here is listening on it.
                 let listen = |e: io::Error| peers_listen_error(&p.bind, &e);
@@ -832,9 +921,21 @@ impl ReloadHandle {
                     peer_nodes(p),
                     shared,
                 );
+                Some((listener, config, addr))
+            }
+            _ => None,
+        };
+        // With no log file this starts no thread.
+        let site_logs = match logs {
+            Logs::Running(running) => running,
+            Logs::Opened(opened) => SiteLogs::start(opened).map_err(|e| e.to_string())?,
+            Logs::Open => unreachable!("opened above"),
+        };
+        let (mesh, peers_addr) = match mesh {
+            Some((listener, config, addr)) => {
                 (Some(anvil_peers::Mesh::start(listener, config)), Some(addr))
             }
-            _ => (None, None),
+            None => (None, None),
         };
         Ok(ReloadHandle {
             inner: Arc::new(Inner {
@@ -870,8 +971,39 @@ impl ReloadHandle {
                 sandbox: loaded.config.global.sandbox.clone(),
                 guard: OnceLock::new(),
                 capacity: Arc::new(ArcSwap::from_pointee(Capacity::unchecked())),
+                site_logs,
             }),
         })
+    }
+
+    /// Every site log file of this process: which site writes where, and the writers.
+    pub(crate) fn site_logs(&self) -> Arc<SiteLogs> {
+        self.inner.site_logs.clone()
+    }
+
+    /// Site log writer threads that have not ended.
+    #[doc(hidden)]
+    pub fn site_log_writers_for_tests(&self) -> usize {
+        self.inner.site_logs.writers_running()
+    }
+
+    /// Waits until every line queued for a site log file so far was written or failed.
+    #[doc(hidden)]
+    pub fn flush_site_logs_for_tests(&self) {
+        self.inner.site_logs.flush_for_tests();
+    }
+
+    /// Lines of the log file of `site` that are queued or with its writer: accepted, and
+    /// neither written nor failed yet. `None` when the site has no file.
+    #[doc(hidden)]
+    pub fn site_log_held_for_tests(&self, site: &str) -> Option<u64> {
+        self.inner.site_logs.held_of(site).map(|n| n as u64)
+    }
+
+    /// (dropped, write_failed) of the log file of `site`; `None` when it has none.
+    #[doc(hidden)]
+    pub fn site_log_counters_for_tests(&self, site: &str) -> Option<(u64, u64)> {
+        self.inner.site_logs.counters_of(site)
     }
 
     /// The live admission check in force.
@@ -1296,10 +1428,10 @@ impl ReloadHandle {
         .map_err(|e| MapError::Failed(vec![format!("reload-map failed: {e}")]))??;
         // A list file can widen a `[trusted_proxies]` list: the same warnings as `reload`.
         let mut diagnostics = Vec::new();
-        for w in policy.trusted_proxy_warnings() {
-            tracing::warn!("{w}");
-            diagnostics.push(format!("warning: {w}"));
-        }
+        let warnings = policy.trusted_proxy_warnings();
+        diagnostics.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        // Aside: this is an async worker holding the reload lock.
+        warn_aside(warnings);
         // Nothing fallible from here. The config is the running one, so the stick tables
         // (kept by identity) and the upstreams stay as they are.
         let old = self.inner.runtime.load_full();
@@ -1486,6 +1618,7 @@ impl ReloadHandle {
             listeners,
             peer_nodes,
             diagnostics,
+            logs,
         } = next;
         let (outcome, closed) = {
             let changes = listener_changes(&self.listener_keys(), &listeners);
@@ -1536,6 +1669,9 @@ impl ReloadHandle {
             );
             let shared = crate::stick::shared(runtime.0.policy.stick_tables(), &tables);
             let runtime = runtime.publish(tables);
+            // The log files before the new config is stored: a new site's first line then
+            // finds its file.
+            self.inner.site_logs.commit(logs);
             runtime.upstreams.commit_dns();
             self.inner.runtime.store(Arc::new(runtime));
             // The peer links follow, here in the commit and never before it: a reload that
@@ -1632,6 +1768,8 @@ struct Next {
     peer_nodes: BTreeMap<String, SocketAddr>,
     /// Warnings, already written to stderr.
     diagnostics: Vec<String>,
+    /// The sites' log files, the new ones already open; dropped, their writers end.
+    logs: LogPlan,
 }
 
 impl Inner {
@@ -1664,9 +1802,8 @@ impl Inner {
         }
         // Logged whether or not the reload applies: a skipped conf.d is often why it fails.
         let skipped_confd = anvil_config::confd::skipped_confd_warning(&self.path);
-        if let Some(w) = &skipped_confd {
-            tracing::warn!("{w}");
-        }
+        // Aside, as every warning here: the reload lock is held.
+        warn_aside(skipped_confd.iter().cloned().collect());
         let loaded = anvil_config::load(&self.path).map_err(text)?;
         let mut errors = Vec::new();
         let mut diagnostics: Vec<String> = skipped_confd
@@ -1736,6 +1873,16 @@ impl Inner {
             .as_ref()
             .map(peer_nodes)
             .unwrap_or_default();
+        // The same path, another directory: comparing paths (`SiteLogs::plan`) cannot see
+        // it, and the files would go on into a directory nobody reads. This looks at the
+        // path only, as the config load just did (it resolves the log directory), on this
+        // blocking thread: it adds no place where a mount that hangs can hold a reload.
+        // A config without a log file has no use for the directory held.
+        if anvil_config::paths::log_files(&loaded.config).is_some()
+            && let Err(e) = self.site_logs.dir_in_place()
+        {
+            errors.push(format!("{e}; the reload is refused"));
+        }
         let source = loaded
             .config
             .cert_store()
@@ -1772,7 +1919,11 @@ impl Inner {
                     &self.served_from(&dir, resolver),
                 ) {
                     Ok((store, skipped)) => {
-                        diagnostics.extend(report_cert_errors(&skipped));
+                        diagnostics.extend(cert_diagnostics(&skipped));
+                        // Aside, as every warning here: the reload lock is held.
+                        if !skipped.is_empty() {
+                            aside(move || report_cert_errors(&skipped));
+                        }
                         Some(store)
                     }
                     Err(e) => {
@@ -1790,29 +1941,34 @@ impl Inner {
                 return Err(errors);
             }
         };
-        for w in policy
+        let warnings: Vec<String> = policy
             .trusted_proxy_warnings()
             .into_iter()
             .chain(anvil_policy::peers_warnings(&loaded.config))
             .chain(peers_files)
-        {
-            tracing::warn!("{w}");
-            diagnostics.push(format!("warning: {w}"));
+            .collect();
+        diagnostics.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        warn_aside(warnings);
+        if !errors.is_empty() {
+            return Err(errors);
         }
-        if errors.is_empty() {
-            let next = Next {
-                loaded,
-                store,
-                source,
-                dns,
-                listeners,
-                peer_nodes,
-                diagnostics,
-            };
-            Ok((next, policy, handlers))
-        } else {
-            Err(errors)
-        }
+        // Last, and only for a config with no other error, so that a reload that must
+        // fail makes no file and waits for none. It waits (`REOPEN_WAIT` at most) for the
+        // writers of the files the config adds to open them.
+        let logs = self
+            .site_logs
+            .plan(&loaded.config, Instant::now() + REOPEN_WAIT)?;
+        let next = Next {
+            loaded,
+            store,
+            source,
+            dns,
+            listeners,
+            peer_nodes,
+            diagnostics,
+            logs,
+        };
+        Ok((next, policy, handlers))
     }
 }
 

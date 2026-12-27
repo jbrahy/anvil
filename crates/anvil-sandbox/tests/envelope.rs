@@ -54,3 +54,22 @@ fn parent_components_are_not_rewritten() {
     let e = SandboxEnvelope::new(paths(&["/a/link/../b"]), vec![], vec![]);
     assert_eq!(text(&e.read_only), ["/a/link/../b"]);
 }
+
+/// Regression: log directories kept in the order given, kept twice, or folded into
+/// `read_only` or `read_write` (which would give them those wider rights).
+#[test]
+fn log_dirs_are_sorted_and_deduplicated() {
+    let a = SandboxEnvelope::new(paths(&["/etc/a"]), paths(&["/var/x"]), vec![]).with_log_dirs(
+        paths(&["/var/log/b/", "/var/log/a", "/var/log/b", "/var/log/./a"]),
+    );
+    let b = SandboxEnvelope::new(paths(&["/etc/a"]), paths(&["/var/x"]), vec![])
+        .with_log_dirs(paths(&["/var/log/a", "/var/log/b"]));
+    assert_eq!(text(&a.log_dirs), ["/var/log/a", "/var/log/b"]);
+    assert_eq!(a, b);
+    // A category of its own: nothing is added to the wider ones.
+    assert_eq!(text(&a.read_only), ["/etc/a"]);
+    assert_eq!(text(&a.read_write), ["/var/x"]);
+    // None unless asked for.
+    let none = SandboxEnvelope::new(paths(&["/etc/a"]), paths(&["/var/x"]), vec![]);
+    assert!(none.log_dirs.is_empty());
+}

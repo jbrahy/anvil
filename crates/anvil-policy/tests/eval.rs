@@ -1188,3 +1188,447 @@ then = [{{ deny = 400 }}]
         );
     }
 }
+
+/// Every counter reads 9, so a `rate` match above a lower value is true.
+struct Nine;
+
+impl anvil_policy::Counters for Nine {
+    fn read(&self, _: &str, _: &anvil_stick::Key, _: anvil_stick::Counter) -> u64 {
+        9
+    }
+    fn conn_key_held(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// Listener `l` sends host `a.example` to site `s`, whose `access_log` and rules are
+/// given, and answers every other host itself with 200. Site `plain` has no `access_log`.
+fn logged(access_log: &str, site_rules: &str) -> String {
+    format!(
+        r#"
+[upstreams.up]
+servers = ["10.0.0.1:80"]
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)"]
+size = 100
+expire = "2m"
+[sites.plain]
+upstream = "up"
+[sites.s]
+upstream = "up"
+{access_log}
+{site_rules}
+[[listeners]]
+name = "l"
+bind = ["127.0.0.1:8080"]
+[[listeners.rules]]
+match = {{ host = "a.example" }}
+then = [{{ site = "s" }}]
+[[listeners.rules]]
+match = {{ host = "plain.example" }}
+then = [{{ site = "plain" }}]
+[[listeners.rules]]
+match = {{ host = "denied.example" }}
+then = [{{ deny = 403 }}]
+[[listeners.rules]]
+then = [{{ respond = {{ status = 200, body = "listener" }} }}]
+"#
+    )
+}
+
+/// `logged`, compiled with the handler `echo` registered.
+fn logged_policy(access_log: &str, site_rules: &str) -> Policy {
+    let loaded = LoadedConfig {
+        config: parse_str(&logged(access_log, site_rules), Path::new("t.toml")).unwrap(),
+        config_path: PathBuf::from("t.toml"),
+        data: DataSet::default(),
+    };
+    let handlers = ["echo".to_string()].into_iter().collect();
+    Policy::compile_with_handlers(&loaded, &handlers)
+        .unwrap_or_else(|e| panic!("compile failed: {e:?}"))
+}
+
+const HEALTH_LOG: &str =
+    r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/healthz/" }] }"#;
+
+/// Site rules answering under `/healthz/`: a redirect, a handler, a plain `deny 204`, a
+/// rate-limited `deny 204`, a tarpit and a `respond 204`. Anything else is proxied.
+const HEALTH_RULES: &str = r#"
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/redirect" } }
+then = [{ redirect = { status = 302, location = "https://b.example/" } }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/handler" } }
+then = [{ handler = "echo" }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/deny" } }
+then = [{ deny = 204 }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/limited" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ deny = 204 }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/tarpit" } }
+then = [{ tarpit = { status = 429, delay = "1s" } }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/respond" } }
+then = [{ respond = { status = 204 } }]
+"#;
+
+/// Regression caught: only a proxied request names its site, so a site's denies,
+/// redirects and handler answers would go to stdout instead of the site's log.
+#[test]
+fn site_is_set_for_every_outcome_decided_in_a_site() {
+    let p = logged_policy("", HEALTH_RULES);
+    for (path, outcome) in [
+        ("/", "proxy site=s upstream=up"),
+        ("/healthz/deny", "deny 204"),
+        ("/healthz/limited", "deny 204"),
+        ("/healthz/tarpit", "tarpit 429 1s"),
+        ("/healthz/redirect", "redirect 302 https://b.example/"),
+        ("/healthz/handler", "handler echo"),
+        ("/healthz/respond", "respond 204"),
+        // Refused in the site's rules for a path that reads differently in its two views.
+        ("/healthz;x/deny", "deny 400"),
+    ] {
+        let r = req("a.example", path);
+        let d = p.evaluate("l", &r.facts(&Method::GET), &Nine);
+        assert_eq!(d.outcome.to_string(), outcome, "{path}");
+        assert_eq!(d.site.as_deref(), Some("s"), "{path}");
+    }
+    // A site with neither a rule that answers nor an upstream: its 404 is still its own.
+    let src = "[sites.bare]\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:8080\"]\n\
+               default_site = \"bare\"\n";
+    let d = req("a.example", "/").eval(&policy(src, &[]), "l");
+    assert_eq!(d.outcome.to_string(), "respond 404");
+    assert_eq!(d.site.as_deref(), Some("bare"));
+}
+
+/// Regression caught: a request the listener's own rules answered, or one no site took, is
+/// given a site, and its line would land in a site's file.
+#[test]
+fn site_is_none_when_the_listener_decides() {
+    let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
+    for (host, outcome) in [
+        ("denied.example", "deny 403"),
+        ("other.example", "respond 200"),
+    ] {
+        let d = req(host, "/healthz/x").eval(&p, "l");
+        assert_eq!(d.outcome.to_string(), outcome, "{host}");
+        assert_eq!(d.site, None, "{host}");
+        assert!(!d.skip_log, "{host}");
+    }
+    // An unknown listener, and a listener with no rule and no default site.
+    let d = req("a.example", "/healthz/x").eval(&p, "nope");
+    assert_eq!((d.site, d.skip_log), (None, false));
+    let src = "[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:8080\"]\n";
+    let d = req("a.example", "/").eval(&policy(src, &[]), "l");
+    assert_eq!(d.outcome.to_string(), "respond 404");
+    assert_eq!((d.site, d.skip_log), (None, false));
+}
+
+/// [security] Regression caught: `skip` is decided on one view of the path, so a request
+/// whose `;` parameters make it read as a health check in one view and as something else
+/// in the other (the view a Java backend routes) leaves no line in the log.
+#[test]
+fn skip_matches_prefix_on_every_view() {
+    let p = logged_policy(HEALTH_LOG, "");
+    let skip = |p: &Policy, path: &str| req("a.example", path).eval(p, "l").skip_log;
+    assert!(skip(&p, "/healthz/x"));
+    assert!(skip(&p, "/healthz/"));
+    // Both views are under the prefix.
+    assert!(skip(&p, "/healthz/x;a=1"));
+    // Without parameters this is `/healthz/x`; as received it is not under `/healthz/`.
+    assert!(!skip(&p, "/healthz;a/x"));
+    // Not a segment match and not a match anywhere but the start, as a rule's prefix.
+    assert!(!skip(&p, "/healthz"));
+    assert!(!skip(&p, "/x/healthz/"));
+    assert!(!skip(&p, "/"));
+
+    // Several prefixes: each view may be under any one of them.
+    let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/ready" }, { path_prefix = "/healthz/" }] }"#;
+    let p = logged_policy(log, "");
+    assert!(skip(&p, "/ready"));
+    assert!(skip(&p, "/readyz"));
+    assert!(skip(&p, "/healthz/x"));
+    assert!(!skip(&p, "/live"));
+    // The prefix is compared decoded, as a request is.
+    let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/he%61lthz/" }] }"#;
+    assert!(skip(&logged_policy(log, ""), "/h%65althz/x"));
+}
+
+/// A site without `skip`, a site without `access_log` and a request under another site's
+/// prefix never set `skip_log`.
+#[test]
+fn skip_false_without_prefixes() {
+    for log in ["", r#"access_log = { file = "/var/log/anvil/s.log" }"#] {
+        let p = logged_policy(log, "");
+        let d = req("a.example", "/healthz/x").eval(&p, "l");
+        assert_eq!(d.site.as_deref(), Some("s"), "{log}");
+        assert!(!d.skip_log, "{log}");
+    }
+    // Site `s` has the prefix; site `plain` does not.
+    let p = logged_policy(HEALTH_LOG, "");
+    let d = req("plain.example", "/healthz/x").eval(&p, "l");
+    assert_eq!(d.site.as_deref(), Some("plain"));
+    assert!(!d.skip_log);
+}
+
+/// Regression caught (N4): `deny` takes any status from 200, so a `deny 204` under a skip
+/// prefix would pass the status test and the refused request would leave no line. A deny
+/// or tarpit is never skipped, rate-limited or not.
+#[test]
+fn skip_is_false_for_a_denied_request() {
+    let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
+    for (path, outcome, limited) in [
+        ("/healthz/deny", "deny 204", false),
+        ("/healthz/limited", "deny 204", true),
+        ("/healthz/tarpit", "tarpit 429 1s", false),
+        ("/healthz;x/deny", "deny 400", false),
+    ] {
+        let r = req("a.example", path);
+        let d = p.evaluate("l", &r.facts(&Method::GET), &Nine);
+        assert_eq!(d.outcome.to_string(), outcome, "{path}");
+        assert_eq!(d.limited.is_some(), limited, "{path}");
+        assert_eq!(d.site.as_deref(), Some("s"), "{path}");
+        assert!(!d.skip_log, "{path}");
+    }
+    for (path, outcome) in [
+        ("/healthz/respond", "respond 204"),
+        ("/healthz/redirect", "redirect 302 https://b.example/"),
+        ("/healthz/handler", "handler echo"),
+        ("/healthz/x", "proxy site=s upstream=up"),
+    ] {
+        let r = req("a.example", path);
+        let d = p.evaluate("l", &r.facts(&Method::GET), &Nine);
+        assert_eq!(d.outcome.to_string(), outcome, "{path}");
+        assert!(d.skip_log, "{path}");
+    }
+}
+
+/// Regression: a limit the operator wrote that answers with a redirect or a response
+/// below 400 (or does anything but deny) leaving its throttled requests without a line.
+#[test]
+fn skip_is_false_for_a_request_that_matched_a_rate_condition() {
+    const RULES: &str = r#"
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/redirect" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ redirect = { location = "https://b.example/", status = 302 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/respond" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/mark" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }] }
+then = [{ set_header = { name = "x-slow", value = "1" } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/quiet" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } }] }
+then = [{ respond = { status = 204 } }]
+"#;
+    let p = logged_policy(HEALTH_LOG, RULES);
+    let skipped = |path: &str| {
+        let r = req("a.example", path);
+        p.evaluate("l", &r.facts(&Method::GET), &Nine).skip_log
+    };
+    for path in ["/healthz/redirect", "/healthz/respond", "/healthz/mark"] {
+        assert!(!skipped(path), "{path}");
+    }
+    // A rate condition that does not match changes nothing.
+    assert!(skipped("/healthz/quiet"));
+}
+
+/// Regression: a throttle written as "under the limit" (`not` over a rate), or a rate
+/// condition inside a branch that then fails, leaving the requests over the rate without a
+/// line, because the rate hit is dropped with the branch.
+#[test]
+fn skip_is_false_when_any_rate_condition_was_true() {
+    const RULES: &str = r#"
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/under" } }, { not = { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/failed-all" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }, { path = { prefix = "/never" } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { any = [{ all = [{ path = { prefix = "/healthz/failed-any" } }, { rate = { table = "per_ip", counter = "http_req_rate", above = 0 } }, { path = { prefix = "/never" } }] }, { path = { prefix = "/never" } }] }
+then = [{ respond = { status = 204 } }]
+[[sites.s.rules]]
+match = { all = [{ path = { prefix = "/healthz/not-true" } }, { not = { rate = { table = "per_ip", counter = "http_req_rate", above = 100 } } }] }
+then = [{ set_header = { name = "x-under", value = "1" } }]
+"#;
+    let p = logged_policy(HEALTH_LOG, RULES);
+    let decided = |path: &str| {
+        let r = req("a.example", path);
+        p.evaluate("l", &r.facts(&Method::GET), &Nine)
+    };
+    for path in [
+        "/healthz/under",
+        "/healthz/failed-all",
+        "/healthz/failed-any",
+    ] {
+        let d = decided(path);
+        assert!(!d.skip_log, "{path}");
+        // Only the log line changes: no rule applied, and no limit is reported.
+        assert_eq!(d.outcome.to_string(), "proxy site=s upstream=up", "{path}");
+        assert!(d.limited.is_none(), "{path}");
+    }
+    // A rate condition that is not true, under `not` or not, changes nothing.
+    assert!(decided("/healthz/not-true").skip_log);
+}
+
+/// An `[x402]` section and a site rule that gates `/healthz/paid`; the request then goes on
+/// to the upstream. `/healthz/paid-deny` is gated and then denied.
+const PAID_RULES: &str = r#"
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/paid-deny" } }
+then = [{ x402 = {} }, { deny = 403 }]
+[[sites.s.rules]]
+match = { path = { prefix = "/healthz/paid" } }
+then = [{ x402 = {} }]
+[x402]
+pay_to = "0x0000000000000000000000000000000000000001"
+facilitator = "https://facilitator.invalid"
+"#;
+
+/// Regression caught: a request the payment gate ran on is marked `skip_log` under a skip
+/// prefix, so whether a charge leaves a line rests on the server's later check alone, and
+/// `explain` says the line may be left out when it never is.
+#[test]
+fn skip_is_false_for_a_paid_request() {
+    let p = logged_policy(HEALTH_LOG, PAID_RULES);
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/paid");
+    assert_eq!(d.outcome.to_string(), "proxy site=s upstream=up");
+    assert!(d.payment.is_some());
+    assert!(!d.skip_log);
+    assert_eq!(trace.last().unwrap(), "access log: /var/log/anvil/s.log");
+    // Gated, then denied: not charged, and logged because it was denied.
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/paid-deny");
+    assert_eq!(d.outcome.to_string(), "deny 403");
+    assert!(d.payment.is_none());
+    assert!(!d.skip_log);
+    assert_eq!(trace.last().unwrap(), "access log: /var/log/anvil/s.log");
+    // Positive control: the same site, no gate on this path.
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");
+    assert!(d.payment.is_none());
+    assert!(d.skip_log);
+    assert!(
+        trace.last().unwrap().contains("not written when"),
+        "{trace:?}"
+    );
+}
+
+/// Regression caught: `explain` prints a skip prefix decoded, which is not the text the
+/// operator can find in the config.
+#[test]
+fn explain_prints_the_skip_prefix_as_written() {
+    let log = r#"access_log = { file = "/var/log/anvil/s.log", skip = [{ path_prefix = "/ready" }, { path_prefix = "/he%61lthz/" }] }"#;
+    let p = logged_policy(log, "");
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");
+    assert!(d.skip_log);
+    assert_eq!(
+        *trace.last().unwrap(),
+        format!(
+            "access log: /var/log/anvil/s.log; not written when {} (path_prefix \"/he%61lthz/\")",
+            anvil_policy::SKIP_WHEN
+        )
+    );
+}
+
+/// `skip_applies` at each edge of `SKIP_WHEN` (I9): only an `ok` line with a status from
+/// 100 to 399 that the payment gate did not touch, and that is not a tunnel's, is left out.
+#[test]
+fn skip_applies_at_each_edge() {
+    use anvil_policy::skip_applies;
+    assert!(skip_applies(true, Some(100), false, false, false));
+    assert!(skip_applies(true, Some(200), false, false, false));
+    assert!(skip_applies(true, Some(399), false, false, false));
+    assert!(!skip_applies(true, Some(400), false, false, false));
+    assert!(!skip_applies(true, Some(99), false, false, false));
+    assert!(!skip_applies(true, Some(599), false, false, false));
+    assert!(!skip_applies(true, None, false, false, false));
+    // A paid 200.
+    assert!(!skip_applies(true, Some(200), true, false, false));
+    // A response that did not end well.
+    assert!(!skip_applies(false, Some(200), false, false, false));
+    assert!(!skip_applies(false, None, true, false, false));
+    // A tunnel, however it ended: its 101 is a status a skip would otherwise cover.
+    assert!(!skip_applies(true, Some(101), false, true, false));
+    assert!(!skip_applies(false, Some(101), false, true, false));
+    // A 101 that is no tunnel's is like any other status.
+    assert!(skip_applies(true, Some(101), false, false, false));
+    // A forward_auth gate that did not let the request through: a login redirect, a 200.
+    assert!(!skip_applies(true, Some(302), false, false, true));
+    assert!(!skip_applies(true, Some(200), false, false, true));
+}
+
+/// `explain` on host `host` and `path`: the decision and the trace.
+fn explain_logged(p: &Policy, host: &str, path: &str) -> (Decision, Vec<String>) {
+    let r = req(host, path);
+    p.explain("l", &r.facts(&Method::GET), &Nine)
+}
+
+/// Regression caught: `explain` says a site logs to its file and nothing of `skip`, or
+/// states the condition in words that drift from `SKIP_WHEN`, so the operator cannot tell
+/// which health check lines are left out.
+#[test]
+fn explain_states_skip_when() {
+    use anvil_policy::SKIP_WHEN;
+    assert_eq!(
+        SKIP_WHEN,
+        "the request was not denied and matched no rate condition, it did not become a tunnel \
+         (an upgrade), term is ok, the status is from 100 to 399, the payment gate did not \
+         run and no forward_auth gate answered or refused it"
+    );
+    let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
+    let (d, trace) = explain_logged(&p, "a.example", "/healthz/x");
+    assert!(d.skip_log);
+    let [.., decision, log] = &trace[..] else {
+        panic!("{trace:?}");
+    };
+    assert_eq!(decision, "decision: proxy site=s upstream=up");
+    assert_eq!(
+        *log,
+        format!(
+            "access log: /var/log/anvil/s.log; not written when {SKIP_WHEN} (path_prefix \"/healthz/\")"
+        )
+    );
+    // Not under a prefix, under it in one view only, or denied under it: always written.
+    for path in ["/", "/healthz;a/x", "/healthz/deny", "/healthz/tarpit"] {
+        let (d, trace) = explain_logged(&p, "a.example", path);
+        assert!(!d.skip_log, "{path}");
+        let [.., decision, log] = &trace[..] else {
+            panic!("{path}: {trace:?}");
+        };
+        assert!(decision.starts_with("decision: "), "{path}: {trace:?}");
+        assert_eq!(log, "access log: /var/log/anvil/s.log", "{path}");
+    }
+}
+
+/// Regression caught (P1): `explain` gains a line for a config without log files, which
+/// changes its output for every existing config.
+#[test]
+fn explain_is_unchanged_without_a_log_file() {
+    let unchanged = |p: &Policy, host: &str, path: &str| {
+        let (_, trace) = explain_logged(p, host, path);
+        assert!(
+            trace.last().unwrap().starts_with("decision: "),
+            "{host}{path}: {trace:?}"
+        );
+        assert!(
+            trace.iter().all(|l| !l.starts_with("access log:")),
+            "{host}{path}: {trace:?}"
+        );
+    };
+    // A site without `access_log`.
+    let p = logged_policy("", HEALTH_RULES);
+    unchanged(&p, "a.example", "/healthz/x");
+    unchanged(&p, "a.example", "/healthz/deny");
+    // Another site has a file: a listener-level decision, a site without one and an
+    // unknown listener still get no line.
+    let p = logged_policy(HEALTH_LOG, HEALTH_RULES);
+    unchanged(&p, "denied.example", "/healthz/x");
+    unchanged(&p, "other.example", "/healthz/x");
+    unchanged(&p, "plain.example", "/healthz/x");
+    let r = req("a.example", "/healthz/x");
+    let (_, trace) = p.explain("nope", &r.facts(&Method::GET), &Nine);
+    assert_eq!(trace.last().unwrap(), "decision: respond 404");
+}

@@ -20,7 +20,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Cleartext or TLS HTTP/1.1 upstreams, connection pooling, round-robin balancing, [backup servers](docs/running.md#backup-servers), active health checks, and passive connect-failure handling.
 - Per-upstream TLS verification, custom CA bundles, fixed or request-derived SNI, connection caps, and timeouts.
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
-- One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
+- One JSON access-log object per handled request on stdout, or in a [file per site](docs/running.md#per-site-access-log-files) (plus one per state-changing admin command, on stdout); diagnostics on stderr.
 - [WebSocket and HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) pass-through, and optional [`dns_ttl` re-resolution](docs/running.md#hostname-servers-and-dns_ttl) of hostname upstreams.
 - Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links, with validators, 304, 412 and single-range 206 answers, precompressed copies, error pages and a deny list; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
@@ -83,7 +83,7 @@ curl -si http://127.0.0.1:18088/admin | head -1    # 403 Forbidden
 curl -si http://127.0.0.1:18088/ | head -1         # Proxied to port 9099
 ```
 
-Access logs are JSON on stdout, so they are separate from startup and error messages on stderr. To save them independently:
+Access logs are JSON on stdout (unless a site has [a file of its own](docs/running.md#per-site-access-log-files)), so they are separate from startup and error messages on stderr. To save them independently:
 
 ```sh
 ./target/release/anvil run examples/local-demo/anvil.toml \
@@ -551,7 +551,7 @@ Some malformed HTTP/2 requests are rejected by the protocol library before reach
 
 ## Access logs and diagnostics
 
-Stdout receives newline-delimited JSON, one entry per handled request and one per state-changing [admin command](docs/running.md#admin-log-lines). Startup, listener, reload, certificate, and runtime diagnostics go to stderr. Query strings, request headers, and bodies are never included in access logs.
+Stdout receives newline-delimited JSON, one entry per handled request and one per state-changing [admin command](docs/running.md#admin-log-lines). Startup, listener, reload, certificate, and runtime diagnostics go to stderr. Query strings, request headers, and bodies are never included in access logs. A site can instead write its requests to a file of its own, with `access_log = { file = ... }`; see [Per-site access log files](docs/running.md#per-site-access-log-files).
 
 Example:
 
@@ -583,7 +583,7 @@ Example:
 
 `term` can be `ok`, `bad_request`, `internal`, `timeout`, `client_abort`, `upstream_connect`, `upstream_limit`, `upstream_client_limit`, `upstream_overload`, `upstream_timeout`, `upstream_abort`, `no_server`, `auth_answer` (the auth service's answer was not one anvil accepts, 503), `handler_limit`, `handler_timeout`, or `ambiguous_path` (a 400 for a path whose `;` parameters change a rule's answer).
 
-Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain.
+Log writing uses a dedicated thread and an 8192-line bounded queue. A blocked stdout cannot stall request handling: excess lines are dropped and a count is periodically reported on stderr. Idle keep-alive connections that close without a request are not logged. Shutdown allows up to five seconds for queued log writes and warns if they cannot drain. Each site log file has its own writer and a queue of 8192 lines and 4 MiB.
 
 ## Reloads and shutdown
 

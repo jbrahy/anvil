@@ -25,7 +25,7 @@ enum Command {
     Validate {
         config: PathBuf,
         /// Also print table memory, every certificate name (and why one cannot be
-        /// issued) and what `run` would sandbox on this host.
+        /// issued), every site log file and what `run` would sandbox on this host.
         #[arg(short, long)]
         verbose: bool,
     },
@@ -44,7 +44,8 @@ enum Command {
     /// Exits 0 when the response says ok, else 1.
     Admin {
         /// show-config, show-certs, show-maps, show-stick, show-server, show-capacity,
-        /// show-upstreams, show-peers, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
+        /// show-upstreams, show-peers, reload, reload-map, renew-cert, set-server, drain or
+        /// reopen-logs. (upgrade-handoff is spoken by
         /// `anvil run --upgrade-from`, not by this command.)
         cmd: String,
         /// The command's fields, as `--field value` pairs.
@@ -253,7 +254,11 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
                 .worker_threads(workers)
                 .enable_all()
                 .build()
-                .and_then(|rt| rt.block_on(anvil::run_opened(&loaded, policy, opened)))
+                // Not `block_on` alone: dropping the runtime would wait without limit for
+                // a blocking task stuck on a hung disk or name lookup.
+                .and_then(|rt| {
+                    anvil::block_on_then_stop(rt, anvil::run_opened(&loaded, policy, opened))
+                })
         });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -745,7 +750,19 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
             if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
                 complain!("warning: {w}");
             }
+            let logs = anvil::site_log_preflight(&loaded.config);
+            for w in &logs {
+                complain!("warning: {w}");
+            }
+            if !logs.is_empty() {
+                eprintln!(
+                    "warning: anvil run checks this as the user it runs as; validate as that user"
+                );
+            }
             if verbose {
+                for line in anvil::site_log_summary(&loaded.config) {
+                    say!("{line}");
+                }
                 for line in anvil::sandbox_preview(&loaded) {
                     say!("{line}");
                 }

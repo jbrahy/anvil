@@ -564,3 +564,131 @@ fn forward_auth_takes_a_table_from_a_value_too() {
         assert!(!e.contains('\n'), "{action}: {e:?} is not one line");
     }
 }
+
+/// A config with one site `a` whose table holds `body`.
+fn site_a(body: &str) -> String {
+    format!("[sites.a]\n{body}\n[[listeners]]\nname = \"l\"\nbind = []\n")
+}
+
+#[test]
+fn access_log_parses() {
+    use anvil_config::schema::{LogSkip, SiteAccessLog};
+    let src = site_a(
+        r#"access_log = { file = "/var/log/anvil/a.log", skip = [{ path_prefix = "/healthz" }] }"#,
+    );
+    let cfg = anvil_config::parse_str(&src, Path::new("t.toml")).unwrap();
+    assert_eq!(
+        cfg.sites["a"].access_log,
+        Some(SiteAccessLog {
+            file: Some("/var/log/anvil/a.log".into()),
+            skip: vec![LogSkip {
+                path_prefix: "/healthz".into()
+            }],
+        })
+    );
+    // Each key alone: `skip` defaults to empty, `file` to none.
+    let cfg = anvil_config::parse_str(
+        &site_a(r#"access_log = { file = "/var/log/anvil/a.log" }"#),
+        Path::new("t.toml"),
+    )
+    .unwrap();
+    let log = cfg.sites["a"].access_log.clone().unwrap();
+    assert_eq!(log.file.as_deref(), Some(Path::new("/var/log/anvil/a.log")));
+    assert!(log.skip.is_empty());
+    let cfg = anvil_config::parse_str(&site_a("access_log = {}"), Path::new("t.toml")).unwrap();
+    assert_eq!(
+        cfg.sites["a"].access_log,
+        Some(SiteAccessLog {
+            file: None,
+            skip: Vec::new()
+        })
+    );
+}
+
+#[test]
+fn access_log_rejects_unknown_keys() {
+    for (value, needle) in [
+        (r#"{ file = "/x/a.log", mode = "0600" }"#, "mode"),
+        (r#"{ file = "/x/a.log", skip = [{ path = "/x" }] }"#, "path"),
+        (
+            r#"{ file = "/x/a.log", skip = [{ path_prefix = "/x", extra = 1 }] }"#,
+            "extra",
+        ),
+        // `path_prefix` is required in each entry, and strictly a string.
+        (r#"{ file = "/x/a.log", skip = [{}] }"#, "path_prefix"),
+        (
+            r#"{ file = "/x/a.log", skip = [{ path_prefix = 1 }] }"#,
+            "string",
+        ),
+        (r#"{ file = 1 }"#, "string"),
+    ] {
+        let src = site_a(&format!("access_log = {value}"));
+        let d = anvil_config::parse_str(&src, Path::new("t.toml")).expect_err(value);
+        assert!(
+            d.message.contains(needle),
+            "{value}: {d:?} lacks {needle:?}"
+        );
+    }
+}
+
+/// The values `access_log` and a `skip` entry refuse because they are not tables. A list
+/// matters most: serde's derived struct deserializer would take one by position, so
+/// `["/x/a.log", []]` would load with nothing naming which value is the file.
+const ACCESS_LOG_NOT_TABLES: [(&str, &str); 9] = [
+    (r#"["/x/a.log", []]"#, "access_log takes a table"),
+    (r#"["/x/a.log"]"#, "access_log takes a table"),
+    ("[]", "access_log takes a table"),
+    (r#""/x/a.log""#, "access_log takes a table"),
+    ("true", "access_log takes a table"),
+    ("1", "access_log takes a table"),
+    (
+        r#"{ file = "/x/a.log", skip = [["/healthz"]] }"#,
+        "skip entry takes a table",
+    ),
+    (
+        r#"{ file = "/x/a.log", skip = [[]] }"#,
+        "skip entry takes a table",
+    ),
+    (
+        r#"{ file = "/x/a.log", skip = ["/healthz"] }"#,
+        "skip entry takes a table",
+    ),
+];
+
+#[test]
+fn access_log_takes_tables_only() {
+    for (value, needle) in ACCESS_LOG_NOT_TABLES {
+        let src = site_a(&format!("access_log = {value}"));
+        let d = anvil_config::parse_str(&src, Path::new("t.toml")).expect_err(value);
+        assert!(
+            d.message.contains(needle),
+            "{value}: {d:?} lacks {needle:?}"
+        );
+    }
+}
+
+/// The merged `conf.d` config is deserialized from a `toml::Value`, not from text: the same
+/// refusals hold on that path.
+#[test]
+fn access_log_takes_tables_only_from_a_value_too() {
+    use serde::Deserialize;
+    let parse = |value: &str| {
+        let table: toml::Table = toml::from_str(&site_a(&format!("access_log = {value}"))).unwrap();
+        anvil_config::Config::deserialize(toml::Value::Table(table))
+    };
+    assert!(parse(r#"{ file = "/x/a.log", skip = [{ path_prefix = "/healthz" }] }"#).is_ok());
+    for (value, needle) in ACCESS_LOG_NOT_TABLES {
+        let e = parse(value).expect_err(value).to_string();
+        assert!(e.contains(needle), "{value}: {e:?} lacks {needle:?}");
+    }
+    let e = parse(r#"{ file = "/x/a.log", mode = "0600" }"#)
+        .expect_err("mode")
+        .to_string();
+    assert!(e.contains("mode"), "{e:?}");
+}
+
+#[test]
+fn access_log_absent_is_none() {
+    let cfg = anvil_config::parse_str(&site_a("upstream = \"up\""), Path::new("t.toml")).unwrap();
+    assert_eq!(cfg.sites["a"].access_log, None);
+}

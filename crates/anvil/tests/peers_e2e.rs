@@ -607,6 +607,10 @@ fn reload_flipping_shared_starts_the_table_empty() {
     });
     assert_eq!(a.reload()["ok"], true);
     linked(&a, &b, 2);
+    // The links feed the table published with the new policy, the one requests are judged
+    // by, and not another one of the same name.
+    b.send(30);
+    until("edge-a's new table takes edge-b's counts", || a.seen(25));
 }
 
 /// Regression caught: a node removed from `[peers]` on reload keeps its link (and keeps

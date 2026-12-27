@@ -675,6 +675,8 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            site: Some("s".into()),
+            skip_log: false,
         }
     }
 

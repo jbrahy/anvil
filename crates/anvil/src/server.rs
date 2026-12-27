@@ -4,15 +4,17 @@ use crate::access_log::AccessLog;
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{ConnGroup, Shared};
 use crate::dispatch::{Transport, handle_conn};
+use crate::drain::{OutcomeWriter, flush_aside, warn_aside};
 use crate::drain::{Stopped, note};
 use crate::runtime::{AcmeControl, DNS_STARTUP_WAIT, ReloadHandle};
 use crate::runtime::{ListenerChange, ListenerKey};
+use crate::site_log::{OpenedLogs, REOPEN_WAIT, RequestLog, SHUTDOWN_MARGIN};
 use anvil_capacity::{Capacity, Held, MemorySource, Refusal};
 use anvil_config::LoadedConfig;
 use anvil_h1::{ConnLimits, HeadLimits};
 use anvil_policy::Policy;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
@@ -23,8 +25,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Semaphore, watch};
 
-/// How long shutdown waits for the access log writer to finish.
-const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// How long shutdown waits for the access log writers to finish: stdout's and every site
+/// file's, side by side under this one limit.
+pub(crate) const LOG_DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// Pause after a failed accept (for example out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -63,6 +66,7 @@ pub(crate) struct Wiring {
 /// The config snapshot comes from `reload`, which can replace it while serving and add or
 /// remove listeners; the limits are the ones it started with, shared by every listener,
 /// those a reload adds included. Never returns on its own, even with no listener left.
+/// `log` is where lines go that no site's file takes (`ReloadHandle::site_logs`).
 pub async fn serve(
     reload: ReloadHandle,
     listeners: Vec<ListenerSpec>,
@@ -107,7 +111,10 @@ pub(crate) fn start_serving(
             limits.h2_handler_room_per_client,
         ),
         runtime: reload.runtime(),
-        log,
+        log: RequestLog {
+            stdout: log,
+            sites: reload.site_logs(),
+        },
         limits: conn_limits,
         h2_connection_window: limits.h2_connection_window,
         tarpit: reload.tarpit(),
@@ -776,6 +783,9 @@ pub struct Opened {
     /// The host's admission check: the open-file limit and memory source, read before
     /// `confine`.
     capacity: Arc<Capacity>,
+    /// The log directory and every site's log file, opened; their writer threads start
+    /// only once the process is confined.
+    site_logs: OpenedLogs,
     /// `[peers]`: its listener bound and its three files read, before `confine`.
     peers: Option<PeersOpened>,
 }
@@ -803,6 +813,13 @@ impl Opened {
             Sockets::Ready(_) => None,
         }
     }
+
+    /// The log directory `open` holds, when a site has a log file: its path, and the
+    /// device and inode of the directory the handle holds. `confine` refuses a start
+    /// whose sandbox plan found something else at that path.
+    pub(crate) fn log_dir(&self) -> Option<(&Path, (u64, u64))> {
+        self.site_logs.log_dir()
+    }
 }
 
 /// The listening sockets `open` took, or where a binary upgrade will take them from.
@@ -827,9 +844,16 @@ struct Certs {
 /// The first half of `run_with`, needing no async runtime and starting no thread: the
 /// listening sockets are bound (or taken from systemd; a binary upgrade takes them later),
 /// the certificate store is loaded, the DNS-01 credentials and the ACME trust roots are
-/// read, and the admin socket is made (not yet placed). Everything here may need a
-/// capability the process gives up afterwards.
+/// read, the admin socket is made (not yet placed), and the log directory and every site's
+/// log file are opened; a log file that cannot be opened safely stops the start, with an
+/// error that names it. Everything here may need a capability the process gives up
+/// afterwards.
 pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Result<Opened> {
+    // First: a start that fails here has bound nothing and made nothing else.
+    let site_logs = OpenedLogs::open(&loaded.config)?;
+    for warning in site_logs.warnings() {
+        tracing::warn!("access log directory: {warning}");
+    }
     let (sockets, upgrade_from) = match from {
         Listeners::Bind => (Sockets::Ready(bind_all(loaded)?), None),
         Listeners::Systemd(passed) => (Sockets::Ready(from_systemd(loaded, passed)?), None),
@@ -864,6 +888,7 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         confined: false,
         capacity,
         peers,
+        site_logs,
     })
 }
 
@@ -977,6 +1002,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         confined,
         capacity,
         peers,
+        site_logs,
     } = opened;
     let limits = &loaded.config.global.limits;
     let mut handoff = None;
@@ -1012,8 +1038,16 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         }
         None => (None, None),
     };
-    let Prepared { reload, listeners } =
-        prepare_with(loaded, policy, certs, sockets, acme_gate, peers)?;
+    // The process is confined by now: the site files' writer threads start here.
+    let Prepared { reload, listeners } = prepare_with(
+        loaded,
+        policy,
+        certs,
+        sockets,
+        acme_gate,
+        peers,
+        Some(site_logs),
+    )?;
     // The peer links run from here until this process exits: also beside the old process
     // during a binary upgrade, as an origin of their own.
     if let Some(addr) = reload.peers_addr() {
@@ -1024,6 +1058,11 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         reload.set_guard(guard);
     }
     let log = AccessLog::new(Box::new(io::stdout()));
+    // Every log the shutdown step ends: stdout and the site files.
+    let logs = RequestLog {
+        stdout: log.clone(),
+        sites: reload.site_logs(),
+    };
     let admin = match admin {
         // Without a handoff it is put in place now, before anything is accepted.
         Some((path, staged)) => match handoff {
@@ -1069,7 +1108,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
                 reload.shutdown_tarpits().await;
                 reload.shutdown_peers().await;
                 reload.shutdown_acme().await;
-                let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
+                drain_logs(logs).await;
                 return Err(io::Error::other(format!(
                     "upgrade handoff refused by the running anvil, which serves on: {why}"
                 )));
@@ -1078,7 +1117,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
                 // Announced once the old process no longer accepts (bounded: it says so
                 // within its own wait).
                 let closed = h.closed(OLD_CLOSE_WAIT).await;
-                take_over.run();
+                take_over.after_upgrade();
                 announce(bound);
                 notify_main_pid();
                 let wait = limits.upgrade_timeout.0;
@@ -1151,13 +1190,97 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
     handle.shutdown_peers().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
     handle.shutdown_acme().await;
-    // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
-    // stdout may be stuck.
-    let drained = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
-    if !matches!(drained, Ok(true)) {
-        eprintln!("anvil: access log not fully written at shutdown");
+    // Connection tasks still hold log handles, so ask the writers to drain and stop. Bounded:
+    // stdout or a log file's disk may be stuck.
+    if !drain_logs(logs).await {
+        note_and_wait("anvil: access log not fully written at shutdown".to_string());
     }
     result
+}
+
+/// Runs `future` on `runtime`, then ends the runtime, waiting at most `LOG_DRAIN_WAIT` for
+/// what is still on its blocking pool.
+///
+/// Dropping a runtime waits without limit for every blocking task that has started, so
+/// one stuck on a hung mount or an unanswered name lookup would hold the process open
+/// for ever. Here such a task gets `LOG_DRAIN_WAIT` after `future` returned and is then
+/// left behind: it ends with the process, and one line on stderr says that work was cut
+/// off. With nothing stuck this waits no longer than the drop did and prints nothing.
+/// The same holds when `future` panics: the panic unwinds through here within the limit.
+#[doc(hidden)]
+pub fn block_on_then_stop<F: Future>(runtime: tokio::runtime::Runtime, future: F) -> F::Output {
+    let ending = Ending(Some(runtime));
+    match &ending.0 {
+        Some(runtime) => runtime.block_on(future),
+        None => unreachable!("the runtime is held until `ending` is dropped"),
+    }
+}
+
+/// Holds the runtime of `block_on_then_stop` and ends it when dropped, at the normal end
+/// or while a panic unwinds, so that no way out of `block_on` drops the runtime itself.
+struct Ending(Option<tokio::runtime::Runtime>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let Some(runtime) = self.0.take() else {
+            return;
+        };
+        let cut_off = end_within(runtime, LOG_DRAIN_WAIT);
+        // What a reload last had to say, on a stderr that is read.
+        flush_aside(SHUTDOWN_MARGIN);
+        if cut_off {
+            note_and_wait(format!(
+                "anvil: work still running {} s after serving ended was cut off at exit",
+                LOG_DRAIN_WAIT.as_secs()
+            ));
+        }
+    }
+}
+
+/// Writes `text` and a newline to stderr on a thread of its own, and waits at most
+/// `SHUTDOWN_MARGIN` for it: for a diagnostic on the way out, which may neither hold the
+/// exit nor change it. A stderr that is full (or locked by a thread stuck writing to it)
+/// loses the text; one that is closed is ignored. `eprintln!` would block on the first
+/// and panic on the second.
+fn note_and_wait(text: String) {
+    let (done, wrote) = std::sync::mpsc::channel();
+    // With no thread to be had the closure is dropped, and `done` with it: no wait.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = writeln!(io::stderr(), "{text}");
+        let _ = done.send(());
+    });
+    let _ = wrote.recv_timeout(SHUTDOWN_MARGIN);
+}
+
+/// Ends `runtime`, waiting at most `limit` for its blocking pool. Whether the limit ran
+/// out, so that something still running was left behind.
+fn end_within(runtime: tokio::runtime::Runtime, limit: Duration) -> bool {
+    let start = std::time::Instant::now();
+    runtime.shutdown_timeout(limit);
+    start.elapsed() >= limit
+}
+
+/// The shutdown step for the logs, the same wherever `run_opened` ends: stdout and the
+/// site files are drained side by side, each for at most `LOG_DRAIN_WAIT`
+/// (`RequestLog::shutdown`), and the step itself ends `SHUTDOWN_MARGIN` after that at
+/// the latest, even when no thread is left to run it. Names each file not fully written
+/// on stderr, waiting at most `SHUTDOWN_MARGIN` for stderr to take the names
+/// (`note_and_wait`). Whether stdout was fully written.
+async fn drain_logs(logs: RequestLog) -> bool {
+    let (stdout_written, unwritten) = logs.shutdown(LOG_DRAIN_WAIT).await;
+    let names: Vec<String> = unwritten
+        .iter()
+        .map(|file| {
+            format!(
+                "anvil: access log {} not fully written at shutdown",
+                crate::site_log::shown(file)
+            )
+        })
+        .collect();
+    if !names.is_empty() {
+        note_and_wait(names.join("\n"));
+    }
+    stdout_written
 }
 
 /// How long a new process waits, after `committed`, for the old one to say it no longer
@@ -1197,6 +1320,17 @@ struct TakeOver {
 }
 
 impl TakeOver {
+    /// `run` at the end of a binary upgrade, and then every log file opened again: this
+    /// process opened them before it asked for the handoff, and until now a
+    /// `reopen-logs` reached the old one only, so a rotation in between would leave this
+    /// one writing into the renamed file. Asked after the admin socket is placed, so that
+    /// no later rotation is missed. Never waits.
+    fn after_upgrade(self) {
+        let reload = self.reload.clone();
+        self.run();
+        reopen_after_upgrade(&reload);
+    }
+
     /// Puts the admin socket in place and serves it.
     fn run(self) {
         let Some((path, placed)) = self.admin else {
@@ -1219,6 +1353,43 @@ impl TakeOver {
             ),
         }
     }
+}
+
+/// Asks every log writer to open its file again and returns: each does so before the next
+/// line it writes. A task then waits for the answers, at most `REOPEN_WAIT` and off the
+/// runtime's workers, and warns for each file that was not reopened. It does not take the
+/// reload lock, which would delay the ask behind a reload: a file that a reload under way
+/// is adding can then be named as pending.
+fn reopen_after_upgrade(reload: &ReloadHandle) {
+    let asked = reload.site_logs().ask_reopen();
+    if asked.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let until = std::time::Instant::now() + REOPEN_WAIT;
+        let waiting = {
+            let asked = asked.clone();
+            tokio::task::spawn_blocking(move || asked.wait(until))
+        };
+        let limit = REOPEN_WAIT + SHUTDOWN_MARGIN;
+        let files = match tokio::time::timeout(limit, waiting).await {
+            Ok(Ok(files)) => files,
+            Ok(Err(_)) | Err(_) => asked.so_far(),
+        };
+        let warnings = files
+            .into_iter()
+            .filter(|file| file.result != "reopened")
+            .map(|file| {
+                format!(
+                    "access log {} not reopened after the upgrade ({}): {}",
+                    file.file,
+                    file.result,
+                    file.error.unwrap_or_default()
+                )
+            })
+            .collect();
+        warn_aside(warnings);
+    });
 }
 
 /// After an upgrade whose outcome is unknown: watches the old process (its pid, and its
@@ -1261,7 +1432,7 @@ async fn resolve(
                          socket now, ACME once it (pid {}) has exited",
                         shown_pid(&old)
                     );
-                    t.run();
+                    t.after_upgrade();
                     notify_main_pid();
                 }
             }
@@ -1278,7 +1449,7 @@ async fn resolve(
     }
     if let Some(t) = take_over {
         eprintln!("anvil: the old anvil is gone; taking over");
-        t.run();
+        t.after_upgrade();
         notify_main_pid();
     }
     serve_alone(acme_go);
@@ -1544,7 +1715,7 @@ pub fn prepare(
     sockets: Vec<(String, TcpListener)>,
 ) -> io::Result<Prepared> {
     let certs = open_certs(loaded, &policy)?;
-    prepare_with(loaded, policy, certs, sockets, None, None)
+    prepare_with(loaded, policy, certs, sockets, None, None, None)
 }
 
 /// The part of `prepare` that needs no async runtime and starts no thread: the ACME store
@@ -1593,7 +1764,9 @@ fn open_certs(loaded: &LoadedConfig, policy: &Policy) -> io::Result<Certs> {
 }
 
 /// `prepare` with `certs` already opened; with `acme_gate`, the ACME scheduler waits for it
-/// before it loads its account, and never starts if it is dropped unsent.
+/// before it loads its account, and never starts if it is dropped unsent. With
+/// `site_logs`, the log files `open` opened are the ones written; without, they are
+/// opened here.
 fn prepare_with(
     loaded: &LoadedConfig,
     policy: Policy,
@@ -1601,6 +1774,7 @@ fn prepare_with(
     sockets: Vec<(String, TcpListener)>,
     acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     peers: Option<PeersOpened>,
+    site_logs: Option<OpenedLogs>,
 ) -> io::Result<Prepared> {
     let Certs {
         acme,
@@ -1642,8 +1816,8 @@ fn prepare_with(
         })
         .collect();
     let plan = crate::runtime::acme_plan(&policy);
-    let reload =
-        ReloadHandle::with_peers(loaded, policy, resolver, peers).map_err(io::Error::other)?;
+    let reload = ReloadHandle::with_opened(loaded, policy, resolver, peers, site_logs)
+        .map_err(io::Error::other)?;
     reload.set_wiring(wiring);
     if let (Some(settings), Some(store), Some(challenges), Some(roots)) =
         (acme, store, challenges, acme_roots)
@@ -1811,13 +1985,15 @@ fn hangup_mask(how: nix::sys::signal::SigmaskHow) -> io::Result<()> {
     nix::sys::signal::pthread_sigmask(how, Some(&set), None).map_err(io::Error::from)
 }
 
-/// Reloads on every SIGHUP, reporting to stderr. Never returns.
+/// Reloads on every SIGHUP, reporting to stderr without waiting for it: this runs on the
+/// main task, which also takes the stop signals. Never returns.
 #[cfg(unix)]
 async fn reload_signals(
     reload: ReloadHandle,
     mut hup: tokio::signal::unix::Signal,
 ) -> io::Result<()> {
-    crate::runtime::reload_on(&reload, async || hup.recv().await, &mut io::stderr()).await;
+    let mut out = OutcomeWriter::default();
+    crate::runtime::reload_on(&reload, async || hup.recv().await, &mut out).await;
     std::future::pending().await
 }
 
@@ -1890,6 +2066,308 @@ impl StopSignals {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// `block_on_then_stop` on a thread of its own, over a runtime like `anvil run`'s:
+    /// what it returned and how long it took, or None when it has not returned within
+    /// `within`. A call that never returns fails the test that asked, and hangs nothing.
+    fn stop_within<F>(within: Duration, future: F) -> Option<(F::Output, Duration)>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let out = block_on_then_stop(runtime, future);
+            let _ = done.send((out, start.elapsed()));
+        });
+        returned.recv_timeout(within).ok()
+    }
+
+    /// A blocking task that never ends (a write or a name lookup on a hung mount or
+    /// network) is waited for `LOG_DRAIN_WAIT` and then left behind: the exit is held for
+    /// that long and no longer, and the future's value comes back unchanged.
+    /// Regression: the runtime dropped (`block_on` alone), which waits for the blocking
+    /// pool without a limit, so one stuck task holds the process open for ever; or the
+    /// task given less than the whole limit.
+    #[test]
+    fn a_stuck_blocking_task_does_not_hold_exit() {
+        // Held to the end of the test: the task below never ends before that.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            // Running, not merely queued: a task that never started is not waited for.
+            running.await.unwrap();
+            7
+        });
+        let (out, took) = returned.expect("a stuck blocking task held the exit");
+        assert_eq!(out, 7);
+        assert!(
+            took >= LOG_DRAIN_WAIT,
+            "{took:?}: given less than the limit"
+        );
+        drop(hold);
+    }
+
+    /// A blocking task that ends within the limit is waited for to its end (a certificate
+    /// store write in progress is finished, not cut), and the exit takes no longer than
+    /// the task does.
+    /// Regression: the runtime ended without waiting (`shutdown_background`), or the
+    /// whole limit waited whatever is running.
+    #[test]
+    fn a_blocking_task_that_ends_is_waited_for() {
+        // What the task takes: far below the limit, and long enough that an exit that
+        // does not wait is over first.
+        const WORK: Duration = Duration::from_millis(300);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(WORK);
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            running.await.unwrap();
+        });
+        let ((), took) = returned.expect("the exit was held");
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the exit did not wait for a running blocking task"
+        );
+        assert!(took >= WORK, "{took:?}");
+        assert!(
+            took < LOG_DRAIN_WAIT,
+            "{took:?}: the whole limit was waited"
+        );
+    }
+
+    /// With nothing on the blocking pool the exit does not wait at all: an orderly exit
+    /// is as fast as it was. Also with tasks still spawned on the runtime, which end with
+    /// it as before.
+    /// Regression: the limit waited as a fixed pause at every exit.
+    #[test]
+    fn an_exit_with_nothing_stuck_does_not_wait() {
+        let returned = stop_within(LOG_DRAIN_WAIT + Duration::from_secs(2), async {
+            // A connection task that would never end by itself.
+            tokio::spawn(std::future::pending::<()>());
+            "done"
+        });
+        let (out, took) = returned.expect("the exit was held");
+        assert_eq!(out, "done");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A panic in the future does not leave the runtime to be dropped, which waits for
+    /// the blocking pool without a limit: the panic unwinds through `block_on_then_stop`
+    /// within the same limit as an orderly exit, and is still a panic to the caller.
+    /// Regression: the runtime ended only on the way out of `block_on`, so that a panic
+    /// drops it and a stuck blocking task holds the process open for ever.
+    #[test]
+    fn a_panic_beside_a_stuck_blocking_task_unwinds_within_the_limit() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Held to the end of the test: the task below never ends before that.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (done, unwound) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on_then_stop(runtime, async move {
+                    let (started, running) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        let _ = held.recv();
+                    });
+                    running.await.unwrap();
+                    panic!("the main future panics (a test of the exit limit)");
+                })
+            }));
+            let _ = done.send((ended.is_err(), start.elapsed()));
+        });
+        let (panicked, took) = unwound
+            .recv_timeout(LOG_DRAIN_WAIT + Duration::from_secs(2))
+            .expect("a panic left a stuck blocking task holding the exit");
+        assert!(panicked, "the panic was swallowed");
+        assert!(
+            took >= LOG_DRAIN_WAIT,
+            "{took:?}: given less than the limit"
+        );
+        drop(hold);
+    }
+
+    /// `end_within` at its limit: with a blocking task that never ends it waits the
+    /// limit, no longer, and says that it cut something off; with nothing running it
+    /// returns at once and says nothing was cut.
+    /// Regression: a stuck exit that looks like an orderly one, or an orderly exit that
+    /// says work was cut off.
+    #[test]
+    fn end_within_says_when_it_cut_work_off() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let build = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let runtime = build();
+        runtime.block_on(async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            running.await.unwrap();
+        });
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let _ = done.send((end_within(runtime, LIMIT), start.elapsed()));
+        });
+        let (cut, took) = ended
+            .recv_timeout(LIMIT + Duration::from_secs(2))
+            .expect("a stuck blocking task held the end of the runtime");
+        assert!(cut, "a stuck task was cut off and nothing said so");
+        assert!(took >= LIMIT, "{took:?}: given less than the limit");
+        drop(hold);
+
+        let runtime = build();
+        runtime.block_on(async {
+            // A blocking task that ran and ended, and a task that never ends by itself.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            tokio::spawn(std::future::pending::<()>());
+        });
+        let start = Instant::now();
+        assert!(
+            !end_within(runtime, LIMIT),
+            "an orderly end said it cut work"
+        );
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+    }
+
+    /// Runs the test `name` of this module again in a process of its own, with `var` set
+    /// and `--nocapture` (so that `eprintln!` takes the real stderr). With `close_stderr`
+    /// the reader of the child's stderr is gone, so every write to it answers EPIPE.
+    fn run_alone(name: &str, var: &str, close_stderr: bool) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("server::tests::{name}"), "--exact", "--nocapture"])
+            .env(var, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take();
+        let kept = (!close_stderr).then_some(stderr);
+        let out = child.wait_with_output().unwrap();
+        drop(kept);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("1 passed"),
+            "the child run failed ({:?}): {said}",
+            out.status
+        );
+    }
+
+    /// A panic in the main future, work cut off at exit and a stderr whose reader is gone:
+    /// the panic goes on unwinding.
+    /// Regression: the cut-off line written with `eprintln!` in the guard's `Drop`, which
+    /// panics on EPIPE, so that a second panic aborts the process (SIGABRT).
+    #[test]
+    fn a_closed_stderr_does_not_turn_a_cut_off_panic_into_an_abort() {
+        const CHILD: &str = "ANVIL_CLOSED_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_alone(
+                "a_closed_stderr_does_not_turn_a_cut_off_panic_into_an_abort",
+                CHILD,
+                true,
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_then_stop(runtime, async move {
+                let (started, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                });
+                running.await.unwrap();
+                panic!("the main future panics (a test of the cut-off line)");
+            })
+        }));
+        assert!(ended.is_err(), "the panic was swallowed");
+        drop(hold);
+    }
+
+    /// A file that never takes a byte.
+    struct Stalled(std::sync::mpsc::Receiver<()>);
+
+    impl io::Write for Stalled {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log drain names each file it could not write, on a stderr that may be stuck:
+    /// it waits `SHUTDOWN_MARGIN` for that line and goes on.
+    /// Regression: the line written with `eprintln!` on the main future, which then never
+    /// ends, so the process never reaches the exit limit.
+    #[test]
+    fn a_stuck_stderr_does_not_hold_the_log_drain() {
+        const CHILD: &str = "ANVIL_STUCK_STDERR_DRAIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_alone("a_stuck_stderr_does_not_hold_the_log_drain", CHILD, false);
+            return;
+        }
+        let (_release, released) = std::sync::mpsc::channel();
+        let sites = crate::site_log::SiteLogs::over("a", Box::new(Stalled(released)), 2);
+        let logs = RequestLog {
+            stdout: AccessLog::with_queue(Box::new(io::sink()), 2),
+            sites: sites.clone(),
+        };
+        logs.sites
+            .sink_for("a")
+            .unwrap()
+            .push_for_tests(b"{}".to_vec());
+        // Held by this thread; the drain runs on another, so it cannot take it.
+        let held = std::io::stderr().lock();
+        let (done, drained) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = done.send(runtime.block_on(drain_logs(logs)));
+        });
+        let returned = drained.recv_timeout(LOG_DRAIN_WAIT + Duration::from_secs(4));
+        drop(held);
+        assert!(returned.expect("the log drain blocked on stderr"));
+    }
 
     /// Loops that never end, and the senders that keep them so.
     fn stuck(n: usize) -> (Stopped, Vec<watch::Sender<()>>) {
@@ -2027,7 +2505,7 @@ mod tests {
         let datagram = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         opened.socket = std::os::fd::OwnedFd::from(datagram);
         let policy = anvil_policy::Policy::compile(&loaded).unwrap();
-        let Err(e) = ReloadHandle::with_peers(&loaded, policy, None, Some(opened)) else {
+        let Err(e) = ReloadHandle::with_opened(&loaded, policy, None, Some(opened), None) else {
             panic!("a socket that cannot listen started the mesh")
         };
         assert!(
@@ -2154,5 +2632,59 @@ mod tests {
         let returned = waited.recv_timeout(Duration::from_secs(5));
         drop(held);
         returned.expect("the wait blocked on stderr");
+    }
+
+    /// Runs `resolve` for `old` over a handle whose site log was renamed away, as a
+    /// rotation during the upgrade leaves it, and returns once a file is at the log's
+    /// name again. `resolve` is then stopped: it may still be waiting for `old`.
+    async fn resolve_opens_the_log_again(old: crate::upgrade::Old) {
+        let (_tmp, reload, file) = crate::admin::tests::logged();
+        std::fs::rename(&file, file.with_extension("log.1")).unwrap();
+        let take_over = TakeOver {
+            admin: None,
+            reload,
+            log: AccessLog::with_queue(Box::new(io::sink()), 2),
+        };
+        let (give_up, _gave_up) = tokio::sync::oneshot::channel();
+        let resolving = tokio::spawn(resolve(old, take_over, None, give_up));
+        let end = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < end, "the log file was not opened again");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        resolving.abort();
+    }
+
+    /// Regression that fails it: the takeover from an old anvil that is found gone leaves
+    /// the log files as they were opened before the handoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_takeover_from_a_gone_anvil_opens_the_logs_again() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let nowhere = PathBuf::from("/nonexistent/anvil-test.sock");
+        resolve_opens_the_log_again(crate::upgrade::Old::for_tests(child.id(), "x", nowhere)).await;
+    }
+
+    /// Regression that fails it: the takeover from an old anvil found committed (it is
+    /// still running, so the takeover once it is gone does not come) leaves the log files
+    /// as they were opened before the handoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_takeover_from_a_committed_anvil_opens_the_logs_again() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut asked = String::new();
+                let _ = stream.read_line(&mut asked).await;
+                let answer = b"{\"ok\":true,\"instance\":\"x\",\"upgrade\":\"committed\"}\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        // This process: alive for as long as the test runs.
+        let old = crate::upgrade::Old::for_tests(std::process::id(), "x", socket);
+        resolve_opens_the_log_again(old).await;
     }
 }

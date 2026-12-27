@@ -35,6 +35,11 @@ pub struct Config {
     #[serde(default)]
     pub peers: Option<Peers>,
     pub listeners: Vec<Listener>,
+    /// The directory every `access_log` file is in, resolved: the one the load judged,
+    /// set by `load`. It is not a key of the config file. Whatever opens or grants the
+    /// log directory takes it from here and does not resolve the written path again.
+    #[serde(skip)]
+    pub resolved_log_dir: Option<PathBuf>,
 }
 
 /// `[peers]`: this node's identity and the other nodes it shares stick-table counters with
@@ -1306,6 +1311,77 @@ pub struct Site {
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub response: Vec<ResponseAction>,
+    /// Where this site's access log lines go. Absent: stdout, as for every other line.
+    pub access_log: Option<SiteAccessLog>,
+}
+
+/// `[sites.<name>] access_log = { file = "/var/log/anvil/<name>.log", skip = [...] }`.
+///
+/// Only a table is taken. The derive below is `remote = "Self"`, so it gives the field
+/// rules (unknown keys, types) as an inherent function, and the `Deserialize` impl after
+/// the struct is the one way in: a derived impl alone would also take a list, where
+/// position and not a key would say which value is the file.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, remote = "Self")]
+pub struct SiteAccessLog {
+    /// The file this site's lines are appended to. Absent: stdout.
+    pub file: Option<PathBuf>,
+    /// Requests whose line is left out of the file.
+    #[serde(default)]
+    pub skip: Vec<LogSkip>,
+}
+
+impl<'de> Deserialize<'de> for SiteAccessLog {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SiteAccessLog;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a table: access_log takes a table, { file = \"/var/log/anvil/<name>.log\", \
+                     skip = [{ path_prefix = \"/healthz\" }] }",
+                )
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<SiteAccessLog, A::Error> {
+                SiteAccessLog::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        de.deserialize_map(V)
+    }
+}
+
+/// One `skip` entry: `{ path_prefix = "/healthz" }`. Only a table is taken, as for
+/// [`SiteAccessLog`]: a derived impl alone would also take `["/healthz"]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, remote = "Self")]
+pub struct LogSkip {
+    pub path_prefix: String,
+}
+
+impl<'de> Deserialize<'de> for LogSkip {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LogSkip;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a table: an access_log skip entry takes a table, \
+                     { path_prefix = \"/healthz\" }",
+                )
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<LogSkip, A::Error> {
+                LogSkip::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        de.deserialize_map(V)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -8,7 +8,7 @@ use crate::matcher::EvalState;
 use anvil_config::schema::{StickKey, StickTable, StoreItem};
 use anvil_stick::{Counter, CounterSpec, Key, TableSpec};
 use http::{HeaderMap, HeaderName};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -386,6 +386,8 @@ pub(crate) struct LiveRate<'a> {
     pub(crate) tracks: &'a [Track],
     pub(crate) tracked: &'a BTreeMap<String, Key>,
     pub(crate) hits: RefCell<Vec<(String, RateCounter)>>,
+    /// A rate condition was true. Unlike `hits` it stays whatever became of its branch.
+    pub(crate) any_true: Cell<bool>,
 }
 
 impl RateEnv for LiveRate<'_> {
@@ -414,6 +416,7 @@ impl RateEnv for LiveRate<'_> {
     }
 
     fn hit(&self, table: &str, counter: RateCounter) {
+        self.any_true.set(true);
         self.hits.borrow_mut().push((table.to_owned(), counter));
     }
 

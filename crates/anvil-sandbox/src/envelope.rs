@@ -21,6 +21,12 @@ pub struct SandboxEnvelope {
     /// `Truncate`, `Execute` or making any other kind of file: the other files there can be
     /// neither read nor changed. Never `/`.
     pub socket_dirs: Vec<PathBuf>,
+    /// Directories access log files are made and written in. Landlock: `WriteFile`,
+    /// `MakeReg`. Never `ReadFile`, `ReadDir`, `Truncate`, `RemoveFile`, `MakeDir`,
+    /// `MakeSym`, `Refer`. Landlock has no append-only right: a file here can be opened for
+    /// writing at any offset, so its contents can be overwritten in place, never read,
+    /// listed, deleted or renamed. Never `/`. Directories only.
+    pub log_dirs: Vec<PathBuf>,
     /// Pathname Unix sockets (or directories holding them) that may be connected or sent
     /// to: the old process's admin socket in an upgrade, systemd's `NOTIFY_SOCKET`, the
     /// name service sockets. Only that is allowed (Landlock `ResolveUnix`, ABI 9): nothing
@@ -49,6 +55,7 @@ impl SandboxEnvelope {
             read_only: read_only.difference(&read_write).cloned().collect(),
             read_write: read_write.into_iter().collect(),
             socket_dirs: Vec::new(),
+            log_dirs: Vec::new(),
             connect_sockets: Vec::new(),
             identities: BTreeMap::new(),
             bind_ports: BTreeSet::from_iter(bind_ports).into_iter().collect(),
@@ -60,6 +67,15 @@ impl SandboxEnvelope {
     /// there too keeps those rights as well.
     pub fn with_socket_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.socket_dirs = normalize(dirs).into_iter().collect();
+        self
+    }
+
+    /// The same envelope with `dirs` as its log directories, sorted and deduplicated. They
+    /// are kept apart from the other categories: a log directory that is also listed in
+    /// one, or lies beneath or above a path listed in one, has those rights as well, so the
+    /// caller must refuse such an overlap.
+    pub fn with_log_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.log_dirs = normalize(dirs).into_iter().collect();
         self
     }
 

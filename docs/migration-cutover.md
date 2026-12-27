@@ -159,7 +159,7 @@ All of these, before choosing a date:
   - `LogRateLimitIntervalSec=0` (systemd 240 or later) stops journald from dropping access
     log lines. Check that the journal's size limits keep at least the week you are going to
     watch.
-  - If `TimeoutStopSec` or `drain_cap` change, keep the first about 20 seconds above the
+  - If `TimeoutStopSec` or `drain_cap` change, keep the first about 30 seconds above the
     second.
 
 - [ ] Record the HAProxy error rate now, from its logs, to compare against later.

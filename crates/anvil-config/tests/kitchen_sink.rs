@@ -57,7 +57,7 @@ const EXPECTED: &str = "
     tls_up.verify=true tls_up.verify=false tls_up.sni=host tls_up.sni=name tls_up.ca_file
     health.kind=http health.kind=tcp health.path health.interval health.timeout health.method
     health.host health.headers health.expect_status health.rise health.fall
-    site.upstream site.rules site.response
+    site.upstream site.rules site.response site.access_log.file site.access_log.skip
     listener.name listener.bind listener.tls listener.cleartext listener.default_site
     listener.upgrade_idle_timeout listener.rules listener.response
     rule.match rule.then
@@ -134,6 +134,8 @@ impl Walk {
             asn,
             peers,
             listeners,
+            // Set by the load, never written in a file.
+            resolved_log_dir: _,
         } = c;
         self.global(global);
         for TrustedProxy { list, header } in trusted_proxies.values() {
@@ -187,11 +189,18 @@ impl Walk {
             upstream,
             rules,
             response,
+            access_log,
         } in sites.values()
         {
             self.see("site.upstream", upstream.is_some());
             self.see("site.rules", !rules.is_empty());
             self.see("site.response", !response.is_empty());
+            if let Some(SiteAccessLog { file, skip }) = access_log {
+                self.see("site.access_log.file", file.is_some());
+                for LogSkip { path_prefix } in skip {
+                    self.see("site.access_log.skip", !path_prefix.is_empty());
+                }
+            }
             self.rules(rules);
             self.responses(response);
         }

@@ -14,6 +14,7 @@
 use crate::access_log::{AccessLog, rfc3339_millis};
 use crate::runtime::{DataKind, MapError, ReloadHandle};
 use crate::server::spawn_conn;
+use crate::site_log::{REOPEN_WAIT, SHUTDOWN_MARGIN};
 use anvil_acme::scheduler::Activity;
 use anvil_peers::{LinkState, PeerStatus};
 use anvil_policy::DataFile;
@@ -464,6 +465,7 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "renew-cert" => renew_cert(context, request).await,
         "set-server" => set_server(context, request),
         "drain" => drain(context, request).await,
+        "reopen-logs" => reopen_logs(context, request).await,
         _ => AdminResponse::failure("unknown command"),
     }
 }
@@ -621,6 +623,64 @@ async fn drain(context: &Context, request: &AdminRequest) -> AdminResponse {
         AdminResponse::failure("drain takes no fields")
     };
     context.log.admin("drain", response.ok);
+    response
+}
+
+/// `reopen-logs`: every site log file is opened again, for after logrotate renamed it.
+/// The answer has one entry per file, in name order: `reopened`, `failed` (the file at
+/// the path was refused and the writer keeps the one it had) or `pending` (the writer is
+/// stuck in a write or an open), each with the file's two counters. Anything but all
+/// `reopened` is `ok: false`. Unlike `reload` it is not refused during a drain: a
+/// draining process still writes lines, and logrotate still rotates.
+async fn reopen_logs(context: &Context, request: &AdminRequest) -> AdminResponse {
+    let response = reopen_logs_within(&context.handle, request, REOPEN_WAIT).await;
+    context.log.admin("reopen-logs", response.ok);
+    response
+}
+
+/// `reopen_logs` with its two waits, each at most `wait`: first for a reload in progress
+/// (when it has not ended by then, nothing is reopened), then for the writers. Nothing
+/// here opens a file or touches the disk: each writer opens its own file on its own
+/// thread, so a disk that hangs can hold neither this answer nor the reload lock past
+/// `wait`. Should the blocking pool have no thread to wait on, the answer comes
+/// [`SHUTDOWN_MARGIN`] later and says what each writer has done by then.
+async fn reopen_logs_within(
+    handle: &ReloadHandle,
+    request: &AdminRequest,
+    wait: Duration,
+) -> AdminResponse {
+    if !request.fields.is_empty() {
+        return AdminResponse::failure("reopen-logs takes no fields");
+    }
+    // No reload changes which files there are while they are asked and waited for.
+    let Ok(_no_reload) = tokio::time::timeout(wait, handle.reload_lock()).await else {
+        return AdminResponse::failure("a reload is in progress; log files were not reopened");
+    };
+    // Asked here, not on the blocking pool: the request reaches every writer even when
+    // no thread is free to wait for the answers.
+    let asked = handle.site_logs().ask_reopen();
+    let files = if asked.is_empty() {
+        Vec::new()
+    } else {
+        let until = std::time::Instant::now() + wait;
+        let waiting = {
+            let asked = asked.clone();
+            tokio::task::spawn_blocking(move || asked.wait(until))
+        };
+        match tokio::time::timeout(wait.saturating_add(SHUTDOWN_MARGIN), waiting).await {
+            Ok(Ok(files)) => files,
+            Ok(Err(_)) | Err(_) => asked.so_far(),
+        }
+    };
+    let not_reopened = files.iter().filter(|f| f.result != "reopened").count();
+    let all = files.len();
+    let mut response = AdminResponse::success(&serde_json::json!({ "files": files }));
+    if response.ok && not_reopened > 0 {
+        response.ok = false;
+        response.error = Some(format!(
+            "{not_reopened} of {all} log files were not reopened"
+        ));
+    }
     response
 }
 
@@ -1167,8 +1227,145 @@ pub fn admin_send(socket: &Path, request: &AdminRequest) -> io::Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A handle over a config whose site `a` logs to `a.log` in a log directory made as
+    /// an operator makes it (dedicated, mode 0750), and that file's path. The first
+    /// value keeps the directory. Needs a tokio runtime.
+    pub(crate) fn logged() -> (tempfile::TempDir, ReloadHandle, PathBuf) {
+        let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let logs = base.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let file = logs.join("a.log");
+        // In a directory of its own: the log directory may not be inside the config's.
+        std::fs::create_dir(base.join("conf")).unwrap();
+        let path = base.join("conf/anvil.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[sites.a]\naccess_log = {{ file = {:?} }}\n\n[[sites.a.rules]]\n\
+                 then = [{{ respond = {{ status = 200, body = \"a\" }} }}]\n\n\
+                 [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n\
+                 default_site = \"a\"\n",
+                file.display().to_string()
+            ),
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap_or_else(|d| panic!("{d:?}"));
+        let policy = anvil_policy::Policy::compile(&loaded).unwrap_or_else(|d| panic!("{d:?}"));
+        let handle = ReloadHandle::new(&loaded, policy, None).unwrap();
+        (tmp, handle, file)
+    }
+
+    fn reopen_request() -> AdminRequest {
+        AdminRequest {
+            cmd: "reopen-logs".to_string(),
+            fields: Map::new(),
+        }
+    }
+
+    /// L1. While a reload holds the reload lock, `reopen-logs` waits its limit (here
+    /// 100 ms) and then answers that nothing was reopened: no `files`, and no writer was
+    /// asked, so the file that was renamed away is not made again and stays the one
+    /// written to. Once the reload is over the same command reopens.
+    /// Regression: the command waiting for the reload lock without a limit (a reload
+    /// stuck on a slow disk then holds every rotation, and this test fails at its own
+    /// second), or reopening without the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reopen_logs_does_not_wait_for_ever_behind_a_reload() {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let (_tmp, handle, file) = logged();
+        let rotated = file.with_extension("log.1");
+        std::fs::rename(&file, &rotated).unwrap();
+        let held = std::fs::metadata(&rotated).unwrap().ino();
+        let reloading = handle.reload_lock().await;
+        let start = std::time::Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            reopen_logs_within(&handle, &reopen_request(), LIMIT),
+        )
+        .await
+        .expect("reopen-logs waited for the reload");
+        assert!(start.elapsed() >= LIMIT, "{:?}", start.elapsed());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({
+                "ok": false,
+                "error": "a reload is in progress; log files were not reopened",
+            })
+        );
+        // Nothing was asked of the writer: it keeps the file it had, and made no new one.
+        let logs = handle.site_logs();
+        let sink = logs.sink_for("a").unwrap();
+        sink.push_for_tests(b"{\"n\":1}\n".to_vec());
+        let flushing = logs.clone();
+        tokio::task::spawn_blocking(move || flushing.flush_for_tests())
+            .await
+            .unwrap();
+        assert!(!file.exists(), "a file was opened without the reload lock");
+        assert_eq!(std::fs::metadata(&rotated).unwrap().ino(), held);
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "{\"n\":1}\n");
+        // The reload is over: the same command reopens.
+        drop(reloading);
+        let response = reopen_logs_within(&handle, &reopen_request(), LIMIT * 50).await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    }
+
+    /// The command has a limit of its own when no thread of the blocking pool is free to
+    /// wait for the writers: it answers `SHUTDOWN_MARGIN` after its wait, with what each
+    /// writer has done by then. The writers were asked all the same, so the file did
+    /// reopen, and the answer says so.
+    /// Regression: the wait on the blocking pool awaited without a limit (the command,
+    /// and the reload lock it holds, then hang for as long as the pool is stuck); or the
+    /// request to the writers made on the pool, where it is never made.
+    #[test]
+    fn reopen_logs_answers_when_no_pool_thread_is_free() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Held until the checks are made: the pool's one thread is taken.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (response, took, file, _tmp) = runtime.block_on(async move {
+            let (tmp, handle, file) = logged();
+            std::fs::rename(&file, file.with_extension("log.1")).unwrap();
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            });
+            running.await.unwrap();
+            let start = std::time::Instant::now();
+            let response = tokio::time::timeout(
+                LIMIT + SHUTDOWN_MARGIN + Duration::from_secs(1),
+                reopen_logs_within(&handle, &reopen_request(), LIMIT),
+            )
+            .await
+            .expect("reopen-logs waited for a pool thread");
+            // The lock is free again: the command did not leave it held.
+            let free = tokio::time::timeout(Duration::from_secs(1), handle.reload_lock()).await;
+            drop(free.expect("the reload lock was left held"));
+            (response, start.elapsed(), file, tmp)
+        });
+        drop(hold);
+        assert!(took >= LIMIT + SHUTDOWN_MARGIN, "{took:?}");
+        let response = serde_json::to_value(&response).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["files"][0]["result"], "reopened", "{response}");
+        assert_eq!(
+            response["files"][0]["file"],
+            file.display().to_string(),
+            "{response}"
+        );
+        assert!(file.exists());
+    }
 
     /// Security. Regression that fails it: a field that could hold a table key is added to
     /// the `show-stick` report or to the table statistics it is built from. Both are taken

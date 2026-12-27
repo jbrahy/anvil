@@ -15,7 +15,7 @@ to the working directory).
 
 ```bash
 mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra \
-  /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers
+  /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers /tmp/anvil-kitchen-sink/logs
 echo 'not found' > /tmp/anvil-kitchen-sink/www/404.html
 # [peers] names a certificate, key and CA; validate checks they exist. Empty placeholders do.
 touch /tmp/anvil-kitchen-sink/peers/edge-a.crt /tmp/anvil-kitchen-sink/peers/edge-a.key \
@@ -25,10 +25,13 @@ cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # table
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml
 ```
 
-`validate` needs the admin socket's parent, the `extra_read_write` path, the `static_files` root
-(`www`) and its 404 page to exist. The directories
+`validate` needs the admin socket's parent, the `extra_read_write` path, the `logs` directory, the
+`static_files` root (`www`) and its 404 page to exist. The directories
 must belong to you and not be writable by group or others. The socket has a directory of its own
 because a sandboxed `run` on Linux refuses a socket directory that holds anything else anvil uses.
+
+Site `app` writes its access log to `logs/app.log`, not to stdout (see
+[Per-site access log files](../../docs/running.md#per-site-access-log-files)).
 
 Origins are optional. Without them proxied requests answer 502 or 503 while everything anvil
 answers itself works. For the plain ones, in other terminals:

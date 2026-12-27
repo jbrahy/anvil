@@ -117,6 +117,8 @@ fn upgrade_headers_forwarded_when_flagged() {
         limited: None,
         ambiguous_path: false,
         real_ip_header: false,
+        site: None,
+        skip_log: false,
     };
     let h = upstream_request_headers(&client, &valid, &decision, "http", true).unwrap();
     assert_eq!(
