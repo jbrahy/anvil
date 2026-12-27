@@ -262,6 +262,15 @@ servers = ["[::1]:18204"]
 verify = false
 sni = "host"
 
+# The auth service the forward_auth rules below ask. Its health, timeout and connection
+# limits apply to the auth subrequests as to any upstream. It serves nothing else: a site or
+# a proxy action may not name it (the load refuses that). When one server is both the app
+# and the auth service, declare two upstreams with the same servers. Two defaults differ for
+# it: connect_timeout is 3/4 of the shortest timeout of the actions that name it (at most 3s; a
+# set value must be below that timeout), and adaptive_limit is false.
+[upstreams.auth]
+servers = ["127.0.0.1:18210"]
+
 [sites.app]
 upstream = "app"
 response = [
@@ -423,6 +432,21 @@ then = [{ respond = { status = 200, body = "free for people\n" } }]
 [[listeners.rules]]
 match = { path = "/premium" }
 then = [{ x402 = { price = "0.10" } }, { respond = { status = 200, body = "premium content\n" } }]
+
+# forward_auth asks a declared upstream whether the request may go on. Like x402 it does not
+# end the walk; a later rule or the site answers once the auth service allows the request.
+# copy_request lists the request headers the auth service is shown, copy_response the headers
+# of its answer that are set on the request, and timeout (default 2s) bounds the whole
+# subrequest. on_deny = "respond" (the default) answers a 401 or 403 with the auth service's
+# own status and body.
+[[listeners.rules]]
+match = { path = { prefix = "/account" } }
+then = [{ forward_auth = { upstream = "auth", uri = "/verify", copy_request = ["Cookie", "Authorization", "X-Forwarded-For"], copy_response = ["X-User", "X-Email"], on_deny = "respond", timeout = "1s" } }]
+
+# on_deny = { redirect = "..." } answers a 401 or 403 with a redirect to a fixed target.
+[[listeners.rules]]
+match = { path = { prefix = "/console" } }
+then = [{ forward_auth = { upstream = "auth", uri = "/verify", on_deny = { redirect = "https://login.example.test/" } } }]
 
 # 7. Routing by host (exact, list, suffix, map) and by path.
 [[listeners.rules]]

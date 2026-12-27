@@ -355,6 +355,25 @@ pub(crate) enum Term {
     HandlerTimeout,
     /// A rule gave different answers for the path with and without its `;` parameters: 400.
     AmbiguousPath,
+    /// The auth service's answer was not one anvil accepts: 503.
+    AuthAnswer,
+}
+
+/// What the `forward_auth` gate did with a request (absent from the log when it was not
+/// gated). No header name or value of the exchange is ever logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AuthLog {
+    /// The auth service answered 2xx: the request went on.
+    Allowed,
+    /// The auth service answered 401 or 403, which the client was sent.
+    Denied,
+    /// The auth service answered 401 or 403 and the client was sent the fixed redirect.
+    Redirected,
+    /// No answer anvil accepts as a verdict: 503. `term` says why.
+    Error,
+    /// Two different `forward_auth` actions marked the request: 503, no auth service asked.
+    Conflict,
 }
 
 /// What the x402 payment gate did with a request (null in the log when it was not gated).
@@ -432,6 +451,16 @@ pub(crate) struct Entry<'a> {
     pub bytes_upstream_to_client: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_ms: Option<u64>,
+    /// The three keys of a request a `forward_auth` rule gated (absent on every other):
+    /// what the gate did, the auth upstream's name (absent on a conflict, which asks
+    /// none) and how long the gate took. Names and counts only. A client that leaves
+    /// while the question is out got no verdict: its line has the name alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthLog>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_upstream: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_ms: Option<u64>,
 }
 
 impl<'a> Entry<'a> {
@@ -459,6 +488,9 @@ impl<'a> Entry<'a> {
             bytes_client_to_upstream: None,
             bytes_upstream_to_client: None,
             tunnel_ms: None,
+            auth: None,
+            auth_upstream: None,
+            auth_ms: None,
         }
     }
 }
@@ -471,5 +503,35 @@ mod tests {
     fn timestamp_has_milliseconds_and_z() {
         let t = time::OffsetDateTime::from_unix_timestamp_nanos(1_795_000_000_007_000_000).unwrap();
         assert_eq!(rfc3339_millis(t), "2026-11-18T11:06:40.007Z");
+    }
+
+    /// Regression caught: a request no `forward_auth` rule gated logs an `auth` key, so
+    /// every existing log line changes shape.
+    #[test]
+    fn auth_keys_are_absent_when_unset() {
+        let entry = Entry::new("l", "203.0.113.9".parse().unwrap());
+        let line = serde_json::to_value(&entry).unwrap();
+        let keys = line.as_object().unwrap();
+        for key in ["auth", "auth_upstream", "auth_ms"] {
+            assert!(!keys.contains_key(key), "{key} in {line}");
+        }
+    }
+
+    /// Regression caught: the `auth` values or the new term are logged in another case
+    /// than every other key's values.
+    #[test]
+    fn auth_keys_serialize_snake_case() {
+        let mut entry = Entry::new("l", "203.0.113.9".parse().unwrap());
+        entry.auth = Some(AuthLog::Redirected);
+        entry.auth_upstream = Some("auth");
+        entry.auth_ms = Some(7);
+        entry.term = Term::AuthAnswer;
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(line.contains(r#""auth":"redirected""#), "{line}");
+        assert!(line.contains(r#""term":"auth_answer""#), "{line}");
+        assert!(line.contains(r#""auth_upstream":"auth""#), "{line}");
+        assert!(line.contains(r#""auth_ms":7"#), "{line}");
+        assert_eq!(serde_json::to_value(AuthLog::Error).unwrap(), "error");
+        assert_eq!(serde_json::to_value(AuthLog::Conflict).unwrap(), "conflict");
     }
 }

@@ -83,9 +83,10 @@ fn h2c_and_other_connection_tokens_are_not_upgrades() {
 }
 
 /// Regression caught: the flag is ignored (the upgrade is stripped and can never work),
-/// or it keeps more than `Connection` and `Upgrade`.
+/// it keeps more than `Connection` and `Upgrade`, or the client's `Connection` goes
+/// upstream as sent instead of anvil's own `upgrade`.
 #[test]
-fn upgrade_headers_forwarded_unchanged_when_flagged() {
+fn upgrade_headers_forwarded_when_flagged() {
     let client = hm(&[
         ("host", "a.test"),
         ("connection", "keep-alive, Upgrade"),
@@ -108,6 +109,7 @@ fn upgrade_headers_forwarded_unchanged_when_flagged() {
             upstream: "u".into(),
         },
         payment: None,
+        auth: None,
         client_ip: "203.0.113.9".parse().unwrap(),
         request_ops: vec![],
         response_ops: vec![],
@@ -117,7 +119,10 @@ fn upgrade_headers_forwarded_unchanged_when_flagged() {
         real_ip_header: false,
     };
     let h = upstream_request_headers(&client, &valid, &decision, "http", true).unwrap();
-    assert_eq!(h["connection"], "keep-alive, Upgrade");
+    assert_eq!(
+        h.get_all("connection").iter().collect::<Vec<_>>(),
+        ["upgrade"]
+    );
     assert_eq!(h["upgrade"], "websocket");
     assert_eq!(h["sec-websocket-key"], "abc");
     for n in ["keep-alive", "te", "trailer", "proxy-connection"] {

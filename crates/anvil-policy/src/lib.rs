@@ -7,6 +7,8 @@ mod bots;
 mod certnames;
 mod compile;
 mod eval;
+mod forward_auth;
+mod forwarding;
 mod host;
 mod lint;
 mod matcher;
@@ -20,9 +22,14 @@ pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::{
     CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, X402Auth,
-    check_replace_header, compile_data, upstream_client_share,
+    check_replace_header, compile_data, duration_text, upstream_client_share,
 };
 pub use eval::{Decision, HeaderOp, Outcome, Payment, Policy, ResponseOp, Summary};
+pub use forward_auth::{
+    AuthDeny, AuthPlan, DEFAULT_FORWARD_AUTH_TIMEOUT, ForwardAuth, MAX_FORWARD_AUTH_NAME,
+    MAX_FORWARD_AUTH_NAMES, MAX_FORWARD_AUTH_REDIRECT, MAX_FORWARD_AUTH_URI,
+};
+pub use forwarding::CLIENT_FORWARDING_HEADERS;
 pub use host::{Host, HostError};
 pub use lint::{path_var_warnings, peers_warnings};
 pub use matcher::{EvalState, Matcher, RequestFacts, check_header_regex, check_path_regex};

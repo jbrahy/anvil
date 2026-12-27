@@ -1684,3 +1684,761 @@ fn validate_warns_when_max_connections_cannot_be_reached() {
              of this shell leaves room for about {room} connections\n"
         ));
 }
+
+/// Two upstreams (`app`, `auth`), site `app` as the default site of listener `web`, then
+/// `rules`: `[[listeners.rules]]` and `[[sites.app.rules]]` tables, and anything else.
+fn forward_auth_config(rules: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.app]\nservers = [\"127.0.0.1:9\"]\n[upstreams.auth]\n\
+             servers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"app\"\n[[listeners]]\n\
+             name = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n{rules}\n"
+        ),
+    )
+    .unwrap();
+    (dir, cfg)
+}
+
+/// stdout of `anvil explain <cfg> --listener web --host a.example.test --path <path>`.
+fn explain_path(cfg: &Path, path: &str) -> String {
+    let out = anvil()
+        .arg("explain")
+        .arg(cfg)
+        .args(["--listener", "web", "--host", "a.example.test"])
+        .args(["--path", path])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+/// The lines of `out` that start with `auth:`.
+fn auth_lines(out: &str) -> Vec<&str> {
+    out.lines().filter(|l| l.starts_with("auth:")).collect()
+}
+
+const FA_GATE: &str = r#"{ forward_auth = { upstream = "auth", uri = "/verify" } }"#;
+
+/// Regression caught: `explain` not saying that a request is gated, or by which auth
+/// service, so an operator cannot tell a gated path from an open one.
+#[test]
+fn explain_names_the_auth_gate() {
+    let (_dir, cfg) = forward_auth_config(&format!("[[listeners.rules]]\nthen = [{FA_GATE}]"));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: matched\n\
+         decision: proxy site=app upstream=app\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // Every key set, the redirect form: the line names no header and no target.
+    let (_dir, cfg) = forward_auth_config(
+        "[[listeners.rules]]\nthen = [{ forward_auth = { upstream = \"auth\", \
+         uri = \"/verify?realm=a\", copy_request = [\"Cookie\", \"Authorization\"], \
+         copy_response = [\"X-User\"], on_deny = { redirect = \"https://login.example.test/in\" }, \
+         timeout = \"750ms\" } }]",
+    );
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        auth_lines(&out),
+        ["auth: forward_auth upstream=auth uri=/verify?realm=a timeout=750ms on_deny=redirect"],
+        "{out}"
+    );
+    for hidden in ["cookie", "authorization", "x-user", "login.example.test"] {
+        assert!(
+            !out.to_ascii_lowercase().contains(hidden),
+            "{hidden}: {out}"
+        );
+    }
+
+    // The ends of the timeout's range are written as the config writes them.
+    for timeout in ["100ms", "30s"] {
+        let (_dir, cfg) = forward_auth_config(&format!(
+            "[[listeners.rules]]\nthen = [{{ forward_auth = {{ upstream = \"auth\", \
+             uri = \"/verify\", timeout = \"{timeout}\" }} }}]"
+        ));
+        let out = explain_path(&cfg, "/");
+        let want = format!(
+            "auth: forward_auth upstream=auth uri=/verify timeout={timeout} on_deny=respond"
+        );
+        assert_eq!(auth_lines(&out), [want.as_str()], "{out}");
+    }
+
+    // A gate in a site rule, and an answer that is not the app: a `respond` body behind
+    // the gate waits for the auth service like a proxied request.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[sites.app.rules]]\nthen = [{FA_GATE}, {{ respond = {{ status = 200, body = \"in\" }} }}]"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "site app rule 1: matched\n\
+         decision: respond 200\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // With a payment the gate is named first: it is asked first.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ x402 = {{ price = \"0.10\" }} }}, {FA_GATE}]\n[x402]\n\
+         pay_to = \"0x0000000000000000000000000000000000000001\"\n\
+         facilitator = \"https://facilitator.invalid\""
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert!(
+        out.contains(
+            "\nauth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+             payment: x402 0.10 USD\n"
+        ),
+        "{out}"
+    );
+}
+
+/// Regression caught: `explain` naming one of two different gates, when the request is
+/// refused with 503 and neither auth service is asked.
+#[test]
+fn explain_names_a_conflict() {
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{FA_GATE}]\n[[sites.app.rules]]\n\
+         then = [{{ forward_auth = {{ upstream = \"auth\", uri = \"/other\" }} }}]"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: matched\n\
+         site app rule 1: matched\n\
+         decision: proxy site=app upstream=app\n\
+         auth: conflict (two different forward_auth actions matched): refused with 503\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // The same action in the listener and the site is one gate, not a conflict.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{FA_GATE}]\n[[sites.app.rules]]\nthen = [{FA_GATE}]"
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        auth_lines(&out),
+        ["auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond"],
+        "{out}"
+    );
+}
+
+/// [S] Regression caught: `explain` printing an `auth:` line for a path a terminal rule
+/// answers before the gate rule is reached. That path is not gated; the absence of the
+/// line is how an operator sees it, so a line there hides an open path.
+#[test]
+fn a_terminal_rule_before_the_gate_is_not_gated_and_explain_shows_it() {
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/public\" }} }}\n\
+         then = [{{ respond = {{ status = 200, body = \"open\" }} }}]\n\
+         [[listeners.rules]]\nthen = [{FA_GATE}]"
+    ));
+    // The whole output: nothing in it says `auth`.
+    assert_eq!(
+        explain_path(&cfg, "/public/x"),
+        "listener web rule 1: matched\n\
+         decision: respond 200\n\
+         client_ip: 203.0.113.9\n"
+    );
+    assert_eq!(
+        explain_path(&cfg, "/private"),
+        "listener web rule 1: no match\n\
+         listener web rule 2: matched\n\
+         decision: proxy site=app upstream=app\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // A listener rule that picks the site ends the listener's rules too: a gate after it
+    // in the listener is not reached.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/public\" }} }}\n\
+         then = [{{ site = \"app\" }}]\n[[listeners.rules]]\nthen = [{FA_GATE}]"
+    ));
+    let out = explain_path(&cfg, "/public/x");
+    assert!(auth_lines(&out).is_empty(), "{out}");
+    assert!(
+        out.contains("\ndecision: proxy site=app upstream=app\n"),
+        "{out}"
+    );
+    assert_eq!(auth_lines(&explain_path(&cfg, "/private")).len(), 1);
+}
+
+/// Regression caught: `explain` naming a gate for a request that is refused. A `deny`, a
+/// `tarpit` or a refused `;` path asks no auth service.
+#[test]
+fn explain_has_no_auth_line_for_a_denied_request() {
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{FA_GATE}]\n\
+         [[listeners.rules]]\nmatch = {{ path = \"/blocked\" }}\nthen = [{{ deny = 403 }}]\n\
+         [[listeners.rules]]\nmatch = {{ path = \"/empty\" }}\nthen = [{{ deny = 204 }}]\n\
+         [[listeners.rules]]\nmatch = {{ path = \"/slow\" }}\nthen = [{{ tarpit = {{}} }}]"
+    ));
+    // The gate rule matched every one of these requests.
+    for (path, decision) in [
+        ("/blocked", "decision: deny 403"),
+        ("/empty", "decision: deny 204"),
+        ("/slow", "decision: tarpit "),
+        ("/blocked;x", "decision: deny 400"),
+    ] {
+        let out = explain_path(&cfg, path);
+        assert!(
+            out.starts_with("listener web rule 1: matched\n"),
+            "{path}: {out}"
+        );
+        assert!(out.contains(&format!("\n{decision}")), "{path}: {out}");
+        assert!(auth_lines(&out).is_empty(), "{path}: {out}");
+        assert!(!out.contains("forward_auth"), "{path}: {out}");
+    }
+    // The same config, a request no rule refuses.
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        auth_lines(&out),
+        ["auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond"],
+        "{out}"
+    );
+}
+
+/// `validate -v` has one line per `forward_auth` action, with counts and no header name.
+/// Regression caught: the line missing, a header name printed, or any change to the
+/// output of plain `validate` or of a config with no `forward_auth`.
+#[test]
+fn validate_v_lists_forward_auth() {
+    let gates = "[[listeners.rules]]\nthen = [{ forward_auth = { upstream = \"auth\", \
+         uri = \"/verify\", copy_request = [\"Cookie\", \"Authorization\", \"X-Forwarded-For\"], \
+         copy_response = [\"X-User\", \"X-Email\"], on_deny = \"respond\" } }]\n\
+         [[sites.app.rules]]\nmatch = { path = { prefix = \"/admin\" } }\n\
+         then = [{ set_header = { name = \"X-Area\", value = \"admin\" } }]\n\
+         [[sites.app.rules]]\nmatch = { path = { prefix = \"/admin\" } }\n\
+         then = [{ forward_auth = { upstream = \"auth\", uri = \"/check?area=admin\", \
+         copy_response = [\"X-User\"], on_deny = { redirect = \"https://login.example.test/in\" }, \
+         timeout = \"750ms\" } }]";
+    let (_dir, cfg) = forward_auth_config(gates);
+    let run = |cfg: &Path, flags: &[&str]| {
+        let a = anvil()
+            .arg("validate")
+            .args(flags)
+            .arg(cfg)
+            .assert()
+            .success();
+        let out = a.get_output();
+        (
+            String::from_utf8(out.stdout.clone()).unwrap(),
+            String::from_utf8(out.stderr.clone()).unwrap(),
+        )
+    };
+    let (verbose, stderr) = run(&cfg, &["-v"]);
+    let lines: Vec<&str> = verbose
+        .lines()
+        .filter(|l| l.starts_with("forward_auth "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "forward_auth listener \"web\" rule 1: GET /verify on upstream \"auth\", timeout 2s, \
+             copies 3 request and 2 response headers, on deny: respond",
+            "forward_auth site \"app\" rule 2: GET /check?area=admin on upstream \"auth\", \
+             timeout 750ms, copies 0 request and 1 response headers, on deny: redirect to \
+             https://login.example.test/in",
+            // 3/4 of the shorter gate's 750 ms.
+            "forward_auth upstream \"auth\": connect_timeout 562ms, adaptive_limit false",
+        ],
+        "{verbose}"
+    );
+    // Counts only: no header name of either list, on either stream.
+    for name in [
+        "cookie",
+        "authorization",
+        "x-forwarded-for",
+        "x-user",
+        "x-email",
+    ] {
+        assert!(
+            !verbose.to_ascii_lowercase().contains(name),
+            "{name}: {verbose}"
+        );
+        assert!(
+            !stderr.to_ascii_lowercase().contains(name),
+            "{name}: {stderr}"
+        );
+    }
+
+    // Plain `validate` keeps its one line.
+    let (plain, _) = run(&cfg, &[]);
+    assert_eq!(
+        plain,
+        "ok: 1 listeners, 1 sites, 2 upstreams, 0 maps (0 entries), 0 lists (0 entries)\n"
+    );
+
+    // The same config without the two actions: `validate -v` prints what it printed for
+    // the config with them, less their two lines, and nothing about `forward_auth`.
+    let (_dir, bare) = forward_auth_config(
+        "[[sites.app.rules]]\nmatch = { path = { prefix = \"/admin\" } }\n\
+         then = [{ set_header = { name = \"X-Area\", value = \"admin\" } }]",
+    );
+    let (without, _) = run(&bare, &["-v"]);
+    assert!(!without.contains("forward_auth"), "{without}");
+    let rest: Vec<&str> = verbose
+        .lines()
+        .filter(|l| !l.starts_with("forward_auth "))
+        .collect();
+    let dir_of = |p: &Path| p.parent().unwrap().to_str().unwrap().to_owned();
+    // On Linux the sandbox preview grants the process's own `/proc` directory, whose
+    // number differs between the two runs.
+    let without_pid = |out: String| -> Vec<String> {
+        out.lines()
+            .map(|l| match l.split_once("/proc/") {
+                Some((head, pid)) if pid.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("{head}/proc/<pid>")
+                }
+                _ => l.to_owned(),
+            })
+            .collect()
+    };
+    assert_eq!(
+        without_pid(rest.join("\n").replace(&dir_of(&cfg), "<dir>")),
+        without_pid(without.trim_end().replace(&dir_of(&bare), "<dir>")),
+    );
+}
+
+/// R20: a gate behind a rule that answers every request does not load, so the one
+/// mis-ordering that can be proven is an error, not a warning.
+#[test]
+fn validate_refuses_a_gate_behind_a_match_all_terminal_rule() {
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ respond = {{ status = 200, body = \"open\" }} }}]\n\
+         [[listeners.rules]]\nthen = [{FA_GATE}]"
+    ));
+    for cmd in [
+        &["validate"][..],
+        &[
+            "explain",
+            "--listener",
+            "web",
+            "--host",
+            "a.example.test",
+            "--path",
+            "/",
+        ][..],
+    ] {
+        let a = anvil()
+            .arg(cmd[0])
+            .arg(&cfg)
+            .args(&cmd[1..])
+            .assert()
+            .code(1);
+        let stderr = String::from_utf8(a.get_output().stderr.clone()).unwrap();
+        assert!(
+            stderr.contains(
+                "listener \"web\" rule 2: unreachable: rule 1 always handles every request \
+                 this rule matches"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            a.get_output().stdout.is_empty(),
+            "{:?}",
+            a.get_output().stdout
+        );
+    }
+}
+
+/// No control character but the line ends, and no line that reads as a gate: what stderr
+/// must look like whatever a config name, a path or a request value holds.
+#[track_caller]
+fn assert_no_forgery(text: &str) {
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.starts_with("auth:") || l.starts_with("forward_auth ")),
+        "{text}"
+    );
+}
+
+/// The text a forged gate line would be made of.
+const FORGED: &str = "auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond";
+
+/// [S] Regression caught: a config name or a request value holding a newline makes
+/// `explain` print a line of its own, so an ungated path shows an `auth:` line; one
+/// holding ESC writes to the terminal. Control characters are escaped, nothing else is.
+#[test]
+fn explain_escapes_control_characters() {
+    // No `forward_auth` anywhere. The upstream, the site and the listener each carry a
+    // newline followed by a gate line, and an ESC.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.\"up\\n{FORGED}\\u001b[31m\"]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.\"caf\\u00e9\\n{FORGED}\\u001b[31m\"]\nupstream = \"up\\n{FORGED}\\u001b[31m\"\n\
+             [[sites.\"caf\\u00e9\\n{FORGED}\\u001b[31m\".rules]]\n\
+             then = [{{ set_header = {{ name = \"X-Uri\", value = \"{{uri}}\" }} }}]\n\
+             [[listeners]]\nname = \"web\\n{FORGED}\\u001b[31m\"\nbind = [\"127.0.0.1:0\"]\n\
+             default_site = \"caf\\u00e9\\n{FORGED}\\u001b[31m\"\n\
+             [[listeners.rules]]\nmatch = {{ path = {{ prefix = \"/moved\" }} }}\n\
+             then = [{{ redirect = {{ status = 302, location = \"https://b.example.test{{uri}}\" }} }}]\n"
+        ),
+    )
+    .unwrap();
+    let listener = format!("web\n{FORGED}\u{1b}[31m");
+    let run = |path: &str| {
+        let a = anvil()
+            .arg("explain")
+            .arg(&cfg)
+            .args(["--listener", &listener, "--host", "a.example.test"])
+            .args(["--path", path])
+            .assert()
+            .success();
+        assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
+        let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+        assert_no_forgery(&out);
+        out
+    };
+    // The query is a request value from the command line, printed through `{uri}`.
+    let query = format!("q=1\n{FORGED}\u{1b}[31m");
+    let esc = format!("\\n{FORGED}\\u{{1b}}[31m");
+
+    let out = run(&format!("/account?{query}"));
+    assert!(auth_lines(&out).is_empty(), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    // Everything else, a non-ASCII letter included, is printed as it is.
+    assert_eq!(
+        out,
+        format!(
+            "listener web{esc} rule 1: no match\n\
+             site café{esc} rule 1: matched\n\
+             decision: proxy site=café{esc} upstream=up{esc}\n\
+             request: set x-uri: /account?q=1{esc}\n\
+             client_ip: 203.0.113.9\n"
+        )
+    );
+
+    let out = run(&format!("/moved?{query}"));
+    assert!(auth_lines(&out).is_empty(), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert_eq!(
+        out,
+        format!(
+            "listener web{esc} rule 1: matched\n\
+             decision: redirect 302 https://b.example.test/moved?q=1{esc}\n\
+             client_ip: 203.0.113.9\n"
+        )
+    );
+
+    // A gated config whose auth upstream has such a name: one `auth:` line, the true one.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ forward_auth = {{ upstream = \"a\\n{FORGED}\\u001b[31m\", \
+         uri = \"/check\" }} }}]\n[upstreams.\"a\\n{FORGED}\\u001b[31m\"]\nservers = [\"127.0.0.1:9\"]"
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        auth_lines(&out),
+        [
+            format!("auth: forward_auth upstream=a{esc} uri=/check timeout=2s on_deny=respond")
+                .as_str()
+        ],
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+}
+
+/// [S] The same for `validate -v`: a listener, upstream, site or table name with a newline
+/// adds no line starting `forward_auth `, and no ESC reaches the terminal.
+#[test]
+fn validate_v_escapes_control_characters_in_names() {
+    let forged = "forward_auth listener \\\"web\\\" rule 9: GET /x on upstream \\\"auth\\\", \
+                  timeout 2s, copies 0 request and 0 response headers, on deny: respond";
+    let bad = format!("n\\n{forged}\\u001b[31m");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.\"{bad}\"]\nservers = [\"127.0.0.1:9\"]\n\
+             [upstreams.app]\nservers = [\"127.0.0.1:9\"]\n\
+             [sites.\"{bad}\"]\nupstream = \"app\"\n\
+             [[sites.\"{bad}\".rules]]\nmatch = {{ path = \"/s\" }}\n\
+             then = [{{ forward_auth = {{ upstream = \"{bad}\", uri = \"/verify\" }} }}]\n\
+             [stick_tables.\"{bad}\"]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+             size = 1000\nexpire = \"2m\"\n\
+             [[listeners]]\nname = \"{bad}\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"{bad}\"\n\
+             [[listeners.rules]]\nmatch = {{ path = \"/l\" }}\n\
+             then = [{{ forward_auth = {{ upstream = \"{bad}\", uri = \"/verify\" }} }}]\n"
+        ),
+    )
+    .unwrap();
+    let a = anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success();
+    assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
+    let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("forward_auth "))
+        .collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(
+        lines[0].starts_with("forward_auth listener \"n\\n"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with("forward_auth site \"n\\n"), "{out}");
+    assert!(
+        lines[2].starts_with("forward_auth upstream \"n\\n"),
+        "{out}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains("rule 9: GET /x on upstream \"auth\"")),
+        "{out}"
+    );
+    assert!(out.contains("\ntable n\\nforward_auth listener "), "{out}");
+}
+
+/// Regression caught: `explain` runs with no traffic counted, so a `rate` matcher sees
+/// only the request itself; a rule with one that would send a busy client around the gate
+/// goes unnoticed and the path shows as gated. `explain` names the rules it judged so.
+#[test]
+fn explain_notes_a_rate_matcher_it_assumed_away() {
+    const TABLE: &str = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+                         size = 1000\nexpire = \"2m\"";
+    const RATE: &str = "rate = { table = \"per_ip\", counter = \"http_req_rate\", above = 1 }";
+    let around =
+        format!("[[listeners.rules]]\nmatch = {{ {RATE} }}\nthen = [{{ site = \"app\" }}]");
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "{around}\n[[listeners.rules]]\nthen = [{FA_GATE}]\n{TABLE}"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: no match\n\
+         listener web rule 2: matched\n\
+         decision: proxy site=app upstream=app\n\
+         note: listener web rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // The same config without the gate prints what it always printed: no note.
+    let (_dir, cfg) = forward_auth_config(&format!("{around}\n{TABLE}"));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: no match\n\
+         decision: proxy site=app upstream=app\n\
+         client_ip: 203.0.113.9\n"
+    );
+
+    // The request's own pending `track` counts, so a rate matcher can match here too:
+    // rule 2 matches, the path is not gated, and the note is still true.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nthen = [{{ track = \"per_ip\" }}]\n\
+         [[listeners.rules]]\nmatch = {{ rate = {{ table = \"per_ip\", \
+         counter = \"http_req_rate\", above = 0 }} }}\nthen = [{{ site = \"app\" }}]\n\
+         [[listeners.rules]]\nthen = [{FA_GATE}]\n{TABLE}"
+    ));
+    let out = explain_path(&cfg, "/account");
+    assert_eq!(
+        out,
+        "listener web rule 1: matched\n\
+         listener web rule 2: matched\n\
+         decision: proxy site=app upstream=app\n\
+         note: listener web rule 2 has a rate matcher; explain evaluates it with no traffic \
+         counted, so a busy client may be handled differently\n\
+         client_ip: 203.0.113.9\n"
+    );
+    assert!(auth_lines(&out).is_empty(), "{out}");
+
+    // At any depth, in listener and site rules, once per rule the walk reached, in walk
+    // order. A rule the walk never reached (site rule 3, behind a rule that answers) and a
+    // rule with no rate matcher draw no note.
+    let (_dir, cfg) = forward_auth_config(&format!(
+        "[[listeners.rules]]\nmatch = {{ not = {{ any = [{{ path = \"/x\" }}, {{ {RATE} }}] }} }}\n\
+         then = [{{ set_header = {{ name = \"X-A\", value = \"1\" }} }}]\n\
+         [[listeners.rules]]\nmatch = {{ path = \"/nope\" }}\nthen = [{{ deny = 403 }}]\n\
+         [[sites.app.rules]]\nmatch = {{ all = [{{ {RATE} }}, {{ path = \"/account\" }}] }}\n\
+         then = [{{ deny = 429 }}]\n\
+         [[sites.app.rules]]\nmatch = {{ path = \"/account\" }}\n\
+         then = [{FA_GATE}, {{ respond = {{ status = 200, body = \"in\" }} }}]\n\
+         [[sites.app.rules]]\nmatch = {{ {RATE} }}\nthen = [{{ deny = 429 }}]\n{TABLE}"
+    ));
+    assert_eq!(
+        explain_path(&cfg, "/account"),
+        "listener web rule 1: matched\n\
+         listener web rule 2: no match\n\
+         site app rule 1: no match\n\
+         site app rule 2: matched\n\
+         decision: respond 200\n\
+         note: listener web rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
+         note: site app rule 1 has a rate matcher; explain evaluates it with no traffic counted, \
+         so a busy client may be handled differently\n\
+         request: set x-a: 1\n\
+         auth: forward_auth upstream=auth uri=/verify timeout=2s on_deny=respond\n\
+         client_ip: 203.0.113.9\n"
+    );
+}
+
+/// A TOML basic string holding `s`.
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What a hostile name is made of here: a line end, a forged gate line of each kind, ESC.
+/// No `/`, so it is also a directory name.
+const HOSTILE: &str =
+    "x\nforward_auth listener \"web\" rule 9: forged\nauth: forward_auth forged\u{1b}[31m";
+
+/// [S] Regression caught: `validate -v` printing a path raw. A list file in a directory
+/// whose name holds a line end put a forged `forward_auth` line and an ESC on stdout,
+/// through the sandbox preview.
+#[test]
+fn validate_v_escapes_paths_in_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = dir.path().join(HOSTILE);
+    std::fs::create_dir(&hostile).unwrap();
+    std::fs::write(hostile.join("hosts.list"), "a.example.test\n").unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.app]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"app\"\n\
+             [lists.l]\nfile = {}\nkind = \"host\"\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n",
+            toml_string(hostile.join("hosts.list").to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let a = anvil()
+        .args(["validate", "-v"])
+        .arg(&cfg)
+        .assert()
+        .success();
+    let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    // The path is in the output, on one line.
+    assert!(out.contains("x\\nforward_auth listener "), "{out}");
+    assert_no_forgery(&out);
+    assert_no_forgery(&String::from_utf8(a.get_output().stderr.clone()).unwrap());
+}
+
+/// [S] Regression caught: a diagnostic or a warning on stderr printing config text raw, so
+/// a name or a path with a line end adds lines of its own to what `validate`, `explain`
+/// and `run` report, and an ESC reaches the terminal.
+#[test]
+fn diagnostics_and_warnings_escape_config_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("anvil.toml");
+    let hostile = toml_string(HOSTILE);
+    // Three refusals, each quoting the hostile text: an `extra_read` path, a static root
+    // under a handler of that name, and a rule's handler.
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global.sandbox]\nextra_read = [{}]\n\
+             [handlers.static_files.{hostile}]\nroot = {}\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\n\
+             [[listeners.rules]]\nthen = [{{ handler = {hostile} }}]\n",
+            toml_string(&format!("/nonexistent/{HOSTILE}")),
+            toml_string(&format!("/nonexistent/{HOSTILE}")),
+        ),
+    )
+    .unwrap();
+    let explain = ["--listener", "web", "--host", "a.test", "--path", "/"];
+    for (command, rest) in [
+        ("validate", &[][..]),
+        ("explain", &explain[..]),
+        ("run", &[][..]),
+    ] {
+        let a = anvil()
+            .arg(command)
+            .arg(&cfg)
+            .args(rest)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("");
+        let stderr = String::from_utf8(a.get_output().stderr.clone()).unwrap();
+        assert_no_forgery(&stderr);
+        // Every line is a diagnostic of its own, and the hostile text is in them.
+        assert!(stderr.lines().count() >= 2, "{command}: {stderr}");
+        assert!(
+            stderr.lines().all(|l| l.starts_with("error: ")),
+            "{command}: {stderr}"
+        );
+        assert!(
+            stderr.contains("x\\nforward_auth listener "),
+            "{command}: {stderr}"
+        );
+    }
+
+    // A warning: a very broad trusted-proxy list under a hostile name. The config loads.
+    std::fs::write(dir.path().join("proxies.txt"), "0.0.0.0/0\n").unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[upstreams.up]\nservers = [\"127.0.0.1:9\"]\n[sites.app]\nupstream = \"up\"\n\
+             [lists.{hostile}]\nfile = \"proxies.txt\"\nkind = \"cidr\"\n\
+             [trusted_proxies.edge]\nlist = {hostile}\nheader = \"X-Real\"\n\
+             [[listeners]]\nname = \"web\"\nbind = [\"127.0.0.1:0\"]\ndefault_site = \"app\"\n"
+        ),
+    )
+    .unwrap();
+    for flags in [&[][..], &["-v"][..]] {
+        let a = anvil()
+            .arg("validate")
+            .args(flags)
+            .arg(&cfg)
+            .assert()
+            .success();
+        let stderr = String::from_utf8(a.get_output().stderr.clone()).unwrap();
+        assert_no_forgery(&stderr);
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.starts_with("warning: trusted_proxies list \"x\\nforward_auth listener "),
+            "{stderr}"
+        );
+        let out = String::from_utf8(a.get_output().stdout.clone()).unwrap();
+        assert_no_forgery(&out);
+    }
+
+    // An ordinary diagnostic, non-ASCII letter included, is printed as it is.
+    std::fs::write(
+        &cfg,
+        "[[listeners]]\nname = \"café\"\nbind = [\"127.0.0.1:0\"]\n\
+         [[listeners.rules]]\nthen = [{ handler = \"echo\" }]\n",
+    )
+    .unwrap();
+    let a = anvil().arg("validate").arg(&cfg).assert().code(1);
+    assert_eq!(
+        String::from_utf8(a.get_output().stderr.clone()).unwrap(),
+        format!(
+            "error: {}: listener \"caf\u{e9}\" rule 1: unknown handler \"echo\": it is not built in or \
+             not configured\n",
+            cfg.display()
+        )
+    );
+}

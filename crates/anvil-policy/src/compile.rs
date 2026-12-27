@@ -20,6 +20,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The per-address connection cap when `max_connections_per_ip` is unset.
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 256;
@@ -477,7 +478,7 @@ pub fn compile_data(cfg: &Config, data: &DataSet) -> Result<Data, Vec<Diagnostic
 
 /// Lower-case header names that rules may not touch: they frame the message or
 /// are hop-by-hop, and hyper derives them itself.
-const PROXY_OWNED_HEADERS: [&str; 9] = [
+pub(crate) const PROXY_OWNED_HEADERS: [&str; 9] = [
     "content-length",
     "transfer-encoding",
     "connection",
@@ -502,6 +503,13 @@ struct Compiler<'a> {
     /// The handler names a `handler` action may use, and those it did.
     known_handlers: &'a BTreeSet<String>,
     used_handlers: BTreeSet<String>,
+    /// Per upstream name: the first place that sends application requests to it (a site's
+    /// `upstream`, a `proxy` action), and the first `forward_auth` action that names it.
+    app_upstreams: BTreeMap<String, String>,
+    auth_upstreams: BTreeMap<String, String>,
+    /// Per auth upstream: the shortest `timeout` of the gates that name it, and the rule
+    /// that has it.
+    auth_timeouts: BTreeMap<String, (Duration, String)>,
 }
 
 impl Compiler<'_> {
@@ -857,6 +865,88 @@ impl Compiler<'_> {
         }
     }
 
+    /// An upstream a `forward_auth` action names takes no application requests. Idle
+    /// application connections stay pooled and count under the upstream's
+    /// `max_connections`; a question is always sent on a connection opened for it, so on
+    /// a shared upstream it could find every slot held by idle connections and every
+    /// gated request would be refused. With two names the operator sets each cap
+    /// knowingly; the most connections to the servers is the sum of the two.
+    fn auth_upstreams_serve_nothing_else(&mut self) {
+        let shared: Vec<(String, String)> = self
+            .auth_upstreams
+            .iter()
+            .filter_map(|(name, gate)| {
+                let app = self.app_upstreams.get(name)?;
+                Some((
+                    format!("upstream {name:?}"),
+                    format!(
+                        "{gate} uses it for forward_auth and {app} sends application requests \
+                         to it: a forward_auth upstream serves nothing else. Declare a second \
+                         [upstreams.<name>] with the same servers and name it in one of the \
+                         two places"
+                    ),
+                ))
+            })
+            .collect();
+        for (owner, message) in shared {
+            self.err(&owner, message);
+        }
+    }
+
+    /// The upstreams as they run: as written, except that one a `forward_auth` action
+    /// names has `adaptive_limit` off unless it says otherwise, and has its `connect_timeout` below the deadline of every question to it. A dial
+    /// the deadline abandons never counts against its server, so with a longer one a server
+    /// that drops connects would never be marked down. A set value that is not below is
+    /// refused, never changed.
+    fn upstream_settings(&mut self) -> BTreeMap<String, anvil_config::schema::Upstream> {
+        let mut upstreams = self.loaded.config.upstreams.clone();
+        let mut refused = Vec::new();
+        for (name, (gate_timeout, gate)) in &self.auth_timeouts {
+            let Some(u) = upstreams.get_mut(name) else {
+                continue;
+            };
+            // Every question dials, so this upstream never gives the adaptive limit a
+            // latency sample: left on, it could only cut.
+            u.adaptive_limit.get_or_insert(false);
+            // The upstream's own `timeout` bounds the question too: the shorter wins.
+            let (deadline, what) = match u.timeout {
+                Some(t) if t.0 < *gate_timeout => {
+                    let text = duration_text(t.0);
+                    (t.0, format!("the upstream's timeout {text}"))
+                }
+                _ => {
+                    let text = duration_text(*gate_timeout);
+                    (
+                        *gate_timeout,
+                        format!("forward_auth timeout {text} ({gate})"),
+                    )
+                }
+            };
+            match u.connect_timeout {
+                None => {
+                    // Whole milliseconds, as a config writes one, and never 0.
+                    let ms = (deadline.as_millis() as u64 * 3 / 4).max(1);
+                    let derived = Duration::from_millis(ms).min(MAX_DERIVED_AUTH_CONNECT);
+                    u.connect_timeout = Some(anvil_config::Duration(derived));
+                }
+                Some(c) if c.0 < deadline => {}
+                Some(c) => refused.push((
+                    format!("upstream {name:?}"),
+                    format!(
+                        "connect_timeout {} must be below {what}: a server that does not \
+                         answer a connect would never be marked down. Lower connect_timeout, \
+                         or leave it out for 3/4 of that timeout (at most 3s)",
+                        duration_text(c.0)
+                    ),
+                )),
+            }
+        }
+        for (owner, message) in refused {
+            self.err(&owner, message);
+        }
+        upstreams
+    }
+
     fn err(&mut self, ctx: &str, message: String) {
         self.errors.push(Diagnostic {
             file: self.loaded.config_path.clone(),
@@ -1197,6 +1287,9 @@ impl Compiler<'_> {
                     self.err(ctx, format!("unknown upstream {upstream:?}"));
                     return None;
                 }
+                self.app_upstreams
+                    .entry(upstream.clone())
+                    .or_insert_with(|| ctx.to_string());
                 CompiledAction::Proxy(upstream.clone())
             }
             Action::Redirect { status, location } => {
@@ -1320,6 +1413,36 @@ impl Compiler<'_> {
                 self.used_handlers.insert(name.clone());
                 CompiledAction::Handler(name.clone())
             }
+            Action::ForwardAuth(a) => {
+                if self.loaded.config.upstreams.contains_key(&a.upstream) {
+                    self.auth_upstreams
+                        .entry(a.upstream.clone())
+                        .or_insert_with(|| ctx.to_string());
+                }
+                match crate::forward_auth::compile(a, &self.loaded.config.upstreams) {
+                    Ok(fa) => {
+                        let shortest = self
+                            .auth_timeouts
+                            .entry(fa.upstream.clone())
+                            .or_insert_with(|| (fa.timeout, ctx.to_string()));
+                        if fa.timeout < shortest.0 {
+                            *shortest = (fa.timeout, ctx.to_string());
+                        }
+                        CompiledAction::ForwardAuth(std::sync::Arc::new(fa))
+                    }
+                    Err(messages) => {
+                        // A refusal with no message would drop the rule, and its gate,
+                        // without failing the load.
+                        if messages.is_empty() {
+                            self.err(ctx, "forward_auth is not valid".to_string());
+                        }
+                        for m in messages {
+                            self.err(ctx, m);
+                        }
+                        return None;
+                    }
+                }
+            }
         })
     }
 
@@ -1355,6 +1478,25 @@ impl Compiler<'_> {
                         n + 2,
                         n + 1
                     ),
+                );
+            }
+            // A map miss skips the whole rule, so a gate in it would be skipped too and
+            // the request would go on without it.
+            if rule
+                .then
+                .iter()
+                .any(|a| matches!(a, Action::ForwardAuth(_)))
+                && rule
+                    .then
+                    .iter()
+                    .any(|a| matches!(a, Action::Site(SiteTarget::FromMap { .. })))
+            {
+                self.err(
+                    &ctx,
+                    "forward_auth and site = { from_map } cannot be in one rule: a host the \
+                     map does not list skips the whole rule, the gate included; put \
+                     forward_auth in a rule of its own, before this one"
+                        .to_string(),
                 );
             }
             if let Some(m) = &matcher
@@ -1647,6 +1789,9 @@ impl Policy {
             x402: None,
             known_handlers: handlers,
             used_handlers: BTreeSet::new(),
+            app_upstreams: BTreeMap::new(),
+            auth_upstreams: BTreeMap::new(),
+            auth_timeouts: BTreeMap::new(),
         };
         if let Some(x) = &cfg.x402 {
             c.x402 = c.x402_section(x);
@@ -1669,6 +1814,10 @@ impl Policy {
                 && !cfg.upstreams.contains_key(u)
             {
                 c.err(&owner, format!("unknown upstream {u:?}"));
+            } else if let Some(u) = &site.upstream {
+                c.app_upstreams
+                    .entry(u.clone())
+                    .or_insert_with(|| owner.clone());
             }
             sites.insert(
                 name.clone(),
@@ -1704,7 +1853,7 @@ impl Policy {
             }
             // The duration type already refuses zero and over 24h.
             let upgrade_idle = l.upgrade_idle_timeout.map_or(DEFAULT_UPGRADE_IDLE, |d| d.0);
-            if upgrade_idle < std::time::Duration::from_secs(1) {
+            if upgrade_idle < Duration::from_secs(1) {
                 c.err(
                     &owner,
                     "upgrade_idle_timeout must be from 1s to 24h".to_string(),
@@ -1727,6 +1876,8 @@ impl Policy {
                 c.err(&owner, "listener name is used more than once".to_string());
             }
         }
+        c.auth_upstreams_serve_nothing_else();
+        let upstreams = c.upstream_settings();
         if !c.errors.is_empty() {
             return Err(c.errors);
         }
@@ -1789,11 +1940,24 @@ impl Policy {
                 },
             ),
             trusted_lists,
-            upstreams: cfg.upstreams.clone(),
+            upstreams,
             x402,
             acme: cfg.acme.clone(),
             handlers: used_handlers,
         })
+    }
+}
+
+/// The longest `connect_timeout` derived for an auth upstream that sets none: the default
+/// of every other upstream.
+const MAX_DERIVED_AUTH_CONNECT: Duration = Duration::from_secs(3);
+
+/// A duration as a config writes it: whole seconds as `2s`, anything else in milliseconds.
+pub fn duration_text(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
     }
 }
 

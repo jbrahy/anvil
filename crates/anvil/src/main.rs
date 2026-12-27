@@ -1,7 +1,10 @@
 //! The `anvil` command line: validate a config, explain a routing decision, or run the server.
 
 use anvil_config::LoadedConfig;
-use anvil_policy::{HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp};
+use anvil_policy::{
+    AuthDeny, AuthPlan, HeaderOp, Host, NormalizedPath, Policy, RequestFacts, ResponseOp,
+    duration_text,
+};
 use clap::{Parser, Subcommand};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use std::io::{Read, Write};
@@ -119,6 +122,39 @@ enum ImportFrom {
     },
 }
 
+/// `s` with every control character written as an escape (`\n`, `\u{1b}`) and nothing else
+/// changed. A name in a config is a TOML key or string with no character rule, and a
+/// request value comes from the command line: printed raw, a newline in one starts a line
+/// of its own (an `auth:` line on a path nothing gates) and an ESC drives the terminal.
+/// A path, a diagnostic and a warning carry the same text.
+fn printable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `println!` of one line of `validate` or `explain` that can hold config text, a path or
+/// a request value: its control characters are escaped, so it stays one line.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        println!("{}", printable(&format!($($arg)*)))
+    };
+}
+
+/// `eprintln!` of one diagnostic, error or warning, escaped like `say!`. No diagnostic is
+/// more than one line on purpose, so a line end inside one is always config text.
+macro_rules! complain {
+    ($($arg:tt)*) => {
+        eprintln!("{}", printable(&format!($($arg)*)))
+    };
+}
+
 /// Split on the first ':' and trim the value.
 fn parse_header(s: &str) -> Result<(HeaderName, HeaderValue), String> {
     let (name, value) = s
@@ -138,7 +174,7 @@ fn load_and_compile(config: &Path) -> Result<(LoadedConfig, Policy), ExitCode> {
         .and_then(|loaded| anvil::compile_policy(&loaded).map(|policy| (loaded, policy)))
         .map_err(|diagnostics| {
             for d in diagnostics {
-                eprintln!("{d}");
+                complain!("{d}");
             }
             ExitCode::from(1)
         })
@@ -155,7 +191,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     // First, on the only thread: every thread inherits the block, and `run_opened` lifts it
     // once its handler is installed, so a SIGHUP during startup is a reload once serving.
     if let Err(e) = anvil::block_hangups() {
-        eprintln!("error: {e}");
+        complain!("error: {e}");
         return ExitCode::from(1);
     }
     // Invariant: this comes before anything that may spawn a thread (taking systemd's
@@ -163,7 +199,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     let passed = match anvil::systemd_listeners() {
         Ok(passed) => passed,
         Err(e) => {
-            eprintln!("error: {e}");
+            complain!("error: {e}");
             return ExitCode::from(1);
         }
     };
@@ -184,7 +220,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         Ok(compiled) => compiled,
         Err(code) => {
             if let Some(w) = &skipped_confd {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             return code;
         }
@@ -196,14 +232,14 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .init();
     if let Some(w) = &skipped_confd {
-        tracing::warn!("{w}");
+        tracing::warn!("{}", printable(w));
     }
     for w in policy.trusted_proxy_warnings() {
-        tracing::warn!("{w}");
+        tracing::warn!("{}", printable(&w));
     }
     // `[peers]` with nothing shared still opens its listener and dials every node.
     for w in anvil_policy::peers_warnings(&loaded.config) {
-        tracing::warn!("{w}");
+        tracing::warn!("{}", printable(&w));
     }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
     let workers = worker_threads();
@@ -222,7 +258,7 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            complain!("error: {e}");
             ExitCode::from(1)
         }
     }
@@ -513,7 +549,7 @@ fn unquoted(message: &str) -> String {
 fn print_cert_summary(policy: &Policy, verbose: bool) {
     let plan = anvil_policy::cert_names(policy);
     let names: usize = plan.certs.iter().map(|c| c.names.len()).sum();
-    println!(
+    say!(
         "certificates: {names} names in {} certificates, {} cannot be issued",
         plan.certs.len(),
         plan.unissuable.len()
@@ -524,11 +560,11 @@ fn print_cert_summary(policy: &Policy, verbose: bool) {
     for c in &plan.certs {
         let how: Vec<&str> = c.challenges.iter().map(|ch| ch.name()).collect();
         for n in &c.names {
-            println!("  {n}: {}", how.join(", "));
+            say!("  {n}: {}", how.join(", "));
         }
     }
     for (n, why) in &plan.unissuable {
-        println!("  {n}: cannot be issued: {why}");
+        say!("  {n}: cannot be issued: {why}");
     }
 }
 
@@ -540,7 +576,7 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
     if anvil_acme::is_lets_encrypt(&acme.ca) {
         for n in plan.certs.iter().flat_map(|c| &c.names) {
             if !anvil_acme::limits::public_suffix_known(n) {
-                eprintln!(
+                complain!(
                     "warning: {n}: its suffix is not in the Public Suffix List; Let's Encrypt \
                      will refuse it"
                 );
@@ -573,7 +609,7 @@ fn cert_warnings(acme: &anvil_config::schema::Acme, policy: &Policy, verbose: bo
             })
             .collect();
         if !stuck.is_empty() {
-            eprintln!(
+            complain!(
                 "warning: certificate {dir}: anvil cannot renew {}; it is served until it \
                  expires",
                 stuck.join(", ")
@@ -596,6 +632,48 @@ fn ceiling_warning(max_connections: Option<usize>) -> Option<String> {
     })
 }
 
+/// `validate -v`: one line per `forward_auth` action, then one per upstream they name with
+/// the settings it runs with. The header lists are counted, not named: the line states how
+/// much is copied, and the names are in the config.
+fn print_forward_auths(policy: &Policy) {
+    for (rule, fa) in policy.forward_auths() {
+        let on_deny = match &fa.on_deny {
+            AuthDeny::Respond => "respond".to_owned(),
+            // Fixed text from the config, visible ASCII by the load-time rules.
+            AuthDeny::Redirect(target) => {
+                format!("redirect to {}", String::from_utf8_lossy(target.as_bytes()))
+            }
+        };
+        say!(
+            "forward_auth {rule}: GET {} on upstream {:?}, timeout {}, copies {} request and {} \
+             response headers, on deny: {on_deny}",
+            fa.uri,
+            fa.upstream,
+            duration_text(fa.timeout),
+            fa.copy_request.len(),
+            fa.copy_response.len(),
+        );
+    }
+    let named: std::collections::BTreeSet<_> = policy
+        .forward_auths()
+        .into_iter()
+        .map(|(_, fa)| fa.upstream.clone())
+        .collect();
+    for name in named {
+        let Some(u) = policy.upstreams().get(&name) else {
+            continue;
+        };
+        // Both are always set on an upstream a gate names.
+        let (Some(connect), Some(adaptive)) = (u.connect_timeout, u.adaptive_limit) else {
+            continue;
+        };
+        say!(
+            "forward_auth upstream {name:?}: connect_timeout {}, adaptive_limit {adaptive}",
+            duration_text(connect.0)
+        );
+    }
+}
+
 /// `anvil validate`: the summary on stdout and warnings on stderr, exit 0; or each
 /// diagnostic on stderr, exit 1.
 fn validate(config: &Path, verbose: bool) -> ExitCode {
@@ -610,7 +688,7 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 // One node's config cannot show whether the others list it.
                 let others = p.nodes.len();
                 let s = if others == 1 { "" } else { "s" };
-                println!(
+                say!(
                     "peers: {} and {others} other node{s}; the node list must be a full mesh \
                      (every node lists every other node), which validate cannot check from \
                      one node's config",
@@ -635,15 +713,16 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                         // never holds more than `MAX_ORIGINS`.
                         let most = anvil_stick::MAX_ORIGINS;
                         let s = if nodes == 1 { "" } else { "s" };
-                        println!(
+                        say!(
                             "{about} (shared by {nodes} node{s}; at most {} bytes with {most} \
                              origins an entry)",
                             spec.estimated_bytes(most)
                         );
                     } else {
-                        println!("{about}");
+                        say!("{about}");
                     }
                 }
+                print_forward_auths(&policy);
             }
             if policy.has_acme() {
                 print_cert_summary(&policy, verbose);
@@ -652,23 +731,23 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 cert_warnings(acme, &policy, verbose);
             }
             for w in anvil_policy::path_var_warnings(&loaded.config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             for w in anvil_policy::peers_warnings(&loaded.config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             for w in policy.trusted_proxy_warnings() {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             for w in anvil_handlers::static_files::root_warnings(&loaded.config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             if let Some(w) = ceiling_warning(loaded.config.global.limits.max_connections) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             if verbose {
                 for line in anvil::sandbox_preview(&loaded) {
-                    println!("{line}");
+                    say!("{line}");
                 }
             }
             ExitCode::SUCCESS
@@ -720,7 +799,7 @@ fn main() -> ExitCode {
         Command::Validate { config, verbose } => {
             // Said whether or not the config loads: a skipped conf.d is often why it does not.
             if let Some(w) = anvil_config::confd::skipped_confd_warning(&config) {
-                eprintln!("warning: {w}");
+                complain!("warning: {w}");
             }
             validate(&config, verbose)
         }
@@ -738,7 +817,7 @@ fn main() -> ExitCode {
                 Err(code) => return code,
             };
             if !policy.has_listener(&listener) {
-                println!("error: unknown listener {listener:?}");
+                say!("error: unknown listener {listener:?}");
                 return ExitCode::from(2);
             }
             let (path, query) = match path.split_once('?') {
@@ -748,14 +827,14 @@ fn main() -> ExitCode {
             let host = match Host::parse(&host) {
                 Ok(h) => h,
                 Err(e) => {
-                    println!("error: {e:?}");
+                    say!("error: {e:?}");
                     return ExitCode::from(2);
                 }
             };
             let path = match NormalizedPath::parse(path) {
                 Ok(p) => p,
                 Err(e) => {
-                    println!("error: {e:?}");
+                    say!("error: {e:?}");
                     return ExitCode::from(2);
                 }
             };
@@ -771,16 +850,30 @@ fn main() -> ExitCode {
                 headers: &map,
                 peer_ip,
             };
-            let (decision, trace) = policy.explain(&listener, &facts, &anvil_policy::NoCounters);
+            let (decision, trace, rate_rules) =
+                policy.explain_with_rate_rules(&listener, &facts, &anvil_policy::NoCounters);
+            // Every line of the answer is one line, whatever a config name or a request
+            // value holds: `say!` escapes it.
             for line in trace {
-                println!("{line}");
+                say!("{line}");
+            }
+            // No traffic is counted here: a `rate` matcher sees only this request itself.
+            // Where a gate exists, a rule that would send a busy client around it must
+            // not pass unseen.
+            if !policy.forward_auths().is_empty() {
+                for rule in rate_rules {
+                    say!(
+                        "note: {rule} has a rate matcher; explain evaluates it with no traffic \
+                         counted, so a busy client may be handled differently"
+                    );
+                }
             }
             for op in &decision.request_ops {
                 match op {
                     HeaderOp::Set(name, value) => {
-                        println!("request: set {name}: {}", value.as_str())
+                        say!("request: set {name}: {}", value.as_str())
                     }
-                    HeaderOp::Del(name) => println!("request: del {name}"),
+                    HeaderOp::Del(name) => say!("request: del {name}"),
                 }
             }
             for op in &decision.response_ops {
@@ -791,22 +884,42 @@ fn main() -> ExitCode {
                         always,
                     } => {
                         let always = if *always { " (always)" } else { "" };
-                        println!("response: set {name}: {}{always}", value.as_str());
+                        say!("response: set {name}: {}{always}", value.as_str());
                     }
-                    ResponseOp::Del(name) => println!("response: del {name}"),
+                    ResponseOp::Del(name) => say!("response: del {name}"),
                     ResponseOp::Replace {
                         name,
                         regex,
                         replace,
-                    } => println!("response: replace {name} {regex} -> {replace}"),
+                    } => say!("response: replace {name} {regex} -> {replace}"),
                 }
             }
-            if let Some(pay) = &decision.payment {
-                println!("payment: x402 {} USD", pay.price);
+            // Printed only when the gate applies: no `auth:` line means nothing asks an auth
+            // service before this exact request is answered, with every `rate` matcher
+            // evaluated with no traffic counted (the notes above name the rules that have
+            // one; a busy client may be handled differently there).
+            match &decision.auth {
+                Some(AuthPlan::Gate(fa)) => say!(
+                    "auth: forward_auth upstream={} uri={} timeout={} on_deny={}",
+                    fa.upstream,
+                    fa.uri,
+                    duration_text(fa.timeout),
+                    match fa.on_deny {
+                        AuthDeny::Respond => "respond",
+                        AuthDeny::Redirect(_) => "redirect",
+                    }
+                ),
+                Some(AuthPlan::Conflict) => say!(
+                    "auth: conflict (two different forward_auth actions matched): refused with 503"
+                ),
+                None => {}
             }
-            println!("client_ip: {}", decision.client_ip);
+            if let Some(pay) = &decision.payment {
+                say!("payment: x402 {} USD", pay.price);
+            }
+            say!("client_ip: {}", decision.client_ip);
             if let Some(cert) = policy.certificate_for(&listener, &host) {
-                println!("certificate: {cert}");
+                say!("certificate: {cert}");
             }
             ExitCode::SUCCESS
         }

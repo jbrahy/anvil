@@ -3,13 +3,14 @@
 //! validated, checked against the certificate's names, evaluated, and answered locally or
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
-use crate::access_log::{AccessLog, Entry, OutcomeKind, Term, X402Log, millis};
+use crate::access_log::{AccessLog, AuthLog, Entry, OutcomeKind, Term, X402Log, millis};
 use crate::body_room::{ConnRoom, Held};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
     LocalParts, Shared, UpstreamReq, decide, error_parts, handler_parts, host_covered, local_parts,
     send_upstream, tarpit_delay,
 };
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -281,6 +282,11 @@ struct StreamLog {
     limited: Option<String>,
     /// The handler the stream was given to.
     handler: Option<String>,
+    /// What the `forward_auth` gate did; `None` when the stream was not gated.
+    auth: Option<AuthLog>,
+    /// The auth upstream's name.
+    auth_upstream: Option<String>,
+    auth_ms: Option<u64>,
     /// Error accounting owed once the status is known.
     applied: Applied,
     /// A response was handed to hyper.
@@ -313,6 +319,9 @@ impl StreamLog {
             payer: None,
             limited: None,
             handler: None,
+            auth: None,
+            auth_upstream: None,
+            auth_ms: None,
             applied: Applied::default(),
             responded: false,
             _open: ctx.open.enter(),
@@ -362,6 +371,9 @@ impl Drop for StreamLog {
         entry.payer = self.payer.take();
         entry.limited = self.limited.take();
         entry.handler = self.handler.as_deref();
+        entry.auth = self.auth;
+        entry.auth_upstream = self.auth_upstream.as_deref();
+        entry.auth_ms = self.auth_ms;
         self.log.record(entry, self.start);
     }
 }
@@ -430,27 +442,62 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         let parts = error_parts(StatusCode::MISDIRECTED_REQUEST, None, None);
         return Ok(local(parts, &method, log, limit));
     }
-    // After the config: a reload stores the tables first.
-    // The map is only read here; `Applied` and the guard keep the table `Arc`s they need.
-    let (decision, applied) = {
-        let tables = ctx.shared.tables.load();
-        decide(&rt, &tables, &ctx.conn_tables, &ctx.listener, &facts)
-    };
+    // The snapshot's own tables; `Applied` and the guard keep the table `Arc`s they need.
+    let (decision, applied) = decide(&rt, &ctx.conn_tables, &ctx.listener, &facts);
     log.applied = applied;
     log.limited = crate::stick::limited_label(&decision);
     log.client_ip = decision.client_ip;
     if decision.ambiguous_path {
         log.term = Term::AmbiguousPath;
     }
+    // The names of the upstream and the handler are logged only once the gate has let
+    // the stream on: until then neither was reached.
     match &decision.outcome {
-        Outcome::Proxy { upstream, .. } => {
-            log.outcome = OutcomeKind::Proxy;
-            log.upstream = Some(upstream.clone());
+        Outcome::Proxy { .. } => log.outcome = OutcomeKind::Proxy,
+        Outcome::Handler { .. } => log.outcome = OutcomeKind::Handler,
+        _ => {}
+    }
+    // Nothing below may answer a gated request before this returns: no handler, no upstream,
+    // no interim response, and (phase 5) no cache lookup.
+    // A reset stream or a closed connection makes hyper drop this future, which abandons
+    // the question and closes its connection to the auth service; its line then names
+    // whom the stream was waiting for.
+    log.auth_upstream = forward_auth::asks(&decision).map(str::to_owned);
+    let Gated { gate, note } = forward_auth::gate(&rt, &decision, &facts, &valid, "https").await;
+    if let Some(note) = note {
+        log.auth = Some(note.log);
+        log.auth_upstream = note.upstream.map(str::to_owned);
+        log.auth_ms = Some(note.ms);
+    }
+    let allowed = match gate {
+        AuthGate::Open => None,
+        AuthGate::Allowed(allowed) => Some(allowed),
+        AuthGate::Answer(answer) => {
+            let AuthAnswer { parts, term } = *answer;
+            log.term = term;
+            log.outcome = parts.outcome;
+            // A refusal page is whole in memory until the client takes it, and a client
+            // can open many streams and take nothing: its room is reserved, without
+            // waiting, since a stream that waited would hold the page uncounted. An answer
+            // that sends no body (none, or a HEAD's) holds nothing and needs no room.
+            if parts.body.is_empty() || bodyless(&method, parts.status) {
+                return Ok(local(parts, &method, log, limit));
+            }
+            let room = &ctx.shared.room;
+            let Some(held) = room.try_reserve(&ctx.room, decision.client_ip, parts.body.len())
+            else {
+                drop(parts);
+                log.fail(Term::HandlerLimit);
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                let parts = error_parts(status, Some(&decision), Some(&facts));
+                return Ok(local(parts, &method, log, limit));
+            };
+            return Ok(local_held(parts, &method, log, limit, Some(held)));
         }
-        Outcome::Handler { name } => {
-            log.outcome = OutcomeKind::Handler;
-            log.handler = Some(name.clone());
-        }
+    };
+    match &decision.outcome {
+        Outcome::Proxy { upstream, .. } => log.upstream = Some(upstream.clone()),
+        Outcome::Handler { name } => log.handler = Some(name.clone()),
         _ => {}
     }
     // Room for a handler's answer, which is whole in memory until it is taken. Before the
@@ -507,13 +554,15 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 decision: &decision,
                 upstream,
                 paid: paid.as_ref(),
+                auth: allowed.as_ref(),
             };
             proxy(&ctx.shared, &rt, req, body, log).await
         }
         // A reset stream or a closed connection makes hyper drop this future, which
         // cancels the handler.
         Outcome::Handler { name } => {
-            match handler_parts(&ctx.shared.handlers, &rt, name, &decision, &facts).await {
+            let handlers = &ctx.shared.handlers;
+            match handler_parts(handlers, &rt, name, &decision, &facts, allowed.as_ref()).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
                         let (settled, x402, payer) =
@@ -670,6 +719,8 @@ struct Proxied<'a, 'f> {
     upstream: &'a str,
     /// A verified payment, settled before the response head is handed to hyper.
     paid: Option<&'a Verified>,
+    /// What the `forward_auth` gate allowed: applied to the headers the upstream gets.
+    auth: Option<&'a Allowed>,
 }
 
 /// Sends the stream upstream as HTTP/1.1. The client body is limited by `max_body` (413,
@@ -690,6 +741,7 @@ async fn proxy(
         decision,
         upstream,
         paid,
+        auth,
     } = req;
     let method = facts.method;
     let limits = &shared.limits;
@@ -702,7 +754,7 @@ async fn proxy(
         )
     };
     // Header rewrite errors come from here; `send_upstream` itself only fails as a proxy.
-    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https", false) {
+    let upstream_req = match UpstreamReq::new(valid, facts, decision, "https", false, auth) {
         Ok(r) => r,
         Err(e) => {
             log.fail(e.term());

@@ -153,7 +153,9 @@ All of these, before choosing a date:
   - `LimitNOFILE` must be well above twice `[global.limits] max_connections` (8000 unless
     set; each proxied connection can need a second socket to an upstream) plus the
     `max_connections` of every upstream (1024 each unless set). Raise 65536 if your sum
-    comes near it.
+    comes near it. With `forward_auth`, count an upstream twice for a reload that changes its
+    role under one name: for up to 90s after it (longer while old requests run), up to twice
+    the cap can be open.
   - `LogRateLimitIntervalSec=0` (systemd 240 or later) stops journald from dropping access
     log lines. Check that the journal's size limits keep at least the week you are going to
     watch.

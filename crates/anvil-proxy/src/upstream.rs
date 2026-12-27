@@ -37,6 +37,19 @@ const DEFAULT_CONNECT: Duration = Duration::from_secs(3);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The read buffer the head of an upstream answer must fit: the HTTP client gives up on
+/// a head once this many bytes are buffered without its end (one read adds at most as many
+/// again, so no head of twice this is ever read). It is hyper's default, stated here so
+/// that it is anvil's bound and not whatever a dependency update makes it: the head of
+/// every upstream answer, and of every `forward_auth` answer, is held within it before
+/// anvil sees it. Stated at the default it costs nothing: hyper builds the same read
+/// strategy once per connection.
+///
+/// The other bound on a head, 100 header fields, is left as hyper's default on purpose:
+/// stating it makes hyper keep every response's field table on the heap instead of the
+/// stack. `upstream_answer_head_bounds` (in `anvil`'s `proxy_e2e`) fails if a hyper
+/// upgrade moves it.
+const MAX_ANSWER_HEAD_BUFFER: usize = 8192 + 4096 * 100;
 /// Pool key authority for cleartext upstreams. Never dialed, never sent.
 const CLEARTEXT_HOST: &str = "upstream.invalid";
 
@@ -101,6 +114,9 @@ struct Pool {
     all_backups: bool,
     /// Connections open to the upstream, for the connection cap (see the connector).
     live: Arc<AtomicUsize>,
+    /// Connections open for `send_once`, under the same cap, counted apart (see
+    /// `send_once`). Shared across reloads.
+    live_once: Arc<AtomicUsize>,
     /// The live limit and connection cap, shared across reloads.
     limiter: Arc<Limiter>,
     /// Requests each client holds of the upstream, shared across reloads.
@@ -115,7 +131,10 @@ struct Pool {
     /// Round-robin position, per request.
     next: AtomicUsize,
     client: PoolClient,
-    /// Per server: its own client when its address is resolved through the cache.
+    /// The client of `send_once`: it keeps no connection, so each request it sends is
+    /// alone on a connection opened for it.
+    once: PoolClient,
+    /// Per server: its own clients when its address is resolved through the cache.
     moving: Vec<Option<MovingClient>>,
 }
 
@@ -177,7 +196,31 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
         // cannot have seen it. Avoids false 502s on idle-closed
         // keep-alive connections; no other retries.
         .retry_canceled_requests(true)
+        .http1_max_buf_size(MAX_ANSWER_HEAD_BUFFER)
         .build(connector)
+}
+
+/// A client that keeps no idle connection: with no room for one, the pool is off. Every
+/// request dials, nothing it opens is ever checked out again, and the connection closes
+/// when its one response is done. There is no retry: the only request hyper-util resends
+/// is one that found its pooled connection closed, and nothing here is pooled.
+///
+/// Its connections also look for an answer that states its end with both a
+/// `Content-Length` and a `Transfer-Encoding`, and say so in the response (`AnswerEnd`).
+///
+/// Response heads must stay parsed strictly here: never turn on
+/// `http1_allow_spaces_after_header_name_in_responses`,
+/// `http1_allow_obsolete_multiline_headers_in_responses` or
+/// `http1_ignore_invalid_headers_in_responses`. The check for a length beside a coding
+/// compares exact field names; a lenient client would take `Content-Length : 0` for a
+/// length that the check does not see. `fail_closed_spaced_length_beside_a_coding`
+/// pins this end to end.
+fn once_client(connector: UpstreamConnector, live: Arc<AtomicUsize>) -> PoolClient {
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .retry_canceled_requests(false)
+        .http1_max_buf_size(MAX_ANSWER_HEAD_BUFFER)
+        .build(connector.single_use(live))
 }
 
 /// The client of one server whose address can change. Pool keys do not name the address,
@@ -186,29 +229,50 @@ fn pool_client(connector: UpstreamConnector) -> PoolClient {
 struct MovingClient {
     host: Arc<DnsHost>,
     connector: UpstreamConnector,
-    /// The address generation the client was made for.
-    current: Mutex<(u64, PoolClient)>,
+    /// The count of `send_once` connections (`Pool::live_once`).
+    live_once: Arc<AtomicUsize>,
+    /// The address generation the clients were made for, the pooled client and the
+    /// `send_once` client.
+    current: Mutex<(u64, PoolClient, PoolClient)>,
 }
 
 impl MovingClient {
-    fn new(host: Arc<DnsHost>, connector: UpstreamConnector) -> MovingClient {
-        let current = Mutex::new((host.generation(), pool_client(connector.clone())));
+    fn new(
+        host: Arc<DnsHost>,
+        connector: UpstreamConnector,
+        live_once: Arc<AtomicUsize>,
+    ) -> MovingClient {
+        let current = Mutex::new((
+            host.generation(),
+            pool_client(connector.clone()),
+            once_client(connector.clone(), live_once.clone()),
+        ));
         MovingClient {
             host,
             connector,
+            live_once,
             current,
         }
     }
 
-    /// A client holding no connection to an address the host had before now.
-    fn get(&self) -> PoolClient {
+    /// A client holding no connection to an address the host had before now: the
+    /// `send_once` client when `once`, else the pooled one.
+    fn get(&self, once: bool) -> PoolClient {
         let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
         // Read under the lock, so the generation never goes back.
         let generation = self.host.generation();
         if current.0 != generation {
-            *current = (generation, pool_client(self.connector.clone()));
+            *current = (
+                generation,
+                pool_client(self.connector.clone()),
+                once_client(self.connector.clone(), self.live_once.clone()),
+            );
         }
-        current.1.clone()
+        if once {
+            current.2.clone()
+        } else {
+            current.1.clone()
+        }
     }
 }
 
@@ -358,6 +422,7 @@ impl Upstreams {
                 }
                 let before = previous.and_then(|p| p.pools.get(name));
                 let live = before.map(|p| p.live.clone()).unwrap_or_default();
+                let live_once = before.map(|p| p.live_once.clone()).unwrap_or_default();
                 let clients = before.map(|p| p.clients.clone()).unwrap_or_default();
                 let refused = before.map(|p| p.refused.clone()).unwrap_or_default();
                 // The tier carries over: a reload that changes nothing says nothing. An
@@ -393,9 +458,14 @@ impl Upstreams {
                     .iter()
                     .map(|s| {
                         let (host, _) = s.dns.as_ref()?;
-                        Some(MovingClient::new(host.clone(), conn.clone()))
+                        Some(MovingClient::new(
+                            host.clone(),
+                            conn.clone(),
+                            live_once.clone(),
+                        ))
                     })
                     .collect();
+                let once = once_client(conn.clone(), live_once.clone());
                 let client = pool_client(conn);
                 let pool = Pool {
                     timeout: u.timeout.map_or(DEFAULT_TIMEOUT, |d| d.0),
@@ -410,6 +480,7 @@ impl Upstreams {
                     backups: backups.into(),
                     all_backups: u.all_backups(),
                     live,
+                    live_once,
                     limiter,
                     clients,
                     client_share: upstream_client_share(u),
@@ -417,6 +488,7 @@ impl Upstreams {
                     tier,
                     next: AtomicUsize::new(0),
                     client,
+                    once,
                     moving,
                 };
                 (name.clone(), pool)
@@ -478,7 +550,8 @@ impl Upstreams {
     pub fn limiter_report(&self) -> impl Iterator<Item = (&str, LimiterReport, UpstreamCounters)> {
         self.pools.iter().map(|(name, pool)| {
             let counters = UpstreamCounters {
-                connections: pool.live.load(Ordering::Relaxed),
+                connections: pool.live.load(Ordering::Relaxed)
+                    + pool.live_once.load(Ordering::Relaxed),
                 refused_client: pool.refused.client.load(Ordering::Relaxed),
                 refused_connections: pool.refused.connections.load(Ordering::Relaxed),
             };
@@ -575,7 +648,47 @@ impl Upstreams {
         &self,
         name: &str,
         host: &Host,
+        req: Request<ProxyBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        self.send_on(name, host, req, false).await
+    }
+
+    /// Like `send`, on a connection opened for this request and used for nothing else:
+    /// never one that carried a request before, and never used again after. An answer
+    /// read on it can only be the answer to `req`, whatever else the server writes, and
+    /// whenever. Everything else is `send`'s: the server choice, health, the connection
+    /// cap, the timeouts, the TLS settings and the answer head limits.
+    ///
+    /// The response carries an `AnswerEnd` in its extensions: whether its head had both a
+    /// `Content-Length` and a `Transfer-Encoding`. The HTTP client reads such an answer
+    /// by the coding and drops the length from the headers, so this is the only trace of
+    /// it; the caller decides.
+    ///
+    /// Its connections are counted under the upstream's connection cap apart from the
+    /// pooled ones: at most the cap of each. An upstream is meant to be used through
+    /// `send` or through `send_once`, never both (the load refuses a `forward_auth`
+    /// upstream that also takes application requests), so in a steady state the cap is
+    /// the cap. After a reload that changes an upstream's role under one name, the idle
+    /// pooled connections of the old role therefore hold none of the slots a question
+    /// needs; until they are closed, up to the cap of each kind can be open at once.
+    ///
+    /// For a question whose answer decides something (the `forward_auth` verdict). It
+    /// costs a connection, and for a TLS upstream a handshake, per request.
+    pub async fn send_once(
+        &self,
+        name: &str,
+        host: &Host,
+        req: Request<ProxyBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        self.send_on(name, host, req, true).await
+    }
+
+    async fn send_on(
+        &self,
+        name: &str,
+        host: &Host,
         mut req: Request<ProxyBody>,
+        once: bool,
     ) -> Result<Response<Incoming>, ProxyError> {
         let pool = self.pools.get(name).ok_or(ProxyError::Connect)?;
         let pq = req
@@ -612,8 +725,9 @@ impl Upstreams {
         .parse()
         .map_err(|_| ProxyError::Protocol)?;
         *req.uri_mut() = uri;
-        let own = pool.moving[idx].as_ref().map(MovingClient::get);
-        let client = own.as_ref().unwrap_or(&pool.client);
+        let own = pool.moving[idx].as_ref().map(|m| m.get(once));
+        let shared = if once { &pool.once } else { &pool.client };
+        let client = own.as_ref().unwrap_or(shared);
         match tokio::time::timeout(pool.timeout, client.request(req)).await {
             Err(_) => Err(ProxyError::Timeout),
             Ok(Ok(resp)) => {

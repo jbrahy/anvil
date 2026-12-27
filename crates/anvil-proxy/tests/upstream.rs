@@ -150,6 +150,7 @@ async fn client_content_length_not_forwarded() {
             upstream: "u".into(),
         },
         payment: None,
+        auth: None,
         client_ip: "127.0.0.1".parse().unwrap(),
         request_ops: vec![],
         response_ops: vec![],
@@ -462,4 +463,291 @@ async fn client_limit_and_limit_errors_count_in_the_pool_counters() {
     assert_eq!(counters.refused_client, 1);
     assert_eq!(counters.refused_connections, 1);
     assert_eq!(counters.connections, 1);
+}
+
+/// A raw server: the body of each answer is `<connection>.<requests before it on that
+/// connection>`. A request for `/q` gets its answer twice, the second one unasked. The
+/// second value is how many connections are open now.
+async fn numbered() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let open = Arc::new(AtomicUsize::new(0));
+    let all = open.clone();
+    tokio::spawn(async move {
+        let mut next = 0usize;
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let conn = next;
+            next += 1;
+            let open = all.clone();
+            open.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut nth = 0;
+                loop {
+                    // One bodyless request head.
+                    let end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(i + 4);
+                        }
+                        let mut chunk = [0u8; 1024];
+                        match s.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => break None,
+                        }
+                    };
+                    let Some(end) = end else { break };
+                    let twice = buf.starts_with(b"GET /q ");
+                    buf.drain(..end);
+                    let body = format!("{conn}.{nth}");
+                    let one = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let out = if twice { one.repeat(2) } else { one };
+                    if s.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    nth += 1;
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, open)
+}
+
+/// [S] Regression caught: `send_once` sends on a connection that carried a request
+/// before, or leaves its connection where a later request finds it. Either way an answer
+/// the server wrote twice is read as the answer to somebody else's request. Also: the
+/// pooled `send` stops sharing connections, or a `send_once` connection stays open after
+/// its answer and keeps its place under the connection cap.
+#[tokio::test]
+async fn send_once_is_alone_on_its_connection() {
+    use std::sync::atomic::Ordering;
+    let (addr, open) = numbered().await;
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    let text = |r: Result<http::Response<hyper::body::Incoming>, ProxyError>| async {
+        let body = r.expect("an answer").into_body().collect().await;
+        String::from_utf8(body.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let closed_to = |n: usize| {
+        let open = open.clone();
+        async move {
+            tokio::time::timeout(StdDuration::from_secs(5), async {
+                while open.load(Ordering::SeqCst) != n {
+                    tokio::time::sleep(StdDuration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{} connections open, not {n}", open.load(Ordering::SeqCst))
+            });
+        }
+    };
+
+    // `<connection>.<requests before it>` as numbers.
+    let place = |got: String| -> (usize, usize) {
+        let (conn, nth) = got.split_once('.').expect("conn.nth");
+        (conn.parse().unwrap(), nth.parse().unwrap())
+    };
+    // A pooled request until one is sent on a connection an earlier one used. (A
+    // connection goes back to the pool a moment after its answer is read, so the very
+    // next request may still open another.) Returns how many connections that took.
+    let pooled_until_shared = || async {
+        for sent in 1..=20 {
+            let got = text(ups.send("u", &h, req(Method::GET, "/app", &[], "")).await).await;
+            let (conn, nth) = place(got);
+            if nth > 0 {
+                return conn;
+            }
+            assert!(sent < 20, "the pooled client never shares a connection");
+        }
+        unreachable!()
+    };
+
+    // The pooled client shares connections, as before.
+    pooled_until_shared().await;
+    let pooled = open.load(Ordering::SeqCst);
+    assert!(pooled >= 1);
+    // With those idle in the pool, each `send_once` opens its own connection, is first
+    // on it, and the answer written twice is read by nobody. `/one` is answered once: a
+    // connection kept after it would be whole and ready to be used again. No request
+    // here says `Connection: close`: the client alone is what keeps them apart.
+    let mut newest = pooled - 1;
+    for path in ["/one", "/one", "/q", "/one"] {
+        let got = text(
+            ups.send_once("u", &h, req(Method::GET, path, &[], ""))
+                .await,
+        )
+        .await;
+        let (conn, nth) = place(got);
+        assert!(
+            conn > newest,
+            "{path}: sent on connection {conn}, not a new one"
+        );
+        assert_eq!(nth, 0, "{path}");
+        newest = conn;
+        // Closed once answered: only the pooled connections are left.
+        closed_to(pooled).await;
+    }
+    // The pool was not taken from and not disturbed: a pooled request is again sent on
+    // a pooled connection, never on one `send_once` opened, and finds no second answer.
+    let conn = pooled_until_shared().await;
+    assert!(conn < pooled, "a pooled request on connection {conn}");
+}
+
+/// A raw server that answers each connection's one request with the bytes `answer` has
+/// for its path, then closes.
+async fn canned(answer: fn(&str) -> &'static str) -> String {
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    match s.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or_default();
+                let _ = s.write_all(answer(path).as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// [S] Regression caught: an answer to `send_once` with both a `Content-Length` and a
+/// `Transfer-Encoding` looks like any chunked answer: the HTTP client drops the length,
+/// and the response does not say that it was there. Also: an answer that states its end
+/// once is reported as stating it twice, or a response comes without the report.
+#[tokio::test]
+async fn send_once_reports_an_end_stated_twice() {
+    let addr = canned(|path| match path {
+        "/length" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "/chunked" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "/both" => {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        "/both-reversed" => {
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        "/both-after-100" => {
+            "HTTP/1.1 100 Continue\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n\
+             2\r\nok\r\n0\r\n\r\n"
+        }
+        // The body only looks like the two fields.
+        "/in-body" => {
+            "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n\
+             Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+        }
+        other => panic!("no answer for {other}"),
+    })
+    .await;
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    for (path, twice) in [
+        ("/length", false),
+        ("/chunked", false),
+        ("/both", true),
+        ("/both-reversed", true),
+        ("/both-after-100", true),
+        ("/in-body", false),
+    ] {
+        let resp = ups
+            .send_once("u", &h, req(Method::GET, path, &[], ""))
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let end = resp
+            .extensions()
+            .get::<anvil_proxy::AnswerEnd>()
+            .unwrap_or_else(|| panic!("{path}: no report"));
+        assert_eq!(end.stated_twice(), twice, "{path}");
+        // The client has dropped the length: the headers alone do not show it.
+        if twice {
+            assert!(!resp.headers().contains_key("content-length"), "{path}");
+        }
+    }
+    // The pooled client is as it was: it reads such an answer by the coding and reports
+    // nothing.
+    let resp = ups
+        .send("u", &h, req(Method::GET, "/both", &[], ""))
+        .await
+        .unwrap();
+    assert!(resp.extensions().get::<anvil_proxy::AnswerEnd>().is_none());
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+}
+
+/// Regression caught: a `send_once` connection is reset when it is dropped, and a
+/// request larger than one segment (here about 400 kB of headers, read slowly by the
+/// server) is cut by that reset before the server has it all, or its answer is lost.
+/// The server never closes first, so every connection here is closed by the reset.
+#[tokio::test]
+async fn send_once_sends_a_large_request_whole_before_it_resets() {
+    use tokio::io::AsyncReadExt;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                // The head, a few kilobytes at a time, letting other tasks run between.
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0u8; 4096];
+                    match s.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let body = buf.len().to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if s.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Until the client ends the connection.
+                let mut rest = [0u8; 64];
+                while matches!(s.read(&mut rest).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    let c = cfg(vec![addr], 1000, 5000);
+    let ups = Upstreams::from_config(&c);
+    let h = host();
+    let value: &'static str = Box::leak("v".repeat(8000).into_boxed_str());
+    let names: Vec<String> = (0..50).map(|i| format!("x-large-{i}")).collect();
+    let headers: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), value)).collect();
+    for i in 0..20 {
+        let resp = ups
+            .send_once("u", &h, req(Method::GET, "/q", &headers, ""))
+            .await
+            .unwrap_or_else(|e| panic!("request {i}: {e:?}"));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let seen: usize = std::str::from_utf8(&body).unwrap().parse().unwrap();
+        // Every header arrived: 50 values of 8000 bytes, plus names and the rest.
+        assert!(
+            seen > 50 * 8000,
+            "request {i}: the server read {seen} bytes"
+        );
+    }
 }

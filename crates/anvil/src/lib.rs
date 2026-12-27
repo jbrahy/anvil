@@ -11,6 +11,7 @@ mod body_room;
 mod core;
 mod dispatch;
 mod drain;
+mod forward_auth;
 mod h2;
 mod handlers;
 mod payment;

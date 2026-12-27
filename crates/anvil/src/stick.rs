@@ -1,4 +1,5 @@
-//! The live stick tables: kept across reloads by identity, read by policy through a
+//! The live stick tables: held by the config snapshot that was published with them,
+//! kept across reloads by identity, read by policy through a
 //! read-only view, updated after evaluation from the decision's tracks, and the
 //! per-connection guard that holds `conn_cur` keys until the connection closes.
 //!
@@ -8,17 +9,12 @@
 use anvil_peers::SharedTable;
 use anvil_policy::{Counters, Decision, Outcome, Policy, StickSpec, TrackKind};
 use anvil_stick::{Clock, Counter, CounterSpec, Key, NodeId, Origin, Table, WallClock};
-use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 
 /// The tables of one generation, by name.
 pub(crate) type TableMap = BTreeMap<String, Arc<Table>>;
-
-/// The live tables, swapped whole on reload. Requests and connections keep the
-/// `Arc<Table>` they used until they finish.
-pub(crate) type LiveTables = Arc<ArcSwap<TableMap>>;
 
 /// What every table of this process is built with, fixed at process start.
 #[derive(Clone)]

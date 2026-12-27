@@ -802,6 +802,7 @@ pub struct Upstream {
     pub max_requests_per_client: Option<u32>,
     /// Default true. false turns off the live limit for this upstream; only `max_connections`
     /// and the client share apply.
+    /// An upstream that `forward_auth` names defaults to false.
     pub adaptive_limit: Option<bool>,
     /// Default false. While no normal server is usable, true spreads requests over every
     /// usable backup server instead of sending them all to the first.
@@ -1478,6 +1479,8 @@ pub enum Action {
     X402(X402Action),
     /// Answer with the named built-in handler (terminal).
     Handler(String),
+    /// Ask an auth upstream whether the request may proceed (non-terminal).
+    ForwardAuth(ForwardAuthAction),
 }
 
 /// Defaults: status 429, delay 10s.
@@ -1493,6 +1496,112 @@ pub struct TarpitAction {
 pub struct X402Action {
     /// Overrides `[x402].price` for this rule.
     pub price: Option<String>,
+}
+
+/// `forward_auth = { upstream = "...", uri = "/..." }`: one subrequest to a declared
+/// upstream decides whether the request continues.
+///
+/// Only a table is taken. The derive below is `remote = "Self"`, so it gives the field
+/// rules (unknown keys, missing keys) as an inherent function, and the `Deserialize` impl
+/// after the struct is the one way in: a derived impl alone would also take a list, where
+/// position would decide which names are `copy_request` and which `copy_response`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, remote = "Self")]
+pub struct ForwardAuthAction {
+    /// A declared `[upstreams.<name>]`.
+    pub upstream: String,
+    /// The fixed path the auth service is asked.
+    pub uri: String,
+    /// Request header names shown to the auth service.
+    #[serde(default)]
+    pub copy_request: Vec<String>,
+    /// Auth response header names set on the request when it is allowed.
+    #[serde(default)]
+    pub copy_response: Vec<String>,
+    #[serde(default)]
+    pub on_deny: OnDeny,
+    /// Bounds the whole subrequest.
+    pub timeout: Option<Duration>,
+}
+
+impl<'de> Deserialize<'de> for ForwardAuthAction {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ForwardAuthAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a table: forward_auth takes a table, { upstream = \"<name>\", uri = \"/<path>\" }",
+                )
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<ForwardAuthAction, A::Error> {
+                ForwardAuthAction::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        de.deserialize_map(V)
+    }
+}
+
+/// What a client gets when the auth service answers 401 or 403.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum OnDeny {
+    /// The auth service's own status and body.
+    #[default]
+    Respond,
+    /// A redirect to this fixed target.
+    Redirect(String),
+}
+
+impl<'de> Deserialize<'de> for OnDeny {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        const FORMS: &str = "\"respond\" or { redirect = \"<target>\" }";
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OnDeny;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "on_deny to be {FORMS}")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<OnDeny, E> {
+                if s == "respond" {
+                    Ok(OnDeny::Respond)
+                } else {
+                    Err(E::custom(format!("on_deny {s:?} is not {FORMS}")))
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OnDeny, A::Error> {
+                use serde::de::Error;
+                let mut redirect = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "redirect" || redirect.is_some() {
+                        return Err(A::Error::custom(format!(
+                            "on_deny has the key {key:?}; it takes {FORMS}"
+                        )));
+                    }
+                    // The source error spans several lines; this one names the key itself.
+                    redirect = Some(map.next_value::<String>().map_err(|_| {
+                        A::Error::custom(format!(
+                            "on_deny redirect must be a string; on_deny takes {FORMS}"
+                        ))
+                    })?);
+                }
+                redirect
+                    .map(OnDeny::Redirect)
+                    .ok_or_else(|| A::Error::custom(format!("on_deny is empty; it takes {FORMS}")))
+            }
+        }
+        de.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

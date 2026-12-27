@@ -7,6 +7,7 @@ use crate::core::{
     fail, handler_parts, host_covered, local_parts, log_entry, proxy_term, send_upstream,
     tarpit_delay,
 };
+use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
 use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
@@ -199,15 +200,53 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         shared.log.record(entry, start);
         return close;
     }
-    // After the config: a reload stores the tables first. The map is only read here;
-    // `Applied` and the guard keep the table `Arc`s they need.
-    let (decision, mut applied) = {
-        let tables = shared.tables.load();
-        decide(&rt, &tables, conn_tables, listener, &facts)
-    };
+    // The snapshot's own tables; `Applied` and the guard keep the table `Arc`s they need.
+    let (decision, mut applied) = decide(&rt, conn_tables, listener, &facts);
     let mut entry = log_entry(listener, peer, &facts, &decision, proto(head.version));
-    // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let scheme = transport.scheme();
+    // Nothing below may answer a gated request before this returns: no handler, no upstream,
+    // no interim response, and (phase 5) no cache lookup.
+    // The question races the client going away: dropping it closes its connection to the
+    // auth service. What a client still here sends meanwhile is kept for the request.
+    let gated = tokio::select! {
+        biased;
+        gated = forward_auth::gate(&rt, &decision, &facts, &head.valid, scheme) => Some(gated),
+        () = conn.peer_closed() => None,
+    };
+    let Some(Gated { gate, note }) = gated else {
+        // Nothing is written: no status, the client left. Neither the app nor a handler
+        // was reached.
+        entry.term = Term::ClientAbort;
+        entry.upstream = None;
+        entry.handler = None;
+        entry.auth_upstream = forward_auth::asks(&decision);
+        shared.log.record(entry, start);
+        return true;
+    };
+    if let Some(note) = note {
+        entry.auth = Some(note.log);
+        entry.auth_upstream = note.upstream;
+        entry.auth_ms = Some(note.ms);
+    }
+    let allowed = match gate {
+        AuthGate::Open => None,
+        AuthGate::Allowed(allowed) => Some(allowed),
+        AuthGate::Answer(answer) => {
+            let AuthAnswer { parts, term } = *answer;
+            entry.term = term;
+            // Neither the app nor a handler was reached.
+            entry.upstream = None;
+            entry.handler = None;
+            // A body the client may still send is never read: close after answering, so
+            // its bytes are never taken for a new request.
+            let close = !head.keep_alive || unread_body(head);
+            let close = send_parts(conn, head, parts, close, &mut entry).await;
+            answered(&mut applied, &entry);
+            shared.log.record(entry, start);
+            return close;
+        }
+    };
+    // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402) => {
@@ -252,6 +291,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts: &facts,
         decision: &decision,
         paid: paid.as_ref(),
+        auth: allowed.as_ref(),
         force_close: held,
     };
     let after = match &decision.outcome {
@@ -443,6 +483,9 @@ struct Req<'a, 'f, IO> {
     decision: &'a Decision,
     /// A verified payment, settled before the response head is written.
     paid: Option<&'a Verified>,
+    /// What the `forward_auth` gate allowed: applied to the headers the upstream or the
+    /// handler gets.
+    auth: Option<&'a Allowed>,
     /// Close after the answer whatever the request asked (a tarpit answer).
     force_close: bool,
 }
@@ -472,6 +515,7 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         decision,
         paid,
         force_close,
+        ..
     } = req;
     let mut parts = match local_parts(decision, facts) {
         Ok(p) => p,
@@ -506,11 +550,12 @@ async fn handled<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        auth,
         force_close,
     } = req;
     let answer = tokio::select! {
         biased;
-        answer = handler_parts(&shared.handlers, rt, name, decision, facts) => Some(answer),
+        answer = handler_parts(&shared.handlers, rt, name, decision, facts, auth) => Some(answer),
         // Dropping the call cancels the handler. What a client still here sends meanwhile
         // is kept for its next request.
         () = conn.peer_closed() => None,
@@ -612,6 +657,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         facts,
         decision,
         paid,
+        auth,
         ..
     } = req;
     let upstream_req = match UpstreamReq::new(
@@ -620,6 +666,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         decision,
         scheme,
         head.version == Version::HTTP_11 && !unread_body(head),
+        auth,
     ) {
         Ok(r) => r,
         Err(e) => {

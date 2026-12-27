@@ -97,10 +97,7 @@ async fn upgrade_outcome_logs_byte_counts_and_duration_not_bytes() {
     send(&mut c, &format!("{UPGRADE}early-client-secret;")).await;
     let (mut u, request) = up.accept().await;
     assert!(request.starts_with("GET /ws?token=query-secret HTTP/1.1\r\n"));
-    assert_eq!(
-        header(&request, "connection").as_deref(),
-        Some("keep-alive, Upgrade")
-    );
+    assert_eq!(header(&request, "connection").as_deref(), Some("upgrade"));
     assert_eq!(header(&request, "upgrade").as_deref(), Some("websocket"));
     // Nothing of the tunnel goes upstream before the 101.
     silent(&mut u).await;
@@ -366,6 +363,107 @@ async fn non_candidates_are_stripped() {
         assert!(r.header("upgrade").is_none(), "{}", r.head);
         assert!(r.header("connection").is_none(), "{}", r.head);
     }
+}
+
+/// Every value of header `name` in a raw head, in order.
+fn all(head: &str, name: &str) -> Vec<String> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_owned())
+        })
+        .collect()
+}
+
+/// Regression caught: the client's `Connection` goes upstream as sent, or anvil's own
+/// replaces it only for one spelling, so a browser's `keep-alive, Upgrade`, a mixed-case
+/// token or a `Connection` spread over several lines no longer tunnels. Each tunnels, and
+/// the upstream reads one `Connection` line with the one token `upgrade`.
+#[tokio::test]
+async fn upgrade_sends_anvils_own_connection_and_still_tunnels() {
+    let up = Backend::new().await;
+    let a = start(&config(up.addr(), "5s", "", "")).await;
+    for connection in [
+        "Connection: keep-alive, Upgrade\r\n",
+        "Connection: Upgrade\r\n",
+        "Connection: upgrade\r\n",
+        "connection: UpGrAdE\r\n",
+        "Connection: UPGRADE , Keep-Alive\r\n",
+        "Connection: close, upgrade\r\n",
+        "Connection: keep-alive\r\nConnection: Upgrade\r\n",
+        "Connection: upgrade\r\nCONNECTION: keep-alive\r\nConnection: Upgrade\r\n",
+    ] {
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: a.test\r\n{connection}Upgrade: WebSocket\r\n\
+             Sec-WebSocket-Key: k\r\n\r\n"
+        );
+        let mut c = a.connect().await;
+        send(&mut c, &request).await;
+        let (mut u, seen) = up.accept().await;
+        assert_eq!(all(&seen, "connection"), ["upgrade"], "{connection:?}");
+        assert_eq!(all(&seen, "upgrade"), ["WebSocket"], "{connection:?}");
+        assert_eq!(all(&seen, "sec-websocket-key"), ["k"], "{connection:?}");
+        send(
+            &mut u,
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\n\r\n",
+        )
+        .await;
+        let answer = head(&mut c).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 101 "),
+            "{connection:?}: {answer}"
+        );
+        echo(&mut c, &mut u).await;
+    }
+}
+
+/// [S] Regression caught: a client's `Connection: Upgrade, X-Forwarded-For` reaches the
+/// app beside the `X-Forwarded-For` anvil states, and an app that obeys `Connection`
+/// (RFC 9110 section 7.6.1) drops the address anvil told it. A `Connection` that names
+/// anything besides `upgrade`, `keep-alive` and `close` makes no upgrade: the request goes
+/// upstream as a plain one with no `Connection` and no `Upgrade`, what anvil and the rule
+/// state is there once, and the client's copy of a named header is gone.
+#[tokio::test]
+async fn a_connection_token_cannot_name_away_what_anvil_states() {
+    let up = upstream(|_| ok("plain")).await;
+    let extra = r#"
+[[listeners.rules]]
+then = [{ set_header = { name = "X-From-Rule", value = "rule" } }]
+"#;
+    let a = start(&config(up.addr, "5s", "", extra)).await;
+    for connection in [
+        "Upgrade, X-Forwarded-For",
+        "X-Real-IP, upgrade",
+        "upgrade, x-from-rule, x-forwarded-proto, host",
+        "Upgrade, X-Mine",
+    ] {
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: a.test\r\nConnection: {connection}\r\n\
+             Upgrade: websocket\r\nX-Forwarded-For: 6.6.6.6\r\nX-From-Rule: client\r\n\
+             X-Mine: 1\r\n\r\n"
+        );
+        let r = a.roundtrip(&request).await;
+        assert_eq!(r.status, 200, "{connection:?}: {r:?}");
+        assert_eq!(r.body, b"plain", "{connection:?}");
+    }
+    let seen = up.seen();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    for r in &seen {
+        assert!(all(&r.head, "connection").is_empty(), "{}", r.head);
+        assert!(all(&r.head, "upgrade").is_empty(), "{}", r.head);
+        assert_eq!(all(&r.head, "x-forwarded-for"), ["127.0.0.1"], "{}", r.head);
+        assert_eq!(all(&r.head, "x-real-ip"), ["127.0.0.1"], "{}", r.head);
+        assert_eq!(all(&r.head, "x-forwarded-proto"), ["http"], "{}", r.head);
+        assert_eq!(all(&r.head, "x-from-rule"), ["rule"], "{}", r.head);
+        assert_eq!(all(&r.head, "host"), ["a.test"], "{}", r.head);
+    }
+    // The header the last request named is the client's own: dropped with the token.
+    assert!(all(&seen[3].head, "x-mine").is_empty(), "{}", seen[3].head);
+    assert_eq!(all(&seen[0].head, "x-mine"), ["1"], "{}", seen[0].head);
 }
 
 /// Regression caught: an empty `Content-Length: 0` request is refused as one with a body.

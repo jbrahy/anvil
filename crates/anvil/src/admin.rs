@@ -911,8 +911,9 @@ struct StickReport {
 
 fn show_stick(handle: &ReloadHandle) -> AdminResponse {
     let tables = handle
-        .tables()
+        .runtime()
         .load()
+        .tables
         .iter()
         .map(|(name, table)| {
             let shared = table.is_shared().then(|| table.shared_stats());

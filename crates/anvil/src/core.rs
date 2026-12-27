@@ -2,9 +2,10 @@
 //! names an HTTP/1 connection type; the drivers (`dispatch` today) own the wire.
 
 use crate::access_log::{AccessLog, Entry, OutcomeKind, Term};
+use crate::forward_auth::Allowed;
 use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
-use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
+use crate::stick::{Applied, ConnTables, View};
 use anvil_h1::{BoxError, ConnLimits};
 use anvil_handlers::{Failure, HandlerRequest, HeadLength, Runner};
 use anvil_message::ValidRequest;
@@ -36,8 +37,6 @@ pub(crate) struct Shared {
     pub limits: ConnLimits,
     /// The HTTP/2 connection receive window, from `h2_connection_window`.
     pub h2_connection_window: u32,
-    /// The live stick tables, kept across reloads.
-    pub tables: LiveTables,
     /// The tarpit's cap and shutdown release.
     pub tarpit: Arc<crate::tarpit::Tarpit>,
     /// The handlers' in-flight cap and time limit, kept across reloads.
@@ -244,16 +243,16 @@ impl ConnHandle {
     }
 }
 
-/// Evaluates the policy for one request with the live tables' read-only view, then
-/// applies the decision's tracks (`conn` is the connection's guard). The returned
-/// `Applied` must be told the final status once it is known.
+/// Evaluates the policy for one request with a read-only view of the live tables of the
+/// same snapshot, then applies the decision's tracks to them (`conn` is the connection's
+/// guard). The returned `Applied` must be told the final status once it is known.
 pub(crate) fn decide(
     rt: &Runtime,
-    tables: &TableMap,
     conn: &ConnTables,
     listener: &str,
     facts: &RequestFacts<'_>,
 ) -> (Decision, Applied) {
+    let tables = &rt.tables;
     let view = View {
         tables,
         conn: Some(conn),
@@ -389,31 +388,47 @@ pub(crate) fn local_parts(
     })
 }
 
-/// Calls the handler `name` of the request's snapshot and prepares its answer, with the
-/// decision's response ops. `Err` is the status and log term of anvil's own error: 503
-/// over the in-flight cap, 504 past the time limit, 500 for a panic or an answer anvil
-/// cannot write. Dropping the future cancels the handler.
-pub(crate) async fn handler_parts(
-    runner: &Runner,
-    rt: &Runtime,
-    name: &str,
-    decision: &Decision,
+/// The headers a handler is given: the client's own, as sent. The auth result is applied
+/// last, so nothing the client sent (a name its `Connection` lists included) stands in
+/// for, or removes, what the auth service stated.
+fn handler_headers(
     facts: &RequestFacts<'_>,
-) -> Result<LocalParts, (StatusCode, Term)> {
-    // Startup and reload refuse a policy naming a handler its registry lacks.
-    let Some(handler) = rt.handlers.get(name) else {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, Term::Internal));
-    };
+    decision: &Decision,
+    auth: Option<&Allowed>,
+) -> HeaderMap {
     let mut headers = facts.headers.clone();
     // As for an upstream: on a gated request only anvil sees the payment authorization,
     // and only anvil writes the payment answers.
     if decision.payment.is_some() {
         headers.remove(PAYMENT_SIGNATURE);
     }
+    if let Some(auth) = auth {
+        auth.apply(&mut headers);
+    }
+    headers
+}
+
+/// Calls the handler `name` of the request's snapshot and prepares its answer, with the
+/// decision's response ops. `Err` is the status and log term of anvil's own error: 503
+/// over the in-flight cap, 504 past the time limit, 500 for a panic or an answer anvil
+/// cannot write. Dropping the future cancels the handler. `auth` is the result of the
+/// request's `forward_auth` gate, when it had one and was allowed.
+pub(crate) async fn handler_parts(
+    runner: &Runner,
+    rt: &Runtime,
+    name: &str,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+    auth: Option<&Allowed>,
+) -> Result<LocalParts, (StatusCode, Term)> {
+    // Startup and reload refuse a policy naming a handler its registry lacks.
+    let Some(handler) = rt.handlers.get(name) else {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, Term::Internal));
+    };
     let request = HandlerRequest::new(
         facts.method.clone(),
         facts.path.decoded().to_owned(),
-        headers,
+        handler_headers(facts, decision, auth),
         decision.client_ip,
     )
     .with_query(facts.query.map(str::to_owned));
@@ -588,8 +603,8 @@ pub(crate) struct UpstreamReq<'a> {
     facts: &'a RequestFacts<'a>,
     /// The request's validated Host: the upstream TLS SNI when `sni = "host"`.
     host: Host,
-    /// An upgrade candidate: `Connection` and `Upgrade` go upstream and a matching 101
-    /// is accepted.
+    /// An upgrade candidate: the client's `Upgrade` and anvil's own `Connection: upgrade`
+    /// go upstream and a matching 101 is accepted.
     upgrade: bool,
 }
 
@@ -597,13 +612,15 @@ impl<'a> UpstreamReq<'a> {
     /// Rewrites the client headers (`scheme` is the client-facing `http` or `https`) and
     /// builds the target. Fails before anything is sent. `upgradable` says the request
     /// could carry a tunnel (HTTP/1.1 with no body); it is an upgrade candidate when its
-    /// headers also ask for one and no payment is required of it.
+    /// headers also ask for one and no payment is required of it. `auth` is the result of
+    /// the request's `forward_auth` gate, when it had one and was allowed.
     pub(crate) fn new(
         valid: &ValidRequest,
         facts: &'a RequestFacts<'a>,
         decision: &'a Decision,
         scheme: &'static str,
         upgradable: bool,
+        auth: Option<&Allowed>,
     ) -> Result<Self, UpstreamError> {
         // A payment is settled against a response; a tunnel has none.
         let upgrade = upgradable && decision.payment.is_none() && is_upgrade_request(facts.headers);
@@ -615,6 +632,13 @@ impl<'a> UpstreamReq<'a> {
         // submit it, so the upstream (and its logs) never sees it.
         if decision.payment.is_some() {
             headers.remove(PAYMENT_SIGNATURE);
+        }
+        // Last: after the rule operations, and after the headers the client's `Connection`
+        // names were stripped, so neither a rule nor the client decides or removes what
+        // the auth service stated. That holds on an upgrade too: the `Connection` that
+        // goes upstream is then anvil's own `upgrade`, never the client's.
+        if let Some(auth) = auth {
+            auth.apply(&mut headers);
         }
         let target = match &valid.query {
             Some(q) => format!("{}?{q}", valid.path.raw()),
@@ -673,6 +697,29 @@ pub(crate) struct UpstreamUpgrade {
     pub slot: Option<ClientSlot>,
 }
 
+/// The client's slot of `upstream`'s requests: one client may hold only its share. A
+/// trusted proxy that named no client (its header absent) is many clients, so it takes
+/// no slot (`None`). A header that is present but unusable leaves the peer as the client
+/// address, so those requests share the peer's slots. `Err` when the client's share is
+/// in use.
+pub(crate) fn client_slot(
+    rt: &Runtime,
+    upstream: &str,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> Result<Option<ClientSlot>, ProxyError> {
+    let peer = facts.peer_ip.to_canonical();
+    if !decision.real_ip_header
+        && decision.client_ip.to_canonical() == peer
+        && rt.policy.is_trusted_peer(peer)
+    {
+        return Ok(None);
+    }
+    rt.upstreams
+        .client_slot(upstream, decision.client_ip)
+        .map(Some)
+}
+
 /// Sends the request upstream and prepares the answer for the client. The response body
 /// keeps `rt` alive until it ends.
 pub(crate) async fn send_upstream(
@@ -690,24 +737,9 @@ pub(crate) async fn send_upstream(
         host,
         upgrade,
     } = req;
-    // One client may hold only its share of the upstream's requests. A trusted proxy
-    // that named no client (its header absent) is many clients, so it takes no slot. A
-    // header that is present but unusable leaves the peer as the client address, so
-    // those requests share the peer's slots. The slot is a guard: every return below
-    // gives it back, and so does a cancelled exchange.
-    let peer = facts.peer_ip.to_canonical();
-    let slot = if !decision.real_ip_header
-        && decision.client_ip.to_canonical() == peer
-        && rt.policy.is_trusted_peer(peer)
-    {
-        None
-    } else {
-        Some(
-            rt.upstreams
-                .client_slot(upstream, decision.client_ip)
-                .map_err(UpstreamError::Proxy)?,
-        )
-    };
+    // The slot is a guard: every return below gives it back, and so does a cancelled
+    // exchange.
+    let slot = client_slot(rt, upstream, decision, facts).map_err(UpstreamError::Proxy)?;
     // Then the upstream's live limit, before anything is dialed. The ticket counts the
     // request in flight until it is finished at the response head below; every early
     // return, and a cancelled exchange, drops it, which gives no sample and no signal.
@@ -817,7 +849,7 @@ pub(crate) enum Class {
 }
 
 impl Class {
-    fn finish(self, ticket: UpstreamTicket, ready: Instant) {
+    pub(crate) fn finish(self, ticket: UpstreamTicket, ready: Instant) {
         match self {
             Class::Answered => ticket.finish_answered(ready),
             Class::Overload => ticket.finish_overload(),
@@ -854,7 +886,7 @@ pub(crate) fn classify(result: Result<StatusCode, ProxyError>, body_done: bool) 
 
 /// Logs the overload refusals of each upstream due a report: at most once a second per
 /// upstream, from the refusal path itself (as phase 1 logs refused connections).
-fn log_overload_refusals(upstreams: &Upstreams) {
+pub(crate) fn log_overload_refusals(upstreams: &Upstreams) {
     for (name, n) in upstreams.take_refused_reports() {
         tracing::warn!("upstream {name}: requests refused: {n} since the last report (overload)");
     }
@@ -865,7 +897,7 @@ fn log_overload_refusals(upstreams: &Upstreams) {
 /// most once a second. Called per request to `upstream`, after its upstream call returns: a
 /// change held back by the window is logged with the first request to it after the window.
 /// A request refused before a server is chosen changes nothing.
-fn log_tier_change(upstreams: &Upstreams, upstream: &str) {
+pub(crate) fn log_tier_change(upstreams: &Upstreams, upstream: &str) {
     match upstreams.take_tier_change(upstream) {
         Some(true) => tracing::warn!(
             "upstream \"{upstream}\": no normal server is usable, using backup servers"
@@ -1019,7 +1051,7 @@ impl Body for FrameGap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anvil_policy::{Host, NormalizedPath, Template};
+    use anvil_policy::{HeaderOp, Host, NormalizedPath, Template};
     use http::HeaderName;
 
     /// Regression caught: a handler's HEAD answer or 304 is sent with `Content-Length: 0`
@@ -1255,6 +1287,7 @@ mod tests {
                 upstream: "u".into(),
             },
             payment: None,
+            auth: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: vec![],
             response_ops: vec![],
@@ -1264,7 +1297,8 @@ mod tests {
             real_ip_header: false,
         };
         let check = |decision: &Decision, upgradable: bool, want: bool| {
-            let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable) else {
+            let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", upgradable, None)
+            else {
                 panic!("the request builds");
             };
             assert_eq!(req.upgrade, want);
@@ -1280,6 +1314,220 @@ mod tests {
         check(&decision, true, false);
     }
 
+    fn proxy_decision(request_ops: Vec<HeaderOp>) -> Decision {
+        Decision {
+            outcome: Outcome::Proxy {
+                site: "s".into(),
+                upstream: "u".into(),
+            },
+            payment: None,
+            auth: None,
+            client_ip: "203.0.113.9".parse().unwrap(),
+            request_ops,
+            response_ops: vec![],
+            tracks: vec![],
+            limited: None,
+            ambiguous_path: false,
+            real_ip_header: false,
+        }
+    }
+
+    fn client(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (name, value) in pairs {
+            h.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        h
+    }
+
+    /// The headers the upstream and a handler would get for a GET of `/` with `headers`,
+    /// in that order.
+    fn built(
+        headers: &HeaderMap,
+        decision: &Decision,
+        auth: Option<&Allowed>,
+    ) -> (HeaderMap, HeaderMap) {
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        let valid = ValidRequest {
+            host: host.clone(),
+            host_header: HeaderValue::from_static("a.test"),
+            path: path.clone(),
+            query: None,
+        };
+        let Ok(req) = UpstreamReq::new(&valid, &facts, decision, "http", false, auth) else {
+            panic!("the request builds");
+        };
+        (req.headers, handler_headers(&facts, decision, auth))
+    }
+
+    fn all<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
+
+    fn set_x_user_rule() -> Vec<HeaderOp> {
+        vec![HeaderOp::Set(
+            HeaderName::from_static("x-user"),
+            Template::parse("rule").unwrap(),
+        )]
+    }
+
+    /// Regression caught: the auth result is applied before the rule operations, so a
+    /// rule's `set_header` (or, with the order reversed, the client's own header) is the
+    /// identity the app is told, or a name the auth service did not state reaches the app.
+    #[test]
+    fn the_auth_result_is_applied_last() {
+        let headers = client(&[
+            ("x-user", "mallory"),
+            ("x-email", "m@example.test"),
+            ("x-keep", "1"),
+        ]);
+        let auth = Allowed::for_tests(&["x-user", "x-email"], &[("x-user", "alice")]);
+        let (upstream, _) = built(&headers, &proxy_decision(set_x_user_rule()), Some(&auth));
+        assert_eq!(all(&upstream, "x-user"), ["alice"]);
+        assert!(upstream.get("x-email").is_none());
+        assert_eq!(all(&upstream, "x-keep"), ["1"]);
+    }
+
+    /// Regression caught: the auth result is applied before the headers the client's
+    /// `Connection` names are stripped, so a client that sends `Connection: x-user` removes
+    /// the identity the auth service stated and the app sees an anonymous request.
+    #[test]
+    fn a_client_connection_header_cannot_remove_the_auth_result() {
+        let headers = client(&[("connection", "x-user, x-email"), ("x-user", "mallory")]);
+        let auth = Allowed::for_tests(
+            &["x-user", "x-email"],
+            &[("x-user", "alice"), ("x-email", "a@example.test")],
+        );
+        let (upstream, handler) = built(&headers, &proxy_decision(vec![]), Some(&auth));
+        assert_eq!(all(&upstream, "x-user"), ["alice"]);
+        assert_eq!(all(&upstream, "x-email"), ["a@example.test"]);
+        assert_eq!(all(&handler, "x-user"), ["alice"]);
+        assert_eq!(all(&handler, "x-email"), ["a@example.test"]);
+    }
+
+    /// [S] Regression caught: on an upgrade the client's `Connection` goes upstream as
+    /// sent, beside the identity the auth service stated, so an app that obeys
+    /// `Connection` drops a header the client named there. An upgrade candidate carries
+    /// anvil's own `Connection: upgrade` and the auth result; a request whose
+    /// `Connection` names anything else is no candidate and carries no `Connection`.
+    #[test]
+    fn an_upgrade_carries_the_auth_result_and_anvils_own_connection() {
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let valid = ValidRequest {
+            host: host.clone(),
+            host_header: HeaderValue::from_static("a.test"),
+            path: path.clone(),
+            query: None,
+        };
+        let auth = Allowed::for_tests(&["x-user"], &[("x-user", "alice")]);
+        let decision = proxy_decision(vec![]);
+        for (connection, candidate) in [
+            (&["keep-alive, Upgrade"][..], true),
+            (&["UPGRADE"], true),
+            (&["keep-alive", "upgrade", "close"], true),
+            (&["Upgrade, X-User"], false),
+            (&["upgrade", "x-user"], false),
+        ] {
+            let mut headers = client(&[("upgrade", "websocket"), ("x-user", "mallory")]);
+            for value in connection {
+                headers.append("connection", HeaderValue::from_static(value));
+            }
+            let facts = RequestFacts {
+                method: &Method::GET,
+                host: &host,
+                path: &path,
+                query: None,
+                headers: &headers,
+                peer_ip: "203.0.113.9".parse().unwrap(),
+            };
+            let Ok(req) = UpstreamReq::new(&valid, &facts, &decision, "http", true, Some(&auth))
+            else {
+                panic!("the request builds");
+            };
+            assert_eq!(req.upgrade, candidate, "{connection:?}");
+            assert_eq!(all(&req.headers, "x-user"), ["alice"], "{connection:?}");
+            if candidate {
+                assert_eq!(all(&req.headers, "connection"), ["upgrade"]);
+                assert_eq!(all(&req.headers, "upgrade"), ["websocket"]);
+            } else {
+                assert!(all(&req.headers, "connection").is_empty());
+                assert!(all(&req.headers, "upgrade").is_empty());
+            }
+        }
+    }
+
+    /// Regression caught: a handler gets the client's raw headers, so without the auth
+    /// result applied to its copy it reads the client's `X-User`, or the `X_User` a
+    /// CGI-style reader folds into it, as the identity.
+    #[test]
+    fn the_handler_copy_gets_the_auth_result_last() {
+        let headers = client(&[
+            ("x-user", "mallory"),
+            ("x_user", "mallory"),
+            ("x-email", "m@example.test"),
+            ("x-keep", "1"),
+        ]);
+        let auth = Allowed::for_tests(&["x-user", "x-email"], &[("x-user", "alice")]);
+        let (_, handler) = built(&headers, &proxy_decision(set_x_user_rule()), Some(&auth));
+        assert_eq!(all(&handler, "x-user"), ["alice"]);
+        assert!(handler.get("x_user").is_none());
+        assert!(handler.get("x-email").is_none());
+        assert_eq!(all(&handler, "x-keep"), ["1"]);
+    }
+
+    /// With no auth result both header sets are what they were before the slot existed:
+    /// the proxy's is `upstream_request_headers` without `Expect`, the handler's is the
+    /// client's own, each in the same order.
+    #[test]
+    fn no_auth_result_changes_nothing() {
+        let headers = client(&[
+            ("x-user", "mallory"),
+            ("x_user", "mallory"),
+            ("connection", "x-secret"),
+            ("x-secret", "1"),
+            ("expect", "100-continue"),
+            ("cookie", "a=1"),
+            ("x-forwarded-for", "1.2.3.4"),
+        ]);
+        let decision = proxy_decision(set_x_user_rule());
+        let (upstream, handler) = built(&headers, &decision, None);
+        let host = Host::parse("a.test").unwrap();
+        let valid = ValidRequest {
+            host,
+            host_header: HeaderValue::from_static("a.test"),
+            path: NormalizedPath::parse("/").unwrap(),
+            query: None,
+        };
+        let Ok(mut want) = upstream_request_headers(&headers, &valid, &decision, "http", false)
+        else {
+            panic!("the headers build");
+        };
+        want.remove(EXPECT);
+        let ordered = |h: &HeaderMap| -> Vec<(HeaderName, HeaderValue)> {
+            h.iter().map(|(n, v)| (n.clone(), v.clone())).collect()
+        };
+        assert_eq!(ordered(&upstream), ordered(&want));
+        assert_eq!(all(&upstream, "x-user"), ["rule"]);
+        assert_eq!(ordered(&handler), ordered(&headers));
+    }
+
     /// A rendered location that cannot be a header value (a CR or LF, which the request
     /// target never carries) is a 500, never a split header.
     #[test]
@@ -1290,6 +1538,7 @@ mod tests {
                 location: "/a\r\nSet-Cookie: x=1".into(),
             },
             payment: None,
+            auth: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: vec![],
             response_ops: vec![],
@@ -1327,6 +1576,7 @@ mod tests {
                 status: StatusCode::FORBIDDEN,
             },
             payment: None,
+            auth: None,
             client_ip: "203.0.113.9".parse().unwrap(),
             request_ops: vec![],
             tracks: vec![],

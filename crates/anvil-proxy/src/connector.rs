@@ -53,6 +53,11 @@ pub(crate) struct UpstreamConnector {
     live: Arc<AtomicUsize>,
     /// `None` is cleartext.
     tls: Option<(TlsConnector, Sni)>,
+    /// Whether a connection carries one request and nothing else (`send_once`). Such a
+    /// connection looks for an answer head that states its end twice (see `HeadCheck`)
+    /// and says what it found in the response (`AnswerEnd`), and it is closed with a
+    /// reset (see `Checked`). Off for the pooled client.
+    single_use: bool,
 }
 
 impl UpstreamConnector {
@@ -69,7 +74,18 @@ impl UpstreamConnector {
             limiter,
             live,
             tls,
+            single_use: false,
         }
+    }
+
+    /// This connector, for connections that carry one request and whose response says
+    /// whether its head had both a `Content-Length` and a `Transfer-Encoding`
+    /// (`AnswerEnd`). They are counted in `live`, apart from the pooled connections, under
+    /// the same cap, and each is closed with a reset.
+    pub(crate) fn single_use(mut self, live: Arc<AtomicUsize>) -> Self {
+        self.single_use = true;
+        self.live = live;
+        self
     }
 
     /// The server a pool key names: `Upstreams::send` puts `1 + index` in the URI port.
@@ -145,6 +161,11 @@ impl Service<Uri> for UpstreamConnector {
             let tcp = match tokio::time::timeout(this.connect_timeout, server.dial()).await {
                 Ok(Ok(t)) => {
                     server.connect_succeeded();
+                    if this.single_use {
+                        // Reset when it is dropped (see `Checked`). Set before a byte
+                        // is sent; a connection that cannot have it is not used.
+                        t.set_zero_linger()?;
+                    }
                     t
                 }
                 Ok(Err(e)) => {
@@ -171,6 +192,10 @@ impl Service<Uri> for UpstreamConnector {
                 _ => Stream::Plain(tcp),
             };
             let open = Open::new(&server.operator);
+            let check = this
+                .single_use
+                .then(|| (HeadCheck::default(), AnswerEnd::default()));
+            let stream = Checked { stream, check };
             Ok(Conn(TokioIo::new(stream), permit, open, held))
         })
     }
@@ -222,6 +247,203 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Whether the head of the answer on a `send_once` connection stated its end twice: with
+/// a `Content-Length` and a `Transfer-Encoding` (RFC 9112 section 6.3). `send_once` puts
+/// one in the extensions of every response. It is set before the response is returned:
+/// the head's bytes pass the check on their way to the HTTP client.
+#[derive(Clone, Default)]
+pub struct AnswerEnd(Arc<std::sync::atomic::AtomicBool>);
+
+impl AnswerEnd {
+    pub fn stated_twice(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A `Stream` whose answer heads are read by a `HeadCheck` on their way to the HTTP
+/// client, when it has one: then it is a `send_once` connection.
+///
+/// A `send_once` connection is closed with a reset, never with the ordinary exchange. It
+/// is used once, so anvil closes one per request, and it closes first whenever the
+/// request is given up (its client left, the time ran out, the answer was refused) or
+/// the server keeps connections open. A socket closed first in the ordinary way keeps
+/// its local port for the TCP wait time, 30 to 60 s; a client that is not logged in
+/// could use up the ports towards the server that way, and every request after that
+/// would fail to connect. So the socket has zero linger, set at the dial: when it is
+/// dropped it is reset and gone. And the shutdown the HTTP client asks for before it
+/// drops a connection does nothing here. A real shutdown sends a FIN; a server that
+/// answers it with its own FIN before the drop puts the socket into the wait all the
+/// same (measured on Linux: 66 of 40000 connections were left waiting with the shutdown
+/// in place, none without it). Nothing unsent is lost for a request that was answered,
+/// since the server has read it; an abandoned request is abandoned.
+///
+/// The cost: the server sees a reset where it would see a close, a TLS server gets no
+/// close notice, and the wait that guards a port pair against segments of the old
+/// connection is given up (sequence numbers make a false match very unlikely, and TLS
+/// rules it out).
+pub(crate) struct Checked {
+    stream: Stream,
+    check: Option<(HeadCheck, AnswerEnd)>,
+}
+
+impl AsyncRead for Checked {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if let (Poll::Ready(Ok(())), Some((check, end))) = (&read, &mut this.check)
+            && check.stated_twice(&buf.filled()[before..])
+        {
+            end.0.store(true, Ordering::SeqCst);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Checked {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.check.is_some() {
+            // A `send_once` connection is not shut down: the drop resets it (see
+            // `Checked`).
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+}
+
+/// Finds an answer head that has both a `Content-Length` and a `Transfer-Encoding`
+/// field, in the bytes of a connection that carries one request.
+///
+/// Such an answer states its end twice (RFC 9112 section 6.3: it "ought to be handled as
+/// an error"). The HTTP client reads it by the coding and removes the length before
+/// anyone can see that it was there, so the only place to notice is the bytes themselves.
+/// What is found is reported in the response (`AnswerEnd`); the read itself goes on.
+///
+/// This is not a parser and decides nothing else: the HTTP client still parses the
+/// head, and refuses what it refuses. It follows lines (ended by LF, as the client's
+/// parser takes them), looks at each field name (the bytes before the first `:`) of
+/// every head up to the end of the first one that is not interim (1xx), and then stops
+/// for good: body bytes are never looked at. It keeps a fixed 18 bytes of state.
+#[derive(Default)]
+pub(crate) struct HeadCheck {
+    /// The final head has ended: nothing more is looked at.
+    done: bool,
+    /// The line being read is the head's first, the status line.
+    in_head: bool,
+    /// The status line's status starts with `1`.
+    interim: bool,
+    /// On the status line: bytes seen since its first space, capped at 1.
+    after_space: Option<u8>,
+    /// The start of the line being read, as far as it can still be a field name.
+    name: [u8; HeadCheck::LONGEST],
+    /// Bytes of the line so far, capped at `LONGEST + 1`; and whether its `:` was seen.
+    len: usize,
+    named: bool,
+    length: bool,
+    coding: bool,
+}
+
+impl HeadCheck {
+    /// `transfer-encoding`, the longer of the two names.
+    const LONGEST: usize = 17;
+
+    /// Takes the bytes just read. True once a head has both fields.
+    pub(crate) fn stated_twice(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if self.done {
+                return false;
+            }
+            if self.byte(b) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn byte(&mut self, b: u8) -> bool {
+        if b != b'\n' {
+            self.in_line(b);
+            return false;
+        }
+        // The line ends. A CR before the LF is part of no name.
+        let empty = self.len == 0 || (self.len == 1 && self.name[0] == b'\r');
+        self.len = 0;
+        self.named = false;
+        if !self.in_head {
+            // That was the status line (an empty line before it is skipped, as the
+            // client's parser skips it).
+            if !empty {
+                self.in_head = true;
+            }
+            return false;
+        }
+        if !empty {
+            return self.length && self.coding;
+        }
+        // The head ends.
+        let twice = self.length && self.coding;
+        if self.interim {
+            *self = HeadCheck::default();
+        } else {
+            self.done = true;
+        }
+        twice
+    }
+
+    fn in_line(&mut self, b: u8) {
+        if !self.in_head {
+            // The status line: `HTTP/1.1 1..` is interim.
+            match self.after_space {
+                None if b == b' ' => self.after_space = Some(0),
+                Some(0) => {
+                    self.interim = b == b'1';
+                    self.after_space = Some(1);
+                }
+                _ => {}
+            }
+            // Counted, so an empty line can be told from this one.
+            if self.len < Self::LONGEST {
+                self.name[self.len] = b;
+            }
+            self.len = (self.len + 1).min(Self::LONGEST + 1);
+            return;
+        }
+        if self.named {
+            return;
+        }
+        if b == b':' {
+            self.named = true;
+            let name = &self.name[..self.len.min(Self::LONGEST)];
+            if self.len <= Self::LONGEST {
+                self.length |= name.eq_ignore_ascii_case(b"content-length");
+                self.coding |= name.eq_ignore_ascii_case(b"transfer-encoding");
+            }
+            return;
+        }
+        if self.len < Self::LONGEST {
+            self.name[self.len] = b;
+        }
+        self.len = (self.len + 1).min(Self::LONGEST + 1);
+    }
+}
+
 /// Marks a dial (TCP connect and handshake) to the limiter at its start and at its end.
 struct Dialing(Arc<Limiter>);
 
@@ -261,7 +483,7 @@ impl Drop for Permit {
 /// The permit, the server's open count and the process's socket count are held for the life
 /// of the connection and released when it drops.
 pub(crate) struct Conn(
-    TokioIo<Stream>,
+    TokioIo<Checked>,
     #[allow(dead_code)] Permit,
     #[allow(dead_code)] Open,
     #[allow(dead_code)] Held,
@@ -297,7 +519,10 @@ impl Write for Conn {
 
 impl Connection for Conn {
     fn connected(&self) -> Connected {
-        Connected::new()
+        match &self.0.inner().check {
+            Some((_, end)) => Connected::new().extra(end.clone()),
+            None => Connected::new(),
+        }
     }
 }
 
@@ -330,6 +555,72 @@ mod tests {
         // EMFILE and ENFILE surface as raw OS errors, not as a server-side kind.
         assert!(!points_at_server(&io::Error::from_raw_os_error(24)));
         assert!(!points_at_server(&io::Error::from_raw_os_error(23)));
+    }
+
+    /// Feeds `text` to a new check in pieces of `step` bytes.
+    fn twice_by(text: &str, step: usize) -> bool {
+        let mut check = HeadCheck::default();
+        text.as_bytes()
+            .chunks(step)
+            .fold(false, |found, piece| found | check.stated_twice(piece))
+    }
+
+    /// The same answer for every way of cutting `text` into reads.
+    fn twice(text: &str) -> bool {
+        let whole = twice_by(text, text.len().max(1));
+        for step in 1..=text.len().max(1) {
+            assert_eq!(twice_by(text, step), whole, "{text:?} in pieces of {step}");
+        }
+        whole
+    }
+
+    /// [S] Regression caught: an answer that states its end with both a length and a
+    /// coding gets past the check: in either order, in any letter case, behind an interim
+    /// response, with bare LF line ends, or cut anywhere between reads.
+    #[test]
+    fn head_check_finds_a_length_beside_a_coding() {
+        for text in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 5\r\nX-A: b\r\nTRANSFER-ENCODING: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\nContent-Length: 0\nTransfer-Encoding: chunked\n\n",
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            "\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            // Both in an interim head: refused as well.
+            "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            // Found at the second field's line end, before the head is whole.
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+        ] {
+            assert!(twice(text), "{text:?}");
+        }
+    }
+
+    /// Regression caught: the check refuses an answer that states its end once, or reads
+    /// past the head: a body, or a later head, that only looks like the two fields.
+    #[test]
+    fn head_check_passes_an_end_stated_once() {
+        for text in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            // One in an interim head, the other in the final one: two heads.
+            "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            // The body is not looked at.
+            "HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nContent-Length: 1\r\n0\r\n\r\n",
+            // Other names, and the names inside values.
+            "HTTP/1.1 200 OK\r\nX-Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length-X: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encodings: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-A: Transfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nA-Very-Long-Header-Name-Transfer-Encoding: x\r\n\r\n",
+            // A second answer on the connection is not this check's to read.
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "",
+        ] {
+            assert!(!twice(text), "{text:?}");
+        }
     }
 
     fn state(addr: &str, up: bool) -> Arc<ServerState> {

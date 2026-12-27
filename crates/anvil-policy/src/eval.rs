@@ -1,6 +1,7 @@
 //! Two-level (listener, then site) evaluation.
 
 use crate::compile::{CompiledList, Data};
+use crate::forward_auth::{AuthPlan, ForwardAuth};
 use crate::matcher::{EvalState, Matcher, RequestFacts, in_nets};
 use crate::stick::{
     Counters, LiveRate, RateCounter, RateEnv, StickSpec, Track, TrackKind, retry_after,
@@ -12,6 +13,7 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum HeaderOp {
@@ -94,6 +96,8 @@ pub struct Decision {
     pub outcome: Outcome,
     /// Set by the `x402` action; always `None` when the outcome is `Deny`.
     pub payment: Option<Payment>,
+    /// Set by `forward_auth`; always `None` when the outcome is `Deny` or `Tarpit`.
+    pub auth: Option<crate::forward_auth::AuthPlan>,
     pub client_ip: IpAddr,
     pub request_ops: Vec<HeaderOp>,
     pub response_ops: Vec<ResponseOp>,
@@ -149,6 +153,7 @@ pub(crate) enum CompiledAction {
     },
     X402(Payment),
     Handler(String),
+    ForwardAuth(Arc<ForwardAuth>),
 }
 
 #[derive(Debug)]
@@ -204,6 +209,9 @@ struct Walk<'t> {
     state: EvalState,
     ops: Vec<HeaderOp>,
     payment: Option<Payment>,
+    /// What the `forward_auth` actions of the rules that applied ask for. Only `mark_auth`
+    /// writes it, and it never goes from set to unset except with a skipped rule.
+    auth: Option<AuthPlan>,
     counters: &'t dyn Counters,
     tracks: Vec<Track>,
     /// Tables this request tracked, with the key `track` fixed.
@@ -215,6 +223,9 @@ struct Walk<'t> {
     /// See `Decision::real_ip_header`.
     real_ip_header: bool,
     trace: Option<&'t mut Vec<String>>,
+    /// With a trace: the rules the walk reached whose match holds a `rate` matcher, as
+    /// the trace labels them. Empty without one.
+    rate_rules: Vec<String>,
 }
 
 /// What a rule's actions did.
@@ -325,6 +336,32 @@ impl Policy {
         &self.handlers
     }
 
+    /// Every compiled `forward_auth` action with the rule that holds it, labelled as a load
+    /// error labels a rule (`listener "web" rule 2`, `site "app" rule 1`): listeners by
+    /// name, then sites by name, each in rule order. One entry per action, so a rule
+    /// that names the action twice is listed twice. For `validate -v`; no request reads it.
+    pub fn forward_auths(&self) -> Vec<(String, Arc<ForwardAuth>)> {
+        let listeners = self
+            .listeners
+            .iter()
+            .map(|(name, l)| (format!("listener {name:?}"), &l.rules));
+        let sites = self
+            .sites
+            .iter()
+            .map(|(name, s)| (format!("site {name:?}"), &s.rules));
+        let mut out = Vec::new();
+        for (owner, rules) in listeners.chain(sites) {
+            for (i, rule) in rules.iter().enumerate() {
+                for action in &rule.actions {
+                    if let CompiledAction::ForwardAuth(a) = action {
+                        out.push((format!("{owner} rule {}", i + 1), Arc::clone(a)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The compiled `[stick_tables]`.
     pub fn stick_tables(&self) -> &BTreeMap<String, StickSpec> {
         &self.data.tables
@@ -341,7 +378,7 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
     ) -> Decision {
-        self.run(listener, req, counters, None)
+        self.run(listener, req, counters, None).0
     }
 
     /// Like `evaluate`, with one trace line per rule evaluated and a final
@@ -352,9 +389,23 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
     ) -> (Decision, Vec<String>) {
-        let mut trace = Vec::new();
-        let d = self.run(listener, req, counters, Some(&mut trace));
+        let (d, trace, _) = self.explain_with_rate_rules(listener, req, counters);
         (d, trace)
+    }
+
+    /// Like `explain`, and third the rules the walk reached whose match holds a `rate`
+    /// matcher at any depth, labelled as the trace labels them (`listener web rule 1`),
+    /// once each and in walk order. A caller that explains without live counters uses it
+    /// to say which rules it could not judge.
+    pub fn explain_with_rate_rules(
+        &self,
+        listener: &str,
+        req: &RequestFacts,
+        counters: &dyn Counters,
+    ) -> (Decision, Vec<String>, Vec<String>) {
+        let mut trace = Vec::new();
+        let (d, rate_rules) = self.run(listener, req, counters, Some(&mut trace));
+        (d, trace, rate_rules)
     }
 
     fn run(
@@ -363,7 +414,7 @@ impl Policy {
         req: &RequestFacts,
         counters: &dyn Counters,
         trace: Option<&mut Vec<String>>,
-    ) -> Decision {
+    ) -> (Decision, Vec<String>) {
         let mut w = Walk {
             state: EvalState {
                 client_ip: req.peer_ip,
@@ -371,6 +422,7 @@ impl Policy {
             },
             ops: Vec::new(),
             payment: None,
+            auth: None,
             counters,
             tracks: Vec::new(),
             tracked: BTreeMap::new(),
@@ -378,6 +430,7 @@ impl Policy {
             ambiguous: false,
             real_ip_header: false,
             trace,
+            rate_rules: Vec::new(),
         };
         let Some(l) = self.listeners.get(listener) else {
             // An unknown listener name is a caller bug; answer 404 rather than panic.
@@ -386,9 +439,10 @@ impl Policy {
                 t.push(format!("listener {listener}: unknown listener"));
                 t.push(format!("decision: {outcome}"));
             }
-            return Decision {
+            let decision = Decision {
                 outcome,
                 payment: None,
+                auth: None,
                 client_ip: w.state.client_ip,
                 request_ops: w.ops,
                 response_ops: Vec::new(),
@@ -397,6 +451,7 @@ impl Policy {
                 ambiguous_path: false,
                 real_ip_header: false,
             };
+            return (decision, Vec::new());
         };
 
         let label = format!("listener {listener}");
@@ -461,9 +516,17 @@ impl Policy {
                 }),
             _ => None,
         };
-        Decision {
+        // A refusal needs no permission and costs no subrequest. Every other outcome of a
+        // request a `forward_auth` rule applied to carries the mark: the gate, not this
+        // walk, is what refuses it.
+        let auth = match outcome {
+            Outcome::Deny { .. } | Outcome::Tarpit { .. } => None,
+            _ => w.auth,
+        };
+        let decision = Decision {
             outcome,
             payment,
+            auth,
             client_ip: w.state.client_ip,
             request_ops: w.ops,
             response_ops,
@@ -471,7 +534,8 @@ impl Policy {
             limited,
             ambiguous_path: w.ambiguous,
             real_ip_header: w.real_ip_header,
-        }
+        };
+        (decision, w.rate_rules)
     }
 
     /// Walk one phase's rules. Returns the terminal action, if any.
@@ -484,6 +548,10 @@ impl Policy {
         listener_phase: bool,
     ) -> Option<Terminal> {
         for (i, rule) in rules.iter().enumerate() {
+            // Noted as soon as the walk reaches the rule, whatever it then decides.
+            if w.trace.is_some() && rule.matcher.has_rate() {
+                w.rate_rules.push(format!("{label} rule {}", i + 1));
+            }
             let env = LiveRate {
                 tables: &self.data.tables,
                 counters: w.counters,
@@ -544,6 +612,7 @@ impl Policy {
                 w.state.vars.clone(),
                 w.ops.len(),
                 w.payment.clone(),
+                w.auth.clone(),
                 w.tracks.len(),
                 w.tracked.clone(),
                 w.limit.clone(),
@@ -568,10 +637,11 @@ impl Policy {
                     w.state.vars = saved.1;
                     w.ops.truncate(saved.2);
                     w.payment = saved.3;
-                    w.tracks.truncate(saved.4);
-                    w.tracked = saved.5;
-                    w.limit = saved.6;
-                    w.real_ip_header = saved.7;
+                    w.auth = saved.4;
+                    w.tracks.truncate(saved.5);
+                    w.tracked = saved.6;
+                    w.limit = saved.7;
+                    w.real_ip_header = saved.8;
                 }
             }
         }
@@ -684,6 +754,10 @@ impl Policy {
                         name: name.clone(),
                     }));
                 }
+                // Not terminal: the walk goes on and decides the outcome. The mark is what
+                // keeps the request closed, so it is set here, before any later action or
+                // rule can answer.
+                CompiledAction::ForwardAuth(a) => w.auth = Some(mark_auth(w.auth.take(), a)),
                 // `site` in a site rule and `proxy` in a listener rule are not
                 // allowed; the full validation pass rejects them.
                 CompiledAction::Site(_)
@@ -721,6 +795,20 @@ impl Policy {
             state.client_ip = ip;
         }
         true
+    }
+}
+
+/// The mark after one more `forward_auth` action applied. The first action is the gate.
+/// The same action again (the same compiled action, or one equal to it in every field)
+/// changes nothing. A different one is a conflict, and a conflict stays one: an action
+/// never replaces another, so a later rule cannot swap or loosen an earlier rule's gate.
+fn mark_auth(held: Option<AuthPlan>, action: &Arc<ForwardAuth>) -> AuthPlan {
+    match held {
+        None => AuthPlan::Gate(Arc::clone(action)),
+        Some(AuthPlan::Gate(first)) if Arc::ptr_eq(&first, action) || *first == **action => {
+            AuthPlan::Gate(first)
+        }
+        Some(AuthPlan::Gate(_) | AuthPlan::Conflict) => AuthPlan::Conflict,
     }
 }
 
