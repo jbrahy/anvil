@@ -5,8 +5,9 @@
 //! No key (an address, a header value, a variable) is ever put in a log line, an error
 //! or a `Debug` output here.
 
+use anvil_peers::SharedTable;
 use anvil_policy::{Counters, Decision, Outcome, Policy, StickSpec, TrackKind};
-use anvil_stick::{Clock, Counter, CounterSpec, Key, Table};
+use anvil_stick::{Clock, Counter, CounterSpec, Key, NodeId, Origin, Table, WallClock};
 use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,25 +20,48 @@ pub(crate) type TableMap = BTreeMap<String, Arc<Table>>;
 /// `Arc<Table>` they used until they finish.
 pub(crate) type LiveTables = Arc<ArcSwap<TableMap>>;
 
+/// What every table of this process is built with, fixed at process start.
+#[derive(Clone)]
+pub(crate) struct Seed {
+    /// The clock unshared tables count with.
+    pub(crate) process: Arc<dyn Clock>,
+    /// This process's incarnation, its origin in every shared table: Unix milliseconds at
+    /// process start. A reload never changes it.
+    pub(crate) incarnation: u64,
+}
+
+/// An empty table for `spec`. A shared one numbers its buckets from the wall clock, so
+/// every node agrees on which bucket is which, and counts under this process's origin; an
+/// unshared one is exactly what it was before peers existed.
+fn new_table(spec: &StickSpec, seed: &Seed) -> Table {
+    if spec.shared {
+        let me = Origin {
+            node: NodeId(0),
+            incarnation: seed.incarnation,
+        };
+        Table::new_shared(spec.table.clone(), Arc::new(WallClock), me)
+    } else {
+        Table::new(spec.table.clone(), Arc::clone(&seed.process))
+    }
+}
+
 /// Fresh tables for `specs`.
-pub(crate) fn build(specs: &BTreeMap<String, StickSpec>, clock: &Arc<dyn Clock>) -> TableMap {
+pub(crate) fn build(specs: &BTreeMap<String, StickSpec>, seed: &Seed) -> TableMap {
     specs
         .iter()
-        .map(|(name, spec)| {
-            let table = Table::new(spec.table.clone(), Arc::clone(clock));
-            (name.clone(), Arc::new(table))
-        })
+        .map(|(name, spec)| (name.clone(), Arc::new(new_table(spec, seed))))
         .collect()
 }
 
 /// The tables after a reload from `old_specs` (what `old` was built from) to `new_specs`:
 /// a table whose name and identity are unchanged keeps its `Arc` (and entries) and takes
 /// the new `expire`; a changed or new table starts empty; a removed one is dropped.
+/// `shared` is part of the identity, so a table flipped either way starts empty.
 pub(crate) fn rebuild(
     old: &TableMap,
     old_specs: &BTreeMap<String, StickSpec>,
     new_specs: &BTreeMap<String, StickSpec>,
-    clock: &Arc<dyn Clock>,
+    seed: &Seed,
 ) -> TableMap {
     new_specs
         .iter()
@@ -53,9 +77,47 @@ pub(crate) fn rebuild(
                     }
                     Arc::clone(t)
                 }
-                None => Arc::new(Table::new(spec.table.clone(), Arc::clone(clock))),
+                None => Arc::new(new_table(spec, seed)),
             };
             (name.clone(), table)
+        })
+        .collect()
+}
+
+/// The shortest window among the counters a shared table exchanges, in milliseconds: what
+/// the mesh's clock offset warning is measured against.
+fn shortest_window_ms(spec: &StickSpec) -> u64 {
+    spec.table
+        .counters
+        .iter()
+        .filter_map(|c| match *c {
+            CounterSpec::ReqRate { window_ms }
+            | CounterSpec::ErrRate { window_ms }
+            | CounterSpec::Gpc { window_ms, .. } => Some(window_ms),
+            CounterSpec::ConnCur => None,
+        })
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
+/// The shared tables among `tables` (built from `specs`), as the mesh takes them. Each
+/// carries the very `Arc` requests count in: the mesh restarts every link when a table it
+/// is given is another one than before, and keeps them when all are the same.
+pub(crate) fn shared(
+    specs: &BTreeMap<String, StickSpec>,
+    tables: &TableMap,
+) -> BTreeMap<String, SharedTable> {
+    specs
+        .iter()
+        .filter(|(_, spec)| spec.shared)
+        .filter_map(|(name, spec)| {
+            let table = tables.get(name)?;
+            let shared = SharedTable {
+                table: Arc::clone(table),
+                digest: anvil_peers::table_digest(spec),
+                shortest_window_ms: shortest_window_ms(spec),
+            };
+            Some((name.clone(), shared))
         })
         .collect()
 }
@@ -257,6 +319,79 @@ mod tests {
             counters: vec![CounterSpec::ConnCur],
         };
         Arc::new(Table::new(spec, Arc::new(FakeClock::new(0))))
+    }
+
+    fn spec(shared: bool, expire_ms: u64) -> StickSpec {
+        StickSpec {
+            table: TableSpec {
+                size: 16,
+                expire_ms,
+                counters: vec![
+                    CounterSpec::ReqRate { window_ms: 60_000 },
+                    CounterSpec::ErrRate { window_ms: 20_000 },
+                    CounterSpec::ConnCur,
+                ],
+            },
+            key: anvil_policy::KeyKind::SrcIp,
+            ipv6_prefix: 64,
+            shared,
+        }
+    }
+
+    fn seed() -> Seed {
+        Seed {
+            process: Arc::new(FakeClock::new(0)),
+            incarnation: 7,
+        }
+    }
+
+    fn specs(shared: bool, expire_ms: u64) -> BTreeMap<String, StickSpec> {
+        BTreeMap::from([("t".to_string(), spec(shared, expire_ms))])
+    }
+
+    /// Regression caught: a `shared` spec builds an unshared table (nothing is exchanged),
+    /// or an unshared spec a shared one (it would count on the wall clock and pay for
+    /// origins it never has).
+    #[test]
+    fn only_a_shared_spec_builds_a_shared_table() {
+        assert!(build(&specs(true, 1000), &seed())["t"].is_shared());
+        assert!(!build(&specs(false, 1000), &seed())["t"].is_shared());
+    }
+
+    /// Regression caught: a table whose `shared` flips on reload keeps its `Arc` and its
+    /// entries (the buckets are numbered from another clock on each side of the flip, so
+    /// they would freeze), in either direction.
+    #[test]
+    fn a_flipped_table_starts_empty() {
+        let k = Key::from(&b"k"[..]);
+        for from in [true, false] {
+            let old = build(&specs(from, 1000), &seed());
+            old["t"].track(&k);
+            assert_eq!(old["t"].len(), 1);
+            let new = rebuild(&old, &specs(from, 1000), &specs(!from, 1000), &seed());
+            assert!(!Arc::ptr_eq(&old["t"], &new["t"]), "from shared = {from}");
+            assert_eq!(new["t"].is_shared(), !from);
+            assert_eq!(new["t"].len(), 0);
+        }
+    }
+
+    /// Regression caught: a reload that leaves a shared table as it is (or changes only
+    /// its `expire`) hands the mesh another `Arc`, which restarts every link and resyncs
+    /// every table on every reload.
+    #[test]
+    fn an_unchanged_shared_table_is_given_to_the_mesh_as_the_same_arc() {
+        let old = build(&specs(true, 1000), &seed());
+        let before = shared(&specs(true, 1000), &old);
+        let new = rebuild(&old, &specs(true, 1000), &specs(true, 2000), &seed());
+        let after = shared(&specs(true, 2000), &new);
+        assert!(Arc::ptr_eq(&before["t"].table, &after["t"].table));
+        assert!(Arc::ptr_eq(&after["t"].table, &new["t"]));
+        assert_eq!(before["t"].digest, after["t"].digest);
+        // The shortest shared window, never `conn_cur`'s (it has none).
+        assert_eq!(after["t"].shortest_window_ms, 20_000);
+        // An unshared table is never given to the mesh.
+        let local = build(&specs(false, 1000), &seed());
+        assert!(shared(&specs(false, 1000), &local).is_empty());
     }
 
     /// Regression caught: a guard `Debug` that prints its keys puts client addresses in

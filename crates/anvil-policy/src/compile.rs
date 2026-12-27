@@ -11,7 +11,7 @@ use crate::matcher::{Matcher, build_regex};
 use crate::template::Template;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Action, Rule, SiteTarget, TrustedProxy, X402, X402Auth as CfgAuth};
-use anvil_config::schema::{ListKind, MapMatch};
+use anvil_config::schema::{ListKind, MapMatch, StoreItem};
 use anvil_config::{Config, DataSet, Diagnostic, RawFile};
 use http::header::{CONTENT_LOCATION, LOCATION};
 use http::{HeaderName, HeaderValue, StatusCode};
@@ -72,6 +72,15 @@ impl HostMap {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// 1 to 63 of `a-z 0-9 -`, with no leading or trailing `-`.
+fn is_dns_label(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The file must hold at least one PEM certificate and nothing unparsable.
@@ -726,6 +735,126 @@ impl Compiler<'_> {
             max_authorization_seconds,
             replay_capacity: x.replay_capacity,
         })
+    }
+
+    /// `[peers]` and `shared` stick tables. Messages carry no key material: only names,
+    /// addresses from the config and file paths.
+    fn peers(&mut self) {
+        let cfg = &self.loaded.config;
+        let mut msgs: Vec<String> = Vec::new();
+        // What one peer hello carries: more tables, or a name it refuses, would leave
+        // tables unshared (or every link down) with nothing to show for it.
+        let shared = cfg.stick_tables.values().filter(|t| t.shared()).count();
+        if shared > crate::stick::MAX_SHARED_TABLES {
+            msgs.push(format!(
+                "at most {} stick tables can be shared",
+                crate::stick::MAX_SHARED_TABLES
+            ));
+        }
+        for (name, t) in cfg.stick_tables.iter().filter(|(_, t)| t.shared()) {
+            if cfg.peers.is_none() {
+                msgs.push(format!(
+                    "stick table {name:?} is shared but there is no [peers] section"
+                ));
+            }
+            if name.is_empty() {
+                msgs.push(format!(
+                    "stick table {name:?} is shared and its name is empty"
+                ));
+            } else if name.len() > crate::stick::MAX_SHARED_TABLE_NAME
+                || name.chars().any(char::is_control)
+            {
+                msgs.push(format!(
+                    "stick table {name:?} is shared and its name is longer than {} bytes or \
+                     holds a control character",
+                    crate::stick::MAX_SHARED_TABLE_NAME
+                ));
+            }
+            let mut shareable = false;
+            let mut short = false;
+            for i in &t.store {
+                match i {
+                    StoreItem::ReqRate(w) | StoreItem::ErrRate(w) => {
+                        shareable = true;
+                        short |= *w < std::time::Duration::from_secs(10);
+                    }
+                    StoreItem::Gpc(_) => shareable = true,
+                    StoreItem::ConnCur => {}
+                }
+            }
+            if !shareable && !t.store.is_empty() {
+                msgs.push(format!(
+                    "stick table {name:?} stores only conn_cur, which is never shared"
+                ));
+            }
+            if short {
+                msgs.push(format!(
+                    "stick table {name:?} is shared and has a window under 10 seconds"
+                ));
+            }
+        }
+        if let Some(p) = &cfg.peers {
+            if p.nodes.len() > 7 {
+                msgs.push("[peers] lists at most 7 other nodes".to_string());
+            }
+            if p.nodes.contains_key(&p.name) {
+                msgs.push(format!(
+                    "[peers] name {:?} is also listed under nodes",
+                    p.name
+                ));
+            }
+            for n in std::iter::once(&p.name).chain(p.nodes.keys()) {
+                if !is_dns_label(n) {
+                    msgs.push(format!("[peers] node name {n:?} must be a DNS label"));
+                }
+            }
+            match p.bind.parse::<SocketAddr>() {
+                Ok(a) => {
+                    if cfg
+                        .listeners
+                        .iter()
+                        .flat_map(|l| &l.bind)
+                        .any(|b| b.parse::<SocketAddr>().is_ok_and(|l| l == a))
+                    {
+                        msgs.push(format!("[peers] bind {} is also a listener", p.bind));
+                    }
+                }
+                Err(_) => msgs.push("[peers] bind must be an IP address and port".to_string()),
+            }
+            for (name, n) in &p.nodes {
+                match n.addr.parse::<SocketAddr>() {
+                    // `bind` may use port 0 (the system picks one); an
+                    // address to dial cannot.
+                    Ok(a) if a.port() == 0 => {
+                        msgs.push(format!("[peers] nodes.{name}.addr must not use port 0"))
+                    }
+                    Ok(_) => {}
+                    Err(_) => msgs.push(format!(
+                        "[peers] nodes.{name}.addr must be an IP address and port"
+                    )),
+                }
+            }
+            for (field, path) in [("cert", &p.cert), ("key", &p.key), ("ca", &p.ca)] {
+                match std::fs::metadata(path) {
+                    Ok(m) if m.is_file() => {}
+                    Ok(_) => {
+                        msgs.push(format!("[peers] {field} {}: is not a file", path.display()))
+                    }
+                    Err(e) => msgs.push(format!(
+                        "[peers] {field} {}: cannot read file: {}",
+                        path.display(),
+                        e.kind()
+                    )),
+                }
+            }
+        }
+        for message in msgs {
+            self.errors.push(Diagnostic {
+                file: self.loaded.config_path.clone(),
+                line: None,
+                message,
+            });
+        }
     }
 
     fn err(&mut self, ctx: &str, message: String) {
@@ -1532,6 +1661,7 @@ impl Policy {
             c.err("global", m);
         }
         c.tls_and_acme();
+        c.peers();
         let mut sites = BTreeMap::new();
         for (name, site) in &cfg.sites {
             let owner = format!("site {name:?}");

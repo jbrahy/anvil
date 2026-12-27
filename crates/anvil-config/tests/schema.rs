@@ -295,6 +295,63 @@ fn adaptive_limit_parses_as_a_bool_and_rejects_a_string() {
     assert!(anvil_config::parse_str(&src("\"no\""), Path::new("t.toml")).is_err());
 }
 
+/// The spec's `[peers]` example: every field lands where the schema says, and `shared`
+/// defaults to false on a table that does not write it.
+#[test]
+fn peers_section_and_shared_tables_parse() {
+    let src = r#"
+        [peers]
+        name = "edge-a"
+        bind = "10.0.0.11:7946"
+        cert = "/etc/anvil/peers/edge-a.crt"
+        key  = "/etc/anvil/peers/edge-a.key"
+        ca   = "/etc/anvil/peers/ca.crt"
+        [peers.nodes.edge-b]
+        addr = "10.0.0.12:7946"
+        [stick_tables.per_ip]
+        key = "src_ip"
+        store = ["http_req_rate(1m)", "conn_cur"]
+        size = 100_000
+        expire = "2m"
+        shared = true
+        [stick_tables.local]
+        key = "src_ip"
+        store = ["http_req_rate(1m)"]
+        size = 10
+        expire = "2m"
+        [[listeners]]
+        name = "http"
+        bind = ["127.0.0.1:80"]
+    "#;
+    let cfg = anvil_config::parse_str(src, Path::new("t.toml")).unwrap();
+    let p = cfg.peers.expect("peers parsed");
+    assert_eq!(p.name, "edge-a");
+    assert_eq!(p.bind, "10.0.0.11:7946");
+    assert_eq!(p.cert, Path::new("/etc/anvil/peers/edge-a.crt"));
+    assert_eq!(p.key, Path::new("/etc/anvil/peers/edge-a.key"));
+    assert_eq!(p.ca, Path::new("/etc/anvil/peers/ca.crt"));
+    assert_eq!(p.nodes.len(), 1);
+    assert_eq!(p.nodes["edge-b"].addr, "10.0.0.12:7946");
+    assert_eq!(cfg.stick_tables["per_ip"].shared, Some(true));
+    assert!(cfg.stick_tables["per_ip"].shared());
+    assert_eq!(cfg.stick_tables["local"].shared, None);
+    assert!(!cfg.stick_tables["local"].shared());
+}
+
+/// Regression caught: `[peers]` or a node accepts an unknown field (a typo such as
+/// `verify = false` would be silently ignored).
+#[test]
+fn peers_section_rejects_unknown_fields() {
+    let base = |extra: &str, node_extra: &str| {
+        format!(
+            "[peers]\nname = \"edge-a\"\nbind = \"10.0.0.11:7946\"\ncert = \"c\"\nkey = \"k\"\nca = \"a\"\n{extra}\n[peers.nodes.edge-b]\naddr = \"10.0.0.12:7946\"\n{node_extra}\n[[listeners]]\nname = \"l\"\nbind = [\"127.0.0.1:80\"]\n"
+        )
+    };
+    assert!(anvil_config::parse_str(&base("", ""), Path::new("t.toml")).is_ok());
+    assert!(anvil_config::parse_str(&base("verify = false", ""), Path::new("t.toml")).is_err());
+    assert!(anvil_config::parse_str(&base("", "tls = false"), Path::new("t.toml")).is_err());
+}
+
 #[test]
 fn server_table_takes_backup() {
     use anvil_config::schema::Upstream;

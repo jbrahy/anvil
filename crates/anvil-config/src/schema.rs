@@ -32,7 +32,35 @@ pub struct Config {
     pub handlers: Handlers,
     #[serde(default)]
     pub asn: Option<Asn>,
+    #[serde(default)]
+    pub peers: Option<Peers>,
     pub listeners: Vec<Listener>,
+}
+
+/// `[peers]`: this node's identity and the other nodes it shares stick-table counters with
+/// over mutually authenticated TLS. Addresses are literal IPs so the link needs no DNS.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peers {
+    /// This node's name; must match its own certificate.
+    pub name: String,
+    /// The peers listener, `ip:port`; never a client listener's address.
+    pub bind: String,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// The only issuer trusted for peer links.
+    pub ca: PathBuf,
+    /// The other nodes by name, at most 7.
+    #[serde(default)]
+    pub nodes: BTreeMap<String, PeerNode>,
+}
+
+/// One `[peers.nodes.<name>]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerNode {
+    /// `ip:port` of the node's peers listener.
+    pub addr: String,
 }
 
 /// `[asn]`: the IP-to-ASN database the `asn` matcher reads, and its lookup cache.
@@ -551,6 +579,8 @@ pub struct StickTable {
     pub expire: LongDuration,
     /// `src_ip` keys only; default 64.
     pub ipv6_prefix: Option<u8>,
+    /// Share the counters with the `[peers]` nodes; default false.
+    pub shared: Option<bool>,
 }
 
 /// What a table's entries are keyed by.
@@ -642,6 +672,11 @@ impl<'de> Deserialize<'de> for StoreItem {
 }
 
 impl StickTable {
+    /// Whether the table's counters are shared with the `[peers]` nodes.
+    pub fn shared(&self) -> bool {
+        self.shared.unwrap_or(false)
+    }
+
     /// The longest rate window the table stores, if it stores any.
     pub fn longest_window(&self) -> Option<std::time::Duration> {
         self.store

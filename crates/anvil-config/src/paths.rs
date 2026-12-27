@@ -206,6 +206,19 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
             p.parent(),
         );
     }
+    // The paths as written, as `anvil run` opens them: a relative one from the working
+    // directory.
+    if let Some(p) = &config.peers {
+        for (field, file) in [("cert", &p.cert), ("key", &p.key), ("ca", &p.ca)] {
+            add(format!("the directory of [peers] {field}"), file.parent());
+            // A link: the directory holding the file it leads to, too.
+            if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(t) = std::fs::canonicalize(file)
+            {
+                add(format!("where the [peers] {field} link leads,"), t.parent());
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -213,7 +226,8 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
 /// expose anvil's own files or the system's secrets: a root that is, sits inside, or holds
 /// the config file's directory (or where the config file links to), `conf.d` and where
 /// its linked files lead, the `[acme]` store, `[tls] cert_dir` and where its links lead,
-/// the admin socket's directory or the directory of a credentials file; a root that is,
+/// the admin socket's directory, the directory of a credentials file, or the directory of a
+/// `[peers]` `cert`, `key` or `ca` and of where one that is a link leads; a root that is,
 /// holds or sits inside one of the [secret system directories](SECRET_DIRS); a root that
 /// is or holds one of the [broad directories](broad_dirs); and a root beneath a hidden
 /// directory (a name starting with `.`). A root that cannot be resolved is refused too. `config`
@@ -445,6 +459,98 @@ mod tests {
             refused(load(&dir, "", Path::new(broad)), "too broad");
         }
         assert!(load(&dir, "", Path::new("/usr/share")).is_ok());
+    }
+
+    /// A `[peers]` section naming these three files.
+    fn peers(cert: &Path, key: &Path, ca: &Path) -> String {
+        format!(
+            "[peers]\nname = \"edge-a\"\nbind = \"127.0.0.1:7946\"\ncert = {:?}\nkey = {:?}\n\
+             ca = {:?}\n",
+            cert.display().to_string(),
+            key.display().to_string(),
+            ca.display().to_string()
+        )
+    }
+
+    /// Regression: a static root could be, hold or sit inside the directory of a `[peers]`
+    /// file, so the node's private key was served. Each file has a directory of its own,
+    /// so one field's guard cannot stand in for another's.
+    #[test]
+    fn a_root_at_in_or_around_a_peers_file_is_refused() {
+        let (_tmp, dir) = scratch();
+        let fields = ["cert", "key", "ca"];
+        for f in fields {
+            fs::create_dir_all(dir.join(f).join("d/sub")).unwrap();
+            fs::write(dir.join(f).join("d/x.pem"), "made up").unwrap();
+        }
+        fs::create_dir_all(dir.join("www")).unwrap();
+        let file = |f: &str| dir.join(f).join("d/x.pem");
+        let top = peers(&file("cert"), &file("key"), &file("ca"));
+        for f in fields {
+            let d = dir.join(f).join("d");
+            for (how, root) in [
+                ("is", d.clone()),
+                ("is inside", d.join("sub")),
+                ("holds", dir.join(f)),
+            ] {
+                let what = format!("{how} the directory of [peers] {f} {}", d.display());
+                refused(load(&dir, &top, &root), &what);
+            }
+        }
+        assert!(load(&dir, &top, &dir.join("www")).is_ok());
+        // A relative path is opened from the working directory, so that is what is guarded.
+        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let top = peers(&file("cert"), Path::new("x.key"), &file("ca"));
+        refused(
+            load(&dir, &top, &cwd),
+            &format!("is the directory of [peers] key {}", cwd.display()),
+        );
+    }
+
+    /// Regression: a `[peers]` file that is a link: a static root over the directory it
+    /// leads to served the key as much as one over the link's own directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_where_a_linked_peers_file_leads_is_refused() {
+        let (_tmp, dir) = scratch();
+        let fields = ["cert", "key", "ca"];
+        for f in fields {
+            fs::create_dir_all(dir.join(f).join("real/d/sub")).unwrap();
+            fs::create_dir_all(dir.join(f).join("links")).unwrap();
+            fs::write(dir.join(f).join("real/d/x.pem"), "made up").unwrap();
+            // Two links: `links/x.pem` -> `mid/x.pem` -> the file.
+            fs::create_dir_all(dir.join(f).join("mid")).unwrap();
+            std::os::unix::fs::symlink(
+                dir.join(f).join("real/d/x.pem"),
+                dir.join(f).join("mid/x.pem"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                dir.join(f).join("mid/x.pem"),
+                dir.join(f).join("links/x.pem"),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.join("www")).unwrap();
+        let file = |f: &str| dir.join(f).join("links/x.pem");
+        let top = peers(&file("cert"), &file("key"), &file("ca"));
+        for f in fields {
+            let links = dir.join(f).join("links");
+            refused(
+                load(&dir, &top, &links),
+                &format!("is the directory of [peers] {f} {}", links.display()),
+            );
+            let d = dir.join(f).join("real/d");
+            for (how, root) in [
+                ("is", d.clone()),
+                ("is inside", d.join("sub")),
+                ("holds", dir.join(f).join("real")),
+            ] {
+                let what = format!("{how} where the [peers] {f} link leads, {}", d.display());
+                refused(load(&dir, &top, &root), &what);
+            }
+        }
+        assert!(load(&dir, &top, &dir.join("www")).is_ok());
     }
 
     /// The diagnostic names the root as written and what it collides with, never a file's

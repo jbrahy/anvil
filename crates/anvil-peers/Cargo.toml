@@ -1,0 +1,28 @@
+[package]
+name = "anvil-peers"
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anvil-policy = { path = "../anvil-policy" }
+anvil-stick = { path = "../anvil-stick" }
+anvil-tls = { path = "../anvil-tls" }
+aws-lc-rs = "1.19.0"
+rustls = "0.23.46"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = "0.26.6"
+tracing = "0.1.44"
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+rcgen = "0.14.10"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

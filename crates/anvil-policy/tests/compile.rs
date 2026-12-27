@@ -2061,3 +2061,319 @@ fn trusted_proxy_warnings_are_empty_without_trusted_proxies() {
     .unwrap();
     assert!(p.trusted_proxy_warnings().is_empty());
 }
+
+// --- [peers] and shared stick tables ---------------------------------------------------------
+
+/// A config with a `[peers]` section whose files exist, plus `tables` and `extra` appended.
+/// `peers_fields` replaces the default `name`/`bind` lines when it is not empty.
+struct PeersCase {
+    dir: tempfile::TempDir,
+}
+
+impl PeersCase {
+    fn new() -> PeersCase {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["edge-a.crt", "edge-a.key", "ca.crt"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        PeersCase { dir }
+    }
+
+    fn src(&self, head: &str, nodes: &str, tables: &str) -> String {
+        let d = self.dir.path().display();
+        format!(
+            "{}\n[peers]\n{head}\ncert = \"{d}/edge-a.crt\"\nkey = \"{d}/edge-a.key\"\nca = \"{d}/ca.crt\"\n{nodes}\n{tables}\n",
+            listener("")
+        )
+    }
+}
+
+const PEERS_HEAD: &str = "name = \"edge-a\"\nbind = \"192.0.2.11:7946\"";
+const PEERS_NODE: &str = "[peers.nodes.edge-b]\naddr = \"192.0.2.12:7946\"";
+const SHARED_TABLE: &str = "[stick_tables.per_ip]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\", \"conn_cur\"]\nsize = 100\nexpire = \"2m\"\nshared = true";
+
+fn peers_err(src: &str, message: &str) {
+    let e = errs(src);
+    assert!(
+        e.iter().any(|d| d.message == message),
+        "no diagnostic equals {message:?}: {e:?}"
+    );
+}
+
+/// Regression caught: a shared table with its peers section, one node, files present and a
+/// 1m rate window is refused, or the flag does not reach the compiled spec.
+#[test]
+fn peers_valid_config_compiles_and_marks_the_table_shared() {
+    let case = PeersCase::new();
+    let p = compile(&case.src(PEERS_HEAD, PEERS_NODE, SHARED_TABLE), FILES).unwrap();
+    assert!(p.stick_tables()["per_ip"].shared);
+    let unshared = SHARED_TABLE.replace("shared = true", "");
+    let p = compile(&case.src(PEERS_HEAD, PEERS_NODE, &unshared), FILES).unwrap();
+    assert!(!p.stick_tables()["per_ip"].shared);
+}
+
+/// Regression caught: a table flipped between shared and unshared on reload keeps its
+/// entries. Its buckets are numbered from another clock on each side of the flip, so kept
+/// counts would freeze; the flip is a changed identity in both directions.
+#[test]
+fn flipping_shared_changes_the_table_identity() {
+    let case = PeersCase::new();
+    let shared = compile(&case.src(PEERS_HEAD, PEERS_NODE, SHARED_TABLE), FILES).unwrap();
+    let unshared = SHARED_TABLE.replace("shared = true", "");
+    let unshared = compile(&case.src(PEERS_HEAD, PEERS_NODE, &unshared), FILES).unwrap();
+    let (s, u) = (
+        &shared.stick_tables()["per_ip"],
+        &unshared.stick_tables()["per_ip"],
+    );
+    assert!(s.same_identity(s));
+    assert!(u.same_identity(u));
+    assert!(!s.same_identity(u), "shared to unshared kept the table");
+    assert!(!u.same_identity(s), "unshared to shared kept the table");
+}
+
+/// Regression caught: `shared = true` with no `[peers]` compiles and silently shares nothing.
+#[test]
+fn peers_shared_table_needs_a_peers_section() {
+    let src = format!("{}\n{SHARED_TABLE}\n", listener(""));
+    peers_err(
+        &src,
+        "stick table \"per_ip\" is shared but there is no [peers] section",
+    );
+}
+
+/// Regression caught: more than 7 other nodes (8 with this one) is accepted.
+#[test]
+fn peers_lists_at_most_seven_other_nodes() {
+    let case = PeersCase::new();
+    let nodes = |n: usize| {
+        (0..n)
+            .map(|i| format!("[peers.nodes.n{i}]\naddr = \"192.0.2.{}:7946\"", 20 + i))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(compile(&case.src(PEERS_HEAD, &nodes(7), SHARED_TABLE), FILES).is_ok());
+    peers_err(
+        &case.src(PEERS_HEAD, &nodes(8), SHARED_TABLE),
+        "[peers] lists at most 7 other nodes",
+    );
+}
+
+/// Regression caught: this node listed as its own peer.
+#[test]
+fn peers_name_must_not_be_listed_under_nodes() {
+    let case = PeersCase::new();
+    let nodes = "[peers.nodes.edge-a]\naddr = \"192.0.2.12:7946\"";
+    peers_err(
+        &case.src(PEERS_HEAD, nodes, SHARED_TABLE),
+        "[peers] name \"edge-a\" is also listed under nodes",
+    );
+}
+
+/// Regression caught: a node or own name that cannot be a DNS SAN label is accepted.
+#[test]
+fn peers_names_must_be_dns_labels() {
+    let case = PeersCase::new();
+    for bad in ["Edge-B", "-edge", "edge-", "edge.b", "edge_b", ""] {
+        let nodes = format!("[peers.nodes.\"{bad}\"]\naddr = \"192.0.2.12:7946\"");
+        peers_err(
+            &case.src(PEERS_HEAD, &nodes, SHARED_TABLE),
+            &format!("[peers] node name \"{bad}\" must be a DNS label"),
+        );
+    }
+    let long = "a".repeat(64);
+    let nodes = format!("[peers.nodes.{long}]\naddr = \"192.0.2.12:7946\"");
+    peers_err(
+        &case.src(PEERS_HEAD, &nodes, SHARED_TABLE),
+        &format!("[peers] node name \"{long}\" must be a DNS label"),
+    );
+    let ok = "a".repeat(63);
+    let nodes = format!("[peers.nodes.{ok}]\naddr = \"192.0.2.12:7946\"");
+    assert!(compile(&case.src(PEERS_HEAD, &nodes, SHARED_TABLE), FILES).is_ok());
+    let head = "name = \"Edge_A\"\nbind = \"192.0.2.11:7946\"";
+    peers_err(
+        &case.src(head, PEERS_NODE, SHARED_TABLE),
+        "[peers] node name \"Edge_A\" must be a DNS label",
+    );
+}
+
+/// Regression caught: the peers listener shares a socket with a client listener.
+#[test]
+fn peers_bind_must_not_be_a_listener() {
+    let case = PeersCase::new();
+    let head = "name = \"edge-a\"\nbind = \"0.0.0.0:443\"";
+    peers_err(
+        &case.src(head, PEERS_NODE, SHARED_TABLE),
+        "[peers] bind 0.0.0.0:443 is also a listener",
+    );
+}
+
+/// Regression caught: a hostname (a DNS dependency) or a port-less address is accepted
+/// for `bind` or a node `addr`.
+#[test]
+fn peers_addresses_are_ip_and_port() {
+    let case = PeersCase::new();
+    for bad in ["edge-b.example.com:7946", "192.0.2.12", "192.0.2.12:0x"] {
+        let head = format!("name = \"edge-a\"\nbind = \"{bad}\"");
+        peers_err(
+            &case.src(&head, PEERS_NODE, SHARED_TABLE),
+            "[peers] bind must be an IP address and port",
+        );
+        let nodes = format!("[peers.nodes.edge-b]\naddr = \"{bad}\"");
+        peers_err(
+            &case.src(PEERS_HEAD, &nodes, SHARED_TABLE),
+            "[peers] nodes.edge-b.addr must be an IP address and port",
+        );
+    }
+}
+
+/// Regression caught (M8): a node `addr` with port 0 is accepted. Nothing listens on port
+/// 0, so the dial loop would try it for ever and the node would never be linked. `bind`
+/// may keep port 0: the system then picks the port.
+#[test]
+fn peers_node_addr_refuses_port_zero() {
+    let case = PeersCase::new();
+    for bad in ["192.0.2.12:0", "[2001:db8::12]:0"] {
+        let nodes = format!("[peers.nodes.edge-b]\naddr = \"{bad}\"");
+        peers_err(
+            &case.src(PEERS_HEAD, &nodes, SHARED_TABLE),
+            "[peers] nodes.edge-b.addr must not use port 0",
+        );
+    }
+    let head = PEERS_HEAD.replace(":7946", ":0");
+    assert_ne!(head, PEERS_HEAD, "the head has no port to replace");
+    assert!(compile(&case.src(&head, PEERS_NODE, SHARED_TABLE), FILES).is_ok());
+}
+
+/// Regression caught: a missing certificate, key or CA file passes `validate` and fails
+/// only when the link first starts.
+#[test]
+fn peers_files_must_exist() {
+    let case = PeersCase::new();
+    std::fs::remove_file(case.dir.path().join("ca.crt")).unwrap();
+    let e = errs(&case.src(PEERS_HEAD, PEERS_NODE, SHARED_TABLE));
+    assert!(
+        e.iter()
+            .any(|d| d.message.starts_with("[peers] ca ") && d.message.contains("ca.crt")),
+        "{e:?}"
+    );
+}
+
+/// Regression caught: a shared table that holds only `conn_cur` is accepted, though that
+/// counter is never sent.
+#[test]
+fn peers_shared_table_must_store_a_shareable_counter() {
+    let case = PeersCase::new();
+    let table = SHARED_TABLE.replace("[\"http_req_rate(1m)\", \"conn_cur\"]", "[\"conn_cur\"]");
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table),
+        "stick table \"per_ip\" stores only conn_cur, which is never shared",
+    );
+}
+
+/// Regression caught: a shared rate window under 10 s (clock error would be a large part
+/// of it) is accepted.
+#[test]
+fn peers_shared_table_window_is_at_least_ten_seconds() {
+    let case = PeersCase::new();
+    let with = |w: &str| SHARED_TABLE.replace("http_req_rate(1m)", w);
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &with("http_req_rate(9s)")),
+        "stick table \"per_ip\" is shared and has a window under 10 seconds",
+    );
+    peers_err(
+        &case.src(
+            PEERS_HEAD,
+            PEERS_NODE,
+            &with("http_req_rate(1m)\", \"http_err_rate(5s)"),
+        ),
+        "stick table \"per_ip\" is shared and has a window under 10 seconds",
+    );
+    assert!(
+        compile(
+            &case.src(PEERS_HEAD, PEERS_NODE, &with("http_req_rate(10s)")),
+            FILES
+        )
+        .is_ok()
+    );
+    // An unshared table keeps its short window.
+    let local = with("http_req_rate(1s)").replace("shared = true", "");
+    assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &local), FILES).is_ok());
+}
+
+/// Regression caught: a shared table the peer hello cannot carry compiles. A name over 64
+/// bytes or with a control character fails the hello, so no link of the node ever comes
+/// up; past 64 shared tables the rest are silently not shared. Unshared tables are free.
+#[test]
+fn peers_shared_tables_must_fit_the_hello() {
+    let case = PeersCase::new();
+    let table = |name: &str, shared: bool| {
+        format!(
+            "[stick_tables.{name}]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\"]\n\
+             size = 100\nexpire = \"2m\"\n{}\n",
+            if shared { "shared = true" } else { "" }
+        )
+    };
+    let fits = "t".repeat(64);
+    let long = "t".repeat(65);
+    assert!(
+        compile(
+            &case.src(PEERS_HEAD, PEERS_NODE, &table(&fits, true)),
+            FILES
+        )
+        .is_ok()
+    );
+    assert!(
+        compile(
+            &case.src(PEERS_HEAD, PEERS_NODE, &table(&long, false)),
+            FILES
+        )
+        .is_ok()
+    );
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table(&long, true)),
+        &format!(
+            "stick table {long:?} is shared and its name is longer than 64 bytes or holds a \
+             control character"
+        ),
+    );
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table("\"a\\tb\"", true)),
+        "stick table \"a\\tb\" is shared and its name is longer than 64 bytes or holds a \
+         control character",
+    );
+    // An empty name is refused by the hello too, and is told what is wrong with it.
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &table("\"\"", true)),
+        "stick table \"\" is shared and its name is empty",
+    );
+    let many = |n: usize| -> String { (0..n).map(|i| table(&format!("t{i}"), true)).collect() };
+    assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &many(64)), FILES).is_ok());
+    peers_err(
+        &case.src(PEERS_HEAD, PEERS_NODE, &many(65)),
+        "at most 64 stick tables can be shared",
+    );
+    // 65 tables of which 64 are shared is fine.
+    let mixed = format!("{}{}", many(64), table("local", false));
+    assert!(compile(&case.src(PEERS_HEAD, PEERS_NODE, &mixed), FILES).is_ok());
+}
+
+/// Regression caught: `[peers]` with no shared table is an error (it is a warning), or
+/// raises no warning at all.
+#[test]
+fn peers_without_a_shared_table_is_only_a_warning() {
+    let case = PeersCase::new();
+    let unshared = SHARED_TABLE.replace("shared = true", "");
+    let src = case.src(PEERS_HEAD, PEERS_NODE, &unshared);
+    assert!(compile(&src, FILES).is_ok());
+    let config = parse_str(&src, Path::new("t.toml")).unwrap();
+    assert_eq!(
+        anvil_policy::peers_warnings(&config),
+        ["[peers] is set but no stick table is shared"]
+    );
+    let shared = parse_str(
+        &case.src(PEERS_HEAD, PEERS_NODE, SHARED_TABLE),
+        Path::new("t.toml"),
+    )
+    .unwrap();
+    assert!(anvil_policy::peers_warnings(&shared).is_empty());
+}

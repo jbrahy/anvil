@@ -30,10 +30,15 @@ fn validate_kitchen_sink_example_ok() {
     ));
 
     let run = root.join("run");
-    for dir in ["admin", "extra", "www"] {
+    for dir in ["admin", "extra", "www", "peers"] {
         std::fs::create_dir_all(run.join(dir)).unwrap();
     }
     std::fs::write(run.join("www/404.html"), "not found").unwrap();
+    // `[peers]` names its certificate, key and CA; `validate` checks they exist. The
+    // repository holds no key, so these are empty placeholders.
+    for file in ["edge-a.crt", "edge-a.key", "ca.crt"] {
+        std::fs::write(run.join("peers").join(file), "").unwrap();
+    }
     let config = root.join(example).join("anvil.toml");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text.replace(RUN_DIR, run.to_str().unwrap())).unwrap();

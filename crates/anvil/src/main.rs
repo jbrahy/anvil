@@ -41,7 +41,7 @@ enum Command {
     /// Exits 0 when the response says ok, else 1.
     Admin {
         /// show-config, show-certs, show-maps, show-stick, show-server, show-capacity,
-        /// show-upstreams, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
+        /// show-upstreams, show-peers, reload, reload-map, renew-cert, set-server or drain. (upgrade-handoff is spoken by
         /// `anvil run --upgrade-from`, not by this command.)
         cmd: String,
         /// The command's fields, as `--field value` pairs.
@@ -199,6 +199,10 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
         tracing::warn!("{w}");
     }
     for w in policy.trusted_proxy_warnings() {
+        tracing::warn!("{w}");
+    }
+    // `[peers]` with nothing shared still opens its listener and dials every node.
+    for w in anvil_policy::peers_warnings(&loaded.config) {
         tracing::warn!("{w}");
     }
     // Read now: counting the CPUs reads cgroup and /proc files the sandbox may not allow.
@@ -602,13 +606,43 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 "ok: {} listeners, {} sites, {} upstreams, {} maps ({} entries), {} lists ({} entries)",
                 s.listeners, s.sites, s.upstreams, s.maps, s.map_entries, s.lists, s.list_entries
             );
+            if let Some(p) = loaded.config.peers.as_ref().filter(|p| !p.nodes.is_empty()) {
+                // One node's config cannot show whether the others list it.
+                let others = p.nodes.len();
+                let s = if others == 1 { "" } else { "s" };
+                println!(
+                    "peers: {} and {others} other node{s}; the node list must be a full mesh \
+                     (every node lists every other node), which validate cannot check from \
+                     one node's config",
+                    p.name
+                );
+            }
             if verbose {
+                // This node and the others: in the steady state, one origin each.
+                let nodes = loaded
+                    .config
+                    .peers
+                    .as_ref()
+                    .map_or(1, |p| p.nodes.len() + 1);
                 for (name, spec) in policy.stick_tables() {
-                    println!(
+                    let about = format!(
                         "table {name}: up to {} entries, about {} bytes",
                         spec.table.size,
-                        spec.estimated_bytes()
+                        spec.estimated_bytes(nodes)
                     );
+                    if spec.shared {
+                        // A restart or an upgrade adds an origin for a while; an entry
+                        // never holds more than `MAX_ORIGINS`.
+                        let most = anvil_stick::MAX_ORIGINS;
+                        let s = if nodes == 1 { "" } else { "s" };
+                        println!(
+                            "{about} (shared by {nodes} node{s}; at most {} bytes with {most} \
+                             origins an entry)",
+                            spec.estimated_bytes(most)
+                        );
+                    } else {
+                        println!("{about}");
+                    }
                 }
             }
             if policy.has_acme() {
@@ -618,6 +652,9 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 cert_warnings(acme, &policy, verbose);
             }
             for w in anvil_policy::path_var_warnings(&loaded.config) {
+                eprintln!("warning: {w}");
+            }
+            for w in anvil_policy::peers_warnings(&loaded.config) {
                 eprintln!("warning: {w}");
             }
             for w in policy.trusted_proxy_warnings() {

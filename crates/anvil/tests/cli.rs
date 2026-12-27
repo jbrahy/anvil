@@ -804,6 +804,104 @@ fn validate_prints_table_memory() {
     );
 }
 
+/// `validate -v` costs a `shared` table with one set of windows per configured node, and
+/// says what it comes to at the 16 origins an entry can hold. Regression: a shared table
+/// printed at the unshared figure (it holds several times that), a figure that does not
+/// grow with the node count, or an unshared table's line changed by `[peers]`.
+#[test]
+fn validate_prints_shared_table_memory_at_the_node_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(DIR), tmp.path());
+    let cfg = tmp.path().join("anvil.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    // `validate` asks only that the three files exist.
+    let keys = tmp.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    for f in ["edge-a.crt", "edge-a.key", "ca.crt"] {
+        std::fs::write(keys.join(f), "").unwrap();
+    }
+    let table = |name: &str, shared: bool| {
+        format!(
+            "\n[stick_tables.{name}]\nkey = \"src_ip\"\nstore = [\"http_req_rate(1m)\", \
+             \"conn_cur\"]\nsize = 1000\nexpire = \"2m\"\nshared = {shared}\n"
+        )
+    };
+    let verbose = |nodes: &[&str]| {
+        let k = keys.display();
+        let mut src = format!(
+            "{base}\n[peers]\nname = \"edge-a\"\nbind = \"127.0.0.1:7946\"\n\
+             cert = \"{k}/edge-a.crt\"\nkey = \"{k}/edge-a.key\"\nca = \"{k}/ca.crt\"\n"
+        );
+        for (i, n) in nodes.iter().enumerate() {
+            src.push_str(&format!(
+                "\n[peers.nodes.{n}]\naddr = \"127.0.0.1:{}\"\n",
+                7947 + i
+            ));
+        }
+        src.push_str(&table("alone", false));
+        src.push_str(&table("per_ip", true));
+        std::fs::write(&cfg, src).unwrap();
+        let out = anvil()
+            .args(["validate", "-v"])
+            .arg(&cfg)
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    // Unshared: 1000 x (320 base + 16 key header + 16 key + 24 rate + 8 conn) = 384000.
+    // Shared adds, per entry, 80 and per origin 80 + 32 for its one shared window: with
+    // two nodes 80 + 2 x 112, with three 80 + 3 x 112, at 16 origins 80 + 16 x 112.
+    let two = verbose(&["edge-b"]);
+    assert!(
+        two.contains(
+            "table per_ip: up to 1000 entries, about 688000 bytes (shared by 2 nodes; at \
+             most 2256000 bytes with 16 origins an entry)\n"
+        ),
+        "{two}"
+    );
+    assert!(
+        two.contains("table alone: up to 1000 entries, about 384000 bytes\n"),
+        "{two}"
+    );
+    // M1: with a node listed, one line says what `validate` cannot check.
+    let mesh = |others: &str| {
+        format!(
+            "peers: edge-a and {others}; the node list must be a full mesh (every node lists \
+             every other node), which validate cannot check from one node's config\n"
+        )
+    };
+    assert_eq!(two.matches("full mesh").count(), 1, "{two}");
+    assert!(two.contains(&mesh("1 other node")), "{two}");
+    let plain = anvil().arg("validate").arg(&cfg).assert().success();
+    let plain = String::from_utf8(plain.get_output().stdout.clone()).unwrap();
+    assert!(
+        plain.contains(&mesh("1 other node")),
+        "also without -v: {plain}"
+    );
+    let three = verbose(&["edge-b", "edge-c"]);
+    assert!(three.contains(&mesh("2 other nodes")), "{three}");
+    assert!(
+        three.contains(
+            "table per_ip: up to 1000 entries, about 800000 bytes (shared by 3 nodes; at \
+             most 2256000 bytes with 16 origins an entry)\n"
+        ),
+        "{three}"
+    );
+    // No other node yet: this process's origin alone.
+    let one = verbose(&[]);
+    assert!(!one.contains("full mesh"), "no node is listed: {one}");
+    assert!(
+        one.contains("about 576000 bytes (shared by 1 node; at most 2256000 bytes"),
+        "{one}"
+    );
+    // The most nodes a config can name: this one and 7 others.
+    let eight = verbose(&["b", "c", "d", "e", "f", "g", "h"]);
+    assert!(
+        eight.contains("about 1360000 bytes (shared by 8 nodes; at most 2256000 bytes"),
+        "{eight}"
+    );
+}
+
 const HAPROXY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../anvil-haproxy/tests/fixtures"

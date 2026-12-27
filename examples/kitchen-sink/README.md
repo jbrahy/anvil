@@ -15,8 +15,11 @@ to the working directory).
 
 ```bash
 mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra \
-  /tmp/anvil-kitchen-sink/www
+  /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers
 echo 'not found' > /tmp/anvil-kitchen-sink/www/404.html
+# [peers] names a certificate, key and CA; validate checks they exist. Empty placeholders do.
+touch /tmp/anvil-kitchen-sink/peers/edge-a.crt /tmp/anvil-kitchen-sink/peers/edge-a.key \
+  /tmp/anvil-kitchen-sink/peers/ca.crt
 cargo run -q -p anvil -- validate examples/kitchen-sink/anvil.toml       # prints "ok: ..."
 cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # tables, certificates, sandbox
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml

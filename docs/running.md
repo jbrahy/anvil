@@ -1875,7 +1875,8 @@ or the exchange fails, and 2 on bad arguments. `--socket` defaults to
 | `show-config` | none | `config`, `loaded_at`, the counts `validate` prints, `policy_hash`, `drain` (`serving`, `draining`, `drained`), `client_connections`, `upgrade` (`none`, `under_way`, `committed`), `instance` (a random id of the process). |
 | `show-certs` | none | The certificate plan (`acme`, `names`, `planned`, `issuable`, `unissuable`) and `certificates`: `name`, `status` (`valid`, `renewing`, `error`), `not_after`, `last_attempt`. |
 | `show-maps` | none | `maps` and `lists`: `name`, `file`, `entries`. Never an entry. |
-| `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`. Never a key. |
+| `show-stick` | none | `tables`: `table`, `size`, `entries`, `evictions`, `totals`, and for a [`shared`](#peers) table `shared`: the counts `resets`, `too_far_ahead`, `origins_full`, `folds` (see [Clocks](#clocks) and [Restart, reload and upgrade](#restart-reload-and-upgrade)). Never a key. |
+| `show-peers` | none | This node's `node` name and `incarnation`, and `peers`: `node`, `state` (`up`, `connecting`, `down`), `since_last_message_ms`, `clock_offset_ms`, `queue`, `resyncs`, `tables_agreed`, `tables_refused`, `updates_ignored`, `disconnects`. Node names and numbers only; without `[peers]`, an empty `peers`. See [`show-peers`](#show-peers). |
 | `show-server` | none | `servers`: `upstream`, `address`, `role` (`normal` or `backup`), `state` (health: `up` or `down`), `admin_state` (`up`, `down`, `drain`), `open_connections`. |
 | `show-upstreams` | none | `upstreams`: `name`, `limit`, `in_flight`, `connections`, `connection_cap`, `max_connections` (or null), `client_share`, `baseline_ms`, `last_p50_ms` (null until learned), `state` (`warmup`, `slow_start`, `steady`, `probing`), `refused_overload`, `refused_client`, `refused_connections`, `overload_signals`, `probes`, `on_backups` (`true` from a request given to a backup server until a normal server that is still usable answers one, see [Backup servers](#backup-servers)). See [Adaptive upstream limit](#adaptive-upstream-limit). |
 | `show-capacity` | none | The [admission](#connection-admission) state: `fd_limit`, `fd_reserve`, `sockets_held`, `memory_source` (`cgroup`, `host` or `none`), `memory_limit`, `memory_available`, `memory_sample_age_ms`, `memory_samples`, the refusal counters `refused_ceiling`, `refused_descriptors`, `refused_memory`, and `max_connections` (the ceiling, or null when unset). A number that does not apply, such as memory on macOS, is null. |
@@ -2052,7 +2053,13 @@ What the new process takes and what it does not:
   new bind that overlaps an old one without being equal to it is bound fresh while the old
   process still holds the port; expect that to fail the upgrade with address in use on Linux.
 - **Stick tables start empty**, upstream health starts fresh and every `set-server` state is
-  `up` again.
+  `up` again. A [`shared`](#peers) table starts empty too, and gets the node's counts back from
+  the other nodes once its link is up.
+- With `[peers]`, the peers listener is not handed over: the new process binds its own on the
+  same address and reads the peer certificate, key and CA fresh, and both processes are linked
+  to the other nodes until the old one exits. See
+  [Restart, reload and upgrade](#restart-reload-and-upgrade), which also says what the new
+  process of a higher-named node does without for its first 3 seconds.
 - ACME stops in the old process at the handoff and starts in the new one after that.
 - The new `admin_socket` path may be the same (the new process takes it over once committed)
   or another one.
@@ -2196,6 +2203,9 @@ itself. When it is, each of these is required, and failing one is a startup erro
   left over;
 - each is a TCP socket that is listening (on macOS the listening state is not checked).
 
+The `[peers]` listener is not a `bind` in this sense: anvil always binds it itself, and a passed
+socket on its address is a socket left over (`systemd passed sockets no listener binds: ...`).
+
 With `--upgrade-from`, sockets systemd passed are closed. systemd keeps its own copy of each
 socket, so expect a drained or removed listener to queue new connections instead of refusing
 them, and change the `.socket` unit together with any change to the binds, or the next start
@@ -2274,7 +2284,8 @@ startup and reload check this in every mode); `/` is refused.
 1. The config is loaded and compiled.
 2. Listeners are bound, or taken from systemd. Ports below 1024 need their privilege here.
 3. The certificate store is loaded (the `[acme] store` is created if absent), the DNS provider
-   credentials and ACME trust roots are read, and the admin socket is made.
+   credentials and ACME trust roots are read, and the admin socket is made. With
+   [`[peers]`](#peers), its certificate, key and CA are read and its address is bound.
 4. While the process still has one thread: the envelope is built and checked; with glibc, unless
    `mode = "off"`, one lookup of the reserved name `warmup.invalid` is made, so the C library
    loads its name service modules now and not under seccomp (this sends one query, A and AAAA,
@@ -2364,6 +2375,14 @@ How paths are granted:
 
 Outgoing connections are not restricted: upstreams, ACME, DNS, x402 and the click server use
 arbitrary addresses.
+
+**`[peers]` adds nothing to the envelope**: no path and no port. Its `cert`, `key` and `ca` are
+read and its `bind` is bound once, before anvil confines itself, and a reload that changes one of
+them is [refused](#restart-reload-and-upgrade) in every mode. Dialing the other nodes is an
+outgoing connection. So the confined process cannot open the node's private key again, **unless
+the key sits inside a path that is granted for another reason**, and the config file's directory
+always is: keep the peer files in a directory of their own, outside it (see
+[Certificates](#certificates)).
 
 ### The admin socket needs its own directory
 
@@ -2478,7 +2497,9 @@ A binary upgrade does not hand the sandbox over. The new process loads its confi
 from that config, and only then takes the sockets over, so it can add paths and ports. It may
 connect to the old admin socket, signal the old pid with signal 0 only, and notify systemd. It has
 no capabilities by then: **a privileged address the old process does not hand over cannot be
-bound**, and the upgrade fails before the old process stops serving. Restart instead.
+bound**, and the upgrade fails before the old process stops serving. Restart instead. The
+`[peers]` listener is not a handed socket: the new process binds it in step 3 of its own
+[startup](#startup-order), before it confines itself.
 
 ### Diagnosing a seccomp kill
 
@@ -2534,9 +2555,9 @@ A rule with `track` counts a request; a rule with a `rate` matcher compares a co
 terminal action (`deny` or `tarpit`) does the limiting. A runnable loopback config with every shape below is
 [`examples/rate-limits/anvil.toml`](../examples/rate-limits/anvil.toml) (validate it; do not run it against
 real traffic as is).
-Counts live in one process: they are not shared between nodes (that is phase 5). The admin command
-`show-stick` shows each table's counts, never a key (see [Commands](#commands)); no command clears a table,
-by design.
+Counts live in one process, unless a table is `shared` with other anvil nodes: see [Peers](#peers). The
+admin command `show-stick` shows each table's counts, never a key (see [Commands](#commands)); no command
+clears a table, by design.
 
 ### Tables
 
@@ -2556,6 +2577,7 @@ ipv6_prefix = 64
 | `size` | required | 1 to 10,000,000 entries. A hard bound: a full table evicts, it never grows. |
 | `expire` | required | 1 second to 168 hours, and at least the table's longest window. An entry untouched for this long is dropped. |
 | `ipv6_prefix` | 64 | 32 to 128, and only for `src_ip` keys. |
+| `shared` | false | `true` shares the table's rates and `gpc` counters with the `[peers]` nodes. Needs `[peers]`, a counter other than `conn_cur`, and windows of at least 10 seconds. See [Peers](#peers). |
 
 Counters in `store`:
 
@@ -2563,7 +2585,8 @@ Counters in `store`:
 - `http_err_rate(<window>)`: tracked requests answered with a 4xx or 5xx status (see "Counting rules").
 - `conn_cur`: connections currently open that tracked this key. A connection counts once per table, under the
   first key it tracked there, however many requests or HTTP/2 streams it carries. An entry held by an open
-  tracked connection is never evicted (see "Memory and eviction").
+  tracked connection is never evicted (see "Memory and eviction"). In a `shared` table `conn_cur` still
+  counts this process's connections only: it is never shared between nodes.
 - `gpc(<n>)`: `n` general-purpose counters, 1 to 8, raised by `inc_gpc`. Indexes are 0-based (`gpc(3)` gives
   `gpc[0]` to `gpc[2]`). A `gpc` counter is a rate over the table's longest window, so a table that stores
   `gpc` must also store `http_req_rate` or `http_err_rate`.
@@ -2649,10 +2672,27 @@ and room for the table's storage growing in doubling steps), plus the key and it
 var keys are costed at 256 bytes), plus the counters. For example `table per_ip: up to 100000 entries, about
 37600000 bytes` for one request-rate counter; real use is usually lower.
 
+A [`shared`](#peers) table holds more: every entry keeps one set of windows for each origin, which is each
+running process of each node that counted the key. The estimate adds 80 bytes per entry, and per origin 80
+bytes plus 32 for each shared counter (each rate, and each `gpc`; never `conn_cur`). `validate -v` prints
+it with one origin per configured node, this one included, and then what the table comes to if every entry
+held the 16 origins an entry can hold, which is the bound:
+
+```text
+table per_ip: up to 100000 entries, about 68800000 bytes (shared by 2 nodes; at most 225600000 bytes with 16 origins an entry)
+```
+
+The first figure is the steady state. A restart or a binary upgrade of a node adds an origin to the
+entries it counted. The old origin stops counting toward a read once its windows have aged out, but its
+memory stays with the entry until the entry expires or is evicted, or until another origin takes its place.
+An entry keeps at most 2 origins of one node, so 16 is 8 nodes with 2 each.
+Size the host for the first figure with room toward the second. An unshared table's line and figure are
+the same with or without `[peers]`.
+
 ### Reload
 
-A table whose `key`, `store` (as a set; order does not matter), `ipv6_prefix` and `size` are unchanged keeps
-its counts across a reload. A changed `expire` applies to the kept entries. A changed or removed table is
+A table whose `key`, `store` (as a set; order does not matter), `ipv6_prefix`, `size` and `shared` are
+unchanged keeps its counts across a reload. A changed `expire` applies to the kept entries. A changed or removed table is
 dropped, and a new one starts empty. A request already in flight keeps the tables it started with. A change to
 `[global.limits]`, including `max_tarpit`, is refused on reload and takes a restart.
 
@@ -2749,6 +2789,500 @@ then = [{ track = "scanners" }]
 match = { rate = { table = "scanners", counter = "http_err_rate", above = 20 } }
 then = [{ tarpit = { status = 429, delay = "10s" } }]
 ```
+
+## Peers
+
+Two to eight anvil nodes can share the counters of chosen stick tables, so that a limit holds across the
+nodes whichever of them a client reaches, and survives a restart or a binary upgrade of one of them. Each
+node keeps its own tables and sends the others what it counted, over TLS with a certificate on both sides.
+Nothing else is shared (see [What this is not](#what-this-is-not)). A config without `[peers]` opens no
+extra socket and behaves as before.
+
+```toml
+[peers]
+name = "edge-a"                      # this node; must match its own certificate
+bind = "10.0.0.11:7946"
+cert = "/etc/anvil-peers/edge-a.crt"
+key  = "/etc/anvil-peers/edge-a.key"
+ca   = "/etc/anvil-peers/ca.crt"     # the only issuer trusted for peer links
+
+[peers.nodes.edge-b]
+addr = "10.0.0.12:7946"
+
+[stick_tables.per_ip]
+key = "src_ip"
+store = ["http_req_rate(1m)", "conn_cur"]
+size = 100_000
+expire = "2m"
+shared = true                        # default false
+```
+
+The other node has the same table and the mirror image of the rest:
+
+```toml
+[peers]
+name = "edge-b"
+bind = "10.0.0.12:7946"
+cert = "/etc/anvil-peers/edge-b.crt"
+key  = "/etc/anvil-peers/edge-b.key"
+ca   = "/etc/anvil-peers/ca.crt"
+
+[peers.nodes.edge-a]
+addr = "10.0.0.11:7946"
+```
+
+| Field | Bounds |
+|---|---|
+| `name` | This node's name: 1 to 63 of `a-z`, `0-9` and `-`, not starting or ending with `-`. Its certificate must carry it as a DNS name. |
+| `bind` | The peers listener, a literal `ip:port` (no host name, no default port). Never a client listener's address. |
+| `cert` | A PEM certificate chain; the first certificate is this node's. |
+| `key` | Its private key in PEM (PKCS#8, PKCS#1 or SEC1), not encrypted, alone in the file. |
+| `ca` | One or more PEM certificates: the only issuers trusted for peer links. |
+| `[peers.nodes.<name>]` `addr` | Another node's name (same rule as `name`) and its peers listener, a literal `ip:port`; port 0 is refused (`must not use port 0`). At most 7. |
+
+All six are required except `nodes`, and there is no other setting: no cleartext mode, no way to skip
+verification, nothing to tune.
+
+No [static root](#static_files) may be, hold or sit inside the directory of `cert`, `key` or `ca`, or,
+for one that is a symbolic link, the directory holding the file it leads to: `validate`, startup and every reload refuse
+such a config.
+Relative `cert`, `key` and `ca` paths are taken from the working directory, not from the config file's
+directory, so run `anvil validate` from the directory the service starts in. The check is made when a
+config is loaded, so a link repointed later is not seen until the next load, which checks where the link
+leads then, not the file a running node read at start.
+
+- `anvil validate` checks the names and addresses and that the three files exist. It does not open them:
+  a certificate without the node's name, a key that does not match and a CA file that does not parse are
+  found by `anvil run`, which then does not start (`error: [peers] cert <path>: does not carry this node's
+  name "edge-a" as a DNS SAN`, exit 1). An expired certificate is not found at start either: it loads, and
+  the links fail with `reason=tls handshake failed` (see [Log lines](#peer-log-lines)).
+- `validate` refuses a `bind` equal to a listener's `bind` (`[peers] bind ... is also a listener`). The two
+  are compared as addresses, exactly: `0.0.0.0:443` beside a listener on `127.0.0.1:443` is not caught. Keep
+  the peers port away from every client port yourself.
+- `shared = true` needs `[peers]`. `[peers]` with no shared table is accepted with a warning (`[peers] is
+  set but no stick table is shared`): the listener opens and the nodes link up for nothing.
+- anvil binds the peers listener itself, always, also when systemd passes the client listeners by
+  [socket activation](#systemd): do not put the peers address in the `.socket` unit.
+- The listener is bound with `SO_REUSEPORT`, which is what lets the two processes of a
+  [binary upgrade](#restart-reload-and-upgrade) hold it together. A second process of the same user can
+  therefore bind the same address without an error. **Never run two different configs with the same
+  `[peers] bind`**: each would get part of the other's connections.
+- The peers listener is not a client listener: it serves no HTTP, and `max_connections`, the per-address
+  cap and the admission check do not apply to it. It has its own fixed limits (see
+  [Lag, limits and unreachable peers](#lag-limits-and-unreachable-peers)).
+
+### Certificates
+
+Peer links trust one private CA and nothing else: not the system roots, not a public CA, not the
+certificates anvil serves to clients. Make the CA once, then one key and certificate per node. A node's
+certificate must carry **the node's `name` as a DNS name in its subject alternative name**; the subject
+itself is not read. With `openssl` (OpenSSL 3 and 4 and LibreSSL take these as written):
+
+```sh
+mkdir -p /etc/anvil-peers && chmod 700 /etc/anvil-peers && cd /etc/anvil-peers
+umask 077
+
+# The CA: once.
+openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -new -key ca.key -subj "/CN=anvil peers CA" -out ca.csr
+printf 'basicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign\n' > ca.ext
+openssl x509 -req -in ca.csr -signkey ca.key -sha256 -days 3650 -extfile ca.ext -out ca.crt
+
+# A node: once per node, with its name in place of edge-a.
+openssl ecparam -name prime256v1 -genkey -noout -out edge-a.key
+openssl req -new -key edge-a.key -subj "/CN=edge-a" -out edge-a.csr
+printf 'subjectAltName = DNS:edge-a\nextendedKeyUsage = serverAuth, clientAuth\n' > edge-a.ext
+openssl x509 -req -in edge-a.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days 825 \
+  -extfile edge-a.ext -out edge-a.crt
+
+openssl verify -CAfile ca.crt edge-a.crt
+openssl x509 -in edge-a.crt -noout -text | grep -A1 'Subject Alternative Name'
+rm -f ./*.csr ./*.ext
+```
+
+The last two commands must print `edge-a.crt: OK` and `DNS:edge-a`. Each node gets `ca.crt`, its own
+`.crt` and its own `.key`, readable by the user anvil runs as and by no one else. No node needs another
+node's key, and none needs `ca.key`: keep it off the nodes, with `ca.srl` (the serial number counter
+`openssl` writes beside it).
+
+- **A node's key is its identity.** Whoever holds it can connect as that node from any address, take the
+  place of its honest link, receive the keys the other nodes send (client addresses, header values), and
+  raise any client's count on every node. Whoever holds `ca.key` can do that as every node. Neither can
+  lower a stored count. Either can make counts disappear, though: sending counts for enough keys of its
+  own fills a shared table, and a full table evicts other clients' entries with their counts (see
+  [Memory and eviction](#memory-and-eviction)).
+- **Keep these files in a directory of their own, outside the config file's directory.** anvil reads them
+  once, before it [confines itself](#the-envelope), and the sandbox then grants nothing for them. But it
+  does grant the config file's whole directory, read-only, with everything below it: a key at
+  `/etc/anvil/peers/edge-a.key` beside a config at `/etc/anvil/anvil.toml` would stay readable by the
+  running process. Hence `/etc/anvil-peers/` here, beside the config's directory and not inside it.
+- **A both-way extended key usage.** If a certificate has an extended key usage at all, it needs both
+  `serverAuth` and `clientAuth`: a node is the client on some links and the server on others. With one
+  missing, a link comes up from one side only, 3 seconds late, or not at all.
+- **Write EC keys with `ecparam` as above.** A key that spells its curve out in full (LibreSSL's
+  `genpkey` does) is refused at start as `does not match the certificate`.
+- **anvil does not renew these.** They are checked when a link connects, not while it is up: a link
+  already up outlives its certificate's expiry, and the next reconnect fails. Reissue before the end date.
+- **A new certificate takes a restart or a binary upgrade.** The three files are read once, at start. A
+  [reload](#restart-reload-and-upgrade) does not read them again, even at the same paths, and says so.
+- **To change the CA**, put the old and the new CA certificate together in `ca.crt` on every node and
+  restart each, then give each node a certificate from the new CA and restart it, then take the old CA out.
+
+### Full mesh, at most 8 nodes
+
+**Every node lists every other node, and every pair needs a direct link.** A node sends what it counted
+itself, and gives a node back what that node counted earlier; it never passes on a third node's counts. So
+with `edge-a` linked to `edge-b` and `edge-b` to `edge-c` but no link between `edge-a` and `edge-c`, those
+two never see each other's counts. `validate` sees one node's config and cannot check this, and says so
+in one line whenever a node is listed (`peers: edge-a and 1 other node; the node list must be a full mesh
+...`): read `show-peers` on every node after a change.
+
+- At most 8 nodes, this one included: `validate` refuses more than 7 `[peers.nodes]`
+  (`[peers] lists at most 7 other nodes`), and a node's own name among them.
+- Each pair keeps one connection. **The node with the lower name dials first** (names are compared as
+  text, so `edge-a` dials `edge-b`), and tries again after a failure with a delay that starts at 250 ms and
+  doubles up to 10 seconds. A higher-named process that has had no link to a node for 3 seconds dials too,
+  and once a link it dialed itself has ended it redials with those delays. Whichever way a link came about,
+  it carries counts both ways.
+- A node is accepted only if its certificate chains to `ca`, carries the name it claims as a DNS name, and
+  that name is one of this node's `[peers.nodes]`. A node that lists this one but is not listed here keeps
+  dialing and is refused each time (`peer refused ... reason=not a configured node`, at most one such line
+  in 10 seconds).
+- The nodes must agree on each shared table (see below) and should run the same rules in front of it: a
+  `set_real_ip` rule on one node only counts the same client under two keys.
+
+### What is shared
+
+For a table with `shared = true`: `http_req_rate`, `http_err_rate` and every `gpc`. A read on any node is
+the sum of what every node counted.
+
+- **`conn_cur` is never shared.** It counts the connections open on this process, and a `rate` on it reads
+  that local number on every node. So a per-client connection limit is per node: a cluster of N nodes
+  allows a client N times as many connections. A table that stores only `conn_cur` cannot be shared
+  (`stores only conn_cur, which is never shared`).
+- **Tables are matched by name, and must be defined alike**: the same `key` (and header or variable name),
+  for `src_ip` the same `ipv6_prefix`, and the same shared counters with the same windows. Two nodes that
+  define a table differently do not exchange it; `show-peers` counts it under `tables_refused` and the log
+  says `peer tables not exchanged: definitions differ`. `size`, `expire` and `conn_cur` may differ. A table
+  that only one of two nodes shares is simply not exchanged between them.
+- An entry a peer's count made is an entry like any other: it counts toward `size`, is kept alive by new
+  counts from any node, and can evict another. `show-stick` `entries` includes them; its `totals` count
+  this process's own requests only.
+- At most 64 shared tables, each with a name of at most 64 bytes.
+- A shared table holds more per entry than an unshared one, and more with every node: see
+  [Memory and eviction](#memory-and-eviction).
+
+### Clocks
+
+**The nodes' clocks must be synchronized** (NTP or chrony, as on any cluster). A shared table numbers its
+windows from the wall clock, so that every node means the same minute by "this minute"; an unshared table
+does not use the wall clock at all.
+
+- When a link connects, the two nodes measure the difference between their clocks. If it is more than a
+  tenth of the shortest window of the tables they share, anvil logs `peer clock offset above a tenth of the
+  shortest shared window; synchronize the clocks` with `offset_ms` and `limit_ms` (6000 for a one-minute
+  window). **The link is not refused**: a count that is somewhat off is better than none. The warning means
+  the nodes disagree by that much about where a window begins, so shared counts are that much less exact;
+  fix the clocks. It is written when a link connects, not while the offset lasts.
+- `show-peers` shows the offset as `clock_offset_ms`. It is measured when a link connects and **not again
+  while the link is up**: after a clock is stepped, the number is stale until the link reconnects.
+- A count stamped more than one window ahead of this node's clock is ignored and counted in
+  `updates_ignored`. A count this node holds that turns out to be more than one window ahead of its own
+  clock (the clock was stepped back) is dropped: the one case in which a shared count goes down. So nodes
+  whose clocks are two windows or more apart stop sharing in effect: each enforces on its own count, and
+  `updates_ignored` rises on the node that is behind.
+- **A node restarted after its clock was stepped back does not get its earlier counts back.** A process
+  is known by the time it started, and a node takes no counts for a process of its own that started
+  later than itself, so what the earlier process counted is refused by the new one (and counted in its
+  `updates_ignored`). The other nodes keep those counts and enforce on them until they age out.
+- `show-stick` counts both for each shared table, since the table was made: `too_far_ahead` for the counts
+  ignored, and `resets` for the windows dropped. **A `resets` that rises means this node's clock was
+  stepped back and limited clients were given a new allowance**; neither should move on a healthy cluster.
+- **A shared table needs windows of at least 10 seconds.** Ordinary clock error is a large part of a
+  shorter window, so `validate` refuses it (`is shared and has a window under 10 seconds`). A short-window
+  limit stays per node, in an unshared table. A `gpc` counter uses the table's longest window.
+
+### Lag, limits and unreachable peers
+
+A node sends its changes every 100 ms. Until a count arrives, the other nodes do not know of it.
+
+- **A limit can be exceeded by what a client sends during the lag: one 100 ms batch plus the network time,
+  on each node it uses.** A client that spreads its requests over N nodes can pass the limit by about N
+  times what it sends in that time. An exact limit takes one node; a shared one is close.
+- **With a peer unreachable, each node enforces on its own count plus the last counts it received**, which
+  age out with their windows. Nodes fully cut off from each other each allow the limit, so a client that
+  reaches all N gets up to N times the limit until the links return. When they do, each side sends its whole
+  tables again and the counts add up; nothing is counted twice.
+- A link sends at most 100 frames a second of at most 512 updates each, about 51,000 updates a second (an
+  update is one counter of one key). Up to 65,536 updates wait in a link's queue. Past that the queue is
+  dropped and the link sends its whole tables again instead (`peer send queue overflow: queue dropped, full
+  resync`): bounded memory, paid for with a later catch-up. While a link sends its whole tables, the
+  changes made meanwhile go out between the frames and are not held back, so the lag stays near one batch
+  as long as the nodes change fewer counts a second than a link carries. Above that pace the queue
+  overflows again and again, `resyncs` keeps rising, and the peer is as far behind as one pass over the
+  tables takes.
+- More than 200 frames arriving on a link within one second closes it (`peer flood: more than 200 frames a
+  second, link closed`), and it reconnects with the usual delay.
+
+Fixed limits, none configurable:
+
+| What | Limit |
+|---|---|
+| Nodes, this one included | 8 |
+| Links from one node | 2 (its two processes during a binary upgrade); a third replaces the oldest |
+| Batch interval | 100 ms |
+| One frame | 512 updates, 65,536 bytes |
+| Frames sent on a link | 100 a second |
+| Frames accepted on a link | 200 in any second |
+| Send queue of a link | 65,536 updates |
+| Keepalive | a ping every second; a link silent for 5 seconds is closed |
+| TLS handshake and hello | 5 seconds |
+| Handshakes under way at once | 2 from each configured node's address; 4 from all other addresses together |
+| Redial delay | 250 ms, doubling to 10 seconds, each shortened at random by up to half |
+| Origins in one entry | 2 of each node, 16 in all (see [Restart, reload and upgrade](#restart-reload-and-upgrade)) |
+
+### Restart, reload and upgrade
+
+Each running process counts under its own *origin*: the node's name plus the time the process started
+(`incarnation` in `show-peers`, in Unix milliseconds). A read sums every origin an entry holds.
+
+**Restart.** A restarted process is a new origin and starts with empty tables. As soon as a link connects,
+each side sends its whole shared tables: what this process counted, what the node's earlier processes
+counted, and what it holds *for the other node*. That is how the node gets its own earlier counts back,
+how a node restarted after it learns them too, and why **a restart does not reset a limit** while another
+node is up, nor does restarting the nodes one after another. The old origin stays beside the new one and
+ages out with its windows.
+
+- **Restart one node at a time, and wait until its links are `up` in `show-peers` and the tables have had
+  time to arrive (see the pace below) before the next.** A node passes on its earlier counts as it holds
+  them when a link connects. Two nodes restarted at the same
+  moment can each miss what the other counted before, even with a third node up (the third still has it
+  all, and enforces on it).
+
+- Until its first link is up, the restarted node enforces on what it has counted since the start alone. A
+  lower-named node dials at once; a higher-named one is dialed by its peers on their next attempt (up to 10
+  seconds apart by then) or dials itself after 3 seconds.
+- The tables arrive at the pace of a link, about 51,000 updates a second: a table with a million live keys
+  and one shared counter takes 20 seconds or more. More, because a resync carries the sender's own counts,
+  its earlier processes' and every origin it holds for the receiving node, each an update of its own.
+- **A process that exits does not send its last batch**: up to 100 ms of its counts, and whatever was still
+  queued, are lost to the other nodes.
+- Counts live in memory only. If every node is down at the same time, they are gone.
+- An entry holds at most 2 origins of one node, and 16 in all (8 nodes with 2 each), so no node can use
+  up another node's room, whatever it sends. Two is what a restart needs (the new process and the one
+  before it) and what a binary upgrade needs (the old process and the new one). The old origin has aged
+  out up to two windows later; it then adds nothing to a read, and the node's next origin takes its place.
+- **A node restarted or upgraded twice or more within two windows is counted low for that time.** A
+  process keeps its own running count and, as one, everything its node's earlier processes counted: for
+  each window the larger of their counts instead of the sum. It passes them on that way when a link
+  connects, and a node that held two of them apart keeps them as one from then on (at the latest when a
+  third origin of that node arrives while two are still live). The read is then short by the smaller of
+  the two, for that node's counts only, until they age out. It is never under the largest of them and
+  never above what was counted, and the other nodes' counts are not touched. Wait two windows between
+  restarts of one node where an exact count matters. `show-stick` counts each time it happens under
+  `folds`.
+- The 16 can only be passed when reloads have replaced nodes within two windows (a removed node's
+  origins stay until they age out). Then an aged origin is dropped for the new one; if none has aged, the
+  new origin's counts for that entry are refused and counted in `updates_ignored`, and in `show-stick`
+  under `origins_full`.
+
+**Reload.** A reload can add and remove `[peers.nodes]` and change an `addr`. Links to the nodes that stay
+are not touched unless a shared table was added, removed or replaced.
+
+- A table whose `shared` setting flips **starts empty**, like any table a
+  [reload replaces](#reload); every link then reconnects and sends everything again.
+- A removed node's link is closed and what it sent ages out. If that node still lists this one it keeps
+  dialing and is refused (see [Full mesh](#full-mesh-at-most-8-nodes)); take the node out of both configs.
+- **`name`, `bind`, `cert`, `key` and `ca` are fixed for the life of the process**, and so is having a
+  `[peers]` section at all. A reload that changes one is refused as a whole (`[peers] name, bind, cert, key
+  or ca changed; a peers listener change takes a restart (or a binary upgrade)`, or `[peers] was added` or
+  `was removed` with the same ending).
+- A reload does not read the three files again. When one of them no longer has the length and modification
+  time it had at start, every reload goes through and warns, naming the ones that changed: `[peers] cert,
+  key changed on disk since anvil started; this process keeps what it read then, and the new files take
+  effect after a restart (or a binary upgrade)`. The warning names settings, never a path. A tool that
+  rewrites identical files also triggers it, and a replacement of the same length with the same
+  modification time is not noticed.
+
+**Binary upgrade.** The peers listener is not handed over. The new process of a
+[binary upgrade](#binary-upgrade) binds its own on the same address and reads the three files fresh (so an
+upgrade, even to the same binary, loads a new certificate). It is a new origin with its own links, and the
+old process keeps its links and its origin until its drain is over. **For the length of the drain the other
+nodes see two origins for the node, and one peer in `show-peers`, `up`**; when the old process exits, the
+peer's `disconnects` goes up by one. What to expect:
+
+- The new process of a **lower-named** node dials at once and has the node's earlier counts back as soon
+  as its link is up.
+- The new process of a **higher-named** node is not dialed, because its peer still has a link to the old
+  process. It dials after 3 seconds, so **for its first 3 seconds it has no link** and enforces on what it
+  has counted itself: a limited client gets a new allowance on that node for that long.
+- What the old process counts while it drains reaches the other nodes at once, but **not the new process
+  of its own node**, which received the node's counts when its link connected. The upgraded node reads low
+  by what the old process served on the connections it still held, until those windows age out; the other
+  nodes read the full sum. A node that is then restarted has its counts back only from what its peers hold, and
+  can be short by the same amount for the same time.
+- **The old process does not see what the new one counts either.** The two are not linked to each other,
+  no other node passes counts on, and a process ignores counts for a later process of its own node (if a
+  peer sends its whole tables to the old process meanwhile, they show in its `updates_ignored`). On the
+  connections it still holds, the old process enforces on its own count, the node's earlier ones and the
+  other nodes', so a client can get there what the new process served on top, until the drain ends.
+- The old process's last batch is lost when it exits, as at any exit.
+
+### `show-peers`
+
+`anvil admin show-peers` answers with node names and numbers only: never a key, an address or a path.
+
+```json
+{
+  "incarnation": 1798007721304,
+  "node": "edge-a",
+  "ok": true,
+  "peers": [
+    {
+      "clock_offset_ms": 1,
+      "disconnects": 0,
+      "node": "edge-b",
+      "queue": 0,
+      "resyncs": 1,
+      "since_last_message_ms": 77,
+      "state": "up",
+      "tables_agreed": 1,
+      "tables_refused": 0,
+      "updates_ignored": 0
+    }
+  ]
+}
+```
+
+Without `[peers]` the answer is `{"ok":true,"peers":[]}`.
+
+| Field | Meaning |
+|---|---|
+| `node` (top) | This node's `name`. |
+| `incarnation` | When this process started, in Unix milliseconds: its origin. A restart or an upgrade gives a higher one. |
+| `peers[].node` | A configured node. One entry per node, also while two of its processes are linked. |
+| `state` | `up`: at least one link to the node. `connecting`: this node is dialing it or in the handshake. `down`: no link, and waiting to redial or to be dialed. |
+| `since_last_message_ms` | Time since anything arrived from the node, a keepalive included. About 1000 or less on a healthy link; null if nothing ever arrived. |
+| `clock_offset_ms` | The node's clock minus this one's, measured when the link connected (see [Clocks](#clocks)). Null before the first link. |
+| `queue` | Updates waiting to be sent to the node. Near 0 on a healthy link; it never passes 65,536. |
+| `resyncs` | Times this node began sending its whole tables to the node: once for each link that connected, and once for each queue overflow. |
+| `tables_agreed` | Shared tables exchanged with the node. It should equal the number of tables both share. |
+| `tables_refused` | Tables both nodes share under one name with different definitions. Anything but 0 is a config error. |
+| `updates_ignored` | Counts received and not taken: for a third node's origin, for a later process of the sender than the one on the link, for a later process of this node than this one, for an unknown counter, for a window more than one ahead of this clock, or for an entry with no room for another origin. 0 on a healthy cluster; the old process of a binary upgrade may count the new one's here while it drains. |
+| `disconnects` | Links to the node that ended. |
+
+With two links to a node (it is being upgraded), `clock_offset_ms`, `tables_agreed` and `tables_refused`
+are those of its newer process and `queue` is the larger of the two. The counters start at 0 with the
+process, and again for a node removed and added back by reloads.
+
+#### Peer log lines
+
+Peer events are warnings on stderr, with `node` (this node) and `peer` (the other node's configured name,
+or `unknown` until a connection has proven a name). Each kind is written at most once in 10 seconds for
+each peer, so a flood cannot fill the log. No line holds a key.
+
+```text
+2026-12-23T18:46:28.658580Z  WARN anvil_peers::mesh: peer dial failed node=edge-a peer=edge-b reason=connection error
+```
+
+| Message | Means |
+|---|---|
+| `peer dial failed` | This node could not connect or finish the handshake. `reason=connection error`: nothing answers at the `addr`, or the other side dropped the connection, and its own log says why (`peer refused`). `tls handshake failed`: the certificates do not verify (another CA, an expired certificate, a name the certificate does not carry). `answered with another node's name`: the `addr` belongs to a different node. `handshake timed out`: no answer within 5 seconds. |
+| `peer refused` | An incoming connection was turned away: `tls handshake failed`, `certificate does not carry the claimed name`, `not a configured node`, `protocol version differs` (the nodes run anvil versions that do not speak the same peer protocol), `handshake timed out`, or `too many handshakes at once from this source`. |
+| `peer link lost` | A link that was up ended: `closed by the peer` (it restarted, or reloaded its tables), `silent for 5 s`, `connection error`, `peer stopped reading`. |
+| `peer clock offset above a tenth of the shortest shared window; synchronize the clocks` | See [Clocks](#clocks). |
+| `peer tables not exchanged: definitions differ` | See [What is shared](#what-is-shared). |
+| `peer send queue overflow: queue dropped, full resync` | More changes than the link carries; see [Lag, limits and unreachable peers](#lag-limits-and-unreachable-peers). |
+| `peer flood: more than 200 frames a second, link closed` | The peer sent faster than any anvil does. |
+
+### Why the link is never cleartext
+
+**Table keys cross the link**: client addresses, and the values of the headers and variables that tables
+are keyed on (a value longer than 256 bytes crosses as its SHA-256, as it is stored). That is why there is
+no cleartext mode and no option to skip verification. Every link is TLS 1.3 with a certificate on both
+sides, and a node is let in only with a certificate from `ca` that carries the name it claims, for a name
+this node lists. Keys are never written to a log, an error or an admin answer.
+
+- **Firewall the peers port so that only the nodes' addresses reach it.** Authentication keeps a stranger
+  from linking up, not from connecting and starting a handshake.
+- anvil runs at most 2 handshakes at once from each configured node's `addr`, and at most 4 from all other
+  addresses together. A node whose connections do not arrive from its configured address (it is behind
+  NAT) shares those 4 with every stranger, and a flood of connections to the port can delay its link. Use
+  addresses the nodes see each other under.
+- A node with a valid certificate is trusted with what the link carries: it sees the keys the other nodes
+  count, and it can raise counts (so it can get any client refused everywhere). It cannot lower a stored
+  count, speak for a third node, or make another node hold more than its tables' `size`. It can evict:
+  a count it sends for a new key takes an entry like any other, so by sending enough keys of its own it
+  fills a shared table and pushes other clients' entries out, counts and all (see
+  [Memory and eviction](#memory-and-eviction)). A limited client whose entry goes starts again from zero.
+  It can do so fast: a link accepts up to 200 frames a second of 512 updates each, about 102,400 updates
+  a second (twice what an honest node sends), so one such node turns over a table of 100,000 entries in
+  about a second, and keeps doing it for as long as it is linked. Take a node whose key may be stolen
+  out of every other node's `[peers.nodes]` and reload them.
+
+### What this is not
+
+- **It does not move the public address between nodes.** Which node a client reaches, and what happens
+  when one fails, is the platform's job: an address that moves to a standby (VRRP with keepalived, or a
+  cloud's reassignable address), or a load balancer or health-checked DNS in front of several nodes. Peers
+  make the limits hold whichever node gets the traffic. Two examples follow this list.
+- **It does not share certificates.** Every node needs the certificates it serves, on its own disk. ACME
+  state is not shared either: with `[acme]` on more than one node, each orders its own certificates, and an
+  HTTP-01 or TLS-ALPN-01 validation succeeds only if it reaches the node that asked. Until anvil covers
+  this, run `[acme]` on one node and provide the other nodes with the certificates yourself.
+- **Nothing but shared stick-table counters crosses the link**: not `conn_cur`, upstream health,
+  `set-server` states, the adaptive upstream limits, the tarpit count or the x402 replay record. Each node
+  keeps its own.
+- **It is not HAProxy's peers protocol**, which has no authentication. An anvil node cannot join an
+  HAProxy peers section, and counters do not carry over from one.
+
+**Example: an address that moves, with keepalived.** Two hosts on one network segment; clients use
+`192.0.2.10`, which one host holds at a time. keepalived on each host, the same file but for `priority`:
+
+```text
+vrrp_script anvil_alive {
+    script "/usr/bin/curl -fsS -o /dev/null --max-time 1 http://127.0.0.1:8080/healthz"
+    interval 2
+    fall 2
+    rise 2
+}
+
+vrrp_instance edge {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100                # 90 on the other host
+    advert_int 1
+    virtual_ipaddress {
+        192.0.2.10/24
+    }
+    track_script {
+        anvil_alive
+    }
+}
+```
+
+The check is a real request: `/healthz` here is a path anvil answers itself, with a `respond` rule on a
+cleartext listener bound to `127.0.0.1:8080`; use a listener and path of your own. A check such as
+`pgrep -x anvil` only sees a process that is gone: an anvil that is running and no longer answering
+requests would keep the address.
+
+On the anvil side, give the client listeners a wildcard `bind` (`0.0.0.0:443`), so that a host serves the
+address the moment it gets it and can start without it. `[peers] bind` and each `addr` are the hosts' own
+addresses, never the one that moves. Both anvils run all the time and stay linked, so the standby already
+holds every count when the address arrives, and the limits go on as if nothing had moved. The connections
+open at that moment are lost; clients reconnect.
+
+**Example: a load balancer in front, every node serving.** A cloud's load balancer (or DNS that answers
+with the healthy nodes) spreads clients over the nodes and stops sending to one whose health check fails;
+point the check at a path each anvil answers itself. This is where a shared table matters most: each
+client's requests land on several nodes, and without `shared = true` each node would allow the full limit.
+If the balancer connects to anvil itself and names the client in a header, every node needs the same
+[`[trusted_proxies]`](../README.md#trusted-proxies-and-client-ips) entry and a `set_real_ip` rule before
+its `track` rule. Without them every client counts under the balancer's address, on every node. **Put
+only the balancer's own addresses in that list**, never the range it sits in: whoever connects from a
+listed address chooses the client address its requests are counted under, and so walks past every
+per-client limit.
 
 ## WebSocket and HTTP/1 upgrades
 
@@ -3026,7 +3560,9 @@ Every file is answered with validators, and conditional and range requests are h
   the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
   directory of a linked directory, the directory holding the target of a linked file, as
   certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
-  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`.
+  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`;
+  the directory of `[peers] cert`, `key` or `ca`, and the directory holding the file
+  one of them that is a link leads to.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
   state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
   `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
@@ -3579,6 +4115,17 @@ Idle keep-alive connections that close without a request are not logged.
 ## Upgrading
 
 Changes an operator can notice after an upgrade, newest first.
+
+- **Stick-table peers add keys only (0.11.0).** See [Peers](#peers). `[peers]` and `shared` on a
+  stick table are new, so a 0.10.0 config behaves the same under 0.11.0: no extra socket, the
+  same counts, and the same `validate -v` line for every table.
+  - **`policy_hash` changes for every config (0.11.0).** The `policy_hash` that `show-config`
+    reports changes across this upgrade even with the config unchanged, so a monitor that
+    compares it with a stored value sees a difference once.
+  - **A new admin command, `show-peers`.** Without `[peers]` it answers with an empty list.
+  - **Nodes of one cluster must run versions that speak the same peer protocol.** This is the
+    first one (version 1). A node that speaks another is refused with `protocol version
+    differs`, and each side then enforces on its own counts.
 
 - **Backup servers add keys only (0.10.0).** See [Backup servers](#backup-servers). `backup` on
   a server and `all_backups` on an upstream are new, so a 0.9.0 config behaves the same under

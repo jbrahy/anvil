@@ -777,6 +777,23 @@ pub struct Opened {
     /// The host's admission check: the open-file limit and memory source, read before
     /// `confine`.
     capacity: Arc<Capacity>,
+    /// `[peers]`: its listener bound and its three files read, before `confine`.
+    peers: Option<PeersOpened>,
+}
+
+/// What `open` set up for `[peers]`, all of it before the process is confined (the
+/// sandbox grants neither the files nor the port): the peers socket, bound and not yet
+/// listening; the TLS configs built from `cert`, `key` and `ca`; and this process's
+/// incarnation.
+pub(crate) struct PeersOpened {
+    /// Bound by `bind_peers`. `listen_peers` makes it a listener, just before the mesh
+    /// that accepts on it starts.
+    pub(crate) socket: std::os::fd::OwnedFd,
+    pub(crate) tls: anvil_peers::PeerTls,
+    /// Unix milliseconds at process start. Never taken again: a reload keeps it.
+    pub(crate) incarnation: u64,
+    /// `cert`, `key` and `ca` as they were when read, so a reload can tell they changed.
+    pub(crate) files: [crate::runtime::FileStamp; 3],
 }
 
 impl Opened {
@@ -820,6 +837,9 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         Listeners::Upgrade(path) => (Sockets::Upgrade(path.clone()), Some(path)),
     };
     let certs = open_certs(loaded, policy)?;
+    // After the client listeners, so a second anvil started on the same config by mistake
+    // stops on their addresses before it reaches the peers one (which may be shared).
+    let peers = open_peers(loaded)?;
     let global = &loaded.config.global;
     let admin = match &global.admin_socket {
         Some(path) => {
@@ -844,7 +864,62 @@ pub fn open(loaded: &LoadedConfig, policy: &Policy, from: Listeners) -> io::Resu
         guard: None,
         confined: false,
         capacity,
+        peers,
     })
+}
+
+/// `[peers]`, when the config has one: the three files read and the peers address bound.
+/// The buffers the files were read into are zeroed when this returns; the parsed key that
+/// the TLS configs hold for the life of the process is not. An error names the setting
+/// and the file, never a file's content.
+fn open_peers(loaded: &LoadedConfig) -> io::Result<Option<PeersOpened>> {
+    use anvil_peers::PeerTlsError as E;
+    let Some(p) = &loaded.config.peers else {
+        return Ok(None);
+    };
+    // The stamp is taken from the open file, so it is of the very bytes read.
+    let read = |field: &str, path: &Path| {
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        std::fs::File::open(path)
+            .and_then(|mut f| {
+                let stamp = crate::runtime::FileStamp::new(&f.metadata()?);
+                io::Read::read_to_end(&mut f, &mut bytes)?;
+                Ok(stamp)
+            })
+            .map(|stamp| (bytes, stamp))
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("[peers] {field} {}: {e}", path.display()))
+            })
+    };
+    let ((cert, cert_stamp), (key, key_stamp), (ca, ca_stamp)) = (
+        read("cert", &p.cert)?,
+        read("key", &p.key)?,
+        read("ca", &p.ca)?,
+    );
+    let tls = anvil_peers::PeerTls::load(&cert, &key, &ca, &p.name).map_err(|e| {
+        io::Error::other(match e {
+            E::Cert(why) => format!("[peers] cert {}: {why}", p.cert.display()),
+            E::NotThisNode => format!(
+                "[peers] cert {}: does not carry this node's name {:?} as a DNS SAN",
+                p.cert.display(),
+                p.name
+            ),
+            E::Key(why) => format!("[peers] key {}: {why}", p.key.display()),
+            E::Ca(why) => format!("[peers] ca {}: {why}", p.ca.display()),
+            E::Config(why) => format!("[peers] tls: {why}"),
+        })
+    })?;
+    let bind = |e: io::Error| io::Error::new(e.kind(), format!("[peers] bind {}: {e}", p.bind));
+    let addr: SocketAddr = p
+        .bind
+        .parse()
+        .map_err(|_| bind(io::Error::other("must be an IP address and port")))?;
+    Ok(Some(PeersOpened {
+        socket: bind_peers(addr).map_err(bind)?,
+        tls,
+        incarnation: crate::runtime::unix_ms(),
+        files: [cert_stamp, key_stamp, ca_stamp],
+    }))
 }
 
 /// The host's admission check, logging what limits it: the open-file limit raised to the
@@ -902,6 +977,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         guard,
         confined,
         capacity,
+        peers,
     } = opened;
     let limits = &loaded.config.global.limits;
     let mut handoff = None;
@@ -937,7 +1013,13 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
         }
         None => (None, None),
     };
-    let Prepared { reload, listeners } = prepare_with(loaded, policy, certs, sockets, acme_gate)?;
+    let Prepared { reload, listeners } =
+        prepare_with(loaded, policy, certs, sockets, acme_gate, peers)?;
+    // The peer links run from here until this process exits: also beside the old process
+    // during a binary upgrade, as an origin of their own.
+    if let Some(addr) = reload.peers_addr() {
+        eprintln!("anvil: peers listener on {addr}");
+    }
     reload.set_capacity(capacity);
     if let Some(guard) = guard {
         reload.set_guard(guard);
@@ -986,6 +1068,7 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
                 reload.graceful_drain(limits.drain_cap.0).await;
                 drop(serving);
                 reload.shutdown_tarpits().await;
+                reload.shutdown_peers().await;
                 reload.shutdown_acme().await;
                 let _ = tokio::task::spawn_blocking(move || log.shutdown(LOG_DRAIN_WAIT)).await;
                 return Err(io::Error::other(format!(
@@ -1064,6 +1147,9 @@ pub async fn run_opened(loaded: &LoadedConfig, policy: Policy, opened: Opened) -
     handle.handoff_finished(crate::upgrade::FINISH_WAIT).await;
     // Held tarpit requests answer now, before anything else shuts down.
     handle.shutdown_tarpits().await;
+    // Only now, with the drain over: until here this process kept its peer links and its
+    // origin. The connections of a drain never wait on a link, and this wait is bounded.
+    handle.shutdown_peers().await;
     // Before the runtime goes away: cancel ACME orders and remove their DNS-01 records.
     handle.shutdown_acme().await;
     // Connection tasks still hold log handles, so ask the writer to drain and stop. Bounded:
@@ -1259,6 +1345,43 @@ fn listen_on(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     Ok(std::net::TcpListener::from(fd))
 }
 
+/// Connections waiting to be accepted on the peers listener: at most 7 other nodes dial
+/// it (each twice while it upgrades), and the mesh caps the handshakes it runs at once.
+const PEERS_BACKLOG: i32 = 64;
+
+/// Binds the peers address, as `listen_on` does and with `SO_REUSEPORT`, and does not
+/// listen yet. The peers listener is never handed over in a binary upgrade (the old
+/// process keeps its links, and its origin, until it exits), so the new process binds the
+/// same address while the old one still listens on it, which takes this option on both
+/// sockets. On Linux the kernel lets only processes of the same effective user share the
+/// address. An address that cannot be bound stops the start here, before the process is
+/// confined.
+fn bind_peers(addr: SocketAddr) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = new_socket(family, SocketType::STREAM)?;
+    sockopt::set_socket_reuseaddr(&fd, true)?;
+    sockopt::set_socket_reuseport(&fd, true)?;
+    rustix::net::bind(&fd, &addr)?;
+    Ok(fd)
+}
+
+/// Makes the socket `bind_peers` bound a listener. Called just before the mesh starts
+/// accepting, and not in `open`: between the two a new process loads its certificates and
+/// (in a binary upgrade) takes the client listeners over, and a listening socket would
+/// take peer connections in that time that nothing answers, each stalling its dialer
+/// until the handshake timeout. Until here Linux refuses a dial, or gives it to the old
+/// process, which still listens on the address (macOS drops it instead, and the dialer's
+/// own retry lands once this socket listens).
+pub(crate) fn listen_peers(socket: std::os::fd::OwnedFd) -> io::Result<std::net::TcpListener> {
+    rustix::net::listen(&socket, PEERS_BACKLOG)?;
+    Ok(std::net::TcpListener::from(socket))
+}
+
 /// A non-blocking, close-on-exec socket.
 pub(crate) fn new_socket(
     family: rustix::net::AddressFamily,
@@ -1414,13 +1537,15 @@ pub struct Prepared {
 /// scheduler starts once its account is loaded (retried in the background, so a CA outage
 /// never stops serving); it gets the certificate plan now and after every reload, and each
 /// certificate it writes is swapped into the live resolver. Needs a tokio runtime.
+/// `[peers]` is not opened here: only `run` binds the peers listener and starts the links
+/// (a `shared` table then counts as one, exchanged with no one).
 pub fn prepare(
     loaded: &LoadedConfig,
     policy: Policy,
     sockets: Vec<(String, TcpListener)>,
 ) -> io::Result<Prepared> {
     let certs = open_certs(loaded, &policy)?;
-    prepare_with(loaded, policy, certs, sockets, None)
+    prepare_with(loaded, policy, certs, sockets, None, None)
 }
 
 /// The part of `prepare` that needs no async runtime and starts no thread: the ACME store
@@ -1476,6 +1601,7 @@ fn prepare_with(
     certs: Certs,
     sockets: Vec<(String, TcpListener)>,
     acme_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    peers: Option<PeersOpened>,
 ) -> io::Result<Prepared> {
     let Certs {
         acme,
@@ -1517,7 +1643,8 @@ fn prepare_with(
         })
         .collect();
     let plan = crate::runtime::acme_plan(&policy);
-    let reload = ReloadHandle::new(loaded, policy, resolver).map_err(io::Error::other)?;
+    let reload =
+        ReloadHandle::with_peers(loaded, policy, resolver, peers).map_err(io::Error::other)?;
     reload.set_wiring(wiring);
     if let (Some(settings), Some(store), Some(challenges), Some(roots)) =
         (acme, store, challenges, acme_roots)
@@ -1785,6 +1912,192 @@ mod tests {
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(500), "{took:?}");
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// A peers directory in `dir` for node `edge-a`: a CA, a certificate whose DNS SAN is
+    /// `san`, and its key. Returns the directory.
+    fn peer_files(dir: &Path, san: &str) -> PathBuf {
+        let keys = dir.join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![san.to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        std::fs::write(keys.join("ca.crt"), ca_cert.pem()).unwrap();
+        std::fs::write(keys.join("edge-a.crt"), leaf.pem()).unwrap();
+        std::fs::write(keys.join("edge-a.key"), key.serialize_pem()).unwrap();
+        keys
+    }
+
+    /// A config for node `edge-a` with the files of `keys` and a peers listener on an
+    /// ephemeral loopback port; `peers` false leaves `[peers]` out.
+    fn peers_config(dir: &Path, keys: &Path, peers: bool) -> LoadedConfig {
+        let k = keys.display();
+        let section = format!(
+            "[peers]\nname = \"edge-a\"\nbind = \"127.0.0.1:0\"\ncert = \"{k}/edge-a.crt\"\n\
+             key = \"{k}/edge-a.key\"\nca = \"{k}/ca.crt\"\n"
+        );
+        let path = dir.join("anvil.toml");
+        let text = format!(
+            "{}[[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:0\"]\n",
+            if peers { &section } else { "" }
+        );
+        std::fs::write(&path, text).unwrap();
+        anvil_config::load(&path).unwrap()
+    }
+
+    /// Regression that fails it: a config without `[peers]` opens a peers socket or reads
+    /// a file for it; with `[peers]` the address is not bound by `open` (so it would be
+    /// bound after the sandbox applies, and a taken address would not stop the start), or
+    /// it listens already (so peer connections are taken before the mesh can answer them,
+    /// and stall); or the incarnation is not this start's.
+    #[test]
+    fn open_binds_the_peers_address_and_does_not_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = peer_files(dir.path(), "edge-a");
+        assert!(
+            open_peers(&peers_config(dir.path(), &keys, false))
+                .unwrap()
+                .is_none()
+        );
+        let before = crate::runtime::unix_ms();
+        let opened = open_peers(&peers_config(dir.path(), &keys, true))
+            .unwrap()
+            .expect("[peers] binds its address");
+        assert!((before..=crate::runtime::unix_ms()).contains(&opened.incarnation));
+        let bound: SocketAddr = rustix::net::getsockname(&opened.socket)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(bound.ip().is_loopback() && bound.port() != 0);
+        // Bound and not listening: no connection is taken. Linux refuses the dial at
+        // once; macOS drops it, and the dialer's retry lands once the socket listens.
+        let short = std::time::Duration::from_millis(300);
+        let not_taken = std::net::TcpStream::connect_timeout(&bound, short).unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert_eq!(not_taken.kind(), io::ErrorKind::ConnectionRefused);
+        }
+        // Listening, once the mesh is about to start: a connect completes.
+        let listener = listen_peers(opened.socket).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), bound);
+        assert!(std::net::TcpStream::connect(bound).is_ok());
+
+        // An address something else holds stops the start in `open`, naming the setting.
+        let taken = listen_on(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = taken.local_addr().unwrap();
+        let path = dir.path().join("anvil.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let moved = text.replacen("bind = \"127.0.0.1:0\"", &format!("bind = \"{addr}\""), 1);
+        assert_ne!(moved, text);
+        std::fs::write(&path, moved).unwrap();
+        let Err(e) = open_peers(&anvil_config::load(&path).unwrap()) else {
+            panic!("a taken peers address was bound")
+        };
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            e.to_string().starts_with(&format!("[peers] bind {addr}: ")),
+            "{e}"
+        );
+    }
+
+    /// Regression that fails it: a peers socket that `open` bound and that then cannot be
+    /// made a listener is reported as `[peers] bind`, which sends the operator after an
+    /// address that did bind. The message must say listen and name the address as
+    /// configured. A bound datagram socket stands in: it is bound, and cannot listen.
+    #[tokio::test]
+    async fn a_peers_socket_that_cannot_listen_says_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = peer_files(dir.path(), "edge-a");
+        // The client listener on another address than the peers one, so the config
+        // compiles (nothing here binds it).
+        let path = peers_config(dir.path(), &keys, true).config_path;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace("[\"127.0.0.1:0\"]", "[\"127.0.0.2:0\"]"),
+        )
+        .unwrap();
+        let loaded = anvil_config::load(&path).unwrap();
+        let mut opened = open_peers(&loaded).unwrap().expect("[peers] is set");
+        let datagram = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        opened.socket = std::os::fd::OwnedFd::from(datagram);
+        let policy = anvil_policy::Policy::compile(&loaded).unwrap();
+        let Err(e) = ReloadHandle::with_peers(&loaded, policy, None, Some(opened)) else {
+            panic!("a socket that cannot listen started the mesh")
+        };
+        assert!(
+            e.starts_with("[peers] cannot listen on 127.0.0.1:0: "),
+            "{e}"
+        );
+        assert!(!e.contains("bind"), "{e}");
+    }
+
+    /// Security. Regression that fails it: a peers certificate for another node, a key
+    /// that is not the certificate's, or a missing file starts anyway; or the error does
+    /// not name the setting and the file, or shows what a file holds.
+    #[test]
+    fn open_refuses_peers_files_that_are_not_this_nodes() {
+        let why = |loaded: &LoadedConfig| match open_peers(loaded) {
+            Ok(_) => panic!("started"),
+            Err(e) => e.to_string(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let keys = peer_files(dir.path(), "edge-b");
+        let loaded = peers_config(dir.path(), &keys, true);
+        let cert = keys.join("edge-a.crt");
+        assert_eq!(
+            why(&loaded),
+            format!(
+                "[peers] cert {}: does not carry this node's name \"edge-a\" as a DNS SAN",
+                cert.display()
+            )
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = peer_files(dir.path(), "edge-a");
+        let loaded = peers_config(dir.path(), &keys, true);
+        let key = keys.join("edge-a.key");
+        let other = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        std::fs::write(&key, &other).unwrap();
+        let text = why(&loaded);
+        assert_eq!(
+            text,
+            format!(
+                "[peers] key {}: does not match the certificate",
+                key.display()
+            )
+        );
+        std::fs::write(&key, "not a key").unwrap();
+        let text = why(&loaded);
+        assert!(text.starts_with(&format!("[peers] key {}: ", key.display())));
+        assert!(!text.contains("not a key"), "the error shows the file");
+        std::fs::remove_file(keys.join("ca.crt")).unwrap();
+        let text = why(&loaded);
+        let ca = format!("[peers] ca {}: ", keys.join("ca.crt").display());
+        assert!(text.starts_with(&ca), "{text}");
+    }
+
+    /// The peers listener is not handed over in a binary upgrade: the new process binds
+    /// the address while the old one still listens on it. Regression that fails it: the
+    /// second bind is refused (the upgrade of a node with `[peers]` cannot start). A
+    /// client listener's address stays exclusive.
+    #[test]
+    fn the_peers_address_can_be_bound_beside_a_running_anvil() {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let old = listen_peers(bind_peers(any).unwrap()).unwrap();
+        let addr = old.local_addr().unwrap();
+        let new = bind_peers(addr).expect("the new process binds the same address");
+        let new = listen_peers(new).unwrap();
+        assert_eq!(new.local_addr().unwrap(), addr);
+        let client = listen_on(any).unwrap();
+        let taken = listen_on(client.local_addr().unwrap());
+        assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     }
 
     /// D7: an upgrading anvil has no capabilities left when it binds what the old one did

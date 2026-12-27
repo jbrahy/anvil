@@ -6,7 +6,9 @@
 # `validate` and `run` need these directories first. See README.md.
 #
 #   mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin \
-#     /tmp/anvil-kitchen-sink/extra /tmp/anvil-kitchen-sink/www
+#     /tmp/anvil-kitchen-sink/extra /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers
+#   touch /tmp/anvil-kitchen-sink/peers/edge-a.crt /tmp/anvil-kitchen-sink/peers/edge-a.key \
+#     /tmp/anvil-kitchen-sink/peers/ca.crt          # empty placeholders: validate checks existence
 #   anvil validate examples/kitchen-sink/anvil.toml
 #   anvil run examples/kitchen-sink/anvil.toml
 #
@@ -171,6 +173,7 @@ store = ["http_req_rate(1m)", "http_err_rate(1m)", "conn_cur", "gpc(2)"]
 size = 10_000
 expire = "2m"
 ipv6_prefix = 56
+shared = true                       # counters are shared with the [peers] nodes; default false
 
 [stick_tables.per_api_key]
 key = { header = "X-Api-Key" }
@@ -183,6 +186,21 @@ key = { var = "tier" }
 store = ["http_req_rate(1m)"]
 size = 100
 expire = "2m"
+
+# --- Peers -----------------------------------------------------------------------------------
+
+# Nodes that share the counters of `shared` tables over TLS 1.3 with client certificates both
+# ways. The three files must exist (`validate` checks); a repository holds no key, so these
+# paths are placeholders. Node addresses are literal IPs: the link does not use DNS.
+[peers]
+name = "edge-a"                     # this node; must match its own certificate
+bind = "127.0.0.1:17946"            # never a listener's address
+cert = "/tmp/anvil-kitchen-sink/peers/edge-a.crt"
+key = "/tmp/anvil-kitchen-sink/peers/edge-a.key"
+ca = "/tmp/anvil-kitchen-sink/peers/ca.crt"
+
+[peers.nodes.edge-b]
+addr = "127.0.0.2:17946"
 
 # --- Upstreams and sites ---------------------------------------------------------------------
 

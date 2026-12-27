@@ -5,7 +5,8 @@
 //! served at once.
 //!
 //! Nothing here puts a stick table key, a credential or key material in a response or a
-//! log line, and no error text repeats what a client sent. A map or list entry reaches a
+//! log line, and no error text repeats what a client sent. `show-peers` answers with node
+//! names and numbers only: no key, no peer address, no file path. A map or list entry reaches a
 //! response only inside the diagnostics of a `reload` or `reload-map` that failed to
 //! compile it (`bad map key ...`), the same text `anvil validate` and a SIGHUP reload
 //! print: the operator's own config, never a client's data.
@@ -14,9 +15,10 @@ use crate::access_log::{AccessLog, rfc3339_millis};
 use crate::runtime::{DataKind, MapError, ReloadHandle};
 use crate::server::spawn_conn;
 use anvil_acme::scheduler::Activity;
+use anvil_peers::{LinkState, PeerStatus};
 use anvil_policy::DataFile;
 use anvil_proxy::{AdminState, UnknownServer};
-use anvil_stick::TableStats;
+use anvil_stick::{SharedStats, TableStats};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, renameat};
 use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
@@ -456,6 +458,7 @@ async fn dispatch(context: &Context, request: &AdminRequest) -> AdminResponse {
         "show-server" => show(request, "show-server", || show_server(handle)),
         "show-capacity" => show(request, "show-capacity", || show_capacity(handle)),
         "show-upstreams" => show(request, "show-upstreams", || show_upstreams(handle)),
+        "show-peers" => show(request, "show-peers", || show_peers(handle)),
         "reload" => reload(context, request).await,
         "reload-map" => reload_map(context, request).await,
         "renew-cert" => renew_cert(context, request).await,
@@ -834,6 +837,24 @@ struct StickTableReport {
     entries: usize,
     evictions: u64,
     totals: StickTotals,
+    /// Only for a `shared` table, so an unshared table's row is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<StickShared>,
+}
+
+/// What a shared table's merges did since the table was made. Numbers only.
+#[derive(Serialize)]
+struct StickShared {
+    /// Windows dropped for being more than one ahead of this clock (the
+    /// clock was stepped back): the one way a shared count is lost.
+    resets: u64,
+    /// Counts ignored for being more than one window ahead of this clock.
+    too_far_ahead: u64,
+    /// Counts refused by an entry already holding 16 live origins.
+    origins_full: u64,
+    /// Times an origin of a node lost its own place and was kept with
+    /// another of that node, as the larger count of the two.
+    folds: u64,
 }
 
 /// Per stored counter; a counter the table does not store is left out.
@@ -850,7 +871,23 @@ struct StickTotals {
 }
 
 impl StickTableReport {
-    fn new(table: String, stats: TableStats) -> StickTableReport {
+    fn new(table: String, stats: TableStats, shared: Option<SharedStats>) -> StickTableReport {
+        // Taken apart without `..`: a field added to `SharedStats` does not
+        // compile until someone has decided whether it may be shown.
+        let shared = shared.map(
+            |SharedStats {
+                 origins_full,
+                 too_far_ahead,
+                 resets,
+                 folds,
+                 changed_pending: _,
+             }| StickShared {
+                resets,
+                too_far_ahead,
+                origins_full,
+                folds,
+            },
+        );
         StickTableReport {
             table,
             size: stats.capacity,
@@ -862,6 +899,7 @@ impl StickTableReport {
                 conn_cur: stats.conn_cur,
                 gpc: stats.gpc,
             },
+            shared,
         }
     }
 }
@@ -876,9 +914,91 @@ fn show_stick(handle: &ReloadHandle) -> AdminResponse {
         .tables()
         .load()
         .iter()
-        .map(|(name, table)| StickTableReport::new(name.clone(), table.stats()))
+        .map(|(name, table)| {
+            let shared = table.is_shared().then(|| table.shared_stats());
+            StickTableReport::new(name.clone(), table.stats(), shared)
+        })
         .collect();
     AdminResponse::success(&StickReport { tables })
+}
+
+/// One peer: its configured node name, one of three states, and numbers. No field can
+/// hold a table key, an address or a path.
+#[derive(Serialize)]
+struct PeerJson {
+    node: String,
+    /// `connecting`, `up` or `down`.
+    state: &'static str,
+    since_last_message_ms: Option<u64>,
+    clock_offset_ms: Option<i64>,
+    queue: usize,
+    resyncs: u64,
+    tables_agreed: usize,
+    tables_refused: usize,
+    updates_ignored: u64,
+    disconnects: u64,
+}
+
+impl PeerJson {
+    /// Taken apart without `..`: a field added to `PeerStatus` does not compile until it
+    /// is looked at here.
+    fn new(status: PeerStatus) -> PeerJson {
+        let PeerStatus {
+            node,
+            state,
+            since_last_message_ms,
+            clock_offset_ms,
+            queue,
+            resyncs,
+            tables_agreed,
+            tables_refused,
+            updates_ignored,
+            disconnects,
+        } = status;
+        PeerJson {
+            node,
+            state: match state {
+                LinkState::Connecting => "connecting",
+                LinkState::Up => "up",
+                LinkState::Down => "down",
+            },
+            since_last_message_ms,
+            clock_offset_ms,
+            queue,
+            resyncs,
+            tables_agreed,
+            tables_refused,
+            updates_ignored,
+            disconnects,
+        }
+    }
+}
+
+/// `show-peers`: this node's name, this process's incarnation and every peer. Without
+/// `[peers]`, only an empty `peers`.
+#[derive(Serialize)]
+struct PeersJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incarnation: Option<u64>,
+    peers: Vec<PeerJson>,
+}
+
+fn show_peers(handle: &ReloadHandle) -> AdminResponse {
+    let report = match handle.peers_report() {
+        Some(r) => PeersJson {
+            node: Some(r.node),
+            incarnation: Some(r.incarnation),
+            peers: r.peers.into_iter().map(PeerJson::new).collect(),
+        },
+        None => PeersJson {
+            node: None,
+            incarnation: None,
+            peers: Vec::new(),
+        },
+    };
+    AdminResponse::success(&report)
 }
 
 #[derive(Serialize)]
@@ -1072,13 +1192,44 @@ mod tests {
             conn_cur: _,
             gpc: _,
         } = stats.clone();
+        let unshared = StickTableReport::new("plain".to_string(), stats.clone(), None);
+        assert!(
+            unshared.shared.is_none(),
+            "an unshared table's row is as before"
+        );
+        let events = SharedStats {
+            origins_full: 8,
+            too_far_ahead: 9,
+            resets: 10,
+            folds: 11,
+            changed_pending: 12,
+        };
+        let SharedStats {
+            origins_full: _,
+            too_far_ahead: _,
+            resets: _,
+            folds: _,
+            changed_pending: _,
+        } = events.clone();
         let StickTableReport {
             table,
             size,
             entries,
             evictions,
             totals,
-        } = StickTableReport::new("configured".to_string(), stats);
+            shared,
+        } = StickTableReport::new("configured".to_string(), stats, Some(events));
+        let Some(StickShared {
+            resets,
+            too_far_ahead,
+            origins_full,
+            folds,
+        }) = shared
+        else {
+            panic!("a shared table's row has no shared events");
+        };
+        let events: [u64; 4] = [resets, too_far_ahead, origins_full, folds];
+        assert_eq!(events, [10, 9, 8, 11]);
         let StickTotals {
             http_req,
             http_err,
@@ -1093,6 +1244,45 @@ mod tests {
         assert_eq!(counters, [Some(4), Some(5), Some(6)]);
         let gpc: Vec<u64> = gpc;
         assert_eq!(gpc, [7]);
+    }
+
+    /// Security. Regression that fails it: a field that could hold a table key, a peer's
+    /// address or a path is added to the `show-peers` report. `PeerJson::new` takes
+    /// `PeerStatus` apart without `..`, and the report is taken apart the same way here.
+    #[test]
+    fn show_peers_report_has_only_a_node_name_and_numbers() {
+        let status = PeerStatus {
+            node: "edge-b".to_string(),
+            state: LinkState::Up,
+            since_last_message_ms: Some(1),
+            clock_offset_ms: Some(-2),
+            queue: 3,
+            resyncs: 4,
+            tables_agreed: 5,
+            tables_refused: 6,
+            updates_ignored: 7,
+            disconnects: 8,
+        };
+        let PeerJson {
+            node,
+            state,
+            since_last_message_ms,
+            clock_offset_ms,
+            queue,
+            resyncs,
+            tables_agreed,
+            tables_refused,
+            updates_ignored,
+            disconnects,
+        } = PeerJson::new(status);
+        // The two strings are the configured node name and one of three fixed words.
+        assert_eq!((node.as_str(), state), ("edge-b", "up"));
+        let times: (Option<u64>, Option<i64>) = (since_last_message_ms, clock_offset_ms);
+        assert_eq!(times, (Some(1), Some(-2)));
+        let sizes: [usize; 3] = [queue, tables_agreed, tables_refused];
+        assert_eq!(sizes, [3, 5, 6]);
+        let counts: [u64; 3] = [resyncs, updates_ignored, disconnects];
+        assert_eq!(counts, [4, 7, 8]);
     }
 
     #[test]

@@ -26,6 +26,11 @@
 //! record, or more than one on one, is closed and fails the handoff. Only root and the
 //! user anvil runs as may take the sockets, and the new process only takes them from one
 //! of those. No `unsafe`: descriptors travel as `OwnedFd` through rustix.
+//!
+//! Only client listeners are handed over. The `[peers]` listener never is: the new
+//! process binds its own on the same address before it asks (`server::open`), and the old
+//! one keeps its listener, its peer links and its origin until it exits, so peers see two
+//! origins for the node for the length of the drain.
 
 use crate::access_log::AccessLog;
 use crate::admin::AdminRequest;
