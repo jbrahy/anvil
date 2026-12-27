@@ -4458,6 +4458,26 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **`static_files` answers more precisely (0.11.0).** See [`static_files`](#static_files). An
+  unchanged config serves the same files. What you can notice:
+  - **More names are refused.** `.old`, `.tmp`, `.save` and `.swo` files, and compressed copies
+    of backup files such as `site.bak.gz`, are now a 404. There is no per-site way to allow them:
+    rename a file you mean to publish.
+  - **304, 206, 412 and 416 are new answers.** Files carry `ETag` and `Last-Modified`, and
+    conditional and single `Range` requests are honored, so a monitor that expects only 200s
+    may see them.
+- **WebSocket and other upgrades: anvil writes the `Connection` header itself (0.11.0).** The
+  upstream gets `Connection: upgrade` on every upgrade request and no other name the client
+  put there. A request whose `Connection` names anything besides `upgrade`, `keep-alive` and
+  `close` is sent as a plain request and gets no tunnel.
+- **`forward_auth` and per-site log files add keys only (0.11.0).** See
+  [`forward_auth`](#forward_auth) and [Per-site access log files](#per-site-access-log-files).
+  Log lines keep their shape: the `auth` keys appear only on requests a gate applied to, and
+  every line stays on stdout until a site sets `access_log.file`. A new admin command,
+  `reopen-logs`, is for use after a rotation.
+- **A `rate` rule keeps judging by its own table across a reload (0.11.0).** Before, after a
+  reload that removed a stick table, connections still open on a removed or renamed listener
+  counted 0 and passed a rate rule, a `deny` included.
 - **Stick-table peers add keys only (0.11.0).** See [Peers](#peers). `[peers]` and `shared` on a
   stick table are new, so a 0.10.0 config behaves the same under 0.11.0: no extra socket, the
   same counts, and the same `validate -v` line for every table.
