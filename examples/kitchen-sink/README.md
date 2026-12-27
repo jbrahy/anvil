@@ -17,13 +17,17 @@ to the working directory).
 mkdir -m 700 -p /tmp/anvil-kitchen-sink /tmp/anvil-kitchen-sink/admin /tmp/anvil-kitchen-sink/extra \
   /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers /tmp/anvil-kitchen-sink/logs
 echo 'not found' > /tmp/anvil-kitchen-sink/www/404.html
-# [peers] names a certificate, key and CA; validate checks they exist. Empty placeholders do.
+# [peers] names a certificate, key and CA. validate only checks they exist, so empty files do.
 touch /tmp/anvil-kitchen-sink/peers/edge-a.crt /tmp/anvil-kitchen-sink/peers/edge-a.key \
   /tmp/anvil-kitchen-sink/peers/ca.crt
 cargo run -q -p anvil -- validate examples/kitchen-sink/anvil.toml       # prints "ok: ..."
 cargo run -q -p anvil -- validate -v examples/kitchen-sink/anvil.toml    # tables, certificates, sandbox
 cargo run -q -p anvil -- run examples/kitchen-sink/anvil.toml
 ```
+
+`run` reads the three peers files and stops at empty ones. Before it, either make real ones as in
+[Peers, Certificates](../../docs/running.md#certificates), or in a copy of the config delete `[peers]`,
+`[peers.nodes.*]` and the `shared = true` lines.
 
 `validate` needs the admin socket's parent, the `extra_read_write` path, the `logs` directory, the
 `static_files` root (`www`) and its 404 page to exist. The directories

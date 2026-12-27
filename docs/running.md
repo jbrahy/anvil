@@ -32,7 +32,8 @@ served, and how aws-lc clears what it frees is up to aws-lc.
 On Linux, `anvil run` also confines itself before serving; see [Sandbox](#sandbox).
 
 The access log goes to stdout, one JSON object per request (plus one per state-changing
-admin command, see [Admin log lines](#admin-log-lines)). Startup and accept errors go to
+admin command, see [Admin log lines](#admin-log-lines)); a site can have
+[a file of its own](#per-site-access-log-files) instead. Startup and accept errors go to
 stderr. The log never contains a query string, a request header or a body.
 
 ## Splitting config across files (`conf.d`)
@@ -1752,8 +1753,8 @@ closed, or `anvil: reload failed, keeping the running config` followed by every 
   [binary upgrade](#binary-upgrade): the new process loads the store as a startup does. When
   the running anvil loads its store again by itself (after an ACME write), a failing
   directory keeps its certificate as on a reload.
-- **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`, or
-  `[acme]` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
+- **Refused:** a change to `[global.limits]`, `[global] admin_socket` or `admin_group`,
+  `[acme]`, or `[peers]` other than its `nodes` (these take a restart or a [binary upgrade](#binary-upgrade)); a first TLS
   listener when anvil started without one; another log directory, or a first
   [site log file](#per-site-access-log-files); and any reload once a
   [process drain](#process-drain) has begun. A change to `[global.sandbox]`, and on Linux a
@@ -4175,7 +4176,7 @@ be one of the shared directories `/var/log`, `/var/lib`, `/var/cache`, `/var/spo
 and nothing on the way to it may start with `.`. It cannot be, hold or sit inside anything else
 the config has anvil read, write or serve: the config directory and `conf.d`, the `[acme]` store,
 `[tls] cert_dir` and where its links lead, the admin socket's directory, a credentials file's
-directory, a `static_files` root, the directory of a map, list, `[asn]`, `[x402]` or CA file, and
+directory, the directory of a `[peers]` `cert`, `key` or `ca`, a `static_files` root, the directory of a map, list, `[asn]`, `[x402]` or CA file, and
 `extra_read` and `extra_read_write`. `run` also checks it against what only it knows, such as
 `SSL_CERT_DIR` (`sandbox: [sites] access_log directory ... also holds or is inside ...`);
 `validate -v` shows that as `anvil run would stop with: ...`.

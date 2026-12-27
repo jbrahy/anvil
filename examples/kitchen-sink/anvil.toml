@@ -9,7 +9,7 @@
 #     /tmp/anvil-kitchen-sink/extra /tmp/anvil-kitchen-sink/www /tmp/anvil-kitchen-sink/peers \
 #     /tmp/anvil-kitchen-sink/logs
 #   touch /tmp/anvil-kitchen-sink/peers/edge-a.crt /tmp/anvil-kitchen-sink/peers/edge-a.key \
-#     /tmp/anvil-kitchen-sink/peers/ca.crt          # empty placeholders: validate checks existence
+#     /tmp/anvil-kitchen-sink/peers/ca.crt          # enough for validate; run needs real ones: README.md
 #   anvil validate examples/kitchen-sink/anvil.toml
 #   anvil run examples/kitchen-sink/anvil.toml
 #
