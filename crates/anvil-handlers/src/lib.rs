@@ -7,6 +7,7 @@
 
 pub mod click_redirect;
 mod client;
+mod http_cache;
 pub mod static_files;
 
 #[doc(hidden)]
@@ -40,6 +41,15 @@ pub const MAX_RESPONSE_BODY: usize = 1 << 20;
 /// What a handler answers: a final status, headers and the whole body. anvil writes the
 /// framing itself, so framing and hop-by-hop headers are dropped.
 pub type Response = http::Response<Bytes>;
+
+/// The length of the body a GET of the same request would be answered with, stated by a
+/// handler that left that body out of its answer to a HEAD. Carried in the response's
+/// extensions, never in a header (a handler's `Content-Length` is dropped). anvil sends it
+/// as the HEAD answer's `Content-Length` when the answer holds no body; on any other
+/// answer it is ignored. A handler that cannot know the length states nothing, and its
+/// HEAD answer then carries no `Content-Length`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadLength(pub u64);
 
 /// The future [`Handler::handle`] returns.
 pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>;

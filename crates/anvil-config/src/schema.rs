@@ -105,6 +105,40 @@ pub struct StaticFiles {
     /// nothing) in place of a missing file, when set: lets an SPA shell answer every
     /// route. A name, not a path; resolved under `root` the same as any other request.
     pub fallback: Option<String>,
+    /// Names tried for a path that resolves to a directory, in order. 1 to 8 plain file
+    /// names (no `/`, not hidden). Defaults to `["index.html"]`, today's behaviour.
+    #[serde(default = "default_index")]
+    pub index: Vec<String>,
+    /// Templates tried in order for a request path: `{path}` alone, or `{path}` followed
+    /// by a literal suffix. 0 to 8 entries; empty keeps today's behaviour.
+    #[serde(default)]
+    pub try_files: Vec<String>,
+    /// Pre-compressed siblings to serve when the client accepts them, in order of
+    /// preference. No repeats.
+    #[serde(default)]
+    pub precompressed: Vec<Precompressed>,
+    /// Page served for an error status, a path relative to `root`. Keys 404, 405 and 500
+    /// only; each file is opened and checked where the handler is built, and read again
+    /// on each request that sends it (never kept in memory).
+    #[serde(default)]
+    pub error_pages: BTreeMap<u16, String>,
+    /// Extra name suffixes never served, on top of the hidden and backup names. At most
+    /// 16 entries.
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// A pre-compressed sibling encoding for `[handlers.static_files.<name>] precompressed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precompressed {
+    Br,
+    Zst,
+    Gz,
+}
+
+fn default_index() -> Vec<String> {
+    vec!["index.html".to_owned()]
 }
 
 /// `[handlers.click_redirect]`. Checked and bounded where the handler is built

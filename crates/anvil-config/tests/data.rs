@@ -136,3 +136,56 @@ fn a_relative_static_root_resolves_against_the_config_directory() {
     let loaded = anvil_config::load(&path).unwrap();
     assert_eq!(loaded.config.handlers.static_files["w"].root, www);
 }
+
+/// Regression caught: the default `index` changes (an old two-key config stops serving
+/// `index.html`), or the new keys fail to parse (`error_pages` integer keys, the
+/// `precompressed` names) or an unknown key is accepted.
+#[test]
+fn static_files_new_keys_parse_and_default_to_todays_behaviour() {
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    fs::create_dir(dir.path().join("www")).unwrap();
+    fs::create_dir(dir.path().join("conf")).unwrap();
+    let path = dir.path().join("conf/anvil.toml");
+    let tail = "\n[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n";
+    fs::write(
+        &path,
+        format!("[handlers.static_files.w]\nroot = \"../www\"\n{tail}"),
+    )
+    .unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let w = &loaded.config.handlers.static_files["w"];
+    assert_eq!(w.index, vec!["index.html".to_owned()]);
+    assert!(w.try_files.is_empty() && w.precompressed.is_empty());
+    assert!(w.error_pages.is_empty() && w.deny.is_empty());
+
+    fs::write(
+        &path,
+        format!(
+            "[handlers.static_files.w]\nroot = \"../www\"\nindex = [\"a.html\", \"b.html\"]\n\
+             try_files = [\"{{path}}\", \"{{path}}.html\"]\nprecompressed = [\"br\", \"gz\"]\n\
+             error_pages = {{ 404 = \"404.html\", 500 = \"500.html\" }}\ndeny = [\".map\"]\n{tail}"
+        ),
+    )
+    .unwrap();
+    let loaded = anvil_config::load(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let w = &loaded.config.handlers.static_files["w"];
+    assert_eq!(w.index, ["a.html", "b.html"]);
+    assert_eq!(w.try_files, ["{path}", "{path}.html"]);
+    assert_eq!(
+        w.precompressed,
+        [
+            anvil_config::schema::Precompressed::Br,
+            anvil_config::schema::Precompressed::Gz
+        ]
+    );
+    assert_eq!(w.error_pages[&404], "404.html");
+    assert_eq!(w.error_pages[&500], "500.html");
+    assert_eq!(w.deny, [".map"]);
+
+    fs::write(
+        &path,
+        format!("[handlers.static_files.w]\nroot = \"../www\"\nbogus = 1\n{tail}"),
+    )
+    .unwrap();
+    assert!(anvil_config::load(&path).is_err());
+}

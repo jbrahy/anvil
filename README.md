@@ -21,7 +21,7 @@ The workspace forbids unsafe Rust (except one reviewed system call probe in the 
 - Request size, count, rate, and timeout limits, plus explicit HTTP/2 resource limits.
 - One JSON access-log object per handled request on stdout (plus one per state-changing admin command); diagnostics on stderr.
 - [WebSocket and HTTP/1.1 upgrade](docs/running.md#websocket-and-http1-upgrades) pass-through, and optional [`dns_ttl` re-resolution](docs/running.md#hostname-servers-and-dns_ttl) of hostname upstreams.
-- Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
+- Built-in handlers: [`click_redirect`](docs/running.md#handlers-and-click_redirect) with a guarded outbound client, and [`static_files`](docs/running.md#static_files), which serves GET and HEAD from a directory without following symbolic links, with validators, 304, 412 and single-range 206 answers, precompressed copies, error pages and a deny list; and [ASN matching](docs/running.md#asn-blocking) from a local MaxMind-format database.
 - Per-client rate limits with stick tables (request, error, connection and general-purpose counters), 429 with `Retry-After`, and a bounded tarpit.
 - Atomic reloads (SIGHUP or `anvil reload`) of policy, maps, lists, upstreams, listeners, and certificates on Unix.
 - On Unix, a local admin socket, per-server and process drain, binary upgrade by listening-socket handoff, and systemd socket activation and readiness notification.
@@ -197,7 +197,7 @@ The main sections are:
 | `[x402]` | x402 payment gate settings (price, wallet, facilitator, credentials) and bot-list customization. |
 | `[asn]` | Database and lookup cache of the `asn` matcher; see [ASN blocking](docs/running.md#asn-blocking). |
 | `[handlers.click_redirect]` | Enables and configures the [`click_redirect` handler](docs/running.md#click_redirect). |
-| `[handlers.static_files.<name>]` | Registers a [`static_files` handler](docs/running.md#static_files) named `<name>` serving the directory `root`, with an optional `fallback` file name. |
+| `[handlers.static_files.<name>]` | Registers a [`static_files` handler](docs/running.md#static_files) named `<name>` serving the directory `root`. Optional keys: `fallback`, `index`, `try_files`, `precompressed` (`.br`, `.zst` and `.gz` copies), `error_pages` and `deny`. |
 | `[[listeners]]` | Named bind addresses, optional TLS, default site, ordered listener rules, and response operations. |
 
 Map, list, bot-list, x402 credential, ASN database and `static_files` `root` paths are resolved relative to the configuration file's directory, and `conf.d` is looked for there. TLS certificate directories and upstream `ca_file` paths are resolved relative to the process working directory.
@@ -695,7 +695,7 @@ PATH="$HOME/.cargo/bin:$PATH" ./scripts/check.sh
 
 The test suites cover configuration and policy evaluation, HTTP/1 framing and request smuggling, HTTP/2 abuse and end-to-end proxying, TLS, upstream health and TLS, live reload, signals, CLI behavior, and stalled access logs.
 
-Six optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, and x402 payment-header decoding. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
+Eight optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, x402 payment-header decoding, and the `Range`, conditional and `Accept-Encoding` headers of `static_files`. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
 
 ### Workspace layout
 
@@ -721,7 +721,7 @@ Six optional cargo-fuzz targets cover path normalization, host parsing, TOML par
 The design documents describe a broader roadmap. The following are **not implemented** in the current server:
 
 - On-demand TLS and External Account Binding are not built. HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, Route53, OCI) issuance, including wildcards, is implemented but has not been run against a real CA; see `docs/acme-staging-run.md` for the manual staging run.
-- FastCGI, response caching, compression, and authentication subrequests. Static files are served whole, without range or conditional requests, and only up to 1 MiB each.
+- FastCGI, response caching, compression, and authentication subrequests. Static files are served only up to 1 MiB each: conditional requests (304) and single byte ranges (206) are answered for files within that limit, but files are read whole and not streamed, so a larger file is a 500, also for a range of it.
 - Sharing stick-table counts between nodes (phase 5), Prometheus metrics, and an admin command to clear stick tables (left out by design).
 - WebSocket over HTTP/2 (extended CONNECT). Upgrades over HTTP/1.1 are passed through.
 - Using every address of a `dns_ttl` host (only the first is used), and country (geo) matching.

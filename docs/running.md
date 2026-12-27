@@ -3001,6 +3001,20 @@ fallback = "index.html"   # optional: answers a GET/HEAD that found nothing (an 
 then = [{ handler = "docs" }]
 ```
 
+| Key | Default | Bounds and meaning |
+|---|---|---|
+| `root` | required | The directory served. See the rules below. |
+| `fallback` | none | A file name under `root` that answers a GET or HEAD that found nothing. |
+| `index` | `["index.html"]` | 1 to 8 plain file names tried, in order, for a directory. See [index and try_files](#index-and-try_files). |
+| `try_files` | `[]` | 0 to 8 templates tried, in order, for every request path. See [index and try_files](#index-and-try_files). |
+| `precompressed` | `[]` | Any of `"br"`, `"zst"` and `"gz"`, none twice: compressed copies to send in place of a file. See [Precompressed files](#precompressed-files). |
+| `error_pages` | none | A file under `root` for each of the statuses 404, 405 and 500. See [Error pages](#error-pages). |
+| `deny` | `[]` | At most 16 name endings that are never served. See [deny](#deny). |
+
+Every file is answered with validators, and conditional and range requests are honoured; see
+[Conditional and range requests](#conditional-and-range-requests). For `Cache-Control`, see
+[Cache headers](#cache-headers).
+
 - `root` must be a directory. A relative `root` is relative to the config file's directory
   (as map, list and `[asn]` paths are), not to the directory anvil was started in. Since
   `root` may not be inside the config file's directory (below), a relative `root` has to
@@ -3033,6 +3047,11 @@ then = [{ handler = "docs" }]
   default, and matches nginx `disable_symlinks on`. Because what is checked is the handle
   that is read, a file swapped for a link while a request is answered cannot be read
   through either. Deploy by copying files into the tree, not by linking them.
+- Hard links are served. A hard link is a regular file like any other name of it, and
+  nothing tells which name came first, so a file inside `root` that is a hard link to one
+  outside it is answered. Making one takes write access inside `root` and the same
+  filesystem, and deploy tools use them (`rsync --link-dest`, `cp -l`); keep write access
+  to `root` to those who may publish there.
 - `root` itself may be a link (a release `current -> releases/7` link, say): it is
   resolved when the config is loaded, and the handler holds that directory open. After
   pointing the link at another release, run `anvil reload`; until then the old release is
@@ -3049,27 +3068,377 @@ then = [{ handler = "docs" }]
   percent-encoded (`/sub dir` redirects to `/sub%20dir/`), always a path on the same site
   starting with a single `/`, with the query string kept (`/docs?page=2` to
   `/docs/?page=2`). With a trailing `/`, its own
-  `index.html` is served (opened the same way, so an `index.html` that is a link is a 404).
-  A path that names nothing is answered by `fallback` when one is set, and the `fallback`
+  `index.html` is served (opened the same way, so an `index.html` that is a link is a 404);
+  `index` names other files to try. A directory without one, like
+  a path that names nothing, is answered by `fallback` when one is set, and the `fallback`
   file is opened the same way; a `fallback` that is missing, a directory or a link is a 404.
+  `try_files` replaces all of this; see [index and try_files](#index-and-try_files).
 - Hidden and backup files are never served: a request path with a segment that starts
   with `.` (`.env`, `.git/config`, `.htpasswd`), except a segment that is exactly
-  `.well-known`, or a segment that ends in `~`, `.swp`, `.bak` or `.orig` (in any letter
-  case) is a 404, and never falls back to `fallback`. The check runs on the decoded path,
-  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Letter case is folded the
-  way a case-insensitive filesystem (APFS, NTFS) folds it, so `/config.php.%C5%BFwp` (a
-  long s, U+017F) is `config.php.swp` and refused. A `fallback` with such a name is
-  refused at load.
+  `.well-known`, or a segment that ends in `~`, `.swp`, `.swo`, `.bak`, `.orig`, `.old`, `.tmp` or `.save`
+  (in any letter case) is a 404, and never falls back to `fallback`. A compressed copy of
+  such a file is refused the same way: `.gz`, `.br` and `.zst` endings are taken off
+  before the name is judged, however many there are, so `/site.bak.gz`,
+  `/notes.txt~.gz` and `/dump.old.gz.br` are 404s, while an ordinary `/app.js.gz` is
+  served. The check runs on the decoded path,
+  so `/%2eenv`, `/.%65nv` and `/%2Egit/config` are refused too. Names are folded the
+  way a case-insensitive filesystem (APFS, NTFS) folds them: letter case, and the
+  characters such a filesystem reads as ASCII letters (the long s, the sharp s as `ss`,
+  the Kelvin sign, the ligatures U+FB00 to U+FB06, and U+0149 as U+02BC followed by `n`).
+  The dotted capital I (U+0130) and the
+  dotless i (U+0131) are folded to `i` as well, as a precaution: APFS does not fold them,
+  but a filesystem that compares in upper case or by Turkic rules may. So
+  `/config.php.%C5%BFwp` (a long s, U+017F) is `config.php.swp` and refused. A name is
+  never refused for holding one of these characters; only what it folds to is judged. A
+  `fallback` with such a name is refused at load. Two things this does not cover: a
+  filesystem that also treats compatibility forms as equal (ZFS with
+  `normalization=formKC` or `formKD`, where a fullwidth letter is the ASCII one) is not
+  matched by this folding, so do not serve from one where backup or denied names matter;
+  and only the `.gz`, `.br` and `.zst` endings are looked past, so `/site.bak.xz` and
+  `/site.bak.zip` are served unless [`deny`](#deny) names them.
+- **Path rules do not protect files on a filesystem that ignores letter case.** A rule
+  compares the request path byte for byte. APFS and NTFS (as they are usually set up),
+  and an ext4 or f2fs directory with casefolding, do not: there `/MEMBERS/report.pdf`
+  opens `members/report.pdf`, while a rule that matches `/members/` (a `deny`, a payment
+  or rate-limit rule, a route to another handler) does not match that spelling. The
+  hidden, backup and [`deny`](#deny) refusals of this handler allow for letter case and
+  for dots and spaces at the end of a name, and for nothing else: where a file also has an
+  8.3 short name (vfat, an SMB share of a volume that keeps them), `/GIT~1/config` opens
+  `.git/config` and is not refused. A path rule allows for none of these. `anvil validate` warns when it can tell (`warning:
+  [handlers.static_files.<name>] root ... is on a filesystem that ignores letter case
+  ...`): it reads at most 64 entries of the root, takes the first whose name has an ASCII
+  letter, looks that name up again with the case of its letters swapped, and warns when
+  the same file answers. It writes nothing, looks at the root directory only (not at a
+  directory beneath it that has a casefold flag of its own), and says nothing when it
+  cannot tell (an empty root, no name with a letter). Serve from a filesystem that keeps
+  names exactly as they are written, as Linux filesystems do unless set up otherwise.
+- **Dots and spaces at the end of a name.** Some filesystems drop them when they open a
+  name (vfat, many SMB shares): there `/dump.sql.` and `/site.bak%20` open `dump.sql` and
+  `site.bak`. The hidden, backup and [`deny`](#deny) refusals leave the dots and spaces at
+  the end of each path segment out before they judge it, on every filesystem, so those
+  requests are refused; so is a file really named `site.bak.` on a filesystem that keeps
+  the dot. A name whose trimmed form nothing refuses is opened as it was sent: `/report.pdf.`
+  serves the file named `report.pdf.` where it is a name of its own, and `report.pdf` where
+  the filesystem drops the dot. Path rules in the config are not folded this way: on such a
+  filesystem a rule on `/report.pdf` does not match `/report.pdf.`, which opens the same
+  file. Short names are not covered: where a file also has an 8.3 short name, that name
+  (`/DUMP~1.SQL` for `dump.sqlite`, `/GIT~1/` for `.git/`) is judged as it was sent and
+  can get past a refusal. Keep document roots on a filesystem that keeps names exactly as
+  they are written.
 - A request path holding an invisible Unicode character (a `Default_Ignorable_Code_Point`:
   a soft hyphen, zero-width space or joiner, bidirectional mark, variation selector, tag
   character and the like) is a 404 that never falls back, because a case-insensitive
   filesystem (ext4 or f2fs casefolding on Linux) may ignore it when it compares names, so
   `/a.ba%E2%80%8Ck` could otherwise open `a.bak`. A `fallback` holding one is refused at
   load.
-- A file larger than 1 MiB is a 500, never read whole. The limit holds on the bytes read
-  too, so a file that grows while it is read is a 500 as well.
+- A file larger than 1 MiB (1,048,576 bytes) is a 500, never read whole. The limit holds
+  on the bytes read too, so a file that grows past it while it is read is a 500 as well. Files are
+  not streamed yet: every answer is read whole, so the limit is the same for a `Range`
+  request (a range of a larger file is a 500, not a 206) and is not lifted by a small
+  [precompressed copy](#precompressed-files).
+- Replace a file by writing it under another name and renaming it into place (`mv`,
+  `install`, `rsync` without `--inplace`), never by writing over it (`cp` onto the live
+  file, `rsync --inplace`, an editor that saves in place). The `ETag`, `Last-Modified` and
+  length of an answer come from the file handle when it is opened, and the bytes from a
+  read that ends later. So after the read anvil looks at the same handle again, and sends
+  nothing from that read when the count of bytes is not the length the file had, or when
+  its length, modification time or change time moved. The file is then opened and read
+  once more, as itself (no precompressed copy). If it changed again the answer is a 500
+  without `ETag` or `Last-Modified`, which no cache keeps; a request after the writer is
+  done succeeds. A warning naming the handler is logged when that 500 is first
+  answered (`static_files: a file kept changing while it was read, twice ...`), and
+  again only after a file has been served in between. A rename is seen whole: a request in flight gets the old file or the new
+  one. Unlinking or renaming over a file also moves its change time, so a request that
+  was reading the old file reads the new one instead. What the check cannot see is a
+  rewrite to the same length inside one tick of the filesystem's clock, which is why
+  writing in place is never safe.
 - `root` is granted to the [sandbox](#sandbox) read-only from this block; no `extra_read`
-  entry is needed.
+  entry is needed. Precompressed copies and error pages are files under `root`, opened
+  beneath the same directory handle, so they need no grant of their own.
+
+#### Conditional and range requests
+
+Every file answered (200 or 206) carries `ETag`, `Last-Modified` and `Accept-Ranges: bytes`.
+
+- The `ETag` is weak, `W/"<length>-<mtime>"` in hex, made from the length and the
+  modification time (to the nanosecond) of the file handle that is read. It is not a hash
+  of the bytes: a rewrite that keeps both the length and the mtime keeps the tag. A file
+  whose mtime is before 1970 or after the year 9999 is sent without `Last-Modified`.
+- `If-Match` and `If-Unmodified-Since` are preconditions, judged first, in the order of
+  RFC 9110 section 13.2.2. One that fails is a 412 with `ETag` and `Last-Modified`, no
+  body and no [error page](#error-pages), for GET and HEAD; one that holds changes
+  nothing, and the checks below go on as if it were not there.
+  - `If-Match: *` holds for any file. `If-Match` with a tag never holds: it compares
+    strongly, and every tag anvil sends is weak, so even the tag just received is a 412.
+    A client that has to guard a request against a changed file can use
+    `If-Unmodified-Since`.
+  - `If-Unmodified-Since` is read only when the request has no `If-Match`. It fails when
+    the file's mtime, cut to whole seconds, is later than the date. A date that does not
+    parse, or the header sent twice, is ignored.
+- `If-None-Match` is compared weakly, and `*` matches any file. A match is a 304 with
+  `ETag` and `Last-Modified` and no body, for GET and HEAD.
+- `If-Modified-Since` is read only when the request has no `If-None-Match`. It is a 304
+  when the file's mtime, cut to whole seconds, is not later than the date. Because the
+  date is one second wide, a file changed again within the second of its last change is
+  still answered 304; `If-None-Match` is the exact check. A date that does not parse, or the header
+  sent twice, is ignored.
+  The test is "not later", as HTTP defines it, and not "equal": after a rollback to a
+  copy with an older mtime (a deploy that keeps modification times), a client that sends
+  only the date of the newer copy is answered 304 and keeps what it has. A client that
+  sends `If-None-Match` is not affected, since the tag of the older copy differs.
+- `Range` is honoured on a GET for one range of bytes (`bytes=0-99`, `bytes=100-`, `bytes=-50`):
+  a 206 with `Content-Range: bytes <first>-<last>/<length>`. An end past the last byte is
+  cut to it. A start at or past the end, a suffix of zero bytes, and any range of an empty
+  file are a 416 with `Content-Range: bytes */<length>`.
+- Anything else in `Range` gets the whole file with a 200: several ranges
+  (`bytes=0-1,4-5`; there are no multipart answers), another unit, a first byte after the
+  last, a value that does not parse, or the header sent twice.
+- A `Range` request that carries `If-Range` always gets the whole file (200), whatever
+  `If-Range` holds. `If-Range` asks for a validator that promises the same bytes, and
+  anvil has none to give: its tags are weak, and a date is one second wide. A client that
+  resumes a download with `If-Range` therefore starts again from the first byte; one that
+  sends `Range` alone gets the range.
+- The condition is judged before the range: a request with both that matches is a 304,
+  and a `Range` behind a precondition that fails is a 412, never a slice.
+- HEAD gets the status and headers of the GET, without a body. Its `Content-Length` is
+  the length of the body the GET is sent. A 304 carries no `Content-Length`.
+- `Range` is ignored on a HEAD, as HTTP requires for every method but GET: the answer is
+  the 200 of the whole file with its full `Content-Length`, never a 206 or a 416, whether
+  the range could be satisfied or not. `Accept-Ranges: bytes` on that answer says a GET
+  may ask for a range.
+
+#### index and try_files
+
+`index` lists the names tried for a path that names a directory with a trailing `/`:
+
+```toml
+[handlers.static_files.docs]
+root = "/srv/www/docs"
+index = ["index.html", "index.htm"]
+```
+
+- 1 to 8 entries, each a plain file name: no `/`, and not a hidden or backup name.
+- The first that is a regular file in that directory is served. A name that is missing or
+  is a directory passes to the next. A name that is a symbolic link, a FIFO or the like
+  is a 404 at once, and no later name answers in its place.
+- When none is served, `fallback` answers if set, else a 404.
+
+`try_files` replaces the lookup for every request path with a list of templates:
+
+```toml
+[handlers.static_files.site]
+root = "/srv/www/site"
+try_files = ["{path}", "{path}.html", "{path}/index.html"]
+error_pages = { 404 = "404.html" }
+```
+
+- 0 to 8 entries. Each is `{path}` alone, or `{path}` followed by a literal suffix of at
+  most 32 characters from `A-Z a-z 0-9 . _ / -`, without `..` or `//`. No other placeholder
+  exists, and `{path}` cannot stand anywhere but first.
+- A suffix may not end in `/`, and may not be made of `/` and `.` alone (`{path}/`,
+  `{path}.`): such an entry adds no file name of its own and would open the file the
+  path itself names. `validate`, startup and reload refuse it, naming `try_files`. Use
+  `{path}/index.html` to answer a directory.
+- `{path}` is the request path without its trailing `/`. Templates are tried in order and
+  the first that names a regular file is served, with the media type of the name it
+  expanded to. So `/about` is answered by `about.html` above, and `/blog/` by
+  `blog/index.html`.
+- With `try_files` set there is no directory redirect and `index` is not used: a
+  directory is only ever answered through a template such as `{path}/index.html`.
+- The bare `{path}` entry never answers a path with a trailing `/` with a regular file:
+  `/report.pdf/` is not the URL of `report.pdf`, and a path rule on `/report.pdf` (exact,
+  or by its ending) would not match it. For such a path the entry is passed over, as it
+  is for a directory, and the next entries are tried; with none left, `fallback` or a
+  404. Entries that add a name of their own are not affected: `{path}.html` and
+  `{path}/index.html` answer `/about/` as they answer `/about`.
+- A candidate that is missing or a directory passes to the next. A candidate that is a
+  link, a FIFO, or a path that goes on beneath a regular file is a 404 at once.
+- Each candidate is checked after expansion against the hidden, backup and
+  [`deny`](#deny) rules, and one that fails is skipped without being opened, so a template
+  cannot reach a file the same URL typed in full could not. (For the path `/`,
+  `{path}.html` expands to `.html`, a hidden name, and is skipped.) A request path that
+  is itself hidden, a backup or denied is a 404 before any template is tried.
+- An entry that could never be served, because its suffix is hidden, a backup name or
+  denied whatever the path is (`{path}.bak`, `{path}/.git/config`, `{path}.sql` with
+  `deny = [".sql"]`), is refused by `validate`, at startup and on reload, naming
+  `try_files`, as such a `fallback` is.
+- When no template serves, `fallback` answers if set, else a 404. The status of a
+  `fallback` answer is 200, which suits the shell of a single-page app and not a
+  "not found" page: give that to [`error_pages`](#error-pages), as above, so it is sent
+  with the 404.
+
+#### Precompressed files
+
+anvil does not compress. With `precompressed` set, it sends a compressed copy that already
+lies beside the file (a sidecar) to a client that accepts that coding:
+
+```toml
+[handlers.static_files.assets]
+root = "/srv/www/assets"
+precompressed = ["br", "zst", "gz"]
+```
+
+| Entry | Sidecar of `app.js` | `Accept-Encoding` name and `Content-Encoding` sent |
+|---|---|---|
+| `"br"` | `app.js.br` | `br` |
+| `"zst"` | `app.js.zst` | `zstd` |
+| `"gz"` | `app.js.gz` | `gzip` (a client's `x-gzip` means the same) |
+
+- The file itself must exist: it is found first (directly, as an `index` name, through
+  `try_files` or as the `fallback`), and only then is a sidecar looked for, in the same
+  directory. A sidecar without its original answers nothing under the original's URL.
+- The client's weights decide: the accepted coding with the highest `q` is tried first,
+  and the order in `precompressed` only breaks ties. `q=0` refuses a coding, and `*`
+  stands for every coding the header does not name. A client cannot be given a coding it
+  did not accept, and a coding that is not listed in `precompressed` is never sent.
+- An `Accept-Encoding` that is not understood in full selects no coding, so the
+  uncompressed file answers: a member that is not a name with an optional `;q=` weight
+  between 0 and 1 with at most three decimals, or more than 16 members. So does a request
+  without the header, and one that refuses every listed coding (there is no 406).
+- `identity` is not weighed. The header only ever selects among the listed codings, so a
+  client that sends `identity;q=0`, or `*;q=0` without naming a coding anvil has, is still
+  sent the uncompressed file when no sidecar fits.
+- A sidecar is used only when it is a regular file (never a link), is not empty, is at
+  most 1 MiB, has a modification time that is not earlier than the original's, and is read
+  to exactly the length it had when opened, with its length and times unchanged after the
+  read. Otherwise the next accepted coding is tried, then the file itself. An unusable
+  sidecar is never an error, and one that is being written is not opened a second time.
+- **Staleness is judged by mtime only.** anvil never looks inside a sidecar and cannot
+  tell whether it is a compression of the file beside it: whatever bytes it holds are sent
+  with `Content-Encoding`. Write the sidecars again whenever the original changes, after
+  the original, in the same deploy step. A deploy that preserves modification times
+  (`cp -p`, `rsync -t`, unpacking an archive) can leave an old sidecar with an mtime that
+  is not earlier than the new original's, and it is then served in the original's place.
+- The answer has the media type of the original's name, `Content-Encoding`, and the
+  sidecar's own `ETag` (ending in `-br`, `-zst` or `-gz`), `Last-Modified` and length. A
+  conditional or range request is judged against the sidecar: `Range: bytes=0-99` with
+  `Accept-Encoding: br` is the first 100 bytes of `app.js.br`.
+- Every 200, 206, 304, 412 and 416 from a handler with `precompressed` set carries
+  `Vary: Accept-Encoding`, whether or not that file has a sidecar, so a cache keeps the
+  variants apart.
+- The 1 MiB limit is judged on the original first: a file over it is a 500 even when a
+  small sidecar exists and the client accepts it.
+- A sidecar requested by its own URL (`/app.js.br`) is an ordinary file, sent without
+  `Content-Encoding`. A sidecar of a hidden, backup or denied name is never served either
+  way.
+
+#### Error pages
+
+`error_pages` gives the handler's own 404, 405 and 500 answers a body:
+
+```toml
+[handlers.static_files.docs]
+root = "/srv/www/docs"
+error_pages = { 404 = "errors/404.html", 500 = "errors/500.html" }
+```
+
+- The keys are 404, 405 and 500 only. Each value is a path relative to `root`: no leading
+  `/`, no `.` or `..` segment, and no hidden or backup name.
+- `validate`, startup and every reload open each page and refuse the config when one is
+  missing, is not a regular file beneath `root` (a link is not followed), or is larger
+  than 1 MiB.
+- The page is read again on each request that sends it, so an edited page shows without a
+  reload. If the page cannot be sent at that moment (removed, replaced by a link, grown
+  past 1 MiB, unreadable, or changing under both of the two reads anvil gives it) the
+  answer is the bare status with an empty body. A warning
+  is logged when that starts, naming the handler, the status and the page
+  (`static_files error page cannot be sent ... handler="docs" status=404
+  page="errors/404.html"`), and not again for each answer without it: the next line for
+  that status comes only after the page has been sent again and then failed again.
+- The status is always the error's own, never 200, and one status never borrows another's
+  page. The media type is taken from the page's name. A 405 keeps `Allow: GET, HEAD`.
+- The page is the body of an error, not a file being served: it carries no `ETag`,
+  `Last-Modified`, `Accept-Ranges` or `Vary`, is never answered 304 or 206, and no
+  precompressed copy is sent in its place. A HEAD gets the status, `Content-Type` and
+  the page's `Content-Length` without a body.
+- Only this handler's 404, 405 and 500 have a page. Its 301, 412 and 416, and the errors
+  anvil answers for a handler (503 over the in-flight limit, 504 past the time limit, 500
+  when the handler fails), do not.
+- The page is also an ordinary file at its own URL (`/errors/404.html` is a 200).
+- A 404 page is not a `fallback`: `fallback` answers a missing path with a 200, and with
+  both set the page is sent only where `fallback` does not answer (a hidden, backup or
+  denied name, a link, and the like).
+
+#### deny
+
+`deny` adds name endings to the hidden and backup names that are never served. It can
+take none of the built-in refusals away.
+
+```toml
+[handlers.static_files.site]
+root = "/srv/www/site"
+deny = [".sql", ".map", ".tfstate"]
+```
+
+- At most 16 entries, each 1 to 32 characters from `A-Z a-z 0-9 . _ ~ -`. Dots at the
+  end of an entry are dropped (`".sql."` is `".sql"`), as they are from the name it is
+  compared with; an entry of dots alone is refused.
+- An entry is a suffix of a path segment, any segment: `/dump.sql` is refused, and so is
+  everything beneath a directory named `old.sql/`. Write the dot. `"sql"` would also
+  refuse `/mysql/setup.html` and `/nosql`.
+- Letter case does not matter (`/DUMP.SQL`), and names are folded as for the backup
+  names above, so the spellings a case-insensitive filesystem accepts are refused too.
+- Compressed copies are covered: `.gz`, `.br` and `.zst` endings are taken off before the
+  name is judged, however many there are, so `/dump.sql.gz` and `/dump.sql.gz.br` are
+  refused as well, whether or not `precompressed` is set. Other endings (`.xz`, `.zip`)
+  are not looked past; add them as entries of their own.
+- A denied request path is a 404 that never falls back to `fallback` (the 404
+  [error page](#error-pages) is sent when one is set). The file is never opened.
+- `deny` holds on every way to a file. A `fallback` or an error page that an entry covers
+  is refused by `validate`, at startup and on reload, because it could never be sent. An
+  `index` name that an entry covers is not an error: it is skipped on each request, and
+  the next `index` name, then the `fallback`, answers. (The default `index.html` would
+  otherwise make `deny = [".html"]` a config error.) A precompressed copy that an entry
+  covers is skipped the same way, and so is a `try_files` candidate that is covered only
+  together with the request path (`{path}ql` for `/dump.s`). A `try_files` entry whose
+  own suffix is covered (`{path}.sql`) is refused like a `fallback`.
+
+#### Cache headers
+
+`static_files` sends no `Cache-Control` or `Expires`. Cache policy is a header rule, set
+with a response `set_header`. Response operations belong to a listener or a site and have
+no matcher of their own, so to give some paths their own policy, route them to a site of
+their own:
+
+```toml
+[handlers.static_files.www]
+root = "/srv/www/site"
+
+# Fingerprinted assets: cache for a year.
+[sites.assets]
+response = [
+  { set_header = { name = "Cache-Control", value = "public, max-age=31536000, immutable" } },
+]
+
+[[sites.assets.rules]]
+then = [{ handler = "www" }]
+
+# Everything else: revalidate each time (a 304 when unchanged).
+[sites.pages]
+response = [
+  { set_header = { name = "Cache-Control", value = "no-cache" } },
+]
+
+[[sites.pages.rules]]
+then = [{ handler = "www" }]
+
+[[listeners]]
+name = "web"
+bind = ["127.0.0.1:8080"]
+default_site = "pages"
+
+[[listeners.rules]]
+match = { path = { prefix = "/assets/" } }
+then = [{ site = "assets" }]
+```
+
+- The header is set on every answer of the handler on that route, whatever its status:
+  the 200 and 206, the 304 (where it renews the cached copy's lifetime), and also the
+  handler's 404 or 500. A missing file under `/assets/` above is a 404 that a cache may keep for a
+  year. Give long lifetimes only to paths whose files are named by their content.
+- The same handler can serve both sites: the split is in the routing, not in the files.
+- `set_header` replaces a header of the same name, and a site's operations run after the
+  listener's.
 
 ## ASN blocking
 

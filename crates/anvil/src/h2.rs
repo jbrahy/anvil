@@ -577,8 +577,9 @@ fn join_cookies(headers: &mut HeaderMap) {
     headers.insert(COOKIE, joined);
 }
 
-/// A local or anvil-generated answer. Content-Length is always set (none on a 204); HEAD,
-/// 204 and 304 carry no body.
+/// A local or anvil-generated answer. Content-Length is set as
+/// [`LocalParts::content_length`] says (none on a 204, none for a handler's HEAD or 304
+/// answer without a body); HEAD, 204 and 304 carry no body.
 fn local(p: LocalParts, method: &Method, log: StreamLog, limit: Duration) -> Response<RespBody> {
     local_held(p, method, log, limit, None)
 }
@@ -591,14 +592,15 @@ fn local_held(
     limit: Duration,
     held: Option<Held>,
 ) -> Response<RespBody> {
+    let length = p.content_length(method);
     let LocalParts {
         status,
         mut headers,
         body,
         ..
     } = p;
-    if status != StatusCode::NO_CONTENT {
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+    if let Some(n) = length {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(n));
     }
     let body = if bodyless(method, status) {
         Bytes::new()

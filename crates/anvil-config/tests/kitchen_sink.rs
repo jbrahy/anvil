@@ -41,7 +41,8 @@ const EXPECTED: &str = "
     x402.max_authorization_seconds x402.replay_capacity x402.bot_list x402.bot_list_extra
     click.click_server_url click.token_prefix click.token_params click.blocked_domains
     click.insecure_hosts
-    static.root static.fallback
+    static.root static.fallback static.index static.try_files static.precompressed=br
+    static.precompressed=zst static.precompressed=gz static.error_pages static.deny
     asn.database asn.asn_cache_size asn.asn_cache_ttl
     map.file map.match=exact map.match=suffix
     list.file list.kind=host list.kind=cidr list.kind=string
@@ -188,9 +189,35 @@ impl Walk {
             click_redirect,
             static_files,
         } = handlers;
-        for StaticFiles { root, fallback } in static_files.values() {
+        for StaticFiles {
+            root,
+            fallback,
+            index: _,
+            try_files: _,
+            precompressed,
+            error_pages: _,
+            deny: _,
+        } in static_files.values()
+        {
             self.see("static.root", !root.as_os_str().is_empty());
             self.see("static.fallback", fallback.is_some());
+            self.written("static.index", &["handlers", "static_files", "*", "index"]);
+            self.written(
+                "static.try_files",
+                &["handlers", "static_files", "*", "try_files"],
+            );
+            self.written(
+                "static.error_pages",
+                &["handlers", "static_files", "*", "error_pages"],
+            );
+            self.written("static.deny", &["handlers", "static_files", "*", "deny"]);
+            for p in precompressed {
+                match p {
+                    Precompressed::Br => self.see("static.precompressed=br", true),
+                    Precompressed::Zst => self.see("static.precompressed=zst", true),
+                    Precompressed::Gz => self.see("static.precompressed=gz", true),
+                }
+            }
         }
         if let Some(ClickRedirect {
             click_server_url,

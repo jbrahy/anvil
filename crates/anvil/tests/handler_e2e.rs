@@ -963,6 +963,11 @@ async fn static_files_never_serve_hidden_or_backup_files() {
             "/app.php%7E",
             "/app.php.bak",
             "/app.php.%62ak",
+            // A trailing dot or space, which some filesystems ignore when they open.
+            "/app.php.bak.",
+            "/app.php.bak%20",
+            "/app.php.bak.%20.",
+            "/app.php~%2E",
         ] {
             let r = s.get(proto, path).await;
             assert!(
@@ -1023,6 +1028,856 @@ async fn static_files_directory_redirect_keeps_the_query_and_encodes_the_path() 
     }
 }
 
+/// `anvil` with one `static_files` handler, `files`, over `root`, answering every path; `keys`
+/// are further lines of its block.
+async fn start_static(proto: Proto, root: &std::path::Path, keys: &str) -> Server {
+    let mut opts = Opts::new(proto);
+    opts.top = format!(
+        "[handlers.static_files.files]\nroot = {:?}\n{keys}\n",
+        root.display().to_string()
+    );
+    opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                  then = [{ handler = \"files\" }]\n"
+        .into();
+    start(opts).await
+}
+
+/// Sets the modification time of `path` to `secs` seconds before now.
+fn age(path: &std::path::Path, secs: u64) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// An answer that must have no body (to a HEAD, or a 304) had none, and names no length
+/// but `len`, the one the GET or the 200 has (RFC 9110 section 8.6).
+///
+/// What `Server::send` proves about the bytes on the wire: over HTTP/1 the body is exactly
+/// `Content-Length` bytes (none are read for a HEAD or a 304) and the connection then
+/// closes with nothing more sent; over HTTP/2 `body` is every DATA byte of the stream up
+/// to its end. So an empty `body` is an answer without a body on either protocol.
+fn bodiless(r: &Resp, len: usize, what: &str) {
+    assert_eq!(r.body, "", "{what}: a body arrived");
+    let sent = r.header("content-length");
+    assert!(
+        sent.is_none() || sent == Some(len.to_string().as_str()),
+        "{what}: Content-Length {sent:?} for a representation of {len} bytes"
+    );
+}
+
+/// Regression (found by the 4a-1 end to end tests): `static_files` answered a HEAD and
+/// sent a 304 with `Content-Length: 0`, whatever the file's length, because the handler
+/// leaves the body out and anvil wrote the length of what it was handed. RFC 9110 section
+/// 8.6 forbids a length there that is not the GET's or the 200's (a cache may store it,
+/// or drop its copy), and section 9.3.2 asks a HEAD for the headers of the GET.
+///
+/// A HEAD now carries exactly the `Content-Length` of the GET of the same request, on
+/// both protocols: for a file, an empty file, a precompressed copy and an error page. A
+/// 304 carries none. The access log counts no body bytes for either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_static_head_names_the_length_of_the_get_and_a_304_names_none() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    for (name, data, secs) in [
+        ("a.txt", "hello static", 60),
+        ("empty.txt", "", 60),
+        ("app.js", "console.log('the original script');", 60),
+        ("app.js.br", "BR-BYTES", 30),
+        ("404.html", "<h1>no such page</h1>", 60),
+    ] {
+        std::fs::write(p.join(name), data).unwrap();
+        age(&p.join(name), secs);
+    }
+    for proto in PROTOS {
+        let keys = "error_pages = { 404 = \"404.html\" }\nprecompressed = [\"br\"]";
+        let s = start_static(proto, p, keys).await;
+        let mut lines = 0;
+        for (path, header, status, len) in [
+            ("/a.txt", None, 200, "12"),
+            ("/empty.txt", None, 200, "0"),
+            ("/app.js", None, 200, "35"),
+            ("/app.js", Some(("accept-encoding", "br")), 200, "8"),
+            ("/missing", None, 404, "21"),
+        ] {
+            let what = format!("{proto:?} {path} {header:?}");
+            let headers: Vec<_> = header.into_iter().collect();
+            let get = s.send(proto, "GET", path, &headers).await;
+            assert_eq!(get.status, status, "{what}");
+            assert_eq!(get.header("content-length"), Some(len), "{what}");
+            assert_eq!(get.body.len().to_string(), len, "{what}");
+            let head = s.send(proto, "HEAD", path, &headers).await;
+            assert_eq!(head.status, status, "{what}");
+            assert_eq!(head.body, "", "{what}");
+            assert_eq!(head.header("content-length"), Some(len), "{what}");
+            lines += 2;
+            // The log: the GET's bytes, and none for the HEAD.
+            let line = s.line(lines).await;
+            assert_eq!(line["method"], "HEAD", "{what}: {line}");
+            assert_eq!(line["outcome"], "handler", "{what}: {line}");
+            assert_eq!(line["status"], status, "{what}: {line}");
+            assert_eq!(line["bytes"], 0, "{what}: {line}");
+            let line = s.line(lines - 1).await;
+            assert_eq!(line["bytes"].to_string(), len, "{what}: {line}");
+        }
+        let etag = s
+            .get(proto, "/a.txt")
+            .await
+            .header("etag")
+            .unwrap()
+            .to_owned();
+        lines += 1;
+        for method in ["GET", "HEAD"] {
+            let what = format!("{proto:?} {method} 304");
+            let current = [("if-none-match", etag.as_str())];
+            let r = s.send(proto, method, "/a.txt", &current).await;
+            assert_eq!(r.status, 304, "{what}");
+            assert_eq!(r.body, "", "{what}");
+            assert_eq!(r.header("content-length"), None, "{what}");
+            lines += 1;
+            let line = s.line(lines).await;
+            assert_eq!(line["outcome"], "handler", "{what}: {line}");
+            assert_eq!(line["status"], 304, "{what}: {line}");
+            assert_eq!(line["bytes"], 0, "{what}: {line}");
+        }
+    }
+}
+
+/// HEAD, a 304 and a plain GET on one HTTP/1 connection: a HEAD answer names a length and
+/// a 304 names none, and neither is followed by a body, so each next answer starts where
+/// it should and the connection stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_head_and_304_keep_an_http1_connection_in_step() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    std::fs::write(www.path().join("a.txt"), "hello static").unwrap();
+    let s = start_static(Proto::H1, www.path(), "").await;
+    let mut c = Reader::new(TcpStream::connect(s.addr).await.unwrap());
+
+    c.stream
+        .write_all(b"HEAD /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_response(&mut c, true).await.expect("the HEAD answer");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length").as_deref(), Some("12"));
+    assert_eq!(head.header("connection"), None);
+    let etag = head.header("etag").expect("an ETag");
+
+    let conditional =
+        format!("GET /a.txt HTTP/1.1\r\nHost: a.test\r\nIf-None-Match: {etag}\r\n\r\n");
+    c.stream.write_all(conditional.as_bytes()).await.unwrap();
+    let r = read_response(&mut c, false).await.expect("the 304");
+    assert_eq!(r.status, 304);
+    assert_eq!(r.header("content-length"), None);
+    assert_eq!(r.header("etag"), Some(etag));
+    assert_eq!(r.header("connection"), None);
+
+    c.stream.write_all(get("/a.txt").as_bytes()).await.unwrap();
+    let r = read_response(&mut c, false).await.expect("the GET answer");
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"hello static"[..]));
+    assert_eq!(r.header("content-length").as_deref(), Some("12"));
+
+    // Nothing was left over, and nothing more comes.
+    c.stream
+        .write_all(b"GET /a.txt HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r = read_response(&mut c, false).await.expect("the last answer");
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"hello static"[..]));
+    assert!(c.closed().await, "nothing follows the last answer");
+}
+
+/// 4a-1 Task 2 through the server: a file is answered with a weak `ETag` and a
+/// `Last-Modified`, and a GET or HEAD that names either gets a 304 with the validators and
+/// no body, no media type and no `Accept-Ranges`. `If-None-Match` wins over
+/// `If-Modified-Since`, and a changed file is sent again in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_304_over_http1_and_http2() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    for proto in PROTOS {
+        std::fs::write(p.join("a.txt"), "hello static").unwrap();
+        age(&p.join("a.txt"), 60);
+        let s = start_static(proto, p, "").await;
+        let full = s.get(proto, "/a.txt").await;
+        assert_eq!(
+            (full.status, full.body.as_str()),
+            (200, "hello static"),
+            "{proto:?}"
+        );
+        assert_eq!(full.header("content-length"), Some("12"), "{proto:?}");
+        assert_eq!(
+            full.header("content-type"),
+            Some("text/plain; charset=utf-8"),
+            "{proto:?}"
+        );
+        assert_eq!(full.header("accept-ranges"), Some("bytes"), "{proto:?}");
+        let etag = full.header("etag").expect("an ETag").to_owned();
+        assert!(etag.starts_with("W/\"c-") && etag.ends_with('"'), "{etag}");
+        let modified = full.header("last-modified").expect("a date").to_owned();
+        assert!(modified.ends_with(" GMT"), "{modified}");
+
+        // HEAD: the same head, and no body on the wire.
+        let head = s.send(proto, "HEAD", "/a.txt", &[]).await;
+        assert_eq!(head.status, 200, "{proto:?}");
+        bodiless(&head, 12, "HEAD");
+        for name in ["etag", "last-modified", "content-type", "accept-ranges"] {
+            assert_eq!(head.header(name), full.header(name), "{proto:?} {name}");
+        }
+
+        let listed = format!("\"other\", {etag}");
+        for method in ["GET", "HEAD"] {
+            for (name, value) in [
+                ("if-none-match", etag.as_str()),
+                ("if-none-match", "*"),
+                ("if-none-match", listed.as_str()),
+                ("if-modified-since", modified.as_str()),
+            ] {
+                let what = format!("{proto:?} {method} {name}: {value}");
+                let r = s.send(proto, method, "/a.txt", &[(name, value)]).await;
+                assert_eq!(r.status, 304, "{what}");
+                bodiless(&r, 12, &what);
+                assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+                assert_eq!(r.header("last-modified"), Some(modified.as_str()), "{what}");
+                assert_eq!(r.header("content-type"), None, "{what}");
+                assert_eq!(r.header("accept-ranges"), None, "{what}");
+            }
+        }
+
+        // A tag that is not this file's gets the whole file, and outranks a date that would
+        // have matched. So do a date before the file's, and one that does not parse.
+        for headers in [
+            vec![("if-none-match", "W/\"0-0\"")],
+            vec![
+                ("if-none-match", "W/\"0-0\""),
+                ("if-modified-since", modified.as_str()),
+            ],
+            vec![("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            vec![("if-modified-since", "yesterday")],
+        ] {
+            let r = s.send(proto, "GET", "/a.txt", &headers).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (200, "hello static"),
+                "{proto:?} {headers:?}"
+            );
+        }
+
+        // The file changes: the old tag no longer matches and the new bytes are sent.
+        std::fs::write(p.join("a.txt"), "hello again, static").unwrap();
+        let r = s
+            .send(proto, "GET", "/a.txt", &[("if-none-match", etag.as_str())])
+            .await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (200, "hello again, static"),
+            "{proto:?}"
+        );
+        assert_ne!(r.header("etag"), Some(etag.as_str()), "{proto:?}");
+    }
+}
+
+/// Fix wave B through the server: `If-Match` and `If-Unmodified-Since` are judged before
+/// `If-None-Match` and before `Range` (RFC 9110 section 13.2.2). A precondition that fails
+/// is a 412 with the validators and no body, on both protocols and for GET and HEAD; one
+/// that holds leaves the 200, 206 and 304 as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_412_over_http1_and_http2() {
+    const EPOCH: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    for proto in PROTOS {
+        std::fs::write(p.join("a.txt"), "hello static").unwrap();
+        age(&p.join("a.txt"), 60);
+        let s = start_static(proto, p, "").await;
+        let full = s.get(proto, "/a.txt").await;
+        assert_eq!(full.status, 200, "{proto:?}");
+        let etag = full.header("etag").expect("an ETag").to_owned();
+        let modified = full.header("last-modified").expect("a date").to_owned();
+
+        for method in ["GET", "HEAD"] {
+            for headers in [
+                // Every tag anvil sends is weak, and `If-Match` compares strongly.
+                vec![("if-match", etag.as_str())],
+                vec![("if-match", "\"x\"")],
+                vec![("if-match", etag.as_str()), ("range", "bytes=0-4")],
+                vec![("if-match", "\"x\""), ("if-none-match", "*")],
+                vec![("if-unmodified-since", EPOCH)],
+                vec![("if-unmodified-since", EPOCH), ("range", "bytes=0-4")],
+                vec![("if-unmodified-since", EPOCH), ("if-none-match", "*")],
+            ] {
+                let what = format!("{proto:?} {method} {headers:?}");
+                let r = s.send(proto, method, "/a.txt", &headers).await;
+                assert_eq!(r.status, 412, "{what}");
+                bodiless(&r, 0, &what);
+                assert_eq!(r.header("content-length"), Some("0"), "{what}");
+                assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+                assert_eq!(r.header("last-modified"), Some(modified.as_str()), "{what}");
+                for name in ["content-type", "accept-ranges", "content-range", "vary"] {
+                    assert_eq!(r.header(name), None, "{what} {name}");
+                }
+            }
+        }
+
+        for (headers, status, body) in [
+            (vec![("if-match", "*")], 200, "hello static"),
+            (
+                vec![("if-match", "*"), ("range", "bytes=0-4")],
+                206,
+                "hello",
+            ),
+            (vec![("if-match", "*"), ("if-none-match", "*")], 304, ""),
+            (
+                vec![("if-match", "*"), ("if-unmodified-since", EPOCH)],
+                200,
+                "hello static",
+            ),
+            (
+                vec![("if-unmodified-since", modified.as_str())],
+                200,
+                "hello static",
+            ),
+            (
+                vec![
+                    ("if-unmodified-since", modified.as_str()),
+                    ("range", "bytes=0-4"),
+                ],
+                206,
+                "hello",
+            ),
+            (
+                vec![("if-unmodified-since", "yesterday")],
+                200,
+                "hello static",
+            ),
+        ] {
+            let r = s.send(proto, "GET", "/a.txt", &headers).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (status, body),
+                "{proto:?} {headers:?}"
+            );
+        }
+
+        // The file changes: a range guarded by the old date gets no slice of the new file.
+        std::fs::write(p.join("a.txt"), "HELLO AGAIN, STATIC").unwrap();
+        let guarded = [
+            ("if-unmodified-since", modified.as_str()),
+            ("range", "bytes=0-4"),
+        ];
+        let r = s.send(proto, "GET", "/a.txt", &guarded).await;
+        assert_eq!((r.status, r.body.as_str()), (412, ""), "{proto:?}");
+    }
+}
+
+/// 4a-1 Task 3 through the server: one `bytes` range is a 206 whose body is exactly the
+/// slice `Content-Range` names; a start past the end is a 416 with `bytes */len` and no
+/// body; several ranges, and any `Range` sent with `If-Range`, get the whole file; the
+/// conditional is judged before the range; and the 1 MiB cap is the same with a `Range`
+/// as without (a range of a file at the cap is served, one byte over it is a 500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_206_over_http1_and_http2() {
+    const DATA: &str = "0123456789abcdefghij";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::write(p.join("d.txt"), DATA).unwrap();
+    std::fs::write(p.join("empty.txt"), "").unwrap();
+    std::fs::write(p.join("cap.txt"), vec![b'a'; 1 << 20]).unwrap();
+    std::fs::write(p.join("over.txt"), vec![b'a'; (1 << 20) + 1]).unwrap();
+    for proto in PROTOS {
+        let s = start_static(proto, p, "").await;
+        let full = s.get(proto, "/d.txt").await;
+        assert_eq!((full.status, full.body.as_str()), (200, DATA), "{proto:?}");
+        let etag = full.header("etag").unwrap().to_owned();
+        let modified = full.header("last-modified").unwrap().to_owned();
+
+        for (range, body, content_range) in [
+            ("bytes=2-5", "2345", "bytes 2-5/20"),
+            ("bytes=0-0", "0", "bytes 0-0/20"),
+            ("bytes=15-", "fghij", "bytes 15-19/20"),
+            ("bytes=-3", "hij", "bytes 17-19/20"),
+            ("bytes=5-100", "56789abcdefghij", "bytes 5-19/20"),
+            ("bytes=-100", DATA, "bytes 0-19/20"),
+        ] {
+            let what = format!("{proto:?} {range}");
+            let r = s.send(proto, "GET", "/d.txt", &[("range", range)]).await;
+            assert_eq!((r.status, r.body.as_str()), (206, body), "{what}");
+            assert_eq!(r.header("content-range"), Some(content_range), "{what}");
+            assert_eq!(
+                r.header("content-length"),
+                Some(body.len().to_string().as_str()),
+                "{what}"
+            );
+            assert_eq!(r.header("accept-ranges"), Some("bytes"), "{what}");
+            assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+            assert_eq!(
+                r.header("content-type"),
+                Some("text/plain; charset=utf-8"),
+                "{what}"
+            );
+        }
+
+        // `Range` is for GET alone (RFC 9110 section 14.2): a HEAD describes the whole
+        // file, whether the range could be satisfied or not.
+        for range in ["bytes=2-5", "bytes=20-", "bytes=-0"] {
+            let what = format!("{proto:?} HEAD {range}");
+            let r = s.send(proto, "HEAD", "/d.txt", &[("range", range)]).await;
+            assert_eq!(r.status, 200, "{what}");
+            assert_eq!(r.header("content-range"), None, "{what}");
+            assert_eq!(r.header("content-length"), Some("20"), "{what}");
+            assert_eq!(r.header("accept-ranges"), Some("bytes"), "{what}");
+            assert_eq!(r.body, "", "{what}");
+        }
+
+        // Not satisfiable: no body, and the length a client needs to ask again.
+        for (path, range, content_range) in [
+            ("/d.txt", "bytes=20-", "bytes */20"),
+            ("/d.txt", "bytes=99-100", "bytes */20"),
+            ("/d.txt", "bytes=-0", "bytes */20"),
+            ("/empty.txt", "bytes=0-", "bytes */0"),
+        ] {
+            let what = format!("{proto:?} {path} {range}");
+            let r = s.send(proto, "GET", path, &[("range", range)]).await;
+            assert_eq!(r.status, 416, "{what}");
+            bodiless(&r, 0, &what);
+            assert_eq!(r.header("content-range"), Some(content_range), "{what}");
+            assert_eq!(r.header("content-type"), None, "{what}");
+            assert_eq!(r.header("accept-ranges"), None, "{what}");
+        }
+
+        // Anything but one well-formed range of bytes: the whole file.
+        for range in ["bytes=0-1,4-5", "bytes=5-2", "items=0-1", "bytes=a-b"] {
+            let r = s.send(proto, "GET", "/d.txt", &[("range", range)]).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (200, DATA),
+                "{proto:?} {range}"
+            );
+            assert_eq!(r.header("content-range"), None, "{proto:?} {range}");
+        }
+
+        // `If-Range`: every tag sent is weak and a date is never trusted, so the range is
+        // dropped and the whole file answers, also where the range alone would be a 416.
+        for (range, if_range) in [
+            ("bytes=2-5", etag.as_str()),
+            ("bytes=2-5", modified.as_str()),
+            ("bytes=2-5", "\"other\""),
+            ("bytes=20-", etag.as_str()),
+        ] {
+            let what = format!("{proto:?} {range} if-range: {if_range}");
+            let headers = [("range", range), ("if-range", if_range)];
+            let r = s.send(proto, "GET", "/d.txt", &headers).await;
+            assert_eq!((r.status, r.body.as_str()), (200, DATA), "{what}");
+            assert_eq!(r.header("content-range"), None, "{what}");
+        }
+
+        // The conditional comes first: a current copy is a 304, not a 206.
+        let headers = [("range", "bytes=2-5"), ("if-none-match", etag.as_str())];
+        let r = s.send(proto, "GET", "/d.txt", &headers).await;
+        assert_eq!(r.status, 304, "{proto:?}");
+        bodiless(&r, 20, "304 with a range");
+        assert_eq!(r.header("content-range"), None, "{proto:?}");
+
+        // At the cap a range is served; one byte over it, a range is the same 500 as a GET.
+        let r = s
+            .send(proto, "GET", "/cap.txt", &[("range", "bytes=-4")])
+            .await;
+        assert_eq!((r.status, r.body.as_str()), (206, "aaaa"), "{proto:?}");
+        assert_eq!(
+            r.header("content-range"),
+            Some("bytes 1048572-1048575/1048576"),
+            "{proto:?}"
+        );
+        for headers in [vec![], vec![("range", "bytes=0-3")]] {
+            let r = s.send(proto, "GET", "/over.txt", &headers).await;
+            assert_eq!(r.status, 500, "{proto:?} {headers:?}");
+            bodiless(&r, 0, "over the cap");
+            assert_eq!(r.header("content-range"), None, "{proto:?} {headers:?}");
+        }
+    }
+}
+
+/// 4a-1 Task 5 through the server: with `precompressed` set, a client that accepts a
+/// coding gets the sibling file's bytes with `Content-Encoding`, the original's media type
+/// and the sibling's own validators, and every answer about the file carries
+/// `Vary: Accept-Encoding`. A 304 and a range are judged against the sibling. A sibling
+/// older than its original, a refused coding and a missing sibling leave the original to
+/// answer, and a sibling does not lift the 1 MiB cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_sidecar_over_http1_and_http2() {
+    const JS: &str = "console.log('the original script');";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    // A sidecar's bytes are never inspected, so text stands in for compressed data.
+    for (name, data, secs) in [
+        ("app.js", JS, 60),
+        ("app.js.br", "BR-BYTES", 30),
+        ("app.js.gz", "GZIP-BYTES!", 30),
+        // Has no `.br`, and its `.gz` is older than it.
+        ("old.js", JS, 60),
+        ("old.js.gz", "STALE", 90),
+        ("plain.js", JS, 60),
+        ("index.html", "<p>home</p>", 60),
+        ("index.html.br", "BR-HOME", 30),
+        ("over.js.br", "SMALL", 30),
+    ] {
+        std::fs::write(p.join(name), data).unwrap();
+        age(&p.join(name), secs);
+    }
+    std::fs::write(p.join("over.js"), vec![b'a'; (1 << 20) + 1]).unwrap();
+    age(&p.join("over.js"), 60);
+    for proto in PROTOS {
+        let s = start_static(proto, p, "precompressed = [\"br\", \"gz\"]").await;
+        let plain = s.get(proto, "/app.js").await;
+        assert_eq!((plain.status, plain.body.as_str()), (200, JS), "{proto:?}");
+        assert_eq!(plain.header("content-encoding"), None, "{proto:?}");
+        assert_eq!(plain.header("vary"), Some("Accept-Encoding"), "{proto:?}");
+        let plain_etag = plain.header("etag").unwrap().to_owned();
+
+        for (accept, coding, body, tag) in [
+            ("br", "br", "BR-BYTES", "-br\""),
+            ("gzip, br", "br", "BR-BYTES", "-br\""),
+            ("gzip, deflate", "gzip", "GZIP-BYTES!", "-gz\""),
+            ("br;q=0.5, gzip", "gzip", "GZIP-BYTES!", "-gz\""),
+            ("br;q=0, *", "gzip", "GZIP-BYTES!", "-gz\""),
+        ] {
+            let what = format!("{proto:?} accept-encoding: {accept}");
+            let headers = [("accept-encoding", accept)];
+            let r = s.send(proto, "GET", "/app.js", &headers).await;
+            assert_eq!((r.status, r.body.as_str()), (200, body), "{what}");
+            assert_eq!(r.header("content-encoding"), Some(coding), "{what}");
+            assert_eq!(
+                r.header("content-length"),
+                Some(body.len().to_string().as_str()),
+                "{what}"
+            );
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{what}");
+            assert_eq!(
+                r.header("content-type"),
+                Some("text/javascript; charset=utf-8"),
+                "{what}"
+            );
+            let etag = r.header("etag").unwrap().to_owned();
+            assert!(etag.ends_with(tag) && etag != plain_etag, "{what}: {etag}");
+
+            // HEAD names the coding GET would send, and sends no body.
+            let r = s.send(proto, "HEAD", "/app.js", &headers).await;
+            assert_eq!(r.status, 200, "{what}");
+            assert_eq!(r.header("content-encoding"), Some(coding), "{what}");
+            assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+            bodiless(&r, body.len(), &what);
+
+            // The sibling's tag is current for this `Accept-Encoding`: a 304, no body.
+            let current = [
+                ("accept-encoding", accept),
+                ("if-none-match", etag.as_str()),
+            ];
+            let r = s.send(proto, "GET", "/app.js", &current).await;
+            assert_eq!(r.status, 304, "{what}");
+            bodiless(&r, body.len(), &what);
+            assert_eq!(r.header("etag"), Some(etag.as_str()), "{what}");
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{what}");
+            assert_eq!(r.header("content-encoding"), None, "{what}");
+
+            // The original's tag is not the sibling's: the sibling is sent.
+            let other = [
+                ("accept-encoding", accept),
+                ("if-none-match", plain_etag.as_str()),
+            ];
+            let r = s.send(proto, "GET", "/app.js", &other).await;
+            assert_eq!((r.status, r.body.as_str()), (200, body), "{what}");
+        }
+
+        // A range is cut from the sibling's bytes and counted against its length.
+        let headers = [("accept-encoding", "br"), ("range", "bytes=3-7")];
+        let r = s.send(proto, "GET", "/app.js", &headers).await;
+        assert_eq!((r.status, r.body.as_str()), (206, "BYTES"), "{proto:?}");
+        assert_eq!(r.header("content-range"), Some("bytes 3-7/8"), "{proto:?}");
+        assert_eq!(r.header("content-encoding"), Some("br"), "{proto:?}");
+        assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{proto:?}");
+        let r = s.send(proto, "HEAD", "/app.js", &headers).await;
+        assert_eq!(r.status, 200, "{proto:?}: a HEAD ignores the range");
+        assert_eq!(r.header("content-length"), Some("8"), "{proto:?}");
+        assert_eq!(r.header("content-range"), None, "{proto:?}");
+        let headers = [("accept-encoding", "br"), ("range", "bytes=8-")];
+        let r = s.send(proto, "GET", "/app.js", &headers).await;
+        assert_eq!(r.status, 416, "{proto:?}");
+        assert_eq!(r.header("content-range"), Some("bytes */8"), "{proto:?}");
+        assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{proto:?}");
+
+        // The original answers: nothing accepted, the coding refused, a header that is
+        // not understood in full, a coding that is not configured, no sibling on disk, and
+        // a sibling older than the original. Each still varies.
+        for (path, accept) in [
+            ("/app.js", "identity"),
+            ("/app.js", "br;q=0, gzip;q=0"),
+            ("/app.js", "br;q=2"),
+            ("/app.js", "zstd"),
+            ("/plain.js", "br, gzip"),
+            ("/old.js", "br, gzip"),
+        ] {
+            let what = format!("{proto:?} {path} accept-encoding: {accept}");
+            let r = s
+                .send(proto, "GET", path, &[("accept-encoding", accept)])
+                .await;
+            assert_eq!((r.status, r.body.as_str()), (200, JS), "{what}");
+            assert_eq!(r.header("content-encoding"), None, "{what}");
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{what}");
+        }
+
+        // A directory's index is negotiated like a file named directly.
+        let r = s
+            .send(proto, "GET", "/", &[("accept-encoding", "br")])
+            .await;
+        assert_eq!((r.status, r.body.as_str()), (200, "BR-HOME"), "{proto:?}");
+        assert_eq!(r.header("content-encoding"), Some("br"), "{proto:?}");
+        assert_eq!(
+            r.header("content-type"),
+            Some("text/html; charset=utf-8"),
+            "{proto:?}"
+        );
+
+        // A sibling requested by its own name is an ordinary file: no coding is named.
+        let r = s.get(proto, "/app.js.br").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "BR-BYTES"), "{proto:?}");
+        assert_eq!(r.header("content-encoding"), None, "{proto:?}");
+
+        // A small sibling does not make a file over the cap servable.
+        let r = s
+            .send(proto, "GET", "/over.js", &[("accept-encoding", "br")])
+            .await;
+        assert_eq!(r.status, 500, "{proto:?}");
+        bodiless(&r, 0, "over the cap, with a sibling");
+    }
+}
+
+/// 4a-1 Task 6 through the server: a 404, 405 and 500 from `static_files` carry the
+/// configured page with the error's own status; the page is read again for each answer;
+/// it is never revalidated or ranged and carries no validators; a HEAD gets no body; a
+/// page that has gone leaves the bare status; and a name `deny` covers (its compressed
+/// copy, another letter case and a directory too) is a 404 with the page, never the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_error_page_over_http1() {
+    const PAGE: &str = "<h1>no such page</h1>";
+    let proto = Proto::H1;
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::create_dir(p.join("errors")).unwrap();
+    std::fs::create_dir(p.join("old.sql")).unwrap();
+    std::fs::write(p.join("errors/404.html"), PAGE).unwrap();
+    std::fs::write(p.join("errors/405.txt"), "read only").unwrap();
+    std::fs::write(p.join("errors/500.html"), "<h1>broken</h1>").unwrap();
+    std::fs::write(p.join("ok.txt"), "fine").unwrap();
+    std::fs::write(p.join("dump.sql"), "SECRET ROWS").unwrap();
+    std::fs::write(p.join("dump.sql.gz"), "SECRET ROWS").unwrap();
+    std::fs::write(p.join("old.sql/notes.txt"), "SECRET ROWS").unwrap();
+    std::fs::write(p.join("over.bin"), vec![b'a'; (1 << 20) + 1]).unwrap();
+    let s = start_static(
+        proto,
+        p,
+        "error_pages = { 404 = \"errors/404.html\", 405 = \"errors/405.txt\", \
+         500 = \"errors/500.html\" }\ndeny = [\".sql\"]\n",
+    )
+    .await;
+
+    let r = s.get(proto, "/ok.txt").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "fine"));
+
+    let r = s.get(proto, "/missing").await;
+    assert_eq!((r.status, r.body.as_str()), (404, PAGE));
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    assert_eq!(r.header("content-length"), Some("21"));
+    for name in ["etag", "last-modified", "accept-ranges", "vary"] {
+        assert_eq!(r.header(name), None, "{name}");
+    }
+
+    // HEAD: the page's media type, and no body on the wire.
+    let r = s.send(proto, "HEAD", "/missing", &[]).await;
+    assert_eq!(r.status, 404);
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    bodiless(&r, PAGE.len(), "HEAD of a missing file");
+
+    // The page is the body of an error, never a representation of the URL: no 304, no 206.
+    for headers in [
+        [("if-none-match", "*")],
+        [("if-modified-since", "Fri, 31 Dec 9999 23:59:59 GMT")],
+        [("range", "bytes=0-3")],
+    ] {
+        let r = s.send(proto, "GET", "/missing", &headers).await;
+        assert_eq!((r.status, r.body.as_str()), (404, PAGE), "{headers:?}");
+        assert_eq!(r.header("content-range"), None, "{headers:?}");
+    }
+
+    // 405 keeps `Allow`; 500 is a file over the cap.
+    let r = s.send(proto, "POST", "/ok.txt", &[]).await;
+    assert_eq!((r.status, r.body.as_str()), (405, "read only"));
+    assert_eq!(r.header("allow"), Some("GET, HEAD"));
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+    let r = s.get(proto, "/over.bin").await;
+    assert_eq!((r.status, r.body.as_str()), (500, "<h1>broken</h1>"));
+
+    // A denied name, its compressed copy, another letter case, an encoded spelling and a
+    // file beneath a denied directory: the 404 page, never the file.
+    for path in [
+        "/dump.sql",
+        "/dump.sql.gz",
+        "/DUMP.SQL",
+        "/dump.%73ql",
+        "/old.sql/notes.txt",
+    ] {
+        let r = s.get(proto, path).await;
+        assert_eq!((r.status, r.body.as_str()), (404, PAGE), "{path}");
+    }
+
+    // The page is read again for each answer: an edit shows without a reload.
+    std::fs::write(p.join("errors/404.html"), "<h1>moved</h1>").unwrap();
+    let r = s.get(proto, "/missing").await;
+    assert_eq!((r.status, r.body.as_str()), (404, "<h1>moved</h1>"));
+
+    // The page itself is an ordinary file at its own URL.
+    let r = s.get(proto, "/errors/404.html").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "<h1>moved</h1>"));
+    assert!(r.header("etag").is_some());
+
+    // The page goes missing after the start: the status stays, with an empty body, and
+    // no other status's page is used.
+    std::fs::remove_file(p.join("errors/404.html")).unwrap();
+    let r = s.get(proto, "/missing").await;
+    assert_eq!((r.status, r.body.as_str()), (404, ""));
+    assert_eq!(r.header("content-type"), None);
+}
+
+/// The `try_files` example of `docs/running.md` through the server: `/about` is answered by
+/// `about.html` and `/blog/` by `blog/index.html`, with the media type of the file found;
+/// a directory is not redirected; for `/` the candidate `.html` is a hidden name and is
+/// skipped, so `index.html` under the directory template answers; a path no template
+/// finds is a 404 with the `error_pages` page; and a hidden path is a 404 before any
+/// template.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_try_files_over_http1_and_http2() {
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::create_dir(p.join("blog")).unwrap();
+    std::fs::create_dir(p.join("empty")).unwrap();
+    for (name, data) in [
+        ("about.html", "about"),
+        ("blog/index.html", "blog"),
+        ("index.html", "home"),
+        ("style.css", "css"),
+        ("404.html", "lost"),
+        (".html", "hidden"),
+        (".env.html", "hidden"),
+    ] {
+        std::fs::write(p.join(name), data).unwrap();
+    }
+    for proto in PROTOS {
+        let s = start_static(
+            proto,
+            p,
+            "try_files = [\"{path}\", \"{path}.html\", \"{path}/index.html\"]\n\
+             error_pages = { 404 = \"404.html\" }\n",
+        )
+        .await;
+        for (path, body, media) in [
+            ("/style.css", "css", "text/css; charset=utf-8"),
+            ("/about", "about", "text/html; charset=utf-8"),
+            ("/about/", "about", "text/html; charset=utf-8"),
+            ("/blog/", "blog", "text/html; charset=utf-8"),
+            ("/blog", "blog", "text/html; charset=utf-8"),
+            ("/", "home", "text/html; charset=utf-8"),
+        ] {
+            let r = s.get(proto, path).await;
+            assert_eq!((r.status, r.body.as_str()), (200, body), "{proto:?} {path}");
+            assert_eq!(r.header("content-type"), Some(media), "{proto:?} {path}");
+            assert_eq!(r.header("location"), None, "{proto:?} {path}");
+        }
+        // No template finds a file: the 404, with its page. `/.env` would expand to
+        // `.env.html`, which exists: refused before any template.
+        for path in ["/empty/", "/no/such/page", "/.env"] {
+            let r = s.get(proto, path).await;
+            assert_eq!(
+                (r.status, r.body.as_str()),
+                (404, "lost"),
+                "{proto:?} {path}"
+            );
+        }
+    }
+}
+
+/// The cache-header recipe of `docs/running.md` ("Cache headers"): a listener rule sends a
+/// path prefix to a site of its own, and that site's response `set_header` is on every
+/// answer of the handler there, whatever the status (200, 206, 304, and a 404 too), while
+/// the other site's header is on the rest. One handler serves both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_cache_header_recipe_over_http1_and_http2() {
+    const YEAR: &str = "public, max-age=31536000, immutable";
+    let www = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let p = www.path();
+    std::fs::create_dir(p.join("assets")).unwrap();
+    std::fs::write(p.join("assets/app.3f9c.js"), "let a = 1;").unwrap();
+    std::fs::write(p.join("index.html"), "<p>home</p>").unwrap();
+    for proto in PROTOS {
+        let mut opts = Opts::new(proto);
+        opts.top = format!(
+            r#"[handlers.static_files.www]
+root = {:?}
+
+[sites.assets]
+response = [
+  {{ set_header = {{ name = "Cache-Control", value = "{YEAR}" }} }},
+]
+
+[[sites.assets.rules]]
+then = [{{ handler = "www" }}]
+
+[sites.pages]
+response = [
+  {{ set_header = {{ name = "Cache-Control", value = "no-cache" }} }},
+]
+
+[[sites.pages.rules]]
+then = [{{ handler = "www" }}]
+"#,
+            p.display().to_string()
+        );
+        opts.extra = "[[listeners.rules]]\nmatch = { path = { prefix = \"/assets/\" } }\n\
+                      then = [{ site = \"assets\" }]\n\
+                      [[listeners.rules]]\nmatch = { path = { prefix = \"/\" } }\n\
+                      then = [{ site = \"pages\" }]\n"
+            .into();
+        let s = start(opts).await;
+        let cache = |r: &Resp| r.header("cache-control").map(str::to_owned);
+
+        let full = s.get(proto, "/assets/app.3f9c.js").await;
+        assert_eq!(
+            (full.status, full.body.as_str()),
+            (200, "let a = 1;"),
+            "{proto:?}"
+        );
+        assert_eq!(cache(&full).as_deref(), Some(YEAR), "{proto:?}");
+        let etag = full.header("etag").unwrap().to_owned();
+        for (headers, status) in [
+            ([("range", "bytes=0-2")], 206),
+            ([("if-none-match", etag.as_str())], 304),
+        ] {
+            let r = s.send(proto, "GET", "/assets/app.3f9c.js", &headers).await;
+            assert_eq!(r.status, status, "{proto:?}");
+            assert_eq!(cache(&r).as_deref(), Some(YEAR), "{proto:?} {status}");
+        }
+        // The documented warning: an error under the prefix gets the long lifetime too.
+        let r = s.get(proto, "/assets/missing.js").await;
+        assert_eq!(r.status, 404, "{proto:?}");
+        assert_eq!(cache(&r).as_deref(), Some(YEAR), "{proto:?}");
+
+        let r = s.get(proto, "/").await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (200, "<p>home</p>"),
+            "{proto:?}"
+        );
+        assert_eq!(cache(&r).as_deref(), Some("no-cache"), "{proto:?}");
+    }
+}
+
 // ---- HTTP/2 response bodies a client does not take ----
 
 /// A server over a `static_files` root holding `/s/big.bin` (1 MiB) and `/s/small.bin`
@@ -1037,7 +1892,6 @@ async fn start_bodies_with(limits: &str, first: &str) -> (Server, tempfile::Temp
     std::fs::create_dir(www.path().join("s")).unwrap();
     std::fs::write(www.path().join("s/big.bin"), pattern(1 << 20)).unwrap();
     std::fs::write(www.path().join("s/small.bin"), pattern(10 << 10)).unwrap();
-    std::fs::write(www.path().join("s/mid.bin"), pattern(100_000)).unwrap();
     let mut opts = Opts::new(Proto::H2);
     // A fixed size: on loopback Linux grows it to megabytes, which a real slow link never has,
     // and then writes nothing for seconds until a third of it is free.
@@ -1283,10 +2137,23 @@ async fn h2_small_handlers_run_together() {
 
 /// A slow link shared by many streams: each waits its turn longer than `body_timeout`, but
 /// the client takes data all the time, so none is cut.
+///
+/// The link's speed puts one turn (a 16 KiB frame for each of 90 streams and the one ahead
+/// of them, about 10 s) between 2 and 4 x `body_timeout`: the most a stream may wait is 4 x,
+/// and a cap of 2 x fails here. The relay keeps a schedule, so late timers do not slow it.
+/// anvil was measured to see this link move in steps of about 256 KiB (why is not known),
+/// one in under 2 s, which leaves `body_timeout` room for a pause of about 2 s of every
+/// socket of this test at once; a busy host has made pauses of over 1 s. A longer one still
+/// cuts the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h2_slow_link_with_many_streams_is_not_cut() {
-    let (s, _www) =
-        start_bodies("[global.limits]\nbody_timeout = \"1s\"\nidle_timeout = \"1s\"\n").await;
+    const BODY_TIMEOUT: Duration = Duration::from_secs(4);
+    const STREAMS: usize = 90;
+    const BODY: usize = 33_000;
+    const BYTES_PER_SEC: u64 = 150_000;
+    let (s, www) =
+        start_bodies("[global.limits]\nbody_timeout = \"4s\"\nidle_timeout = \"4s\"\n").await;
+    std::fs::write(www.path().join("s/shared.bin"), pattern(BODY)).unwrap();
     let link = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (at, to) = (link.local_addr().unwrap(), s.addr);
     tokio::spawn(async move {
@@ -1298,12 +2165,14 @@ async fn h2_slow_link_with_many_streams_is_not_cut() {
         let (mut sr, mut sw) = server.into_split();
         tokio::spawn(async move { tokio::io::copy(&mut cr, &mut sw).await });
         let mut buf = vec![0; 10_000];
-        // About 1 MB/s.
+        let (start, mut sent) = (tokio::time::Instant::now(), 0u64);
         while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut sr, &mut buf).await {
             if cw.write_all(&buf[..n]).await.is_err() {
                 return;
             }
-            tokio::time::sleep(Duration::from_micros(n as u64)).await;
+            sent += n as u64;
+            let due = Duration::from_micros(sent * 1_000_000 / BYTES_PER_SEC);
+            tokio::time::sleep_until(start + due).await;
         }
     });
     let c = tls_connect(at, s.ca.client_config(&[b"h2"]), "a.test")
@@ -1316,21 +2185,49 @@ async fn h2_slow_link_with_many_streams_is_not_cut() {
         .await
         .unwrap();
     tokio::spawn(conn);
+    // One large body first, so the buffers along the way are full when the rest are asked
+    // for: otherwise they take whole bodies at once, how many differs by host and run, and
+    // the length of a turn with it.
+    let mut filler = h2_get(&send, "/s/big.bin").await.unwrap().into_body();
+    let first = filler.data().await.unwrap().expect("not cut").len();
+    let filler = tokio::spawn(async move {
+        let mut n = first;
+        while let Some(d) = filler.data().await {
+            n += d.expect("not cut").len();
+        }
+        n
+    });
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..90 {
+    for _ in 0..STREAMS {
         let send = send.clone();
         tasks.spawn(async move {
-            let mut body = h2_get(&send, "/s/mid.bin").await.unwrap().into_body();
-            let mut n = 0;
+            let mut body = h2_get(&send, "/s/shared.bin").await.unwrap().into_body();
+            let (mut n, mut last, mut wait) = (0, std::time::Instant::now(), Duration::ZERO);
             while let Some(d) = body.data().await {
                 n += d.expect("not cut").len();
+                wait = wait.max(last.elapsed());
+                last = std::time::Instant::now();
             }
-            n
+            (n, wait)
         });
     }
-    while let Some(n) = tasks.join_next().await {
-        assert_eq!(n.unwrap(), 100_000);
+    let (mut waited, mut longest) = (0, Duration::ZERO);
+    while let Some(done) = tasks.join_next().await {
+        let (n, wait) = done.unwrap();
+        assert_eq!(n, BODY);
+        waited += usize::from(wait > BODY_TIMEOUT);
+        longest = longest.max(wait);
     }
+    assert_eq!(filler.await.unwrap(), 1 << 20);
+    // Without these, a link too fast to make streams wait would pass and prove nothing.
+    assert!(
+        waited > STREAMS / 2,
+        "only {waited} streams waited their turn longer than body_timeout"
+    );
+    assert!(
+        longest > 2 * BODY_TIMEOUT,
+        "the longest wait, {longest:?}, would not show a cap of 2 x body_timeout"
+    );
     assert!(!s.log.text().contains("\"term\":\"timeout\""));
 }
 

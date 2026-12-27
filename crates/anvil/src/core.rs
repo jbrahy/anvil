@@ -6,7 +6,7 @@ use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
 use crate::stick::{Applied, ConnTables, LiveTables, TableMap, View};
 use anvil_h1::{BoxError, ConnLimits};
-use anvil_handlers::{Failure, HandlerRequest, Runner};
+use anvil_handlers::{Failure, HandlerRequest, HeadLength, Runner};
 use anvil_message::ValidRequest;
 use anvil_policy::{Decision, Host, Outcome, RequestFacts, ResponseOp};
 use anvil_proxy::{
@@ -285,6 +285,43 @@ pub(crate) struct LocalParts {
     pub body: Bytes,
     /// What the access log records as the outcome.
     pub outcome: OutcomeKind,
+    /// Whether a handler made this answer. Only a handler may hand over an empty `body`
+    /// in place of one that is not sent (to a HEAD, on a 304); every other local answer
+    /// holds the body a GET gets.
+    pub from_handler: bool,
+    /// The length a handler stated for the body it left out of its answer to a HEAD
+    /// ([`HeadLength`]); `None` when it stated none, and for every other local answer.
+    pub head_length: Option<u64>,
+}
+
+impl LocalParts {
+    /// The `Content-Length` to send when the request's method is `method`: the body's
+    /// length, or what stands in for it where the body is not the one a GET gets.
+    ///
+    /// None on a 204 (RFC 9110 section 8.6). A handler may hand over no body where none
+    /// is sent, and the length of nothing is then not the answer's:
+    ///
+    /// - its 304 without a body names no length (the 200's is not known here);
+    /// - its answer to a HEAD without a body names the length it stated for the GET's
+    ///   body (`head_length`), and none when it stated nothing. A length that is not the
+    ///   GET's must not be sent (section 8.6: a cache may store it, or drop its copy).
+    ///
+    /// A handler that hands over the GET's body gets that body's length sent, whatever it
+    /// stated. Every other local answer is built by anvil with the body a GET gets.
+    pub(crate) fn content_length(&self, method: &Method) -> Option<u64> {
+        if self.status == StatusCode::NO_CONTENT {
+            return None;
+        }
+        if self.from_handler && self.body.is_empty() {
+            if self.status == StatusCode::NOT_MODIFIED {
+                return None;
+            }
+            if method == Method::HEAD {
+                return self.head_length;
+            }
+        }
+        Some(self.body.len() as u64)
+    }
 }
 
 fn date() -> HeaderValue {
@@ -347,6 +384,8 @@ pub(crate) fn local_parts(
         headers,
         body,
         outcome,
+        from_handler: false,
+        head_length: None,
     })
 }
 
@@ -394,6 +433,7 @@ pub(crate) async fn handler_parts(
         })?;
     let (parts, body) = response.into_parts();
     let status = parts.status;
+    let head_length = parts.extensions.get::<HeadLength>().map(|l| l.0);
     let mut headers = parts.headers;
     if decision.payment.is_some() {
         strip_upstream(&mut headers);
@@ -416,6 +456,8 @@ pub(crate) async fn handler_parts(
         headers,
         body,
         outcome: OutcomeKind::Handler,
+        from_handler: true,
+        head_length,
     })
 }
 
@@ -430,6 +472,8 @@ pub(crate) fn acme_parts(key_auth: String) -> LocalParts {
         headers,
         body: Bytes::from(key_auth),
         outcome: OutcomeKind::Acme,
+        from_handler: false,
+        head_length: None,
     }
 }
 
@@ -456,6 +500,8 @@ pub(crate) fn error_parts(
         headers,
         body: Bytes::new(),
         outcome: OutcomeKind::Error,
+        from_handler: false,
+        head_length: None,
     }
 }
 
@@ -975,6 +1021,109 @@ mod tests {
     use super::*;
     use anvil_policy::{Host, NormalizedPath, Template};
     use http::HeaderName;
+
+    /// Regression caught: a handler's HEAD answer or 304 is sent with `Content-Length: 0`
+    /// (the length of the body it left out, not of the one a GET gets); a stated length
+    /// is not sent on a HEAD, or is sent where a body is; another local answer loses its
+    /// length on a HEAD; a 204 gets one.
+    #[test]
+    fn content_length_of_a_local_answer() {
+        let parts = |status: u16, body: &'static str, from_handler, head_length| LocalParts {
+            status: StatusCode::from_u16(status).unwrap(),
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(body.as_bytes()),
+            outcome: OutcomeKind::Respond,
+            from_handler,
+            head_length,
+        };
+        let (get, head) = (Method::GET, Method::HEAD);
+        for (what, p, method, want) in [
+            ("204", parts(204, "", false, None), &get, None),
+            (
+                "204 from a handler",
+                parts(204, "", true, Some(7)),
+                &head,
+                None,
+            ),
+            (
+                "handler HEAD, length stated",
+                parts(200, "", true, Some(12)),
+                &head,
+                Some(12),
+            ),
+            (
+                "handler HEAD, zero stated",
+                parts(200, "", true, Some(0)),
+                &head,
+                Some(0),
+            ),
+            (
+                "handler HEAD, nothing stated",
+                parts(200, "", true, None),
+                &head,
+                None,
+            ),
+            (
+                "handler HEAD of an error, stated",
+                parts(404, "", true, Some(21)),
+                &head,
+                Some(21),
+            ),
+            (
+                "handler HEAD with the body handed over",
+                parts(200, "12345678", true, None),
+                &head,
+                Some(8),
+            ),
+            (
+                "the body wins over a stated length",
+                parts(200, "12345678", true, Some(3)),
+                &head,
+                Some(8),
+            ),
+            ("handler 304", parts(304, "", true, None), &get, None),
+            (
+                "handler 304 to a HEAD, length stated",
+                parts(304, "", true, Some(12)),
+                &head,
+                None,
+            ),
+            (
+                "handler GET, empty body",
+                parts(200, "", true, None),
+                &get,
+                Some(0),
+            ),
+            (
+                "a stated length is for HEAD only",
+                parts(200, "", true, Some(12)),
+                &get,
+                Some(0),
+            ),
+            ("handler GET", parts(200, "abc", true, None), &get, Some(3)),
+            (
+                "respond, HEAD",
+                parts(200, "abc", false, None),
+                &head,
+                Some(3),
+            ),
+            ("deny, HEAD", parts(403, "", false, None), &head, Some(0)),
+            (
+                "not a handler: a stated length is not read",
+                parts(200, "", false, Some(9)),
+                &head,
+                Some(0),
+            ),
+            (
+                "not a handler, 304",
+                parts(304, "", false, None),
+                &get,
+                Some(0),
+            ),
+        ] {
+            assert_eq!(p.content_length(method), want, "{what}");
+        }
+    }
 
     /// Regression caught: an upstream 503 (or anvil's own timeout) is taken as a fast
     /// answer, so a shedding upstream gets more traffic; or another 5xx, a 101 or a
