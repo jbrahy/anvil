@@ -3,7 +3,7 @@
 
 use crate::access_log::{Entry, OutcomeKind, Term};
 use crate::forward_auth::Allowed;
-use crate::payment::{PAYMENT_SIGNATURE, strip_upstream};
+use crate::payment::{strip_request, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
 use crate::site_log::RequestLog;
 use crate::stick::{Applied, ConnTables, View};
@@ -401,9 +401,7 @@ fn handler_headers(
     let mut headers = facts.headers.clone();
     // As for an upstream: on a gated request only anvil sees the payment authorization,
     // and only anvil writes the payment answers.
-    if decision.payment.is_some() {
-        headers.remove(PAYMENT_SIGNATURE);
-    }
+    strip_request(&mut headers, decision);
     if let Some(auth) = auth {
         auth.apply(&mut headers);
     }
@@ -452,9 +450,7 @@ pub(crate) async fn handler_parts(
     let status = parts.status;
     let head_length = parts.extensions.get::<HeadLength>().map(|l| l.0);
     let mut headers = parts.headers;
-    if decision.payment.is_some() {
-        strip_upstream(&mut headers);
-    }
+    strip_upstream(&mut headers, decision);
     headers.entry(DATE).or_insert_with(date);
     apply_response_ops(
         &mut headers,
@@ -634,9 +630,7 @@ impl<'a> UpstreamReq<'a> {
         headers.remove(EXPECT);
         // A payment authorization is a bearer instrument: on a gated request only anvil may
         // submit it, so the upstream (and its logs) never sees it.
-        if decision.payment.is_some() {
-            headers.remove(PAYMENT_SIGNATURE);
-        }
+        strip_request(&mut headers, decision);
         // Last: after the rule operations, and after the headers the client's `Connection`
         // names were stripped, so neither a rule nor the client decides or removes what
         // the auth service stated. That holds on an upgrade too: the `Connection` that
@@ -1261,6 +1255,53 @@ mod tests {
         );
     }
 
+    /// Regression caught: a handler or an upstream is handed a client's payment, or loses
+    /// the login beside it. Without `payment_auth` a `Payment` credential is the origin's.
+    #[test]
+    fn a_payment_credential_goes_no_further() {
+        let host = Host::parse("a.test").unwrap();
+        let path = NormalizedPath::parse("/").unwrap();
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Payment abc"),
+            ("authorization", "Bearer login"),
+            ("payment-authorization", "Payment abc"),
+            ("payment-signature", "abc"),
+        ] {
+            headers.append(name, HeaderValue::from_static(value));
+        }
+        let facts = RequestFacts {
+            method: &Method::GET,
+            host: &host,
+            path: &path,
+            query: None,
+            headers: &headers,
+            peer_ip: "203.0.113.9".parse().unwrap(),
+        };
+        let valid = ValidRequest {
+            host: host.clone(),
+            host_header: HeaderValue::from_static("a.test"),
+            path: path.clone(),
+            query: None,
+        };
+        for (auth_scheme, left) in [(true, 1), (false, 2)] {
+            let mut decision = proxy_decision(vec![]);
+            decision.payment = Some(anvil_policy::Payment {
+                amount_atomic: 1,
+                price: "0.000001".into(),
+                auth_scheme,
+            });
+            let upstream = UpstreamReq::new(&valid, &facts, &decision, "https", false, None);
+            let upstream = upstream.ok().expect("the request builds").headers;
+            for sent in [handler_headers(&facts, &decision, None), upstream] {
+                let logins = sent.get_all("authorization").iter();
+                assert_eq!(logins.count(), left, "{sent:?}");
+                assert_eq!(sent.contains_key("payment-authorization"), !auth_scheme);
+                assert!(!sent.contains_key("payment-signature"));
+            }
+        }
+    }
+
     /// Regression caught: a payment-gated request is tunneled (the payment is settled
     /// against a response status, which a tunnel never gives), or a request that cannot
     /// carry a tunnel keeps its upgrade headers.
@@ -1316,6 +1357,7 @@ mod tests {
         decision.payment = Some(anvil_policy::Payment {
             amount_atomic: 1,
             price: "0.000001".into(),
+            auth_scheme: false,
         });
         check(&decision, true, false);
     }

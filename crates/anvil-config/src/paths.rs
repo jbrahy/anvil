@@ -123,6 +123,16 @@ fn resolve_lenient(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The secret files `[x402]` names, each with its key.
+fn x402_secrets(x: &crate::schema::X402) -> impl Iterator<Item = (&'static str, &PathBuf)> {
+    [
+        ("credentials_file", &x.credentials_file),
+        ("challenge_key_file", &x.challenge_key_file),
+    ]
+    .into_iter()
+    .filter_map(|(key, p)| Some((key, p.as_ref()?)))
+}
+
 /// The paths a static root must neither be, sit inside, nor hold, each with what it is.
 /// Paths are taken the way anvil uses them: relative `[x402] credentials_file` against the
 /// config file's directory, the others as written; each is resolved (links followed). An
@@ -197,15 +207,10 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
             sock.parent(),
         );
     }
-    if let Some(p) = config
-        .x402
-        .as_ref()
-        .and_then(|x| x.credentials_file.as_ref())
-    {
-        let p = base.join(p);
+    for (key, p) in config.x402.iter().flat_map(x402_secrets) {
         add(
-            "the directory of [x402] credentials_file".to_string(),
-            p.parent(),
+            format!("the directory of [x402] {key}"),
+            base.join(p).parent(),
         );
     }
     // The paths as written, as `anvil run` opens them: a relative one from the working
@@ -547,12 +552,8 @@ fn log_dir_rivals(
     // Credentials files: `guarded` lists the directory each is written in; one that is a
     // link counts where it leads too.
     let mut links: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(p) = config
-        .x402
-        .as_ref()
-        .and_then(|x| x.credentials_file.as_ref())
-    {
-        links.push(("[x402] credentials_file".to_string(), base.join(p)));
+    for (key, p) in config.x402.iter().flat_map(x402_secrets) {
+        links.push((format!("[x402] {key}"), base.join(p)));
     }
     for (label, d) in config.acme.iter().flat_map(|a| &a.dns) {
         if let Some(p) = &d.credentials_file {
@@ -1019,6 +1020,11 @@ mod tests {
         refused(
             load(&dir, x402, &dir.join("x402")),
             "[x402] credentials_file",
+        );
+        let keys = x402.replace("credentials_file", "challenge_key_file");
+        refused(
+            load(&dir, &keys, &dir.join("x402")),
+            "[x402] challenge_key_file",
         );
         // None of them: accepted.
         let all = format!("{tls}{admin}{x402}");

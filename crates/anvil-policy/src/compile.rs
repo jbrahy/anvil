@@ -158,6 +158,13 @@ pub enum X402Auth {
     Cdp { credentials_file: PathBuf },
 }
 
+/// `payment_auth = true`. Holds the path only, as [`X402Auth`] does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentAuth {
+    /// `None`: a random key of the process.
+    pub key_file: Option<PathBuf>,
+}
+
 /// The validated `[x402]` section. The default price is already in atomic units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledX402 {
@@ -173,6 +180,8 @@ pub struct CompiledX402 {
     pub pay_to: String,
     pub facilitator: String,
     pub auth: X402Auth,
+    /// Set when the IETF `Payment` scheme is offered beside x402.
+    pub payment_auth: Option<PaymentAuth>,
     /// Offered to clients as `maxTimeoutSeconds`.
     pub max_timeout_seconds: u32,
     /// The longest authorization window accepted (before the clock skew allowance): at least
@@ -737,6 +746,24 @@ impl Compiler<'_> {
                 }
             }
         };
+        let payment_auth = x.payment_auth.then(|| {
+            if anvil_x402::auth_scheme::chain_id(&x.network).is_none() {
+                self.err(
+                    ctx,
+                    format!(
+                        "payment_auth needs an EVM network such as \"eip155:8453\" (it is {:?})",
+                        x.network
+                    ),
+                );
+            }
+            let key_file = x.challenge_key_file.as_ref().map(|f| base.join(f));
+            if let Some(path) = &key_file
+                && let Err(m) = check_challenge_keys(path)
+            {
+                self.err(ctx, format!("challenge_key_file {}: {m}", path.display()));
+            }
+            PaymentAuth { key_file }
+        });
         (self.errors.len() == before).then(|| CompiledX402 {
             amount_atomic: amount,
             price: x.price.clone(),
@@ -748,6 +775,7 @@ impl Compiler<'_> {
             pay_to: x.pay_to.clone(),
             facilitator: x.facilitator.clone(),
             auth,
+            payment_auth,
             max_timeout_seconds: x.max_timeout_seconds,
             max_authorization_seconds,
             replay_capacity: x.replay_capacity,
@@ -1432,11 +1460,13 @@ impl Compiler<'_> {
                     None => CompiledAction::X402(Payment {
                         amount_atomic: x.amount_atomic,
                         price: x.price.clone(),
+                        auth_scheme: x.payment_auth.is_some(),
                     }),
                     Some(p) => match price_to_atomic(p, x.asset_decimals) {
                         Ok(amount_atomic) => CompiledAction::X402(Payment {
                             amount_atomic,
                             price: p.clone(),
+                            auth_scheme: x.payment_auth.is_some(),
                         }),
                         Err(m) => {
                             self.err(ctx, m);
@@ -2192,10 +2222,9 @@ fn valid_https_url(u: &str) -> bool {
         })
 }
 
-/// The credentials file must exist, have no group or other permission bits (so 0600 and 0400
-/// both pass) and hold `key_id` and `key_secret` lines.
-/// The returned message never contains file content.
-fn check_credentials(path: &Path) -> Result<(), String> {
+/// The text of a file only its owner may read (so 0600 and 0400 both pass), wiped from
+/// memory when dropped. The returned message never contains file content.
+fn owner_only_text(path: &Path) -> Result<zeroize::Zeroizing<String>, String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot read file: {}", e.kind()))?;
     if !meta.is_file() {
@@ -2206,10 +2235,20 @@ fn check_credentials(path: &Path) -> Result<(), String> {
             "must be readable by its owner only (no group or other permissions)".to_string(),
         );
     }
-    // The secret is wiped from memory when the check ends.
-    let text = zeroize::Zeroizing::new(
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read file: {}", e.kind()))?,
-    );
+    std::fs::read_to_string(path)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("cannot read file: {}", e.kind()))
+}
+
+/// The file must hold keys anvil can use. The keys are dropped again.
+fn check_challenge_keys(path: &Path) -> Result<(), String> {
+    let text = owner_only_text(path)?;
+    anvil_x402::auth_scheme::ChallengeKeys::parse(&text).map(|_| ())
+}
+
+/// The credentials file must be its owner's only and hold `key_id` and `key_secret` lines.
+fn check_credentials(path: &Path) -> Result<(), String> {
+    let text = owner_only_text(path)?;
     for key in ["key_id", "key_secret"] {
         let has = text.lines().any(|l| {
             let mut f = l.split_whitespace();

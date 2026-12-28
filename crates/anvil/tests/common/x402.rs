@@ -214,6 +214,8 @@ pub struct T {
     pub fake: Fake,
     pub ca: Ca,
     pub proto: Proto,
+    /// Always for HTTP/2.
+    pub tls: bool,
     pub dir: tempfile::TempDir,
     /// The upstream holds a request for `/held-<n>` until `held[n]` is set to true.
     pub held: [tokio::sync::watch::Sender<bool>; 2],
@@ -287,6 +289,18 @@ pub async fn setup(proto: Proto) -> T {
 /// `setup`, with `edit` applied to the config text; it gets the temp dir (where `anvil.toml`
 /// and any files it names live; relative paths resolve against it).
 pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> String) -> T {
+    setup_on(proto, edit).await
+}
+
+/// `setup_with`, over TLS for HTTP/1 too.
+pub async fn setup_tls(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> String) -> T {
+    let mut t = setup_on(Proto::H2, edit).await;
+    t.proto = proto;
+    t
+}
+
+/// The listener of `proto`: cleartext for HTTP/1, TLS for HTTP/2.
+async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> String) -> T {
     let ca = Ca::new();
     let fake = fake(&ca).await;
     let held = [
@@ -319,7 +333,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
             ))
         } else if line.contains("/forged") {
             write(format!(
-                "HTTP/1.1 200 OK\r\n{forged}Content-Length: {}\r\n\r\n{UPSTREAM_BODY}",
+                "HTTP/1.1 200 OK\r\n{forged}Payment-Receipt: forged\r\nContent-Length: {}\r\n\r\n{UPSTREAM_BODY}",
                 UPSTREAM_BODY.len()
             ))
         } else if line.starts_with("HEAD ") {
@@ -351,6 +365,7 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
         fake,
         ca,
         proto,
+        tls: matches!(proto, Proto::H2),
         dir,
         held: [open0, open1],
     }
@@ -381,6 +396,14 @@ impl Resp {
     }
 }
 
+async fn exchange<S>(mut c: Reader<S>, req: &str, head: bool) -> Response
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    c.stream.write_all(req.as_bytes()).await.unwrap();
+    read_response(&mut c, head).await.unwrap()
+}
+
 impl T {
     /// One request on a new connection, Host `a.test`.
     pub async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
@@ -406,9 +429,14 @@ impl T {
                     req.push_str("Content-Length: 0\r\n");
                 }
                 req.push_str("\r\n");
-                let mut c = self.anvil.connect().await;
-                c.stream.write_all(req.as_bytes()).await.unwrap();
-                let r = read_response(&mut c, method == "HEAD").await.unwrap();
+                let head = method == "HEAD";
+                let r = if !self.tls {
+                    exchange(self.anvil.connect().await, &req, head).await
+                } else {
+                    let cfg = self.ca.client_config(&[b"http/1.1"]);
+                    let c = tls_connect(self.anvil.addr, cfg, "a.test").await;
+                    exchange(c.unwrap(), &req, head).await
+                };
                 let mut map = HeaderMap::new();
                 for line in r.head.split("\r\n").skip(1) {
                     if let Some((n, v)) = line.split_once(':') {

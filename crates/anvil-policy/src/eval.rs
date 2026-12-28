@@ -90,6 +90,8 @@ pub struct Payment {
     pub amount_atomic: u64,
     /// The USD decimal price as written in the config.
     pub price: String,
+    /// `[x402] payment_auth`: a `Payment` credential is anvil's too, and goes no further.
+    pub auth_scheme: bool,
 }
 
 #[derive(Debug, Clone)]

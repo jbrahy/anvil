@@ -110,6 +110,9 @@ auth = "none"
 # credentials_file = "/path/outside/the/repo/cdp.key"
 max_timeout_seconds = 90           # offered to clients: sign for this long
 max_authorization_seconds = 3600   # accepted, never offered: some clients sign for an hour
+payment_auth = true                # https requests: also the IETF Payment scheme
+# Several nodes need one challenge key, in an owner-only file that is never committed:
+# challenge_key_file = "/path/outside/the/repo/challenge.keys"
 replay_capacity = 131072           # charged payments remembered; paid req/s = this / (3600 + 120)
 bot_list = "bots.list"              # replaces the built-in bot list
 bot_list_extra = "bots-extra.list"  # adds to it

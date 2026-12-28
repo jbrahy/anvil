@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "payment_credential"
+path = "fuzz_targets/payment_credential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "range_header"
 path = "fuzz_targets/range_header.rs"
 test = false

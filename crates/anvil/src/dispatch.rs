@@ -249,8 +249,9 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
     let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
         Gate::Free => None,
-        Gate::Challenge(parts, x402) => {
+        Gate::Challenge(parts, x402, protocol) => {
             entry.x402 = Some(x402);
+            entry.payment_protocol = protocol;
             // The upstream was never contacted.
             entry.upstream = None;
             // A body the client may still send is never read: close after answering.
@@ -264,6 +265,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
             // Replaced once the response is settled; an error answer keeps it.
             entry.x402 = Some(X402Log::NotSettled);
             entry.payer.clone_from(&v.payer);
+            entry.payment_protocol = Some(v.via.protocol());
             Some(v)
         }
     };
@@ -758,13 +760,13 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }));
     }
     if let Some(v) = paid {
-        payment::strip_upstream(&mut resp.headers);
+        payment::strip_upstream(&mut resp.headers, decision);
         let settled = payment::settle(rt, v, resp.status, decision, facts).await;
         let (x402, payer) = (settled.log(), settled.payer().map(str::to_owned));
         note_settled(entry, x402, payer);
         match settled {
-            Settled::Paid { header, .. } => {
-                payment::mark_paid(&mut resp.headers, header);
+            Settled::Paid { receipt, .. } => {
+                payment::mark_paid(&mut resp.headers, receipt);
             }
             Settled::Failed { parts, .. } => {
                 // The upstream answer is discarded unsent (its connection is dropped).

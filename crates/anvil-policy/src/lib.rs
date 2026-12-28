@@ -20,6 +20,7 @@ pub use admin::{DataFile, group_id};
 pub use asn_cache::{AsnCache, AsnLookup, AsnSource};
 pub use bots::BotTokens;
 pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
+pub use compile::PaymentAuth;
 pub use compile::{
     CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, MAX_SKIP,
     MAX_SKIP_PREFIX, X402Auth, check_replace_header, compile_data, duration_text,

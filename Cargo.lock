@@ -283,6 +283,7 @@ version = "0.11.0"
 dependencies = [
  "anvil-config",
  "anvil-stick",
+ "anvil-x402",
  "aws-lc-rs",
  "http",
  "ipnet",

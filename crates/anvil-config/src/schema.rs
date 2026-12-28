@@ -257,6 +257,12 @@ pub struct X402 {
     /// The longest authorization accepted (its `validBefore` minus now, plus the clock skew
     /// allowance), never offered. Unset: `max_timeout_seconds`.
     pub max_authorization_seconds: Option<u32>,
+    /// Also offer and accept the IETF `Payment` authentication scheme, on https requests.
+    #[serde(default)]
+    pub payment_auth: bool,
+    /// The keys `payment_auth` challenges are made with, one base64 line each in a mode 600
+    /// file: the first signs, every one verifies. Unset: a random key of the process.
+    pub challenge_key_file: Option<PathBuf>,
     /// Payment authorizations the replay record holds once charged (or possibly charged).
     #[serde(default = "default_x402_replay_capacity")]
     pub replay_capacity: usize,

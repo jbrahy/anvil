@@ -3,7 +3,7 @@
 //! validated, checked against the certificate's names, evaluated, and answered locally or
 //! sent upstream as HTTP/1.1. One access log line per stream.
 
-use crate::access_log::{AuthLog, Entry, OutcomeKind, Term, X402Log, millis};
+use crate::access_log::{AuthLog, Entry, OutcomeKind, PaymentProtocol, Term, X402Log, millis};
 use crate::body_room::{ConnRoom, Held};
 use crate::core::{ConnGroup, ConnHandle, FrameGap, UpstreamResp};
 use crate::core::{
@@ -279,6 +279,7 @@ struct StreamLog {
     upstream_ms: Option<u64>,
     x402: Option<X402Log>,
     payer: Option<String>,
+    payment_protocol: Option<PaymentProtocol>,
     /// `"<table>.<counter>"` of the limit that answered; never a key.
     limited: Option<String>,
     /// The handler the stream was given to.
@@ -322,6 +323,7 @@ impl StreamLog {
             upstream_ms: None,
             x402: None,
             payer: None,
+            payment_protocol: None,
             limited: None,
             handler: None,
             auth: None,
@@ -376,6 +378,7 @@ impl Drop for StreamLog {
         entry.upstream_ms = self.upstream_ms;
         entry.x402 = self.x402;
         entry.payer = self.payer.take();
+        entry.payment_protocol = self.payment_protocol;
         entry.limited = self.limited.take();
         entry.handler = self.handler.as_deref();
         entry.auth = self.auth;
@@ -531,8 +534,9 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     // The payment gate, before anything is sent upstream.
     let paid = match payment::gate(&rt, &decision, &facts, "https", &valid.host_header).await {
         Gate::Free => None,
-        Gate::Challenge(parts, x402) => {
+        Gate::Challenge(parts, x402, protocol) => {
             log.x402 = Some(x402);
+            log.payment_protocol = protocol;
             // The upstream was never contacted.
             log.upstream = None;
             log.outcome = parts.outcome;
@@ -542,6 +546,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             // Replaced once the response is settled; an error answer keeps it.
             log.x402 = Some(X402Log::NotSettled);
             log.payer.clone_from(&v.payer);
+            log.payment_protocol = Some(v.via.protocol());
             Some(v)
         }
     };
@@ -805,12 +810,12 @@ async fn proxy(
         ..
     } = resp;
     if let Some(v) = paid {
-        payment::strip_upstream(&mut headers);
+        payment::strip_upstream(&mut headers, decision);
         let settled = payment::settle(rt, v, status, decision, facts).await;
         log.settled(settled.log(), settled.payer().map(str::to_owned));
         match settled {
-            Settled::Paid { header, .. } => {
-                payment::mark_paid(&mut headers, header);
+            Settled::Paid { receipt, .. } => {
+                payment::mark_paid(&mut headers, receipt);
             }
             Settled::Failed { parts, .. } => {
                 // The upstream answer is discarded unsent (its connection is dropped).

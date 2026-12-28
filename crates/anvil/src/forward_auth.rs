@@ -171,7 +171,9 @@ async fn ask(
     scheme: &'static str,
 ) -> Result<Verdict, Term> {
     let deadline = tokio::time::Instant::now() + fa.timeout;
-    let forwarded = forwarded_client_headers(facts.headers, valid, decision.client_ip, scheme);
+    let mut forwarded = forwarded_client_headers(facts.headers, valid, decision.client_ip, scheme);
+    // `authorization` may be copied; a payment in it may not.
+    crate::payment::strip_request(&mut forwarded, decision);
     let request = subrequest(fa, &forwarded, facts, valid).ok_or(Term::Internal)?;
     // The client's slot of the auth upstream's share, held until the answer is read.
     let _slot = client_slot(rt, &fa.upstream, decision, facts).map_err(proxy_term)?;

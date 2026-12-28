@@ -60,23 +60,25 @@ pub enum AuthDeny {
 /// Request header names `copy_request` may not list, besides `PROXY_OWNED_HEADERS`:
 /// `Host` and the three `X-Forwarded-*` names are stated by anvil from the typed request,
 /// and a payment signature is a bearer instrument only anvil may submit.
-const COPY_REQUEST_REFUSED: [&str; 5] = [
+const COPY_REQUEST_REFUSED: [&str; 6] = [
     "host",
     "x-forwarded-method",
     "x-forwarded-uri",
     "x-forwarded-host",
     "payment-signature",
+    "payment-authorization",
 ];
 
 /// Header names `copy_response` may not list, besides `PROXY_OWNED_HEADERS` and
 /// `CLIENT_FORWARDING_HEADERS`: the auth service's answer would become a header of the
 /// proxied request that anvil states itself, or a payment only anvil may submit.
-const COPY_RESPONSE_REFUSED: [&str; 5] = [
+const COPY_RESPONSE_REFUSED: [&str; 6] = [
     "host",
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-proto",
     "payment-signature",
+    "payment-authorization",
 ];
 
 /// The punctuation fixed text may hold besides ASCII letters and digits: what RFC 3986

@@ -20,7 +20,7 @@ const EXAMPLE: &str = concat!(
 
 /// Every label the walk must record. Not listed, because they cannot be in this config (the
 /// walk asserts they are absent, and the example says why in a comment): `global.admin_group`,
-/// `tls.cert_dir`, `x402.credentials_file`, x402 `auth = "cdp"`, DNS `credentials_file` and
+/// `tls.cert_dir`, `x402.credentials_file`, `x402.challenge_key_file`, x402 `auth = "cdp"`, DNS `credentials_file` and
 /// `compartment`, the cloudflare and route53 providers, and sandbox modes other than
 /// best-effort.
 const EXPECTED: &str = "
@@ -38,7 +38,7 @@ const EXPECTED: &str = "
     acme.dns dns.provider=oci dns.endpoint dns.metadata_endpoint dns.auth_endpoint
     x402.price x402.network x402.asset x402.asset_decimals x402.asset_name x402.asset_version
     x402.pay_to x402.facilitator x402.auth=none x402.max_timeout_seconds
-    x402.max_authorization_seconds x402.replay_capacity x402.bot_list x402.bot_list_extra
+    x402.max_authorization_seconds x402.payment_auth x402.replay_capacity x402.bot_list x402.bot_list_extra
     click.click_server_url click.token_prefix click.token_params click.blocked_domains
     click.insecure_hosts
     static.root static.fallback static.index static.try_files static.precompressed=br
@@ -448,6 +448,8 @@ impl Walk {
             credentials_file,
             max_timeout_seconds: _,
             max_authorization_seconds,
+            payment_auth,
+            challenge_key_file,
             replay_capacity: _,
             bot_list,
             bot_list_extra,
@@ -472,6 +474,8 @@ impl Walk {
             X402Auth::Cdp => panic!("cdp needs a credentials file"),
         }
         assert!(credentials_file.is_none(), "never committed");
+        assert!(challenge_key_file.is_none(), "never committed");
+        self.see("x402.payment_auth", *payment_auth);
         self.see(
             "x402.max_authorization_seconds",
             max_authorization_seconds.is_some(),

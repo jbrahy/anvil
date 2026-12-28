@@ -235,6 +235,7 @@ fn err_copy_request_names() {
         "x-forwarded-uri",
         "x-forwarded-host",
         "payment-signature",
+        "payment-authorization",
     ]);
     let mut n = 0;
     for name in refused {
@@ -246,7 +247,7 @@ fn err_copy_request_names() {
         }
         n += 1;
     }
-    assert_eq!(n, 14);
+    assert_eq!(n, 15);
     for bad in ["X_Token", "bad name", ""] {
         one(
             &with(&format!("copy_request = {}", list(&[bad]))),
@@ -303,6 +304,7 @@ fn err_copy_response_names() {
         "x-forwarded-for",
         "x-forwarded-proto",
         "payment-signature",
+        "payment-authorization",
     ]);
     let mut n = 0;
     for name in own.chain(&CLIENT_FORWARDING_HEADERS) {
@@ -314,7 +316,7 @@ fn err_copy_response_names() {
         }
         n += 1;
     }
-    assert_eq!(n, 14 + 61);
+    assert_eq!(n, 15 + 61);
     for bad in ["X_User", "bad name", ""] {
         one(
             &with(&format!("copy_response = {}", list(&[bad]))),

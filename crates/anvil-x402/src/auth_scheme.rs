@@ -181,9 +181,32 @@ impl Terms<'_> {
             recipient: checksummed(&self.offered.pay_to),
         }))
     }
+}
 
-    fn opaque(&self) -> String {
-        encoded(&json!({ "resource": self.url }))
+/// What `opaque` holds: a flat map of strings, as the draft asks.
+#[derive(Serialize, Deserialize)]
+struct Opaque {
+    /// The URL the challenge was issued for.
+    resource: String,
+    /// Random, so no two challenges share an id (and with it an authorization nonce).
+    salt: String,
+}
+
+impl Opaque {
+    fn encode(url: &str) -> Option<String> {
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).ok()?;
+        Some(encoded(&Self {
+            resource: url.to_owned(),
+            salt: hex(&salt),
+        }))
+    }
+
+    fn decode(opaque: &str) -> Option<String> {
+        let json = B64.decode(opaque).ok()?;
+        serde_json::from_slice::<Self>(&json)
+            .ok()
+            .map(|o| o.resource)
     }
 }
 
@@ -336,7 +359,8 @@ pub fn decode(value: &HeaderValue, alternate: bool) -> Result<Credential, AuthRe
 }
 
 /// The `WWW-Authenticate` value offering `terms` until `expires`. `alternate` asks for the
-/// credential in `Payment-Authorization`. `None` when the terms cannot be stated.
+/// credential in `Payment-Authorization`. `None` when the terms cannot be stated or there
+/// are no random bytes.
 pub fn challenge(
     keys: &ChallengeKeys,
     terms: &Terms<'_>,
@@ -352,7 +376,7 @@ pub fn challenge(
         expires: rfc3339(expires),
         digest: String::new(),
         header: alternate.then(|| ALTERNATE.to_owned()),
-        opaque: terms.opaque(),
+        opaque: Opaque::encode(terms.url)?,
     };
     c.id = B64.encode(hmac::sign(keys.0.first()?, c.bound().as_bytes()));
     let header = if alternate {
@@ -372,7 +396,7 @@ pub fn challenge(
 /// The nonces that bind an authorization to a challenge: the method draft's
 /// `keccak256(id realm)`, and `keccak256(["id","realm"])`, which the draft authors' own
 /// TypeScript and Python libraries sign instead. Each names this one challenge.
-fn nonces(id: &str, realm: &str) -> [String; 2] {
+pub fn nonces(id: &str, realm: &str) -> [String; 2] {
     let listed = json!([id, realm]).to_string();
     [format!("{id}{realm}"), listed]
         .map(|text| format!("0x{}", hex(&Keccak256::digest(text.as_bytes()))))
@@ -404,7 +428,7 @@ pub fn check(
     if c.expires <= rfc3339(now) {
         return Err(AuthReject::Expired);
     }
-    if c.opaque != terms.opaque() || c.realm != terms.realm {
+    if Opaque::decode(&c.opaque).as_deref() != Some(terms.url) || c.realm != terms.realm {
         return Err(AuthReject::WrongResource);
     }
     if terms.request().as_ref() != Some(&c.request) || c.method != METHOD || c.intent != INTENT {
@@ -617,10 +641,13 @@ mod tests {
              \"decimals\":6,\"permit2Address\":\"0x000000000022D473030F116dDEE9F6B43aC78BA3\"},\
              \"recipient\":\"0x0000000000000000000000000000000000000001\"}"
         );
-        assert_eq!(
-            text("opaque").unwrap(),
-            "{\"resource\":\"https://a.test/article\"}"
-        );
+        let opaque = text("opaque").unwrap();
+        let start = "{\"resource\":\"https://a.test/article\",\"salt\":\"";
+        assert!(opaque.starts_with(start), "{opaque}");
+        // Regression: two challenges of one second sharing an id, so that a client paying
+        // both signs one nonce twice and has the second refused as used.
+        let again = params(&challenge(&keys, &terms(&o, URL), at(1060), false).unwrap());
+        assert_ne!(again["id"], c["id"]);
     }
 
     /// The payment handed on is the x402 one: the offered terms, and of the client's JSON

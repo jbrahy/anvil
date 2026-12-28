@@ -2530,3 +2530,44 @@ fn skip_prefix_with_a_semicolon_is_refused() {
         ]
     );
 }
+
+/// Regression: a challenge key file that others can read, or that holds no usable key,
+/// accepted at `validate` and refused only when anvil starts; its text in a message; or the
+/// scheme offered for a network it has no terms for.
+#[test]
+fn payment_auth_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("keys");
+    let write = |text: &str, mode: u32| {
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let on = format!("{X402_OK}payment_auth = true\n");
+    let keyed = x402_src(&format!("{on}challenge_key_file = {file:?}\n"), X402_RULE);
+    let key = format!("{}=\n", "A".repeat(43));
+
+    let policy = compile(&x402_src(X402_OK, X402_RULE), FILES).unwrap();
+    assert_eq!(policy.x402().unwrap().payment_auth, None);
+    let policy = compile(&x402_src(&on, X402_RULE), FILES).unwrap();
+    let auth = policy.x402().unwrap().payment_auth.clone().unwrap();
+    assert_eq!(auth.key_file, None);
+
+    write(&key, 0o400);
+    let policy = compile(&keyed, FILES).unwrap();
+    let auth = policy.x402().unwrap().payment_auth.clone().unwrap();
+    assert_eq!(auth.key_file.as_deref(), Some(&*file));
+
+    write(&key, 0o640);
+    one(&keyed, "owner only");
+    write("PLACEHOLDERSECRET!", 0o600);
+    let m = errs(&keyed)[0].message.clone();
+    assert!(m.contains("challenge_key_file"), "{m}");
+    assert!(m.contains("line 1 is not base64"), "{m}");
+    assert!(!m.contains("PLACEHOLDERSECRET"), "{m}");
+    std::fs::remove_file(&file).unwrap();
+    one(&keyed, "cannot read file");
+
+    let solana = format!("{on}network = \"solana:101\"\n");
+    one(&x402_src(&solana, X402_RULE), "EVM network");
+}

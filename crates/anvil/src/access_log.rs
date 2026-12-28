@@ -700,6 +700,16 @@ pub(crate) enum X402Log {
     NotSettled,
 }
 
+/// The protocol a payment came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PaymentProtocol {
+    /// `PAYMENT-SIGNATURE`.
+    X402,
+    /// The IETF `Payment` authentication scheme.
+    Payment,
+}
+
 /// One state-changing admin command.
 #[derive(Serialize)]
 struct AdminLine {
@@ -736,6 +746,9 @@ pub(crate) struct Entry<'a> {
     pub x402: Option<X402Log>,
     /// The payer address the facilitator reported (verify or settle); null otherwise.
     pub payer: Option<String>,
+    /// The protocol of the payment the request carried; absent when it carried none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_protocol: Option<PaymentProtocol>,
     /// `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null
     /// otherwise. Names only: never a key.
     pub limited: Option<String>,
@@ -790,6 +803,7 @@ impl<'a> Entry<'a> {
             upstream_ms: None,
             x402: None,
             payer: None,
+            payment_protocol: None,
             limited: None,
             handler: None,
             bytes_client_to_upstream: None,
@@ -1581,6 +1595,7 @@ mod tests {
         entry.path = Some("/p");
         entry.status = Some(200);
         entry.upstream = Some("app");
+        entry.payment_protocol = Some(PaymentProtocol::X402);
         entry.handler = Some("h");
         entry.bytes_client_to_upstream = Some(1);
         entry.bytes_upstream_to_client = Some(2);
@@ -1607,7 +1622,7 @@ mod tests {
              \"peer_ip\":\"192.0.2.1\",\"proto\":\"http/1.1\",\"client_ip\":\"192.0.2.1\",\
              \"method\":\"GET\",\"host\":\"a.test\",\"path\":\"/p\",\"status\":200,\"bytes\":0,\
              \"outcome\":\"error\",\"upstream\":\"app\",\"term\":\"ok\",\"dur_ms\":0,\
-             \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"limited\":null,\
+             \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"payment_protocol\":\"x402\",\"limited\":null,\
              \"handler\":\"h\",\"bytes_client_to_upstream\":1,\
              \"bytes_upstream_to_client\":2,\"tunnel_ms\":3,\
              \"auth\":\"allowed\",\"auth_upstream\":\"auth\",\"auth_ms\":4}"

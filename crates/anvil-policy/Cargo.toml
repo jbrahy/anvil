@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 anvil-config = { path = "../anvil-config" }
 anvil-stick = { path = "../anvil-stick" }
+anvil-x402 = { path = "../anvil-x402" }
 aws-lc-rs = "1.19.0"
 http = "1.5.0"
 ipnet = "2.12.2"

@@ -15,6 +15,7 @@ use anvil_handlers::{Builder, HandlerRegistry, Runner};
 use anvil_policy::{CompiledX402, Policy, X402Auth};
 use anvil_proxy::{Resolve, Upstreams};
 use anvil_tls::{CertStore, SniResolver};
+use anvil_x402::auth_scheme::ChallengeKeys;
 use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig, ReplaySet};
 use arc_swap::ArcSwap;
 use rustls::RootCertStore;
@@ -55,6 +56,8 @@ pub struct Runtime {
     /// The payment authorizations in use, shared by every snapshot so a reload forgets
     /// none; set exactly when `facilitator` is.
     pub(crate) replay: Option<Arc<ReplaySet>>,
+    /// The keys of `Payment` challenges; set exactly when `[x402] payment_auth` is.
+    pub(crate) challenge_keys: Option<Arc<ChallengeKeys>>,
     /// When this snapshot was built.
     pub(crate) loaded_at: time::OffsetDateTime,
 }
@@ -62,10 +65,9 @@ pub struct Runtime {
 impl Runtime {
     /// Builds the facilitator client (reading the credentials file when `auth = "cdp"`),
     /// then the upstream clients, and starts their health checks (needs a tokio runtime).
-    /// `roots` overrides the system trust roots for the facilitator; `permits` is the
-    /// process's facilitator in-flight cap and `replay` its record of payment authorizations
-    /// in use, both shared by every snapshot. Nothing starts when
-    /// the facilitator cannot be built. Servers that `previous` also has keep their
+    /// `roots` overrides the system trust roots for the facilitator; `payments` is shared by
+    /// every snapshot. Nothing starts when the facilitator cannot be built or the challenge
+    /// key file cannot be used. Servers that `previous` also has keep their
     /// admin state. `resolver`, only without `previous`, replaces the system resolver for
     /// hosts with `dns_ttl`; later snapshots keep it.
     fn unpublished(
@@ -74,16 +76,19 @@ impl Runtime {
         previous: Option<&Upstreams>,
         resolver: Option<Arc<dyn Resolve>>,
         roots: Option<&RootCertStore>,
-        permits: &Arc<Semaphore>,
-        replay: &Arc<ReplaySet>,
+        payments: &PaymentState,
     ) -> Result<Unpublished, String> {
         let facilitator = match policy.x402() {
             None => None,
             Some(x) => Some(Arc::new(
-                facilitator(x, roots)?.with_permits(permits.clone()),
+                facilitator(x, roots)?.with_permits(payments.permits.clone()),
             )),
         };
-        let replay = facilitator.as_ref().map(|_| replay.clone());
+        let replay = facilitator.as_ref().map(|_| payments.replay.clone());
+        let challenge_keys = match policy.x402().and_then(|x| x.payment_auth.as_ref()) {
+            None => None,
+            Some(p) => Some(payments.challenge_keys(p.key_file.as_deref())?),
+        };
         let upstreams = Arc::new(match resolver {
             Some(r) => Upstreams::with_resolver(policy.upstreams(), r),
             None => Upstreams::replacing(policy.upstreams(), previous),
@@ -104,8 +109,47 @@ impl Runtime {
             body_gap,
             facilitator,
             replay,
+            challenge_keys,
             loaded_at: time::OffsetDateTime::now_utc(),
         }))
+    }
+}
+
+/// What the payment gate keeps for the life of the process, whatever a reload changes.
+struct PaymentState {
+    /// The facilitator in-flight cap.
+    permits: Arc<Semaphore>,
+    /// The payment authorizations in use.
+    replay: Arc<ReplaySet>,
+    /// The key of `Payment` challenges when no file gives one: a reload leaves the
+    /// challenges already sent valid.
+    own_key: OnceLock<Arc<ChallengeKeys>>,
+}
+
+impl PaymentState {
+    fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT)),
+            replay: Arc::default(),
+            own_key: OnceLock::new(),
+        }
+    }
+
+    /// The keys in `file`, or the process's own. Messages never hold file content.
+    fn challenge_keys(&self, file: Option<&Path>) -> Result<Arc<ChallengeKeys>, String> {
+        if let Some(path) = file {
+            let fail = |m: String| format!("x402 challenge_key_file {}: {m}", path.display());
+            let text = zeroize::Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .map_err(|e| fail(format!("cannot read file: {}", e.kind())))?,
+            );
+            return ChallengeKeys::parse(&text).map(Arc::new).map_err(fail);
+        }
+        if let Some(keys) = self.own_key.get() {
+            return Ok(keys.clone());
+        }
+        let keys = ChallengeKeys::random().map_err(|m| format!("x402 payment_auth: {m}"))?;
+        Ok(self.own_key.get_or_init(|| Arc::new(keys)).clone())
     }
 }
 
@@ -614,10 +658,9 @@ struct Inner {
     resolver: Option<Arc<SniResolver>>,
     /// Trust roots for the x402 facilitator; `None` means the system roots.
     facilitator_roots: Option<RootCertStore>,
-    /// Facilitator calls in flight, across every snapshot: a reload never adds a second cap.
-    facilitator_permits: Arc<Semaphore>,
-    /// The x402 payment authorizations in use, across every snapshot: a reload forgets none.
-    replay: Arc<ReplaySet>,
+    /// The payment gate's state, across every snapshot: a reload never adds a second
+    /// in-flight cap and forgets no authorization in use.
+    payments: PaymentState,
     /// One reload at a time; also held by `certs_written`, so a certificate store loaded
     /// before a write is never swapped in after the store loaded after it. A binary
     /// upgrade handoff holds it throughout, so the listeners do not change under it.
@@ -885,16 +928,14 @@ impl ReloadHandle {
         };
         let tables = crate::stick::build(policy.stick_tables(), &seed);
         let shared = crate::stick::shared(policy.stick_tables(), &tables);
-        let facilitator_permits = Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT));
-        let replay = Arc::new(ReplaySet::default());
+        let payments = PaymentState::new();
         let runtime = Runtime::unpublished(
             policy,
             registry,
             None,
             dns,
             facilitator_roots.as_ref(),
-            &facilitator_permits,
-            &replay,
+            &payments,
         )?
         .publish(tables);
         let certs = loaded
@@ -962,8 +1003,7 @@ impl ReloadHandle {
                 peers_addr,
                 resolver,
                 facilitator_roots,
-                facilitator_permits,
-                replay,
+                payments,
                 lock: tokio::sync::Mutex::new(()),
                 handoff: Arc::new(AtomicBool::new(false)),
                 handed_off: watch::channel(HandedOff::No).0,
@@ -1443,6 +1483,7 @@ impl ReloadHandle {
             body_gap: old.body_gap.clone(),
             facilitator: old.facilitator.clone(),
             replay: old.replay.clone(),
+            challenge_keys: old.challenge_keys.clone(),
             loaded_at: time::OffsetDateTime::now_utc(),
         };
         // Maps and lists feed the certificate names.
@@ -1599,8 +1640,7 @@ impl ReloadHandle {
                 Some(&running.upstreams),
                 None,
                 inner.facilitator_roots.as_ref(),
-                &inner.facilitator_permits,
-                &inner.replay,
+                &inner.payments,
             )
             .map_err(|e| vec![e])?;
             Ok::<_, Vec<String>>((next, runtime))
@@ -2077,15 +2117,13 @@ then = [{ site = "a" }]
     async fn a_retired_group_keeps_its_snapshot_while_a_request_can_still_come() {
         let src = "[[listeners]]\nname = \"a\"\nbind = [\"127.0.0.1:0\"]\n\
                    [[listeners.rules]]\nthen = [{ respond = { status = 200 } }]\n";
-        let permits = Arc::new(Semaphore::new(1));
         let rt = Runtime::unpublished(
             policy(src),
             HandlerRegistry::new(),
             None,
             None,
             None,
-            &permits,
-            &Arc::default(),
+            &PaymentState::new(),
         );
         let rt = Arc::new(rt.unwrap().publish(TableMap::new()));
         let weak = Arc::downgrade(&rt);

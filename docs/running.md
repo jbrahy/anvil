@@ -2345,7 +2345,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 
 | Rights | What is in it |
 |---|---|
-| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in one of the fixed broad directories `conf.d` skips; a config directly in `$HOME` does get its `conf.d` granted, alone), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra` and `credentials_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
+| Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in one of the fixed broad directories `conf.d` skips; a config directly in `$HOME` does get its `conf.d` granted, alone), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra`, `credentials_file` and `challenge_key_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
 | Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
@@ -3385,7 +3385,7 @@ reload builds the handlers again from the new config; `reload-map` keeps the run
 
 A handler is given a read-only view of the request: the method, the path (percent-decoded
 once, repeated slashes collapsed, no query), the headers the client sent (without
-`Payment-Signature` on a route the [x402 payment gate](#x402-payment-gate) charges: only
+`Payment-Signature` or a `Payment` credential on a route the [x402 payment gate](#x402-payment-gate) charges: only
 anvil sees the payment), and the client IP as `set_real_ip` left it. Request header operations are for upstreams and do not change that
 view, and an HTTP/2 request has no `Host` header in it. Every response header operation
 applies to a handler's answer; anvil's own handler errors get only the `always` ones. anvil
@@ -3591,7 +3591,7 @@ Every file is answered with validators, and conditional and range requests are h
   the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
   directory of a linked directory, the directory holding the target of a linked file, as
   certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
-  the directory of `[x402] credentials_file` or of an `[acme.dns.<label>] credentials_file`;
+  the directory of `[x402] credentials_file` or `challenge_key_file`, or of an `[acme.dns.<label>] credentials_file`;
   the directory of `[peers] cert`, `key` or `ca`, and the directory holding the file
   one of them that is a link leads to.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
@@ -4106,6 +4106,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
+| `payment_protocol` | How the request's payment came: `x402` or `payment` (the [`Payment` scheme](#the-payment-scheme)); absent when it carried none, or two. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 | `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`; absent when no [`forward_auth`](#forward_auth) rule applied, or the client left before the answer. |
 | `auth_upstream` | The auth upstream asked; absent when none was. |
@@ -4459,6 +4460,10 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **The IETF `Payment` scheme beside x402 (0.12.0).** Off unless `[x402]` has `payment_auth = true`;
+  see [The `Payment` scheme](#the-payment-scheme). Without it, two changes: the access log line of a
+  request that carried an x402 payment has a new key, `payment_protocol`, and `forward_auth` refuses
+  `Payment-Authorization` in `copy_request` and `copy_response`.
 - **Payment answers say how they may be cached (0.12.0).** A `402` from the x402 gate carries
   `Cache-Control: no-store` and a paid answer `private`; see [The gate flow](#the-gate-flow).
   Before, a paid answer an origin marked `public` could be stored by a shared cache in front of
@@ -4742,7 +4747,7 @@ case) with a host, optionally a port from 1 to 65535, and no user name. At most 
 Neither list takes a name with `_`, an invalid name or the same name twice. Also refused:
 
 - In both lists: `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
-  `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Expect`, `Host` and `Payment-Signature`.
+  `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Expect`, `Host`, `Payment-Signature` and `Payment-Authorization`.
 - In `copy_request`: `X-Forwarded-Method`, `X-Forwarded-Uri` and `X-Forwarded-Host`.
 - In `copy_response`: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP` and
   every client header anvil drops for overriding the path, method, host, scheme or client.
@@ -5194,6 +5199,8 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
 | `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`: how long to sign the authorization for. |
 | `max_authorization_seconds` | `max_timeout_seconds` | 10 to 86400, at least `max_timeout_seconds`. Never offered: the longest authorization accepted. One whose `validBefore - now` is more than this plus 60 seconds (clock skew) is refused. Some clients ignore the offer and always sign for an hour (the Go x402 SDK's exact EVM client does); set `3600` to accept them, at the cost of replay record entries that live that long. |
+| `payment_auth` | `false` | Also offer and accept [the `Payment` scheme](#the-payment-scheme), on `https` requests. Needs an `eip155` network. |
+| `challenge_key_file` | none | The keys of the `Payment` scheme's challenges; see [Challenge keys](#challenge-keys). Used only with `payment_auth = true`. |
 | `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](#replay-record) holds. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
@@ -5288,6 +5295,54 @@ The access log never holds a payment header, a payload, a signature, a token or 
   (about 19 MiB at the default); see below.
 - Per-IP limits on repeated unpaid retries are expressible with stick tables (see [Rate limits and tarpit](#rate-limits-and-tarpit)); mind that 402 challenges count toward `http_err_rate`.
 
+### The `Payment` scheme
+
+With `payment_auth = true` a gated request can also be paid with the IETF `Payment` HTTP
+authentication scheme: the same price, recipient, facilitator, replay record and log values.
+x402 clients keep working. anvil follows
+[`draft-httpauth-payment-01`](https://datatracker.ietf.org/doc/draft-httpauth-payment/) with the
+`evm` method (`draft-evm-charge-00`), as they stood on 2026-12-27. Both are drafts and may change.
+
+- Every `402` of the gate then carries a `WWW-Authenticate: Payment` challenge beside the x402
+  offer, good for `max_timeout_seconds`. The body is Problem Details (`application/problem+json`),
+  except after a payment sent by x402.
+- The client answers in `Authorization: Payment <credential>`. If its request already carried
+  another scheme there (a login), the challenge asks for `Payment-Authorization` instead, and the
+  login goes on to the upstream as usual.
+- A paid answer carries `Payment-Receipt` in place of `PAYMENT-RESPONSE`.
+- anvil refuses, before asking the facilitator, a credential for a challenge it did not issue, for
+  another URL or price, past its time, or whose authorization was not signed for that challenge.
+- A request with two payments, by either protocol, gets `400` and neither is used.
+- The credential never reaches the upstream, a handler or a `forward_auth` service.
+- **Only on `https`.** The drafts forbid the scheme in cleartext, so a listener without TLS offers
+  x402 alone. That includes anvil behind a proxy that ends TLS.
+
+Supported: one-time charges with an EIP-3009 authorization. Not supported: Permit2, transactions
+or hashes sent by the client, splits, sessions, other payment methods, and methods other than
+`GET` and `HEAD`. `Accept-Payment` is ignored: there is one offer.
+
+A settle whose outcome is unknown is a `402` whose `detail` starts with `settle_outcome_unknown`.
+The scheme has that `402` carry a new challenge too, so an agent that pays again without checking
+the chain may pay twice.
+
+#### Challenge keys
+
+anvil stores no challenge: it signs each one and checks the signature when it comes back. By
+default the key is random and lives as long as the process, so a restart or a binary upgrade voids
+the challenges sent before it, and clients get a new one. Several nodes behind one name need the
+same key:
+
+```bash
+(umask 077; openssl rand -base64 32 > /etc/anvil/challenge.keys)
+```
+
+The file holds one key a line, 1 to 4 of them, each base64 of 32 to 64 bytes. It must be readable by
+its owner only, and is read at startup and on reload. The first line signs and every line verifies.
+To replace a key, on every node: add the new one as the last line and reload, then move it to the
+top and reload, then remove the old one after `max_timeout_seconds`.
+
+A shared key does not share the replay record: see below for what holds across instances.
+
 ### Replay record
 
 Anvil keeps, in memory, the authorizations it is working on or has charged, so within one process
@@ -5308,7 +5363,7 @@ facilitator's settle fails for a nonce already used on chain: the chain never ac
 nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
 entirely on the facilitator reporting that failure. If your facilitator's settle might be
 idempotent (answering success again for a nonce it already settled), run a single instance, or
-put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header to route by payer (the
+put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header (or the `Payment` credential) to route by payer (the
 authorization's `from` address), so the same payer always reaches the same instance; an ordinary
 load balancer cannot see that address. Even then a restart or upgrade empties the record, so a replay right after one could be
 served again.
