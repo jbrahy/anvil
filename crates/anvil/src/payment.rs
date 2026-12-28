@@ -27,6 +27,7 @@ use anvil_x402::auth_scheme::{self, AuthReject, PAYMENT_AUTHORIZATION, PAYMENT_R
 use anvil_x402::{
     Claim, FacError, LocalReject, OfferSettings, PaymentPayload, PaymentRequirements,
     ReplayRefusal, SettleResponse, decode_signature, encode_header, local_check, offer, replay_key,
+    take_ticket, ticket, ticket_extension,
 };
 use bytes::Bytes;
 use http::header::{
@@ -345,6 +346,7 @@ pub(crate) async fn gate(
             .clone()
             .unwrap_or_else(|| "payment required".to_owned());
         terms.error = error;
+        terms.extensions = ticket().map(|t| ticket_extension(&t));
         let own_fault = !matches!(log, X402Log::FacilitatorError | X402Log::ReplayFull);
         let problem = (auth.is_some() && sent != Some(PaymentProtocol::X402)).then_some(problem);
         let headers = [
@@ -379,9 +381,12 @@ pub(crate) async fn gate(
             .map_err(|(note, problem)| (PaymentProtocol::Payment, note, problem)),
         // Checked here: `x402Version`, the `accepted` terms against the offer, and the inner
         // `payload` (exactly EIP-3009). Other top-level members are not checked; they reach
-        // the facilitator in `raw`, the parsed JSON.
+        // the facilitator in `raw`, the parsed JSON, all but anvil's ticket.
         (None, Some(header)) => decode_signature(header)
-            .map(|(payload, raw)| (payload, raw, Via::X402))
+            .map(|(payload, mut raw)| {
+                take_ticket(&mut raw);
+                (payload, raw, Via::X402)
+            })
             .map_err(|r| (PaymentProtocol::X402, r.to_string(), "malformed-credential")),
     };
     let (payload, raw, via) = match read {

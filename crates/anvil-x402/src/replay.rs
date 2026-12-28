@@ -170,7 +170,7 @@ impl Secret {
         Secret(sha256(digest::digest(&digest::SHA256, text.as_bytes())))
     }
 
-    fn matches(&self, other: &Secret) -> bool {
+    pub(crate) fn matches(&self, other: &Secret) -> bool {
         constant_time::verify_slices_are_equal(&self.0, &other.0).is_ok()
     }
 }

@@ -41,6 +41,33 @@ pub struct PaymentRequired {
     pub error: Option<String>,
     pub resource: ResourceInfo,
     pub accepts: Vec<PaymentRequirements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Value>,
+}
+
+/// The extension of an offer that carries a ticket. x402 clients send it back with the
+/// payment. A payment is public once it is on chain; the ticket is not.
+pub const TICKET_EXTENSION: &str = "anvil-ticket";
+
+/// A new ticket, 32 hex digits. `None` without random bytes: offer without one.
+pub fn ticket() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+/// The `extensions` of an offer with `ticket`.
+pub fn ticket_extension(ticket: &str) -> Value {
+    serde_json::json!({
+        TICKET_EXTENSION: {
+            "info": {"ticket": ticket},
+            "schema": {
+                "type": "object",
+                "properties": {"ticket": {"type": "string"}},
+                "required": ["ticket"],
+            },
+        }
+    })
 }
 
 /// A client's signed payment authorization (the decoded `PAYMENT-SIGNATURE`). Only the
@@ -104,5 +131,6 @@ pub fn offer(settings: &OfferSettings, amount_atomic: u64, url: &str) -> Payment
                 "version": settings.asset_version,
             }),
         }],
+        extensions: None,
     }
 }

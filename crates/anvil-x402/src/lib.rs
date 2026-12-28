@@ -16,7 +16,7 @@ pub use facilitator::{
 };
 pub use local::{
     CLOCK_SKEW_SECONDS, LocalReject, MAX_SIGNATURE_HEADER_BYTES, MIN_REMAINING_SECONDS,
-    decode_signature, encode_header, local_check,
+    decode_signature, encode_header, local_check, take_ticket,
 };
 pub use replay::{
     Begin, Claim, End, Kept, MAX_IN_FLIGHT_CLAIMS, MAX_UNRESOLVED, MAX_UNRESOLVED_PER_PAYER,
@@ -25,5 +25,5 @@ pub use replay::{
 };
 pub use types::{
     OfferSettings, PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo,
-    SettleResponse, VerifyResponse, offer,
+    SettleResponse, TICKET_EXTENSION, VerifyResponse, offer, ticket, ticket_extension,
 };

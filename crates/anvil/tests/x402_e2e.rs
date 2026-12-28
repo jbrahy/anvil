@@ -1168,3 +1168,81 @@ async fn in_flight_cap_spans_reloads() {
         }
     }
 }
+
+/// The ticket of the offer in `required`. Never put it in a failure message.
+fn ticket_of(required: &Value) -> String {
+    let ticket = required["extensions"]["anvil-ticket"]["info"]["ticket"].as_str();
+    let ticket = ticket.expect("no ticket in the offer").to_owned();
+    assert_eq!(ticket.len(), 32);
+    assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+    ticket
+}
+
+/// Regression: a ticket shared between offers would let whoever saw one offer pass for the
+/// customer of another. The first 402 and a refusal's 402 each carry their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_offer_has_its_own_ticket() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let first = t.challenge("/a").await;
+        let second = t.challenge("/a").await;
+        t.fake.script(vec![invalid()], vec![settled()]);
+        let r = t.paid_get("/a", &signature(&first)).await;
+        assert_eq!(r.status, 402, "{proto:?}");
+        let refused = r.decoded("payment-required");
+        let tickets = [&first, &second, &refused].map(ticket_of);
+        assert!(tickets[0] != tickets[1], "{proto:?}: shared");
+        assert!(tickets[2] != tickets[0], "{proto:?}: shared");
+        assert!(tickets[2] != tickets[1], "{proto:?}: shared");
+        let extension = &first["extensions"]["anvil-ticket"];
+        assert_eq!(
+            extension["schema"],
+            json!({
+                "type": "object",
+                "properties": {"ticket": {"type": "string"}},
+                "required": ["ticket"],
+            }),
+        );
+    }
+}
+
+/// Regression: the ticket, which proves who was offered the payment, handed to the
+/// facilitator. A client that drops it can still pay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_facilitator_never_sees_a_ticket() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let ticket = ticket_of(&required);
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 200, "{proto:?}");
+        let bodies = t.fake.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "{proto:?}: verify and settle");
+        for (n, body) in bodies.iter().enumerate() {
+            let body = body.to_string();
+            assert!(!body.contains("anvil-ticket"), "{proto:?} call {n}: key");
+            assert!(!body.contains("extensions"), "{proto:?} call {n}: empty");
+            assert!(!body.contains(&ticket), "{proto:?} call {n}: value");
+        }
+        let required = t.challenge("/a").await;
+        let r = t
+            .paid_get("/a", &without_ticket(&signature(&required)))
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: without a ticket");
+    }
+}
+
+/// Regression: the ticket written to the access log, where a reader could use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ticket_is_not_logged() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let ticket = ticket_of(&required);
+        t.line(1).await;
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 200, "{proto:?}");
+        t.line(2).await;
+        assert!(!t.anvil.log.text().contains(&ticket), "{proto:?}: logged");
+    }
+}

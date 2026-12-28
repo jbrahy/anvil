@@ -92,6 +92,8 @@ pub struct Fake {
     pub calls: Arc<Mutex<Vec<String>>>,
     /// The `Authorization` header of each call that had one.
     pub auth: Arc<Mutex<Vec<String>>>,
+    /// The JSON body of each call, in order.
+    pub bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Fake {
@@ -133,18 +135,21 @@ pub async fn fake(ca: &Ca) -> Fake {
     let settle: Queue = Arc::new(Mutex::new(vec![settled()]));
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let auth: Arc<Mutex<Vec<String>>> = Arc::default();
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
     let (v, s, c, au) = (verify.clone(), settle.clone(), calls.clone(), auth.clone());
+    let b = bodies.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
-            let (acceptor, v, s, c, au) = (
+            let (acceptor, v, s, c, au, b) = (
                 acceptor.clone(),
                 v.clone(),
                 s.clone(),
                 c.clone(),
                 au.clone(),
+                b.clone(),
             );
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
@@ -152,8 +157,11 @@ pub async fn fake(ca: &Ca) -> Fake {
                 };
                 let mut r = Reader::new(tls);
                 while let Some(head) = r.read_head().await {
-                    if r.read_body(&head).await.is_none() {
+                    let Some(sent) = r.read_body(&head).await else {
                         return;
+                    };
+                    if let Ok(sent) = serde_json::from_slice(&sent) {
+                        b.lock().unwrap().push(sent);
                     }
                     let path = head.split(' ').nth(1).unwrap_or("").to_owned();
                     c.lock().unwrap().push(path.clone());
@@ -195,6 +203,7 @@ pub async fn fake(ca: &Ca) -> Fake {
         settle,
         calls,
         auth,
+        bodies,
     }
 }
 
@@ -520,7 +529,8 @@ impl T {
 /// `accepted` is the offer, `value` its amount, `to` its payTo, and the validity window spans
 /// now and ends `maxTimeoutSeconds` later, as a client following the spec signs it. Each call
 /// has a new nonce, so it is a new authorization; reuse the string to replay one. The signature
-/// bytes are a placeholder; the fake facilitator decides validity.
+/// bytes are a placeholder; the fake facilitator decides validity. The offer's `extensions`
+/// are sent back, as clients do.
 pub fn signature(required: &Value) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -530,7 +540,7 @@ pub fn signature(required: &Value) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let payment = json!({
+    let mut payment = json!({
         "x402Version": 2,
         "resource": required["resource"],
         "accepted": offer,
@@ -546,7 +556,17 @@ pub fn signature(required: &Value) -> String {
             }
         }
     });
+    if let Some(extensions) = required.get("extensions") {
+        payment["extensions"] = extensions.clone();
+    }
     STANDARD.encode(payment.to_string())
+}
+
+/// `sig` as a client that drops the offer's `extensions` sends it.
+pub fn without_ticket(sig: &str) -> String {
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    p.as_object_mut().unwrap().remove("extensions");
+    STANDARD.encode(p.to_string())
 }
 
 pub fn scheme(proto: Proto) -> &'static str {
