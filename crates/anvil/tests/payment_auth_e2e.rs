@@ -223,7 +223,34 @@ async fn two_payments_in_a_request_are_refused() {
             assert_eq!(r.status, 400, "{proto:?} {}: {r:?}", second.0);
             assert_eq!(problem(&r), "bad-request");
         }
+        let two = [("payment-signature", &*sig), ("payment-signature", &*sig)];
+        assert_eq!(bot(&t, "/a", &two).await.status, 400, "{proto:?}");
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
+    }
+}
+
+/// Regression: a shared cache may keep an unpaid answer to a request that carried its
+/// credential in `Payment-Authorization`, which caches do not know to be a login.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_to_the_other_field_are_private() {
+    for proto in PROTOS {
+        let t = setup_auth(proto).await;
+        let login = ("authorization", LOGIN);
+        let first = bot(&t, "/forged-500", &[login]).await;
+        let pay = sent(&credential(&challenge(&first)));
+        let r = bot(&t, "/forged-500", &[login, ("payment-authorization", &pay)]).await;
+        assert_eq!(r.status, 500, "{r:?}");
+        let cache = r.header("cache-control");
+        assert_eq!(cache, Some("public, max-age=600, private"), "{proto:?}");
+        // anvil's own refusal.
+        let headers = [("user-agent", BOT), ("payment-authorization", &pay)];
+        let r = t.send("POST", "/any", &headers).await;
+        assert_eq!(r.status, 405, "{r:?}");
+        assert_eq!(r.header("cache-control"), Some("private"), "{proto:?}");
+        // Without the field, the origin's word stands.
+        let pay = sent(&credential(&challenge(&bot(&t, "/forged-500", &[]).await)));
+        let r = bot(&t, "/forged-500", &[("authorization", &pay)]).await;
+        assert_eq!(r.header("cache-control"), Some("public, max-age=600"));
     }
 }
 
@@ -276,6 +303,9 @@ async fn an_authorization_is_charged_once() {
 async fn facilitator_failures() {
     for proto in PROTOS {
         let t = setup_auth(proto).await;
+        let on_chain = Answer::Json(json!({
+            "success": false, "errorReason": "late", "transaction": "0xfeed", "network": "n",
+        }));
         for (verify, settle, detail, retry) in [
             (
                 invalid(),
@@ -291,6 +321,12 @@ async fn facilitator_failures() {
                 false,
             ),
             (valid(), Answer::Drop, "may have gone through", false),
+            (
+                valid(),
+                on_chain,
+                "0xfeed: this payment may have gone through",
+                false,
+            ),
         ] {
             t.fake.script(vec![verify], vec![settle]);
             let pay = sent(&credential(&challenge(&bot(&t, "/a", &[]).await)));
@@ -304,7 +340,7 @@ async fn facilitator_failures() {
         }
         // Not charged, so no receipt; and one the origin made up is dropped.
         t.fake.script(vec![valid()], vec![settled()]);
-        for (path, status, receipts) in [("/broken", 500, 0), ("/forged", 200, 1)] {
+        for (path, status, receipts) in [("/forged-500", 500, 0), ("/forged", 200, 1)] {
             let pay = sent(&credential(&challenge(&bot(&t, path, &[]).await)));
             let r = bot(&t, path, &[("authorization", &pay)]).await;
             assert_eq!(r.status, status, "{r:?}");

@@ -23,7 +23,7 @@ use crate::access_log::{OutcomeKind, PaymentProtocol, X402Log};
 use crate::core::{LocalParts, error_parts};
 use crate::runtime::Runtime;
 use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
-use anvil_x402::auth_scheme::{self, AuthReject, PAYMENT_RECEIPT, Terms};
+use anvil_x402::auth_scheme::{self, AuthReject, PAYMENT_AUTHORIZATION, PAYMENT_RECEIPT, Terms};
 use anvil_x402::{
     Claim, FacError, LocalReject, OfferSettings, PaymentPayload, PaymentRequirements,
     ReplayRefusal, SettleResponse, decode_signature, encode_header, local_check, offer, replay_key,
@@ -222,14 +222,41 @@ pub(crate) fn strip_upstream(headers: &mut HeaderMap, decision: &Decision) {
     }
 }
 
-/// Finishes a paid response: its `receipt` header, and `private` added to its
-/// `Cache-Control`, so no shared cache stores it and serves it unpaid. `private` wins over
-/// a `public` beside it (RFC 9111 section 3), so the origin's directives stay. Headers that
-/// tell a CDN to ignore `Cache-Control` are dropped.
+/// Finishes a paid response: its `receipt` header, and [`keep_private`], so that no shared
+/// cache serves it unpaid.
 pub(crate) fn mark_paid(headers: &mut HeaderMap, receipt: (HeaderName, HeaderValue)) {
     headers.insert(receipt.0, receipt.1);
-    headers.remove("cdn-cache-control");
-    headers.remove("surrogate-control");
+    keep_private(headers);
+}
+
+/// [`keep_private`] for any answer to a gated request that carried a payment in
+/// `Payment-Authorization`. The scheme asks for it: caches keep answers to `Authorization`
+/// to themselves, but do not know this field.
+pub(crate) fn guard_alternate(
+    headers: &mut HeaderMap,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) {
+    let on = decision.payment.as_ref().is_some_and(|p| p.auth_scheme);
+    if on && facts.headers.contains_key(PAYMENT_AUTHORIZATION) {
+        keep_private(headers);
+    }
+}
+
+/// Adds `private` to `Cache-Control`. It wins over a `public` beside it (RFC 9111 section
+/// 3), so the origin's directives stay. Headers that tell one shared cache to ignore
+/// `Cache-Control` are dropped: RFC 9213's `CDN-Cache-Control` and its vendor forms, and
+/// the older `Surrogate-Control`, `Edge-Control` and nginx's `X-Accel-Expires`.
+fn keep_private(headers: &mut HeaderMap) {
+    let overrides = |n: &HeaderName| {
+        let n = n.as_str();
+        n.ends_with("cdn-cache-control")
+            || ["surrogate-control", "edge-control", "x-accel-expires"].contains(&n)
+    };
+    let found: Vec<_> = headers.keys().filter(|n| overrides(n)).cloned().collect();
+    for name in found {
+        headers.remove(name);
+    }
     let mut value = Vec::new();
     for v in headers.get_all(CACHE_CONTROL) {
         value.extend_from_slice(v.as_bytes());
@@ -336,7 +363,11 @@ pub(crate) async fn gate(
     let credential = credentials.next();
     let signature = facts.headers.get(PAYMENT_SIGNATURE);
     // Never guess which of two payments to charge.
-    if credentials.next().is_some() || (credential.is_some() && signature.is_some()) {
+    let signatures = facts.headers.get_all(PAYMENT_SIGNATURE).iter().count();
+    if credentials.next().is_some()
+        || (credential.is_some() && signature.is_some())
+        || (on && signatures > 1)
+    {
         let note = "more than one payment in the request";
         let status = StatusCode::BAD_REQUEST;
         let parts = payment_parts(status, decision, facts, [], note, Some("bad-request"));
@@ -503,8 +534,11 @@ pub(crate) async fn settle(
         Via::Payment(_) => {
             let busy = reason == BUSY;
             let retry = busy.then_some((RETRY_AFTER, RETRY_SECONDS));
-            if reason == UNKNOWN {
-                // The scheme has a 402 carry a fresh challenge, which an agent may pay.
+            // The scheme has a 402 carry a fresh challenge, which an agent may pay.
+            if reason == UNKNOWN || !answer.transaction.is_empty() {
+                if !answer.transaction.is_empty() {
+                    reason = format!("{reason}: {}", answer.transaction);
+                }
                 reason.push_str(": this payment may have gone through, check before paying again");
             }
             (retry, Some("verification-failed"))
@@ -552,7 +586,7 @@ pub(crate) async fn settle_local(
             mark_paid(&mut parts.headers, receipt);
         }
         Settled::Failed { parts: p, .. } => parts = p,
-        Settled::Skipped => {}
+        Settled::Skipped => guard_alternate(&mut parts.headers, decision, facts),
     }
     (parts, log, payer)
 }

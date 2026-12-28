@@ -3,7 +3,7 @@
 
 use crate::access_log::{Entry, OutcomeKind, Term};
 use crate::forward_auth::Allowed;
-use crate::payment::{strip_request, strip_upstream};
+use crate::payment::{guard_alternate, strip_request, strip_upstream};
 use crate::runtime::{DEFAULT_UPSTREAM_TIMEOUT, Runtime};
 use crate::site_log::RequestLog;
 use crate::stick::{Applied, ConnTables, View};
@@ -507,6 +507,7 @@ pub(crate) fn error_parts(
             .cloned()
             .collect();
         apply_response_ops(&mut headers, &always, facts, decision.client_ip);
+        guard_alternate(&mut headers, decision, facts);
     }
     LocalParts {
         status,
@@ -1291,9 +1292,10 @@ mod tests {
                 price: "0.000001".into(),
                 auth_scheme,
             });
-            let upstream = UpstreamReq::new(&valid, &facts, &decision, "https", false, None);
-            let upstream = upstream.ok().expect("the request builds").headers;
-            for sent in [handler_headers(&facts, &decision, None), upstream] {
+            let Ok(up) = UpstreamReq::new(&valid, &facts, &decision, "https", false, None) else {
+                panic!("the request builds");
+            };
+            for sent in [handler_headers(&facts, &decision, None), up.headers] {
                 let logins = sent.get_all("authorization").iter();
                 assert_eq!(logins.count(), left, "{sent:?}");
                 assert_eq!(sent.contains_key("payment-authorization"), !auth_scheme);

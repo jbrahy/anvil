@@ -822,7 +822,7 @@ async fn proxy(
                 drop(body);
                 return Ok(local(parts, method, log, limits.body_timeout));
             }
-            Settled::Skipped => {}
+            Settled::Skipped => payment::guard_alternate(&mut headers, decision, facts),
         }
     }
     // The upstream's Content-Length is kept (none on a 204, removed in core); HEAD and 304

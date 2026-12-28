@@ -323,13 +323,15 @@ async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> S
         } else if line.contains("/cached") {
             write(format!(
                 "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=600\r\n\
-                 CDN-Cache-Control: public\r\nSurrogate-Control: max-age=600\r\n\
+                 CDN-Cache-Control: public\r\nX-Accel-Expires: 600\r\n\
+                 Vendor-CDN-Cache-Control: public\r\nSurrogate-Control: max-age=600\r\n\
                  Content-Length: {}\r\n\r\n{UPSTREAM_BODY}",
                 UPSTREAM_BODY.len()
             ))
         } else if line.contains("/forged-500") {
             write(format!(
-                "HTTP/1.1 500 Internal Server Error\r\n{forged}Content-Length: 4\r\n\r\noops"
+                "HTTP/1.1 500 Internal Server Error\r\n{forged}Payment-Receipt: forged\r\n\
+                 Cache-Control: public, max-age=600\r\nContent-Length: 4\r\n\r\noops"
             ))
         } else if line.contains("/forged") {
             write(format!(

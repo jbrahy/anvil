@@ -4106,7 +4106,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `upstream_ms` | From starting the upstream exchange to receiving the response head, or to the exchange failing or being cancelled; null when the exchange never started (for example a bad request body detected first). |
 | `x402` | What the payment gate did: `challenged`, `method_not_allowed`, `invalid`, `replayed`, `replay_full`, `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. See [x402 payment gate](#x402-payment-gate). |
 | `payer` | The payer address the facilitator reported (from verify or settle); null otherwise. |
-| `payment_protocol` | How the request's payment came: `x402` or `payment` (the [`Payment` scheme](#the-payment-scheme)); absent when it carried none, or two. |
+| `payment_protocol` | How the request's payment came: `x402` or `payment` (the [`Payment` scheme](#the-payment-scheme)); absent when it carried none or two, or had a method that cannot be charged. |
 | `limited` | `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null otherwise. See [Rate limits and tarpit](#rate-limits-and-tarpit). |
 | `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`; absent when no [`forward_auth`](#forward_auth) rule applied, or the client left before the answer. |
 | `auth_upstream` | The auth upstream asked; absent when none was. |
@@ -4465,7 +4465,7 @@ Changes an operator can notice after an upgrade, newest first.
   request that carried an x402 payment has a new key, `payment_protocol`, and `forward_auth` refuses
   `Payment-Authorization` in `copy_request` and `copy_response`.
 - **Payment answers say how they may be cached (0.12.0).** A `402` from the x402 gate carries
-  `Cache-Control: no-store` and a paid answer `private`; see [The gate flow](#the-gate-flow).
+  `Cache-Control: no-store` and a paid answer `private`, without the headers that overrule it; see [The gate flow](#the-gate-flow).
   Before, a paid answer an origin marked `public` could be stored by a shared cache in front of
   anvil and served unpaid.
 - **`static_files` answers more precisely (0.11.0).** See [`static_files`](#static_files). An
@@ -5264,9 +5264,10 @@ until it has allowed the request.
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
    so the upstream never sees a bearer payment authorization.
 7. Every payment `402` carries `Cache-Control: no-store`. A paid answer gets `private` added to its
-   `Cache-Control`, whatever the upstream or a `set_header` rule wrote there, and loses
-   `CDN-Cache-Control` and `Surrogate-Control`, so a shared cache in front of anvil does not store it
-   and serve it unpaid.
+   `Cache-Control`, whatever the upstream or a `set_header` rule wrote there, and loses the headers
+   that would tell one shared cache otherwise: `CDN-Cache-Control` and any name ending in it,
+   `Surrogate-Control`, `Edge-Control` and `X-Accel-Expires`. So a shared cache in front of anvil that
+   follows these headers does not store it and serve it unpaid; one set up to ignore them still would.
 
 | Condition | Status | `x402` log |
 |---|---|---|
@@ -5313,7 +5314,10 @@ x402 clients keep working. anvil follows
 - anvil refuses, before asking the facilitator, a credential for a challenge it did not issue, for
   another URL or price, past its time, or whose authorization was not signed for that challenge.
 - A request with two payments, by either protocol, gets `400` and neither is used.
-- The credential never reaches the upstream, a handler or a `forward_auth` service.
+- On a route a rule charges, the credential never reaches the upstream, a handler or a
+  `forward_auth` service. As with x402, a client that sends one to a route that is not charged (or
+  to a charged one it was not picked for) shows it to the origin.
+- An answer to a request that used `Payment-Authorization` is always `private` or `no-store`.
 - **Only on `https`.** The drafts forbid the scheme in cleartext, so a listener without TLS offers
   x402 alone. That includes anvil behind a proxy that ends TLS.
 
@@ -5321,7 +5325,13 @@ Supported: one-time charges with an EIP-3009 authorization. Not supported: Permi
 or hashes sent by the client, splits, sessions, other payment methods, and methods other than
 `GET` and `HEAD`. `Accept-Payment` is ignored: there is one offer.
 
-A settle whose outcome is unknown is a `402` whose `detail` starts with `settle_outcome_unknown`.
+Two limits to know. A credential may be 8192 bytes, and it holds the page's URL, so a URL of a few
+thousand bytes can be paid for by x402 only. And anvil records each authorization, not each
+challenge: until it expires, a second payer can also pay for the same page with one challenge. Each
+is charged, and no authorization is charged twice.
+
+A settle whose outcome is unknown is a `402` whose `detail` starts with `settle_outcome_unknown`;
+one that failed but named a transaction has it in `detail`. Both say the payment may have gone through.
 The scheme has that `402` carry a new challenge too, so an agent that pays again without checking
 the chain may pay twice.
 

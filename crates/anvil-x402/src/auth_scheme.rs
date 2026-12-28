@@ -418,7 +418,8 @@ pub fn check(
         .map_err(|_| AuthReject::UnknownChallenge)?;
     let bound = c.bound();
     let known = |k: &hmac::Key| hmac::verify(k, bound.as_bytes(), &id).is_ok();
-    if !keys.0.iter().any(known) {
+    // anvil sends no `digest`. One that holds a `|` could stand in for the slot after it.
+    if !c.digest.is_empty() || !keys.0.iter().any(known) {
         return Err(AuthReject::UnknownChallenge);
     }
     // From here the challenge is one anvil wrote, so its fields have anvil's own form.
@@ -708,6 +709,14 @@ mod tests {
             let got = run(&a, alternate, &t, 1000);
             assert_eq!(got, Err(AuthReject::UnknownChallenge), "{field}");
         }
+        // Moved between slots, so that the text the id is made from is the same.
+        let c = params(&challenge(&keys, &terms(&o, URL), at(1060), true).unwrap());
+        let mut a = answer(&c);
+        let moved = a["challenge"].as_object_mut().unwrap();
+        moved.remove("header");
+        moved.insert("digest".into(), json!("|Payment-Authorization"));
+        let got = run(&a, false, &t, 1000);
+        assert_eq!(got, Err(AuthReject::UnknownChallenge));
         let other = ChallengeKeys::random().unwrap();
         let cred = decode(&header(&good), false).unwrap();
         let got = check(&other, &cred, &t, at(1000)).map(|_| ());

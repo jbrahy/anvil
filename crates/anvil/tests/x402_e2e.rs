@@ -1099,7 +1099,13 @@ async fn paid_answers_kept_out_of_shared_caches() {
         let paid = ["public, max-age=600, private"];
         assert_eq!(all(&r, "cache-control"), paid, "{proto:?}");
         assert!(r.header("cdn-cache-control").is_none(), "{proto:?}");
-        assert!(r.header("surrogate-control").is_none(), "{proto:?}");
+        for name in [
+            "surrogate-control",
+            "x-accel-expires",
+            "vendor-cdn-cache-control",
+        ] {
+            assert!(r.header(name).is_none(), "{proto:?} {name}");
+        }
         for path in ["/a", "/local"] {
             let r = t.pay(path).await;
             assert_eq!(r.status, 200, "{proto:?}: {r:?}");

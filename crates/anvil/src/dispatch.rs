@@ -776,7 +776,9 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 drop(tx);
                 return After::Answered(close);
             }
-            Settled::Skipped => {}
+            Settled::Skipped => {
+                payment::guard_alternate(&mut resp.headers, decision, facts);
+            }
         }
     }
     let status = resp.status;
