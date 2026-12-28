@@ -299,6 +299,7 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
             ("bot_list", &x.bot_list),
             ("bot_list_extra", &x.bot_list_extra),
             ("credentials_file", &x.credentials_file),
+            ("challenge_key_file", &x.challenge_key_file),
         ] {
             if let Some(p) = path {
                 need(format!("[x402] {what}"), base.join(p), Use::File);
