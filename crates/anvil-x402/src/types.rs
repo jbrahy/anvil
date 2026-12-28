@@ -46,6 +46,22 @@ pub struct PaymentRequired {
     pub extensions: Option<Value>,
 }
 
+impl PaymentRequired {
+    /// An offer of the one `accepted` set of terms for `url`, with no error or extensions.
+    /// `url` is taken as it is: it must have no query.
+    pub fn new(url: &str, accepted: PaymentRequirements) -> PaymentRequired {
+        PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: ResourceInfo {
+                url: url.to_owned(),
+            },
+            accepts: vec![accepted],
+            extensions: None,
+        }
+    }
+}
+
 /// Leaves `extensions` out: it carries the ticket.
 impl fmt::Debug for PaymentRequired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -126,26 +142,20 @@ pub struct SettleResponse {
 
 /// Builds the single `exact` payment offer supported by Anvil.
 pub fn offer(settings: &OfferSettings, amount_atomic: u64, url: &str) -> PaymentRequired {
-    PaymentRequired {
-        x402_version: 2,
-        error: None,
-        resource: ResourceInfo {
-            url: url.split(['?', '#']).next().unwrap_or_default().to_owned(),
-        },
-        accepts: vec![PaymentRequirements {
-            scheme: "exact".to_owned(),
-            network: settings.network.clone(),
-            amount: amount_atomic.to_string(),
-            asset: settings.asset.clone(),
-            pay_to: settings.pay_to.clone(),
-            max_timeout_seconds: settings.max_timeout_seconds,
-            extra: serde_json::json!({
-                "name": settings.asset_name,
-                "version": settings.asset_version,
-            }),
-        }],
-        extensions: None,
-    }
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let accepted = PaymentRequirements {
+        scheme: "exact".to_owned(),
+        network: settings.network.clone(),
+        amount: amount_atomic.to_string(),
+        asset: settings.asset.clone(),
+        pay_to: settings.pay_to.clone(),
+        max_timeout_seconds: settings.max_timeout_seconds,
+        extra: serde_json::json!({
+            "name": settings.asset_name,
+            "version": settings.asset_version,
+        }),
+    };
+    PaymentRequired::new(url, accepted)
 }
 
 #[cfg(test)]

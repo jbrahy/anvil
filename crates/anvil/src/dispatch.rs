@@ -247,7 +247,8 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     };
     // The payment gate, before anything is sent upstream or `100 Continue` is written.
-    let paid = match payment::gate(&rt, &decision, &facts, scheme, &head.valid.host_header).await {
+    let host = &head.valid.host_header;
+    let paid = match payment::gate(&rt, &decision, &facts, scheme, host, &shared.drain).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402, protocol) => {
             entry.x402 = Some(x402);

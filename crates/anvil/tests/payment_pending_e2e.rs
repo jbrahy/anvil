@@ -4,7 +4,6 @@
 
 mod common;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::x402::*;
 use common::*;
 use serde_json::{Value, json};
@@ -33,15 +32,6 @@ fn pending() -> Answer {
     unsettled("settlement_pending", &hash())
 }
 
-/// Polls `done` until it holds, failing after `WAIT`.
-async fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !done() {
-        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 /// What an x402 client gets while a payment is unresolved. No message here prints a whole
 /// answer: a refusal's offer has a ticket.
 fn assert_pending_x402(r: &Resp, reason: &str, transaction: &str) {
@@ -63,41 +53,6 @@ fn assert_pending_x402(r: &Resp, reason: &str, transaction: &str) {
     );
     let body: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(body, json!({ "error": reason }));
-}
-
-/// The `Payment` credential for the challenge in `r`, as `Authorization` sends it.
-fn credential(r: &Resp) -> String {
-    let header = r.header("www-authenticate").unwrap();
-    let params = header.strip_prefix("Payment ").unwrap();
-    let challenge: serde_json::Map<String, Value> = params
-        .split(", ")
-        .map(|p| {
-            let (k, v) = p.split_once('=').unwrap();
-            (k.to_owned(), json!(v.trim_matches('"')))
-        })
-        .collect();
-    let text = |k: &str| challenge[k].as_str().unwrap();
-    let request = URL_SAFE_NO_PAD.decode(text("request")).unwrap();
-    let request: Value = serde_json::from_slice(&request).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let nonce = &anvil_x402::auth_scheme::nonces(text("id"), text("realm"))[1];
-    let credential = json!({
-        "challenge": challenge,
-        "payload": {
-            "type": "authorization",
-            "from": PAYER,
-            "to": request["recipient"],
-            "value": request["amount"],
-            "validAfter": "0",
-            "validBefore": (now + 60).to_string(),
-            "nonce": nonce,
-            "signature": format!("0x{}", "00".repeat(65)),
-        }
-    });
-    format!("Payment {}", URL_SAFE_NO_PAD.encode(credential.to_string()))
 }
 
 /// Regression: a customer whose payment is still on its way told it failed, or offered a new
@@ -130,7 +85,7 @@ async fn a_pending_payment_is_answered_at_once() {
         .await;
         t.fake.script(vec![valid()], vec![pending()]);
         let first = t.send("GET", "/a", &[("user-agent", BOT)]).await;
-        let pay = credential(&first);
+        let pay = sent(&credential(&challenge(&first)));
         let headers = [("user-agent", BOT), ("authorization", pay.as_str())];
         let r = t.send("GET", "/a", &headers).await;
         assert_eq!(r.status, 500, "{proto:?}: status {}", r.status);

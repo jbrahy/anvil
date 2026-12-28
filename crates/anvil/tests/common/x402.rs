@@ -5,7 +5,8 @@
 
 use super::*;
 use anvil::AccessLog;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use serde_json::{Value, json};
@@ -574,4 +575,63 @@ pub fn scheme(proto: Proto) -> &'static str {
         Proto::H1 => "http",
         Proto::H2 => "https",
     }
+}
+
+/// Polls `done` until it holds, failing after `WAIT`.
+pub async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
+}
+
+// ---- the `Payment` scheme ----
+// No message here prints a whole answer: a 402's offer has a ticket.
+
+/// The one `WWW-Authenticate: Payment` challenge of a 402, as a client echoes it.
+pub fn challenge(r: &Resp) -> Value {
+    assert_eq!(r.status, 402, "status {}", r.status);
+    assert_eq!(r.header("cache-control"), Some("no-store"), "cache-control");
+    let all: Vec<_> = r.headers.get_all("www-authenticate").iter().collect();
+    let [one] = all[..] else {
+        panic!("not one challenge: {}", all.len())
+    };
+    let params = one.to_str().unwrap().strip_prefix("Payment ").unwrap();
+    let pairs = params.split(", ").map(|p| {
+        let (k, v) = p.split_once('=').unwrap();
+        let v = v.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        (k.to_owned(), json!(v))
+    });
+    Value::Object(pairs.collect())
+}
+
+/// What a client signs for `challenge`: its own amount and recipient, for a minute.
+pub fn credential(challenge: &Value) -> Value {
+    let request = challenge["request"].as_str().unwrap();
+    let request: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(request).unwrap()).unwrap();
+    let text = |k: &str| challenge[k].as_str().unwrap();
+    let nonce = &anvil_x402::auth_scheme::nonces(text("id"), text("realm"))[1];
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    json!({
+        "challenge": challenge,
+        "payload": {
+            "type": "authorization",
+            "from": PAYER,
+            "to": request["recipient"],
+            "value": request["amount"],
+            "validAfter": "0",
+            "validBefore": (now.as_secs() + 60).to_string(),
+            "nonce": nonce,
+            "signature": format!("0x{}", "00".repeat(65)),
+        }
+    })
+}
+
+/// `credential` as `Authorization` sends it.
+pub fn sent(credential: &Value) -> String {
+    let token = URL_SAFE_NO_PAD.encode(credential.to_string());
+    format!("Payment {token}")
 }

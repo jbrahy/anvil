@@ -574,15 +574,6 @@ async fn settle_failure_naming_a_transaction_keeps_entry() {
     }
 }
 
-/// Polls `done` until it holds, failing after `WAIT`.
-async fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !done() {
-        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-}
-
 /// Regression (B10, round 1): a settle refused for the facilitator's in-flight cap (`Busy`,
 /// no call made) keeping the entry, so the payer's honest retry of the same signature is
 /// refused although nothing was charged. 64 paid requests settle at once and the

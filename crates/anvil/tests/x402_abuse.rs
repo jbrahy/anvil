@@ -201,6 +201,30 @@ fn forbidden(secret: &str, seed: &[u8; 32], extra: &[String]) -> Vec<String> {
     v
 }
 
+fn pending() -> Answer {
+    Answer::Json(json!({
+        "success": false,
+        "errorReason": "settlement_pending",
+        "payer": PAYER,
+        "transaction": format!("0x{}", "cd".repeat(32)),
+        "network": "eip155:8453",
+    }))
+}
+
+fn ticket_of(required: &Value) -> String {
+    let ticket = required["extensions"]["anvil-ticket"]["info"]["ticket"].as_str();
+    ticket.expect("no ticket in the offer").to_owned()
+}
+
+/// The challenge id and the nonce of a `Payment` credential.
+fn secrets_of(challenge: &Value, credential: &Value) -> [String; 2] {
+    let nonce = credential["payload"]["nonce"].as_str().unwrap();
+    [
+        challenge["id"].as_str().unwrap().to_owned(),
+        nonce.trim_start_matches("0x").to_owned(),
+    ]
+}
+
 /// Regression: the CDP secret, a signed JWT or the client's payment signature reaching the
 /// access log or stderr (for example through a debug print of the request or an error that
 /// echoes the Authorization header). In process, over a fake facilitator that records the
@@ -214,17 +238,20 @@ async fn no_secrets_in_logs() {
         let (secret, seed) = cdp_key();
         let t = setup_with(proto, |cfg, dir| {
             write_creds(dir, &secret);
-            cfg.replace("pay_to = ", &format!("{}\npay_to = ", cdp_lines(dir)))
+            // The `Payment` scheme is offered over TLS, so on HTTP/2 here.
+            let lines = format!("payment_auth = true\n{}\npay_to = ", cdp_lines(dir));
+            cfg.replace("pay_to = ", &lines)
         })
         .await;
         let required = t.challenge("/a").await;
         let marker = format!("0xSIGMARKER{}", "7f".repeat(30));
         // A new authorization each time (a repeated one is refused before the facilitator).
-        let sigs: Vec<String> = (0..4)
+        let sigs: Vec<String> = (0..6)
             .map(|_| marked_signature(&required, &marker))
             .collect();
-        // Paid, invalid, settle-failed and replayed, so every logging path runs with a
-        // token in hand.
+        // Paid, invalid, settle-failed, replayed, pending and repeat, so every logging path
+        // runs with a token in hand. The line on stderr for a client that left is in
+        // `a_client_that_left_is_reported_before_the_drain_ends`.
         assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 200, "{proto:?}");
         t.fake.script(vec![invalid()], vec![settled()]);
         assert_eq!(t.paid_get("/a", &sigs[1]).await.status, 402);
@@ -233,6 +260,22 @@ async fn no_secrets_in_logs() {
         // Another path: `/a` is paid for.
         assert_eq!(t.paid_get("/b", &sigs[2]).await.status, 402);
         assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 402);
+        t.fake.script(vec![valid()], vec![pending()]);
+        assert_eq!(t.paid_get("/c", &sigs[4]).await.status, 402);
+        assert_eq!(t.paid_get("/a", &sigs[5]).await.status, 200, "{proto:?}");
+        let mut lines = 7;
+        let mut payment = Vec::new();
+        if matches!(proto, Proto::H2) {
+            let r = t.send("GET", "/d", &[("user-agent", BOT)]).await;
+            let challenge = challenge(&r);
+            let credential = credential(&challenge);
+            let pay = sent(&credential);
+            let headers = [("user-agent", BOT), ("authorization", pay.as_str())];
+            assert_eq!(t.send("GET", "/d", &headers).await.status, 500);
+            payment.extend(secrets_of(&challenge, &credential));
+            payment.push(pay.trim_start_matches("Payment ").to_owned());
+            lines += 2;
+        }
         let tokens = t.fake.auth.lock().unwrap().clone();
         assert!(tokens.len() >= 3, "{proto:?}: no JWT sent: {tokens:?}");
         assert!(
@@ -242,6 +285,8 @@ async fn no_secrets_in_logs() {
 
         let mut extra = sigs.clone();
         extra.push(marker.clone());
+        extra.push(ticket_of(&required));
+        extra.extend(payment);
         // The authorization nonces (the replay record's keys) stay out of the log too.
         for sig in &sigs {
             let p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
@@ -253,9 +298,11 @@ async fn no_secrets_in_logs() {
             extra.push(jwt.to_owned());
             extra.extend(jwt.split('.').map(str::to_owned));
         }
-        let lines = t.anvil.log.lines(5).await;
-        assert_eq!(lines.len(), 5, "{proto:?}");
+        assert_eq!(t.anvil.log.lines(lines).await.len(), lines, "{proto:?}");
         let log = t.anvil.log.text();
+        for value in ["\"x402\":\"pending\"", "\"x402\":\"repeat\""] {
+            assert!(log.contains(value), "{proto:?}: no {value}");
+        }
         for needle in forbidden(&secret, &seed, &extra) {
             assert!(!needle.is_empty());
             assert!(!log.contains(&needle), "{proto:?}: the log has {needle:?}");
@@ -502,4 +549,190 @@ async fn many_bot_requests_no_upstream_contact_when_unpaid() {
         );
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
     }
+}
+
+/// What a real `anvil run` printed, and how long it took to exit after SIGTERM.
+struct Stopped {
+    stdout: String,
+    stderr: String,
+    exit: Duration,
+    /// What must be in neither.
+    secrets: Vec<String>,
+}
+
+/// Every line of `from`, passed on as it comes and returned whole at its end.
+fn reading(
+    from: impl std::io::Read + Send + 'static,
+) -> (
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<String>,
+) {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in std::io::BufReader::new(from).lines().map_while(Result::ok) {
+            all.push_str(&line);
+            all.push('\n');
+            let _ = tx.send(line);
+        }
+        all
+    });
+    (rx, thread)
+}
+
+/// Runs the binary, pays once by each protocol, resets both HTTP/2 streams while their
+/// settle calls are out (`settle` answers them), closes the connection and sends SIGTERM.
+/// HTTP/2 only: the HTTP/1 driver finishes the settle of a client that left.
+async fn leave_and_stop(settle: Answer, drain_cap: &str) -> Stopped {
+    let ca = Ca::new();
+    let fake = fake(&ca).await;
+    fake.script(vec![valid()], vec![settle]);
+    let up = upstream(|_| ok(UPSTREAM_BODY)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    ca.write_leaf(&certs, "a", &["a.test"]);
+    let trust = dir.path().join("ca.pem");
+    std::fs::write(&trust, ca.pem()).unwrap();
+    let cfg = config_text(Proto::H2, up.addr, &fake.url, &certs.display().to_string())
+        .replace("[x402]\n", "[x402]\npayment_auth = true\n");
+    let path = dir.path().join("anvil.toml");
+    let limits = format!("[global.limits]\ndrain_cap = \"{drain_cap}\"\n");
+    std::fs::write(&path, format!("{limits}{cfg}")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_anvil"))
+        .arg("run")
+        .arg(&path)
+        .env("SSL_CERT_FILE", &trust)
+        .env_remove("SSL_CERT_DIR")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (errors, err) = reading(child.stderr.take().unwrap());
+    let (access, out) = reading(child.stdout.take().unwrap());
+    let addr: std::net::SocketAddr = loop {
+        let line = errors.recv_timeout(WAIT).expect("no listener announced");
+        if let Some(addr) = line.split(" on ").nth(1) {
+            break addr.split_whitespace().next().unwrap().parse().unwrap();
+        }
+    };
+
+    let c = tls_connect(addr, ca.client_config(&[b"h2"]), "a.test")
+        .await
+        .unwrap();
+    let (sr, conn) = h2::client::handshake(c.stream).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let request = |path: &str, header: Option<(&str, &str)>| {
+        let mut b = http::Request::get(format!("https://a.test{path}")).header("user-agent", BOT);
+        if let Some((name, value)) = header {
+            b = b.header(name, value);
+        }
+        b.body(()).unwrap()
+    };
+    let mut offers = Vec::new();
+    for path in ["/a", "/b"] {
+        let mut sr = sr.clone().ready().await.unwrap();
+        let (response, _) = sr.send_request(request(path, None), true).unwrap();
+        let (parts, _) = response.await.unwrap().into_parts();
+        offers.push(Resp {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            body: Vec::new(),
+        });
+    }
+    let challenge = challenge(&offers[0]);
+    let mut credential = credential(&challenge);
+    let marker = format!("0xSIGMARKER{}", "7f".repeat(30));
+    credential["payload"]["signature"] = json!(marker);
+    let pay = sent(&credential);
+    let required = offers[1].decoded("payment-required");
+    let sig = marked_signature(&required, &marker);
+
+    let mut streams = Vec::new();
+    for (path, header) in [
+        ("/a", ("authorization", pay.as_str())),
+        ("/b", ("payment-signature", sig.as_str())),
+    ] {
+        let mut sr = sr.clone().ready().await.unwrap();
+        streams.push(sr.send_request(request(path, Some(header)), true).unwrap());
+    }
+    until("both settle calls", || fake.settles() == 2).await;
+    for (response, mut stream) in streams {
+        stream.send_reset(h2::Reason::CANCEL);
+        drop(response);
+    }
+    // Two offers, then the two streams anvil saw reset.
+    for _ in 0..4 {
+        access.recv_timeout(WAIT).expect("no access line");
+    }
+    drop(sr);
+    conn.abort();
+
+    let pid = child.id().to_string();
+    let term = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    let since = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if since.elapsed() > WAIT {
+            let _ = child.kill();
+            panic!("anvil did not exit");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let exit = since.elapsed();
+
+    let signed: Value = serde_json::from_slice(&STANDARD.decode(&sig).unwrap()).unwrap();
+    let nonce = signed["payload"]["authorization"]["nonce"]
+        .as_str()
+        .unwrap();
+    let mut secrets = vec![
+        marker,
+        ticket_of(&required),
+        nonce.trim_start_matches("0x").to_owned(),
+        sig.clone(),
+        pay.trim_start_matches("Payment ").to_owned(),
+    ];
+    secrets.extend(secrets_of(&challenge, &credential));
+    Stopped {
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+        exit,
+        secrets,
+    }
+}
+
+/// Regression: a drain (or an upgrade) that ends while the settle call of a client that
+/// left is still out, so the money is collected and no line names it; or that line naming
+/// what only the payer should have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_left_is_reported_before_the_drain_ends() {
+    let hash = format!("0x{}", "ab".repeat(32));
+    let paid = json!({
+        "success": true,
+        "payer": PAYER,
+        "transaction": hash,
+        "network": "eip155:8453",
+    });
+    let stopped = leave_and_stop(Answer::Slow(Duration::from_secs(2), paid), "10s").await;
+    let line = format!(
+        "anvil: x402 payment paid after the client left: payer {PAYER}, transaction {hash}"
+    );
+    let written = stopped.stderr.lines().filter(|l| *l == line).count();
+    assert_eq!(written, 2, "{}", stopped.stderr);
+    for (n, secret) in stopped.secrets.iter().enumerate() {
+        assert!(!stopped.stdout.contains(secret), "stdout has secret {n}");
+        assert!(!stopped.stderr.contains(secret), "stderr has secret {n}");
+    }
+}
+
+/// Regression: the drain waiting for a settle call past its own limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settle_never_extends_the_drain() {
+    let stopped = leave_and_stop(Answer::Hang, "1s").await;
+    // The cap and the second for cut connections; the call itself ends after 5 s.
+    assert!(stopped.exit < Duration::from_secs(4), "{:?}", stopped.exit);
 }

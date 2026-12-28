@@ -587,6 +587,11 @@ impl Ca {
         (cert.der().clone(), key)
     }
 
+    /// The CA certificate, as a trust file holds it.
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
     /// A trust store holding only this CA.
     pub fn roots(&self) -> rustls::RootCertStore {
         let mut roots = rustls::RootCertStore::empty();

@@ -26,13 +26,14 @@
 
 use crate::access_log::{OutcomeKind, PaymentProtocol, X402Log};
 use crate::core::{LocalParts, error_parts};
+use crate::drain::{Drain, note};
 use crate::runtime::Runtime;
 use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
 use anvil_x402::auth_scheme::{self, AuthReject, PAYMENT_AUTHORIZATION, PAYMENT_RECEIPT, Terms};
 use anvil_x402::{
     Begin, Claim, End, FacError, Kept, LocalReject, OfferSettings, PaymentPayload, PaymentRequired,
-    PaymentRequirements, Purchase, ReplayRefusal, ResourceInfo, Secret, SettleResponse, Settling,
-    Standing, decode_signature, encode_header, local_check, offer, replay_key, take_ticket, ticket,
+    PaymentRequirements, Purchase, ReplayRefusal, Secret, SettleResponse, Settling, Standing,
+    decode_signature, encode_header, local_check, offer, replay_key, take_ticket, ticket,
     ticket_extension,
 };
 use bytes::Bytes;
@@ -42,6 +43,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::oneshot;
 
@@ -90,6 +92,8 @@ pub(crate) struct Verified {
     claim: Option<Claim>,
     /// The answer of a payment already made for this page: there is nothing to settle.
     prior: Option<SettleResponse>,
+    /// Held by the settle task, so that a drain waits for it.
+    drain: Arc<Drain>,
 }
 
 /// What the gate decided for one request.
@@ -362,13 +366,15 @@ fn refusal(
 /// `host_header` the request's validated Host (or `:authority`); the offer is for
 /// `scheme://host[:port]/path`, with no query. Only GET and HEAD can be charged: any other
 /// method on a request the decision marked for payment gets 405 with `Allow: GET, HEAD`,
-/// never the resource. `Deny` never reaches here with a payment.
+/// never the resource. `Deny` never reaches here with a payment. `drain` is the process's,
+/// for [`settle`].
 pub(crate) async fn gate(
     rt: &Runtime,
     decision: &Decision,
     facts: &RequestFacts<'_>,
     scheme: &str,
     host_header: &HeaderValue,
+    drain: &Arc<Drain>,
 ) -> Gate {
     let Some(payment) = &decision.payment else {
         return Gate::Free;
@@ -490,6 +496,7 @@ pub(crate) async fn gate(
             secret,
             claim: Some(claim),
             prior: None,
+            drain: drain.clone(),
         })),
     }
 }
@@ -647,15 +654,7 @@ fn no_room(
     decision: &Decision,
     facts: &RequestFacts<'_>,
 ) -> Settled {
-    let mut terms = PaymentRequired {
-        x402_version: 2,
-        error: None,
-        resource: ResourceInfo {
-            url: paid.url.clone(),
-        },
-        accepts: vec![paid.offered.clone()],
-        extensions: None,
-    };
+    let mut terms = PaymentRequired::new(&paid.url, paid.offered.clone());
     let auth = auth_terms(rt, &paid.offered, &paid.url);
     let log = X402Log::ReplayFull;
     let why = Refusal {
@@ -745,10 +744,12 @@ impl<R: FnOnce(String)> Drop for Delivery<R> {
 }
 
 /// Runs the settle `call` in a task of its own, which records how it ended even when this
-/// future is dropped, and then `report`s the line of [`left_line`]. A task that panics or is
+/// future is dropped, and then `report`s the line of [`left_line`]. The task keeps `hold`
+/// until both are done: a drain waits for it, up to its own limit. A task that panics or is
 /// cancelled drops `settling`, which leaves the record unresolved, and is answered the same
 /// way.
 async fn settle_in_task<R: FnOnce(String) + Send + 'static>(
+    hold: impl Send + 'static,
     settling: Settling,
     payer: Option<String>,
     call: impl Future<Output = Result<SettleResponse, FacError>> + Send + 'static,
@@ -765,6 +766,7 @@ async fn settle_in_task<R: FnOnce(String) + Send + 'static>(
             payer,
             report,
         }));
+        drop(hold);
     });
     match receive.await {
         Ok(delivery) => delivery.take(),
@@ -819,8 +821,8 @@ pub(crate) async fn settle(
             None => Err(FacError::Transport),
         }
     };
-    let report = |line: String| eprintln!("{line}");
-    let result = settle_in_task(settling, paid.payer.clone(), call, report).await;
+    let hold = paid.drain.hold();
+    let result = settle_in_task(hold, settling, paid.payer.clone(), call, note).await;
     let mut answer = match (ending(&result), result) {
         (End::Paid(s), _) => {
             return Settled::Paid {
@@ -1003,7 +1005,7 @@ mod tests {
     async fn a_line_only_when_nobody_takes_the_result() {
         let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
         let (report, lines) = sink();
-        let request = settle_in_task(started(&replay).1, None, slow_success(), report);
+        let request = settle_in_task((), started(&replay).1, None, slow_success(), report);
         assert!(request.await.is_ok());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -1016,7 +1018,7 @@ mod tests {
             let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
             let (report, lines) = sink();
             let settling = started(&replay).1;
-            let mut request = Box::pin(settle_in_task(settling, None, slow_success(), report));
+            let mut request = Box::pin(settle_in_task((), settling, None, slow_success(), report));
             let early = tokio::time::timeout(Duration::from_millis(10), &mut request).await;
             assert!(early.is_err(), "answered before the call ended");
             if wait_first {
@@ -1106,7 +1108,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Ok(answer)
         };
-        let request = settle_in_task(settling, None, call, drop);
+        let request = settle_in_task((), settling, None, call, drop);
         let left = tokio::time::timeout(Duration::from_millis(10), request).await;
         assert!(left.is_err(), "the request was not dropped during the call");
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1120,7 +1122,7 @@ mod tests {
         let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
         let (buy, settling) = started(&replay);
         let call = async { panic!("no answer") };
-        let result = settle_in_task(settling, None, call, drop).await;
+        let result = settle_in_task((), settling, None, call, drop).await;
         assert!(
             matches!(ending(&result), End::Unresolved(None)),
             "{result:?}"

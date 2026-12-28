@@ -536,7 +536,8 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         }
     }
     // The payment gate, before anything is sent upstream.
-    let paid = match payment::gate(&rt, &decision, &facts, "https", &valid.host_header).await {
+    let host = &valid.host_header;
+    let paid = match payment::gate(&rt, &decision, &facts, "https", host, &ctx.shared.drain).await {
         Gate::Free => None,
         Gate::Challenge(parts, x402, protocol) => {
             log.x402 = Some(x402);

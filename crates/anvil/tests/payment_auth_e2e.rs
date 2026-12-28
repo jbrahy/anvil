@@ -20,23 +20,6 @@ fn on(cfg: &str) -> String {
     cfg.replace("[x402]\n", "[x402]\npayment_auth = true\n")
 }
 
-/// The one `WWW-Authenticate: Payment` challenge of a 402, as a client echoes it.
-fn challenge(r: &Resp) -> Value {
-    assert_eq!(r.status, 402, "{r:?}");
-    assert_eq!(r.header("cache-control"), Some("no-store"), "{r:?}");
-    let all: Vec<_> = r.headers.get_all("www-authenticate").iter().collect();
-    let [one] = all[..] else {
-        panic!("not one challenge: {r:?}")
-    };
-    let params = one.to_str().unwrap().strip_prefix("Payment ").unwrap();
-    let pairs = params.split(", ").map(|p| {
-        let (k, v) = p.split_once('=').unwrap();
-        let v = v.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
-        (k.to_owned(), json!(v))
-    });
-    Value::Object(pairs.collect())
-}
-
 fn problem(r: &Resp) -> String {
     let kind = r.header("content-type");
     assert_eq!(kind, Some("application/problem+json"), "{r:?}");
@@ -49,32 +32,6 @@ fn problem(r: &Resp) -> String {
 fn now() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_secs()
-}
-
-/// What a client signs for `challenge`: its own amount and recipient, for a minute.
-fn credential(challenge: &Value) -> Value {
-    let request = challenge["request"].as_str().unwrap();
-    let request: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(request).unwrap()).unwrap();
-    let text = |k: &str| challenge[k].as_str().unwrap();
-    let nonce = &anvil_x402::auth_scheme::nonces(text("id"), text("realm"))[1];
-    json!({
-        "challenge": challenge,
-        "payload": {
-            "type": "authorization",
-            "from": PAYER,
-            "to": request["recipient"],
-            "value": request["amount"],
-            "validAfter": "0",
-            "validBefore": (now() + 60).to_string(),
-            "nonce": nonce,
-            "signature": format!("0x{}", "00".repeat(65)),
-        }
-    })
-}
-
-fn sent(credential: &Value) -> String {
-    let token = URL_SAFE_NO_PAD.encode(credential.to_string());
-    format!("Payment {token}")
 }
 
 /// A bot's GET with `headers`.
