@@ -8,7 +8,7 @@ use crate::core::{
     tarpit_delay,
 };
 use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
-use crate::payment::{self, Gate, PAYMENT_RESPONSE, Settled, Verified};
+use crate::payment::{self, Gate, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
 use crate::tarpit::Held;
@@ -764,7 +764,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         note_settled(entry, x402, payer);
         match settled {
             Settled::Paid { header, .. } => {
-                resp.headers.insert(PAYMENT_RESPONSE, header);
+                payment::mark_paid(&mut resp.headers, header);
             }
             Settled::Failed { parts, .. } => {
                 // The upstream answer is discarded unsent (its connection is dropped).

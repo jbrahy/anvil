@@ -4459,6 +4459,10 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **Payment answers say how they may be cached (0.12.0).** A `402` from the x402 gate carries
+  `Cache-Control: no-store` and a paid answer `private`; see [The gate flow](#the-gate-flow).
+  Before, a paid answer an origin marked `public` could be stored by a shared cache in front of
+  anvil and served unpaid.
 - **`static_files` answers more precisely (0.11.0).** See [`static_files`](#static_files). An
   unchanged config serves the same files. What you can notice:
   - **More names are refused.** `.old`, `.tmp`, `.save` and `.swo` files, and compressed copies
@@ -5252,6 +5256,10 @@ until it has allowed the request.
 6. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
    so the upstream never sees a bearer payment authorization.
+7. Every payment `402` carries `Cache-Control: no-store`. A paid answer gets `private` added to its
+   `Cache-Control`, whatever the upstream or a `set_header` rule wrote there, and loses
+   `CDN-Cache-Control` and `Surrogate-Control`, so a shared cache in front of anvil does not store it
+   and serve it unpaid.
 
 | Condition | Status | `x402` log |
 |---|---|---|

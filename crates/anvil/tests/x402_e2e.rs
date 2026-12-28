@@ -1083,6 +1083,45 @@ async fn upstream_payment_headers_stripped() {
     }
 }
 
+/// Regression (issue 25): a paid answer that a shared cache in front of anvil may store and
+/// serve to clients that did not pay, or a 402 that a cache may keep. The origin's own
+/// directives stay; an unpaid answer to a browser is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paid_answers_kept_out_of_shared_caches() {
+    let all = |r: &Resp, name: &str| -> Vec<String> {
+        let values = r.headers.get_all(name).iter();
+        values.map(|v| v.to_str().unwrap().to_owned()).collect()
+    };
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let r = t.pay("/cached").await;
+        assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+        let paid = ["public, max-age=600, private"];
+        assert_eq!(all(&r, "cache-control"), paid, "{proto:?}");
+        assert!(r.header("cdn-cache-control").is_none(), "{proto:?}");
+        assert!(r.header("surrogate-control").is_none(), "{proto:?}");
+        for path in ["/a", "/local"] {
+            let r = t.pay(path).await;
+            assert_eq!(r.status, 200, "{proto:?}: {r:?}");
+            assert_eq!(all(&r, "cache-control"), ["private"], "{proto:?} {path}");
+        }
+
+        let r = t.send("GET", "/a", &[("user-agent", BOT)]).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(all(&r, "cache-control"), ["no-store"], "{proto:?}");
+        let sig = signature(&t.challenge("/cached").await);
+        t.fake.script(vec![valid()], vec![settle_refused("no")]);
+        let r = t.paid_get("/cached", &sig).await;
+        assert_eq!(r.status, 402, "{proto:?}: {r:?}");
+        assert_eq!(all(&r, "cache-control"), ["no-store"], "{proto:?}");
+
+        let r = t.send("GET", "/cached", &[("user-agent", BROWSER)]).await;
+        let free = ["public, max-age=600"];
+        assert_eq!(all(&r, "cache-control"), free, "{proto:?}");
+        assert!(r.header("cdn-cache-control").is_some(), "{proto:?}");
+    }
+}
+
 /// Regression: the facilitator in-flight cap kept per config snapshot, so a reload opens a
 /// second set of calls on top of the old snapshot's. With the verify cap (56) of calls hanging on the old
 /// facilitator, a paid request after a reload gets 402 at once and never reaches the new one.

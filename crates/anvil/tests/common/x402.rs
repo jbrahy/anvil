@@ -306,6 +306,13 @@ pub async fn setup_with(proto: Proto, edit: impl FnOnce(String, &std::path::Path
         let write = |s: String| vec![Step::Write(s.into_bytes())];
         if line.contains("/broken") {
             write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops".into())
+        } else if line.contains("/cached") {
+            write(format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=600\r\n\
+                 CDN-Cache-Control: public\r\nSurrogate-Control: max-age=600\r\n\
+                 Content-Length: {}\r\n\r\n{UPSTREAM_BODY}",
+                UPSTREAM_BODY.len()
+            ))
         } else if line.contains("/forged-500") {
             write(format!(
                 "HTTP/1.1 500 Internal Server Error\r\n{forged}Content-Length: 4\r\n\r\noops"

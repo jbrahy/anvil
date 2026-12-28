@@ -24,7 +24,7 @@ use anvil_x402::{
     decode_signature, encode_header, local_check, offer, replay_key,
 };
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_TYPE};
+use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::time::SystemTime;
@@ -92,6 +92,9 @@ fn payment_parts(
     parts.headers.insert(name, value);
     parts
         .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    parts
+        .headers
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     parts.body = Bytes::from(serde_json::json!({ "error": note }).to_string());
     parts.outcome = decided(&decision.outcome);
@@ -121,6 +124,25 @@ fn resource_url(scheme: &str, facts: &RequestFacts<'_>, host_header: &HeaderValu
 pub(crate) fn strip_upstream(headers: &mut HeaderMap) {
     headers.remove(PAYMENT_REQUIRED);
     headers.remove(PAYMENT_RESPONSE);
+}
+
+/// Finishes a paid response: `receipt` as `PAYMENT-RESPONSE`, and `private` added to its
+/// `Cache-Control`, so no shared cache stores it and serves it unpaid. `private` wins over
+/// a `public` beside it (RFC 9111 section 3), so the origin's directives stay. Headers that
+/// tell a CDN to ignore `Cache-Control` are dropped.
+pub(crate) fn mark_paid(headers: &mut HeaderMap, receipt: HeaderValue) {
+    headers.insert(PAYMENT_RESPONSE, receipt);
+    headers.remove("cdn-cache-control");
+    headers.remove("surrogate-control");
+    let mut value = Vec::new();
+    for v in headers.get_all(CACHE_CONTROL) {
+        value.extend_from_slice(v.as_bytes());
+        value.extend_from_slice(b", ");
+    }
+    value.extend_from_slice(b"private");
+    let private = HeaderValue::from_static("private");
+    let value = HeaderValue::from_bytes(&value).unwrap_or(private);
+    headers.insert(CACHE_CONTROL, value);
 }
 
 /// Checks the request's payment. `scheme` is the client-facing `http` or `https` and
@@ -351,7 +373,7 @@ pub(crate) async fn settle_local(
     let payer = settled.payer().map(str::to_owned);
     match settled {
         Settled::Paid { header, .. } => {
-            parts.headers.insert(PAYMENT_RESPONSE, header);
+            mark_paid(&mut parts.headers, header);
         }
         Settled::Failed { parts: p, .. } => parts = p,
         Settled::Skipped => {}
