@@ -1,6 +1,20 @@
 # x402 test-network check
 
-One manual run before any real use of anvil's x402 gate. A real wallet signs a real payment, a real
+**Run `scripts/testnet-check.sh` before every release.** It does stages 1 and 3 below by itself, and
+stage 2 when there is a `cdp.key`, with real payments on Base Sepolia, and confirms each transfer on
+chain. Exit 0 is a pass; put its output, transaction links included, in the release report. A `SKIPPED`
+line names what it did not cover.
+
+- The wallets are made on the first run and kept in `.superpowers/testnet` of the main checkout
+  (git-ignored, mode 600). Keep that directory: a new payer has to be funded again.
+- Exit 2 means the payer needs test USDC. It prints the address. One request at
+  https://faucet.circle.com gives 20, about 1,000 runs. The faucet has a bot check, so a person does it.
+- `ANVIL_TESTNET_PORT` (default 18098, and the two after it) and `ANVIL_TESTNET_RPC` change the ports and
+  the Base Sepolia node.
+
+The stages by hand, for looking into a failure:
+
+One run before any real use of anvil's x402 gate. A real wallet signs a real payment, a real
 facilitator verifies and settles it on Base Sepolia, and no real money moves. It confirms what the
 automated tests cannot: the facilitator's actual reply shapes and error reasons, and (stage 2) that
 Coinbase accepts anvil's CDP login.
