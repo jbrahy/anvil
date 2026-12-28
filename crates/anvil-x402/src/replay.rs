@@ -3,9 +3,9 @@
 //! after it may have been charged.
 //!
 //! An entry is keyed by the payer address and the EIP-3009 nonce (as bytes, so hex case does
-//! not matter) and lives until the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`
-//! (the chain refuses it after `validBefore` anyway; the skew covers a wall clock stepped
-//! forward). The holder of a [`Claim`] decides when its entry goes: released when
+//! not matter) and lives until the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`, or
+//! until its record ends if that is later (the chain refuses it after `validBefore` anyway;
+//! the skew covers a wall clock stepped forward). The holder of a [`Claim`] decides when its entry goes: released when
 //! nothing was charged (so an honest retry of the same signature works), kept when it was or
 //! may have been. When the record is full, even after dropping expired entries, new payments
 //! are refused: the check is never skipped. Nothing here prints a key.
@@ -16,15 +16,23 @@
 //! without ever paying. Kept entries are capped by the capacity each claim passes, and only
 //! they count against it: a kept entry is never refused room, so the record holds at most
 //! the capacity plus the in-flight cap.
+//!
+//! A kept entry may also carry a record of who paid for what ([`Claim::begin`]): one per
+//! payer and [`Purchase`], `Settling`, then `Unresolved` (it may have been collected) or
+//! `Paid`, so the customer can come back for the page without paying twice. An unresolved
+//! record holds the payment sent to the facilitator and lasts until [`REPEAT_SECONDS`] after
+//! `validBefore`; a paid one lasts [`REPEAT_SECONDS`] from when success was learned. The
+//! entry never goes before `validBefore` plus the skew, so a record can end before it.
 
 use crate::local::{CLOCK_SKEW_SECONDS, LocalReject};
-use crate::types::PaymentPayload;
+use crate::types::{PaymentPayload, PaymentRequirements, SettleResponse};
+use aws_lc_rs::{constant_time, digest};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Claims in flight at once, per process: authorizations being verified, or verified and
 /// waiting for their response to settle. Each costs nothing to make (signing is free for a
@@ -39,6 +47,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// payments until requests finish, as the facilitator cap does. It costs at most about
 /// 2 MiB.
 pub const MAX_IN_FLIGHT_CLAIMS: usize = 8192;
+
+/// How long a paid record lasts, and how long past `validBefore` an unresolved one does.
+pub const REPEAT_SECONDS: u64 = 600;
+
+/// Records `Settling` or `Unresolved` at once. Each keeps a payment of up to 8 KiB: 8 MiB.
+pub const MAX_UNRESOLVED: usize = 1024;
+
+/// Records `Settling` or `Unresolved` for one payer, so one wallet cannot fill them.
+pub const MAX_UNRESOLVED_PER_PAYER: usize = 16;
+
+/// The time between two asks about one record.
+pub const REASK_SECONDS: u64 = 1;
 
 /// One authorization: the payer address and the EIP-3009 nonce. `Debug` shows neither.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,13 +125,151 @@ impl fmt::Display for ReplayRefusal {
 
 impl std::error::Error for ReplayRefusal {}
 
+/// What was paid for: the method, the URL without its query, and the raw query.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Purchase([u8; 32]);
+
+impl Purchase {
+    pub fn new(method: &str, url: &str, query: Option<&str>) -> Purchase {
+        let mut hash = digest::Context::new(&digest::SHA256);
+        // Each part after its length, so no two purchases hash the same bytes.
+        let mut part = |text: &str| {
+            hash.update(&(text.len() as u64).to_be_bytes());
+            hash.update(text.as_bytes());
+        };
+        part(method);
+        part(url);
+        // No query is not an empty one: the first adds nothing more.
+        if let Some(query) = query {
+            part(query);
+        }
+        Purchase(sha256(hash.finish()))
+    }
+}
+
+impl fmt::Debug for Purchase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Purchase { .. }")
+    }
+}
+
+fn sha256(hash: digest::Digest) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(hash.as_ref());
+    out
+}
+
+/// The SHA-256 of a ticket or a challenge id. Compared only in constant time.
+#[derive(Clone, Copy)]
+pub struct Secret([u8; 32]);
+
+impl Secret {
+    pub fn of(text: &str) -> Secret {
+        Secret(sha256(digest::digest(&digest::SHA256, text.as_bytes())))
+    }
+
+    fn matches(&self, other: &Secret) -> bool {
+        constant_time::verify_slices_are_equal(&self.0, &other.0).is_ok()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret { .. }")
+    }
+}
+
+/// What `/settle` was sent, kept to ask again with.
+pub struct Kept {
+    pub payload: Value,
+    pub offered: PaymentRequirements,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Kept { .. }")
+    }
+}
+
+/// How a record stands. `Unresolved` carries the last answer worth keeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Settling,
+    Unresolved(Option<SettleResponse>),
+    Paid(SettleResponse),
+}
+
+/// How a settle call ended.
+#[derive(Debug, Clone)]
+pub enum End {
+    Paid(SettleResponse),
+    /// The payment may have been collected.
+    Unresolved(Option<SettleResponse>),
+    /// Nothing was sent. From a [`Reask`] this is `Unresolved`: the first call was sent.
+    NotSent,
+}
+
+/// What [`Claim::begin`] found.
+#[derive(Debug)]
+pub enum Begin {
+    /// This claim is kept and its record opened: settle it.
+    Started(Settling),
+    /// The payer has a record for this purchase: do not settle.
+    Earlier(Standing),
+    /// No room for another unresolved payment, or the claim is no longer recorded: do not
+    /// settle.
+    Full,
+}
+
+enum State {
+    Settling(Arc<Kept>),
+    Unresolved {
+        kept: Arc<Kept>,
+        last: Option<SettleResponse>,
+        /// A [`Reask`] is held.
+        asking: bool,
+        next_ask: SystemTime,
+    },
+    Paid(SettleResponse),
+}
+
+struct Record {
+    buy: Purchase,
+    secret: Option<Secret>,
+    /// When the record ends; at or before the entry's expiry.
+    until: u64,
+    state: State,
+}
+
+impl Record {
+    fn standing(&self) -> Standing {
+        match &self.state {
+            State::Settling(_) => Standing::Settling,
+            State::Unresolved { last, .. } => Standing::Unresolved(last.clone()),
+            State::Paid(response) => Standing::Paid(response.clone()),
+        }
+    }
+}
+
+fn seconds(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn after_reask(now: SystemTime) -> SystemTime {
+    now.checked_add(Duration::from_secs(REASK_SECONDS))
+        .unwrap_or(now)
+}
+
 struct Entry {
-    /// When the entry may go: the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`.
+    /// When the entry may go: the authorization's `validBefore` plus `CLOCK_SKEW_SECONDS`,
+    /// or its record's end if later.
     expiry: u64,
+    valid_before: u64,
     /// The claim that recorded it.
     id: u64,
     /// Kept (charged or possibly charged), else in flight.
     kept: bool,
+    record: Option<Record>,
 }
 
 #[derive(Default)]
@@ -124,11 +282,18 @@ struct Entries {
     kept: usize,
     /// The next claim's id.
     next_id: u64,
+    /// The entry holding each payer's record for a purchase.
+    index: HashMap<([u8; 20], Purchase), ReplayKey>,
+    /// Records `Settling` or `Unresolved`, in all and per payer.
+    unresolved: usize,
+    per_payer: HashMap<[u8; 20], usize>,
 }
 
 impl Entries {
-    /// Takes `key`'s entry out of the map and the counts (the caller fixes `order`).
+    /// Takes `key`'s entry out of the map, the index and the counts (the caller fixes
+    /// `order`).
     fn take(&mut self, key: &ReplayKey) -> Option<Entry> {
+        self.detach(key);
         let entry = self.map.remove(key)?;
         if entry.kept {
             self.kept -= 1;
@@ -138,7 +303,7 @@ impl Entries {
         Some(entry)
     }
 
-    /// Drops every entry whose expiry (`validBefore` plus the skew) is at or before `now`.
+    /// Drops every entry whose expiry is at or before `now`.
     fn prune(&mut self, now: u64) {
         while let Some(&(at, key)) = self.order.first() {
             if at > now {
@@ -146,6 +311,90 @@ impl Entries {
             }
             self.order.pop_first();
             self.take(&key);
+        }
+    }
+
+    /// Removes `key`'s record, if any, leaving its entry.
+    fn detach(&mut self, key: &ReplayKey) {
+        let Some(record) = self.map.get_mut(key).and_then(|e| e.record.take()) else {
+            return;
+        };
+        self.index.remove(&(key.payer, record.buy));
+        if !matches!(record.state, State::Paid(_)) {
+            self.resolved(key.payer);
+        }
+    }
+
+    /// One fewer record `Settling` or `Unresolved`.
+    fn resolved(&mut self, payer: [u8; 20]) {
+        self.unresolved -= 1;
+        if let Some(count) = self.per_payer.get_mut(&payer) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_payer.remove(&payer);
+            }
+        }
+    }
+
+    /// The payer's record for `buy` that has not ended at `now`, and its entry's key.
+    fn find(&self, payer: [u8; 20], buy: &Purchase, now: u64) -> Option<(ReplayKey, &Record)> {
+        let key = *self.index.get(&(payer, *buy))?;
+        let record = self.map.get(&key)?.record.as_ref()?;
+        (now < record.until).then_some((key, record))
+    }
+
+    /// Records how the settle call for claim `id`'s record ended. Nothing to do if the
+    /// record ended meanwhile.
+    fn conclude(&mut self, key: &ReplayKey, id: u64, end: End, now: SystemTime) {
+        let Some(entry) = self.map.get_mut(key).filter(|e| e.id == id) else {
+            return;
+        };
+        let Some(record) = entry.record.as_mut() else {
+            return;
+        };
+        let (kept, last) = match &record.state {
+            State::Settling(kept) => (kept.clone(), None),
+            State::Unresolved { kept, last, .. } => (kept.clone(), last.clone()),
+            State::Paid(_) => return,
+        };
+        match end {
+            End::NotSent => {
+                let expiry = entry.expiry;
+                self.order.remove(&(expiry, *key));
+                self.take(key);
+            }
+            End::Unresolved(new) => {
+                // A transaction once named is what a refund by hand needs: keep it.
+                let names = |r: &Option<SettleResponse>| {
+                    r.as_ref().is_some_and(|r| !r.transaction.is_empty())
+                };
+                let last = if new.is_none() || (names(&last) && !names(&new)) {
+                    last
+                } else {
+                    new
+                };
+                record.state = State::Unresolved {
+                    kept,
+                    last,
+                    asking: false,
+                    // The first settle is not an ask: the first may follow at once.
+                    next_ask: match record.state {
+                        State::Unresolved { .. } => after_reask(now),
+                        _ => UNIX_EPOCH,
+                    },
+                };
+            }
+            End::Paid(response) => {
+                record.state = State::Paid(response);
+                record.until = seconds(now).saturating_add(REPEAT_SECONDS);
+                let expiry = record
+                    .until
+                    .max(entry.valid_before.saturating_add(CLOCK_SKEW_SECONDS));
+                self.order.remove(&(entry.expiry, *key));
+                self.order.insert((expiry, *key));
+                entry.expiry = expiry;
+                self.resolved(key.payer);
+            }
         }
     }
 }
@@ -178,8 +427,8 @@ impl ReplaySet {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
-        // A panic while held cannot leave the two maps out of step (each change is
-        // complete before the next statement), so a poisoned lock is still usable.
+        // Nothing done while it is held panics short of a bug in the counts, so a
+        // poisoned lock is still usable.
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -194,7 +443,7 @@ impl ReplaySet {
         now: SystemTime,
         capacity: usize,
     ) -> Result<Claim, ReplayRefusal> {
-        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = seconds(now);
         // Kept past `validBefore` by the skew, so a wall clock stepped forward by up to the
         // skew cannot drop an entry while its authorization is still live. Dropped at
         // reading `r >= validBefore + skew` with the clock `d <= skew` ahead, the true time
@@ -215,8 +464,10 @@ impl ReplaySet {
             key,
             Entry {
                 expiry,
+                valid_before,
                 id,
                 kept: false,
+                record: None,
             },
         );
         entries.order.insert((expiry, key));
@@ -227,6 +478,66 @@ impl ReplaySet {
             key,
             id,
             state: AtomicU8::new(ARMED),
+        })
+    }
+
+    /// How the record of this very authorization stands, if `buy` and `secret` are its own.
+    pub fn same_payment(
+        &self,
+        key: &ReplayKey,
+        buy: &Purchase,
+        secret: &Secret,
+        now: SystemTime,
+    ) -> Option<Standing> {
+        let entries = self.lock();
+        let (found, record) = entries.find(key.payer, buy, seconds(now))?;
+        let own = found == *key && record.secret.is_some_and(|s| s.matches(secret));
+        own.then(|| record.standing())
+    }
+
+    /// How the payer's record for this purchase stands, whichever authorization opened it.
+    /// Only the payer of `key` is used: call only after verify said the payment is valid.
+    pub fn earlier(&self, key: &ReplayKey, buy: &Purchase, now: SystemTime) -> Option<Standing> {
+        let entries = self.lock();
+        let (_, record) = entries.find(key.payer, buy, seconds(now))?;
+        Some(record.standing())
+    }
+
+    /// The right to ask again about the payer's unresolved record for this purchase: one at
+    /// a time, [`REASK_SECONDS`] apart. Dropping it gives it back.
+    pub fn reask(
+        self: &Arc<Self>,
+        key: &ReplayKey,
+        buy: &Purchase,
+        now: SystemTime,
+    ) -> Option<Reask> {
+        let mut entries = self.lock();
+        let (found, _) = entries.find(key.payer, buy, seconds(now))?;
+        let entry = entries.map.get_mut(&found)?;
+        let id = entry.id;
+        let State::Unresolved {
+            kept,
+            asking,
+            next_ask,
+            ..
+        } = &mut entry.record.as_mut()?.state
+        else {
+            return None;
+        };
+        if *asking || now < *next_ask {
+            return None;
+        }
+        *asking = true;
+        // Spaced from now if dropped; from the answer if finished.
+        *next_ask = after_reask(now);
+        let kept = kept.clone();
+        drop(entries);
+        Some(Reask {
+            set: self.clone(),
+            key: found,
+            id,
+            kept,
+            done: false,
         })
     }
 
@@ -279,6 +590,8 @@ impl ReplaySet {
 const ARMED: u8 = 0;
 const KEPT: u8 = 1;
 const RELEASED: u8 = 2;
+/// Kept, with a record: only the settle call's end may remove the entry.
+const BEGUN: u8 = 3;
 
 /// A recorded authorization. Dropped while still armed (verify failed, the request ended
 /// before settle, or it was never settled), the entry is removed: nothing was charged.
@@ -296,6 +609,16 @@ impl fmt::Debug for Claim {
 }
 
 impl Claim {
+    /// Moves an armed or kept claim to `state`; false if it was released or has begun.
+    fn leave(&self, state: u8) -> bool {
+        // In this order, so a `keep` between the two is still seen.
+        [ARMED, KEPT].into_iter().any(|from| {
+            self.state
+                .compare_exchange(from, state, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        })
+    }
+
     /// Keeps the entry until it expires, whatever happens to the claim. Call right before
     /// settle: from then on the authorization may be charged, even if the call is cut short.
     pub fn keep(&self) {
@@ -309,10 +632,75 @@ impl Claim {
     }
 
     /// Removes the entry now: nothing was charged, so the same authorization may be retried.
+    /// Does nothing once [`Claim::begin`] has started.
     pub fn release(&self) {
-        if self.state.swap(RELEASED, Ordering::SeqCst) != RELEASED {
+        if self.leave(RELEASED) {
             self.set.remove(&self.key, self.id);
         }
+    }
+
+    /// Under one lock: keeps the claim and opens the record, unless the payer already has
+    /// one for this purchase. Call right before settle. Unless it says `Started`, the claim
+    /// is as it was.
+    pub fn begin(
+        &self,
+        buy: Purchase,
+        secret: Option<Secret>,
+        kept: Kept,
+        now: SystemTime,
+    ) -> Begin {
+        let now = seconds(now);
+        let payer = self.key.payer;
+        let kept = Arc::new(kept);
+        let mut guard = self.set.lock();
+        let entries = &mut *guard;
+        entries.prune(now);
+        if let Some((_, record)) = entries.find(payer, &buy, now) {
+            return Begin::Earlier(record.standing());
+        }
+        if entries.unresolved >= MAX_UNRESOLVED
+            || entries.per_payer.get(&payer).copied().unwrap_or(0) >= MAX_UNRESOLVED_PER_PAYER
+        {
+            return Begin::Full;
+        }
+        // A record found above has ended, though its entry has not: drop it first, or
+        // pruning that entry later would take the new record's place in the index.
+        if let Some(&stale) = entries.index.get(&(payer, buy)) {
+            entries.detach(&stale);
+        }
+        let Some(entry) = entries.map.get_mut(&self.key).filter(|e| e.id == self.id) else {
+            return Begin::Full;
+        };
+        // Released, or begun already: one authorization opens one record.
+        if !self.leave(BEGUN) {
+            return Begin::Full;
+        }
+        if !entry.kept {
+            entry.kept = true;
+            entries.in_flight -= 1;
+            entries.kept += 1;
+        }
+        let until = entry.valid_before.saturating_add(REPEAT_SECONDS);
+        let expiry = until.max(entry.expiry);
+        entries.order.remove(&(entry.expiry, self.key));
+        entries.order.insert((expiry, self.key));
+        entry.expiry = expiry;
+        entry.record = Some(Record {
+            buy,
+            secret,
+            until,
+            state: State::Settling(kept),
+        });
+        entries.index.insert((payer, buy), self.key);
+        entries.unresolved += 1;
+        *entries.per_payer.entry(payer).or_default() += 1;
+        drop(guard);
+        Begin::Started(Settling {
+            set: self.set.clone(),
+            key: self.key,
+            id: self.id,
+            done: false,
+        })
     }
 }
 
@@ -320,6 +708,84 @@ impl Drop for Claim {
     fn drop(&mut self) {
         if *self.state.get_mut() == ARMED {
             self.set.remove(&self.key, self.id);
+        }
+    }
+}
+
+/// A settle call under way. Dropped unfinished, its record is `Unresolved`.
+pub struct Settling {
+    set: Arc<ReplaySet>,
+    key: ReplayKey,
+    id: u64,
+    done: bool,
+}
+
+impl fmt::Debug for Settling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Settling { .. }")
+    }
+}
+
+impl Settling {
+    pub fn finish(mut self, end: End, now: SystemTime) {
+        self.done = true;
+        self.set.lock().conclude(&self.key, self.id, end, now);
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        if !self.done {
+            let end = End::Unresolved(None);
+            self.set
+                .lock()
+                .conclude(&self.key, self.id, end, UNIX_EPOCH);
+        }
+    }
+}
+
+/// The one ask about an unresolved record that may run now.
+pub struct Reask {
+    set: Arc<ReplaySet>,
+    key: ReplayKey,
+    id: u64,
+    kept: Arc<Kept>,
+    done: bool,
+}
+
+impl fmt::Debug for Reask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Reask { .. }")
+    }
+}
+
+impl Reask {
+    /// The payment to send again.
+    pub fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    pub fn finish(mut self, end: End, now: SystemTime) {
+        self.done = true;
+        let end = match end {
+            End::NotSent => End::Unresolved(None),
+            end => end,
+        };
+        self.set.lock().conclude(&self.key, self.id, end, now);
+    }
+}
+
+impl Drop for Reask {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut entries = self.set.lock();
+        let record = entries.map.get_mut(&self.key).filter(|e| e.id == self.id);
+        if let Some(State::Unresolved { asking, .. }) =
+            record.and_then(|e| e.record.as_mut()).map(|r| &mut r.state)
+        {
+            *asking = false;
         }
     }
 }
@@ -583,5 +1049,475 @@ mod tests {
             );
         }
         assert_eq!(format!("{a:?}"), "ReplayKey { .. }");
+    }
+
+    fn auth(payer: u16, n: u16) -> ReplayKey {
+        let mut key = key(0);
+        key.payer[..2].copy_from_slice(&payer.to_be_bytes());
+        key.nonce[..2].copy_from_slice(&n.to_be_bytes());
+        key
+    }
+
+    fn buy(query: &str) -> Purchase {
+        Purchase::new("GET", "https://site.example/a", Some(query))
+    }
+
+    fn kept_payment() -> Kept {
+        Kept {
+            payload: serde_json::json!({"signature": "SIGNATURE-TEXT"}),
+            offered: crate::types::PaymentRequirements {
+                scheme: "exact".into(),
+                network: "n".into(),
+                amount: "1".into(),
+                asset: "a".into(),
+                pay_to: "p".into(),
+                max_timeout_seconds: 60,
+                extra: Value::Null,
+            },
+        }
+    }
+
+    fn answer(success: bool, reason: Option<&str>, transaction: &str) -> SettleResponse {
+        SettleResponse {
+            success,
+            error_reason: reason.map(Into::into),
+            payer: None,
+            transaction: transaction.into(),
+            network: "n".into(),
+        }
+    }
+
+    fn claimed(set: &Arc<ReplaySet>, key: ReplayKey, vb: u64, now: u64) -> Claim {
+        set.claim(key, vb, at(now), 100_000).unwrap()
+    }
+
+    fn begin(claim: &Claim, buy: Purchase, now: u64) -> Begin {
+        claim.begin(buy, Some(Secret::of("ticket")), kept_payment(), at(now))
+    }
+
+    /// A claim whose authorization is valid for 60 seconds, and its opened record.
+    fn started(set: &Arc<ReplaySet>, key: ReplayKey, buy: Purchase, now: u64) -> (Claim, Settling) {
+        let claim = claimed(set, key, now + 60, now);
+        match begin(&claim, buy, now) {
+            Begin::Started(settling) => (claim, settling),
+            other => panic!("not started: {other:?}"),
+        }
+    }
+
+    fn unresolved(set: &Arc<ReplaySet>, key: ReplayKey, buy: Purchase, now: u64) {
+        let (_, settling) = started(set, key, buy, now);
+        settling.finish(End::Unresolved(None), at(now));
+    }
+
+    /// The order, the index and every count agree with the entries themselves.
+    fn consistent(set: &ReplaySet) {
+        let e = set.lock();
+        assert_eq!(e.order.len(), e.map.len());
+        let (mut kept, mut records, mut unresolved) = (0, 0, 0);
+        let mut per_payer: HashMap<[u8; 20], usize> = HashMap::new();
+        for (key, entry) in &e.map {
+            assert!(e.order.contains(&(entry.expiry, *key)));
+            assert!(entry.expiry >= entry.valid_before + CLOCK_SKEW_SECONDS);
+            kept += usize::from(entry.kept);
+            if let Some(record) = &entry.record {
+                records += 1;
+                assert!(entry.kept);
+                assert_eq!(e.index.get(&(key.payer, record.buy)), Some(key));
+                if !matches!(record.state, State::Paid(_)) {
+                    unresolved += 1;
+                    *per_payer.entry(key.payer).or_default() += 1;
+                }
+            }
+        }
+        assert_eq!((e.kept, e.in_flight), (kept, e.map.len() - kept));
+        assert_eq!((e.index.len(), e.unresolved), (records, unresolved));
+        assert_eq!(e.per_payer, per_payer);
+    }
+
+    /// Regression caught: a second authorization from the payer for the same page settled
+    /// while the first is, so the customer pays twice.
+    #[test]
+    fn one_record_per_payer_and_purchase() {
+        let set = Arc::new(ReplaySet::default());
+        let (_first, _settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        let second = claimed(&set, auth(1, 2), NOW + 60, NOW);
+        assert!(matches!(
+            begin(&second, buy("x"), NOW),
+            Begin::Earlier(Standing::Settling)
+        ));
+        consistent(&set);
+        second.release();
+        assert_eq!(set.len(), 1, "the second claim is still the caller's");
+        // Another purchase, and another payer, are charged as usual.
+        let _a = started(&set, auth(1, 3), buy("y"), NOW);
+        let _b = started(&set, auth(2, 1), buy("x"), NOW);
+        consistent(&set);
+    }
+
+    /// Regression caught: looking for a record and opening one under two locks, so two
+    /// payments that arrive together are both settled.
+    #[test]
+    fn begin_races_to_one_winner() {
+        for _ in 0..200 {
+            let set = Arc::new(ReplaySet::default());
+            let claims: Vec<_> = (0..32)
+                .map(|n| claimed(&set, auth(1, n), NOW + 60, NOW))
+                .collect();
+            let gate = std::sync::Barrier::new(claims.len());
+            let results: Vec<Begin> = std::thread::scope(|s| {
+                let threads: Vec<_> = claims
+                    .iter()
+                    .map(|c| {
+                        let gate = &gate;
+                        s.spawn(move || {
+                            gate.wait();
+                            begin(c, buy("x"), NOW)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let won = results
+                .iter()
+                .filter(|r| matches!(r, Begin::Started(_)))
+                .count();
+            assert_eq!(won, 1);
+            consistent(&set);
+        }
+    }
+
+    /// Regression caught: a re-ask that failed forgetting the first payment, which may have
+    /// been collected, so the customer is charged again.
+    #[test]
+    fn a_failed_reask_stays_unresolved() {
+        let set = Arc::new(ReplaySet::default());
+        unresolved(&set, auth(1, 1), buy("x"), NOW);
+        let used = answer(false, Some("nonce_already_used"), "");
+        for (now, end) in [
+            (NOW + 2, End::Unresolved(Some(used.clone()))),
+            (NOW + 4, End::NotSent),
+        ] {
+            let reask = set.reask(&auth(1, 9), &buy("x"), at(now)).unwrap();
+            reask.finish(end, at(now));
+            assert_eq!(
+                set.earlier(&auth(1, 9), &buy("x"), at(now)),
+                Some(Standing::Unresolved(Some(used.clone())))
+            );
+            assert_eq!(
+                set.claim(auth(1, 1), NOW + 60, at(now), 8).err(),
+                Some(ReplayRefusal::InUse)
+            );
+            consistent(&set);
+        }
+    }
+
+    /// Regression caught: a later answer that names no transaction erasing the hash of one,
+    /// which a refund by hand needs.
+    #[test]
+    fn a_known_transaction_is_not_forgotten() {
+        let set = Arc::new(ReplaySet::default());
+        let (_, settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        let pending = answer(false, Some("settlement_pending"), "0xabc");
+        settling.finish(End::Unresolved(Some(pending.clone())), at(NOW));
+        for (now, end) in [
+            (NOW + 2, End::Unresolved(None)),
+            (
+                NOW + 4,
+                End::Unresolved(Some(answer(false, Some("used"), ""))),
+            ),
+            (NOW + 6, End::NotSent),
+        ] {
+            set.reask(&auth(1, 1), &buy("x"), at(now))
+                .unwrap()
+                .finish(end, at(now));
+            assert_eq!(
+                set.earlier(&auth(1, 1), &buy("x"), at(now)),
+                Some(Standing::Unresolved(Some(pending.clone())))
+            );
+        }
+    }
+
+    /// Regression caught: the page given to someone who has only part of what the payer
+    /// sent, or for another page than the one paid for.
+    #[test]
+    fn secret_and_purchase_must_match() {
+        let set = Arc::new(ReplaySet::default());
+        let url = "https://site.example/a";
+        let paid = Purchase::new("GET", url, Some("x"));
+        let ticket = Secret::of("ticket");
+        let _a = started(&set, auth(1, 1), paid, NOW);
+        let same =
+            |key, buy: &Purchase, secret: &Secret| set.same_payment(&key, buy, secret, at(NOW));
+        assert_eq!(same(auth(1, 1), &paid, &ticket), Some(Standing::Settling));
+        assert_eq!(same(auth(1, 1), &paid, &Secret::of("other")), None);
+        assert_eq!(same(auth(1, 2), &paid, &ticket), None, "another nonce");
+        for other in [
+            Purchase::new("GET", url, Some("y")),
+            Purchase::new("GET", url, Some("")),
+            Purchase::new("GET", url, None),
+            Purchase::new("HEAD", url, Some("x")),
+            Purchase::new("GET", "https://other.example/a", Some("x")),
+            Purchase::new("GETh", "ttps://site.example/a", Some("x")),
+            Purchase::new("GET", "https://site.example/ax", Some("")),
+        ] {
+            assert_eq!(same(auth(1, 1), &other, &ticket), None);
+            assert_eq!(set.earlier(&auth(1, 1), &other, at(NOW)), None);
+        }
+        assert_ne!(
+            Purchase::new("GET", url, None),
+            Purchase::new("GET", url, Some(""))
+        );
+        assert_eq!(set.earlier(&auth(2, 1), &paid, at(NOW)), None);
+
+        let bare = claimed(&set, auth(2, 1), NOW + 60, NOW);
+        let _b = bare.begin(paid, None, kept_payment(), at(NOW));
+        assert_eq!(same(auth(2, 1), &paid, &ticket), None, "no secret");
+        assert_eq!(
+            set.earlier(&auth(2, 2), &paid, at(NOW)),
+            Some(Standing::Settling)
+        );
+    }
+
+    /// Regression caught: a paid record going early (the customer pays again for a lost
+    /// page) or staying on (one payment for a page for ever).
+    #[test]
+    fn paid_lasts_ten_minutes() {
+        let set = Arc::new(ReplaySet::default());
+        let receipt = answer(true, None, "0xabc");
+        unresolved(&set, auth(1, 1), buy("x"), NOW);
+        // Paid long after `validBefore` (NOW + 60).
+        let paid_at = NOW + 500;
+        set.reask(&auth(1, 1), &buy("x"), at(paid_at))
+            .unwrap()
+            .finish(End::Paid(receipt.clone()), at(paid_at));
+        consistent(&set);
+        assert_eq!(
+            set.earlier(&auth(1, 1), &buy("x"), at(paid_at + REPEAT_SECONDS - 1)),
+            Some(Standing::Paid(receipt))
+        );
+        assert_eq!(
+            set.claim(auth(1, 1), NOW + 60, at(paid_at + 599), 8).err(),
+            Some(ReplayRefusal::InUse)
+        );
+        assert_eq!(
+            set.earlier(&auth(1, 1), &buy("x"), at(paid_at + REPEAT_SECONDS)),
+            None
+        );
+        assert!(set.reask(&auth(1, 1), &buy("x"), at(paid_at)).is_none());
+    }
+
+    /// Regression caught: the nonce accepted again because its record ended first; and a
+    /// stale record's later expiry taking the index entry of the one that replaced it, so a
+    /// third payment is settled.
+    #[test]
+    fn a_stale_paid_record_is_replaced() {
+        let set = Arc::new(ReplaySet::default());
+        let vb = NOW + 5000;
+        let old = claimed(&set, auth(1, 1), vb, NOW);
+        let Begin::Started(settling) = begin(&old, buy("x"), NOW) else {
+            panic!("not started");
+        };
+        settling.finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
+        consistent(&set);
+        let late = NOW + REPEAT_SECONDS;
+        assert_eq!(set.earlier(&auth(1, 2), &buy("x"), at(late)), None);
+        assert_eq!(
+            set.claim(auth(1, 1), vb, at(vb + CLOCK_SKEW_SECONDS - 1), 8)
+                .err(),
+            Some(ReplayRefusal::InUse)
+        );
+        let new = claimed(&set, auth(1, 2), vb + 5000, late);
+        let Begin::Started(_settling) = begin(&new, buy("x"), late) else {
+            panic!("not started");
+        };
+        consistent(&set);
+        // The old entry is pruned; the new record stays findable.
+        let pruned = vb + CLOCK_SKEW_SECONDS;
+        drop(claimed(&set, auth(2, 1), pruned + 60, pruned));
+        consistent(&set);
+        assert_eq!(set.len(), 1);
+        assert_eq!(
+            set.earlier(&auth(1, 3), &buy("x"), at(pruned)),
+            Some(Standing::Settling)
+        );
+    }
+
+    /// Regression caught: an unresolved payment forgotten while a facilitator could still
+    /// collect it, or kept past that.
+    #[test]
+    fn unresolved_lasts_past_the_window() {
+        let set = Arc::new(ReplaySet::default());
+        unresolved(&set, auth(1, 1), buy("x"), NOW);
+        consistent(&set);
+        let vb = NOW + 60;
+        let last = vb + REPEAT_SECONDS - 1;
+        assert_eq!(
+            set.earlier(&auth(1, 2), &buy("x"), at(last)),
+            Some(Standing::Unresolved(None))
+        );
+        assert_eq!(
+            set.claim(auth(1, 1), vb, at(last), 8).err(),
+            Some(ReplayRefusal::InUse)
+        );
+        assert_eq!(set.earlier(&auth(1, 2), &buy("x"), at(last + 1)), None);
+        assert!(set.reask(&auth(1, 2), &buy("x"), at(last + 1)).is_none());
+        drop(claimed(&set, auth(1, 1), vb, last + 1));
+        assert!(set.is_empty());
+        consistent(&set);
+    }
+
+    /// Regression caught: kept payments without bound, or one wallet taking all the room.
+    #[test]
+    fn unresolved_is_bounded() {
+        let set = Arc::new(ReplaySet::default());
+        let full = |payer: u16, n: u16| {
+            let claim = claimed(&set, auth(payer, n), NOW + 60, NOW);
+            matches!(begin(&claim, buy(&n.to_string()), NOW), Begin::Full)
+        };
+        for n in 0..16 {
+            unresolved(&set, auth(0, n), buy(&n.to_string()), NOW);
+        }
+        assert!(full(0, 16), "the 17th of one payer");
+        assert_eq!(set.len(), 16, "its claim was dropped: nothing to keep");
+        // A paid record makes room, and counts in neither bound.
+        set.reask(&auth(0, 0), &buy("0"), at(NOW))
+            .unwrap()
+            .finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
+        assert!(!full(0, 16));
+        consistent(&set);
+        // 16 unresolved for payer 0 again. 63 more payers make 1024.
+        for payer in 1..64 {
+            for n in 0..16 {
+                unresolved(&set, auth(payer, n), buy(&n.to_string()), NOW);
+            }
+        }
+        assert!(full(64, 0), "the 1025th in all");
+        assert_eq!(set.lock().unresolved, MAX_UNRESOLVED);
+        consistent(&set);
+        // Expiry gives the room back.
+        let later = NOW + 60 + REPEAT_SECONDS;
+        let _a = started(&set, auth(64, 0), buy("0"), later);
+        assert_eq!(set.lock().unresolved, 1);
+        consistent(&set);
+    }
+
+    /// Regression caught: several asks for one record at once, or one straight after
+    /// another, each a facilitator call a customer can make for free.
+    #[test]
+    fn reask_is_spaced() {
+        let set = Arc::new(ReplaySet::default());
+        let (_, settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        let ask = |ms: u64| set.reask(&auth(1, 2), &buy("x"), at(NOW) + Duration::from_millis(ms));
+        assert!(ask(0).is_none(), "still settling");
+        settling.finish(End::Unresolved(None), at(NOW));
+        let held = ask(0).unwrap();
+        assert_eq!(held.kept().payload["signature"], "SIGNATURE-TEXT");
+        assert!(ask(5000).is_none(), "one at a time");
+        held.finish(End::Unresolved(None), at(NOW + 10));
+        assert!(ask(10_999).is_none());
+        let held = ask(11_000).unwrap();
+        // Dropped without an answer: given back, spaced from when it was taken.
+        drop(held);
+        assert!(ask(11_999).is_none());
+        assert!(ask(12_000).is_some());
+        consistent(&set);
+    }
+
+    /// Regression caught: a settle cut short (a panic, a runtime shutting down) leaving the
+    /// record `Settling` for good, or gone.
+    #[test]
+    fn a_dropped_settle_is_unresolved() {
+        let set = Arc::new(ReplaySet::default());
+        let (claim, settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        drop(settling);
+        drop(claim);
+        assert_eq!(
+            set.earlier(&auth(1, 2), &buy("x"), at(NOW)),
+            Some(Standing::Unresolved(None))
+        );
+        assert!(set.reask(&auth(1, 2), &buy("x"), at(NOW)).is_some());
+        consistent(&set);
+    }
+
+    /// Regression caught: a claim, released or dropped after it began, removing the record
+    /// of a payment that may be collected.
+    #[test]
+    fn a_begun_claim_cannot_be_released() {
+        let set = Arc::new(ReplaySet::default());
+        let (claim, _settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        claim.keep();
+        claim.release();
+        assert!(
+            matches!(begin(&claim, buy("y"), NOW), Begin::Full),
+            "one authorization, one record"
+        );
+        drop(claim);
+        assert_eq!(set.len(), 1);
+        assert_eq!(
+            set.earlier(&auth(1, 2), &buy("x"), at(NOW)),
+            Some(Standing::Settling)
+        );
+        consistent(&set);
+    }
+
+    /// Regression caught: a settle started for an authorization no longer recorded, so
+    /// nothing stops it being sent twice.
+    #[test]
+    fn a_claim_without_an_entry_does_not_begin() {
+        let set = Arc::new(ReplaySet::default());
+        let released = claimed(&set, auth(1, 1), NOW + 60, NOW);
+        released.release();
+        assert!(matches!(begin(&released, buy("x"), NOW), Begin::Full));
+        let expired = claimed(&set, auth(1, 2), NOW + 60, NOW);
+        let later = NOW + 60 + CLOCK_SKEW_SECONDS;
+        assert!(matches!(begin(&expired, buy("x"), later), Begin::Full));
+        assert!(set.is_empty());
+        consistent(&set);
+    }
+
+    /// Regression caught: a payment never sent still holding the nonce, the purchase or a
+    /// place in the counts.
+    #[test]
+    fn not_sent_frees_everything() {
+        let set = Arc::new(ReplaySet::default());
+        let (_, settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        settling.finish(End::NotSent, at(NOW));
+        assert!(set.is_empty());
+        consistent(&set);
+        let _a = started(&set, auth(1, 1), buy("x"), NOW);
+    }
+
+    /// Regression caught: the signed payment held after it is known to be collected.
+    #[test]
+    fn paid_drops_the_payment() {
+        let set = Arc::new(ReplaySet::default());
+        let (_, settling) = started(&set, auth(1, 1), buy("x"), NOW);
+        let weak = match &set.lock().map[&auth(1, 1)].record.as_ref().unwrap().state {
+            State::Settling(kept) => Arc::downgrade(kept),
+            _ => panic!("not settling"),
+        };
+        assert!(weak.upgrade().is_some());
+        settling.finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// Regression caught: a ticket, payment or nonce reaching a log through `Debug`.
+    #[test]
+    fn debug_shows_nothing() {
+        fn crosses_tasks<T: Send + 'static>() {}
+        crosses_tasks::<Claim>();
+        crosses_tasks::<Settling>();
+        crosses_tasks::<Reask>();
+
+        assert_eq!(format!("{:?}", buy("x")), "Purchase { .. }");
+        assert_eq!(format!("{:?}", Secret::of("ticket")), "Secret { .. }");
+        assert_eq!(format!("{:?}", kept_payment()), "Kept { .. }");
+        let set = Arc::new(ReplaySet::default());
+        let claim = claimed(&set, auth(1, 1), NOW + 60, NOW);
+        let began = begin(&claim, buy("x"), NOW);
+        assert_eq!(format!("{began:?}"), "Started(Settling { .. })");
+        drop(began);
+        let reask = set.reask(&auth(1, 1), &buy("x"), at(NOW)).unwrap();
+        assert_eq!(format!("{reask:?}"), "Reask { .. }");
     }
 }

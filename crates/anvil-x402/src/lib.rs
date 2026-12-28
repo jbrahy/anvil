@@ -18,7 +18,11 @@ pub use local::{
     CLOCK_SKEW_SECONDS, LocalReject, MAX_SIGNATURE_HEADER_BYTES, MIN_REMAINING_SECONDS,
     decode_signature, encode_header, local_check,
 };
-pub use replay::{Claim, MAX_IN_FLIGHT_CLAIMS, ReplayKey, ReplayRefusal, ReplaySet, replay_key};
+pub use replay::{
+    Begin, Claim, End, Kept, MAX_IN_FLIGHT_CLAIMS, MAX_UNRESOLVED, MAX_UNRESOLVED_PER_PAYER,
+    Purchase, REASK_SECONDS, REPEAT_SECONDS, Reask, ReplayKey, ReplayRefusal, ReplaySet, Secret,
+    Settling, Standing, replay_key,
+};
 pub use types::{
     OfferSettings, PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo,
     SettleResponse, VerifyResponse, offer,
