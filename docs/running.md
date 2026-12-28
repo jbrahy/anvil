@@ -5441,13 +5441,15 @@ Money can be collected with no `paid` line at all:
   the payment.
 - A facilitator refused with no transaction and a general reason, although the node had taken the
   transaction: the line says `settle_failed`. This is rare.
+- The log line itself was dropped, because the log's queue was full or a write failed.
 
 So look at every `pending` line, every "after the client left" stderr line, every `paid` line whose
 `status` is not 2xx or 3xx or whose `term` is not `ok`, every `not_settled` line whose `term` is
 `client_abort` (it [can hide a charge](#a-client-that-leaves), and may be all that the logs hold of
-it), and, for a customer who says they paid and
-has none of these, their `settle_failed` lines and the chain. A `pending` line has the payer and,
-once the facilitator named one, the transaction in `payment_transaction`.
+it). For a customer who says they paid, always look at their `settle_failed` lines and count on
+chain as well, whatever else you found: one settled case can sit beside another that is not. A
+`pending` line has the payer when the facilitator named one or the payment came back, and the
+transaction in `payment_transaction` once the facilitator named that. It can have neither.
 
 **There is nothing to refund** only when a `paid` or `repeat` line has the same
 `payment_transaction`, a 2xx or 3xx `status` and `term` `ok`: anvil sent that payment's page in
@@ -5461,8 +5463,10 @@ it can be a second charge. A line that belongs to the same record comes within
 default, 82 with `3600`). Then count on chain: if there are more transfers from the payer to
 `pay_to` than payments you can show were served, refund the difference. A payment was served when
 a `paid` or `repeat` line with a 2xx or 3xx `status` and `term` `ok` has its
-`payment_transaction`. Count each `payment_transaction` once: a `repeat` is the same payment served
-again, not another paid page.
+`payment_transaction`, and that transaction is one of the transfers you counted: a `repeat` can
+serve a payment made before the period you look at, or before a reload changed the network or
+`pay_to`. Count each `payment_transaction` once: a `repeat` is the same payment served again, not
+another paid page.
 
 For everything else: `pending` and `settle_failed` do not say whether the money was taken, so check
 on chain for the transaction, or for a transfer from the payer to `pay_to`. Where the money was
