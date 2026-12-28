@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Pays anvil with real test-network payments and confirms each one on chain. Run it before
+# Pays anvil with real test-network payments, confirms each one on chain, then asks for each
+# page again, which must cost nothing. Run it before
 # every release that carries the x402 gate; see docs/x402-testnet.md. Not part of check.sh:
 # it needs the internet and test USDC. Never use a wallet that holds real funds.
 #
@@ -38,10 +39,17 @@ call() {
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" |
         python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("result")))'
 }
-have=$(call eth_call "[{\"to\":\"$usdc\",\"data\":\"0x70a08231000000000000000000000000${payer#0x}\"},\"latest\"]" |
-    python3 -c 'import json,sys; print(int(json.load(sys.stdin), 16))') || fail "no balance from $rpc"
+# balance: the payer's test USDC, in units.
+balance() {
+    call eth_call "[{\"to\":\"$usdc\",\"data\":\"0x70a08231000000000000000000000000${payer#0x}\"},\"latest\"]" |
+        python3 -c 'import json,sys; print(int(json.load(sys.stdin), 16))'
+}
+have=$(balance) || fail "no balance from $rpc"
 echo "payer $payer holds $have units of test USDC (10000 a payment)"
-if [ "$have" -lt 30000 ]; then
+# A repeat signs a payment that is never settled, but verify wants the price to be there.
+need=30000
+[ ! -f "$dir/cdp.key" ] || need=40000
+if [ "$have" -lt "$need" ]; then
     echo "Fund it: https://faucet.circle.com, network Base Sepolia, address $payer" >&2
     exit 2
 fi
@@ -127,12 +135,62 @@ P
     ok "$1: 0.01 moved on chain, https://sepolia.basescan.org/tx/$2"
 }
 
-# pay_x402 <name>: pays over http with the x402 project's own client.
-pay_x402() {
+# holds <name> <units>: waits for the node to show the payer holding exactly <units>.
+holds() {
+    local now=''
+    for _ in $(seq 30); do
+        now=$(balance) || now=''
+        [ "$now" = "$2" ] && return
+        sleep 2
+    done
+    fail "$1: the payer holds ${now:-an unknown number of} units, not $2"
+}
+
+# confirm <name> <transaction>: on chain, and the balance shows it.
+confirm() {
+    on_chain "$1" "$2"
+    have=$((have - 10000))
+    holds "$1" "$have"
+}
+
+# repeated <name> <first transaction> <repeat's transaction>: the repeat cost nothing.
+repeated() {
+    [ "$3" = "$2" ] || fail "$1: the repeat does not carry the first payment's receipt"
+    holds "$1, repeat" "$have"
+    ok "$1: the page again, nothing charged"
+}
+
+# x402_get <name>: fetches over http with the x402 project's own client, which pays what it
+# is asked; sets $tx to the transaction of the receipt.
+x402_get() {
     local out
     out=$("$dir/payclient" -key "$dir/payer.key" -url "http://127.0.0.1:$http/") || fail "$1: the client failed"
-    grep -q '^status: 200' <<< "$out" || { echo "$out" >&2; fail "$1: not paid"; }
-    on_chain "$1" "$(sed -n 's/^Payment-Response: .*"transaction":"\([^"]*\)".*/\1/p' <<< "$out")"
+    grep -q '^status: 200' <<< "$out" || { echo "$out" >&2; fail "$1: no page"; }
+    tx=$(sed -n 's/^Payment-Response: .*"transaction":"\([^"]*\)".*/\1/p' <<< "$out")
+}
+
+# pay_x402 <name>: pays, then asks for the same page again.
+pay_x402() {
+    local first
+    x402_get "$1"
+    first=$tx
+    confirm "$1" "$first"
+    x402_get "$1, repeat"
+    repeated "$1" "$first" "$tx"
+}
+
+# payment_get <name>: the same with the draft authors' client, over https.
+payment_get() {
+    local out
+    out=$(NODE_EXTRA_CA_CERTS="$ca" node tools/payment-client/pay.mjs "$dir/payer.key" "https://localhost:$https/") ||
+        { echo "$out" >&2; fail "$1: not paid"; }
+    grep -q "$page" <<< "$out" || fail "$1: a receipt, but not the page"
+    tx=$(sed -n 's/^receipt: .*"reference":"\([^"]*\)".*/\1/p' <<< "$out")
+}
+
+# logged <log> <value> <count>
+logged() {
+    [ "$(grep -c "\"x402\":\"$2\"" "$1")" = "$3" ] || fail "the access log does not have $3 $2 requests"
 }
 
 bot='testbot/1.0 (+bot)' ca="$dir/certs/a/fullchain.pem"
@@ -151,14 +209,16 @@ grep -qi '^www-authenticate: *payment ' <<< "$head" || fail "no Payment challeng
 ok "a bot gets 402 and an offer; over https a Payment challenge too"
 
 pay_x402 "x402, public facilitator"
-out=$(NODE_EXTRA_CA_CERTS="$ca" node tools/payment-client/pay.mjs "$dir/payer.key" "https://localhost:$https/") ||
-    { echo "$out" >&2; fail "Payment scheme: not paid"; }
-grep -q "$page" <<< "$out" || fail "Payment scheme: paid, but not the page"
-on_chain "Payment scheme, public facilitator" "$(sed -n 's/^receipt: .*"reference":"\([^"]*\)".*/\1/p' <<< "$out")"
+payment_get "Payment scheme, public facilitator"
+first=$tx
+confirm "Payment scheme, public facilitator" "$first"
+payment_get "Payment scheme, repeat"
+repeated "Payment scheme, public facilitator" "$first" "$tx"
 stop
-[ "$(grep -c '"x402":"paid"' "$dir/public.log")" = 2 ] || fail "the access log does not have two paid requests"
+logged "$dir/public.log" paid 2
+logged "$dir/public.log" repeat 2
 [ "$(grep -c '"payment_protocol":"payment"' "$dir/public.log")" -ge 1 ] || fail "the access log misses the Payment scheme"
-ok "the access log has both payments"
+ok "the access log has both payments and both repeats"
 
 if [ -f "$dir/cdp.key" ]; then
     start "$dir/cdp.log" "facilitator = \"https://api.cdp.coinbase.com/platform/v2/x402\"
@@ -166,6 +226,8 @@ auth = \"cdp\"
 credentials_file = \"$dir/cdp.key\""
     pay_x402 "x402, Coinbase facilitator"
     stop
+    logged "$dir/cdp.log" paid 1
+    logged "$dir/cdp.log" repeat 1
 else
     echo "SKIPPED: the Coinbase facilitator, no $dir/cdp.key"
 fi

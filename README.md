@@ -575,8 +575,9 @@ Example:
 | `term` | Termination reason; see below. |
 | `dur_ms` | Time from the end of the request head to the end of handling; on an `upgrade` line this includes the tunnel. |
 | `upstream_ms` | Upstream exchange time through response headers or failure, or null if no exchange started. |
-| `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` or `not_settled`; null when the request was not gated. |
-| `payer` | The payer address the facilitator reported, or null. |
+| `x402` | What the payment gate did: `challenged` (402 with the offer), `method_not_allowed` (405: a gated request that is neither GET nor HEAD), `invalid` (a payment that fails the local checks, including an authorization window that is not yet valid, expired, too close to expiry or too long, or that verify rejects), `replayed` (the authorization is already in use or charged), `replay_full` (the [replay record](docs/running.md#replay-record) is full), `facilitator_error`, `paid`, `settle_failed` (nothing charged), `pending` (a payment may have gone through), `repeat` (paid for before, served without settling) or `not_settled`; null when the request was not gated. |
+| `payer` | The payer address the facilitator reported, or the one in a payment sent again, or null. |
+| `payment_transaction` | The transaction hash, on `paid`, `repeat` and `pending` lines when the facilitator named one; absent otherwise. |
 | `auth` | `allowed`, `denied`, `redirected`, `error` or `conflict`; absent when no [`forward_auth`](docs/running.md#forward_auth) rule applied, or the client left before the answer. |
 | `auth_upstream` | The auth upstream asked; absent when none was. |
 | `auth_ms` | How long the gate took; absent when `auth` is. |
@@ -610,7 +611,7 @@ Reload **cannot** change `[global.limits]`, `[global.sandbox]`, `admin_socket`, 
 
 Each request keeps the configuration snapshot it started with. The next HTTP/1 keep-alive request or HTTP/2 stream sees the new snapshot, except on a removed, renamed or rebound listener, whose connections finish what is in flight and close. Existing TLS connections retain the certificate selected during their handshake. Old upstream pools and health checks remain alive until in-flight responses finish and old pooled connections expire.
 
-Stop with Ctrl-C or SIGTERM: Anvil stops accepting, lets requests in flight finish for up to `drain_cap`, then exits; a second signal cuts them at once. See [Draining](docs/running.md#draining). A SIGHUP sent while Anvil is starting is held and reloads once it serves; scripts that edit the config and signal should wait for the listener-ready message on stderr first. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
+Stop with Ctrl-C or SIGTERM: Anvil stops accepting, lets requests in flight finish for up to `drain_cap`, then exits; a second signal cuts them at once (an x402 settle call already sent is still waited for, at most 5 s). See [Draining](docs/running.md#draining). A SIGHUP sent while Anvil is starting is held and reloads once it serves; scripts that edit the config and signal should wait for the listener-ready message on stderr first. A scripted reload demonstration is available in [`docs/running.md`](docs/running.md#reloading-sighup).
 
 ## x402 payment gate
 
@@ -681,7 +682,7 @@ An `x402` action requires a valid `[x402]` section. A later deny cancels its pay
 payment: x402 0.25 USD
 ```
 
-> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. The flow, statuses and the new `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). It has been tested only against a fake facilitator; run it against a real facilitator on a test network before any real use.
+> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. A paid page can be fetched again for 10 minutes without a second charge, and a payment that may have gone through is answered as pending, not charged again (see [Pending and repeated payments](docs/running.md#pending-and-repeated-payments); the record is in memory, on one server). The flow, statuses and the `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). It has been tested only against a fake facilitator; run it against a real facilitator on a test network before any real use.
 
 ## Development and verification
 

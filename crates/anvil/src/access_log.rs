@@ -752,7 +752,9 @@ pub(crate) struct Entry<'a> {
     pub upstream_ms: Option<u64>,
     /// The payment gate's result; null when the request was not payment-gated.
     pub x402: Option<X402Log>,
-    /// The payer address the facilitator reported (verify or settle); null otherwise.
+    /// The payer address the facilitator reported (verify or settle), or the
+    /// authorization's `from` when a payment sent again is answered without a verify call;
+    /// null otherwise.
     pub payer: Option<String>,
     /// The protocol of the payment the request carried; absent when it carried none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1623,6 +1625,7 @@ mod tests {
         entry.status = Some(200);
         entry.upstream = Some("app");
         entry.payment_protocol = Some(PaymentProtocol::X402);
+        entry.payment_transaction = Some(format!("0x{}", "ab".repeat(32)));
         entry.handler = Some("h");
         entry.bytes_client_to_upstream = Some(1);
         entry.bytes_upstream_to_client = Some(2);
@@ -1649,7 +1652,9 @@ mod tests {
              \"peer_ip\":\"192.0.2.1\",\"proto\":\"http/1.1\",\"client_ip\":\"192.0.2.1\",\
              \"method\":\"GET\",\"host\":\"a.test\",\"path\":\"/p\",\"status\":200,\"bytes\":0,\
              \"outcome\":\"error\",\"upstream\":\"app\",\"term\":\"ok\",\"dur_ms\":0,\
-             \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"payment_protocol\":\"x402\",\"limited\":null,\
+             \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"payment_protocol\":\"x402\",\
+             \"payment_transaction\":\"0xabababababababababababababababababababababababababababababababab\",\
+             \"limited\":null,\
              \"handler\":\"h\",\"bytes_client_to_upstream\":1,\
              \"bytes_upstream_to_client\":2,\"tunnel_ms\":3,\
              \"auth\":\"allowed\",\"auth_upstream\":\"auth\",\"auth_ms\":4}"
