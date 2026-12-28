@@ -69,8 +69,7 @@ async fn a_pending_payment_is_answered_at_once() {
             assert_pending_x402(&r, "settlement_pending", &hash());
             assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
             assert_eq!(t.fake.settles(), 1, "{proto:?}");
-            let line = t.line(2).await;
-            assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+            let line = t.one(2, &[("x402", json!("pending"))]).await;
             assert_eq!(line["payment_transaction"], hash(), "{line}");
             assert_eq!(line["payer"], PAYER, "{line}");
             // A local answer is withheld the same way.
@@ -118,8 +117,7 @@ async fn a_pending_payment_is_answered_at_once() {
             "https://paymentauth.org/problems/internal-payment-error"
         );
         assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
-        let line = t.line(2).await;
-        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        let line = t.one(2, &[("x402", json!("pending"))]).await;
         assert_eq!(line["payment_transaction"], hash(), "{line}");
     }
 }
@@ -135,8 +133,7 @@ async fn pending_without_a_hash_is_kept() {
         let sig = signature(&t.challenge("/a").await);
         let r = t.paid_get("/a", &sig).await;
         assert_pending_x402(&r, "settle_outcome_unknown", "");
-        let line = t.line(2).await;
-        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        let line = t.one(2, &[("x402", json!("pending"))]).await;
         assert!(line.get("payment_transaction").is_none(), "{line}");
         let r = t.paid_get("/a", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}");
@@ -176,11 +173,9 @@ async fn pay_and_leave(t: &T, path: &str, sig: &str, line_no: usize) {
             stream.send_reset(h2::Reason::CANCEL);
             drop(response);
             // The reset is read while the connection is still open.
-            let line = t.line(line_no).await;
-            assert!(
-                line["status"].is_null(),
-                "not reset before the answer: {line}"
-            );
+            // Only a request reset before its answer has no status.
+            t.one(line_no, &[("path", json!(path)), ("status", Value::Null)])
+                .await;
         }
     }
 }
@@ -215,8 +210,7 @@ async fn a_customer_who_left_gets_the_page() {
         );
         assert_eq!(r.decoded("payment-response")["transaction"], hash());
         assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        let line = t.one(3, &[("x402", json!("repeat"))]).await;
         assert_eq!(line["payment_transaction"], hash(), "{line}");
         assert_eq!(line["payer"], PAYER, "{line}");
         // The payment they left with does too.
@@ -292,8 +286,9 @@ async fn no_room_means_no_charge() {
             assert!(r.header("payment-response").is_none(), "{proto:?}");
             assert_eq!(t.fake.settles(), settles, "{proto:?}: charged");
         }
-        let line = t.line(2 * settles + 2).await;
-        assert_eq!(line["x402"], "replay_full", "{proto:?}: {line}");
+        // Both tries: the offer to each page, the sixteen payments, and these three.
+        let full = [("path", json!("/more")), ("x402", json!("replay_full"))];
+        t.found(2 * settles + 3, 2, &full).await;
     }
 }
 
@@ -315,8 +310,7 @@ async fn an_unknown_outcome_is_kept() {
             assert_pending_x402(r, "settle_outcome_unknown", "");
             assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
         }
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        t.found(3, 2, &[("x402", json!("pending"))]).await;
     }
 }
 
@@ -370,8 +364,7 @@ async fn a_used_nonce_on_the_first_settle_is_kept() {
         let r = t.paid_get("/a", &first).await;
         assert_pending_x402(&r, "settle_outcome_unknown", "");
         assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
-        let line = t.line(2).await;
-        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        t.one(2, &[("x402", json!("pending"))]).await;
         // The next signature asks about the first; its own is never sent.
         assert_page(&t.paid_get("/a", &signature(&required)).await);
         assert!(t.fake.settled_only(&first, 2), "{proto:?}: a second charge");
@@ -476,13 +469,13 @@ async fn the_same_payment_gets_its_page() {
         assert_eq!(t.fake.verifies(), 1, "{proto:?}");
         assert!(t.fake.settled_only(&sig, 2), "{proto:?}");
         // The request that learned it was paid is the sale; the next one is a repeat.
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
+        let line = t.one(3, &[("x402", json!("paid"))]).await;
         assert_eq!(line["payer"], PAYER, "{line}");
         assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
+        t.found(3, 0, &[("x402", json!("repeat"))]).await;
         assert_page(&t.paid_get("/a", &sig).await);
-        let line = t.line(4).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        t.one(4, &[("x402", json!("paid"))]).await;
+        t.one(4, &[("x402", json!("repeat"))]).await;
 
         let t = setup_auth(proto).await;
         t.fake.script(vec![valid()], vec![pending(), settled()]);
@@ -490,13 +483,13 @@ async fn the_same_payment_gets_its_page() {
         assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
         assert_page_auth(&pay_auth(&t, "/a", &pay).await);
         assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 2), "{proto:?}");
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
+        let line = t.one(3, &[("x402", json!("paid"))]).await;
         assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
         assert_eq!(line["payment_protocol"], "payment", "{line}");
+        t.found(3, 0, &[("x402", json!("repeat"))]).await;
         assert_page_auth(&pay_auth(&t, "/a", &pay).await);
-        let line = t.line(4).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        t.one(4, &[("x402", json!("paid"))]).await;
+        t.one(4, &[("x402", json!("repeat"))]).await;
     }
 }
 
@@ -517,8 +510,7 @@ async fn a_new_payment_finds_the_old_one() {
             "{proto:?}: not the first payment"
         );
         assert_eq!(t.fake.verifies(), 2, "{proto:?}");
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
+        let line = t.one(3, &[("x402", json!("paid"))]).await;
         assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
     }
 }
@@ -540,10 +532,10 @@ async fn a_used_nonce_answer_does_not_open_a_second_charge() {
         let r = t.paid_get("/a", &signature(&required)).await;
         assert_pending_x402(&r, "settlement_pending", &hash());
         assert!(t.fake.settled_only(&first, 2), "{proto:?}");
-        let line = t.line(3).await;
-        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
-        assert_eq!(line["payer"], PAYER, "{line}");
-        assert_eq!(line["payment_transaction"], hash(), "{line}");
+        for line in t.found(3, 2, &[("x402", json!("pending"))]).await {
+            assert_eq!(line["payer"], PAYER, "{line}");
+            assert_eq!(line["payment_transaction"], hash(), "{line}");
+        }
         // Asked again later: still only the first.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_page(&t.paid_get("/a", &signature(&required)).await);
@@ -562,8 +554,8 @@ async fn a_lost_page_is_free_again() {
         assert_page(&t.paid_get("/a", &sig).await);
         assert_page(&t.paid_get("/a", &signature(&required)).await);
         assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
-        let line = t.line(4).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        t.found(4, 2, &[("x402", json!("repeat"))]).await;
+        t.one(4, &[("x402", json!("paid"))]).await;
 
         let t = setup_auth(proto).await;
         let pay = new_credential(&t, "/a").await;
@@ -846,10 +838,9 @@ async fn a_late_payment_is_logged_when_the_site_fails() {
             };
             let r = t.paid_get("/flaky", &again).await;
             assert_eq!(r.status, 500, "{proto:?}: status {}", r.status);
-            assert_eq!(t.line(3).await["status"], 500, "{proto:?}");
+            t.one(3, &[("status", json!(500))]).await;
             assert_page(&t.paid_get("/flaky", &again).await);
-            let line = t.line(4).await;
-            assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+            t.one(4, &[("x402", json!("repeat"))]).await;
             assert_eq!(the_sale(&t, 4).await["status"], 500, "{proto:?}");
             assert!(t.fake.settled_only(&first, 2), "{proto:?}");
         }
@@ -880,13 +871,12 @@ async fn a_late_payment_is_logged_when_the_site_is_down() {
         t.anvil.reload.reload().await.unwrap();
         let r = t.paid_get("/a", &sig).await;
         assert_eq!(r.status, 502, "{proto:?}: status {}", r.status);
-        assert_eq!(t.line(3).await["status"], 502, "{proto:?}");
+        t.one(3, &[("status", json!(502))]).await;
 
         std::fs::write(path, up).unwrap();
         t.anvil.reload.reload().await.unwrap();
         assert_page(&t.paid_get("/a", &sig).await);
-        let line = t.line(4).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        let line = t.one(4, &[("x402", json!("repeat"))]).await;
         assert_eq!(line["payer"], PAYER, "{line}");
         assert_eq!(the_sale(&t, 4).await["status"], 502, "{proto:?}");
         assert_eq!(t.fake.settles(), 2, "{proto:?}");
@@ -915,14 +905,12 @@ async fn a_late_payment_for_a_customer_who_left_is_named_once() {
         pay_and_leave(&t, "/a", &sig, 3).await;
         tokio::time::sleep(slow * 3).await;
         assert_page(&t.paid_get("/a", &sig).await);
-        let lines = t.anvil.log.lines(4).await;
-        assert_eq!(lines[3]["x402"], "repeat", "{proto:?}: {}", lines[3]);
-        let sales = lines.iter().filter(|l| l["x402"] == "paid").count();
-        let want = match proto {
+        t.one(4, &[("x402", json!("repeat"))]).await;
+        let sales = match proto {
             Proto::H1 => 1,
             Proto::H2 => 0,
         };
-        assert_eq!(sales, want, "{proto:?}: {lines:?}");
+        t.found(4, sales, &[("x402", json!("paid"))]).await;
     }
 }
 
@@ -957,7 +945,8 @@ async fn a_hash_named_only_on_asking_again_is_logged() {
             let first = signature(&required);
             let r = t.paid_get("/a", &first).await;
             assert_pending_x402(&r, "settle_outcome_unknown", "");
-            assert!(t.line(2).await.get("payment_transaction").is_none());
+            let line = t.one(2, &[("x402", json!("pending"))]).await;
+            assert!(line.get("payment_transaction").is_none(), "{line}");
             let again = if new_payment {
                 signature(&required)
             } else {
@@ -965,7 +954,9 @@ async fn a_hash_named_only_on_asking_again_is_logged() {
             };
             let r = t.paid_get("/a", &again).await;
             assert_pending_x402(&r, "settlement_pending", &hash());
-            assert_pending_line(&t.line(3).await);
+            t.found(3, 2, &[("x402", json!("pending"))]).await;
+            let named = [("payment_transaction", json!(hash()))];
+            assert_pending_line(&t.one(3, &named).await);
         }
 
         let t = setup_auth(proto).await;
@@ -974,7 +965,9 @@ async fn a_hash_named_only_on_asking_again_is_logged() {
         let pay = new_credential(&t, "/a").await;
         assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
         assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
-        let line = t.line(3).await;
+        t.found(3, 2, &[("x402", json!("pending"))]).await;
+        let named = [("payment_transaction", json!(hash()))];
+        let line = t.one(3, &named).await;
         assert_pending_line(&line);
         assert_eq!(line["payment_protocol"], "payment", "{line}");
     }

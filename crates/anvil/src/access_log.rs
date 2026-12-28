@@ -697,7 +697,9 @@ pub(crate) enum X402Log {
     /// settle succeeded; or asking again about an earlier payment learned that it had,
     /// however this request then ended.
     Paid,
-    /// Verified, settle failed and nothing was charged: 402, the response was discarded.
+    /// Verified, the settle was refused with no sign that anything was collected: 402, the
+    /// response was discarded. This request charged nothing; the money may have been taken
+    /// earlier.
     SettleFailed,
     /// Verified, this or an earlier payment for the page may have gone through but is not
     /// known to have: the response was discarded.

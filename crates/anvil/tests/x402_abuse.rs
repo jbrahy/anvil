@@ -495,11 +495,9 @@ async fn oversized_and_garbage_signatures_402() {
         );
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
         assert!(t.up.seen().is_empty(), "{proto:?}");
-        // The first line is the setup challenge; every case after it is `invalid`.
-        let lines = t.anvil.log.lines(cases.len() + 1).await;
-        for l in &lines[1..=cases.len()] {
-            assert_eq!(l["x402"], "invalid", "{proto:?}: {l}");
-        }
+        // The setup challenge, then `invalid` for every case and the repeat of the first.
+        let invalid = [("x402", json!("invalid"))];
+        t.found(cases.len() + 2, cases.len() + 1, &invalid).await;
     }
 }
 

@@ -74,18 +74,25 @@ async fn a_payment_client_pays() {
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].head.to_ascii_lowercase().contains("authorization"));
 
-        let line = t.line(2).await;
-        assert_eq!(line["x402"], "paid", "{line}");
+        let line = t
+            .one(2, &[("path", json!("/a")), ("x402", json!("paid"))])
+            .await;
         assert_eq!(line["payment_protocol"], "payment", "{line}");
         assert_eq!(line["payer"], PAYER, "{line}");
-        assert!(t.line(1).await.get("payment_protocol").is_none());
+        let line = t
+            .one(2, &[("path", json!("/a")), ("x402", json!("challenged"))])
+            .await;
+        assert!(line.get("payment_protocol").is_none(), "{line}");
 
         // An x402 client on the same route: as without the option, a challenge apart.
         let r = t.pay("/b").await;
         assert_eq!(r.status, 200, "{r:?}");
         assert_eq!(r.decoded("payment-response")["success"], true);
         assert!(r.header("payment-receipt").is_none(), "{r:?}");
-        assert_eq!(t.line(4).await["payment_protocol"], "x402");
+        let line = t
+            .one(4, &[("path", json!("/b")), ("x402", json!("paid"))])
+            .await;
+        assert_eq!(line["payment_protocol"], "x402", "{line}");
     }
 }
 

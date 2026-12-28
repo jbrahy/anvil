@@ -246,9 +246,10 @@ async fn replayed_payment_refused_after_settle() {
                 "{proto:?}"
             );
             assert!(r.header("payment-response").is_none(), "{proto:?}");
-            let line = t.line(3 + n).await;
-            assert_eq!(line["x402"], "replayed", "{proto:?}: {line}");
-            assert_eq!(line["status"], 402, "{proto:?}: {line}");
+            let replayed = [("x402", json!("replayed"))];
+            for line in t.found(3 + n, 1 + n, &replayed).await {
+                assert_eq!(line["status"], 402, "{proto:?}: {line}");
+            }
         }
         assert_eq!(t.fake.verifies(), 1, "{proto:?}");
         assert_eq!(t.fake.settles(), 1, "{proto:?}");
@@ -308,8 +309,7 @@ async fn payload_must_be_exactly_eip3009() {
                 *error,
                 "{proto:?} {what}"
             );
-            let line = t.line(2 + n).await;
-            assert_eq!(line["x402"], "invalid", "{proto:?} {what}: {line}");
+            t.found(2 + n, 1 + n, &[("x402", json!("invalid"))]).await;
         }
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
         assert!(t.up.seen().is_empty(), "{proto:?}");
@@ -685,8 +685,7 @@ async fn cancelled_during_verify_releases_entry() {
     until("verify called", || t.fake.verifies() == 1).await;
     stream.send_reset(h2::Reason::CANCEL);
     drop(resp);
-    let line = t.line(2).await;
-    assert!(line["status"].is_null(), "{line}");
+    let line = t.one(2, &[("status", Value::Null)]).await;
     assert_eq!(line["term"], "client_abort", "{line}");
     t.fake.script(vec![valid()], vec![settled()]);
     let r = t.paid_get("/a", &sig).await;
@@ -709,8 +708,7 @@ async fn cancelled_during_settle_keeps_entry() {
     until("settle called", || t.fake.settles() == 1).await;
     stream.send_reset(h2::Reason::CANCEL);
     drop(resp);
-    let line = t.line(2).await;
-    assert!(line["status"].is_null(), "{line}");
+    let line = t.one(2, &[("status", Value::Null)]).await;
     assert_eq!(line["term"], "client_abort", "{line}");
     t.fake.script(vec![valid()], vec![settled()]);
     let r = t.paid_get("/a", &without_ticket(&sig)).await;
@@ -951,6 +949,8 @@ async fn paid_route_refuses_other_methods() {
         let required = t.challenge("/any/x").await;
         assert_eq!(required["accepts"][0]["amount"], "250000");
         let sig = signature(&required);
+        // Logged before the next request: each line below is then read by position.
+        t.line(1).await;
         let mut lines = 1;
         for method in ["POST", "PUT", "OPTIONS", "DELETE", "PATCH"] {
             for paid in [false, true] {

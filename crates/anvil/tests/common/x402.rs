@@ -557,6 +557,27 @@ impl T {
         self.paid_get(path, &signature(&required)).await
     }
 
+    /// Waits for the `total` lines of the requests made so far, then returns the `count` of
+    /// them that have all of `want`'s fields, failing unless there are exactly that many.
+    /// A line is written after its answer is sent, so two requests can log in either order:
+    /// only a line that no request can overtake may be read by position, with [`T::line`].
+    pub async fn found(&self, total: usize, count: usize, want: &[(&str, Value)]) -> Vec<Value> {
+        let lines = self.anvil.log.lines(total).await;
+        assert_eq!(lines.len(), total, "{:?}: {lines:?}", self.proto);
+        let found: Vec<_> = lines
+            .iter()
+            .filter(|l| want.iter().all(|(key, value)| l[*key] == *value))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), count, "{:?} {want:?}: {lines:?}", self.proto);
+        found
+    }
+
+    /// [`T::found`] for exactly one line.
+    pub async fn one(&self, total: usize, want: &[(&str, Value)]) -> Value {
+        self.found(total, 1, want).await.remove(0)
+    }
+
     /// The `n`th log line (1-based), waiting for it.
     pub async fn line(&self, n: usize) -> Value {
         let lines = self.anvil.log.lines(n).await;
