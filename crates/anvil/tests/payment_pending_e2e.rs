@@ -320,6 +320,95 @@ async fn an_unknown_outcome_is_kept() {
     }
 }
 
+/// Regression: the per-wallet cap on unresolved payments counting the ones still settling,
+/// so an agent that buys many pages at once is refused past 16.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_wallet_may_settle_many_pages_at_once() {
+    for proto in PROTOS {
+        let t = Arc::new(setup(proto).await);
+        let paid = json!({
+            "success": true,
+            "payer": PAYER,
+            "transaction": settled_hash(),
+            "network": "eip155:8453",
+        });
+        let slow = Answer::Slow(Duration::from_secs(2), paid);
+        t.fake.script(vec![valid()], vec![slow]);
+        let pages = anvil_x402::MAX_UNRESOLVED_PER_PAYER + 4;
+        let mut bought = Vec::new();
+        for n in 0..pages {
+            let path = format!("/p{n}");
+            let sig = signature(&t.challenge(&path).await);
+            bought.push((path, sig));
+        }
+        let all: Vec<_> = bought
+            .into_iter()
+            .map(|(path, sig)| {
+                let t = t.clone();
+                tokio::spawn(async move { t.paid_get(&path, &sig).await })
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for task in all {
+            statuses.push(task.await.unwrap().status);
+        }
+        assert_eq!(statuses, vec![200; pages], "{proto:?}");
+        assert_eq!(t.fake.settles(), pages, "{proto:?}");
+    }
+}
+
+/// Regression [money]: a first settle refused as "nonce already used" taken for "nothing
+/// charged", so the wallet is offered the page again and pays a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_nonce_on_the_first_settle_is_kept() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let used = unsettled("invalid_exact_evm_nonce_already_used", "");
+        t.fake.script(vec![valid()], vec![used, settled()]);
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        let r = t.paid_get("/a", &first).await;
+        assert_pending_x402(&r, "settle_outcome_unknown", "");
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        let line = t.line(2).await;
+        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        // The next signature asks about the first; its own is never sent.
+        assert_page(&t.paid_get("/a", &signature(&required)).await);
+        assert!(t.fake.settled_only(&first, 2), "{proto:?}: a second charge");
+    }
+}
+
+/// Regression: a facilitator's very long transaction in the response header and the record,
+/// or a payment it names taken for one it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_very_long_transaction_is_cut() {
+    for proto in PROTOS {
+        let long = "a".repeat(60_000);
+        let paid = json!({
+            "success": true,
+            "payer": PAYER,
+            "transaction": long,
+            "network": "eip155:8453",
+        });
+        let t = setup(proto).await;
+        let failed = unsettled("transaction_failed", &long);
+        t.fake
+            .script(vec![valid()], vec![failed, Answer::Json(paid)]);
+        let sig = signature(&t.challenge("/a").await);
+        // Pending, then paid on asking again, then a repeat from the record.
+        for (status, success) in [(402, false), (200, true), (200, true)] {
+            let r = t.paid_get("/a", &sig).await;
+            assert_eq!(r.status, status, "{proto:?}");
+            let header = r.header("payment-response").expect("a receipt");
+            assert!(header.len() < 2048, "{proto:?}: {} bytes", header.len());
+            let answer = r.decoded("payment-response");
+            assert_eq!(answer["success"], success, "{proto:?}");
+            let named = answer["transaction"].as_str().unwrap().len();
+            assert_eq!(named, anvil_x402::MAX_FIELD_BYTES, "{proto:?}");
+        }
+    }
+}
+
 // ---- the two ways back ----
 
 const REPLAYED: &str = "payment authorization already used";

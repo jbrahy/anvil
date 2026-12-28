@@ -44,8 +44,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// seconds at that rate, more than a paid response should take to start. Over HTTP/1 each
 /// claim in flight needs a connection of its own, so only a host that admits more than 8192
 /// connections, or HTTP/2 streams (100 per connection), can reach it. Full, it refuses new
-/// payments until requests finish, as the facilitator cap does. It costs at most about
-/// 2.5 MiB.
+/// payments until requests finish, as the facilitator cap does. At the cap it costs about
+/// 3 MiB (measured: about 340 bytes of heap for each claim).
 pub const MAX_IN_FLIGHT_CLAIMS: usize = 8192;
 
 /// How long a paid record lasts, and how long past `validBefore` an unresolved one does.
@@ -56,7 +56,9 @@ pub const REPEAT_SECONDS: u64 = 600;
 /// 23 MiB at the very worst.
 pub const MAX_UNRESOLVED: usize = 1024;
 
-/// Records `Settling` or `Unresolved` for one payer, so one wallet cannot fill them.
+/// Records `Unresolved` for one payer, so one wallet cannot fill them; at this many it starts
+/// no new one. Its records `Settling` are not counted, since a wallet may buy many pages at
+/// once, and each of those that ends unresolved is kept: it can pass this.
 pub const MAX_UNRESOLVED_PER_PAYER: usize = 16;
 
 /// The time between two asks about one record.
@@ -246,8 +248,8 @@ pub enum Begin {
     Started(Settling),
     /// The payer has a record for this purchase: do not settle.
     Earlier(Standing),
-    /// No room for another unresolved payment, or the claim is no longer recorded: do not
-    /// settle.
+    /// No room for another payment in progress (the total, or this payer's unresolved ones),
+    /// or the claim is no longer recorded: do not settle.
     Full,
 }
 
@@ -315,8 +317,9 @@ struct Entries {
     next_id: u64,
     /// The entry holding each payer's record for a purchase.
     index: HashMap<([u8; 20], Purchase), ReplayKey>,
-    /// Records `Settling` or `Unresolved`, in all and per payer.
+    /// Records `Settling` or `Unresolved`.
     unresolved: usize,
+    /// Records `Unresolved`, per payer.
     per_payer: HashMap<[u8; 20], usize>,
 }
 
@@ -351,14 +354,18 @@ impl Entries {
             return;
         };
         self.index.remove(&(key.payer, record.buy));
-        if !matches!(record.state, State::Paid(_)) {
-            self.resolved(key.payer);
+        match record.state {
+            State::Settling(_) => self.unresolved -= 1,
+            State::Unresolved { .. } => {
+                self.unresolved -= 1;
+                self.uncount(key.payer);
+            }
+            State::Paid(_) => {}
         }
     }
 
-    /// One fewer record `Settling` or `Unresolved`.
-    fn resolved(&mut self, payer: [u8; 20]) {
-        self.unresolved -= 1;
+    /// One fewer record `Unresolved` for `payer`.
+    fn uncount(&mut self, payer: [u8; 20]) {
         if let Some(count) = self.per_payer.get_mut(&payer) {
             *count -= 1;
             if *count == 0 {
@@ -383,9 +390,9 @@ impl Entries {
         let Some(record) = entry.record.as_mut() else {
             return;
         };
-        let (kept, last) = match &record.state {
-            State::Settling(kept) => (kept.clone(), None),
-            State::Unresolved { kept, last, .. } => (kept.clone(), last.clone()),
+        let (kept, last, counted) = match &record.state {
+            State::Settling(kept) => (kept.clone(), None, false),
+            State::Unresolved { kept, last, .. } => (kept.clone(), last.clone(), true),
             State::Paid(_) => return,
         };
         match end {
@@ -409,11 +416,16 @@ impl Entries {
                     last,
                     asking: false,
                     // The first settle is not an ask: the first may follow at once.
-                    next_ask: match record.state {
-                        State::Unresolved { .. } => after_reask(now),
-                        _ => UNIX_EPOCH,
+                    next_ask: if counted {
+                        after_reask(now)
+                    } else {
+                        UNIX_EPOCH
                     },
                 };
+                if !counted {
+                    // Recorded even past the cap: the money may have moved.
+                    *self.per_payer.entry(key.payer).or_default() += 1;
+                }
             }
             End::Paid(response) => {
                 record.state = State::Paid(response);
@@ -424,7 +436,10 @@ impl Entries {
                 self.order.remove(&(entry.expiry, *key));
                 self.order.insert((expiry, *key));
                 entry.expiry = expiry;
-                self.resolved(key.payer);
+                self.unresolved -= 1;
+                if counted {
+                    self.uncount(key.payer);
+                }
             }
         }
     }
@@ -555,7 +570,9 @@ impl ReplaySet {
         else {
             return None;
         };
-        if *asking || now < *next_ask {
+        // Further ahead than any ask sets it, the clock has been stepped back: due.
+        let spaced = now < *next_ask && *next_ask <= after_reask(now);
+        if *asking || spaced {
             return None;
         }
         *asking = true;
@@ -693,7 +710,6 @@ impl Claim {
         }));
         entries.index.insert((payer, buy), self.key);
         entries.unresolved += 1;
-        *entries.per_payer.entry(payer).or_default() += 1;
         drop(guard);
         Begin::Started(Settling {
             set: self.set.clone(),
@@ -1130,6 +1146,7 @@ mod tests {
     fn consistent(set: &ReplaySet) {
         let e = set.lock();
         assert_eq!(e.order.len(), e.map.len());
+        // `unresolved` is Settling and Unresolved; `per_payer` is Unresolved only.
         let (mut kept, mut records, mut unresolved) = (0, 0, 0);
         let mut per_payer: HashMap<[u8; 20], usize> = HashMap::new();
         for (key, entry) in &e.map {
@@ -1142,6 +1159,8 @@ mod tests {
                 assert_eq!(e.index.get(&(key.payer, record.buy)), Some(key));
                 if !matches!(record.state, State::Paid(_)) {
                     unresolved += 1;
+                }
+                if matches!(record.state, State::Unresolved { .. }) {
                     *per_payer.entry(key.payer).or_default() += 1;
                 }
             }
@@ -1383,7 +1402,8 @@ mod tests {
         consistent(&set);
     }
 
-    /// Regression caught: kept payments without bound, or one wallet taking all the room.
+    /// Regression caught: unresolved records without a bound, or a payment that may have
+    /// been collected dropped because its wallet already had 16.
     #[test]
     fn unresolved_is_bounded() {
         let set = Arc::new(ReplaySet::default());
@@ -1391,16 +1411,28 @@ mod tests {
             let claim = claimed(&set, auth(payer, n), NOW + 60, NOW);
             matches!(begin(&claim, buy(&n.to_string()), NOW), Begin::Full)
         };
-        for n in 0..16 {
-            unresolved(&set, auth(0, n), buy(&n.to_string()), NOW);
+        // 20 of one payer settling at once: each had room, so each is kept.
+        let many: Vec<_> = (0..20)
+            .map(|n| started(&set, auth(0, n), buy(&n.to_string()), NOW))
+            .collect();
+        consistent(&set);
+        for (_, settling) in many {
+            settling.finish(End::Unresolved(None), at(NOW));
         }
-        assert!(full(0, 16), "the 17th of one payer");
-        assert_eq!(set.len(), 16, "its claim was dropped: nothing to keep");
-        // A paid record makes room, and counts in neither bound.
-        set.reask(&auth(0, 0), &buy("0"), at(NOW))
-            .unwrap()
-            .finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
-        assert!(!full(0, 16));
+        consistent(&set);
+        assert_eq!((set.len(), set.lock().unresolved), (20, 20));
+        assert!(full(0, 20), "one more for that payer");
+        assert_eq!(set.len(), 20, "its claim was dropped: nothing to keep");
+        // A paid record counts in neither bound: room returns below 16.
+        let pay = |n: u16| {
+            set.reask(&auth(0, 999), &buy(&n.to_string()), at(NOW))
+                .unwrap()
+                .finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
+        };
+        (0..4).for_each(pay);
+        assert!(full(0, 20), "16 unresolved");
+        pay(4);
+        assert!(!full(0, 20));
         consistent(&set);
         // 16 unresolved for payer 0 again. 63 more payers make 1024.
         for payer in 1..64 {
@@ -1416,6 +1448,65 @@ mod tests {
         let _a = started(&set, auth(64, 0), buy("0"), later);
         assert_eq!(set.lock().unresolved, 1);
         consistent(&set);
+    }
+
+    /// Regression caught: the per-payer count moved by a record it does not count, one
+    /// still `Settling`, so a wallet's unresolved ones are miscounted.
+    #[test]
+    fn settling_is_not_counted_per_payer() {
+        let set = Arc::new(ReplaySet::default());
+        let go = |n: u16| started(&set, auth(1, n), buy(&n.to_string()), NOW);
+        let of_payer = || {
+            let counts = set.lock().per_payer.values().copied().collect::<Vec<_>>();
+            (counts.iter().sum::<usize>(), set.lock().unresolved)
+        };
+        let settling: Vec<_> = (0..3).map(go).collect();
+        assert_eq!(of_payer(), (0, 3), "settling");
+        for n in 10..26 {
+            unresolved(&set, auth(1, n), buy(&n.to_string()), NOW);
+        }
+        assert_eq!(of_payer(), (16, 19));
+        let mut settling = settling.into_iter();
+        let mut next = |end: End| settling.next().unwrap().1.finish(end, at(NOW));
+        next(End::Paid(answer(true, None, "0xabc")));
+        assert_eq!(of_payer(), (16, 18), "settling to paid");
+        consistent(&set);
+        next(End::NotSent);
+        assert_eq!(of_payer(), (16, 17), "not sent");
+        consistent(&set);
+        next(End::Unresolved(None));
+        assert_eq!(of_payer(), (17, 17), "recorded even past 16");
+        consistent(&set);
+        set.reask(&auth(1, 999), &buy("2"), at(NOW))
+            .unwrap()
+            .finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
+        assert_eq!(of_payer(), (16, 16), "unresolved to paid");
+        consistent(&set);
+        // Expiry, also of one still settling.
+        let _late = started(&set, auth(2, 0), buy("late"), NOW);
+        let later = NOW + 60 + REPEAT_SECONDS;
+        let _a = started(&set, auth(3, 0), buy("0"), later);
+        assert_eq!(of_payer(), (0, 1));
+        consistent(&set);
+    }
+
+    /// Regression caught: a wall clock stepped back leaving a record that cannot be asked
+    /// about until the clock has caught up again.
+    #[test]
+    fn a_clock_stepped_back_does_not_stop_asking() {
+        let set = Arc::new(ReplaySet::default());
+        unresolved(&set, auth(1, 1), buy("x"), NOW);
+        let ask = |now: SystemTime| set.reask(&auth(1, 2), &buy("x"), now);
+        ask(at(NOW + 100))
+            .unwrap()
+            .finish(End::Unresolved(None), at(NOW + 100));
+        // A second ahead or less is the spacing; more means the clock went back.
+        assert!(ask(at(NOW + 100)).is_none());
+        let held = ask(at(NOW)).expect("due: the clock went back");
+        assert!(ask(at(NOW - 50)).is_none(), "still one at a time");
+        held.finish(End::Unresolved(None), at(NOW));
+        assert!(ask(at(NOW)).is_none(), "spaced from the new time");
+        assert!(ask(at(NOW + 1)).is_some());
     }
 
     /// Regression caught: several asks for one record at once, or one straight after

@@ -37,7 +37,8 @@ pub const MAX_IN_FLIGHT: usize = 64;
 /// Permits kept back from `verify` so a settle can always get through: verify uses at most
 /// `MAX_IN_FLIGHT - SETTLE_RESERVE` of the shared permits, settle may use all of them.
 pub const SETTLE_RESERVE: usize = 8;
-/// The longest `invalidReason`, `errorReason` or `payer` that is passed on.
+/// The longest `invalidReason`, `errorReason`, `payer`, `transaction` or `network` that is
+/// passed on.
 pub const MAX_FIELD_BYTES: usize = 256;
 /// The largest facilitator response body that is read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -231,6 +232,9 @@ impl Facilitator {
             .await?;
         clean(&mut s.error_reason);
         clean(&mut s.payer);
+        // An empty one stays empty and a named one stays named: the difference counts.
+        clean_text(&mut s.transaction);
+        clean_text(&mut s.network);
         Ok(s)
     }
 
@@ -301,7 +305,13 @@ impl Facilitator {
 /// `MAX_FIELD_BYTES` is cut on a char boundary, and anything with a character that cannot sit
 /// in a header value (control characters, non-ASCII) is replaced with `invalid`.
 fn clean(field: &mut Option<String>) {
-    let Some(text) = field else { return };
+    if let Some(text) = field {
+        clean_text(text);
+    }
+}
+
+/// [`clean`] for a field that is always there.
+fn clean_text(text: &mut String) {
     if !text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
         *text = "invalid".to_owned();
         return;

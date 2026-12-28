@@ -5,7 +5,10 @@
 //! facilitator's verify, or it gets a 402 with the offer. A verified request runs as usual;
 //! the driver calls `settle` once the response status is known and before the response head
 //! is written. Only a 2xx or 3xx is settled, and a settle without success replaces the
-//! response, so the resource is never sent unpaid. Payloads and signatures are never logged.
+//! response, so the resource is never sent unpaid. One exception to the order: asking again
+//! about an unresolved payment (below) is a settle call the gate makes itself, so it can
+//! collect before the site is contacted and whatever the site then answers. Payloads and
+//! signatures are never logged.
 //!
 //! With `[x402] payment_auth` an https request is offered, and may use, the IETF `Payment`
 //! authentication scheme too. A credential of that scheme is turned into the x402 payment
@@ -916,16 +919,16 @@ fn no_room(
 }
 
 /// How a first settle call ended. `NotSent` only when nothing can have been collected: no
-/// call was made, or it was refused naming no transaction, neither as pending nor as of
-/// unknown outcome. A transport error, a timeout or a bad answer may follow a settlement on
-/// chain. That includes a `Bad` from a local failure before any I/O (building the request or
+/// call was made, or it was refused naming no transaction, neither as pending, nor as of
+/// unknown outcome, nor for a nonce already used (the money may have been taken). A transport
+/// error, a timeout or a bad answer may follow a settlement on chain. That includes a `Bad` from a local failure before any I/O (building the request or
 /// its auth header): nothing was sent then, but keeping the record errs safe.
 fn ending(result: &Result<SettleResponse, FacError>) -> End {
     match result {
         Ok(s) if s.success => End::Paid(s.clone()),
         Ok(s)
             if s.transaction.is_empty()
-                && !matches!(s.error_reason.as_deref(), Some(PENDING | UNKNOWN)) =>
+                && !s.error_reason.as_deref().is_some_and(may_have_collected) =>
         {
             End::NotSent
         }
@@ -933,6 +936,11 @@ fn ending(result: &Result<SettleResponse, FacError>) -> End {
         Err(FacError::Busy) => End::NotSent,
         Err(_) => End::Unresolved(None),
     }
+}
+
+/// A refusal with this reason does not say that nothing was collected.
+fn may_have_collected(reason: &str) -> bool {
+    matches!(reason, PENDING | UNKNOWN) || reason.ends_with("nonce_already_used")
 }
 
 /// How asking again ended. Only success says anything certain: a refusal, "nonce already
@@ -1224,6 +1232,14 @@ mod tests {
         assert_eq!(kind(Ok(answered(false, Some(PENDING), ""))), "unresolved");
         assert_eq!(kind(Ok(answered(false, Some(UNKNOWN), ""))), "unresolved");
         assert_eq!(kind(Ok(answered(false, Some("late"), "0x1"))), "unresolved");
+        // The money may already have been taken, whoever's words name the nonce as used.
+        for used in ["invalid_exact_evm_nonce_already_used", "nonce_already_used"] {
+            assert_eq!(kind(Ok(answered(false, Some(used), ""))), "unresolved");
+        }
+        assert_eq!(
+            kind(Ok(answered(false, Some("nonce_too_old"), ""))),
+            "not sent"
+        );
         assert_eq!(kind(Err(FacError::Busy)), "not sent");
         for e in [FacError::Timeout, FacError::Transport, FacError::Bad] {
             assert_eq!(kind(Err(e)), "unresolved", "{e:?}");

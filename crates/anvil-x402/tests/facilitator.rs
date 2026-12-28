@@ -800,3 +800,36 @@ async fn negative_answers_reach_the_caller() {
     assert!(!s.success);
     assert_eq!(s.error_reason.as_deref(), Some("nonce_already_used"));
 }
+
+/// Regression caught: a facilitator's `transaction` or `network` of any length reaching a
+/// response header and the replay record; or a named transaction cut to nothing, which would
+/// make a payment that may have been collected read as refused.
+#[tokio::test]
+async fn a_long_transaction_and_network_are_cut() {
+    let long = "a".repeat(60_000);
+    let cases = [
+        (long.clone(), long[..MAX_FIELD_BYTES].to_owned()),
+        ("0x\\u00e9".to_owned(), "invalid".to_owned()),
+        (String::new(), String::new()),
+    ];
+    for (sent, want) in cases {
+        // One field at a time: two this long would pass the response cap.
+        for field in ["transaction", "network"] {
+            for success in [false, true] {
+                let body = format!(r#"{{"success":{success},"{field}":"{sent}"}}"#);
+                let f = fake(Mode::Json(body.leak())).await;
+                let s = f
+                    .facilitator(FacilitatorAuth::None)
+                    .settle(&client_payment(), &requirements())
+                    .await
+                    .unwrap();
+                assert_eq!(s.success, success);
+                let got = match field {
+                    "transaction" => s.transaction,
+                    _ => s.network,
+                };
+                assert!(got == want, "{field}: {} bytes", got.len());
+            }
+        }
+    }
+}
