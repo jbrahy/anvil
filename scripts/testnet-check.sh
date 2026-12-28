@@ -154,6 +154,8 @@ confirm() {
 }
 
 # repeated <name> <first transaction> <repeat's transaction>: the repeat cost nothing.
+# `holds` passes at its first match, so a lagging node can pass it: the transaction here and
+# the `paid` and `repeat` counts in the log are what show a second charge.
 repeated() {
     [ "$3" = "$2" ] || fail "$1: the repeat does not carry the first payment's receipt"
     holds "$1, repeat" "$have"
@@ -165,7 +167,10 @@ repeated() {
 x402_get() {
     local out
     out=$("$dir/payclient" -key "$dir/payer.key" -url "http://127.0.0.1:$http/") || fail "$1: the client failed"
-    grep -q '^status: 200' <<< "$out" || { echo "$out" >&2; fail "$1: no page"; }
+    # Never the offer: it holds a ticket.
+    grep -q '^status: 200' <<< "$out" || { grep -v '^Payment-Required:' <<< "$out" >&2 || true; fail "$1: no page"; }
+    # The page file is the text and a newline.
+    grep -qx "body: $((${#page} + 1)) bytes" <<< "$out" || fail "$1: not the page"
     tx=$(sed -n 's/^Payment-Response: .*"transaction":"\([^"]*\)".*/\1/p' <<< "$out")
 }
 
@@ -184,6 +189,7 @@ payment_get() {
     local out
     out=$(NODE_EXTRA_CA_CERTS="$ca" node tools/payment-client/pay.mjs "$dir/payer.key" "https://localhost:$https/") ||
         { echo "$out" >&2; fail "$1: not paid"; }
+    grep -qx 200 <<< "$out" || fail "$1: a receipt, but not a 200"
     grep -q "$page" <<< "$out" || fail "$1: a receipt, but not the page"
     tx=$(sed -n 's/^receipt: .*"reference":"\([^"]*\)".*/\1/p' <<< "$out")
 }

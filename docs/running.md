@@ -2018,7 +2018,9 @@ connections and TLS handshakes in progress at once, answers requests in flight w
 `Connection: close` (HTTP/2 gets GOAWAY and finishes its streams), releases held tarpit
 requests, and cuts what is left after `drain_cap`. An HTTP/1 request cut at the cap writes no
 access log line (stderr says how many connections were cut), and an x402 payment being settled
-at that moment could settle without its response being delivered. The drain waits for a settle
+at that moment could settle without its response being delivered. That is also so when the settle
+call had already returned: then no access log line and no stderr line records it, only the chain.
+The drain waits for a settle
 call already sent, at most its 5 s timeout and never past `drain_cap`; see
 [A client that leaves](#a-client-that-leaves). (A drain after an upgrade
 handoff treats idle connections differently, see [Binary upgrade](#binary-upgrade).)
@@ -4472,8 +4474,9 @@ Changes an operator can notice after an upgrade, newest first.
   - **A new answer while a payment is unresolved**, with `Retry-After: 5`: to x402 a `402` with no
     offer, to a `Payment` client a `500`.
   - **Two new log values, `pending` and `repeat`, and a new key, `payment_transaction`.** An
-    unknown or pending outcome was logged `settle_failed` and is now `pending`: move any alert.
-    `settle_failed` now means nothing was charged.
+    unknown or pending outcome was logged `settle_failed` and is now `pending`, as is a refusal for
+    a nonce already used: move any alert. `settle_failed` now means the facilitator refused and
+    gave no sign that anything was collected ([rarely wrong](#refunds-by-hand)).
   - **Offers carry `extensions`** with a ticket, which x402 clients send back.
   - **The [replay record](#replay-record) holds entries longer and each is larger.** At the default
     window a paid request now holds room for 600 seconds, not up to 180, so the default
@@ -5282,13 +5285,17 @@ until it has allowed the request.
    for a 2xx or 3xx, `POST /settle` (5s timeout).
    - Settle succeeds: the response goes out with `PAYMENT-RESPONSE` (log `paid`).
    - The payment may have gone through (the facilitator errored or timed out, answered
-     `settlement_pending` or `settle_outcome_unknown`, or failed it but named a transaction): the
+     `settlement_pending` or `settle_outcome_unknown`, refused it for a nonce already used (a
+     reason ending `nonce_already_used`), or failed it but named a transaction): the
      response is discarded and the bot gets the
      [pending answer](#what-a-client-gets-while-a-payment-is-pending) (log `pending`).
-   - Settle is refused for certain, naming no transaction: the response is discarded and the bot
-     gets `402` with `PAYMENT-RESPONSE` holding `errorReason` (log `settle_failed`). If the
-     in-flight cap refused the settle, no call was made and the reason is `facilitator_busy`.
-   - The facilitator's `invalidReason`, `errorReason` and `payer` are cut to 256 bytes, and replaced
+   - Settle is refused, naming no transaction, for any other reason: the response is discarded
+     and the bot gets `402` with `PAYMENT-RESPONSE` holding `errorReason` (log `settle_failed`).
+     If the in-flight cap refused the settle, no call was made and the reason is
+     `facilitator_busy`. anvil takes such a refusal at its word; [rarely it is
+     wrong](#refunds-by-hand).
+   - The facilitator's `invalidReason`, `errorReason`, `payer`, `transaction` and `network` are cut
+     to 256 bytes, and replaced
      with `invalid` if they hold anything that cannot sit in a header (control or non-ASCII characters),
      before they reach a header, a body or the log.
    - A 4xx or 5xx response is sent as is, with no settle and no charge (log `not_settled`).
@@ -5310,7 +5317,7 @@ until it has allowed the request.
 | Replay record full, or no room for another unresolved payment | 402 | `replay_full` |
 | Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |
 | Verified, 2xx or 3xx, settle succeeded | the response | `paid` |
-| Verified, settle refused and nothing charged | 402 | `settle_failed` |
+| Verified, settle refused, with no sign that anything was collected | 402 | `settle_failed` |
 | A payment for the page may have gone through | 402 (500 to a [`Payment`](#the-payment-scheme) client) | `pending` |
 | Paid for before, 2xx or 3xx | the response, with a receipt | `repeat` |
 | Verified, 4xx or 5xx | the response | `not_settled` |
@@ -5325,9 +5332,12 @@ and how that payment stands.
 
 **One purchase** is one method, scheme, host, port, path and raw query string. `GET` and `HEAD`
 are separate purchases, and so is another query. The price and the listener are not part of it,
-so a page paid just before a price rise repeats at the old price. anvil stores no page: every
-repeat goes to the upstream again. A repeat the upstream answers with an error is sent as is (log
-`not_settled`) and uses nothing up.
+so a page paid just before a price rise repeats at the old price. It also means that two rules
+that price one URL differently, by a header or by the client, share a purchase: paying the cheap
+one opens the other for 10 minutes. Give content that differs its own URL. anvil stores no page:
+every repeat goes to the upstream again. A repeat the upstream answers with an error is sent as is
+and uses nothing up. It is logged `not_settled`, except on the request whose asking learned that
+the payment was collected, which is logged `paid`.
 
 A payment is **unresolved** while its settle call runs, and after one that may have collected the
 money (step 5 of [the gate flow](#the-gate-flow)). It is **paid** once the facilitator says
@@ -5338,6 +5348,11 @@ success.
   authorization's `validBefore`: about 11 minutes for a client that signs for the 60 seconds
   offered, and 70 minutes for one that signs for an hour. After that the wallet can be charged
   again for the same page, whatever became of the first payment.
+- A reload keeps these records, also one that changes `network`, `asset`, `pay_to` or
+  `facilitator`. A page paid before still repeats free for the rest of its 10 minutes, so also one
+  paid on a test network just before a move to a real one. Asking again about an unresolved
+  payment sends the old payment, on its old terms, to the new facilitator, which can still collect
+  it only once: the chain takes a nonce once.
 
 #### The two ways back
 
@@ -5347,16 +5362,21 @@ success.
   is what an ordinary client does when it asks again, and it needs the wallet to still hold the
   price: a wallet without it fails verify and can only come back with the first payment.
 
-The same payment without its ticket, or with another one, is refused as `replayed`. **The ticket
-and the challenge id work like a ticket to the page:** whoever holds a copy of the payment can
-fetch that one URL until the record ends. A `Payment` receipt holds the challenge id, so the same
-is true of anyone who is shown the receipt.
+The same payment without its ticket, or with another one, is refused: as `replayed` while the
+authorization's window is open, as `invalid` after it. **The ticket and the challenge id work like
+a ticket to the page:** whoever holds one, and knows the payer's address and the authorization's
+nonce, can fetch that one URL until the record ends. Both of those are public on chain once the
+payment settles, so the signed payment itself is not needed. A `Payment` receipt holds the
+challenge id, so the same is true of anyone who is shown the receipt.
 
 While a payment is unresolved, either way makes anvil call `/settle` again with the **first**
 payment, never with anything sent since: at most one such call at a time for a record, and one a
-second. Only success changes anything. An outside facilitator may answer every repeat with "nonce
-already used" and never report success, even when the money was collected. anvil then keeps
-answering pending until the record ends; refund [by hand](#refunds-by-hand).
+second. The call is made before the site is contacted, so it can collect whatever the site then
+answers. Only success ends the wait; a transaction that a later answer names is kept, told to the
+client and logged. An outside facilitator may answer every repeat with "nonce already used" and
+never report success, even when the money was collected; it may give that answer to the first
+settle too. anvil then keeps answering pending until the record ends; refund
+[by hand](#refunds-by-hand).
 
 #### What a client gets while a payment is pending
 
@@ -5373,18 +5393,24 @@ on it must leave room for a client that waits and retries.
 
 #### Limits on unresolved payments
 
-At most 1,024 payments are unresolved (or being settled) at once, and at most 16 for one wallet.
-Past either, a new payment is refused with `402`, `error` `too many payments in progress` (log
-`replay_full`), and nothing is sent to settle. When the 1,024 are used up this is **every** new
-payment, until facilitator success resolves some or records end (about 11 minutes at the default
-window, longer with a larger `max_authorization_seconds`). It takes a facilitator that stops
-confirming settlements, under load, to get there.
+At most 1,024 payments are unresolved or being settled at once. One wallet with 16 unresolved
+starts no new one. Its payments that are being settled do not count toward the 16, so it can buy
+many pages at once; each of them that ends unresolved is kept, so a wallet can pass 16, by at most
+the 64 facilitator calls that can be out at once. Past either limit, a new payment is refused with
+`402`, `error` `too many payments in progress` (log `replay_full`), and nothing is sent to settle.
+When the 1,024 are used up this is **every** new payment, until facilitator success resolves some
+or records end (about 11 minutes at the default window, longer with a larger
+`max_authorization_seconds`). Payments stay unresolved when the facilitator stops confirming them,
+and also when it answers with a failure that names a transaction, such as a reverted one.
 
 #### A client that leaves
 
 The settle call runs to its end even if the client has gone, and its result is recorded. If the
 request is already gone when the answer comes (for example an HTTP/2 stream reset), the access log
-line was written without the result, and anvil writes one line to stderr instead:
+line was written without the result, and anvil writes one line to stderr instead. After a reset
+during a first settle that access log line reads `x402` `not_settled` with `term` `client_abort`,
+and there it does **not** mean that nothing was charged. After a reset while asking again it has
+no `x402` value.
 
 ```text
 anvil: x402 payment paid after the client left: payer 0x..., transaction 0x...
@@ -5394,25 +5420,54 @@ anvil: x402 payment pending after the client left: payer 0x..., transaction unkn
 Over HTTP/1 anvil usually learns of it only when it writes the answer, and the access log line is
 the ordinary `paid` or `pending`. The stderr line is best effort. **None is written** if the
 [drain](#process-drain) reaches `drain_cap` while the call is still out, or the process is killed.
+An HTTP/1 response cut at `drain_cap` after the settle call returned leaves neither line.
 
 #### Refunds by hand
 
-- A collected payment has **one** `paid` line in the access log, on the request that collected it
-  or first learned of it. It can sit beside a 4xx or 5xx `status`: the money was collected and the
-  site then failed. Later visits that were served the page log `repeat`. The exception is a client that left,
-  above: then the stderr line may be the only record.
-- Start from every `pending` line, every "after the client left" stderr line, and every `paid`
-  line with a 4xx or 5xx `status`. A `pending` line has the payer and, once the facilitator named
-  one, the transaction in `payment_transaction`.
-- The customer got the page, and there is nothing to refund, if a later line is a `repeat`, or a
-  `paid` with a 2xx or 3xx `status`, with the same transaction, or else the same payer, host and
-  path within the record's time. The log holds no query string, and the hash can differ when the
-  facilitator is asked again.
-- Of the rest, a `paid` line, or a stderr line saying `paid`, means the money was taken and no
-  page is known to have arrived: refund it.
-- `pending` does not mean the money was taken. Check on chain for the transaction,
-  or for a transfer from the payer to `pay_to`. If it happened and the page was not served,
-  refund it.
+Only the chain is a complete record of the money taken. The logs are where to start.
+
+A payment that anvil learned was collected normally has **one** `paid` line in the access log, on
+the request that collected it or first learned of it. Later visits that were served the page log
+`repeat`. A `paid` line does not say that the page arrived: it can sit beside a 4xx or 5xx
+`status` (the money was collected and the site then failed), a null `status`, or a `term` other
+than `ok` (the client or the upstream went away before the whole answer was sent).
+
+Money can be collected with no `paid` line at all:
+
+- The client [left](#a-client-that-leaves): the stderr line may be the only record.
+- The facilitator never reports success: there are only `pending` lines.
+- An HTTP/1 request was cut at [`drain_cap`](#process-drain), even after the settle call had
+  returned, or the process was killed: there may be no line that names
+  the payment.
+- A facilitator refused with no transaction and a general reason, although the node had taken the
+  transaction: the line says `settle_failed`. This is rare.
+
+So look at every `pending` line, every "after the client left" stderr line, every `paid` line whose
+`status` is not 2xx or 3xx or whose `term` is not `ok`, every `not_settled` line whose `term` is
+`client_abort` (it [can hide a charge](#a-client-that-leaves), and may be all that the logs hold of
+it), and, for a customer who says they paid and
+has none of these, their `settle_failed` lines and the chain. A `pending` line has the payer and,
+once the facilitator named one, the transaction in `payment_transaction`.
+
+**There is nothing to refund** only when a `paid` or `repeat` line has the same
+`payment_transaction`, a 2xx or 3xx `status` and `term` `ok`: anvil sent that payment's page in
+full.
+
+A later line like that for the same payer, `method`, `host` and `path`, but without the same
+transaction, is a lead and not proof. The log holds no query string, so it can be another page; the
+hash can differ when the facilitator is asked again; and after a restart, or on another instance,
+it can be a second charge. A line that belongs to the same record comes within
+`max_authorization_seconds` plus 1,300 seconds of its first `pending` line (about 23 minutes at the
+default, 82 with `3600`). Then count on chain: if there are more transfers from the payer to
+`pay_to` than payments you can show were served, refund the difference. A payment was served when
+a `paid` or `repeat` line with a 2xx or 3xx `status` and `term` `ok` has its
+`payment_transaction`. Count each `payment_transaction` once: a `repeat` is the same payment served
+again, not another paid page.
+
+For everything else: `pending` and `settle_failed` do not say whether the money was taken, so check
+on chain for the transaction, or for a transfer from the payer to `pay_to`. Where the money was
+taken (a `paid` line, a stderr line saying `paid`, or a transfer on chain) and nothing shows the
+page was served, refund it.
 
 ### Limits
 
@@ -5468,7 +5523,8 @@ A payment that may have gone through is a `500`, not a `402`, and its `detail` s
 before paying again; see
 [What a client gets while a payment is pending](#what-a-client-gets-while-a-payment-is-pending).
 A `402` must carry a new challenge, and client libraries pay that at once: mppx 0.24.2 paid three
-times in one call. For any other refusal nothing was charged, and the client gets a `402`.
+times in one call. Any other refusal is taken to have charged nothing, and the client gets a `402`
+([rarely wrong](#refunds-by-hand)).
 
 #### Challenge keys
 
@@ -5511,7 +5567,10 @@ Across a restart, a binary upgrade or several instances, anvil itself does not r
 authorization charged by another process (or by this one before it restarted) passes the local
 checks, reaches the facilitator and the upstream again, and is refused only because the
 facilitator's settle fails for a nonce already used on chain: the chain never accepts one EIP-3009
-nonce twice, so the response is discarded and the client gets a `402`. The guarantee there rests
+nonce twice, so the response is discarded. When the reason ends `nonce_already_used` the client
+gets the [pending answer](#what-a-client-gets-while-a-payment-is-pending) (log `pending`);
+any other refusal with no transaction is a `402` (log `settle_failed`), although the money was
+taken earlier. The guarantee there rests
 entirely on the facilitator reporting that failure. If your facilitator's settle might be
 idempotent (answering success again for a nonce it already settled), run a single instance, or
 put an L7 router in front that decodes the `PAYMENT-SIGNATURE` header (or the `Payment` credential) to route by payer (the
@@ -5527,7 +5586,8 @@ served again.
   seconds after `validBefore`.
 - It is removed at once when nothing was charged, so the same signature can be retried: verify said
   invalid or failed, the response was not 2xx or 3xx (not settled), the facilitator refused to
-  settle for certain and named no transaction, settle was refused by the in-flight cap (no call), the
+  settle, naming no transaction, with a reason that does not leave collection open (step 5 of
+  [the gate flow](#the-gate-flow)), settle was refused by the in-flight cap (no call), the
   request ended before settle, or the wallet already had a record for the page.
 - It is kept until it expires when the payment was charged, or may have been (see
   [Pending and repeated payments](#pending-and-repeated-payments)). A client told its payment is
@@ -5542,6 +5602,7 @@ served again.
     requests a second at the defaults (65,536 over 600 seconds) and about 18 with
     `max_authorization_seconds = 3600`. One learned paid only later is kept 600 seconds from
     then, so plan with `replay_capacity / (max_authorization_seconds + 600)`: 99 at the defaults.
+    That is a planning figure, not a strict worst case (the 60 seconds of clock skew also count).
     Raise `replay_capacity` with the
     window to keep the same rate. A request that may be charged is always given room, so the kept
     entries can pass the capacity by the in-flight cap.

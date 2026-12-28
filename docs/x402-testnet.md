@@ -4,7 +4,8 @@
 stage 2 when there is a `cdp.key`, with real payments on Base Sepolia, and confirms each transfer on
 chain. After each payment the same client and wallet ask for the same URL again: it must get the page
 with the first payment's transaction, the access log must say `repeat`, and the payer's balance must
-not move. That is the [second way back](running.md#the-two-ways-back), a new payment from the same
+not move (a lagging node can pass that last check, so it is not proof by itself; the transaction
+and the log counts are what show a second charge). That is the [second way back](running.md#the-two-ways-back), a new payment from the same
 wallet; resending the same payment and pending payments are covered by the automated tests only. A
 repeat costs nothing, but the payer must still hold the price for it to pass verify. Exit 0 is a pass; put its output, transaction links included, in the release report. A `SKIPPED`
 line names what it did not cover.
