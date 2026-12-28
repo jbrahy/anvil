@@ -950,6 +950,8 @@ async fn an_unresolved_payment_survives_reload() {
         t.anvil.reload.reload().await.unwrap();
         assert_page(&t.paid_get("/a", &sig).await);
         assert!(second.settled_only(&sig, 1), "{proto:?}");
+        // A lost record makes it a new payment, which would be verified.
+        assert_eq!(second.verifies(), 0, "{proto:?}");
         assert_eq!(t.fake.settles(), 1, "{proto:?}");
     }
 }
