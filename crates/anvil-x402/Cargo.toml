@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 anvil-capacity = { path = "../anvil-capacity" }
+aws-lc-rs = "1.19.0"
 base64 = "0.22.1"
 bytes = "1.12.2"
 ed25519-dalek = "3.0.0"
@@ -22,6 +23,7 @@ rustls = "0.23.46"
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha3 = "0.12.0"
 tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time"] }
 tokio-rustls = "0.26.6"
 tower-service = "0.3.3"

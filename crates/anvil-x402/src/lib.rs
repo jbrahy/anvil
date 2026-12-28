@@ -1,5 +1,7 @@
-//! x402 v2 protocol types, header encoding, and cheap local payment checks.
+//! x402 v2 protocol types, header encoding, and cheap local payment checks, and the IETF
+//! `Payment` scheme carrying the same payment (`auth_scheme`).
 
+pub mod auth_scheme;
 mod cdp;
 mod facilitator;
 mod local;
