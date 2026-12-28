@@ -543,6 +543,47 @@ fn reload_with_a_path_outside_is_refused() {
     assert_eq!(get(&addr), "one");
 }
 
+/// Regression: `[x402] challenge_key_file` read at startup but not covered by the sandbox,
+/// so a key can never be replaced: the reload that should pick the new one up fails.
+#[test]
+fn a_replaced_challenge_key_file_is_read_on_reload() {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    landlock_abi();
+    let (_dir, path, admin) = scratch();
+    let outside = tempfile::tempdir().unwrap();
+    let keys = outside.path().join("challenge.keys");
+    // Written beside it and renamed over, as an editor does.
+    let write = |text: &str| {
+        let new = outside.path().join("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&new, &keys).unwrap();
+    };
+    let key = |c: &str| format!("{}=\n", c.repeat(43));
+    let x402 = format!(
+        "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\n\
+         facilitator = \"https://127.0.0.1:9/f\"\npayment_auth = true\n\
+         challenge_key_file = {:?}\n",
+        keys.display().to_string()
+    );
+    write(&key("A"));
+    std::fs::write(&path, config(&admin, "one", &x402)).unwrap();
+    let mut p = Proc::spawn(&path);
+    let addr = p.addr();
+    write(&(key("E") + &key("A")));
+    std::fs::write(&path, config(&admin, "two", &x402)).unwrap();
+    let (code, out, err) = reload(&admin);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(get(&addr), "two");
+    // The file is read each time: one with no key in it is refused for what it holds.
+    write("no key");
+    let (code, out, err) = reload(&admin);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("line 1 is not base64"), "{err}");
+    assert_eq!(get(&addr), "two");
+}
+
 /// With `mode = "off"` there is no guard: the reload that enforce refuses is applied.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "Linux only")]
