@@ -250,8 +250,8 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     let host = &head.valid.host_header;
     let paid = match payment::gate(&rt, &decision, &facts, scheme, host, &shared.drain).await {
         Gate::Free => None,
-        Gate::Challenge(parts, x402, protocol) => {
-            entry.x402 = Some(x402);
+        Gate::Challenge(parts, note, protocol) => {
+            note_settled(&mut entry, *note);
             entry.payment_protocol = protocol;
             // The upstream was never contacted.
             entry.upstream = None;

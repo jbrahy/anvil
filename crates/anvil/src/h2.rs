@@ -539,8 +539,8 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     let host = &valid.host_header;
     let paid = match payment::gate(&rt, &decision, &facts, "https", host, &ctx.shared.drain).await {
         Gate::Free => None,
-        Gate::Challenge(parts, x402, protocol) => {
-            log.x402 = Some(x402);
+        Gate::Challenge(parts, note, protocol) => {
+            log.settled(*note);
             log.payment_protocol = protocol;
             // The upstream was never contacted.
             log.upstream = None;

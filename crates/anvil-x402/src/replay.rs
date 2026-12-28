@@ -69,6 +69,14 @@ pub struct ReplayKey {
     nonce: [u8; 32],
 }
 
+impl ReplayKey {
+    /// The payer's address, `0x` and lowercase hex. An address may be logged.
+    pub fn payer_address(&self) -> String {
+        let hex: String = self.payer.iter().map(|b| format!("{b:02x}")).collect();
+        format!("0x{hex}")
+    }
+}
+
 impl fmt::Debug for ReplayKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ReplayKey { .. }")
@@ -1593,5 +1601,20 @@ mod tests {
         drop(began);
         let reask = set.reask(&auth(1, 1), &buy("x"), at(NOW)).unwrap();
         assert_eq!(format!("{reask:?}"), "Reask { .. }");
+    }
+
+    /// Regression: the wrong bytes, or the nonce, logged as the payer.
+    #[test]
+    fn payer_address_is_the_from() {
+        let auth = serde_json::json!({
+            "from": "0x00112233445566778899AAbbCCddEEff00112233",
+            "nonce": format!("0x{}", "9f".repeat(32)),
+            "validBefore": "1",
+        });
+        let (key, _) = key_of(&auth).unwrap();
+        assert_eq!(
+            key.payer_address(),
+            "0x00112233445566778899aabbccddeeff00112233"
+        );
     }
 }

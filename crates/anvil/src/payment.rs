@@ -40,10 +40,10 @@ use anvil_x402::auth_scheme::{
     self, AuthReject, Credential, PAYMENT_AUTHORIZATION, PAYMENT_RECEIPT, Terms,
 };
 use anvil_x402::{
-    Begin, Claim, End, FacError, Facilitator, Kept, LocalReject, OfferSettings, PaymentPayload,
-    PaymentRequired, PaymentRequirements, Purchase, Reask, ReplayKey, ReplayRefusal, Secret,
-    SettleResponse, Settling, Standing, decode_signature, encode_header, local_check, offer,
-    replay_key, take_ticket, ticket, ticket_extension,
+    Begin, Claim, End, FacError, Kept, LocalReject, OfferSettings, PaymentPayload, PaymentRequired,
+    PaymentRequirements, Purchase, Reask, ReplayKey, ReplayRefusal, Secret, SettleResponse,
+    Settling, Standing, decode_signature, encode_header, local_check, offer, replay_key,
+    take_ticket, ticket, ticket_extension,
 };
 use bytes::Bytes;
 use http::header::{
@@ -112,9 +112,9 @@ pub(crate) enum Gate {
     /// No payment requirement.
     Free,
     /// An answer instead of the resource (a 402 with `PAYMENT-REQUIRED`, a 405 for a method
-    /// that cannot be charged, a 400 for two payments, or a 500), the log value, and the
-    /// protocol of the payment it refuses.
-    Challenge(LocalParts, X402Log, Option<PaymentProtocol>),
+    /// that cannot be charged, a 400 for two payments, or a 500), what the log says of it,
+    /// and the protocol of the payment it refuses.
+    Challenge(LocalParts, Box<SettleNote>, Option<PaymentProtocol>),
     Verified(Box<Verified>),
 }
 
@@ -429,7 +429,7 @@ pub(crate) async fn gate(
             .headers
             .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
         parts.outcome = decided(&decision.outcome);
-        return Gate::Challenge(parts, X402Log::MethodNotAllowed, None);
+        return Gate::Challenge(parts, Box::new(X402Log::MethodNotAllowed.into()), None);
     }
     let (Some(x), Some(facilitator), Some(replay)) = (
         rt.policy.x402(),
@@ -444,7 +444,7 @@ pub(crate) async fn gate(
             Some(facts),
         );
         parts.outcome = decided(&decision.outcome);
-        return Gate::Challenge(parts, X402Log::FacilitatorError, None);
+        return Gate::Challenge(parts, Box::new(X402Log::FacilitatorError.into()), None);
     };
     let url = resource_url(scheme, facts, host_header);
     let buy = Purchase::new(facts.method.as_str(), &url, facts.query);
@@ -459,7 +459,7 @@ pub(crate) async fn gate(
             log,
         };
         let parts = refusal(rt, decision, facts, auth.as_ref(), &mut terms, why);
-        Gate::Challenge(parts, log, sent)
+        Gate::Challenge(parts, Box::new(log.into()), sent)
     };
     // Without `payment_auth` a `Payment` credential is no concern of anvil's.
     let on = rt.challenge_keys.is_some();
@@ -475,7 +475,7 @@ pub(crate) async fn gate(
         let note = "more than one payment in the request";
         let status = StatusCode::BAD_REQUEST;
         let parts = payment_parts(status, decision, facts, [], note, Some("bad-request"));
-        return Gate::Challenge(parts, X402Log::Invalid, None);
+        return Gate::Challenge(parts, Box::new(X402Log::Invalid.into()), None);
     }
     let read = match (credential, signature) {
         (None, None) => return refuse(None, None, "payment-required", X402Log::Challenged),
@@ -511,15 +511,19 @@ pub(crate) async fn gate(
                 offered,
                 url,
                 via,
-                late: learned.is_some(),
-                payer: learned.flatten(),
+                late: learned,
+                // The record's secret proves this authorization's `from`.
+                payer: Some(key.payer_address()),
                 buy,
                 secret: Some(secret),
                 claim: None,
                 prior: Some(prior),
                 drain: drain.clone(),
             })),
-            Err(last) => still_pending(&via, last.as_ref(), &offered, decision, facts),
+            Err(last) => {
+                let payer = Some(key.payer_address());
+                still_pending(&via, last.as_ref(), payer, &offered, decision, facts)
+            }
         };
     }
     let (payload, raw, via, secret) = match read {
@@ -579,9 +583,12 @@ pub(crate) async fn gate(
                     let look = || replay.earlier(&key, &buy, SystemTime::now());
                     let ask = || replay.reask(&key, &buy, SystemTime::now());
                     match resolve(rt, drain, standing, look, ask).await {
-                        Ok(found) => (None, Some(found.prior), found.learned.is_some()),
+                        Ok(found) => (None, Some(found.prior), found.learned),
                         Err(last) => {
-                            return still_pending(&via, last.as_ref(), &offered, decision, facts);
+                            // Verify proves the `from`, should it name no payer.
+                            let payer = v.payer.or_else(|| Some(key.payer_address()));
+                            let last = last.as_ref();
+                            return still_pending(&via, last, payer, &offered, decision, facts);
                         }
                     }
                 }
@@ -603,30 +610,39 @@ pub(crate) async fn gate(
     }
 }
 
-/// The gate's answer while a payment made before is unresolved.
+/// The gate's answer while a payment made before is unresolved. `payer` is logged if the
+/// facilitator's last answer about the payment names none.
 fn still_pending(
     via: &Via,
     last: Option<&SettleResponse>,
+    payer: Option<String>,
     offered: &PaymentRequirements,
     decision: &Decision,
     facts: &RequestFacts<'_>,
 ) -> Gate {
     let parts = pending_parts(via, last, &offered.network, decision, facts);
-    Gate::Challenge(parts, X402Log::Pending, Some(via.protocol()))
+    let note = SettleNote {
+        x402: X402Log::Pending,
+        payer: last.and_then(|l| l.payer.clone()).or(payer),
+        transaction: last.and_then(|l| loggable(&l.transaction)),
+    };
+    Gate::Challenge(parts, Box::new(note), Some(via.protocol()))
 }
 
 /// A record that came out paid.
 struct Found {
     prior: SettleResponse,
-    /// Set when this request's own asking learned it, with the wallet that paid.
-    learned: Option<Option<String>>,
+    /// This request's own asking learned it.
+    learned: bool,
 }
 
 impl Found {
     /// Paid before this request asked.
     fn known(prior: SettleResponse) -> Found {
-        let learned = None;
-        Found { prior, learned }
+        Found {
+            prior,
+            learned: false,
+        }
     }
 }
 
@@ -645,12 +661,18 @@ async fn resolve(
         Standing::Settling => return Err(None),
         Standing::Unresolved(last) => last,
     };
-    if let Some(reask) = ask()
-        && let Some((prior, from)) =
-            ask_again(rt.facilitator.clone(), drain.hold(), reask, note).await
-    {
-        let learned = Some(from);
-        return Ok(Found { prior, learned });
+    if let Some(reask) = ask() {
+        let facilitator = rt.facilitator.clone();
+        let settle = |payload: Value, offered: PaymentRequirements| async move {
+            match facilitator {
+                Some(f) => f.settle(&payload, &offered).await,
+                None => Err(FacError::Transport),
+            }
+        };
+        if let Some(prior) = ask_again(settle, drain.hold(), reask, note).await {
+            let learned = true;
+            return Ok(Found { prior, learned });
+        }
     }
     match look() {
         Some(Standing::Paid(prior)) => Ok(Found::known(prior)),
@@ -659,14 +681,14 @@ async fn resolve(
     }
 }
 
-/// Settles the first payment again, in a task of its own: the answer if it is now paid, and
-/// the wallet the kept payment is from. Nothing the client sent since goes into the call.
-async fn ask_again(
-    facilitator: Option<Arc<Facilitator>>,
+/// Settles the first payment again with `settle`, in a task of its own: the answer if it is
+/// now paid. Nothing the client sent since goes into the call.
+async fn ask_again<C: Future<Output = Result<SettleResponse, FacError>> + Send + 'static>(
+    settle: impl FnOnce(Value, PaymentRequirements) -> C,
     hold: impl Send + 'static,
     reask: Reask,
     report: impl FnOnce(String) + Send + 'static,
-) -> Option<(SettleResponse, Option<String>)> {
+) -> Option<SettleResponse> {
     let payload = reask.kept().payload();
     // Text that did not parse: there is nothing to send. Dropping `reask` gives it back.
     if payload.is_null() {
@@ -675,17 +697,11 @@ async fn ask_again(
     let offered = reask.kept().offered().clone();
     // The wallet the money comes from, for the line if the client leaves.
     let from = payload["payload"]["authorization"]["from"].as_str();
-    let from = from.map(str::to_owned);
-    let payer = from.clone();
-    let call = async move {
-        match facilitator {
-            Some(f) => f.settle(&payload, &offered).await,
-            None => Err(FacError::Transport),
-        }
-    };
+    let payer = from.map(str::to_owned);
+    let call = settle(payload, offered);
     let result = settle_in_task(hold, reask, payer, call, report).await;
     match ending_again(&result) {
-        End::Paid(s) => Some((s, from)),
+        End::Paid(s) => Some(s),
         _ => None,
     }
 }
@@ -721,13 +737,23 @@ pub(crate) enum Settled {
     Skipped(SettleNote),
 }
 
-/// What the access log says of a settle result.
+/// What the access log says of a settle result, or of the gate's own answer.
 #[derive(Clone)]
 pub(crate) struct SettleNote {
     pub x402: X402Log,
     /// Settle's, else verify's.
     pub payer: Option<String>,
     pub transaction: Option<String>,
+}
+
+impl From<X402Log> for SettleNote {
+    fn from(x402: X402Log) -> SettleNote {
+        SettleNote {
+            x402,
+            payer: None,
+            transaction: None,
+        }
+    }
 }
 
 impl Settled {
@@ -1439,7 +1465,13 @@ mod tests {
         let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
         // `started` keeps a null payload, what unreadable text reads back as.
         let (buy, reask) = unresolved(&replay);
-        assert_eq!(ask_again(None, (), reask, drop).await, None);
+        let mut calls = 0;
+        let settle = |_, _| {
+            calls += 1;
+            slow_success()
+        };
+        assert_eq!(ask_again(settle, (), reask, drop).await, None);
+        assert_eq!(calls, 0, "a call with no payment");
         assert_eq!(standing(&replay, &buy), Some(Standing::Unresolved(None)));
         let later = SystemTime::now() + Duration::from_secs(anvil_x402::REASK_SECONDS + 1);
         assert!(

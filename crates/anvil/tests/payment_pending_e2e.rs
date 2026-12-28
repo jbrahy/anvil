@@ -453,6 +453,8 @@ async fn a_used_nonce_answer_does_not_open_a_second_charge() {
         assert!(t.fake.settled_only(&first, 2), "{proto:?}");
         let line = t.line(3).await;
         assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        assert_eq!(line["payer"], PAYER, "{line}");
+        assert_eq!(line["payment_transaction"], hash(), "{line}");
         // Asked again later: still only the first.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_page(&t.paid_get("/a", &signature(&required)).await);
@@ -596,21 +598,16 @@ async fn a_resend_after_the_window() {
     let t = setup_tls(Proto::H1, |cfg, _| {
         cfg.replace(
             "[x402]\n",
-            "[x402]\npayment_auth = true\nmax_timeout_seconds = 10\n",
+            "[x402]\npayment_auth = true\nmax_timeout_seconds = 16\n",
         )
     })
     .await;
-    // Just after a second starts, so 7 s is more than the 6 that must remain.
-    let past = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    tokio::time::sleep(Duration::from_millis(
-        1010 - u64::from(past.subsec_millis()),
-    ))
-    .await;
+    // 10 s, well over the 6 that must remain; the challenges are open for 16.
     let valid_before = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 7;
+        + 10;
     let required = t.challenge("/a").await;
     let sig = edited(&signature(&required), |p| {
         p["payload"]["authorization"]["validBefore"] = json!(valid_before.to_string());
@@ -622,11 +619,12 @@ async fn a_resend_after_the_window() {
     let pay = sent(&cred);
     assert_page_auth(&pay_auth(&t, "/b", &pay).await);
 
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    // The authorizations are over, the challenge is not.
+    tokio::time::sleep(Duration::from_secs(12)).await;
     assert_page(&t.paid_get("/a", &sig).await);
     assert_page_auth(&pay_auth(&t, "/b", &pay).await);
     // The challenge has expired too.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
     assert_page_auth(&pay_auth(&t, "/b", &pay).await);
     assert_eq!(t.fake.settles(), 2);
 }
@@ -800,6 +798,7 @@ async fn a_late_payment_is_logged_when_the_site_is_down() {
         assert_page(&t.paid_get("/a", &sig).await);
         let line = t.line(4).await;
         assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["payer"], PAYER, "{line}");
         assert_eq!(the_sale(&t, 4).await["status"], 502, "{proto:?}");
         assert_eq!(t.fake.settles(), 2, "{proto:?}");
     }
@@ -835,5 +834,146 @@ async fn a_late_payment_for_a_customer_who_left_is_named_once() {
             Proto::H2 => 0,
         };
         assert_eq!(sales, want, "{proto:?}: {lines:?}");
+    }
+}
+
+/// A settle answer that names no payer.
+fn nameless(success: bool, reason: &str, transaction: &str) -> Answer {
+    Answer::Json(json!({
+        "success": success,
+        "errorReason": reason,
+        "transaction": transaction,
+        "network": "eip155:8453",
+    }))
+}
+
+/// A `pending` line with the payer and the hash.
+fn assert_pending_line(line: &Value) {
+    assert_eq!(line["x402"], "pending", "{line}");
+    assert_eq!(line["payer"], PAYER, "{line}");
+    assert_eq!(line["payment_transaction"], hash(), "{line}");
+}
+
+/// Regression: a hash first named when the payment is asked about again is on no line, so
+/// a refund by hand has nothing to go on. The payer is named also when the facilitator
+/// does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hash_named_only_on_asking_again_is_logged() {
+    for proto in PROTOS {
+        for new_payment in [false, true] {
+            let t = setup(proto).await;
+            let late = nameless(false, "settlement_pending", &hash());
+            t.fake.script(vec![valid()], vec![Answer::Drop, late]);
+            let required = t.challenge("/a").await;
+            let first = signature(&required);
+            let r = t.paid_get("/a", &first).await;
+            assert_pending_x402(&r, "settle_outcome_unknown", "");
+            assert!(t.line(2).await.get("payment_transaction").is_none());
+            let again = if new_payment {
+                signature(&required)
+            } else {
+                first.clone()
+            };
+            let r = t.paid_get("/a", &again).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+            assert_pending_line(&t.line(3).await);
+        }
+
+        let t = setup_auth(proto).await;
+        let late = nameless(false, "settlement_pending", &hash());
+        t.fake.script(vec![valid()], vec![Answer::Drop, late]);
+        let pay = new_credential(&t, "/a").await;
+        assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
+        assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
+        let line = t.line(3).await;
+        assert_pending_line(&line);
+        assert_eq!(line["payment_protocol"], "payment", "{line}");
+    }
+}
+
+/// Regression: requests that come while the payment is being asked about each ask too, or
+/// one of them has its own authorization settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_ask_while_others_wait() {
+    for proto in PROTOS {
+        for new_payment in [false, true] {
+            let t = Arc::new(setup(proto).await);
+            let slow = Duration::from_secs(1);
+            let paid = json!({
+                "success": true,
+                "payer": PAYER,
+                "transaction": settled_hash(),
+                "network": "eip155:8453",
+            });
+            t.fake
+                .script(vec![valid()], vec![pending(), Answer::Slow(slow, paid)]);
+            let required = t.challenge("/a").await;
+            let first = signature(&required);
+            let r = t.paid_get("/a", &first).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+            let other = if new_payment {
+                signature(&required)
+            } else {
+                first.clone()
+            };
+            let both = [first.clone(), other].map(|sig| {
+                let t = t.clone();
+                tokio::spawn(async move { t.paid_get("/a", &sig).await })
+            });
+            let mut pages = 0;
+            for task in both {
+                let r = task.await.unwrap();
+                if r.status == 200 {
+                    pages += 1;
+                } else {
+                    assert_pending_x402(&r, "settlement_pending", &hash());
+                }
+            }
+            assert_eq!(pages, 1, "{proto:?} new payment: {new_payment}");
+            assert!(t.fake.settled_only(&first, 2), "{proto:?}: asked twice");
+        }
+    }
+}
+
+/// Regression: a reload while a payment is unresolved loses it, or what was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolved_payment_survives_reload() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake.script(vec![valid()], vec![pending()]);
+        let sig = signature(&t.challenge("/a").await);
+        let r = t.paid_get("/a", &sig).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        let second = fake(&t.ca).await;
+        let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
+        std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        assert_page(&t.paid_get("/a", &sig).await);
+        assert!(second.settled_only(&sig, 1), "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+    }
+}
+
+/// Regression: a new payment answered pending keeps its authorization used up, though
+/// nothing was sent for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_answered_pending_stays_usable() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake
+            .script(vec![valid()], vec![pending(), pending(), settled()]);
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        let second = signature(&required);
+        for sig in [&first, &second] {
+            let r = t.paid_get("/a", sig).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_page(&t.paid_get("/a", &first).await);
+        let verified = t.fake.verifies();
+        assert_page(&t.paid_get("/a", &second).await);
+        assert_eq!(t.fake.verifies(), verified + 1, "{proto:?}: not checked");
+        assert!(t.fake.settled_only(&first, 3), "{proto:?}");
     }
 }
