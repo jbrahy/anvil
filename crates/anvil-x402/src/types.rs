@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 /// Settings needed to construct one payment offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub struct PaymentRequirements {
 }
 
 /// An x402 v2 payment challenge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequired {
     pub x402_version: u32,
@@ -43,6 +44,18 @@ pub struct PaymentRequired {
     pub accepts: Vec<PaymentRequirements>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Value>,
+}
+
+/// Leaves `extensions` out: it carries the ticket.
+impl fmt::Debug for PaymentRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaymentRequired")
+            .field("x402_version", &self.x402_version)
+            .field("error", &self.error)
+            .field("resource", &self.resource)
+            .field("accepts", &self.accepts)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The extension of an offer that carries a ticket. x402 clients send it back with the
@@ -73,7 +86,7 @@ pub fn ticket_extension(ticket: &str) -> Value {
 /// A client's signed payment authorization (the decoded `PAYMENT-SIGNATURE`). Only the
 /// members modeled here are read; any other top-level member is ignored by this type, not
 /// refused, and stays in the parsed JSON forwarded to the facilitator (see
-/// `local::decode_signature`). Only the inner `payload` is held to an exact shape: the
+/// `local::decode_signature`), except anvil's ticket (`local::take_ticket`). Only the inner `payload` is held to an exact shape: the
 /// EIP-3009 `signature` and `authorization` (`local::local_check`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,5 +145,29 @@ pub fn offer(settings: &OfferSettings, amount_atomic: u64, url: &str) -> Payment
             }),
         }],
         extensions: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression caught: an offer printed with `{:?}` showing its ticket.
+    #[test]
+    fn debug_leaves_the_ticket_out() {
+        let settings = OfferSettings {
+            network: "n".into(),
+            asset: "a".into(),
+            pay_to: "p".into(),
+            max_timeout_seconds: 60,
+            asset_name: "USDC".into(),
+            asset_version: "2".into(),
+        };
+        let mut terms = offer(&settings, 1, "https://a.test/x");
+        terms.extensions = Some(ticket_extension("0123456789abcdef0123456789abcdef"));
+        let shown = format!("{terms:?}");
+        assert!(shown.starts_with("PaymentRequired {"), "not the offer");
+        assert!(!shown.contains("0123456789abcdef"), "the ticket is shown");
+        assert!(!shown.contains("extensions"), "extensions are shown");
     }
 }
