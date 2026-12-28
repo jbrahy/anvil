@@ -5325,6 +5325,10 @@ Supported: one-time charges with an EIP-3009 authorization. Not supported: Permi
 or hashes sent by the client, splits, sessions, other payment methods, and methods other than
 `GET` and `HEAD`. `Accept-Payment` is ignored: there is one offer.
 
+One difference from the draft: it has the client sign the nonce `keccak256(id + realm)`, but the
+authors' TypeScript and Python libraries sign `keccak256(["id","realm"])`, the hash of that JSON.
+anvil accepts either. Each names one challenge.
+
 Two limits to know. A credential may be 8192 bytes, and it holds the page's URL, so a URL of a few
 thousand bytes can be paid for by x402 only. And anvil records each authorization, not each
 challenge: until it expires, a second payer can also pay for the same page with one challenge. Each
