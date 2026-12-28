@@ -3517,9 +3517,10 @@ on `term` do not see click failures; the stderr line below gives the reason. Whe
 answers in place of the handler (503 `handler_limit`, 504 `handler_timeout`, 500
 `internal`) the line has `outcome` `error`, and still the `handler` key. On a paid route
 the key and `outcome` `handler` are there even when the handler was never called: a 402
-from the payment gate (`x402` `challenged`, `invalid`, `pending` or `facilitator_error`), or its 405
+from the payment gate (`x402` `challenged`, `invalid` or `facilitator_error`), or its 405
 (`method_not_allowed`), never reached
-it, so check the `x402` field. Each call with a valid method and token that runs to its end
+it, so check the `x402` field. A `pending` line can be either: the gate answers it without
+the handler for an earlier payment, and after it when this request's own settle ends that way. Each call with a valid method and token that runs to its end
 also writes one `INFO` line to stderr:
 
 ```text
@@ -5167,6 +5168,8 @@ Anvil can answer a detected bot with `402 Payment Required` and serve it only af
 [x402](https://www.x402.org) payment, checked with a facilitator.
 Before any real use, run the one manual check against a real facilitator on a test network:
 [`docs/x402-testnet.md`](x402-testnet.md).
+`bash scripts/testnet-check.sh` runs it; after each payment it also asks for the page again,
+which must cost nothing.
 Nothing is charged unless a rule says so, and no test or demo here contacts a real facilitator.
 
 ### What is charged
@@ -5362,7 +5365,7 @@ library could pay again by itself.
 
 | Client | Status | Headers | Body |
 |---|---|---|---|
-| x402 | 402 | `PAYMENT-RESPONSE` with `errorReason` `settlement_pending` and the transaction hash, or `settle_outcome_unknown` when there is no hash; `Retry-After: 5`; no `PAYMENT-REQUIRED`, no `WWW-Authenticate` | `{"error": <that reason>}` |
+| x402 | 402 | `PAYMENT-RESPONSE` with `errorReason` `settlement_pending` and the transaction hash, or `settle_outcome_unknown` when there is no hash; `Retry-After: 5`; `Cache-Control: no-store`; no `PAYMENT-REQUIRED`, no `WWW-Authenticate` | `{"error": <that reason>}` |
 | `Payment` | 500 | `Retry-After: 5`; `Cache-Control: no-store`; no challenge | Problem Details of type `internal-payment-error`; `detail` has the facilitator's reason and the hash, if any |
 
 Both statuses count toward `http_err_rate` in a [stick table](#rate-limits-and-tarpit), so a rule
@@ -5395,15 +5398,19 @@ the ordinary `paid` or `pending`. The stderr line is best effort. **None is writ
 #### Refunds by hand
 
 - A collected payment has **one** `paid` line in the access log, on the request that collected it
-  or first learned of it. It can sit beside a 5xx `status`: the money was collected and the site
-  then failed. Later visits served the page log `repeat`. The exception is a client that left,
+  or first learned of it. It can sit beside a 4xx or 5xx `status`: the money was collected and the
+  site then failed. Later visits that were served the page log `repeat`. The exception is a client that left,
   above: then the stderr line may be the only record.
-- Start from every `pending` line, and every "after the client left" stderr line. A `pending` line
-  has the payer and, once the facilitator named one, the transaction in `payment_transaction`.
-- It is settled business if a later `paid` or `repeat` line has the same transaction, or else the
-  same payer, host and path within the record's time. The log holds no query string, and the hash
-  can differ when the facilitator is asked again.
-- For the rest, `pending` does not mean the money was taken. Check on chain for the transaction,
+- Start from every `pending` line, every "after the client left" stderr line, and every `paid`
+  line with a 4xx or 5xx `status`. A `pending` line has the payer and, once the facilitator named
+  one, the transaction in `payment_transaction`.
+- The customer got the page, and there is nothing to refund, if a later line is a `repeat`, or a
+  `paid` with a 2xx or 3xx `status`, with the same transaction, or else the same payer, host and
+  path within the record's time. The log holds no query string, and the hash can differ when the
+  facilitator is asked again.
+- Of the rest, a `paid` line, or a stderr line saying `paid`, means the money was taken and no
+  page is known to have arrived: refund it.
+- `pending` does not mean the money was taken. Check on chain for the transaction,
   or for a transfer from the payer to `pay_to`. If it happened and the page was not served,
   refund it.
 
