@@ -2330,8 +2330,8 @@ error. After startup, then:
 - no new port below 1024 can be bound (on a host where such ports need privilege), by a reload or
   by an upgrade that was not handed the socket;
 - a root anvil can no longer read other users' files that their mode denies it. Certificates load
-  before the drop, so startup can succeed where a later reload fails. The x402 credentials file is
-  read after the drop.
+  before the drop, so startup can succeed where a later reload fails. The x402 credentials and
+  challenge key files are read after the drop.
 
 **anvil does not change user.** `[global] user` is accepted and not applied. An anvil started as
 root stays uid 0: it keeps ownership of root's files (it logs a warning saying so), and only
@@ -5263,7 +5263,7 @@ until it has allowed the request.
 6. Anvil strips `PAYMENT-REQUIRED` and `PAYMENT-RESPONSE` from the upstream's response on a gated
    request (only anvil writes them), and removes `PAYMENT-SIGNATURE` before the request goes upstream,
    so the upstream never sees a bearer payment authorization.
-7. Every payment `402` carries `Cache-Control: no-store`. A paid answer gets `private` added to its
+7. Every refusal of a payment carries `Cache-Control: no-store`. A paid answer gets `private` added to its
    `Cache-Control`, whatever the upstream or a `set_header` rule wrote there, and loses the headers
    that would tell one shared cache otherwise: `CDN-Cache-Control` and any name ending in it,
    `Surrogate-Control`, `Edge-Control` and `X-Accel-Expires`. So a shared cache in front of anvil that
@@ -5278,7 +5278,7 @@ until it has allowed the request.
 | Replay record full | 402 | `replay_full` |
 | Facilitator error, timeout or in-flight cap | 402 | `facilitator_error` |
 | Verified, 2xx or 3xx, settle succeeded | the response | `paid` |
-| Verified, settle failed | 402 | `settle_failed` |
+| Verified, settle failed | 402 (500 to a [`Payment`](#the-payment-scheme) client that may have been charged) | `settle_failed` |
 | Verified, 4xx or 5xx | the response | `not_settled` |
 
 The access log never holds a payment header, a payload, a signature, a token or a credential.
@@ -5304,8 +5304,7 @@ x402 clients keep working. anvil follows
 [`draft-httpauth-payment-01`](https://datatracker.ietf.org/doc/draft-httpauth-payment/) with the
 `evm` method (`draft-evm-charge-00`), as they stood on 2026-12-27. Both are drafts and may change.
 
-- Every `402` of the gate then carries a `WWW-Authenticate: Payment` challenge beside the x402
-  offer, good for `max_timeout_seconds`. The body is Problem Details (`application/problem+json`),
+- Every `402` that offers x402 then carries a `WWW-Authenticate: Payment` challenge beside it, good for `max_timeout_seconds`. The body is Problem Details (`application/problem+json`),
   except after a payment sent by x402.
 - The client answers in `Authorization: Payment <credential>`. If its request already carried
   another scheme there (a login), the challenge asks for `Payment-Authorization` instead, and the
@@ -5334,10 +5333,11 @@ thousand bytes can be paid for by x402 only. And anvil records each authorizatio
 challenge: until it expires, a second payer can also pay for the same page with one challenge. Each
 is charged, and no authorization is charged twice.
 
-A settle whose outcome is unknown is a `402` whose `detail` starts with `settle_outcome_unknown`;
-one that failed but named a transaction has it in `detail`. Both say the payment may have gone through.
-The scheme has that `402` carry a new challenge too, so an agent that pays again without checking
-the chain may pay twice.
+A payment that may have gone through although settling failed (no answer from the facilitator, or a
+failure that names a transaction) is a `500` of type `internal-payment-error`, not a `402`: its
+`detail` has the transaction, if there is one, and says to check before paying again. A `402` must
+carry a new challenge, and client libraries pay that at once: mppx 0.24.2 paid three times in one
+call. For any other refusal nothing was charged, and the client gets a `402`.
 
 #### Challenge keys
 
@@ -5347,10 +5347,12 @@ the challenges sent before it, and clients get a new one. Several nodes behind o
 same key:
 
 ```bash
-(umask 077; openssl rand -base64 32 > /etc/anvil/challenge.keys)
+sudo -u anvil sh -c 'umask 077; openssl rand -base64 32 > /etc/anvil/challenge.keys'
 ```
 
-The file holds one key a line, 1 to 4 of them, each base64 of 32 to 64 bytes. It must be readable by
+Make it as the user anvil runs as (`anvil` here), in a directory that user can write to, or make it
+elsewhere and `chown` it: a file only root can read passes `anvil validate` run as root, and then
+anvil cannot start or reload. The file holds one key a line, 1 to 4 of them, each base64 of 32 to 64 bytes. It must be readable by
 its owner only, and is read at startup and on reload. The first line signs and every line verifies.
 To replace a key, on every node: add the new one as the last line and reload, then move it to the
 top and reload, then remove the old one after `max_timeout_seconds`.

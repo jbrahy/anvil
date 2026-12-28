@@ -441,7 +441,8 @@ pub(crate) enum Settled {
         receipt: (HeaderName, HeaderValue),
         payer: Option<String>,
     },
-    /// Discard the response and send this 402 instead.
+    /// Discard the response and send this instead: a 402, or a 500 to a `Payment` client
+    /// whose payment may have gone through.
     Failed {
         parts: LocalParts,
         payer: Option<String>,
@@ -527,26 +528,32 @@ pub(crate) async fn settle(
         .get_or_insert_with(|| "settle failed".to_owned())
         .clone();
     let payer = answer.payer.clone().or_else(|| paid.payer.clone());
-    let auth = auth_terms(rt, &paid.offered, &paid.url);
-    let fresh = challenge_header(rt, auth.as_ref(), facts);
-    let (own, problem) = match &paid.via {
-        Via::X402 => (Some((PAYMENT_RESPONSE, encode_header(&answer))), None),
-        Via::Payment(_) => {
-            let busy = reason == BUSY;
-            let retry = busy.then_some((RETRY_AFTER, RETRY_SECONDS));
-            // The scheme has a 402 carry a fresh challenge, which an agent may pay.
-            if reason == UNKNOWN || !answer.transaction.is_empty() {
-                if !answer.transaction.is_empty() {
-                    reason = format!("{reason}: {}", answer.transaction);
-                }
-                reason.push_str(": this payment may have gone through, check before paying again");
-            }
-            (retry, Some("verification-failed"))
-        }
+    let Via::Payment(_) = &paid.via else {
+        // As without `payment_auth`: a challenge here would be one more way to pay again.
+        let value = (PAYMENT_RESPONSE, encode_header(&answer));
+        let status = StatusCode::PAYMENT_REQUIRED;
+        let parts = payment_parts(status, decision, facts, [value], &reason, None);
+        return Settled::Failed { parts, payer };
     };
-    let headers = own.into_iter().chain(fresh);
-    let status = StatusCode::PAYMENT_REQUIRED;
-    let parts = payment_parts(status, decision, facts, headers, &reason, problem);
+    let parts = if reason == UNKNOWN || !answer.transaction.is_empty() {
+        // A 402 has to carry a fresh challenge, and client libraries pay that at once, by
+        // themselves: up to three charges for one call. So a 500, with nothing to pay.
+        if !answer.transaction.is_empty() {
+            reason = format!("{reason}: {}", answer.transaction);
+        }
+        reason.push_str(": this payment may have gone through, check before paying again");
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        let problem = Some("internal-payment-error");
+        payment_parts(status, decision, facts, [], &reason, problem)
+    } else {
+        let auth = auth_terms(rt, &paid.offered, &paid.url);
+        let fresh = challenge_header(rt, auth.as_ref(), facts);
+        let retry = (reason == BUSY).then_some((RETRY_AFTER, RETRY_SECONDS));
+        let headers = fresh.into_iter().chain(retry);
+        let status = StatusCode::PAYMENT_REQUIRED;
+        let problem = Some("verification-failed");
+        payment_parts(status, decision, facts, headers, &reason, problem)
+    };
     Settled::Failed { parts, payer }
 }
 

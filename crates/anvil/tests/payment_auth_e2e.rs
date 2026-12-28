@@ -297,46 +297,58 @@ async fn an_authorization_is_charged_once() {
     }
 }
 
-/// Regression: a refusal by the facilitator that serves the page, sends a receipt, or tells
-/// an agent to pay again although the first payment may have gone through.
+/// Regression: a refusal by the facilitator that serves the page or sends a receipt; or an
+/// answer a client library pays again by itself (a 402 with a challenge) although the first
+/// payment may have gone through: one call would be charged several times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn facilitator_failures() {
+    let signature = "invalid_exact_evm_payload_signature";
     for proto in PROTOS {
         let t = setup_auth(proto).await;
         let on_chain = Answer::Json(json!({
             "success": false, "errorReason": "late", "transaction": "0xfeed", "network": "n",
         }));
-        for (verify, settle, detail, retry) in [
-            (
-                invalid(),
-                settled(),
-                "invalid_exact_evm_payload_signature",
-                false,
-            ),
-            (Answer::Drop, settled(), "", true),
-            (
-                valid(),
-                settle_refused("insufficient_funds"),
-                "insufficient_funds",
-                false,
-            ),
-            (valid(), Answer::Drop, "may have gone through", false),
+        let maybe = "may have gone through";
+        for (verify, settle, status, detail, retry) in [
+            (invalid(), settled(), 402, signature, false),
+            (Answer::Drop, settled(), 402, "", true),
+            (valid(), settle_refused("no_funds"), 402, "no_funds", false),
+            (valid(), Answer::Drop, 500, maybe, false),
             (
                 valid(),
                 on_chain,
+                500,
                 "0xfeed: this payment may have gone through",
                 false,
             ),
         ] {
             t.fake.script(vec![verify], vec![settle]);
-            let pay = sent(&credential(&challenge(&bot(&t, "/a", &[]).await)));
+            let first = bot(&t, "/a", &[]).await;
+            let pay = sent(&credential(&challenge(&first)));
             let r = bot(&t, "/a", &[("authorization", &pay)]).await;
-            assert_eq!(problem(&r), "verification-failed", "{proto:?}");
-            challenge(&r);
+            assert_eq!(r.status, status, "{proto:?}: {r:?}");
+            if status == 402 {
+                assert_eq!(problem(&r), "verification-failed", "{proto:?}");
+                challenge(&r);
+            } else {
+                assert_eq!(problem(&r), "internal-payment-error", "{proto:?}");
+                assert_eq!(r.header("cache-control"), Some("no-store"));
+                assert!(r.header("www-authenticate").is_none(), "{r:?}");
+                assert!(r.header("payment-required").is_none(), "{r:?}");
+            }
             assert!(r.text().contains(detail), "{proto:?}: {r:?}");
             assert_eq!(r.header("retry-after").is_some(), retry, "{r:?}");
             assert!(r.header("payment-receipt").is_none(), "{r:?}");
             assert!(!r.text().contains(UPSTREAM_BODY));
+
+            // The same by x402: as without the option, so no challenge to pay by instead.
+            if t.fake.settles() > 0 {
+                let sig = common::x402::signature(&first.decoded("payment-required"));
+                let r = t.paid_get("/a", &sig).await;
+                assert_eq!(r.status, 402, "{r:?}");
+                assert_eq!(r.decoded("payment-response")["success"], false);
+                assert!(r.header("www-authenticate").is_none(), "{r:?}");
+            }
         }
         // Not charged, so no receipt; and one the origin made up is dropped.
         t.fake.script(vec![valid()], vec![settled()]);
