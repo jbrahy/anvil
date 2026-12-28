@@ -234,8 +234,9 @@ async fn an_authorization_is_charged_once() {
         }
         statuses.sort_unstable();
         assert_eq!(statuses, [200, 402], "{proto:?}");
+        // Sent again later it is the page paid for, at no charge.
         let r = bot(&t, "/a", &[("authorization", &pay)]).await;
-        assert_eq!(problem(&r), "invalid-challenge", "{proto:?}");
+        assert_eq!(r.status, 200, "{proto:?}: status {}", r.status);
 
         // The same signed message as an x402 payment.
         let required = first.decoded("payment-required");

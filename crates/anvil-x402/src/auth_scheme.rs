@@ -9,6 +9,7 @@
 //! the checked fields goes along.
 
 use crate::local::MAX_SIGNATURE_HEADER_BYTES;
+use crate::replay::{ReplayKey, key_of};
 use crate::types::{PaymentPayload, PaymentRequirements, ResourceInfo};
 use aws_lc_rs::hmac;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -302,6 +303,11 @@ impl Credential {
     /// The id of the challenge it answers.
     pub fn id(&self) -> &str {
         &self.challenge.id
+    }
+
+    /// The authorization it names, before any check of it.
+    pub fn replay_key(&self) -> Option<ReplayKey> {
+        key_of(&self.payload).map(|(key, _)| key)
     }
 }
 

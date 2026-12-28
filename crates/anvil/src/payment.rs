@@ -23,18 +23,25 @@
 //! what: a second authorization from that payer for the same page is not settled while the
 //! first is unresolved (the client is told it is pending) or once it was paid (the page
 //! again, at no charge).
+//!
+//! So a paid page can be had again for 10 minutes, two ways: the same payment with its
+//! ticket or challenge id, before any check of it, and a new payment from the same wallet,
+//! once verify says it is valid. While the first is unresolved, either asks the facilitator
+//! about it again, with the payment sent then and never with anything the client sent since.
 
 use crate::access_log::{OutcomeKind, PaymentProtocol, X402Log};
 use crate::core::{LocalParts, error_parts};
 use crate::drain::{Drain, note};
 use crate::runtime::Runtime;
 use anvil_policy::{CompiledX402, Decision, Outcome, RequestFacts};
-use anvil_x402::auth_scheme::{self, AuthReject, PAYMENT_AUTHORIZATION, PAYMENT_RECEIPT, Terms};
+use anvil_x402::auth_scheme::{
+    self, AuthReject, Credential, PAYMENT_AUTHORIZATION, PAYMENT_RECEIPT, Terms,
+};
 use anvil_x402::{
-    Begin, Claim, End, FacError, Kept, LocalReject, OfferSettings, PaymentPayload, PaymentRequired,
-    PaymentRequirements, Purchase, ReplayRefusal, Secret, SettleResponse, Settling, Standing,
-    decode_signature, encode_header, local_check, offer, replay_key, take_ticket, ticket,
-    ticket_extension,
+    Begin, Claim, End, FacError, Facilitator, Kept, LocalReject, OfferSettings, PaymentPayload,
+    PaymentRequired, PaymentRequirements, Purchase, Reask, ReplayKey, ReplayRefusal, Secret,
+    SettleResponse, Settling, Standing, decode_signature, encode_header, local_check, offer,
+    replay_key, take_ticket, ticket, ticket_extension,
 };
 use bytes::Bytes;
 use http::header::{
@@ -297,25 +304,58 @@ fn problem(reject: LocalReject) -> &'static str {
     }
 }
 
-/// A `Payment` credential as the x402 payment it stands for, checked against the challenge
-/// it answers, with the hash of that challenge's id, or why not: the note and the problem
-/// type. `auth` is `None` on plain http.
+/// A `Payment` credential as decoded, nothing checked, or why not: the note and the
+/// problem type. `auth` is `None` on plain http.
 fn read_credential(
     rt: &Runtime,
     value: &HeaderValue,
     alternate: bool,
     auth: Option<&Terms<'_>>,
-) -> Result<(PaymentPayload, Value, Via, Secret), (String, &'static str)> {
-    let refused = |r: AuthReject| (r.to_string(), r.problem());
-    let (Some(keys), Some(auth)) = (&rt.challenge_keys, auth) else {
+) -> Result<Credential, (String, &'static str)> {
+    if rt.challenge_keys.is_none() || auth.is_none() {
         let note = "payment credentials are accepted over https only";
         return Err((note.to_owned(), "invalid-challenge"));
+    }
+    auth_scheme::decode(value, alternate).map_err(|r| (r.to_string(), r.problem()))
+}
+
+/// The x402 payment `credential` stands for, checked against the challenge it answers.
+fn check_credential(
+    rt: &Runtime,
+    credential: &Credential,
+    auth: Option<&Terms<'_>>,
+) -> Result<(PaymentPayload, Value), (String, &'static str)> {
+    let (Some(keys), Some(auth)) = (&rt.challenge_keys, auth) else {
+        // `read_credential` let none through without these.
+        let r = AuthReject::UnknownChallenge;
+        return Err((r.to_string(), r.problem()));
     };
-    let credential = auth_scheme::decode(value, alternate).map_err(refused)?;
-    let (payload, raw) =
-        auth_scheme::check(keys, &credential, auth, SystemTime::now()).map_err(refused)?;
-    let id = credential.id();
-    Ok((payload, raw, Via::Payment(id.to_owned()), Secret::of(id)))
+    auth_scheme::check(keys, credential, auth, SystemTime::now())
+        .map_err(|r| (r.to_string(), r.problem()))
+}
+
+/// A payment as read from the request, not yet checked.
+enum Read {
+    /// With the hash of its ticket, if it carries one.
+    X402(PaymentPayload, Value, Option<Secret>),
+    Payment(Credential),
+}
+
+impl Read {
+    /// What names its own record: the authorization, the hash of its ticket or challenge
+    /// id, and how it came in.
+    fn named(&self) -> Option<(ReplayKey, Secret, Via)> {
+        match self {
+            Read::X402(payment, _, ticket) => {
+                let (key, _) = replay_key(payment).ok()?;
+                Some((key, (*ticket)?, Via::X402))
+            }
+            Read::Payment(c) => {
+                let via = Via::Payment(c.id().to_owned());
+                Some((c.replay_key()?, Secret::of(c.id()), via))
+            }
+        }
+    }
 }
 
 /// Why a 402 with an offer is sent.
@@ -403,6 +443,7 @@ pub(crate) async fn gate(
         return Gate::Challenge(parts, X402Log::FacilitatorError, None);
     };
     let url = resource_url(scheme, facts, host_header);
+    let buy = Purchase::new(facts.method.as_str(), &url, facts.query);
     let mut terms = offer(&settings(x), payment.amount_atomic, &url);
     let offered = terms.accepts[0].clone();
     let auth = auth_terms(rt, &offered, &url);
@@ -435,23 +476,59 @@ pub(crate) async fn gate(
     let read = match (credential, signature) {
         (None, None) => return refuse(None, None, "payment-required", X402Log::Challenged),
         (Some((value, alternate)), _) => read_credential(rt, value, alternate, auth.as_ref())
-            .map(|(payload, raw, via, id)| (payload, raw, via, Some(id)))
+            .map(Read::Payment)
             .map_err(|(note, problem)| (PaymentProtocol::Payment, note, problem)),
-        // Checked here: `x402Version`, the `accepted` terms against the offer, and the inner
-        // `payload` (exactly EIP-3009). Other top-level members are not checked; they reach
-        // the facilitator in `raw`, the parsed JSON, all but anvil's ticket.
+        // Checked below: `x402Version`, the `accepted` terms against the offer, and the
+        // inner `payload` (exactly EIP-3009). Other top-level members are not checked; they
+        // reach the facilitator in `raw`, the parsed JSON, all but anvil's ticket.
         (None, Some(header)) => decode_signature(header)
             .map(|(payload, mut raw)| {
                 let ticket = take_ticket(&mut raw);
-                (payload, raw, Via::X402, ticket)
+                Read::X402(payload, raw, ticket)
             })
             .map_err(|r| (PaymentProtocol::X402, r.to_string(), "malformed-credential")),
     };
-    let (payload, raw, via, secret) = match read {
-        Ok(p) => p,
+    let read = match read {
+        Ok(r) => r,
         Err((sent, note, problem)) => {
             return refuse(Some(sent), Some(note), problem, X402Log::Invalid);
         }
+    };
+    // The same payment again, before any check of it: its own window is over long before
+    // its record is. Anything that does not match goes on as if there were no record.
+    if let Some((key, secret, via)) = read.named()
+        && let Some(standing) = replay.same_payment(&key, &buy, &secret, SystemTime::now())
+    {
+        let look = || replay.same_payment(&key, &buy, &secret, SystemTime::now());
+        let ask = || replay.reask(&key, &buy, SystemTime::now());
+        return match resolve(rt, drain, standing, look, ask).await {
+            Ok(prior) => Gate::Verified(Box::new(Verified {
+                payload: Value::Null,
+                offered,
+                url,
+                via,
+                payer: None,
+                buy,
+                secret: Some(secret),
+                claim: None,
+                prior: Some(prior),
+                drain: drain.clone(),
+            })),
+            Err(last) => still_pending(&via, last.as_ref(), &offered, decision, facts),
+        };
+    }
+    let (payload, raw, via, secret) = match read {
+        Read::X402(payload, raw, ticket) => (payload, raw, Via::X402, ticket),
+        Read::Payment(c) => match check_credential(rt, &c, auth.as_ref()) {
+            Ok((payload, raw)) => {
+                let secret = Some(Secret::of(c.id()));
+                (payload, raw, Via::Payment(c.id().to_owned()), secret)
+            }
+            Err((note, problem)) => {
+                let sent = Some(PaymentProtocol::Payment);
+                return refuse(sent, Some(note), problem, X402Log::Invalid);
+            }
+        },
     };
     let sent = Some(via.protocol());
     let now = SystemTime::now();
@@ -486,18 +563,106 @@ pub(crate) async fn gate(
                 .unwrap_or_else(|| "payment invalid".to_owned());
             refuse(sent, Some(reason), "verification-failed", X402Log::Invalid)
         }
-        Ok(v) => Gate::Verified(Box::new(Verified {
-            buy: Purchase::new(facts.method.as_str(), &url, facts.query),
-            payload: raw,
-            offered,
-            url,
-            via,
-            payer: v.payer,
-            secret,
-            claim: Some(claim),
-            prior: None,
-            drain: drain.clone(),
-        })),
+        Ok(v) => {
+            // A new payment from a wallet that has a record for this page, now that the
+            // wallet is proven (the record is the authorization's payer's, never the
+            // facilitator's text): it is not settled, and its claim is dropped.
+            let (claim, prior) = match replay.earlier(&key, &buy, SystemTime::now()) {
+                None => (Some(claim), None),
+                Some(standing) => {
+                    drop(claim);
+                    let look = || replay.earlier(&key, &buy, SystemTime::now());
+                    let ask = || replay.reask(&key, &buy, SystemTime::now());
+                    match resolve(rt, drain, standing, look, ask).await {
+                        Ok(prior) => (None, Some(prior)),
+                        Err(last) => {
+                            return still_pending(&via, last.as_ref(), &offered, decision, facts);
+                        }
+                    }
+                }
+            };
+            Gate::Verified(Box::new(Verified {
+                buy,
+                payload: raw,
+                offered,
+                url,
+                via,
+                payer: v.payer,
+                secret,
+                claim,
+                prior,
+                drain: drain.clone(),
+            }))
+        }
+    }
+}
+
+/// The gate's answer while a payment made before is unresolved.
+fn still_pending(
+    via: &Via,
+    last: Option<&SettleResponse>,
+    offered: &PaymentRequirements,
+    decision: &Decision,
+    facts: &RequestFacts<'_>,
+) -> Gate {
+    let parts = pending_parts(via, last, &offered.network, decision, facts);
+    Gate::Challenge(parts, X402Log::Pending, Some(via.protocol()))
+}
+
+/// How a record found for this request comes out: `Ok` once paid, else `Err` with what was
+/// last said of the payment. An unresolved one is asked about again if `ask` allows it now;
+/// `look` reads the record afresh, since another request may have settled the matter.
+async fn resolve(
+    rt: &Runtime,
+    drain: &Arc<Drain>,
+    standing: Standing,
+    look: impl Fn() -> Option<Standing>,
+    ask: impl FnOnce() -> Option<Reask>,
+) -> Result<SettleResponse, Option<SettleResponse>> {
+    let last = match standing {
+        Standing::Paid(prior) => return Ok(prior),
+        Standing::Settling => return Err(None),
+        Standing::Unresolved(last) => last,
+    };
+    if let Some(reask) = ask()
+        && let Some(paid) = ask_again(rt.facilitator.clone(), drain.hold(), reask, note).await
+    {
+        return Ok(paid);
+    }
+    match look() {
+        Some(Standing::Paid(prior)) => Ok(prior),
+        Some(Standing::Unresolved(newer)) => Err(newer),
+        Some(Standing::Settling) | None => Err(last),
+    }
+}
+
+/// Settles the first payment again, in a task of its own: the answer if it is now paid.
+/// Nothing the client sent since goes into the call.
+async fn ask_again(
+    facilitator: Option<Arc<Facilitator>>,
+    hold: impl Send + 'static,
+    reask: Reask,
+    report: impl FnOnce(String) + Send + 'static,
+) -> Option<SettleResponse> {
+    let payload = reask.kept().payload();
+    // Text that did not parse: there is nothing to send. Dropping `reask` gives it back.
+    if payload.is_null() {
+        return None;
+    }
+    let offered = reask.kept().offered().clone();
+    // The wallet the money comes from, for the line if the client leaves.
+    let from = payload["payload"]["authorization"]["from"].as_str();
+    let payer = from.map(str::to_owned);
+    let call = async move {
+        match facilitator {
+            Some(f) => f.settle(&payload, &offered).await,
+            None => Err(FacError::Transport),
+        }
+    };
+    let result = settle_in_task(hold, reask, payer, call, report).await;
+    match ending_again(&result) {
+        End::Paid(s) => Some(s),
+        _ => None,
     }
 }
 
@@ -688,6 +853,36 @@ fn ending(result: &Result<SettleResponse, FacError>) -> End {
     }
 }
 
+/// How asking again ended. Only success says anything certain: a refusal, "nonce already
+/// used" among them, or no call at all leaves open what became of the first one.
+fn ending_again(result: &Result<SettleResponse, FacError>) -> End {
+    match result {
+        Ok(s) if s.success => End::Paid(s.clone()),
+        Ok(s) => End::Unresolved(Some(s.clone())),
+        Err(_) => End::Unresolved(None),
+    }
+}
+
+/// What one settle call records its end in.
+trait Ask: Send + 'static {
+    const ENDING: fn(&Result<SettleResponse, FacError>) -> End;
+    fn record(self, end: End);
+}
+
+impl Ask for Settling {
+    const ENDING: fn(&Result<SettleResponse, FacError>) -> End = ending;
+    fn record(self, end: End) {
+        self.finish(end, SystemTime::now());
+    }
+}
+
+impl Ask for Reask {
+    const ENDING: fn(&Result<SettleResponse, FacError>) -> End = ending_again;
+    fn record(self, end: End) {
+        self.finish(end, SystemTime::now());
+    }
+}
+
 /// `0x` and 40 hex digits.
 fn is_address(text: &str) -> bool {
     let digits = text.strip_prefix("0x");
@@ -697,8 +892,8 @@ fn is_address(text: &str) -> bool {
 /// The line for a settle that ended with nobody waiting, so the owner can find the payment
 /// to refund it; `None` when nothing was collected. `verified` is verify's payer. Only an
 /// address and a transaction hash get in, whatever the facilitator said.
-fn left_line(result: &Result<SettleResponse, FacError>, verified: Option<&str>) -> Option<String> {
-    let (how, answer) = match ending(result) {
+fn left_line(end: End, verified: Option<&str>) -> Option<String> {
+    let (how, answer) = match end {
         End::Paid(s) => ("paid", Some(s)),
         End::Unresolved(s) => ("pending", s),
         End::NotSent => return None,
@@ -721,7 +916,8 @@ fn left_line(result: &Result<SettleResponse, FacError>, verified: Option<&str>) 
 /// line is reported.
 struct Delivery<R: FnOnce(String)> {
     result: Result<SettleResponse, FacError>,
-    /// Verify's payer.
+    ending: fn(&Result<SettleResponse, FacError>) -> End,
+    /// Verify's payer, or when asking again the kept payment's.
     payer: Option<String>,
     report: Option<R>,
 }
@@ -736,7 +932,7 @@ impl<R: FnOnce(String)> Delivery<R> {
 impl<R: FnOnce(String)> Drop for Delivery<R> {
     fn drop(&mut self) {
         if let Some(report) = self.report.take()
-            && let Some(line) = left_line(&self.result, self.payer.as_deref())
+            && let Some(line) = left_line((self.ending)(&self.result), self.payer.as_deref())
         {
             report(line);
         }
@@ -747,10 +943,10 @@ impl<R: FnOnce(String)> Drop for Delivery<R> {
 /// future is dropped, and then `report`s the line of [`left_line`]. The task keeps `hold`
 /// until both are done: a drain waits for it, up to its own limit. A task that panics or is
 /// cancelled drops `settling`, which leaves the record unresolved, and is answered the same
-/// way.
-async fn settle_in_task<R: FnOnce(String) + Send + 'static>(
+/// way. A first call records through its `Settling`, asking again through its `Reask`.
+async fn settle_in_task<A: Ask, R: FnOnce(String) + Send + 'static>(
     hold: impl Send + 'static,
-    settling: Settling,
+    settling: A,
     payer: Option<String>,
     call: impl Future<Output = Result<SettleResponse, FacError>> + Send + 'static,
     report: R,
@@ -758,11 +954,12 @@ async fn settle_in_task<R: FnOnce(String) + Send + 'static>(
     let (send, receive) = oneshot::channel();
     tokio::spawn(async move {
         let result = call.await;
-        settling.finish(ending(&result), SystemTime::now());
+        settling.record((A::ENDING)(&result));
         let report = Some(report);
         // A failed send hands the delivery back, and dropping it reports.
         drop(send.send(Delivery {
             result,
+            ending: A::ENDING,
             payer,
             report,
         }));
@@ -958,7 +1155,7 @@ mod tests {
         let hash = format!("0x{}", "cd".repeat(32));
         let settle_payer = format!("0x{}", "Ab".repeat(20));
         let verify_payer = format!("0x{}", "12".repeat(20));
-        let line = |result, verified: Option<&str>| left_line(&result, verified);
+        let line = |result, verified: Option<&str>| left_line(ending(&result), verified);
         let mut paid = answered(true, None, &hash);
         paid.payer = Some(settle_payer.clone());
         assert_eq!(
@@ -1128,5 +1325,70 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(standing(&replay, &buy), Some(Standing::Unresolved(None)));
+    }
+
+    /// Regression caught: a refusal on asking again taken as "nothing was collected", which
+    /// drops the record; or anything but success as paid.
+    #[test]
+    fn how_asking_again_ends() {
+        let kind = |result| match ending_again(&result) {
+            End::Paid(_) => "paid",
+            End::Unresolved(_) => "unresolved",
+            End::NotSent => "not sent",
+        };
+        assert_eq!(kind(Ok(answered(true, None, ""))), "paid");
+        let used = "invalid_exact_evm_nonce_already_used";
+        for reason in [Some(used), Some("no_funds"), Some(PENDING), None] {
+            assert_eq!(kind(Ok(answered(false, reason, ""))), "unresolved");
+        }
+        for e in [
+            FacError::Busy,
+            FacError::Timeout,
+            FacError::Transport,
+            FacError::Bad,
+        ] {
+            assert_eq!(kind(Err(e)), "unresolved", "{e:?}");
+        }
+    }
+
+    /// A record left unresolved, and the right to ask about it.
+    fn unresolved(replay: &std::sync::Arc<anvil_x402::ReplaySet>) -> (Purchase, Reask) {
+        let (buy, settling) = started(replay);
+        drop(settling);
+        let reask = replay.reask(&key(2).0, &buy, SystemTime::now());
+        (buy, reask.expect("no ask"))
+    }
+
+    /// Regression caught: asking again dropped with its request, so a success is lost and no
+    /// line names it.
+    #[tokio::test]
+    async fn asking_again_outlives_its_request() {
+        let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
+        let (buy, reask) = unresolved(&replay);
+        let (report, lines) = sink();
+        let request = settle_in_task((), reask, None, slow_success(), report);
+        let left = tokio::time::timeout(Duration::from_millis(10), request).await;
+        assert!(left.is_err(), "the request was not dropped during the call");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let paid = answered(true, None, "0xabc");
+        assert_eq!(standing(&replay, &buy), Some(Standing::Paid(paid)));
+        let line = lines.try_recv().expect("no line");
+        assert!(line.contains(" paid after the client left"), "{line}");
+    }
+
+    /// Regression caught: a kept payment that no longer parses sent to the facilitator as
+    /// null, or the right to ask kept by an ask never made.
+    #[tokio::test]
+    async fn nothing_is_asked_with_no_payment() {
+        let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
+        // `started` keeps a null payload, what unreadable text reads back as.
+        let (buy, reask) = unresolved(&replay);
+        assert_eq!(ask_again(None, (), reask, drop).await, None);
+        assert_eq!(standing(&replay, &buy), Some(Standing::Unresolved(None)));
+        let later = SystemTime::now() + Duration::from_secs(anvil_x402::REASK_SECONDS + 1);
+        assert!(
+            replay.reask(&key(2).0, &buy, later).is_some(),
+            "not given back"
+        );
     }
 }

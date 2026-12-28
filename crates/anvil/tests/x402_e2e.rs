@@ -236,7 +236,8 @@ async fn replayed_payment_refused_after_settle() {
             &format!("0x{}", "AB".repeat(32)),
         );
         for (n, replay) in [&sig, &recased].into_iter().enumerate() {
-            let r = t.paid_get("/a", replay).await;
+            // Without its ticket: a copy of the payment, as read from the chain.
+            let r = t.paid_get("/a", &without_ticket(replay)).await;
             assert_eq!(r.status, 402, "{proto:?}: {r:?}");
             assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
             assert_eq!(
@@ -455,7 +456,8 @@ async fn replay_entry_released_only_when_nothing_charged() {
             "settle_outcome_unknown"
         );
         t.fake.script(vec![valid()], vec![settled()]);
-        let r = t.paid_get("/c", &sig).await;
+        // Without its ticket, as a copy of the payment is.
+        let r = t.paid_get("/c", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -519,7 +521,7 @@ async fn replay_full_refuses_new_payments() {
             "too many payments in progress",
             "{proto:?}"
         );
-        let r = t.paid_get("/a", &first).await;
+        let r = t.paid_get("/a", &without_ticket(&first)).await;
         assert_eq!(
             r.decoded("payment-required")["error"],
             REPLAYED,
@@ -554,7 +556,7 @@ async fn settle_failure_naming_a_transaction_keeps_entry() {
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
         t.fake.script(vec![valid()], vec![settled()]);
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/a", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -711,7 +713,7 @@ async fn cancelled_during_settle_keeps_entry() {
     assert!(line["status"].is_null(), "{line}");
     assert_eq!(line["term"], "client_abort", "{line}");
     t.fake.script(vec![valid()], vec![settled()]);
-    let r = t.paid_get("/a", &sig).await;
+    let r = t.paid_get("/a", &without_ticket(&sig)).await;
     assert_eq!(r.status, 402, "{r:?}");
     assert!(!r.text().contains(UPSTREAM_BODY));
     assert_eq!(r.decoded("payment-required")["error"], REPLAYED);
@@ -731,7 +733,7 @@ async fn replay_record_survives_reload() {
         let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
         std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
         t.anvil.reload.reload().await.unwrap();
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/a", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -830,7 +832,7 @@ async fn log_fields_x402_and_payer() {
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
         t.paid_get("/b", &signature(&required)).await;
         check(7, json!("settle_failed"), json!(PAYER)).await;
-        t.paid_get("/a", &sig).await;
+        t.paid_get("/a", &without_ticket(&sig)).await;
         check(8, json!("replayed"), Value::Null).await;
         let sig = signature(&t.challenge("/broken").await);
         // Logged before the next request, which line 10 must be (a line is written after

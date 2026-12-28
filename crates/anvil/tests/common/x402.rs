@@ -10,6 +10,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -115,6 +116,41 @@ impl Fake {
     pub fn settles(&self) -> usize {
         self.count("/settle")
     }
+
+    /// The JSON body of each call to `suffix`, in order. Never print one: it holds a payment.
+    pub fn sent_to(&self, suffix: &str) -> Vec<Value> {
+        let calls = self.calls.lock().unwrap();
+        let bodies = self.bodies.lock().unwrap();
+        let both = calls.iter().zip(bodies.iter());
+        let to = both.filter(|(path, _)| path.ends_with(suffix));
+        to.map(|(_, body)| body.clone()).collect()
+    }
+
+    /// Whether every settle call carried the authorization of `sig`, and there were `n`.
+    pub fn settled_only(&self, sig: &str, n: usize) -> bool {
+        let nonce = nonce_of(sig);
+        let sent = self.sent_to("/settle");
+        sent.len() == n
+            && sent
+                .iter()
+                .all(|b| b["paymentPayload"]["payload"]["authorization"]["nonce"] == nonce)
+    }
+}
+
+/// The decoded payment of a `PAYMENT-SIGNATURE`.
+pub fn payment_of(sig: &str) -> Value {
+    serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap()
+}
+
+pub fn nonce_of(sig: &str) -> Value {
+    payment_of(sig)["payload"]["authorization"]["nonce"].clone()
+}
+
+/// `sig` with `edit` applied to its payment.
+pub fn edited(sig: &str, edit: impl FnOnce(&mut Value)) -> String {
+    let mut payment = payment_of(sig);
+    edit(&mut payment);
+    STANDARD.encode(payment.to_string())
 }
 
 /// A fake facilitator at `https://127.0.0.1:<port>/base`, its certificate signed by `ca`.
@@ -233,7 +269,7 @@ pub struct T {
 
 /// Bots' GETs are payment-gated at the default price (0.25 USD, 250000 atomic); `/cheap`
 /// costs 0.05 on the site; `/denied` is denied; `/local` is answered locally; the upstream
-/// answers `/broken` with a 500, holds `/held-<n>` until `T::held[n]` opens, and answers
+/// answers `/broken` with a 500 (and `/flaky` with one the second time), holds `/held-<n>` until `T::held[n]` opens, and answers
 /// everything else with `UPSTREAM_BODY`.
 pub fn config_text(
     proto: Proto,
@@ -318,6 +354,8 @@ async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> S
         tokio::sync::watch::channel(false),
     ];
     let opens = [held[0].1.clone(), held[1].1.clone()];
+    // `/flaky` answers 500 to its second request only.
+    let flaky = AtomicUsize::new(0);
     let up = upstream(move |r| {
         let line = r.request_line();
         if let Some(n) = (0..opens.len()).find(|n| line.contains(&format!("/held-{n} "))) {
@@ -328,7 +366,8 @@ async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> S
         // Payment headers no upstream may set on a gated response.
         let forged = "Payment-Response: forged\r\nPayment-Required: forged\r\n";
         let write = |s: String| vec![Step::Write(s.into_bytes())];
-        if line.contains("/broken") {
+        let failing = line.contains("/flaky") && flaky.fetch_add(1, Ordering::SeqCst) == 1;
+        if failing || line.contains("/broken") {
             write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops".into())
         } else if line.contains("/cached") {
             write(format!(
@@ -533,7 +572,7 @@ impl T {
 /// bytes are a placeholder; the fake facilitator decides validity. The offer's `extensions`
 /// are sent back, as clients do.
 pub fn signature(required: &Value) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NONCE: AtomicU64 = AtomicU64::new(1);
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let offer = &required["accepts"][0];

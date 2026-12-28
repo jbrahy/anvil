@@ -92,19 +92,18 @@ fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
 /// The payment's replay key and its `validBefore` (Unix seconds). A `from` that is not `0x`
 /// plus 40 hex digits, or a `nonce` that is not `0x` plus 64, is malformed.
 pub fn replay_key(payment: &PaymentPayload) -> Result<(ReplayKey, u64), LocalReject> {
-    let auth = payment
-        .payload
-        .get("authorization")
-        .and_then(Value::as_object)
-        .ok_or(LocalReject::MalformedAuthorization)?;
-    let field = |k: &str| auth.get(k).and_then(Value::as_str);
-    let payer = field("from").and_then(hex_bytes::<20>);
-    let nonce = field("nonce").and_then(hex_bytes::<32>);
-    let valid_before = field("validBefore").and_then(|v| v.parse::<u64>().ok());
-    match (payer, nonce, valid_before) {
-        (Some(payer), Some(nonce), Some(vb)) => Ok((ReplayKey { payer, nonce }, vb)),
-        _ => Err(LocalReject::MalformedAuthorization),
-    }
+    let auth = payment.payload.get("authorization");
+    auth.and_then(key_of)
+        .ok_or(LocalReject::MalformedAuthorization)
+}
+
+/// [`replay_key`] of the authorization object itself.
+pub(crate) fn key_of(authorization: &Value) -> Option<(ReplayKey, u64)> {
+    let field = |k: &str| authorization.get(k).and_then(Value::as_str);
+    let payer = field("from").and_then(hex_bytes::<20>)?;
+    let nonce = field("nonce").and_then(hex_bytes::<32>)?;
+    let valid_before = field("validBefore").and_then(|v| v.parse::<u64>().ok())?;
+    Some((ReplayKey { payer, nonce }, valid_before))
 }
 
 /// Why a payment was refused before verify. Fixed text only.

@@ -259,7 +259,10 @@ async fn no_secrets_in_logs() {
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
         // Another path: `/a` is paid for.
         assert_eq!(t.paid_get("/b", &sigs[2]).await.status, 402);
-        assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 402);
+        assert_eq!(
+            t.paid_get("/a", &without_ticket(&sigs[0])).await.status,
+            402
+        );
         t.fake.script(vec![valid()], vec![pending()]);
         assert_eq!(t.paid_get("/c", &sigs[4]).await.status, 402);
         assert_eq!(t.paid_get("/a", &sigs[5]).await.status, 200, "{proto:?}");

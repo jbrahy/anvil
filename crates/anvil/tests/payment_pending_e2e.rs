@@ -8,7 +8,7 @@ use common::x402::*;
 use common::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
 const FULL: &str = "too many payments in progress";
@@ -189,7 +189,7 @@ async fn pay_and_leave(t: &T, path: &str, sig: &str) {
 /// request, so the money may be collected and nothing says so. Their next payment for the
 /// page finds the record paid: the page, and no second settle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_customer_who_left_is_still_recorded() {
+async fn a_customer_who_left_gets_the_page() {
     for proto in PROTOS {
         let t = setup(proto).await;
         let paid = json!({
@@ -201,7 +201,8 @@ async fn a_customer_who_left_is_still_recorded() {
         let slow = Duration::from_millis(500);
         t.fake.script(vec![valid()], vec![Answer::Slow(slow, paid)]);
         let required = t.challenge("/a").await;
-        pay_and_leave(&t, "/a", &signature(&required)).await;
+        let left = signature(&required);
+        pay_and_leave(&t, "/a", &left).await;
         tokio::time::sleep(slow * 3).await;
         let r = t.paid_get("/a", &signature(&required)).await;
         assert_eq!(r.status, 200, "{proto:?}: status {}", r.status);
@@ -218,6 +219,10 @@ async fn a_customer_who_left_is_still_recorded() {
         assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
         assert_eq!(line["payment_transaction"], hash(), "{line}");
         assert_eq!(line["payer"], PAYER, "{line}");
+        // The payment they left with does too.
+        let r = t.paid_get("/a", &left).await;
+        assert_eq!(r.status, 200, "{proto:?}: status {}", r.status);
+        assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
     }
 }
 
@@ -299,16 +304,407 @@ async fn an_unknown_outcome_is_kept() {
     for proto in PROTOS {
         let t = setup(proto).await;
         let unknown = unsettled("settle_outcome_unknown", "");
-        t.fake.script(vec![valid()], vec![unknown, settled()]);
+        t.fake.script(vec![valid()], vec![unknown]);
         let required = t.challenge("/a").await;
-        let first = t.paid_get("/a", &signature(&required)).await;
+        let sig = signature(&required);
+        let first = t.paid_get("/a", &sig).await;
         let second = t.paid_get("/a", &signature(&required)).await;
-        assert_eq!(t.fake.settles(), 1, "{proto:?}: the second was settled");
+        // The second asks about the first; its own authorization is never sent.
+        assert!(t.fake.settled_only(&sig, 2), "{proto:?}: another was sent");
         for r in [&first, &second] {
             assert_pending_x402(r, "settle_outcome_unknown", "");
             assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
         }
         let line = t.line(3).await;
         assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+    }
+}
+
+// ---- the two ways back ----
+
+const REPLAYED: &str = "payment authorization already used";
+
+/// A server offering the `Payment` scheme too.
+async fn setup_auth(proto: Proto) -> T {
+    setup_tls(proto, |cfg, _| {
+        cfg.replace("[x402]\n", "[x402]\npayment_auth = true\n")
+    })
+    .await
+}
+
+/// A `Payment` credential for `path`, as `Authorization` sends it.
+async fn new_credential(t: &T, path: &str) -> String {
+    let r = t.send("GET", path, &[("user-agent", BOT)]).await;
+    sent(&credential(&challenge(&r)))
+}
+
+async fn pay_auth(t: &T, path: &str, pay: &str) -> Resp {
+    let headers = [("user-agent", BOT), ("authorization", pay)];
+    t.send("GET", path, &headers).await
+}
+
+/// The page, with the receipt of an x402 client.
+fn assert_page(r: &Resp) {
+    assert_eq!(r.status, 200, "status {}", r.status);
+    assert_eq!(r.text(), UPSTREAM_BODY);
+    assert_eq!(r.header("cache-control"), Some("private"));
+    assert_eq!(r.decoded("payment-response")["success"], true);
+}
+
+/// The page, with the receipt of a `Payment` client.
+fn assert_page_auth(r: &Resp) {
+    assert_eq!(r.status, 200, "status {}", r.status);
+    assert_eq!(r.text(), UPSTREAM_BODY);
+    assert_eq!(r.header("cache-control"), Some("private"));
+    assert!(r.header("payment-receipt").is_some(), "no receipt");
+    assert!(r.header("payment-response").is_none(), "an x402 header");
+}
+
+/// A 402 with an offer and this error, and nothing about any payment.
+fn assert_offered(r: &Resp, error: &str) {
+    assert_eq!(r.status, 402, "status {}", r.status);
+    assert_eq!(r.decoded("payment-required")["error"], error);
+    assert!(
+        r.header("payment-response").is_none(),
+        "status {}",
+        r.status
+    );
+    assert!(r.header("payment-receipt").is_none(), "status {}", r.status);
+    assert!(!r.text().contains(UPSTREAM_BODY), "the page");
+}
+
+/// Regression: a customer who resends the payment that was pending is refused it as a
+/// replay, so they have paid and get nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_payment_gets_its_page() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake.script(vec![valid()], vec![pending(), settled()]);
+        let sig = signature(&t.challenge("/a").await);
+        let r = t.paid_get("/a", &sig).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        assert_page(&t.paid_get("/a", &sig).await);
+        assert_eq!(t.fake.verifies(), 1, "{proto:?}");
+        assert!(t.fake.settled_only(&sig, 2), "{proto:?}");
+        let line = t.line(3).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["payer"], PAYER, "{line}");
+
+        let t = setup_auth(proto).await;
+        t.fake.script(vec![valid()], vec![pending(), settled()]);
+        let pay = new_credential(&t, "/a").await;
+        assert_eq!(pay_auth(&t, "/a", &pay).await.status, 500, "{proto:?}");
+        assert_page_auth(&pay_auth(&t, "/a", &pay).await);
+        assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 2), "{proto:?}");
+        let line = t.line(3).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["payment_protocol"], "payment", "{line}");
+    }
+}
+
+/// Regression [money]: a new payment from a wallet whose last one is pending is collected
+/// too, or the first is never asked about and the customer never gets the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_payment_finds_the_old_one() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake.script(vec![valid()], vec![pending(), settled()]);
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        let r = t.paid_get("/a", &first).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        assert_page(&t.paid_get("/a", &signature(&required)).await);
+        assert!(
+            t.fake.settled_only(&first, 2),
+            "{proto:?}: not the first payment"
+        );
+        assert_eq!(t.fake.verifies(), 2, "{proto:?}");
+        let line = t.line(3).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+    }
+}
+
+/// Regression [money]: "nonce already used" on asking again taken for "not collected", so
+/// the record is dropped and the next payment is collected too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_nonce_answer_does_not_open_a_second_charge() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let used = unsettled("invalid_exact_evm_nonce_already_used", "");
+        t.fake
+            .script(vec![valid()], vec![pending(), used, settled()]);
+        let required = t.challenge("/a").await;
+        let first = signature(&required);
+        let r = t.paid_get("/a", &first).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        // The hash named first is still told.
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        assert!(t.fake.settled_only(&first, 2), "{proto:?}");
+        let line = t.line(3).await;
+        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+        // Asked again later: still only the first.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_page(&t.paid_get("/a", &signature(&required)).await);
+        assert!(t.fake.settled_only(&first, 3), "{proto:?}: a second charge");
+    }
+}
+
+/// Regression: a customer whose page was lost after paying is refused, or charged again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_page_is_free_again() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let sig = signature(&required);
+        assert_page(&t.paid_get("/a", &sig).await);
+        assert_page(&t.paid_get("/a", &sig).await);
+        assert_page(&t.paid_get("/a", &signature(&required)).await);
+        assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
+        let line = t.line(4).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+
+        let t = setup_auth(proto).await;
+        let pay = new_credential(&t, "/a").await;
+        assert_page_auth(&pay_auth(&t, "/a", &pay).await);
+        assert_page_auth(&pay_auth(&t, "/a", &pay).await);
+        let other = new_credential(&t, "/a").await;
+        assert_page_auth(&pay_auth(&t, "/a", &other).await);
+        assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
+    }
+}
+
+/// Regression [money]: a payment the facilitator refuses, naming a customer's wallet, gets
+/// their page or is told about their payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_payment_gets_nothing() {
+    const BAD: &str = "invalid_exact_evm_payload_signature";
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake.script(vec![valid()], vec![settled(), pending()]);
+        let paid = t.challenge("/a").await;
+        assert_page(&t.paid_get("/a", &signature(&paid)).await);
+        let waiting = t.challenge("/b").await;
+        let r = t.paid_get("/b", &signature(&waiting)).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+
+        t.fake.script(vec![invalid()], vec![settled()]);
+        for (path, required) in [("/a", &paid), ("/b", &waiting)] {
+            let r = t.paid_get(path, &signature(required)).await;
+            assert_offered(&r, BAD);
+            assert!(r.header("retry-after").is_none(), "status {}", r.status);
+        }
+        assert_eq!(t.fake.settles(), 2, "{proto:?}: asked for a forger");
+    }
+}
+
+/// Regression [money]: the payment alone, which anyone can read from the chain, or with a
+/// ticket that is not its own, gets the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copied_payment_gets_nothing() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+        assert_page(&t.paid_get("/a", &sig).await);
+        let other = edited(&sig, |p| {
+            p["extensions"]["anvil-ticket"]["info"]["ticket"] = json!("f".repeat(32));
+        });
+        for copy in [without_ticket(&sig), other] {
+            assert_offered(&t.paid_get("/a", &copy).await, REPLAYED);
+        }
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+
+        // The signed message of a `Payment` credential, with another challenge's id.
+        let t = setup_auth(proto).await;
+        let first = t.send("GET", "/a", &[("user-agent", BOT)]).await;
+        let mut cred = credential(&challenge(&first));
+        assert_page_auth(&pay_auth(&t, "/a", &sent(&cred)).await);
+        let second = t.send("GET", "/a", &[("user-agent", BOT)]).await;
+        cred["challenge"] = challenge(&second);
+        let r = pay_auth(&t, "/a", &sent(&cred)).await;
+        assert_eq!(r.status, 402, "{proto:?}: status {}", r.status);
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        assert_eq!(t.up.seen().len(), 1, "{proto:?}");
+    }
+}
+
+/// Regression [money]: one payment opens every query, host or method of a path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_query_host_or_method_is_another_purchase() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a?id=1").await;
+        let sig = signature(&required);
+        assert_page(&t.paid_get("/a?id=1", &sig).await);
+        // The same payment buys nothing else.
+        let paying = [("user-agent", BOT), ("payment-signature", sig.as_str())];
+        for (host, method, path) in [
+            ("a.test", "GET", "/a?id=2"),
+            ("a.test", "GET", "/a"),
+            ("a.test:8443", "GET", "/a?id=1"),
+            ("a.test", "HEAD", "/a?id=1"),
+        ] {
+            let r = t.send_to(host, method, path, &paying).await;
+            assert_eq!(r.status, 402, "{proto:?} {host} {method} {path}");
+            assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?} {path}");
+            assert!(r.header("payment-response").is_none(), "{proto:?} {path}");
+        }
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+        // A new payment for each is charged.
+        for (n, (host, method, path)) in [
+            ("a.test", "GET", "/a?id=2"),
+            ("a.test:8443", "GET", "/a?id=1"),
+            ("a.test", "HEAD", "/a?id=1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sig = signature(&required);
+            let paying = [("user-agent", BOT), ("payment-signature", sig.as_str())];
+            let r = t.send_to(host, method, path, &paying).await;
+            assert_eq!(r.status, 200, "{proto:?} {host} {method} {path}");
+            assert_eq!(t.fake.settles(), n + 2, "{proto:?} {host} {method} {path}");
+        }
+
+        // A `Payment` challenge names no query.
+        let t = setup_auth(proto).await;
+        let pay = new_credential(&t, "/a?id=1").await;
+        assert_page_auth(&pay_auth(&t, "/a?id=1", &pay).await);
+        let r = pay_auth(&t, "/a?id=2", &pay).await;
+        assert_eq!(r.status, 402, "{proto:?}: status {}", r.status);
+        assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+    }
+}
+
+/// Regression: a resend after the payment's own window, or its challenge's, is refused as
+/// expired, though the page may be fetched for 10 minutes. HTTP/1 only: it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_after_the_window() {
+    let t = setup_tls(Proto::H1, |cfg, _| {
+        cfg.replace(
+            "[x402]\n",
+            "[x402]\npayment_auth = true\nmax_timeout_seconds = 10\n",
+        )
+    })
+    .await;
+    // Just after a second starts, so 7 s is more than the 6 that must remain.
+    let past = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        1010 - u64::from(past.subsec_millis()),
+    ))
+    .await;
+    let valid_before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 7;
+    let required = t.challenge("/a").await;
+    let sig = edited(&signature(&required), |p| {
+        p["payload"]["authorization"]["validBefore"] = json!(valid_before.to_string());
+    });
+    assert_page(&t.paid_get("/a", &sig).await);
+    let r = t.send("GET", "/b", &[("user-agent", BOT)]).await;
+    let mut cred = credential(&challenge(&r));
+    cred["payload"]["validBefore"] = json!(valid_before.to_string());
+    let pay = sent(&cred);
+    assert_page_auth(&pay_auth(&t, "/b", &pay).await);
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_page(&t.paid_get("/a", &sig).await);
+    assert_page_auth(&pay_auth(&t, "/b", &pay).await);
+    // The challenge has expired too.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_page_auth(&pay_auth(&t, "/b", &pay).await);
+    assert_eq!(t.fake.settles(), 2);
+}
+
+/// Regression: an error from the site spends the customer's repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_site_failing_does_not_use_it_up() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/flaky").await);
+        assert_page(&t.paid_get("/flaky", &sig).await);
+        let r = t.paid_get("/flaky", &sig).await;
+        assert_eq!(r.status, 500, "{proto:?}: status {}", r.status);
+        assert!(r.header("payment-response").is_none(), "{proto:?}");
+        assert_page(&t.paid_get("/flaky", &sig).await);
+        assert_eq!(t.fake.settles(), 1, "{proto:?}: charged twice");
+    }
+}
+
+/// Regression: a reload forgets who paid, or the payment in a repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_survives_reload() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let sig = signature(&t.challenge("/a").await);
+        assert_page(&t.paid_get("/a", &sig).await);
+        let second = fake(&t.ca).await;
+        let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
+        std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        assert_page(&t.paid_get("/a", &sig).await);
+        assert!(second.calls.lock().unwrap().is_empty(), "{proto:?}");
+        assert_eq!(t.fake.settles(), 1, "{proto:?}");
+    }
+}
+
+/// Regression: a `Payment` client's repeat without its receipt, or a refusal for want of
+/// room that looks like a charge (a 500), or charges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_client_gets_a_repeat_and_no_room() {
+    for proto in PROTOS {
+        let t = setup_auth(proto).await;
+        let paid = new_credential(&t, "/a").await;
+        assert_page_auth(&pay_auth(&t, "/a", &paid).await);
+        t.fake.script(vec![valid()], vec![pending()]);
+        for n in 0..anvil_x402::MAX_UNRESOLVED_PER_PAYER {
+            let r = t.pay(&format!("/p{n}")).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+        }
+        let settles = t.fake.settles();
+        assert_page_auth(&pay_auth(&t, "/a", &paid).await);
+        t.fake.script(vec![valid()], vec![settled()]);
+        let pay = new_credential(&t, "/more").await;
+        let r = pay_auth(&t, "/more", &pay).await;
+        challenge(&r);
+        assert_eq!(r.header("retry-after"), Some("5"), "status {}", r.status);
+        assert!(r.header("payment-receipt").is_none(), "status {}", r.status);
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["detail"], FULL, "{proto:?}");
+        assert_eq!(
+            body["type"],
+            "https://paymentauth.org/problems/verification-failed"
+        );
+        assert_eq!(t.fake.settles(), settles, "{proto:?}: charged");
+    }
+}
+
+/// Regression: another extension a client sends beside the ticket is lost on the way to
+/// the facilitator, or the ticket goes with it, also when the payment is asked about again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_extension_still_reaches_the_facilitator() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        t.fake.script(vec![valid()], vec![pending(), settled()]);
+        let mut required = t.challenge("/a").await;
+        required["extensions"]["other"] = json!({"info": {"kept": true}});
+        let sig = signature(&required);
+        let r = t.paid_get("/a", &sig).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        assert_page(&t.paid_get("/a", &sig).await);
+        let mut bodies = t.fake.sent_to("/verify");
+        bodies.extend(t.fake.sent_to("/settle"));
+        assert_eq!(bodies.len(), 3, "{proto:?}");
+        for body in bodies {
+            let sent = &body["paymentPayload"]["extensions"];
+            // No `assert_eq!`: it would print a ticket that was sent on.
+            let other = json!({"other": {"info": {"kept": true}}});
+            assert!(*sent == other, "{proto:?}: wrong extensions");
+        }
     }
 }
