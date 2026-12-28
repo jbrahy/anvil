@@ -45,13 +45,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// claim in flight needs a connection of its own, so only a host that admits more than 8192
 /// connections, or HTTP/2 streams (100 per connection), can reach it. Full, it refuses new
 /// payments until requests finish, as the facilitator cap does. It costs at most about
-/// 2 MiB.
+/// 2.5 MiB.
 pub const MAX_IN_FLIGHT_CLAIMS: usize = 8192;
 
 /// How long a paid record lasts, and how long past `validBefore` an unresolved one does.
 pub const REPEAT_SECONDS: u64 = 600;
 
-/// Records `Settling` or `Unresolved` at once. Each keeps a payment of up to 8 KiB: 8 MiB.
+/// Records `Settling` or `Unresolved` at once. Each keeps a payment as JSON text: from an
+/// 8 KiB header about 6 KiB, or 23 KiB if its numbers grow when written again (`1e15`), so
+/// 23 MiB at the very worst.
 pub const MAX_UNRESOLVED: usize = 1024;
 
 /// Records `Settling` or `Unresolved` for one payer, so one wallet cannot fill them.
@@ -181,8 +183,27 @@ impl fmt::Debug for Secret {
 
 /// What `/settle` was sent, kept to ask again with.
 pub struct Kept {
-    pub payload: Value,
-    pub offered: PaymentRequirements,
+    /// As JSON text: parsed, many small objects take many times the header's size.
+    payload: Box<str>,
+    offered: PaymentRequirements,
+}
+
+impl Kept {
+    pub fn new(payload: &Value, offered: PaymentRequirements) -> Kept {
+        // Writing a `Value` cannot fail. Were it to, the empty text reads back as null.
+        let payload = serde_json::to_string(payload).unwrap_or_default().into();
+        Kept { payload, offered }
+    }
+
+    /// The payload, parsed again. Null if the text does not parse, which text written from a
+    /// `Value` does: null carries no authorization, so a settle of it can collect nothing.
+    pub fn payload(&self) -> Value {
+        serde_json::from_str(&self.payload).unwrap_or_default()
+    }
+
+    pub fn offered(&self) -> &PaymentRequirements {
+        &self.offered
+    }
 }
 
 impl fmt::Debug for Kept {
@@ -205,7 +226,9 @@ pub enum End {
     Paid(SettleResponse),
     /// The payment may have been collected.
     Unresolved(Option<SettleResponse>),
-    /// Nothing was sent. From a [`Reask`] this is `Unresolved`: the first call was sent.
+    /// Nothing can have been collected: nothing was sent, or the first settle was refused for
+    /// certain, naming no transaction. From a [`Reask`] this is `Unresolved`: only the first
+    /// call can say so.
     NotSent,
 }
 
@@ -269,7 +292,8 @@ struct Entry {
     id: u64,
     /// Kept (charged or possibly charged), else in flight.
     kept: bool,
-    record: Option<Record>,
+    /// Boxed: most entries have none.
+    record: Option<Box<Record>>,
 }
 
 #[derive(Default)]
@@ -528,7 +552,8 @@ impl ReplaySet {
             return None;
         }
         *asking = true;
-        // Spaced from now if dropped; from the answer if finished.
+        // Spaced from now if dropped, since `drop` is given no clock and reading one there
+        // would not follow the caller's; from the answer if finished.
         *next_ask = after_reask(now);
         let kept = kept.clone();
         drop(entries);
@@ -685,12 +710,12 @@ impl Claim {
         entries.order.remove(&(entry.expiry, self.key));
         entries.order.insert((expiry, self.key));
         entry.expiry = expiry;
-        entry.record = Some(Record {
+        entry.record = Some(Box::new(Record {
             buy,
             secret,
             until,
             state: State::Settling(kept),
-        });
+        }));
         entries.index.insert((payer, buy), self.key);
         entries.unresolved += 1;
         *entries.per_payer.entry(payer).or_default() += 1;
@@ -1063,9 +1088,9 @@ mod tests {
     }
 
     fn kept_payment() -> Kept {
-        Kept {
-            payload: serde_json::json!({"signature": "SIGNATURE-TEXT"}),
-            offered: crate::types::PaymentRequirements {
+        Kept::new(
+            &serde_json::json!({"signature": "SIGNATURE-TEXT"}),
+            crate::types::PaymentRequirements {
                 scheme: "exact".into(),
                 network: "n".into(),
                 amount: "1".into(),
@@ -1074,7 +1099,7 @@ mod tests {
                 max_timeout_seconds: 60,
                 extra: Value::Null,
             },
-        }
+        )
     }
 
     fn answer(success: bool, reason: Option<&str>, transaction: &str) -> SettleResponse {
@@ -1411,7 +1436,7 @@ mod tests {
         assert!(ask(0).is_none(), "still settling");
         settling.finish(End::Unresolved(None), at(NOW));
         let held = ask(0).unwrap();
-        assert_eq!(held.kept().payload["signature"], "SIGNATURE-TEXT");
+        assert_eq!(held.kept().payload()["signature"], "SIGNATURE-TEXT");
         assert!(ask(5000).is_none(), "one at a time");
         held.finish(End::Unresolved(None), at(NOW + 10));
         assert!(ask(10_999).is_none());
@@ -1499,6 +1524,73 @@ mod tests {
         assert!(weak.upgrade().is_some());
         settling.finish(End::Paid(answer(true, None, "0xabc")), at(NOW));
         assert!(weak.upgrade().is_none());
+    }
+
+    /// Regression caught: the payment kept as a parsed tree, many times its text for one of
+    /// many small objects, so the bound on unresolved records does not bound memory.
+    #[test]
+    fn the_payment_is_kept_as_its_text() {
+        let tiny: Vec<Value> = (0..1000).map(|_| serde_json::json!({"a": {}})).collect();
+        let payload = serde_json::json!({"signature": "S\u{e9}\"", "n": 1.5, "tiny": tiny});
+        let kept = Kept::new(&payload, kept_payment().offered().clone());
+        assert_eq!(kept.payload(), payload);
+        let text: &str = &kept.payload;
+        assert_eq!(text.len(), serde_json::to_string(&payload).unwrap().len());
+        assert_eq!(kept.offered().amount, "1");
+    }
+
+    /// A record opened by a second claim on the same nonce, after the first one expired.
+    fn reopened(set: &Arc<ReplaySet>) -> (u64, Settling) {
+        let later = NOW + 60 + REPEAT_SECONDS;
+        let (_, settling) = started(set, auth(1, 1), buy("x"), later);
+        (later, settling)
+    }
+
+    /// Regression caught: a settle or re-ask that outlived its entry writing on the record
+    /// of a later claim for the same nonce.
+    #[test]
+    fn an_old_handle_leaves_a_new_record_alone() {
+        let paid = || End::Paid(answer(true, None, "0xabc"));
+        for finish in [true, false] {
+            // An old `Settling`.
+            let set = Arc::new(ReplaySet::default());
+            let (_, old) = started(&set, auth(1, 1), buy("x"), NOW);
+            let (later, _new) = reopened(&set);
+            if finish {
+                old.finish(paid(), at(later));
+            } else {
+                drop(old);
+            }
+            assert_eq!(
+                set.earlier(&auth(1, 1), &buy("x"), at(later)),
+                Some(Standing::Settling),
+                "finish: {finish}"
+            );
+            consistent(&set);
+
+            // An old `Reask`, while the new record has its own held.
+            let set = Arc::new(ReplaySet::default());
+            unresolved(&set, auth(1, 1), buy("x"), NOW);
+            let old = set.reask(&auth(1, 1), &buy("x"), at(NOW)).unwrap();
+            let (later, new) = reopened(&set);
+            new.finish(End::Unresolved(None), at(later));
+            let _held = set.reask(&auth(1, 1), &buy("x"), at(later)).unwrap();
+            if finish {
+                old.finish(paid(), at(later));
+            } else {
+                drop(old);
+            }
+            assert_eq!(
+                set.earlier(&auth(1, 1), &buy("x"), at(later)),
+                Some(Standing::Unresolved(None)),
+                "finish: {finish}"
+            );
+            assert!(
+                set.reask(&auth(1, 1), &buy("x"), at(later + 5)).is_none(),
+                "the new ask is still held, finish: {finish}"
+            );
+            consistent(&set);
+        }
     }
 
     /// Regression caught: a ticket, payment or nonce reaching a log through `Debug`.
