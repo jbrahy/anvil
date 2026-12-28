@@ -8,7 +8,7 @@ use crate::core::{
     tarpit_delay,
 };
 use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
-use crate::payment::{self, Gate, Settled, Verified};
+use crate::payment::{self, Gate, SettleNote, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::stick::{Applied, ConnTables};
 use crate::tarpit::Held;
@@ -292,7 +292,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         head,
         facts: &facts,
         decision: &decision,
-        paid: paid.as_ref(),
+        paid: paid.as_deref(),
         auth: allowed.as_ref(),
         force_close: held,
     };
@@ -497,11 +497,12 @@ fn unread_body(head: &RequestHead) -> bool {
 }
 
 /// Records a settle result in the log entry.
-fn note_settled(entry: &mut Entry<'_>, x402: X402Log, payer: Option<String>) {
-    entry.x402 = Some(x402);
-    if payer.is_some() {
-        entry.payer = payer;
+fn note_settled(entry: &mut Entry<'_>, note: SettleNote) {
+    entry.x402 = Some(note.x402);
+    if note.payer.is_some() {
+        entry.payer = note.payer;
     }
+    entry.payment_transaction = note.transaction;
 }
 
 /// Redirect, respond or deny. The decision's ops are already only the `always` ones.
@@ -527,8 +528,8 @@ async fn local<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     };
     if let Some(v) = paid {
-        let (settled, x402, payer) = payment::settle_local(rt, v, parts, decision, facts).await;
-        note_settled(entry, x402, payer);
+        let (settled, note) = payment::settle_local(rt, v, parts, decision, facts).await;
+        note_settled(entry, note);
         parts = settled;
     }
     // A body the client may still send is never read: close after answering.
@@ -575,8 +576,8 @@ async fn handled<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         Some(Ok(parts)) => parts,
     };
     if let Some(v) = paid {
-        let (settled, x402, payer) = payment::settle_local(rt, v, parts, decision, facts).await;
-        note_settled(entry, x402, payer);
+        let (settled, note) = payment::settle_local(rt, v, parts, decision, facts).await;
+        note_settled(entry, note);
         parts = settled;
     }
     // A body the client may still send is never read: close after answering.
@@ -762,13 +763,12 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     if let Some(v) = paid {
         payment::strip_upstream(&mut resp.headers, decision);
         let settled = payment::settle(rt, v, resp.status, decision, facts).await;
-        let (x402, payer) = (settled.log(), settled.payer().map(str::to_owned));
-        note_settled(entry, x402, payer);
+        note_settled(entry, settled.note());
         match settled {
-            Settled::Paid { receipt, .. } => {
+            Settled::Paid { receipt, .. } | Settled::Repeat { receipt, .. } => {
                 payment::mark_paid(&mut resp.headers, receipt);
             }
-            Settled::Failed { parts, .. } => {
+            Settled::Pending { parts, .. } | Settled::Failed { parts, .. } => {
                 // The upstream answer is discarded unsent (its connection is dropped).
                 drop(resp);
                 let close = !head.keep_alive || !body_complete;

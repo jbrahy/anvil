@@ -871,7 +871,8 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         fake.script(vec![pay::valid()], vec![pay::settle_refused("nope")]);
         let signature = pay::signature(&required);
         let paid = [bot, ("payment-signature", signature.as_str())];
-        let r = t.send(proto, "GET", "/h/ok", &paid).await;
+        // Another query, so another purchase: `/h/ok` is paid for.
+        let r = t.send(proto, "GET", "/h/ok?again", &paid).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.body.contains("echo"), "{r:?}");
         let line = t.line(5).await;

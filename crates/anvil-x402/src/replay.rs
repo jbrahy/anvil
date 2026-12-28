@@ -17,12 +17,12 @@
 //! they count against it: a kept entry is never refused room, so the record holds at most
 //! the capacity plus the in-flight cap.
 //!
-//! A kept entry may also carry a record of who paid for what ([`Claim::begin`]): one per
+//! An entry is kept by opening its record of who paid for what ([`Claim::begin`]): one per
 //! payer and [`Purchase`], `Settling`, then `Unresolved` (it may have been collected) or
 //! `Paid`, so the customer can come back for the page without paying twice. An unresolved
 //! record holds the payment sent to the facilitator and lasts until [`REPEAT_SECONDS`] after
 //! `validBefore`; a paid one lasts [`REPEAT_SECONDS`] from when success was learned. The
-//! entry never goes before `validBefore` plus the skew, so a record can end before it.
+//! entry never goes before `validBefore` plus the skew, so it can outlive its record.
 
 use crate::local::{CLOCK_SKEW_SECONDS, LocalReject};
 use crate::types::{PaymentPayload, PaymentRequirements, SettleResponse};
@@ -595,28 +595,12 @@ impl ReplaySet {
             entries.order.remove(&(entry.expiry, *key));
         }
     }
-
-    /// Moves `key` from in flight to kept if claim `id` recorded it (not if it expired
-    /// meanwhile). Never refused: a payment that may be charged always has room.
-    fn mark_kept(&self, key: &ReplayKey, id: u64) {
-        let mut entries = self.lock();
-        let Some(entry) = entries.map.get_mut(key) else {
-            return;
-        };
-        if entry.id != id || entry.kept {
-            return;
-        }
-        entry.kept = true;
-        entries.in_flight -= 1;
-        entries.kept += 1;
-    }
 }
 
 const ARMED: u8 = 0;
-const KEPT: u8 = 1;
-const RELEASED: u8 = 2;
+const RELEASED: u8 = 1;
 /// Kept, with a record: only the settle call's end may remove the entry.
-const BEGUN: u8 = 3;
+const BEGUN: u8 = 2;
 
 /// A recorded authorization. Dropped while still armed (verify failed, the request ended
 /// before settle, or it was never settled), the entry is removed: nothing was charged.
@@ -634,26 +618,11 @@ impl fmt::Debug for Claim {
 }
 
 impl Claim {
-    /// Moves an armed or kept claim to `state`; false if it was released or has begun.
+    /// Moves an armed claim to `state`; false if it was released or has begun.
     fn leave(&self, state: u8) -> bool {
-        // In this order, so a `keep` between the two is still seen.
-        [ARMED, KEPT].into_iter().any(|from| {
-            self.state
-                .compare_exchange(from, state, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        })
-    }
-
-    /// Keeps the entry until it expires, whatever happens to the claim. Call right before
-    /// settle: from then on the authorization may be charged, even if the call is cut short.
-    pub fn keep(&self) {
-        if self
-            .state
-            .compare_exchange(ARMED, KEPT, Ordering::SeqCst, Ordering::SeqCst)
+        self.state
+            .compare_exchange(ARMED, state, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
-        {
-            self.set.mark_kept(&self.key, self.id);
-        }
     }
 
     /// Removes the entry now: nothing was charged, so the same authorization may be retried.
@@ -700,11 +669,10 @@ impl Claim {
         if !self.leave(BEGUN) {
             return Begin::Full;
         }
-        if !entry.kept {
-            entry.kept = true;
-            entries.in_flight -= 1;
-            entries.kept += 1;
-        }
+        // It was armed until now, so in flight.
+        entry.kept = true;
+        entries.in_flight -= 1;
+        entries.kept += 1;
         let until = entry.valid_before.saturating_add(REPEAT_SECONDS);
         let expiry = until.max(entry.expiry);
         entries.order.remove(&(entry.expiry, self.key));
@@ -833,6 +801,24 @@ mod tests {
         }
     }
 
+    /// Opens `claim`'s record, under a purchase no other test payment has.
+    fn settling(claim: &Claim, now: u64) -> Settling {
+        match begin(claim, buy("kept"), now) {
+            Begin::Started(settling) => settling,
+            other => panic!("not started: {other:?}"),
+        }
+    }
+
+    fn paid() -> End {
+        End::Paid(answer(true, None, "0xabc"))
+    }
+
+    /// Keeps `claim`'s entry to its `validBefore` plus the skew: collected, as learned so
+    /// long ago that its record has already ended.
+    fn keep(claim: &Claim, now: u64) {
+        settling(claim, now).finish(paid(), UNIX_EPOCH);
+    }
+
     /// Regression caught: a second claim on the same authorization succeeding while the
     /// first is in flight or kept, or a released one staying refused.
     #[test]
@@ -847,7 +833,7 @@ mod tests {
         c.release();
         assert_eq!(set.len(), 0, "key 2's claim was dropped, key 1 released");
         let c = set.claim(key(1), NOW + 60, at(NOW), 8).unwrap();
-        c.keep();
+        keep(&c, NOW);
         drop(c);
         assert_eq!(
             set.claim(key(1), NOW + 60, at(NOW), 8).err(),
@@ -859,14 +845,13 @@ mod tests {
         assert_eq!(set.len(), 1);
     }
 
-    /// Regression caught: keep then release (a settle that answered "failed") leaving the
-    /// entry, or release then drop removing it twice.
+    /// Regression caught: a settle that sent nothing leaving the entry, or the claim that
+    /// began it removing it a second time.
     #[test]
-    fn release_after_keep_removes() {
+    fn a_settle_not_sent_removes() {
         let set = Arc::new(ReplaySet::default());
         let c = set.claim(key(1), NOW + 60, at(NOW), 8).unwrap();
-        c.keep();
-        c.release();
+        settling(&c, NOW).finish(End::NotSent, at(NOW));
         c.release();
         drop(c);
         assert!(set.is_empty());
@@ -882,7 +867,7 @@ mod tests {
         let mut held = Vec::new();
         for (n, expiry) in [(1, NOW + 10), (2, NOW + 60), (3, NOW + 60)] {
             let c = set.claim(key(n), expiry, at(NOW), 3).unwrap();
-            c.keep();
+            keep(&c, NOW);
             held.push(c);
         }
         assert_eq!(set.len(), 3);
@@ -898,13 +883,13 @@ mod tests {
         // Key 1 expires at NOW + 10 plus the skew: the next claim prunes it and fits.
         let later = at(NOW + 10 + CLOCK_SKEW_SECONDS);
         let c = set.claim(key(4), NOW + 60, later, 3).unwrap();
-        c.keep();
+        let sent = settling(&c, NOW + 10 + CLOCK_SKEW_SECONDS);
         assert_eq!(set.len(), 3);
         assert_eq!(
             set.claim(key(5), NOW + 60, later, 3).err(),
             Some(ReplayRefusal::Full)
         );
-        c.release();
+        sent.finish(End::NotSent, later);
         assert!(set.claim(key(5), NOW + 60, later, 3).is_ok());
     }
 
@@ -931,26 +916,26 @@ mod tests {
             Some(ReplayRefusal::InUse)
         );
         // Each may be charged: all three are kept, one past the capacity.
-        for c in &held {
-            c.keep();
-        }
+        let mut sent: Vec<_> = held.iter().map(|c| settling(c, NOW)).collect();
         assert_eq!((set.in_flight(), set.kept(), set.len()), (0, 3, 3));
         assert_eq!(
             set.claim(key(4), NOW + 60, at(NOW), capacity).err(),
             Some(ReplayRefusal::Full),
             "kept capacity"
         );
-        held[0].release();
+        sent.remove(0).finish(End::NotSent, at(NOW));
         assert_eq!(
             set.claim(key(4), NOW + 60, at(NOW), capacity).err(),
             Some(ReplayRefusal::Full),
             "still two kept"
         );
-        held[1].release();
+        sent.remove(0).finish(End::NotSent, at(NOW));
         let c = set.claim(key(4), NOW + 60, at(NOW), capacity).unwrap();
         assert_eq!((set.in_flight(), set.kept()), (1, 1));
         drop(c);
         assert_eq!((set.in_flight(), set.kept()), (0, 1));
+        // The third was collected: kept, until its `validBefore` plus the skew.
+        sent.remove(0).finish(paid(), UNIX_EPOCH);
         // Expired entries leave both counts.
         let _armed = set.claim(key(5), NOW + 30, at(NOW), capacity).unwrap();
         let later = at(NOW + 60 + CLOCK_SKEW_SECONDS);
@@ -967,7 +952,7 @@ mod tests {
     fn entries_expire_after_the_skew() {
         let s = CLOCK_SKEW_SECONDS;
         let set = Arc::new(ReplaySet::default());
-        set.claim(key(1), NOW + 30, at(NOW), 8).unwrap().keep();
+        keep(&set.claim(key(1), NOW + 30, at(NOW), 8).unwrap(), NOW);
         assert_eq!(
             set.claim(key(1), NOW + 30, at(NOW + 29 + s), 8).err(),
             Some(ReplayRefusal::InUse)
@@ -1002,7 +987,7 @@ mod tests {
         let skew = crate::local::CLOCK_SKEW_SECONDS;
         let set = Arc::new(ReplaySet::default());
         let vb = NOW + 30;
-        set.claim(key(1), vb, at(NOW), 8).unwrap().keep();
+        keep(&set.claim(key(1), vb, at(NOW), 8).unwrap(), NOW);
         let _armed = set.claim(key(2), vb, at(NOW), 8).unwrap();
         for t in [vb, vb + 1, vb + skew - 1] {
             assert_eq!(
@@ -1470,7 +1455,6 @@ mod tests {
     fn a_begun_claim_cannot_be_released() {
         let set = Arc::new(ReplaySet::default());
         let (claim, _settling) = started(&set, auth(1, 1), buy("x"), NOW);
-        claim.keep();
         claim.release();
         assert!(
             matches!(begin(&claim, buy("y"), NOW), Begin::Full),
@@ -1550,7 +1534,6 @@ mod tests {
     /// of a later claim for the same nonce.
     #[test]
     fn an_old_handle_leaves_a_new_record_alone() {
-        let paid = || End::Paid(answer(true, None, "0xabc"));
         for finish in [true, false] {
             // An old `Settling`.
             let set = Arc::new(ReplaySet::default());

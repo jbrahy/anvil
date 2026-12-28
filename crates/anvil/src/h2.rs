@@ -11,7 +11,7 @@ use crate::core::{
     send_upstream, tarpit_delay,
 };
 use crate::forward_auth::{self, Allowed, AuthAnswer, AuthGate, Gated};
-use crate::payment::{self, Gate, Settled, Verified};
+use crate::payment::{self, Gate, SettleNote, Settled, Verified};
 use crate::runtime::Runtime;
 use crate::site_log::RequestLog;
 use crate::stick::{Applied, ConnTables};
@@ -280,6 +280,7 @@ struct StreamLog {
     x402: Option<X402Log>,
     payer: Option<String>,
     payment_protocol: Option<PaymentProtocol>,
+    payment_transaction: Option<String>,
     /// `"<table>.<counter>"` of the limit that answered; never a key.
     limited: Option<String>,
     /// The handler the stream was given to.
@@ -324,6 +325,7 @@ impl StreamLog {
             x402: None,
             payer: None,
             payment_protocol: None,
+            payment_transaction: None,
             limited: None,
             handler: None,
             auth: None,
@@ -345,11 +347,12 @@ impl StreamLog {
     }
 
     /// Records a settle result.
-    fn settled(&mut self, x402: X402Log, payer: Option<String>) {
-        self.x402 = Some(x402);
-        if payer.is_some() {
-            self.payer = payer;
+    fn settled(&mut self, note: SettleNote) {
+        self.x402 = Some(note.x402);
+        if note.payer.is_some() {
+            self.payer = note.payer;
         }
+        self.payment_transaction = note.transaction;
     }
 }
 
@@ -379,6 +382,7 @@ impl Drop for StreamLog {
         entry.x402 = self.x402;
         entry.payer = self.payer.take();
         entry.payment_protocol = self.payment_protocol;
+        entry.payment_transaction = self.payment_transaction.take();
         entry.limited = self.limited.take();
         entry.handler = self.handler.as_deref();
         entry.auth = self.auth;
@@ -569,7 +573,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
                 facts: &facts,
                 decision: &decision,
                 upstream,
-                paid: paid.as_ref(),
+                paid: paid.as_deref(),
                 auth: allowed.as_ref(),
             };
             proxy(&ctx.shared, &rt, req, body, log).await
@@ -581,9 +585,9 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
             match handler_parts(handlers, &rt, name, &decision, &facts, allowed.as_ref()).await {
                 Ok(mut p) => {
                     if let Some(v) = &paid {
-                        let (settled, x402, payer) =
+                        let (settled, note) =
                             payment::settle_local(&rt, v, p, &decision, &facts).await;
-                        log.settled(x402, payer);
+                        log.settled(note);
                         p = settled;
                     }
                     log.outcome = p.outcome;
@@ -602,9 +606,8 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         _ => match local_parts(&decision, &facts) {
             Ok(mut p) => {
                 if let Some(v) = &paid {
-                    let (settled, x402, payer) =
-                        payment::settle_local(&rt, v, p, &decision, &facts).await;
-                    log.settled(x402, payer);
+                    let (settled, note) = payment::settle_local(&rt, v, p, &decision, &facts).await;
+                    log.settled(note);
                     p = settled;
                 }
                 log.outcome = p.outcome;
@@ -812,12 +815,12 @@ async fn proxy(
     if let Some(v) = paid {
         payment::strip_upstream(&mut headers, decision);
         let settled = payment::settle(rt, v, status, decision, facts).await;
-        log.settled(settled.log(), settled.payer().map(str::to_owned));
+        log.settled(settled.note());
         match settled {
-            Settled::Paid { receipt, .. } => {
+            Settled::Paid { receipt, .. } | Settled::Repeat { receipt, .. } => {
                 payment::mark_paid(&mut headers, receipt);
             }
-            Settled::Failed { parts, .. } => {
+            Settled::Pending { parts, .. } | Settled::Failed { parts, .. } => {
                 // The upstream answer is discarded unsent (its connection is dropped).
                 drop(body);
                 return Ok(local(parts, method, log, limits.body_timeout));

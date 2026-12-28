@@ -124,7 +124,7 @@ async fn a_payment_client_pays() {
         assert!(t.line(1).await.get("payment_protocol").is_none());
 
         // An x402 client on the same route: as without the option, a challenge apart.
-        let r = t.pay("/a").await;
+        let r = t.pay("/b").await;
         assert_eq!(r.status, 200, "{r:?}");
         assert_eq!(r.decoded("payment-response")["success"], true);
         assert!(r.header("payment-receipt").is_none(), "{r:?}");
@@ -309,23 +309,32 @@ async fn facilitator_failures() {
             "success": false, "errorReason": "late", "transaction": "0xfeed", "network": "n",
         }));
         let maybe = "may have gone through";
-        for (verify, settle, status, detail, retry) in [
-            (invalid(), settled(), 402, signature, false),
-            (Answer::Drop, settled(), 402, "", true),
-            (valid(), settle_refused("no_funds"), 402, "no_funds", false),
-            (valid(), Answer::Drop, 500, maybe, false),
+        // Each row its own path: an unresolved payment holds its path.
+        for (path, verify, settle, status, detail, retry) in [
+            ("/a", invalid(), settled(), 402, signature, false),
+            ("/b", Answer::Drop, settled(), 402, "", true),
             (
+                "/c",
+                valid(),
+                settle_refused("no_funds"),
+                402,
+                "no_funds",
+                false,
+            ),
+            ("/d", valid(), Answer::Drop, 500, maybe, true),
+            (
+                "/e",
                 valid(),
                 on_chain,
                 500,
                 "0xfeed: this payment may have gone through",
-                false,
+                true,
             ),
         ] {
             t.fake.script(vec![verify], vec![settle]);
-            let first = bot(&t, "/a", &[]).await;
+            let first = bot(&t, path, &[]).await;
             let pay = sent(&credential(&challenge(&first)));
-            let r = bot(&t, "/a", &[("authorization", &pay)]).await;
+            let r = bot(&t, path, &[("authorization", &pay)]).await;
             assert_eq!(r.status, status, "{proto:?}: {r:?}");
             if status == 402 {
                 assert_eq!(problem(&r), "verification-failed", "{proto:?}");
@@ -344,7 +353,7 @@ async fn facilitator_failures() {
             // The same by x402: as without the option, so no challenge to pay by instead.
             if t.fake.settles() > 0 {
                 let sig = common::x402::signature(&first.decoded("payment-required"));
-                let r = t.paid_get("/a", &sig).await;
+                let r = t.paid_get(&format!("{path}-x402"), &sig).await;
                 assert_eq!(r.status, 402, "{r:?}");
                 assert_eq!(r.decoded("payment-response")["success"], false);
                 assert!(r.header("www-authenticate").is_none(), "{r:?}");

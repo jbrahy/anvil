@@ -688,14 +688,20 @@ pub(crate) enum X402Log {
     /// The payment's authorization is already being verified or settled, or may have been
     /// charged: 402, no facilitator call.
     Replayed,
-    /// The record of authorizations in use is full: 402, no facilitator call.
+    /// The record of authorizations in use, or of unresolved payments, is full: 402, no
+    /// settle call.
     ReplayFull,
     /// The facilitator failed, timed out or was at its in-flight cap: 402.
     FacilitatorError,
     /// Verified, the response was 2xx or 3xx, and settle succeeded.
     Paid,
-    /// Verified, settle failed: 402, the response was discarded.
+    /// Verified, settle failed and nothing was charged: 402, the response was discarded.
     SettleFailed,
+    /// Verified, this or an earlier payment for the page may have gone through but is not
+    /// known to have: the response was discarded.
+    Pending,
+    /// Verified, the payer had already paid for the page: sent without settling.
+    Repeat,
     /// Verified, the response was not 2xx or 3xx: sent without settling.
     NotSettled,
 }
@@ -749,6 +755,10 @@ pub(crate) struct Entry<'a> {
     /// The protocol of the payment the request carried; absent when it carried none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_protocol: Option<PaymentProtocol>,
+    /// The hash of the transaction the facilitator named, on `paid`, `repeat` and
+    /// `pending` lines; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_transaction: Option<String>,
     /// `"<table>.<counter>"` of the `rate` match that led to a deny or tarpit; null
     /// otherwise. Names only: never a key.
     pub limited: Option<String>,
@@ -804,6 +814,7 @@ impl<'a> Entry<'a> {
             x402: None,
             payer: None,
             payment_protocol: None,
+            payment_transaction: None,
             limited: None,
             handler: None,
             bytes_client_to_upstream: None,
@@ -856,6 +867,20 @@ mod tests {
         assert!(line.contains(r#""auth_ms":7"#), "{line}");
         assert_eq!(serde_json::to_value(AuthLog::Error).unwrap(), "error");
         assert_eq!(serde_json::to_value(AuthLog::Conflict).unwrap(), "conflict");
+    }
+
+    /// Regression caught: a `payment_transaction` key on every line, or the pending and
+    /// repeat values logged in another case than every other.
+    #[test]
+    fn pending_and_repeat_values_and_the_transaction_key() {
+        let mut entry = Entry::new("l", "203.0.113.9".parse().unwrap());
+        let line = serde_json::to_value(&entry).unwrap();
+        assert!(line.get("payment_transaction").is_none(), "{line}");
+        entry.payment_transaction = Some("0xabc".into());
+        let line = serde_json::to_value(&entry).unwrap();
+        assert_eq!(line["payment_transaction"], "0xabc");
+        assert_eq!(serde_json::to_value(X402Log::Pending).unwrap(), "pending");
+        assert_eq!(serde_json::to_value(X402Log::Repeat).unwrap(), "repeat");
     }
 
     use std::sync::mpsc::{Receiver, Sender, channel};

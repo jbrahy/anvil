@@ -230,7 +230,8 @@ async fn no_secrets_in_logs() {
         assert_eq!(t.paid_get("/a", &sigs[1]).await.status, 402);
         t.fake
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
-        assert_eq!(t.paid_get("/a", &sigs[2]).await.status, 402);
+        // Another path: `/a` is paid for.
+        assert_eq!(t.paid_get("/b", &sigs[2]).await.status, 402);
         assert_eq!(t.paid_get("/a", &sigs[0]).await.status, 402);
         let tokens = t.fake.auth.lock().unwrap().clone();
         assert!(tokens.len() >= 3, "{proto:?}: no JWT sent: {tokens:?}");
