@@ -336,3 +336,24 @@ async fn no_room_means_no_charge() {
         assert_eq!(line["x402"], "replay_full", "{proto:?}: {line}");
     }
 }
+
+/// Regression: a facilitator that says it does not know how the settle ended taken for a
+/// refusal, so the record is dropped and the wallet's next payment is collected too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_outcome_is_kept() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let unknown = unsettled("settle_outcome_unknown", "");
+        t.fake.script(vec![valid()], vec![unknown, settled()]);
+        let required = t.challenge("/a").await;
+        let first = t.paid_get("/a", &signature(&required)).await;
+        let second = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(t.fake.settles(), 1, "{proto:?}: the second was settled");
+        for r in [&first, &second] {
+            assert_pending_x402(r, "settle_outcome_unknown", "");
+            assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
+        }
+        let line = t.line(3).await;
+        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
+    }
+}

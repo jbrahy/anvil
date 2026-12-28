@@ -18,9 +18,11 @@
 //! was, or may have been.
 //!
 //! The settle call runs in a task of its own, so its end is recorded even when the request
-//! is dropped. The record also says which payer paid for what: a second authorization from
-//! that payer for the same page is not settled while the first is unresolved (the client
-//! is told it is pending) or once it was paid (the page again, at no charge).
+//! is dropped; if nobody is waiting for the answer then, a paid or unresolved end is written
+//! to stderr with the payer and the transaction. The record also says which payer paid for
+//! what: a second authorization from that payer for the same page is not settled while the
+//! first is unresolved (the client is told it is pending) or once it was paid (the page
+//! again, at no charge).
 
 use crate::access_log::{OutcomeKind, PaymentProtocol, X402Log};
 use crate::core::{LocalParts, error_parts};
@@ -41,6 +43,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::Value;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
+use tokio::sync::oneshot;
 
 pub(crate) const PAYMENT_REQUIRED: HeaderName = HeaderName::from_static("payment-required");
 pub(crate) const PAYMENT_RESPONSE: HeaderName = HeaderName::from_static("payment-response");
@@ -512,8 +515,7 @@ pub(crate) enum Settled {
         payer: Option<String>,
         transaction: Option<String>,
     },
-    /// Nothing was charged: discard the response and send this instead, a 402 (a 500 to a
-    /// `Payment` client when the facilitator itself says the outcome is unknown).
+    /// Nothing was charged: discard the response and send this 402 instead.
     Failed {
         parts: LocalParts,
         payer: Option<String>,
@@ -610,34 +612,17 @@ fn pending_parts(
         let status = StatusCode::PAYMENT_REQUIRED;
         return payment_parts(status, decision, facts, [value, retry], reason, None);
     };
+    // A 402 has to carry a fresh challenge, and client libraries pay that at once, by
+    // themselves: up to three charges for one call. So a 500, with nothing to pay.
     let reason = last.and_then(|l| l.error_reason.as_deref());
-    maybe_charged(
-        reason.unwrap_or(UNKNOWN),
-        transaction,
-        [retry],
-        decision,
-        facts,
-    )
-}
-
-/// The 500 to a `Payment` client whose payment may have gone through. A 402 has to carry a
-/// fresh challenge, and client libraries pay that at once, by themselves: up to three
-/// charges for one call. So a 500, with nothing to pay.
-fn maybe_charged(
-    reason: &str,
-    transaction: &str,
-    headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
-    decision: &Decision,
-    facts: &RequestFacts<'_>,
-) -> LocalParts {
-    let mut detail = reason.to_owned();
+    let mut detail = reason.unwrap_or(UNKNOWN).to_owned();
     if !transaction.is_empty() {
         detail = format!("{detail}: {transaction}");
     }
     detail.push_str(": this payment may have gone through, check before paying again");
     let status = StatusCode::INTERNAL_SERVER_ERROR;
     let problem = Some("internal-payment-error");
-    payment_parts(status, decision, facts, headers, &detail, problem)
+    payment_parts(status, decision, facts, [retry], &detail, problem)
 }
 
 fn pending(
@@ -685,14 +670,17 @@ fn no_room(
 }
 
 /// How a first settle call ended. `NotSent` only when nothing can have been collected: no
-/// call was made, or it was refused naming no transaction and not as pending. A transport
-/// error, a timeout or a bad answer may follow a settlement on chain. That includes a `Bad`
-/// from a local failure before any I/O (building the request or its auth header): nothing
-/// was sent then, but keeping the record errs safe.
+/// call was made, or it was refused naming no transaction, neither as pending nor as of
+/// unknown outcome. A transport error, a timeout or a bad answer may follow a settlement on
+/// chain. That includes a `Bad` from a local failure before any I/O (building the request or
+/// its auth header): nothing was sent then, but keeping the record errs safe.
 fn ending(result: &Result<SettleResponse, FacError>) -> End {
     match result {
         Ok(s) if s.success => End::Paid(s.clone()),
-        Ok(s) if s.transaction.is_empty() && s.error_reason.as_deref() != Some(PENDING) => {
+        Ok(s)
+            if s.transaction.is_empty()
+                && !matches!(s.error_reason.as_deref(), Some(PENDING | UNKNOWN)) =>
+        {
             End::NotSent
         }
         Ok(s) => End::Unresolved(Some(s.clone())),
@@ -701,19 +689,87 @@ fn ending(result: &Result<SettleResponse, FacError>) -> End {
     }
 }
 
+/// `0x` and 40 hex digits.
+fn is_address(text: &str) -> bool {
+    let digits = text.strip_prefix("0x");
+    digits.is_some_and(|d| d.len() == 40 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The line for a settle that ended with nobody waiting, so the owner can find the payment
+/// to refund it; `None` when nothing was collected. `verified` is verify's payer. Only an
+/// address and a transaction hash get in, whatever the facilitator said.
+fn left_line(result: &Result<SettleResponse, FacError>, verified: Option<&str>) -> Option<String> {
+    let (how, answer) = match ending(result) {
+        End::Paid(s) => ("paid", Some(s)),
+        End::Unresolved(s) => ("pending", s),
+        End::NotSent => return None,
+    };
+    let settled = answer.as_ref().and_then(|s| s.payer.as_deref());
+    let payer = [settled, verified]
+        .into_iter()
+        .flatten()
+        .find(|p| is_address(p));
+    let transaction = answer.as_ref().and_then(|s| loggable(&s.transaction));
+    Some(format!(
+        "anvil: x402 payment {how} after the client left: payer {}, transaction {}",
+        payer.unwrap_or("unknown"),
+        transaction.as_deref().unwrap_or("unknown"),
+    ))
+}
+
+/// A settle result on its way to its request. Dropped with the result not taken, nobody is
+/// waiting for it (the send failed, or the request was dropped before reading it), and the
+/// line is reported.
+struct Delivery<R: FnOnce(String)> {
+    result: Result<SettleResponse, FacError>,
+    /// Verify's payer.
+    payer: Option<String>,
+    report: Option<R>,
+}
+
+impl<R: FnOnce(String)> Delivery<R> {
+    fn take(mut self) -> Result<SettleResponse, FacError> {
+        self.report = None;
+        std::mem::replace(&mut self.result, Err(FacError::Transport))
+    }
+}
+
+impl<R: FnOnce(String)> Drop for Delivery<R> {
+    fn drop(&mut self) {
+        if let Some(report) = self.report.take()
+            && let Some(line) = left_line(&self.result, self.payer.as_deref())
+        {
+            report(line);
+        }
+    }
+}
+
 /// Runs the settle `call` in a task of its own, which records how it ended even when this
-/// future is dropped. A task that panics or is cancelled drops `settling`, which leaves the
-/// record unresolved, and is answered the same way.
-async fn settle_in_task(
+/// future is dropped, and then `report`s the line of [`left_line`]. A task that panics or is
+/// cancelled drops `settling`, which leaves the record unresolved, and is answered the same
+/// way.
+async fn settle_in_task<R: FnOnce(String) + Send + 'static>(
     settling: Settling,
+    payer: Option<String>,
     call: impl Future<Output = Result<SettleResponse, FacError>> + Send + 'static,
+    report: R,
 ) -> Result<SettleResponse, FacError> {
-    let task = tokio::spawn(async move {
+    let (send, receive) = oneshot::channel();
+    tokio::spawn(async move {
         let result = call.await;
         settling.finish(ending(&result), SystemTime::now());
-        result
+        let report = Some(report);
+        // A failed send hands the delivery back, and dropping it reports.
+        drop(send.send(Delivery {
+            result,
+            payer,
+            report,
+        }));
     });
-    task.await.unwrap_or(Err(FacError::Transport))
+    match receive.await {
+        Ok(delivery) => delivery.take(),
+        Err(_) => Err(FacError::Transport),
+    }
 }
 
 /// Settles `paid` for a response with `status`. Call before the response head is written.
@@ -757,13 +813,14 @@ pub(crate) async fn settle(
     };
     let facilitator = rt.facilitator.clone();
     let (payload, offered) = (paid.payload.clone(), paid.offered.clone());
-    let result = settle_in_task(settling, async move {
+    let call = async move {
         match facilitator {
             Some(f) => f.settle(&payload, &offered).await,
             None => Err(FacError::Transport),
         }
-    })
-    .await;
+    };
+    let report = |line: String| eprintln!("{line}");
+    let result = settle_in_task(settling, paid.payer.clone(), call, report).await;
     let mut answer = match (ending(&result), result) {
         (End::Paid(s), _) => {
             return Settled::Paid {
@@ -787,9 +844,6 @@ pub(crate) async fn settle(
         let value = (PAYMENT_RESPONSE, encode_header(&answer));
         let status = StatusCode::PAYMENT_REQUIRED;
         payment_parts(status, decision, facts, [value], &reason, None)
-    } else if reason == UNKNOWN {
-        // A facilitator's own word for it.
-        maybe_charged(&reason, "", [], decision, facts)
     } else {
         let auth = auth_terms(rt, &paid.offered, &paid.url);
         let fresh = challenge_header(rt, auth.as_ref(), facts);
@@ -887,10 +941,92 @@ mod tests {
         assert_eq!(kind(Ok(answered(false, Some("no_funds"), ""))), "not sent");
         assert_eq!(kind(Ok(answered(false, None, ""))), "not sent");
         assert_eq!(kind(Ok(answered(false, Some(PENDING), ""))), "unresolved");
+        assert_eq!(kind(Ok(answered(false, Some(UNKNOWN), ""))), "unresolved");
         assert_eq!(kind(Ok(answered(false, Some("late"), "0x1"))), "unresolved");
         assert_eq!(kind(Err(FacError::Busy)), "not sent");
         for e in [FacError::Timeout, FacError::Transport, FacError::Bad] {
             assert_eq!(kind(Err(e)), "unresolved", "{e:?}");
+        }
+    }
+
+    /// Regression caught: the line for a client that left carrying a facilitator's text, or
+    /// written when nothing was collected.
+    #[test]
+    fn the_left_line_names_only_a_payer_and_a_hash() {
+        let hash = format!("0x{}", "cd".repeat(32));
+        let settle_payer = format!("0x{}", "Ab".repeat(20));
+        let verify_payer = format!("0x{}", "12".repeat(20));
+        let line = |result, verified: Option<&str>| left_line(&result, verified);
+        let mut paid = answered(true, None, &hash);
+        paid.payer = Some(settle_payer.clone());
+        assert_eq!(
+            line(Ok(paid), Some(&verify_payer)),
+            Some(format!(
+                "anvil: x402 payment paid after the client left: payer {settle_payer}, \
+                 transaction {hash}"
+            ))
+        );
+        let mut hostile = answered(false, Some(PENDING), "0x1\nanvil: forged");
+        hostile.payer = Some(format!("{settle_payer}\nanvil: forged"));
+        assert_eq!(
+            line(Ok(hostile.clone()), Some(&verify_payer)),
+            Some(format!(
+                "anvil: x402 payment pending after the client left: payer {verify_payer}, \
+                 transaction unknown"
+            ))
+        );
+        let neither = "anvil: x402 payment pending after the client left: payer unknown, \
+                       transaction unknown";
+        assert_eq!(line(Ok(hostile), Some("nobody")), Some(neither.to_owned()));
+        assert_eq!(line(Err(FacError::Timeout), None), Some(neither.to_owned()));
+        assert_eq!(line(Ok(answered(false, Some("no_funds"), "")), None), None);
+        assert_eq!(line(Err(FacError::Busy), None), None);
+    }
+
+    /// A sink for the line, and what reached it.
+    fn sink() -> (
+        impl FnOnce(String) + Send + 'static,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (move |line| drop(tx.send(line)), rx)
+    }
+
+    async fn slow_success() -> Result<SettleResponse, FacError> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(answered(true, None, "0xabc"))
+    }
+
+    /// Regression caught: a client that left during settle and no line naming the payment,
+    /// or a line for a request that did get its answer (the access log has that one).
+    #[tokio::test]
+    async fn a_line_only_when_nobody_takes_the_result() {
+        let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
+        let (report, lines) = sink();
+        let request = settle_in_task(started(&replay).1, None, slow_success(), report);
+        assert!(request.await.is_ok());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            lines.try_recv().is_err(),
+            "written for a client that stayed"
+        );
+
+        // Gone during the call, and gone after the answer arrived but before it was taken.
+        for wait_first in [false, true] {
+            let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
+            let (report, lines) = sink();
+            let settling = started(&replay).1;
+            let mut request = Box::pin(settle_in_task(settling, None, slow_success(), report));
+            let early = tokio::time::timeout(Duration::from_millis(10), &mut request).await;
+            assert!(early.is_err(), "answered before the call ended");
+            if wait_first {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            drop(request);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let line = lines.try_recv().expect("no line");
+            assert!(line.contains(" paid after the client left"), "{line}");
+            assert!(lines.try_recv().is_err(), "written twice");
         }
     }
 
@@ -970,7 +1106,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Ok(answer)
         };
-        let request = settle_in_task(settling, call);
+        let request = settle_in_task(settling, None, call, drop);
         let left = tokio::time::timeout(Duration::from_millis(10), request).await;
         assert!(left.is_err(), "the request was not dropped during the call");
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -983,7 +1119,8 @@ mod tests {
     async fn a_settle_that_panics_is_unresolved() {
         let replay = std::sync::Arc::new(anvil_x402::ReplaySet::default());
         let (buy, settling) = started(&replay);
-        let result = settle_in_task(settling, async { panic!("no answer") }).await;
+        let call = async { panic!("no answer") };
+        let result = settle_in_task(settling, None, call, drop).await;
         assert!(
             matches!(ending(&result), End::Unresolved(None)),
             "{result:?}"
