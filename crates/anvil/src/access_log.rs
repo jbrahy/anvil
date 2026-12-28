@@ -693,7 +693,9 @@ pub(crate) enum X402Log {
     ReplayFull,
     /// The facilitator failed, timed out or was at its in-flight cap: 402.
     FacilitatorError,
-    /// Verified, the response was 2xx or 3xx, and settle succeeded.
+    /// The money was collected, once per payment: verified, the response was 2xx or 3xx and
+    /// settle succeeded; or asking again about an earlier payment learned that it had,
+    /// however this request then ended.
     Paid,
     /// Verified, settle failed and nothing was charged: 402, the response was discarded.
     SettleFailed,

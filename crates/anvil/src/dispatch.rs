@@ -1,6 +1,6 @@
 //! Per-connection request loop: policy evaluation and outcome dispatch.
 
-use crate::access_log::{Entry, OutcomeKind, Term, X402Log, millis};
+use crate::access_log::{Entry, OutcomeKind, Term, millis};
 use crate::acme_challenges::AcmeChallenges;
 use crate::core::{
     ConnHandle, LocalParts, Shared, UpstreamReq, UpstreamUpgrade, acme_parts, decide, error_parts,
@@ -264,8 +264,7 @@ async fn request<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         }
         Gate::Verified(v) => {
             // Replaced once the response is settled; an error answer keeps it.
-            entry.x402 = Some(X402Log::NotSettled);
-            entry.payer.clone_from(&v.payer);
+            note_settled(&mut entry, v.note());
             entry.payment_protocol = Some(v.via.protocol());
             Some(v)
         }
@@ -777,7 +776,7 @@ async fn proxy<IO: AsyncRead + AsyncWrite + Unpin + Send>(
                 drop(tx);
                 return After::Answered(close);
             }
-            Settled::Skipped => {
+            Settled::Skipped(_) => {
                 payment::guard_alternate(&mut resp.headers, decision, facts);
             }
         }

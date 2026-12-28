@@ -28,6 +28,8 @@
 //! ticket or challenge id, before any check of it, and a new payment from the same wallet,
 //! once verify says it is valid. While the first is unresolved, either asks the facilitator
 //! about it again, with the payment sent then and never with anything the client sent since.
+//! The request that learns it is paid is logged `paid`, whatever becomes of it after; later
+//! ones are `repeat`.
 
 use crate::access_log::{OutcomeKind, PaymentProtocol, X402Log};
 use crate::core::{LocalParts, error_parts};
@@ -99,6 +101,8 @@ pub(crate) struct Verified {
     claim: Option<Claim>,
     /// The answer of a payment already made for this page: there is nothing to settle.
     prior: Option<SettleResponse>,
+    /// This request asked and learned `prior`: it is the sale, and is logged `paid`.
+    late: bool,
     /// Held by the settle task, so that a drain waits for it.
     drain: Arc<Drain>,
 }
@@ -502,12 +506,13 @@ pub(crate) async fn gate(
         let look = || replay.same_payment(&key, &buy, &secret, SystemTime::now());
         let ask = || replay.reask(&key, &buy, SystemTime::now());
         return match resolve(rt, drain, standing, look, ask).await {
-            Ok(prior) => Gate::Verified(Box::new(Verified {
+            Ok(Found { prior, learned }) => Gate::Verified(Box::new(Verified {
                 payload: Value::Null,
                 offered,
                 url,
                 via,
-                payer: None,
+                late: learned.is_some(),
+                payer: learned.flatten(),
                 buy,
                 secret: Some(secret),
                 claim: None,
@@ -567,14 +572,14 @@ pub(crate) async fn gate(
             // A new payment from a wallet that has a record for this page, now that the
             // wallet is proven (the record is the authorization's payer's, never the
             // facilitator's text): it is not settled, and its claim is dropped.
-            let (claim, prior) = match replay.earlier(&key, &buy, SystemTime::now()) {
-                None => (Some(claim), None),
+            let (claim, prior, late) = match replay.earlier(&key, &buy, SystemTime::now()) {
+                None => (Some(claim), None, false),
                 Some(standing) => {
                     drop(claim);
                     let look = || replay.earlier(&key, &buy, SystemTime::now());
                     let ask = || replay.reask(&key, &buy, SystemTime::now());
                     match resolve(rt, drain, standing, look, ask).await {
-                        Ok(prior) => (None, Some(prior)),
+                        Ok(found) => (None, Some(found.prior), found.learned.is_some()),
                         Err(last) => {
                             return still_pending(&via, last.as_ref(), &offered, decision, facts);
                         }
@@ -591,6 +596,7 @@ pub(crate) async fn gate(
                 secret,
                 claim,
                 prior,
+                late,
                 drain: drain.clone(),
             }))
         }
@@ -609,6 +615,21 @@ fn still_pending(
     Gate::Challenge(parts, X402Log::Pending, Some(via.protocol()))
 }
 
+/// A record that came out paid.
+struct Found {
+    prior: SettleResponse,
+    /// Set when this request's own asking learned it, with the wallet that paid.
+    learned: Option<Option<String>>,
+}
+
+impl Found {
+    /// Paid before this request asked.
+    fn known(prior: SettleResponse) -> Found {
+        let learned = None;
+        Found { prior, learned }
+    }
+}
+
 /// How a record found for this request comes out: `Ok` once paid, else `Err` with what was
 /// last said of the payment. An unresolved one is asked about again if `ask` allows it now;
 /// `look` reads the record afresh, since another request may have settled the matter.
@@ -618,32 +639,34 @@ async fn resolve(
     standing: Standing,
     look: impl Fn() -> Option<Standing>,
     ask: impl FnOnce() -> Option<Reask>,
-) -> Result<SettleResponse, Option<SettleResponse>> {
+) -> Result<Found, Option<SettleResponse>> {
     let last = match standing {
-        Standing::Paid(prior) => return Ok(prior),
+        Standing::Paid(prior) => return Ok(Found::known(prior)),
         Standing::Settling => return Err(None),
         Standing::Unresolved(last) => last,
     };
     if let Some(reask) = ask()
-        && let Some(paid) = ask_again(rt.facilitator.clone(), drain.hold(), reask, note).await
+        && let Some((prior, from)) =
+            ask_again(rt.facilitator.clone(), drain.hold(), reask, note).await
     {
-        return Ok(paid);
+        let learned = Some(from);
+        return Ok(Found { prior, learned });
     }
     match look() {
-        Some(Standing::Paid(prior)) => Ok(prior),
+        Some(Standing::Paid(prior)) => Ok(Found::known(prior)),
         Some(Standing::Unresolved(newer)) => Err(newer),
         Some(Standing::Settling) | None => Err(last),
     }
 }
 
-/// Settles the first payment again, in a task of its own: the answer if it is now paid.
-/// Nothing the client sent since goes into the call.
+/// Settles the first payment again, in a task of its own: the answer if it is now paid, and
+/// the wallet the kept payment is from. Nothing the client sent since goes into the call.
 async fn ask_again(
     facilitator: Option<Arc<Facilitator>>,
     hold: impl Send + 'static,
     reask: Reask,
     report: impl FnOnce(String) + Send + 'static,
-) -> Option<SettleResponse> {
+) -> Option<(SettleResponse, Option<String>)> {
     let payload = reask.kept().payload();
     // Text that did not parse: there is nothing to send. Dropping `reask` gives it back.
     if payload.is_null() {
@@ -652,7 +675,8 @@ async fn ask_again(
     let offered = reask.kept().offered().clone();
     // The wallet the money comes from, for the line if the client leaves.
     let from = payload["payload"]["authorization"]["from"].as_str();
-    let payer = from.map(str::to_owned);
+    let from = from.map(str::to_owned);
+    let payer = from.clone();
     let call = async move {
         match facilitator {
             Some(f) => f.settle(&payload, &offered).await,
@@ -661,7 +685,7 @@ async fn ask_again(
     };
     let result = settle_in_task(hold, reask, payer, call, report).await;
     match ending_again(&result) {
-        End::Paid(s) => Some(s),
+        End::Paid(s) => Some((s, from)),
         _ => None,
     }
 }
@@ -693,11 +717,12 @@ pub(crate) enum Settled {
         payer: Option<String>,
         log: X402Log,
     },
-    /// Not a 2xx or 3xx: sent as is, nothing charged.
-    Skipped,
+    /// Not a 2xx or 3xx: sent as is, nothing charged now. The note is the gate's.
+    Skipped(SettleNote),
 }
 
 /// What the access log says of a settle result.
+#[derive(Clone)]
 pub(crate) struct SettleNote {
     pub x402: X402Log,
     /// Settle's, else verify's.
@@ -718,7 +743,7 @@ impl Settled {
                 payer, transaction, ..
             } => (X402Log::Pending, payer, transaction.clone()),
             Settled::Failed { payer, log, .. } => (*log, payer, None),
-            Settled::Skipped => (X402Log::NotSettled, &None, None),
+            Settled::Skipped(note) => return note.clone(),
         };
         SettleNote {
             x402,
@@ -736,6 +761,24 @@ fn loggable(transaction: &str) -> Option<String> {
     hash.then(|| transaction.to_owned())
 }
 
+impl Verified {
+    /// What the access log says of the request before, or without, any settling: an error
+    /// answer and every other early end keeps it. A payment this request learned was paid
+    /// is already `paid` here, as the money is collected however the request ends.
+    pub(crate) fn note(&self) -> SettleNote {
+        let prior = self.prior.as_ref().filter(|_| self.late);
+        let payer = prior.and_then(|p| p.payer.clone());
+        SettleNote {
+            x402: match prior {
+                Some(_) => X402Log::Paid,
+                None => X402Log::NotSettled,
+            },
+            payer: payer.or_else(|| self.payer.clone()),
+            transaction: prior.and_then(|p| loggable(&p.transaction)),
+        }
+    }
+}
+
 /// The receipt header of the successful settlement `s`.
 fn receipt(paid: &Verified, s: &SettleResponse) -> (HeaderName, HeaderValue) {
     match &paid.via {
@@ -748,11 +791,24 @@ fn receipt(paid: &Verified, s: &SettleResponse) -> (HeaderName, HeaderValue) {
     }
 }
 
-fn repeat(paid: &Verified, prior: &SettleResponse) -> Settled {
-    Settled::Repeat {
-        receipt: receipt(paid, prior),
-        payer: prior.payer.clone().or_else(|| paid.payer.clone()),
-        transaction: loggable(&prior.transaction),
+/// The page on a payment already made: `Paid` for the request that learned of it, else
+/// `Repeat`.
+fn served(paid: &Verified, prior: &SettleResponse, late: bool) -> Settled {
+    let receipt = receipt(paid, prior);
+    let payer = prior.payer.clone().or_else(|| paid.payer.clone());
+    let transaction = loggable(&prior.transaction);
+    if late {
+        Settled::Paid {
+            receipt,
+            payer,
+            transaction,
+        }
+    } else {
+        Settled::Repeat {
+            receipt,
+            payer,
+            transaction,
+        }
     }
 }
 
@@ -984,10 +1040,10 @@ pub(crate) async fn settle(
         if let Some(claim) = &paid.claim {
             claim.release();
         }
-        return Settled::Skipped;
+        return Settled::Skipped(paid.note());
     }
     if let Some(prior) = &paid.prior {
-        return repeat(paid, prior);
+        return served(paid, prior, paid.late);
     }
     let Some(claim) = &paid.claim else {
         // Neither a claim nor a prior payment: nothing builds this. Serve nothing.
@@ -1000,7 +1056,7 @@ pub(crate) async fn settle(
         Begin::Earlier(standing) => {
             claim.release();
             return match standing {
-                Standing::Paid(prior) => repeat(paid, &prior),
+                Standing::Paid(prior) => served(paid, &prior, false),
                 Standing::Unresolved(last) => pending(paid, last.as_ref(), decision, facts),
                 Standing::Settling => pending(paid, None, decision, facts),
             };
@@ -1091,7 +1147,7 @@ pub(crate) async fn settle_local(
             mark_paid(&mut parts.headers, receipt);
         }
         Settled::Pending { parts: p, .. } | Settled::Failed { parts: p, .. } => parts = p,
-        Settled::Skipped => guard_alternate(&mut parts.headers, decision, facts),
+        Settled::Skipped(_) => guard_alternate(&mut parts.headers, decision, facts),
     }
     (parts, note)
 }

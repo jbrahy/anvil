@@ -549,8 +549,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
         }
         Gate::Verified(v) => {
             // Replaced once the response is settled; an error answer keeps it.
-            log.x402 = Some(X402Log::NotSettled);
-            log.payer.clone_from(&v.payer);
+            log.settled(v.note());
             log.payment_protocol = Some(v.via.protocol());
             Some(v)
         }
@@ -826,7 +825,7 @@ async fn proxy(
                 drop(body);
                 return Ok(local(parts, method, log, limits.body_timeout));
             }
-            Settled::Skipped => payment::guard_alternate(&mut headers, decision, facts),
+            Settled::Skipped(_) => payment::guard_alternate(&mut headers, decision, facts),
         }
     }
     // The upstream's Content-Length is kept (none on a 204, removed in core); HEAD and 304

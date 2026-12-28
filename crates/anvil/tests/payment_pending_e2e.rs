@@ -147,7 +147,7 @@ async fn pending_without_a_hash_is_kept() {
 
 /// Sends a paid GET for `path`, waits for its settle call, and leaves: the HTTP/1 connection
 /// is closed, the HTTP/2 stream reset.
-async fn pay_and_leave(t: &T, path: &str, sig: &str) {
+async fn pay_and_leave(t: &T, path: &str, sig: &str, line_no: usize) {
     let settling = t.fake.settles() + 1;
     match t.proto {
         Proto::H1 => {
@@ -176,7 +176,7 @@ async fn pay_and_leave(t: &T, path: &str, sig: &str) {
             stream.send_reset(h2::Reason::CANCEL);
             drop(response);
             // The reset is read while the connection is still open.
-            let line = t.line(2).await;
+            let line = t.line(line_no).await;
             assert!(
                 line["status"].is_null(),
                 "not reset before the answer: {line}"
@@ -202,7 +202,7 @@ async fn a_customer_who_left_gets_the_page() {
         t.fake.script(vec![valid()], vec![Answer::Slow(slow, paid)]);
         let required = t.challenge("/a").await;
         let left = signature(&required);
-        pay_and_leave(&t, "/a", &left).await;
+        pay_and_leave(&t, "/a", &left, 2).await;
         tokio::time::sleep(slow * 3).await;
         let r = t.paid_get("/a", &signature(&required)).await;
         assert_eq!(r.status, 200, "{proto:?}: status {}", r.status);
@@ -386,9 +386,14 @@ async fn the_same_payment_gets_its_page() {
         assert_page(&t.paid_get("/a", &sig).await);
         assert_eq!(t.fake.verifies(), 1, "{proto:?}");
         assert!(t.fake.settled_only(&sig, 2), "{proto:?}");
+        // The request that learned it was paid is the sale; the next one is a repeat.
         let line = t.line(3).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
         assert_eq!(line["payer"], PAYER, "{line}");
+        assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
+        assert_page(&t.paid_get("/a", &sig).await);
+        let line = t.line(4).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
 
         let t = setup_auth(proto).await;
         t.fake.script(vec![valid()], vec![pending(), settled()]);
@@ -397,8 +402,12 @@ async fn the_same_payment_gets_its_page() {
         assert_page_auth(&pay_auth(&t, "/a", &pay).await);
         assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 2), "{proto:?}");
         let line = t.line(3).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
+        assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
         assert_eq!(line["payment_protocol"], "payment", "{line}");
+        assert_page_auth(&pay_auth(&t, "/a", &pay).await);
+        let line = t.line(4).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
     }
 }
 
@@ -420,7 +429,8 @@ async fn a_new_payment_finds_the_old_one() {
         );
         assert_eq!(t.fake.verifies(), 2, "{proto:?}");
         let line = t.line(3).await;
-        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(line["x402"], "paid", "{proto:?}: {line}");
+        assert_eq!(line["payment_transaction"], settled_hash(), "{line}");
     }
 }
 
@@ -706,5 +716,124 @@ async fn another_extension_still_reaches_the_facilitator() {
             let other = json!({"other": {"info": {"kept": true}}});
             assert!(*sent == other, "{proto:?}: wrong extensions");
         }
+    }
+}
+
+/// The hash `settled()` names.
+fn settled_hash() -> String {
+    format!("0x{}", "ab".repeat(32))
+}
+
+/// The one line that says `paid`, among the first `n`.
+async fn the_sale(t: &T, n: usize) -> Value {
+    let lines = t.anvil.log.lines(n).await;
+    let paid: Vec<_> = lines.iter().filter(|l| l["x402"] == "paid").collect();
+    assert_eq!(paid.len(), 1, "{:?}: {lines:?}", t.proto);
+    assert_eq!(
+        paid[0]["payment_transaction"],
+        settled_hash(),
+        "{}",
+        paid[0]
+    );
+    assert_eq!(paid[0]["payer"], PAYER, "{}", paid[0]);
+    paid[0].clone()
+}
+
+/// Regression: money collected by asking again, on a request the site fails, with no line
+/// that says so or names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_payment_is_logged_when_the_site_fails() {
+    for proto in PROTOS {
+        for new_payment in [false, true] {
+            let t = setup(proto).await;
+            // `/flaky` answers 500 to its second request: the one that asks again.
+            t.fake.script(vec![valid()], vec![pending(), settled()]);
+            let required = t.challenge("/flaky").await;
+            let first = signature(&required);
+            let r = t.paid_get("/flaky", &first).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+            let again = if new_payment {
+                signature(&required)
+            } else {
+                first.clone()
+            };
+            let r = t.paid_get("/flaky", &again).await;
+            assert_eq!(r.status, 500, "{proto:?}: status {}", r.status);
+            assert_eq!(t.line(3).await["status"], 500, "{proto:?}");
+            assert_page(&t.paid_get("/flaky", &again).await);
+            let line = t.line(4).await;
+            assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+            assert_eq!(the_sale(&t, 4).await["status"], 500, "{proto:?}");
+            assert!(t.fake.settled_only(&first, 2), "{proto:?}");
+        }
+    }
+}
+
+/// Regression: the same, when the site cannot be reached and so nothing after the gate ever
+/// settles. The facilitator names no payer: the line still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_payment_is_logged_when_the_site_is_down() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let nameless = Answer::Json(json!({
+            "success": true,
+            "transaction": settled_hash(),
+            "network": "eip155:8453",
+        }));
+        t.fake.script(vec![valid()], vec![pending(), nameless]);
+        let sig = signature(&t.challenge("/a").await);
+        let r = t.paid_get("/a", &sig).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+
+        let path = &t.anvil.config_path;
+        let up = std::fs::read_to_string(path).unwrap();
+        let dead = closed_port().await.to_string();
+        let down = up.replace(&t.up.addr.to_string(), &dead);
+        std::fs::write(path, down).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        let r = t.paid_get("/a", &sig).await;
+        assert_eq!(r.status, 502, "{proto:?}: status {}", r.status);
+        assert_eq!(t.line(3).await["status"], 502, "{proto:?}");
+
+        std::fs::write(path, up).unwrap();
+        t.anvil.reload.reload().await.unwrap();
+        assert_page(&t.paid_get("/a", &sig).await);
+        let line = t.line(4).await;
+        assert_eq!(line["x402"], "repeat", "{proto:?}: {line}");
+        assert_eq!(the_sale(&t, 4).await["status"], 502, "{proto:?}");
+        assert_eq!(t.fake.settles(), 2, "{proto:?}");
+    }
+}
+
+/// Regression: a customer who leaves while the payment is asked about gets the sale named
+/// twice, in the access log and on stderr. HTTP/1 runs on and logs it; an HTTP/2 reset
+/// drops the request, and the line on stderr is the one (see the unit tests).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_payment_for_a_customer_who_left_is_named_once() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let slow = Duration::from_millis(500);
+        let paid = json!({
+            "success": true,
+            "payer": PAYER,
+            "transaction": settled_hash(),
+            "network": "eip155:8453",
+        });
+        t.fake
+            .script(vec![valid()], vec![pending(), Answer::Slow(slow, paid)]);
+        let sig = signature(&t.challenge("/a").await);
+        let r = t.paid_get("/a", &sig).await;
+        assert_pending_x402(&r, "settlement_pending", &hash());
+        pay_and_leave(&t, "/a", &sig, 3).await;
+        tokio::time::sleep(slow * 3).await;
+        assert_page(&t.paid_get("/a", &sig).await);
+        let lines = t.anvil.log.lines(4).await;
+        assert_eq!(lines[3]["x402"], "repeat", "{proto:?}: {}", lines[3]);
+        let sales = lines.iter().filter(|l| l["x402"] == "paid").count();
+        let want = match proto {
+            Proto::H1 => 1,
+            Proto::H2 => 0,
+        };
+        assert_eq!(sales, want, "{proto:?}: {lines:?}");
     }
 }
