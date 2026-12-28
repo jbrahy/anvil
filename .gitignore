@@ -8,3 +8,4 @@ fuzz/target
 # x402 testnet check: credentials and keys never committed
 examples/x402-testnet/cdp.key
 *.key
+tools/payment-client/node_modules/

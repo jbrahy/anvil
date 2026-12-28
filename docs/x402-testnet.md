@@ -72,10 +72,37 @@ It is a test, not a deployment.
 4. A `facilitator_error` on every paid request with a 401 from CDP means Coinbase refused the login.
    Report it before changing anything: the JWT claim layout (`uris`) is the first suspect.
 
+## Stage 3: the IETF `Payment` scheme
+
+Needed before `payment_auth = true` is used for real money. The payer is the draft authors' own
+library (`mppx`), so this also checks anvil against a client nobody here wrote. The scheme works on
+`https` only, so this stage needs a certificate for `localhost`. Keep the stage 1 `facilitator`.
+
+1. Make the certificate, trusted by this test alone:
+   ```bash
+   mkdir -p target/testnet-certs/a
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
+     -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+     -keyout target/testnet-certs/a/privkey.pem -out target/testnet-certs/a/fullchain.pem
+   chmod 600 target/testnet-certs/a/privkey.pem
+   ```
+2. In `examples/x402-testnet/anvil.toml`, uncomment the stage 3 lines (three places).
+3. Install the client without running its packages' install scripts:
+   ```bash
+   (cd tools/payment-client && npm install --ignore-scripts)
+   ```
+4. Restart anvil and pay (expect `200`, a receipt with a transaction hash as `reference`, and the page):
+   ```bash
+   NODE_EXTRA_CA_CERTS=target/testnet-certs/a/fullchain.pem \
+     node tools/payment-client/pay.mjs /tmp/payer.key https://localhost:18088/
+   ```
+5. Confirm on-chain as in stage 1 step 9. The access log line shows `"x402":"paid"` and
+   `"payment_protocol":"payment"`.
+
 ## Afterwards
 
 - Delete `/tmp/payer.key` and `examples/x402-testnet/cdp.key`, or keep them outside the repo.
-- Record the date, the commit, both stages' results and the settle transaction hashes in the
+- Record the date, the commit, every stage's results and the settle transaction hashes in the
   issue that tracks the real-facilitator test run.
 
 If CDP does not support Base Sepolia, the only way to test stage 2 is on Base mainnet with real USDC.

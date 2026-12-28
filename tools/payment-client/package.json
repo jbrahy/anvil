@@ -1,0 +1,10 @@
+{
+  "name": "payment-client",
+  "private": true,
+  "type": "module",
+  "description": "Pays one request with the IETF Payment scheme, for docs/x402-testnet.md",
+  "dependencies": {
+    "mppx": "0.24.2",
+    "viem": "2.58.15"
+  }
+}
