@@ -738,6 +738,46 @@ async fn a_reload_that_serves_the_config_directory_is_refused() {
     assert_eq!(s.body().await, "one");
 }
 
+/// Regression caught: a reload judges a static root by where a secret file is written
+/// only, so a link repointed into the root is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_checks_where_a_linked_secret_file_leads() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    for d in ["keys", "site"] {
+        std::fs::create_dir(dir.join(d)).unwrap();
+    }
+    // A made-up key of 32 bytes.
+    let key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n";
+    for file in ["keys/real", "site/real"] {
+        let file = dir.join(file);
+        std::fs::write(&file, key).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let link = dir.join("keys/challenge");
+    std::os::unix::fs::symlink(dir.join("keys/real"), &link).unwrap();
+    let top = format!(
+        "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\n\
+         facilitator = \"https://127.0.0.1:1/f\"\npayment_auth = true\n\
+         challenge_key_file = {:?}\n[handlers.static_files.w]\nroot = {:?}\n",
+        link.display().to_string(),
+        dir.join("site").display().to_string()
+    );
+    let s = Srv::start(&respond(&top, "one"), false).await;
+    s.reload(&respond(&top, "two")).await.unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.join("site/real"), &link).unwrap();
+    let errs = s.reload(&respond(&top, "three")).await.unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[handlers.static_files.w] root ")
+                && e.contains("[x402] challenge_key_file leads")),
+        "{errs:?}"
+    );
+    assert_eq!(s.body().await, "two");
+}
+
 /// A reload of a config `anvil import` marked INCOMPLETE is refused with the load error,
 /// naming the file and line, and the running config is kept. With the line deleted, the
 /// same config applies.

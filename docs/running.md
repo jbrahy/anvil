@@ -3600,15 +3600,20 @@ Every file is answered with validators, and conditional and range requests are h
   `root` that is, sits inside, or holds any of: the config file's directory (so the config,
   its `conf.d` and anything kept beside them); where the config file leads, when it is a
   symbolic link; the `conf.d` directory and where each `conf.d` file that is a link leads;
-  the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
+  the `[acme]` store and where a link in it leads; `[tls] cert_dir` and where each link in it leads (the target
   directory of a linked directory, the directory holding the target of a linked file, as
   certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
   the directory of `[x402] credentials_file` or `challenge_key_file`, or of an `[acme.dns.<label>] credentials_file`;
-  the directory of `[peers] cert`, `key` or `ca`, and the directory holding the file
-  one of them that is a link leads to.
+  the directory of `[peers] cert`, `key` or `ca`; and, for any of these files that is a link
+  (or a chain of links), the directory holding the file it leads to. With a `static_files`
+  root configured, each of these files must also resolve: a missing one, or a link to
+  nothing, refuses the config. A `root` that is one of these directories under another name,
+  is one that holds it under another name, or lies under another name of it (macOS's
+  `/System/Volumes/Data/...`, a bind mount) is refused too. A mount placed inside a `root`,
+  or a mount of a directory below one of these, is not seen.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
   state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
-  `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
+  `/dev`, `/boot` and `/run`. On macOS `/System/Volumes/Data` counts as a broad directory. It also refuses a `root` that is or holds `/` or one of the
   other broad directories the [sandbox](#sandbox) never grants whole (`/home`, `/usr`,
   `/var`, `/tmp`, `/opt`, `/srv` and `$HOME`); a directory beneath one of those
   (`/srv/www/docs`) is fine.

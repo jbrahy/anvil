@@ -60,25 +60,17 @@ fn secret_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// Most links followed in a certificate directory (its entries and theirs).
-pub const MAX_CERT_LINKS: usize = 4096;
-
 /// The links in `dir` and in its subdirectories (one level), resolved: what reading the
 /// certificates there opens (the sandbox grants these, and a static root may not serve
-/// them). At most [`MAX_CERT_LINKS`]; a link that leads nowhere is left
-/// out (loading it fails on its own).
+/// them). Every entry is looked at, however many there are: one left out would be served
+/// without a word. A link that leads nowhere is left out (loading it fails on its own).
 pub fn link_targets(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut seen = 0;
-    let mut visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
+    let visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
         let Ok(entries) = std::fs::read_dir(d) else {
             return;
         };
         for e in entries.flatten() {
-            seen += 1;
-            if seen > MAX_CERT_LINKS {
-                return;
-            }
             let path = e.path();
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.file_type().is_symlink() => {
@@ -133,6 +125,54 @@ fn x402_secrets(x: &crate::schema::X402) -> impl Iterator<Item = (&'static str, 
     .filter_map(|(key, p)| Some((key, p.as_ref()?)))
 }
 
+/// The device and inode of what `path` names, links followed.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Whether `inner` is `outer` or lies in it, by name or by what is on disk: one directory
+/// can have two names no link shows (macOS's `/System/Volumes/Data`, a bind mount).
+fn within(inner: &Path, outer: &Path) -> bool {
+    inner.starts_with(outer)
+        || identity(outer).is_some_and(|id| inner.ancestors().any(|a| identity(a) == Some(id)))
+}
+
+/// Every secret file the config names: what it is, and the path anvil opens. `[x402]` ones
+/// are joined to the config file's directory; the others are as written, a relative one
+/// from the working directory.
+fn secret_files(config: &Config, config_path: &Path) -> Vec<(String, PathBuf)> {
+    let base = crate::confd::config_dir(config_path);
+    let mut out = Vec::new();
+    for (key, p) in config.x402.iter().flat_map(x402_secrets) {
+        out.push((format!("[x402] {key}"), base.join(p)));
+    }
+    for (label, d) in config.acme.iter().flat_map(|a| &a.dns) {
+        if let Some(p) = &d.credentials_file {
+            out.push((format!("[acme.dns.{label}] credentials_file"), p.clone()));
+        }
+    }
+    if let Some(p) = &config.peers {
+        for (field, file) in [("cert", &p.cert), ("key", &p.key), ("ca", &p.ca)] {
+            out.push((format!("[peers] {field}"), file.clone()));
+        }
+    }
+    out
+}
+
+/// Whether the two name one place.
+fn same(a: &Path, b: &Path) -> bool {
+    within(a, b) && within(b, a)
+}
+
+/// [`broad_dirs`] and, on macOS, the data volume, which holds the home and system
+/// directories under other names: what nothing anvil serves or writes may be or hold.
+fn broad_or_data_volume() -> Vec<PathBuf> {
+    let mut out = broad_dirs();
+    out.extend(std::fs::canonicalize("/System/Volumes/Data").ok());
+    out
+}
+
 /// The paths a static root must neither be, sit inside, nor hold, each with what it is.
 /// Paths are taken the way anvil uses them: relative `[x402] credentials_file` against the
 /// config file's directory, the others as written; each is resolved (links followed). An
@@ -177,12 +217,16 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
     }
     if let Some(a) = &config.acme {
         add("the [acme] store".to_string(), Some(&a.store));
-        for (label, d) in &a.dns {
-            if let Some(p) = &d.credentials_file {
-                add(
-                    format!("the directory of [acme.dns.{label}] credentials_file"),
-                    p.parent(),
-                );
+        // A part of the store (the account keys) kept elsewhere behind a link.
+        let store = resolve_lenient(&a.store);
+        for t in link_targets(&a.store) {
+            if !store.as_ref().is_some_and(|s| t.starts_with(s)) {
+                let held = if t.is_dir() {
+                    Some(t.as_path())
+                } else {
+                    t.parent()
+                };
+                add("where a link in the [acme] store leads,".to_string(), held);
             }
         }
     }
@@ -207,23 +251,19 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
             sock.parent(),
         );
     }
-    for (key, p) in config.x402.iter().flat_map(x402_secrets) {
-        add(
-            format!("the directory of [x402] {key}"),
-            base.join(p).parent(),
-        );
-    }
-    // The paths as written, as `anvil run` opens them: a relative one from the working
-    // directory.
-    if let Some(p) = &config.peers {
-        for (field, file) in [("cert", &p.cert), ("key", &p.key), ("ca", &p.ca)] {
-            add(format!("the directory of [peers] {field}"), file.parent());
-            // A link: the directory holding the file it leads to, too.
-            if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink())
-                && let Ok(t) = std::fs::canonicalize(file)
-            {
-                add(format!("where the [peers] {field} link leads,"), t.parent());
-            }
+    // The directory each is written in and, when the file is a link (or a chain of
+    // them), the one the file really is in.
+    for (what, file) in secret_files(config, config_path) {
+        add(format!("the directory of {what}"), file.parent());
+        let written = file.parent().and_then(resolve_lenient);
+        if let Ok(real) = std::fs::canonicalize(&file)
+            && real.parent() != written.as_deref()
+        {
+            let link = match what.strip_prefix("[peers] ") {
+                Some(field) => format!("the [peers] {field} link"),
+                None => what,
+            };
+            add(format!("where {link} leads,"), real.parent());
         }
     }
     Ok(out)
@@ -233,8 +273,9 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
 /// expose anvil's own files or the system's secrets: a root that is, sits inside, or holds
 /// the config file's directory (or where the config file links to), `conf.d` and where
 /// its linked files lead, the `[acme]` store, `[tls] cert_dir` and where its links lead,
-/// the admin socket's directory, the directory of a credentials file, or the directory of a
-/// `[peers]` `cert`, `key` or `ca` and of where one that is a link leads; a root that is,
+/// where a link in the store leads, the admin socket's directory, the directory of a
+/// credentials file or of a `[peers]` `cert`, `key` or `ca`, and of where one that is a
+/// link leads; a root that is,
 /// holds or sits inside one of the [secret system directories](SECRET_DIRS); a root that
 /// is or holds one of the [broad directories](broad_dirs); and a root beneath a hidden
 /// directory (a name starting with `.`). A root that cannot be resolved is refused too. `config`
@@ -257,9 +298,27 @@ pub fn static_root_problems(
         Ok(guarded) => guarded,
         Err(d) => return vec![d],
     };
-    let broad = broad_dirs();
+    let broad = broad_or_data_volume();
     let secret = secret_dirs();
     let mut out = Vec::new();
+    // Where a missing file or a link to nothing will be is unknown, so no root can be
+    // shown to stay clear of it; a reload reads few of these files again. One this user
+    // may not reach, it cannot serve either.
+    for (what, file) in secret_files(config, config_path) {
+        if let Err(e) = std::fs::canonicalize(&file)
+            && e.kind() != std::io::ErrorKind::PermissionDenied
+        {
+            out.push(Diagnostic {
+                file: config_path.to_path_buf(),
+                line: None,
+                message: format!(
+                    "{what} {} cannot be resolved ({e}), so no [handlers.static_files.*] \
+                     root can be checked against it",
+                    file.display()
+                ),
+            });
+        }
+    }
     for (name, s) in statics {
         // Resolved once by `parse_config`, never joined again here. One that does not
         // exist (yet) is still compared, resolved as far as it exists, then refused.
@@ -286,16 +345,13 @@ pub fn static_root_problems(
                 message,
             })
         };
-        if let Some(b) = broad.iter().find(|b| b.starts_with(&root)) {
+        if let Some(b) = broad.iter().find(|b| within(b, &root)) {
             refuse(format!(
                 "{head}{shown} is too broad: it is or holds the system directory {}; \
                  serve a directory made for the site",
                 b.display()
             ));
-        } else if let Some(d) = secret
-            .iter()
-            .find(|d| root.starts_with(d) || d.starts_with(&root))
-        {
+        } else if let Some(d) = secret.iter().find(|d| within(&root, d) || within(d, &root)) {
             refuse(format!(
                 "{head}{shown} is, holds or is inside the system directory {}, which must \
                  never be served; serve a directory made for the site",
@@ -314,14 +370,11 @@ pub fn static_root_problems(
             ));
         }
         for (what, p) in &guarded {
-            let how = if root == *p {
-                "is"
-            } else if root.starts_with(p) {
-                "is inside"
-            } else if p.starts_with(&root) {
-                "holds"
-            } else {
-                continue;
+            let how = match (within(&root, p), within(p, &root)) {
+                (true, true) => "is",
+                (true, false) => "is inside",
+                (false, true) => "holds",
+                (false, false) => continue,
             };
             refuse(format!(
                 "{head}{shown} {how} {what} {}, which must never be served; \
@@ -404,7 +457,7 @@ pub fn log_dir_system_problem(dir: &Path) -> Option<String> {
         if let Ok(rest) = s.strip_prefix("/var") {
             all.extend(local.iter().map(|l| l.join(rest)));
         }
-        if let Some(f) = all.iter().find(|f| *f == dir) {
+        if let Some(f) = all.iter().find(|f| same(f, dir)) {
             return Some(format!("is the shared system directory {}", f.display()));
         }
     }
@@ -422,8 +475,8 @@ pub fn log_dir_system_problem(dir: &Path) -> Option<String> {
         if t == Path::new("/usr") && excused.iter().any(|l| dir.starts_with(l) && dir != l) {
             continue;
         }
-        if let Some(f) = forms(t).into_iter().find(|f| dir.starts_with(f)) {
-            let how = if dir == f { "is" } else { "is inside" };
+        if let Some(f) = forms(t).into_iter().find(|f| within(dir, f)) {
+            let how = if same(dir, &f) { "is" } else { "is inside" };
             return Some(format!("{how} the system directory {}", f.display()));
         }
     }
@@ -534,8 +587,7 @@ fn log_file_found_problem(found: std::io::Result<std::fs::Metadata>) -> Option<S
 /// resolved (links followed, `..` folded, as far as the path exists): everything
 /// [`guarded`] lists, every `[handlers.static_files]` root, the directory of every map,
 /// list, `[asn]`, `[x402]` and CA file (as written and, when the file is a link, where it
-/// leads), where a credentials file that is a link leads, and every `[global.sandbox]`
-/// `extra_read` and `extra_read_write` path.
+/// leads), and every `[global.sandbox]` `extra_read` and `extra_read_write` path.
 fn log_dir_rivals(
     config: &Config,
     config_path: &Path,
@@ -549,17 +601,6 @@ fn log_dir_rivals(
     // Data files are read joined to the config file's directory (see `crate::data::load`).
     let base = config_path.parent().unwrap_or_else(|| Path::new(""));
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    // Credentials files: `guarded` lists the directory each is written in; one that is a
-    // link counts where it leads too.
-    let mut links: Vec<(String, PathBuf)> = Vec::new();
-    for (key, p) in config.x402.iter().flat_map(x402_secrets) {
-        links.push((format!("[x402] {key}"), base.join(p)));
-    }
-    for (label, d) in config.acme.iter().flat_map(|a| &a.dns) {
-        if let Some(p) = &d.credentials_file {
-            links.push((format!("[acme.dns.{label}] credentials_file"), p.clone()));
-        }
-    }
     for (name, m) in &config.maps {
         files.push((format!("[maps.{name}] file"), base.join(&m.file)));
     }
@@ -588,8 +629,7 @@ fn log_dir_rivals(
             files.push((format!("[upstreams.{name}] tls.ca_file"), p.clone()));
         }
     }
-    let with_dir = files.into_iter().map(|f| (f, true));
-    for ((what, file), own_dir) in with_dir.chain(links.into_iter().map(|f| (f, false))) {
+    for (what, file) in files {
         // Made absolute first, so a bare file name has a parent to resolve.
         let Ok(file) = std::path::absolute(&file) else {
             continue;
@@ -603,9 +643,7 @@ fn log_dir_rivals(
         {
             out.push((format!("where {what} leads,"), led));
         }
-        if let Some(dir) = dir
-            && own_dir
-        {
+        if let Some(dir) = dir {
             out.push((format!("the directory of {what}"), dir));
         }
     }
@@ -781,11 +819,11 @@ pub fn access_log_problems(
             return (out, None);
         }
     };
-    let broad = broad_dirs();
+    let broad = broad_or_data_volume();
     let secret = secret_dirs();
     for (dir, site, path) in &dirs {
         let head = format!("the directory {}", dir.display());
-        if let Some(b) = broad.iter().find(|b| b.starts_with(dir)) {
+        if let Some(b) = broad.iter().find(|b| within(b, dir)) {
             refuse(
                 site,
                 path,
@@ -794,13 +832,10 @@ pub fn access_log_problems(
                     b.display()
                 ),
             );
-        } else if let Some(d) = secret
-            .iter()
-            .find(|d| dir.starts_with(d) || d.starts_with(dir))
-        {
-            let how = if dir == d {
+        } else if let Some(d) = secret.iter().find(|d| within(dir, d) || within(d, dir)) {
+            let how = if same(dir, d) {
                 "is"
-            } else if dir.starts_with(d) {
+            } else if within(dir, d) {
                 "is inside"
             } else {
                 "holds"
@@ -848,14 +883,11 @@ pub fn access_log_problems(
             );
         }
         for (what, p) in &rivals {
-            let how = if dir == p {
-                "is"
-            } else if dir.starts_with(p) {
-                "is inside"
-            } else if p.starts_with(dir) {
-                "holds"
-            } else {
-                continue;
+            let how = match (within(dir, p), within(p, dir)) {
+                (true, true) => "is",
+                (true, false) => "is inside",
+                (false, true) => "holds",
+                (false, false) => continue,
             };
             let why = if how == "is inside" {
                 "a directory anvil reads or serves must not contain the logs"
@@ -1040,6 +1072,201 @@ mod tests {
             refused(load(&dir, "", Path::new(broad)), "too broad");
         }
         assert!(load(&dir, "", Path::new("/usr/share")).is_ok());
+    }
+
+    /// Regression caught: a static root over the directory a linked credential file is
+    /// really in is accepted, whether the file is a link, a chain of links or reached
+    /// through a linked directory; or the directory it is written in no longer counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_over_where_a_linked_credential_file_really_is_is_refused() {
+        use std::os::unix::fs::symlink;
+        let x402 = |key: &str, path: &str| {
+            format!(
+                "[x402]\nprice = \"0.05\"\nnetwork = \"eip155:84532\"\n\
+                 asset = \"0x036CbD53842c5426634e7929541eC2318f3dCF7e\"\n\
+                 pay_to = \"0x0000000000000000000000000000000000000001\"\n\
+                 facilitator = \"https://127.0.0.1:1/f\"\n{key} = {path:?}\n"
+            )
+        };
+        let dns = |path: &str| {
+            format!(
+                "[acme]\nemail = \"a@example.test\"\nstore = \"../store\"\n\
+                 [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {path:?}\n"
+            )
+        };
+        for shape in ["link", "chain", "linked directory"] {
+            let (_tmp, dir) = scratch();
+            for d in ["written", "middle", "real", "www"] {
+                fs::create_dir_all(dir.join(d)).unwrap();
+            }
+            fs::write(dir.join("real/secret"), "made up\n").unwrap();
+            let named = match shape {
+                "link" => {
+                    symlink(dir.join("real/secret"), dir.join("written/secret")).unwrap();
+                    dir.join("written/secret")
+                }
+                "chain" => {
+                    symlink(dir.join("real/secret"), dir.join("middle/secret")).unwrap();
+                    symlink("../middle/secret", dir.join("written/secret")).unwrap();
+                    dir.join("written/secret")
+                }
+                _ => {
+                    // The linked directory holds a link itself.
+                    symlink(dir.join("real/secret"), dir.join("middle/secret")).unwrap();
+                    symlink(dir.join("middle"), dir.join("written/in")).unwrap();
+                    dir.join("written/in/secret")
+                }
+            };
+            let named = shown(&named);
+            for (top, what) in [
+                (x402("credentials_file", &named), "[x402] credentials_file"),
+                (
+                    x402("challenge_key_file", &named),
+                    "[x402] challenge_key_file",
+                ),
+                (dns(&named), "[acme.dns.cf] credentials_file"),
+            ] {
+                refused(load(&dir, &top, &dir.join("real")), what);
+                // As written: a linked directory's written place is the real one.
+                if shape != "linked directory" {
+                    refused(load(&dir, &top, &dir.join("written")), what);
+                }
+                let r = load(&dir, &top, &dir.join("www"));
+                assert!(r.is_ok(), "{shape} {what}: {r:?}");
+            }
+        }
+    }
+
+    /// Regression caught: a directory of the ACME store that is a link elsewhere (the
+    /// account keys) can be served from where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_over_where_a_link_in_the_acme_store_leads_is_refused() {
+        let (_tmp, dir) = scratch();
+        for d in ["store", "elsewhere/ca", "moved", "www"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("store/accounts")).unwrap();
+        let acme = format!(
+            "[acme]\nemail = \"a@example.test\"\nstore = {:?}\n",
+            shown(&dir.join("store"))
+        );
+        refused(load(&dir, &acme, &dir.join("elsewhere")), "[acme] store");
+        assert!(load(&dir, &acme, &dir.join("www")).is_ok());
+        // One account file kept elsewhere behind a link.
+        fs::remove_file(dir.join("store/accounts")).unwrap();
+        fs::create_dir_all(dir.join("store/accounts")).unwrap();
+        fs::write(dir.join("moved/key"), "made up").unwrap();
+        std::os::unix::fs::symlink(dir.join("moved/key"), dir.join("store/accounts/key")).unwrap();
+        refused(load(&dir, &acme, &dir.join("moved")), "[acme] store");
+    }
+
+    /// Regression caught: a store with many certificates no longer loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_of_a_thousand_certificates_loads() {
+        let (_tmp, dir) = scratch();
+        for d in ["store/certs", "www"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for i in 0..1000 {
+            let v = dir.join(format!("store/versions/{i}.test/1"));
+            fs::create_dir_all(&v).unwrap();
+            fs::write(v.join("fullchain.pem"), "").unwrap();
+            std::os::unix::fs::symlink("1", v.parent().unwrap().join("current")).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../versions/{i}.test/current"),
+                dir.join(format!("store/certs/{i}.test")),
+            )
+            .unwrap();
+        }
+        let acme = format!(
+            "[acme]\nemail = \"a@example.test\"\nstore = {:?}\n",
+            shown(&dir.join("store"))
+        );
+        let r = load(&dir, &acme, &dir.join("www"));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Regression caught: a root written through the macOS data volume is compared by
+    /// its spelling alone, so it can hold what anvil never serves.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_spelled_through_the_data_volume_is_judged_as_what_it_is() {
+        let data = |p: &Path| PathBuf::from(format!("/System/Volumes/Data{}", p.display()));
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("www")).unwrap();
+        let conf = dir.join("conf");
+        fs::create_dir_all(&conf).unwrap();
+        refused(load(&dir, "", &data(&conf)), "the config file's directory");
+        refused(load(&dir, "", &data(&dir)), "the config file's directory");
+        refused(
+            load(&dir, "", Path::new("/System/Volumes/Data/private/etc")),
+            "/etc",
+        );
+        for broad in ["/System/Volumes/Data", "/System/Volumes", "/System"] {
+            refused(load(&dir, "", Path::new(broad)), "too broad");
+        }
+        let r = load(&dir, "", &data(&dir.join("www")));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Regression caught: a secret file that is missing or a link to nothing leaves the
+    /// place it will be in unguarded, and the config loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_static_root_needs_every_secret_file_to_resolve() {
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("www")).unwrap();
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone/key"), dir.join("keys/dangling")).unwrap();
+        for file in ["keys/missing", "keys/dangling"] {
+            let file = shown(&dir.join(file));
+            let dns = format!(
+                "[acme]\nemail = \"a@example.test\"\nstore = \"../store\"\n\
+                 [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {file:?}\n"
+            );
+            let top = peers(Path::new(&file), Path::new(&file), Path::new(&file));
+            for (top, what) in [
+                (dns, "[acme.dns.cf] credentials_file"),
+                (top, "[peers] key"),
+            ] {
+                let Err(errs) = load(&dir, &top, &dir.join("www")) else {
+                    panic!("{what}: accepted");
+                };
+                assert!(
+                    errs.iter()
+                        .any(|e| e.message.starts_with(what)
+                            && e.message.contains("cannot be resolved")),
+                    "{what}: {errs:?}"
+                );
+            }
+        }
+    }
+
+    /// Regression caught: links past a fixed number of entries in a certificate store
+    /// are silently left unguarded.
+    #[cfg(unix)]
+    #[test]
+    fn every_link_of_a_large_certificate_store_is_guarded() {
+        let (_tmp, dir) = scratch();
+        for d in ["certs", "moved", "www"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let tls = format!("[tls]\ncert_dir = {:?}\n", shown(&dir.join("certs")));
+        for i in 0..5000 {
+            fs::write(dir.join(format!("certs/{i}")), "").unwrap();
+        }
+        fs::write(dir.join("moved/key"), "made up").unwrap();
+        // Several, so one of them is listed late whatever order the directory is read in.
+        for name in ["0a", "M", "zz", "~a"] {
+            std::os::unix::fs::symlink(dir.join("moved/key"), dir.join("certs").join(name))
+                .unwrap();
+        }
+        assert_eq!(super::link_targets(&dir.join("certs")).len(), 4);
+        refused(load(&dir, &tls, &dir.join("moved")), "[tls] cert_dir link");
+        assert!(load(&dir, &tls, &dir.join("www")).is_ok());
     }
 
     /// A `[peers]` section naming these three files.
@@ -1355,6 +1582,30 @@ mod tests {
         let r = load_logs(&dir, &top, &one(file("key")));
         log_refused(r, "a", "the directory of [peers] key");
         assert!(load_logs(&dir, &top, &one(logs.join("a.log"))).is_ok());
+    }
+
+    /// Regression caught: a log directory written through the macOS data volume is
+    /// compared by its spelling alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_log_directory_spelled_through_the_data_volume_is_judged_as_what_it_is() {
+        let data = |p: &Path| PathBuf::from(format!("/System/Volumes/Data{}", p.display()));
+        let (_tmp, dir, logs) = scratch_logs();
+        fs::create_dir_all(dir.join("conf")).unwrap();
+        let r = load_logs(&dir, "", &one(data(&dir.join("conf")).join("a.log")));
+        log_refused(r, "a", "the config file's directory");
+        for (at, what) in [
+            ("/System/Volumes/Data/private/etc/a.log", "/etc"),
+            (
+                "/System/Volumes/Data/private/var/log/a.log",
+                "shared system directory",
+            ),
+            ("/System/Volumes/Data/a.log", "too broad"),
+        ] {
+            log_refused(load_logs(&dir, "", &one(at)), "a", what);
+        }
+        let r = load_logs(&dir, "", &one(data(&logs).join("a.log")));
+        assert!(r.is_ok(), "{r:?}");
     }
 
     /// Regression caught: a relative log path (or an empty one) is accepted and lands
