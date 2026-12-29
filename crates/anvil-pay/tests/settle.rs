@@ -1195,3 +1195,22 @@ async fn code_that_appears_after_verify_is_not_signed_for() {
     assert_eq!(answer.payer, Some(shop.payer.address.to_string()));
     assert_eq!((shop.pool(), shop.journal().open().count()), (0, 0));
 }
+
+/// Regression caught: a helper that can sign nothing more still saying yes to verify, so the
+/// site's origin does the work of a sale that cannot be settled.
+#[tokio::test]
+async fn a_halted_helper_refuses_verify_too() {
+    let shop = shop().await;
+    let engine = shop.engine_with(|_| {}, |journal, _| journal.sabotage(0, Sabotage::Fail));
+    let paid = pay(&shop.payer, 1);
+    engine.settle(&paid, &required(), &ANVIL).await;
+    assert!(engine.halted());
+    let calls = shop.stand.calls();
+    let fresh = engine.verify(&pay(&shop.payer, 2), &required()).await;
+    assert_eq!(fresh.invalid_reason.as_deref(), Some(reason::UNAVAILABLE));
+    assert!(!fresh.is_valid && fresh.payer.is_none(), "{fresh:?}");
+    // What was signed before is still said to be used, not unavailable.
+    let held = engine.verify(&paid, &required()).await;
+    assert_eq!(held.invalid_reason.as_deref(), Some(reason::ALREADY_USED));
+    assert_eq!(shop.stand.calls(), calls);
+}

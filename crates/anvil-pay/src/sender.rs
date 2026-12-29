@@ -6,7 +6,7 @@ use crate::chain::View;
 use crate::config::{Config, GAS_LIMIT};
 use crate::engine::{hex, reason};
 use crate::eth::{Address, Authorization, Hash, Transaction};
-use crate::journal::{End, Entry, Event, Journal, Outcome, Payment, State};
+use crate::journal::{End, Entry, Event, Journal, Outcome, State};
 use crate::key::GasKey;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -262,21 +262,11 @@ impl Sender {
         self.book().0.current(payer, balance)
     }
 
-    /// The stuck number every later one waits behind: one that can no longer pay, or the
-    /// lowest when it has been replaced or is long not mined.
-    fn blocking<'a>(&self, book: &'a Book, now: u64) -> Option<&'a Payment> {
-        let expired = book.state.open().find(|p| p.auth.valid_before <= now);
-        let slow = book.state.open().next().filter(|p| {
-            let waited = now.saturating_sub(p.time.max(book.freed));
-            p.sent.len() > 1 || waited >= self.replace_after.as_secs()
-        });
-        expired.or(slow)
-    }
-
     /// The number that stops new sales now, its payer and its newest transaction.
     pub(crate) fn stuck(&self) -> Option<(u64, Address, Hash)> {
         let (book, _) = self.book();
-        let payment = self.blocking(&book, now())?;
+        let blocking = book.state.blocking(now(), book.freed, self.replace_after);
+        let payment = blocking?;
         let newest = payment.sent.last()?.hash;
         Some((payment.number, payment.auth.from, newest))
     }
@@ -369,7 +359,11 @@ impl Sender {
         if !book.ready {
             return Step::Wait(reason::UNAVAILABLE);
         }
-        if self.blocking(&book, now).is_some() || book.state.open().count() >= MAX_OPEN {
+        let stuck = book
+            .state
+            .blocking(now, book.freed, self.replace_after)
+            .is_some();
+        if stuck || book.state.open().count() >= MAX_OPEN {
             return Step::Wait(reason::BUSY);
         }
         let Some(number) = book.state.next_number().or(fees.number) else {

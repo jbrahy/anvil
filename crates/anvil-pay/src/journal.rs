@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// How long after its authorization expires a payment is still found by payer and nonce.
 pub const KEEP: u64 = 600;
@@ -277,6 +278,23 @@ impl State {
     /// Sent and not yet seen mined.
     pub fn open(&self) -> impl Iterator<Item = &Payment> {
         self.payments.values().filter(|p| p.end.is_none())
+    }
+
+    /// The open payment whose stuck number every later one waits behind, for the sender and
+    /// for `status`: one that can no longer pay, or the lowest when it has been replaced or
+    /// has waited `replace_after` since it was signed or, at `freed`, became the lowest.
+    pub(crate) fn blocking(
+        &self,
+        now: u64,
+        freed: u64,
+        replace_after: Duration,
+    ) -> Option<&Payment> {
+        let expired = self.open().find(|p| p.auth.valid_before <= now);
+        let slow = self.open().next().filter(|p| {
+            let waited = now.saturating_sub(p.time.max(freed));
+            p.sent.len() > 1 || waited >= replace_after.as_secs()
+        });
+        expired.or(slow)
     }
 
     /// Ended and not yet looked at once final.

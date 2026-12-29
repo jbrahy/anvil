@@ -7,7 +7,8 @@
 //!
 //! In verify, gas, fees, the day's budget, a stuck number and a blocked payer are not looked at here:
 //! a returning customer must pass verify to be given the page again, so settle refuses for
-//! those, before anything is signed.
+//! those, before anything is signed. A helper that signs nothing until a restart does refuse
+//! verify, returning customers with a new authorization too.
 
 use crate::chain::{Chain, Receipt, Transfer};
 use crate::config::{Config, GAS_LIMIT};
@@ -261,12 +262,7 @@ impl Engine {
         ready: bool,
         timing: Timing,
     ) -> Engine {
-        let domain = Domain {
-            name: config.asset_name.clone(),
-            version: config.asset_version.clone(),
-            chain_id: config.chain_id,
-            token: config.asset,
-        };
+        let domain = config.domain();
         let replace_after = timing.replace_after;
         let sender = Sender::new(&config, key, journal, state, ready, replace_after);
         Engine {
@@ -402,15 +398,20 @@ impl Inner {
 
         // By the address the payment claims: there is no proven one yet, and it says no
         // more than the chain does.
-        let used = {
+        let (used, halted) = {
             let (book, poisoned) = self.sender.book();
             if poisoned {
                 return Err(unproven(reason::UNAVAILABLE));
             }
-            book.holds(authorization.from, &authorization.nonce)
+            let used = book.holds(authorization.from, &authorization.nonce);
+            (used, book.halted)
         };
         if used {
             return Err(unproven(reason::ALREADY_USED));
+        }
+        // Settle would sign nothing: a yes would have the page made for a sale that cannot be.
+        if halted {
+            return Err(unproven(reason::UNAVAILABLE));
         }
 
         // A smart wallet's signature has another length. One of this length from an account

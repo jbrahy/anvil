@@ -48,22 +48,17 @@ pub(crate) async fn providers(
     seen
 }
 
-/// What stops new sales as the journal shows it: an open payment that can no longer pay, or
-/// the lowest one replaced or long not mined.
+/// Whether a number is stuck, as the journal shows it.
 fn stuck(state: &State, now: u64) -> bool {
-    let expired = state.open().any(|p| p.auth.valid_before <= now);
-    // It counts from when it became the lowest: when the one before it ended.
-    let slow = state.open().next().is_some_and(|lowest| {
-        let freed = state
-            .unchecked()
-            .filter(|p| p.number < lowest.number)
-            .filter_map(|p| p.end.map(|end| end.time))
-            .max()
-            .unwrap_or(0);
-        let waited = now.saturating_sub(lowest.time.max(freed));
-        lowest.sent.len() > 1 || waited >= REPLACE_AFTER.as_secs()
-    });
-    expired || slow
+    // The lowest open one became so when the one before it ended.
+    let lowest = state.open().next().map_or(0, |p| p.number);
+    let freed = state
+        .unchecked()
+        .filter(|p| p.number < lowest)
+        .filter_map(|p| p.end.map(|end| end.time))
+        .max()
+        .unwrap_or(0);
+    state.blocking(now, freed, REPLACE_AFTER).is_some()
 }
 
 /// Whether a helper holds the journal, and so follows what is open. Asked by a shared lock,
