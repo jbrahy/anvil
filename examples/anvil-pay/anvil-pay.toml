@@ -28,5 +28,5 @@ max_fee_per_payment_eth = "0.000005"
 # About 800 payments at the cost above.
 max_gas_per_day_eth = "0.0005"
 # When the gas wallet holds less than this, the log warns and `status` fails: fund it.
-# About 300 payments at the cost above.
+# About 300 payments at the cost above. With less than this in a new wallet, set it lower.
 low_gas_eth = "0.0002"

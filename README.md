@@ -682,7 +682,7 @@ An `x402` action requires a valid `[x402]` section. A later deny cancels its pay
 payment: x402 0.25 USD
 ```
 
-> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. A paid page can be fetched again for 10 minutes without a second charge, and a payment that may have gone through is answered as pending, not charged again (see [Pending and repeated payments](docs/running.md#pending-and-repeated-payments); the record is in memory, on one server). The flow, statuses and the `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). Single payments have been run with a real facilitator on the Base Sepolia test network; pending and repeated payments have been tested only against a fake facilitator. Run it against a real facilitator on a test network before any real use.
+> **Status:** the HTTP/1 and HTTP/2 serving paths enforce that marker: a bot's `GET` or `HEAD` gets a 402 challenge, the payment is verified with the facilitator, and the payment is settled before a 2xx or 3xx response is sent. A paid page can be fetched again for 10 minutes without a second charge, and a payment that may have gone through is answered as pending, not charged again (see [Pending and repeated payments](docs/running.md#pending-and-repeated-payments); the record is in memory, on one server). The flow, statuses and the `x402` and `payer` log fields are in [`docs/running.md`](docs/running.md#x402-payment-gate). Single payments have been run with a real facilitator on the Base Sepolia test network; pending and repeated payments have been tested only against a fake facilitator. Run it against a real facilitator on a test network before any real use. Instead of an outside facilitator, a site can use [`anvil-pay`](docs/anvil-pay.md), our own payment helper on the same host; it works on the test network only and refuses real money.
 
 ## Development and verification
 
@@ -702,7 +702,7 @@ PATH="$HOME/.cargo/bin:$PATH" ./scripts/check.sh
 
 The test suites cover configuration and policy evaluation, HTTP/1 framing and request smuggling, HTTP/2 abuse and end-to-end proxying, TLS, upstream health and TLS, live reload, signals, CLI behavior, and stalled access logs.
 
-Nine optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, x402 payment-header decoding, peer frames, and the `Range`, conditional and `Accept-Encoding` headers of `static_files`. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
+Twelve optional cargo-fuzz targets cover path normalization, host parsing, TOML parsing, HTTP/1 head parsing, chunked bodies, x402 payment-header decoding and payment credentials, peer frames, the `Range`, conditional and `Accept-Encoding` headers of `static_files`, and `anvil-pay`'s provider answers and journal. They require a nightly Rust toolchain and `cargo-fuzz`; commands are in [`docs/fuzzing.md`](docs/fuzzing.md).
 
 ### Workspace layout
 
@@ -715,6 +715,7 @@ Nine optional cargo-fuzz targets cover path normalization, host parsing, TOML pa
 | `anvil-h1` | Strict HTTP/1 request codec, body streaming, and response framing. |
 | `anvil-proxy` | Upstream pools, round-robin selection, health checks, TLS connector, and header operations. |
 | `anvil-x402` | x402 payment types, local payment checks, the facilitator client, and CDP token signing. |
+| `anvil-pay` | A separate program that settles x402 payments with your own gas key, on the test network only; see [docs/anvil-pay.md](docs/anvil-pay.md). |
 | `anvil-handlers` | The handler trait and registry, `click_redirect` and its guarded outbound client, and `static_files`. |
 | `anvil-acme` | ACME account, orders, challenges and the managed certificate store. |
 | `anvil-stick` | Bounded per-key sliding-window counter tables for rate limits, unshared or shared between nodes. |

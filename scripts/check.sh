@@ -21,4 +21,6 @@ done
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# The released payment helper must hold no test hooks; only a release build can show it.
+cargo test --release -p anvil-pay --test program the_test_hooks_are_in_debug_builds_only
 ~/.cargo/bin/cargo-deny check

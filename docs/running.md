@@ -5235,7 +5235,8 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 
 `facilitator = "unix:/run/anvil-pay/pay.sock"` sends `/verify` and `/settle` to a program on this
 host over its Unix socket, one connection a call, with the same timeouts, limits and answers as an
-`https` facilitator. `anvil-pay` is such a program.
+`https` facilitator. `anvil-pay` is such a program; [anvil-pay.md](anvil-pay.md) says how to install,
+watch and repair it.
 
 - The path is absolute, has no `..` and names the socket itself.
 - The socket needs a directory of its own. It may not sit directly in `/`, `/run`, `/var/run`,

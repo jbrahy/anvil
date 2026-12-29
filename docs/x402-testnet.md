@@ -1,21 +1,32 @@
 # x402 test-network check
 
-**Run `scripts/testnet-check.sh` before every release.** It does stages 1 and 3 below by itself, and
-stage 2 when there is a `cdp.key`, with real payments on Base Sepolia, and confirms each transfer on
-chain. After each payment the same client and wallet ask for the same URL again: it must get the page
+**Run `scripts/testnet-check.sh` before every release.** It makes real payments on Base Sepolia and
+confirms each transfer on chain. The required run goes through our own helper,
+[`anvil-pay`](anvil-pay.md): pay, fetch again free, restart the helper while anvil keeps running, pay
+again. With a `cdp.key` it also does stage 2 below. Last, it does stages 1 and 3 through x402.org as
+an extra: it is reported and cannot fail the check, and the last line says whether it `ran and
+passed`, `ran and FAILED` or `did not run`. After each payment the same client and wallet ask for the same URL again: it must get the page
 with the first payment's transaction, the access log must say `repeat`, and the payer's balance must
 not move (a lagging node can pass that last check, so it is not proof by itself; the transaction
 and the log counts are what show a second charge). That is the [second way back](running.md#the-two-ways-back), a new payment from the same
 wallet; resending the same payment and pending payments are covered by the automated tests only. A
-repeat costs nothing, but the payer must still hold the price for it to pass verify. Exit 0 is a pass; put its output, transaction links included, in the release report. A `SKIPPED`
-line names what it did not cover.
+repeat costs nothing, but the payer must still hold the price for it to pass verify. Exit 0 is a pass;
+put its output, transaction links included, in the release report. A `SKIPPED` line names what it
+did not cover.
 
 - The wallets are made on the first run and kept in `.superpowers/testnet` of the main checkout
-  (git-ignored, mode 600). Keep that directory: a new payer has to be funded again.
-- Exit 2 means the payer needs test USDC. It prints the address. One request at
-  https://faucet.circle.com gives 20, about 1,000 runs. The faucet has a bot check, so a person does it.
-- `ANVIL_TESTNET_PORT` (default 18098, and the two after it) and `ANVIL_TESTNET_RPC` change the ports and
-  the Base Sepolia node.
+  (git-ignored, mode 600), with the helper's journal. Keep that directory: new wallets have to be
+  funded again.
+- Exit 2 means a wallet needs test money. It prints each address that does.
+  - The payer needs test USDC: one request at https://faucet.circle.com gives 20, about 500 runs.
+  - The helper's gas wallet (`gas.key`) needs test ETH:
+    https://portal.cdp.coinbase.com/onchain-tools/faucet gives 0.0001 a click and needs a login.
+    The check wants at least 0.00002; a run uses about 0.0000012.
+
+  Both faucets want a person.
+- `ANVIL_TESTNET_PORT` (default 18098, and the two after it), `ANVIL_TESTNET_RPC` and
+  `ANVIL_TESTNET_RPC2` (the two Base Sepolia nodes, which must be on different hosts) and
+  `ANVIL_TESTNET_DIR` change the ports, the nodes and where the wallets are.
 
 The stages by hand, for looking into a failure:
 

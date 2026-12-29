@@ -2,36 +2,69 @@
 # Pays anvil with real test-network payments, confirms each one on chain, then asks for each
 # page again, which must cost nothing. Run it before
 # every release that carries the x402 gate; see docs/x402-testnet.md. Not part of check.sh:
-# it needs the internet and test USDC. Never use a wallet that holds real funds.
+# it needs the internet, test USDC and test ETH. Never use a wallet that holds real funds.
 #
-# The two wallets are made on the first run and kept, mode 600, in `.superpowers/testnet` of
-# the main checkout, so every worktree uses the same ones. The payer spends 0.02 test USDC a
-# run (0.03 with a `cdp.key` there, which adds the Coinbase facilitator).
-# Exit: 0 passed, 1 failed, 2 the payer needs test USDC.
+# The required run goes through our own payment helper, anvil-pay, which is restarted in the
+# middle while anvil keeps running. x402.org's facilitator is an extra: it is run and reported,
+# and cannot fail the check.
+#
+# The three wallets are made on the first run and kept, mode 600, in `.superpowers/testnet` of
+# the main checkout, so every worktree uses the same ones; the helper's journal is there too.
+# The payer spends 0.02 test USDC a run for the helper, 0.02 more for x402.org and 0.01 with a
+# `cdp.key` there, which adds the Coinbase facilitator. `gas.key` pays the helper's gas, about
+# 0.0000012 test ETH a run.
+# Exit: 0 passed, 1 failed, 2 a wallet needs test money.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 common=$(git rev-parse --path-format=absolute --git-common-dir)
-dir="$(dirname "$common")/.superpowers/testnet"
+dir=${ANVIL_TESTNET_DIR:-$(dirname "$common")/.superpowers/testnet}
 http=${ANVIL_TESTNET_PORT:-18098} https=$((${ANVIL_TESTNET_PORT:-18098} + 1)) origin=$((${ANVIL_TESTNET_PORT:-18098} + 2))
 usdc=0x036CbD53842c5426634e7929541eC2318f3dCF7e # USDC on Base Sepolia
+# Two nodes run by different people: the helper believes what both say. Either URL may hold an
+# API key, so neither is printed.
 rpc=${ANVIL_TESTNET_RPC:-https://sepolia.base.org}
+rpc2=${ANVIL_TESTNET_RPC2:-https://base-sepolia-rpc.publicnode.com}
+gas_faucet=https://portal.cdp.coinbase.com/onchain-tools/faucet
+# The least test ETH the gas wallet starts a run with, also its low-gas warning.
+low_gas=0.00002
 page="testnet-check page $$"
-anvil='' pages=''
+anvil='' pages='' helper=''
 stop() { [ -z "$anvil" ] || { kill "$anvil" 2>/dev/null || true; wait "$anvil" 2>/dev/null || true; anvil=''; }; }
-trap 'stop; [ -z "$pages" ] || kill "$pages" 2>/dev/null || true' EXIT
+stop_helper() { [ -z "$helper" ] || { kill "$helper" 2>/dev/null || true; wait "$helper" 2>/dev/null || true; helper=''; }; }
+trap 'stop; stop_helper; [ -z "$pages" ] || kill "$pages" 2>/dev/null || true' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 
 umask 077
-mkdir -p "$dir/certs/a" "$dir/page"
-cargo build --locked -q -p anvil
+mkdir -p "$dir/certs/a" "$dir/page" "$dir/pay-state" "$dir/run"
+chmod 700 "$dir/pay-state" "$dir/run"
+cargo build --locked -q -p anvil -p anvil-pay
 (cd tools/x402-payclient && go build -o "$dir/payclient" .)
-(cd tools/payment-client && npm ci --ignore-scripts --silent --no-audit --no-fund)
 for w in payer receiver; do
     [ -f "$dir/$w.key" ] || "$dir/payclient" -new-key "$dir/$w.key" | awk '{ print $2 }' > "$dir/$w.address"
 done
 payer=$(cat "$dir/payer.address") receiver=$(cat "$dir/receiver.address")
+# new-key never writes over a file that is there.
+[ -e "$dir/gas.key" ] || target/debug/anvil-pay new-key "$dir/gas.key" >/dev/null
+
+# The helper's config, with limits that a wallet of 0.0002 test ETH can live with.
+cat > "$dir/anvil-pay.toml" <<T
+network = "eip155:84532"
+pay_to = ["$receiver"]
+asset = "$usdc"
+asset_name = "USDC"
+asset_version = "2"
+rpc = ["$rpc", "$rpc2"]
+key_file = "$dir/gas.key"
+state_dir = "$dir/pay-state"
+socket = "$dir/run/pay.sock"
+client_user = "$(id -un)"
+max_fee_per_payment_eth = "0.000005"
+max_gas_per_day_eth = "0.00005"
+low_gas_eth = "$low_gas"
+T
+target/debug/anvil-pay validate "$dir/anvil-pay.toml" >/dev/null || fail "the helper's config is refused"
 
 # call <method> <params json>: the result, as JSON.
 call() {
@@ -44,15 +77,29 @@ balance() {
     call eth_call "[{\"to\":\"$usdc\",\"data\":\"0x70a08231000000000000000000000000${payer#0x}\"},\"latest\"]" |
         python3 -c 'import json,sys; print(int(json.load(sys.stdin), 16))'
 }
-have=$(balance) || fail "no balance from $rpc"
+have=$(balance) || fail "no balance from the first node"
 echo "payer $payer holds $have units of test USDC (10000 a payment)"
+# `status` asks both nodes; it exits 1 for an empty wallet, so the lines say what is so.
+status=$(target/debug/anvil-pay status "$dir/anvil-pay.toml") || true
+wallet=$(sed -n 's/^wallet //p' <<< "$status")
+gas=$(sed -n 's/^gas balance: \([0-9.]*\) ETH.*/\1/p' <<< "$status")
+[ -n "$gas" ] || { echo "$status" >&2; fail "no gas balance from the two nodes"; }
+echo "gas wallet $wallet holds $gas test ETH"
+
 # A repeat signs a payment that is never settled, but verify wants the price to be there.
 need=30000
 [ ! -f "$dir/cdp.key" ] || need=40000
+short=''
 if [ "$have" -lt "$need" ]; then
-    echo "Fund it: https://faucet.circle.com, network Base Sepolia, address $payer" >&2
-    exit 2
+    echo "Fund the payer with test USDC: https://faucet.circle.com, network Base Sepolia, address $payer" >&2
+    short=yes
 fi
+if python3 -c 'import sys; from decimal import Decimal as D; sys.exit(not D(sys.argv[1]) < D(sys.argv[2]))' "$gas" "$low_gas"; then
+    echo "Fund the gas wallet with test ETH: $gas_faucet (network Base Sepolia, 0.0001 a click, needs a login), address $wallet" >&2
+    short=yes
+fi
+[ -z "$short" ] || exit 2
+(cd tools/payment-client && npm ci --ignore-scripts --silent --no-audit --no-fund)
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj "/CN=localhost" \
     -addext "subjectAltName=DNS:localhost" -keyout "$dir/certs/a/privkey.pem" \
@@ -111,6 +158,24 @@ T
         sleep 0.2
     done
     fail "anvil does not answer on port $http"
+}
+
+# start_helper <log>: waits until anvil-pay takes payments.
+start_helper() {
+    target/debug/anvil-pay run "$dir/anvil-pay.toml" > "$1" 2>&1 &
+    helper=$!
+    for _ in $(seq 300); do
+        grep -qx 'anvil-pay: started' "$1" && return
+        kill -0 "$helper" 2>/dev/null || { cat "$1" >&2; fail "anvil-pay stopped"; }
+        sleep 0.2
+    done
+    cat "$1" >&2
+    fail "anvil-pay did not start in 60 s"
+}
+
+# collected <log>: the helper collected exactly one payment.
+collected() {
+    [ "$(grep -c '^anvil-pay: settle paid ' "$1")" = 1 ] || { cat "$1" >&2; fail "anvil-pay did not collect one payment"; }
 }
 
 # on_chain <name> <transaction>: the transaction succeeded and moved 0.01 from payer to receiver.
@@ -200,8 +265,11 @@ logged() {
 }
 
 bot='testbot/1.0 (+bot)' ca="$dir/certs/a/fullchain.pem"
-start "$dir/public.log" 'facilitator = "https://x402.org/facilitator"
-auth = "none"'
+
+# The required run: through anvil-pay.
+start_helper "$dir/pay-before.log"
+start "$dir/helper.log" "facilitator = \"unix:$dir/run/pay.sock\"
+auth = \"none\""
 
 [ "$(curl -s -A Mozilla/5.0 "http://127.0.0.1:$http/")" = "$page" ] || fail "a person is charged"
 ok "a person reads the page free"
@@ -214,16 +282,22 @@ done
 grep -qi '^www-authenticate: *payment ' <<< "$head" || fail "no Payment challenge over https"
 ok "a bot gets 402 and an offer; over https a Payment challenge too"
 
-pay_x402 "x402, public facilitator"
-payment_get "Payment scheme, public facilitator"
+pay_x402 "x402, anvil-pay"
+stop_helper
+collected "$dir/pay-before.log"
+start_helper "$dir/pay-after.log"
+ok "anvil-pay restarted while anvil runs"
+payment_get "Payment scheme, anvil-pay"
 first=$tx
-confirm "Payment scheme, public facilitator" "$first"
+confirm "Payment scheme, anvil-pay" "$first"
 payment_get "Payment scheme, repeat"
-repeated "Payment scheme, public facilitator" "$first" "$tx"
+repeated "Payment scheme, anvil-pay" "$first" "$tx"
 stop
-logged "$dir/public.log" paid 2
-logged "$dir/public.log" repeat 2
-[ "$(grep -c '"payment_protocol":"payment"' "$dir/public.log")" -ge 1 ] || fail "the access log misses the Payment scheme"
+stop_helper
+collected "$dir/pay-after.log"
+logged "$dir/helper.log" paid 2
+logged "$dir/helper.log" repeat 2
+[ "$(grep -c '"payment_protocol":"payment"' "$dir/helper.log")" -ge 1 ] || fail "the access log misses the Payment scheme"
 ok "the access log has both payments and both repeats"
 
 if [ -f "$dir/cdp.key" ]; then
@@ -237,4 +311,33 @@ credentials_file = \"$dir/cdp.key\""
 else
     echo "SKIPPED: the Coinbase facilitator, no $dir/cdp.key"
 fi
-echo "PASSED: $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' with uncommitted changes')"
+
+# public_facilitator: the same payments through x402.org, whose gas wallet is not ours.
+public_facilitator() {
+    start "$dir/public.log" 'facilitator = "https://x402.org/facilitator"
+auth = "none"'
+    pay_x402 "x402, public facilitator"
+    payment_get "Payment scheme, public facilitator"
+    first=$tx
+    confirm "Payment scheme, public facilitator" "$first"
+    payment_get "Payment scheme, repeat"
+    repeated "Payment scheme, public facilitator" "$first" "$tx"
+    stop
+    logged "$dir/public.log" paid 2
+    logged "$dir/public.log" repeat 2
+}
+# Two payments, and the price still there for the last repeat.
+have=$(balance) || have=0
+if [ "$have" -lt 30000 ]; then
+    extra="did not run (the payer has $have units of test USDC, it takes 30000)"
+else
+    # A subshell, so that its failure ends it alone. Not after `if` or before `||`: bash
+    # would then carry on past a failed command inside it.
+    set +e
+    (set -e; trap stop EXIT; public_facilitator)
+    rc=$?
+    set -e
+    extra="ran and passed"
+    [ "$rc" = 0 ] || extra="ran and FAILED, see above; it does not fail this check"
+fi
+echo "PASSED: $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' with uncommitted changes'), paid through anvil-pay; the x402.org extra $extra"
