@@ -92,6 +92,8 @@ pub struct Fake {
     pub settle: Queue,
     /// Request paths seen, in order.
     pub calls: Arc<Mutex<Vec<String>>>,
+    /// The request line and headers of each call.
+    pub heads: Arc<Mutex<Vec<String>>>,
     /// The `Authorization` header of each call that had one.
     pub auth: Arc<Mutex<Vec<String>>>,
     /// The JSON body of each call, in order.
@@ -173,6 +175,8 @@ pub async fn fake(ca: &Ca) -> Fake {
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let auth: Arc<Mutex<Vec<String>>> = Arc::default();
     let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = heads.clone();
     let (v, s, c, au) = (verify.clone(), settle.clone(), calls.clone(), auth.clone());
     let b = bodies.clone();
     tokio::spawn(async move {
@@ -180,6 +184,7 @@ pub async fn fake(ca: &Ca) -> Fake {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
+            let h = h.clone();
             let (acceptor, v, s, c, au, b) = (
                 acceptor.clone(),
                 v.clone(),
@@ -200,6 +205,7 @@ pub async fn fake(ca: &Ca) -> Fake {
                     if let Ok(sent) = serde_json::from_slice(&sent) {
                         b.lock().unwrap().push(sent);
                     }
+                    h.lock().unwrap().push(head.clone());
                     let path = head.split(' ').nth(1).unwrap_or("").to_owned();
                     c.lock().unwrap().push(path.clone());
                     if let Some(a) = header(&head, "authorization") {
@@ -239,6 +245,7 @@ pub async fn fake(ca: &Ca) -> Fake {
         verify,
         settle,
         calls,
+        heads,
         auth,
         bodies,
     }

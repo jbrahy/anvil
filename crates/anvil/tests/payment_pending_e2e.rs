@@ -1061,3 +1061,63 @@ async fn a_payment_answered_pending_stays_usable() {
         assert!(t.fake.settled_only(&first, 3), "{proto:?}");
     }
 }
+
+/// **[money]** Regression: a second settle call for an authorization whose first is still
+/// being answered. The payment helper relies on this: of two such calls, one may be told
+/// that nothing was signed while the other signs. Held while the first is out, while it is
+/// pending and asked about again, and across a reload in the middle of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_settle_at_a_time_for_an_authorization() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let held = |answer: Answer| {
+            let Answer::Json(body) = answer else {
+                unreachable!("a JSON answer");
+            };
+            Answer::Slow(Duration::from_secs(3), body)
+        };
+        let nothing_signed = settle_refused("busy");
+        t.fake
+            .script(vec![valid()], vec![held(pending()), held(nothing_signed)]);
+        let sig = signature(&t.challenge("/a").await);
+        let bare = without_ticket(&sig);
+        // The same payment as its client resends it, and as a copy without its ticket.
+        let duplicates = async {
+            let r = t.paid_get("/a", &sig).await;
+            assert_pending_x402(&r, "settle_outcome_unknown", "");
+            assert_offered(&t.paid_get("/a", &bare).await, REPLAYED);
+        };
+        let during_the_first = async {
+            until("the first settle", || t.fake.settles() == 1).await;
+            duplicates.await;
+            t.anvil.reload.reload().await.unwrap();
+            let r = t.paid_get("/a", &sig).await;
+            assert_pending_x402(&r, "settle_outcome_unknown", "");
+            assert_offered(&t.paid_get("/a", &bare).await, REPLAYED);
+            assert_eq!(t.fake.settles(), 1, "{proto:?}: a second settle");
+        };
+        let (first, ()) = tokio::join!(t.paid_get("/a", &sig), during_the_first);
+        assert_pending_x402(&first, "settlement_pending", &hash());
+
+        // Pending now: of customers who come back together, one asks.
+        let during_the_ask = async {
+            until("the ask", || t.fake.settles() == 2).await;
+            // Past the second between two asks: only the ask still out holds the next back.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let r = t.paid_get("/a", &sig).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+            t.anvil.reload.reload().await.unwrap();
+            let r = t.paid_get("/a", &sig).await;
+            assert_pending_x402(&r, "settlement_pending", &hash());
+            assert_offered(&t.paid_get("/a", &bare).await, REPLAYED);
+            assert_eq!(t.fake.settles(), 2, "{proto:?}: two asks at once");
+        };
+        let (asked, ()) = tokio::join!(t.paid_get("/a", &sig), during_the_ask);
+        // "Nothing signed" speaks of the call that asked, not of the first: the
+        // authorization stays used, so it never gets a first settle again.
+        assert_eq!(asked.status, 402, "{proto:?}");
+        assert!(asked.header("payment-required").is_none(), "{proto:?}");
+        assert_offered(&t.paid_get("/a", &bare).await, REPLAYED);
+        assert_eq!(t.fake.settles(), 2, "{proto:?}");
+    }
+}
