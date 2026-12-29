@@ -276,6 +276,11 @@ pub struct State {
     pub times: HashMap<u64, u64>,
     /// Taken out of the pool by a replacement.
     pub displaced: Vec<Tx>,
+    /// Who paid what in it.
+    moved: Vec<(Address, u128)>,
+    /// The newest block that holds any, and its transactions.
+    last_block: u64,
+    last_mined: Vec<Tx>,
 }
 
 /// What a `transferWithAuthorization` call would move, or why the token reverts.
@@ -407,7 +412,28 @@ impl State {
         self.receipts.remove(&hash).unwrap();
     }
 
+    /// The newest block with a transaction, which held only `hash`, is dropped: the number is free again, and
+    /// what it moved is back.
+    pub fn reorg(&mut self, hash: Hash, from: Address) {
+        self.forget(hash);
+        *self.numbers.get_mut(&from).unwrap() -= 1;
+        for (holder, value) in std::mem::take(&mut self.moved) {
+            *self.tokens.entry(holder).or_default() += value;
+            *self.tokens.get_mut(&SHOP).unwrap() -= value;
+        }
+        self.used.clear();
+        // What the block held can be put back.
+        self.displaced.append(&mut self.last_mined);
+    }
+
     fn execute(&mut self, tx: Tx) {
+        // Of the newest block that holds any: empty ones after it change nothing.
+        if self.last_block != self.head {
+            self.last_block = self.head;
+            self.moved.clear();
+            self.last_mined.clear();
+        }
+        self.last_mined.push(tx.clone());
         let mut logs = Vec::new();
         let (needed, moved) = if tx.data.is_empty() {
             (PLAIN_GAS, Ok(None))
@@ -422,6 +448,7 @@ impl State {
                     *self.tokens.entry(m.from).or_default() -= m.value;
                     *self.tokens.entry(m.to).or_default() += m.value;
                     self.used.insert((m.from, m.nonce));
+                    self.moved.push((m.from, m.value));
                     logs.push(transfer_log(TOKEN, m.from, m.to, m.value));
                 }
                 (true, needed)

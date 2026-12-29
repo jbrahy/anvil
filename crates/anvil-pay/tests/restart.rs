@@ -843,3 +843,103 @@ async fn a_panic_in_a_follow_up_write_stops_new_payments() {
         reason::UNAVAILABLE,
     );
 }
+
+/// Regression caught: a start that goes on because one provider lags behind another that has
+/// the wallet ahead of the journal, and signs a number already used.
+#[tokio::test]
+async fn providers_that_differ_on_the_number_hold_the_start() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    shop.sells(&engine, 1).await;
+    drop(engine);
+    shop.stand
+        .fault(1, |f| f.say("eth_getTransactionCount", json!("0x5")));
+    let engine = shop.engine_with(quick(), |_| {}, |_| {}).await;
+    let held = tokio::time::timeout(Duration::from_secs(1), engine.started()).await;
+    assert!(held.is_err(), "{held:?}");
+    unsigned(
+        &ask(&engine, &pay(&shop.payer, 2)).await,
+        reason::UNAVAILABLE,
+    );
+    assert!(shop.pool().is_empty());
+    shop.stand
+        .fault(0, |f| f.say("eth_getTransactionCount", json!("0x5")));
+    let why = engine.started().await.unwrap_err();
+    assert!(why.contains("another program uses this key"), "{why}");
+}
+
+/// Regression caught: a payment recorded as cancelled, then collected after all when the
+/// block is dropped, and recorded as if nothing had changed.
+#[tokio::test]
+async fn a_cancelled_payment_collected_after_all_is_noticed() {
+    let shop = shop().await;
+    let engine = shop.engine(replacing(3, 1)).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    let first = shop.pool()[0].hash;
+    shop.stand.state().base_fee = 40_000_000;
+    let cancel = shop.cancel_sent().await;
+    shop.stand.mine();
+    shop.ended(1, Outcome::Cancelled).await;
+    call.await.unwrap();
+    {
+        let mut chain = shop.stand.state();
+        chain.reorg(cancel.hash, shop.wallet());
+        chain.base_fee = 5_000_000;
+        chain.restore(first);
+        chain.mine();
+        let head = chain.head;
+        chain.finalized = head;
+        chain.times.insert(head, now() + 120);
+    }
+    assert_eq!(shop.holds(SHOP), PRICE);
+    until("looked at", || shop.journal().unchecked().count() == 0).await;
+    assert_eq!(shop.kept(1).there, Some(false));
+}
+
+/// Regression caught: an ended transaction dropped with its block, so that every later number
+/// waits behind it for good, and is replaced to no purpose.
+#[tokio::test]
+async fn a_dropped_block_is_filled_again() {
+    let shop = shop().await;
+    let engine = shop.engine(replacing(1, 3600)).await;
+    shop.sells(&engine, 1).await;
+    let first = shop.kept(1).end.unwrap().hash;
+    let call = start(&engine, pay(&shop.payer, 2), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    shop.stand.state().reorg(first, shop.wallet());
+    until("sent again", || shop.pool().iter().any(|t| t.hash == first)).await;
+    assert_eq!(shop.sent(2), 1, "replaced behind a gap");
+    shop.stand.mine();
+    shop.ended(2, Outcome::Paid).await;
+    named(&call.await.unwrap(), None);
+    assert_eq!((shop.holds(SHOP), shop.mined()), (2 * PRICE, 2));
+}
+
+/// Regression caught: a revert recorded as failed, then collected after all when its block
+/// is dropped, taken for unchanged because the hash still has a receipt.
+#[tokio::test]
+async fn a_failed_payment_collected_after_all_is_noticed() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    let first = shop.pool()[0].hash;
+    shop.stand.state().tokens.insert(shop.payer.address, 0);
+    shop.stand.mine();
+    shop.ended(1, Outcome::Failed).await;
+    call.await.unwrap();
+    {
+        let mut chain = shop.stand.state();
+        chain.reorg(first, shop.wallet());
+        chain.tokens.insert(shop.payer.address, PRICE);
+        chain.restore(first);
+        chain.mine();
+        let head = chain.head;
+        chain.finalized = head;
+        chain.times.insert(head, now() + 120);
+    }
+    assert_eq!(shop.holds(SHOP), PRICE);
+    until("looked at", || shop.journal().unchecked().count() == 0).await;
+    assert_eq!(shop.kept(1).there, Some(false));
+}

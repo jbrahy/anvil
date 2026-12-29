@@ -7,6 +7,7 @@
 
 use crate::chain::{ChainError, Receipt};
 use crate::engine::{ANSWER_BY, Inner, hex};
+use crate::eth::Hash;
 use crate::journal::{Outcome, Payment, Sent};
 use crate::sender::{Sender, now};
 use std::collections::HashMap;
@@ -72,6 +73,14 @@ enum Look {
     NoWord,
 }
 
+/// Whether what was recorded of a payment still stands.
+enum Standing {
+    Holds,
+    Gone,
+    /// Recorded as not made, and this transaction made it.
+    Collected(Hash),
+}
+
 /// What is kept between rounds. All of it may be lost in a restart.
 #[derive(Default)]
 struct Memory {
@@ -82,7 +91,10 @@ struct Memory {
     resent: HashMap<u64, Instant>,
     /// When no fee was found to fit: the providers are not asked again at once.
     priced: HashMap<u64, Instant>,
+    /// Since when a number below the open ones has been free.
+    gap: Option<Instant>,
     warned: Option<Instant>,
+    alarmed: Option<Instant>,
     looked_final: Option<Instant>,
 }
 
@@ -91,6 +103,14 @@ impl Memory {
         if self.warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
             self.warned = Some(Instant::now());
             eprintln!("anvil-pay: WARN {line}");
+        }
+    }
+
+    /// What the owner must look at, throttled apart from the warnings.
+    fn alarm(&mut self, line: &str) {
+        if self.alarmed.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+            self.alarmed = Some(Instant::now());
+            eprintln!("anvil-pay: ERROR {line}");
         }
     }
 }
@@ -161,14 +181,19 @@ impl Inner {
         let next = self.sender.book().0.state.next_number();
         // With none, this journal is new: a wallet may have been used before it.
         if let Some(next) = next {
-            let reached = self.chain.reached(wallet, "pending").await;
-            let reached = reached.map_err(|_| Stop::Again("too few providers give a count"))?;
-            if reached > next {
+            let counts = self.chain.counts(wallet).await;
+            let (low, high) = counts.map_err(|_| Stop::Again("too few providers give a count"))?;
+            if low > next {
                 return Err(Stop::Fatal(format!(
-                    "the gas wallet {wallet} is at transaction {reached} and the journal at \
-                     {next}: another program uses this key, or a line of the journal was lost; \
-                     see docs/anvil-pay.md"
+                    "the gas wallet {wallet} is at transaction {low} and the journal at {next}: \
+                     another program uses this key, or a line of the journal was lost; see \
+                     docs/anvil-pay.md"
                 )));
+            }
+            if high > next {
+                return Err(Stop::Again(
+                    "a provider has the gas wallet ahead of the journal and another does not",
+                ));
             }
         }
         let Some((open, ..)) = self.open() else {
@@ -233,6 +258,9 @@ impl Inner {
         memory.taken.retain(|n, _| numbers(n));
         memory.resent.retain(|n, _| numbers(n));
         memory.priced.retain(|n, _| numbers(n));
+        if open.is_empty() {
+            memory.gap = None;
+        }
         let now = now();
         let due = |p: &&Payment| {
             p.auth.valid_before <= now || now.saturating_sub(p.time) >= timing.young.as_secs()
@@ -240,7 +268,7 @@ impl Inner {
         if !open.iter().any(|p| due(&p)) {
             return;
         }
-        let Ok(count) = self.chain.reached(self.sender.wallet(), "latest").await else {
+        let Ok(count) = self.chain.mined(self.sender.wallet()).await else {
             return;
         };
         let mut recorded = false;
@@ -253,10 +281,10 @@ impl Inner {
                     .entry(payment.number)
                     .or_insert_with(Instant::now);
                 if since.elapsed() >= WARN_EVERY {
-                    memory.warn(&format!(
-                        "ERROR: the number of payer {}'s transaction {} has been used and \
-                         none of its transactions is known: another program uses this key, \
-                         or the providers are behind",
+                    memory.alarm(&format!(
+                        "the number of payer {}'s transaction {} has been used and none of \
+                         its transactions is known: another program uses this key, or the \
+                         providers are behind",
                         payment.auth.from,
                         payment.sent.last().map(|s| hex(s.hash)).unwrap_or_default(),
                     ));
@@ -267,18 +295,51 @@ impl Inner {
         if recorded {
             return;
         }
-        let lowest = open.iter().map(|p| p.number).find(|&n| n >= count);
+        match open.iter().map(|p| p.number).find(|&n| n >= count) {
+            // A number below the open ones is free again: its block was dropped.
+            Some(lowest) if lowest > count => self.fill(count, timing, memory).await,
+            _ => memory.gap = None,
+        }
+        // Only the one that is next can be helped by a higher fee.
         for payment in open.iter().filter(|p| p.number >= count && due(p)) {
-            let is_lowest = lowest == Some(payment.number);
-            self.act(payment, is_lowest, freed, timing, memory).await;
+            self.act(payment, payment.number == count, freed, timing, memory)
+                .await;
         }
     }
 
-    /// Replaces or cancels one that is not mined, when it is time for that.
+    /// Sends the ended transaction of `number` again, the same bytes, once the gap has lasted.
+    async fn fill(&self, number: u64, timing: &Timing, memory: &mut Memory) {
+        let since = *memory.gap.get_or_insert_with(Instant::now);
+        if since.elapsed() < timing.replace_after {
+            return;
+        }
+        // Again after as long, if it is still there.
+        memory.gap = Some(Instant::now());
+        let ended = {
+            let (book, poisoned) = self.sender.book();
+            let found = book.state.unchecked().find(|p| p.number == number);
+            let bytes = found.and_then(|p| {
+                let hash = p.end?.hash;
+                let sent = p.sent.iter().find(|s| s.hash == hash)?;
+                Some(sent.raw.clone())
+            });
+            bytes.filter(|_| !poisoned && !book.halted)
+        };
+        memory.alarm(&format!(
+            "transaction number {number} of the gas wallet is missing from the chain and later \
+             ones wait behind it"
+        ));
+        if let Some(raw) = ended {
+            self.send(raw);
+        }
+    }
+
+    /// Replaces or cancels one that is not mined, when it is time for that. `next` says
+    /// whether its number is the one the chain takes next.
     async fn act(
         &self,
         payment: &Payment,
-        lowest: bool,
+        next: bool,
         freed: u64,
         timing: &Timing,
         memory: &mut Memory,
@@ -291,9 +352,9 @@ impl Inner {
         };
         let now = now();
         let first_cancel = payment.auth.valid_before <= now && !last.cancel;
-        // A later number waits for the lowest, not for a higher fee.
+        // A later number waits for the ones before, not for a higher fee.
         let waited = now.saturating_sub(last.time.max(freed)) >= timing.replace_after.as_secs();
-        if !first_cancel && !(lowest && waited) {
+        if !first_cancel && !(next && waited) {
             return;
         }
         let number = payment.number;
@@ -327,7 +388,7 @@ impl Inner {
                 hex(last.hash)
             ));
             let again = memory.resent.get(&number);
-            if lowest && again.is_none_or(|at| at.elapsed() >= timing.replace_after) {
+            if next && again.is_none_or(|at| at.elapsed() >= timing.replace_after) {
                 memory.resent.insert(number, Instant::now());
                 self.send(last.raw.clone());
             }
@@ -370,43 +431,59 @@ impl Inner {
             .filter(|(_, end)| end.time <= time)
             .take(FINAL_ROUND);
         for (payment, end) in due {
-            let there = self.still_there(payment, block).await;
-            match there {
-                Some(true) => {}
-                Some(false) if time >= end.time.saturating_add(GONE_AFTER) => eprintln!(
-                    "anvil-pay: ERROR a payment is gone from the chain: payer {}, amount {}, \
-                     transaction {}",
-                    payment.auth.from,
-                    payment.auth.value,
-                    hex(end.hash)
-                ),
+            let (from, value) = (payment.auth.from, payment.auth.value);
+            let there = match self.standing(payment, block).await {
+                Some(Standing::Holds) => true,
+                Some(Standing::Collected(hash)) => {
+                    eprintln!(
+                        "anvil-pay: ERROR a payment recorded as not made was collected after \
+                         all: payer {from}, amount {value}, transaction {}",
+                        hex(hash)
+                    );
+                    false
+                }
+                Some(Standing::Gone) if time >= end.time.saturating_add(GONE_AFTER) => {
+                    eprintln!(
+                        "anvil-pay: ERROR a payment is gone from the chain: payer {from}, \
+                         amount {value}, transaction {}",
+                        hex(end.hash)
+                    );
+                    false
+                }
                 _ => continue,
-            }
-            let there = there == Some(true);
+            };
             self.sender.checked(payment.number, there).await;
         }
     }
 
-    /// Whether what was recorded still stands in a block up to `block`; `None` when that
-    /// cannot be said yet.
-    async fn still_there(&self, payment: &Payment, block: u64) -> Option<bool> {
+    /// What the chain up to `block` says of an ended payment; `None` when that cannot be said
+    /// yet. Any transaction of the number may be the one there, whatever was recorded.
+    async fn standing(&self, payment: &Payment, block: u64) -> Option<Standing> {
         let end = payment.end?;
         let paid = end.how == Outcome::Paid;
-        let ended_by = payment.sent.iter().filter(|s| s.hash == end.hash);
-        // Another of the number's may have been mined in its place, and paid just as well.
-        let others = payment
-            .sent
-            .iter()
-            .filter(|s| s.hash != end.hash && !s.cancel);
-        for sent in ended_by.chain(others.filter(|_| paid)) {
-            match self.chain.receipt(&sent.hash).await.ok()? {
-                Receipt::Unknown => {}
-                Receipt::Mined { block: at, .. } if at > block => return None,
-                Receipt::Mined { ok, transfers, .. } => {
-                    return Some(!paid || ok && self.pays(&payment.auth, &transfers));
-                }
+        let recorded = payment.sent.iter().filter(|s| s.hash == end.hash);
+        let others = payment.sent.iter().filter(|s| s.hash != end.hash);
+        for sent in recorded.chain(others) {
+            let (ok, at, transfers) = match self.chain.receipt(&sent.hash).await.ok()? {
+                Receipt::Unknown => continue,
+                Receipt::Mined {
+                    ok,
+                    block,
+                    transfers,
+                    ..
+                } => (ok, block, transfers),
+            };
+            if at > block {
+                return None;
             }
+            // A number is mined once: this is the one.
+            let pays = !sent.cancel && ok && self.pays(&payment.auth, &transfers);
+            return Some(match (paid, pays) {
+                (true, true) | (false, false) => Standing::Holds,
+                (true, false) => Standing::Gone,
+                (false, true) => Standing::Collected(sent.hash),
+            });
         }
-        Some(false)
+        Some(Standing::Gone)
     }
 }

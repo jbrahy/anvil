@@ -378,15 +378,33 @@ impl Chain {
         Err(self.failed(&answered))
     }
 
-    /// The number the wallet has reached, `at` "latest" for what is mined and "pending" with
-    /// what waits: enough providers have it that far, and one behind only delays.
-    pub async fn reached(&self, wallet: Address, at: &'static str) -> Result<u64, ChainError> {
+    /// How far the wallet's mined transactions go: enough providers have it that far, and one
+    /// behind only delays.
+    pub async fn mined(&self, wallet: Address) -> Result<u64, ChainError> {
         let call = |provider: Provider| async move {
-            let params = json!([wallet.to_string(), at]);
+            let params = json!([wallet.to_string(), "latest"]);
             let count = provider.result("eth_getTransactionCount", params).await?;
             u64::try_from(rpc::quantity(&count)?).ok()
         };
         self.safer(call, u64::min).await
+    }
+
+    /// The lowest and the highest of what all that answer have the wallet at, what waits to be
+    /// mined counted: for a decision that one provider behind must not make.
+    pub async fn counts(&self, wallet: Address) -> Result<(u64, u64), ChainError> {
+        let call = |provider: Provider| async move {
+            let params = json!([wallet.to_string(), "pending"]);
+            let count = provider.result("eth_getTransactionCount", params).await?;
+            u64::try_from(rpc::quantity(&count)?).ok()
+        };
+        let all = self.providers.len();
+        let every = |answers: &[u64]| (answers.len() == all).then(|| answers.to_vec());
+        let answers = self.ask(call, every).await.unwrap_or_else(|some| some);
+        let bounds = answers.iter().min().zip(answers.iter().max());
+        match bounds {
+            Some((&low, &high)) if answers.len() >= self.needed() => Ok((low, high)),
+            _ => Err(ChainError::NoAnswer),
+        }
     }
 
     /// When the block was made, as enough providers have it.
