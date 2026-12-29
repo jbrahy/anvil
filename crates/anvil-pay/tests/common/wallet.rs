@@ -27,6 +27,7 @@ pub fn key(dir: &Path) -> GasKey {
     GasKey::read(&file).unwrap()
 }
 
+#[allow(dead_code)] // Not every test binary opens one this way.
 pub fn journal(dir: &Path, key: &GasKey) -> (Journal, State) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

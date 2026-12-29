@@ -244,7 +244,7 @@ async fn every_method(shop: &Shop) -> Vec<(&'static str, String)> {
         ),
         (
             "finalized",
-            show(chain.finalized().await.map(|n| n.to_string())),
+            show(chain.finalized().await.map(|(n, _)| n.to_string())),
         ),
     ]
 }
@@ -355,11 +355,11 @@ async fn the_highest_fee_is_taken() {
 async fn the_lower_finalized_block_is_taken() {
     let shop = shop(2).await;
     shop.stand.state().finalized = 90;
-    assert_eq!(shop.chain.finalized().await, Ok(90));
+    assert_eq!(shop.chain.finalized().await.map(|b| b.0), Ok(90));
     for behind in 0..2 {
         shop.stand.heal();
         shop.stand.fault(behind, |f| f.lag = 20);
-        assert_eq!(shop.chain.finalized().await, Ok(80));
+        assert_eq!(shop.chain.finalized().await.map(|b| b.0), Ok(80));
     }
 }
 

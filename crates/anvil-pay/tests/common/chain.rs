@@ -272,6 +272,10 @@ pub struct State {
     pub pool: Vec<Tx>,
     /// Block and receipt, by transaction.
     receipts: HashMap<Hash, (u64, Value)>,
+    /// When each mined block was made. A test may set one, the final block's too.
+    pub times: HashMap<u64, u64>,
+    /// Taken out of the pool by a replacement.
+    pub displaced: Vec<Tx>,
 }
 
 /// What a `transferWithAuthorization` call would move, or why the token reverts.
@@ -367,6 +371,8 @@ impl State {
         {
             return Err("replacement transaction underpriced");
         }
+        self.displaced
+            .extend(self.pool.iter().filter(|p| same(p)).cloned());
         self.pool.retain(|p| !same(p));
         let hash = tx.hash;
         self.pool.push(tx);
@@ -376,6 +382,7 @@ impl State {
     /// Makes one block of every transaction that is next for its sender and pays the fee.
     pub fn mine(&mut self) {
         self.head += 1;
+        self.times.insert(self.head, now());
         while let Some(at) = self.pool.iter().position(|p| {
             p.number == self.numbers.get(&p.from).copied().unwrap_or(0)
                 && p.max_fee >= self.base_fee
@@ -383,6 +390,21 @@ impl State {
             let tx = self.pool.remove(at);
             self.execute(tx);
         }
+    }
+
+    /// Puts a replaced transaction back in place of what took its number, as when the block
+    /// is made by a node that never saw the replacement.
+    pub fn restore(&mut self, hash: Hash) {
+        let at = self.displaced.iter().position(|p| p.hash == hash).unwrap();
+        let tx = self.displaced.remove(at);
+        self.pool
+            .retain(|p| !(p.from == tx.from && p.number == tx.number));
+        self.pool.push(tx);
+    }
+
+    /// The block that held it is dropped.
+    pub fn forget(&mut self, hash: Hash) {
+        self.receipts.remove(&hash).unwrap();
     }
 
     fn execute(&mut self, tx: Tx) {
@@ -778,14 +800,17 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
     Say::Result(match method {
         "eth_chainId" => quantity(CHAIN_ID),
         "eth_getBlockByNumber" => {
-            let number = if params[0] == "finalized" {
-                chain.finalized.min(head)
-            } else {
-                head
+            let asked = params[0].as_str().unwrap();
+            let number = match asked {
+                "finalized" => chain.finalized.min(head),
+                "latest" => head,
+                _ => u64::from_str_radix(&asked[2..], 16).unwrap().min(head),
             };
+            // The head is as fresh as the provider is; an older block keeps its time.
+            let recorded = chain.times.get(&number).filter(|_| asked != "latest");
             json!({
                 "number": quantity(number),
-                "timestamp": quantity(time(number)),
+                "timestamp": quantity(recorded.copied().unwrap_or_else(|| time(number))),
                 "baseFeePerGas": quantity(faults.base_fee.unwrap_or(chain.base_fee)),
             })
         }

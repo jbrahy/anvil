@@ -3,7 +3,7 @@
 //! helper's own config.
 //!
 //! A payer is never charged twice, and once something is signed every answer names its
-//! transaction.
+//! transaction. What is signed and not yet mined is followed up in `follow.rs`.
 //!
 //! In verify, gas, fees, the day's budget, a stuck number and a blocked payer are not looked at here:
 //! a returning customer must pass verify to be given the page again, so settle refuses for
@@ -14,7 +14,8 @@ use crate::config::{Config, GAS_LIMIT};
 use crate::eth::{
     Address, Authorization, Domain, Hash, PayerSignature, recover_payer, transfer_call, unhex,
 };
-use crate::journal::{End, Journal, KEEP, Outcome, State};
+pub use crate::follow::{CANCEL_AFTER, REPLACE_AFTER, Timing};
+use crate::journal::{End, Journal, KEEP, Outcome, Sent, State};
 use crate::key::GasKey;
 pub use crate::sender::MAX_OPEN;
 use crate::sender::{Balance, FEES_GOOD, Fees, Job, Sender, Step, Waiter, now};
@@ -23,7 +24,10 @@ use anvil_x402::{
 };
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout_at};
 
 /// Within this a verify is answered: anvil waits 2 s.
@@ -128,26 +132,122 @@ enum Collected {
 
 pub struct Engine {
     inner: Arc<Inner>,
+    /// The task that follows up what was sent; it ends with the engine.
+    follower: Option<AbortHandle>,
+    /// How the start ended, once it has.
+    started: watch::Receiver<Option<Result<(), String>>>,
 }
 
-struct Inner {
-    config: Config,
-    domain: Domain,
-    chain: Chain,
-    sender: Arc<Sender>,
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(follower) = &self.follower {
+            follower.abort();
+        }
+    }
+}
+
+pub(crate) struct Inner {
+    pub(crate) config: Config,
+    pub(crate) domain: Domain,
+    pub(crate) chain: Chain,
+    pub(crate) sender: Arc<Sender>,
+    /// For the tests: the follow-up is to panic.
+    pub(crate) crash: AtomicBool,
     /// The last fee reading, which jobs share while it is good: each asking for its own is
     /// more calls at once than a provider takes.
     fees: tokio::sync::Mutex<Option<Fees>>,
 }
 
 impl Engine {
-    /// `state` is what `journal` was opened with, and `key` the wallet it is of.
-    pub fn new(
+    /// `state` is what `journal` was opened with, and `key` the wallet it is of. Starts the
+    /// follow-up, in the runtime it is called in: it checks chain, token and the wallet's
+    /// number, looks at what is open, and only then are new payments signed. [`started`]
+    /// says how that went.
+    ///
+    /// [`started`]: Engine::started
+    pub fn start(
         config: Config,
         chain: Chain,
         key: GasKey,
         journal: Journal,
         state: State,
+    ) -> Engine {
+        Engine::followed(config, chain, key, journal, state, Timing::default())
+    }
+
+    /// Waits for the start. `Err` when the helper cannot run as it is configured: the
+    /// program is to stop. Providers that do not answer are asked again for as long as it
+    /// takes, and this waits with them.
+    pub async fn started(&self) -> Result<(), String> {
+        let mut started = self.started.clone();
+        let stopped = || "the start stopped on a fault".to_owned();
+        let done = started.wait_for(Option::is_some).await;
+        done.map_or_else(
+            |_| Err(stopped()),
+            |d| d.clone().unwrap_or_else(|| Err(stopped())),
+        )
+    }
+
+    fn followed(
+        config: Config,
+        chain: Chain,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+        timing: Timing,
+    ) -> Engine {
+        let mut engine = Engine::build(config, chain, key, journal, state, false, timing);
+        let (started, watched) = watch::channel(None);
+        let follower = tokio::spawn(engine.inner.clone().run(timing, started));
+        engine.follower = Some(follower.abort_handle());
+        engine.started = watched;
+        engine
+    }
+
+    /// For the tests: [`Engine::start`] with other waits.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn with_timing(
+        config: Config,
+        chain: Chain,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+        timing: Timing,
+    ) -> Engine {
+        Engine::followed(config, chain, key, journal, state, timing)
+    }
+
+    /// For the tests of verify and settle alone: no start and no follow-up.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn unfollowed(
+        config: Config,
+        chain: Chain,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+    ) -> Engine {
+        let timing = Timing::default();
+        Engine::build(config, chain, key, journal, state, true, timing)
+    }
+
+    /// For the tests: the follow-up panics at its next round.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn crash_follower(&self) {
+        let order = std::sync::atomic::Ordering::Relaxed;
+        self.inner.crash.store(true, order);
+    }
+
+    fn build(
+        config: Config,
+        chain: Chain,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+        ready: bool,
+        timing: Timing,
     ) -> Engine {
         let domain = Domain {
             name: config.asset_name.clone(),
@@ -155,15 +255,19 @@ impl Engine {
             chain_id: config.chain_id,
             token: config.asset,
         };
-        let sender = Arc::new(Sender::new(&config, key, journal, state));
+        let replace_after = timing.replace_after;
+        let sender = Sender::new(&config, key, journal, state, ready, replace_after);
         Engine {
             inner: Arc::new(Inner {
                 config,
                 domain,
                 chain,
-                sender,
+                sender: Arc::new(sender),
+                crash: AtomicBool::new(false),
                 fees: tokio::sync::Mutex::new(None),
             }),
+            follower: None,
+            started: watch::channel(None).1,
         }
     }
 
@@ -349,7 +453,9 @@ impl Inner {
         let (auth, instance, hash, end) = match (signing, book.state.find(from, nonce)) {
             (Some(s), _) => (&s.auth, s.instance, s.hash, None),
             (None, Some(p)) => {
-                let last = p.sent.last().map(|s| s.hash).unwrap_or_default();
+                // The payment's own newest: a cancel moves nothing of the payer's.
+                let last = p.sent.iter().rev().find(|s| !s.cancel);
+                let last = last.map(|s| s.hash).unwrap_or_default();
                 let hash = p.end.map_or(last, |end| end.hash);
                 (&p.auth, p.instance, hash, p.end)
             }
@@ -448,7 +554,7 @@ impl Inner {
         }
     }
 
-    fn send(&self, raw: Vec<u8>) {
+    pub(crate) fn send(&self, raw: Vec<u8>) {
         let chain = self.chain.clone();
         // Nobody waits for it: only a receipt says anything.
         tokio::spawn(async move { chain.send(&raw).await });
@@ -478,7 +584,7 @@ impl Inner {
         Some(balance)
     }
 
-    async fn fees(&self) -> Option<Fees> {
+    pub(crate) async fn fees(&self) -> Option<Fees> {
         let mut last = self.fees.lock().await;
         let first = self.sender.book().0.state.next_number().is_none();
         if let Some(fees) = &*last
@@ -514,22 +620,22 @@ impl Inner {
     /// is the transaction a pending answer names.
     async fn follow(&self, call: &Call, named: Hash) -> SettleResponse {
         loop {
-            let (end, sent): (Option<End>, Vec<Hash>) = {
+            let (end, sent): (Option<End>, Vec<Sent>) = {
                 let (book, poisoned) = self.sender.book();
                 if poisoned {
                     break;
                 }
                 // Not there while it is being written.
                 match book.state.find(call.auth.from, &call.auth.nonce) {
-                    Some(p) => (p.end, p.sent.iter().map(|s| s.hash).collect()),
+                    Some(p) => (p.end, p.sent.clone()),
                     None => (None, Vec::new()),
                 }
             };
             if let Some(end) = end {
                 return self.ended(call.auth.from, end);
             }
-            for hash in sent {
-                if let Some(end) = self.conclude(call, hash).await {
+            for sent in &sent {
+                if let Some(end) = self.conclude(&call.auth, sent, call.answer_by).await {
                     return self.ended(call.auth.from, end);
                 }
             }
@@ -541,42 +647,49 @@ impl Inner {
         self.pending(Some(call), named)
     }
 
-    /// Records the end of the payment, when the providers agree on what `hash` did.
-    async fn conclude(&self, call: &Call, hash: Hash) -> Option<End> {
-        let receipt = timeout_at(call.answer_by, self.chain.receipt(&hash)).await;
+    /// Records the end of the payment, when the providers agree on what `sent`, one of its
+    /// transactions, did.
+    pub(crate) async fn conclude(
+        &self,
+        auth: &Authorization,
+        sent: &Sent,
+        by: Instant,
+    ) -> Option<End> {
+        let hash = sent.hash;
+        let receipt = timeout_at(by, self.chain.receipt(&hash)).await;
         let Receipt::Mined {
             ok,
+            block,
             cost,
             transfers,
-            ..
         } = receipt.ok()?.ok()?
         else {
             return None;
         };
-        let auth = &call.auth;
-        let paid = Transfer {
-            token: self.config.asset,
-            from: auth.from,
-            to: auth.to,
-            value: auth.value,
-        };
-        // Exactly one transfer of the token, and that one.
-        let ours = transfers.iter().filter(|t| t.token == self.config.asset);
-        let how = if ok && ours.eq([&paid]) {
+        let paid = ok && self.pays(auth, &transfers);
+        let how = if paid && !sent.cancel {
             Outcome::Paid
         } else {
             let used = self.chain.used(self.config.asset, auth.from, &auth.nonce);
-            match (timeout_at(call.answer_by, used).await.ok()?.ok()?, ok) {
+            match (timeout_at(by, used).await.ok()?.ok()?, ok) {
                 (true, _) => Outcome::UsedElsewhere,
-                (false, false) if now() < auth.valid_before => Outcome::Failed,
-                // Too late to be collected: nothing the payer did.
-                (false, false) => Outcome::Cancelled,
+                // Our own empty transaction has the number: nothing was moved.
+                _ if sent.cancel => Outcome::Cancelled,
+                (false, false) => {
+                    // By when it was mined, not by when we look.
+                    let mined = timeout_at(by, self.chain.block_time(block)).await;
+                    match mined.ok()?.ok()? < auth.valid_before {
+                        true => Outcome::Failed,
+                        // Too late to be collected: nothing the payer did.
+                        false => Outcome::Cancelled,
+                    }
+                }
                 // It succeeded and shows no such payment, yet the authorization is unused:
                 // nothing here can be believed.
                 (false, true) => return None,
             }
         };
-        if ok && how != Outcome::Paid {
+        if ok && !sent.cancel && how != Outcome::Paid {
             eprintln!(
                 "anvil-pay: ERROR a transaction of payer {} succeeded without the payment, \
                  check it: {}",
@@ -585,6 +698,18 @@ impl Inner {
             );
         }
         self.sender.end(auth.clone(), hash, how, cost).await
+    }
+
+    /// Whether `transfers` hold exactly one of the token, and that one the payment.
+    pub(crate) fn pays(&self, auth: &Authorization, transfers: &[Transfer]) -> bool {
+        let paid = Transfer {
+            token: self.config.asset,
+            from: auth.from,
+            to: auth.to,
+            value: auth.value,
+        };
+        let ours = transfers.iter().filter(|t| t.token == self.config.asset);
+        ours.eq([&paid])
     }
 
     fn ended(&self, payer: Address, end: End) -> SettleResponse {

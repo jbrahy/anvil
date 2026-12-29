@@ -323,6 +323,8 @@ impl Sink for File {
 #[derive(Clone, Copy)]
 pub enum Sabotage {
     Fail,
+    /// The line is written, and the write reports a failure.
+    FailOnceWritten,
     Panic,
     /// Writes, this much later.
     Slow(std::time::Duration),
@@ -354,6 +356,10 @@ impl Sink for Sabotaged {
         } else {
             match self.how {
                 Sabotage::Fail => return Err(io::Error::other("sabotaged")),
+                Sabotage::FailOnceWritten => {
+                    self.out.append(line)?;
+                    return Err(io::Error::other("sabotaged"));
+                }
                 Sabotage::Panic => panic!("sabotaged"),
                 Sabotage::Slow(by) => std::thread::sleep(by),
             }

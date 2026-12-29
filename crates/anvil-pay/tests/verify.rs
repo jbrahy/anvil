@@ -96,7 +96,7 @@ impl Shop {
         let chain = Chain::new(&self.stand.rpc(), self.stand.roots.clone()).unwrap();
         let (journal, _) = journal(self.dir.path(), &key(self.dir.path()));
         let key = key(self.dir.path());
-        Engine::new(self.stand.config(), chain, key, journal, state)
+        Engine::unfollowed(self.stand.config(), chain, key, journal, state)
     }
 
     fn good(&self) -> PaymentPayload {

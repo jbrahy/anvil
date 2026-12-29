@@ -18,6 +18,8 @@ use tokio::time::{Instant, timeout_at};
 pub const MAX_OPEN: usize = 16;
 /// A fee reading older than this is made again before it is signed with.
 pub(crate) const FEES_GOOD: Duration = Duration::from_secs(2);
+/// The gas of the empty transaction that only takes a number.
+const PLAIN_GAS: u64 = 21_000;
 
 /// What is remembered beside the journal's file. Never held across an await or a disk write.
 pub(crate) struct Book {
@@ -25,8 +27,12 @@ pub(crate) struct Book {
     /// Signed and not yet applied to `state`. One that stays, after a panic, is still found,
     /// and nothing else is signed.
     pub(crate) signing: Option<Signing>,
-    /// A write failed: no new payment until a restart.
-    halted: bool,
+    /// A write failed, or the follow-up stopped: nothing more is signed until a restart.
+    pub(crate) halted: bool,
+    /// The start has looked at the open payments; no new one is signed before.
+    ready: bool,
+    /// When the lowest open number last ended: from then on the next one blocks.
+    pub(crate) freed: u64,
     /// Payments ended since the start, and the count at each payer's latest.
     ends: u64,
     last_end: HashMap<[u8; 20], u64>,
@@ -142,12 +148,21 @@ pub(crate) struct Sender {
     /// Held by whoever writes, through the write.
     journal: Arc<tokio::sync::Mutex<Journal>>,
     book: Mutex<Book>,
-    /// Told when a payment ends.
+    /// Told when a payment ends, and when the start is done.
     ended: watch::Sender<()>,
+    /// A payment not mined this long after it blocks the later ones stops new sales.
+    replace_after: Duration,
 }
 
 impl Sender {
-    pub(crate) fn new(config: &Config, key: GasKey, journal: Journal, state: State) -> Sender {
+    pub(crate) fn new(
+        config: &Config,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+        ready: bool,
+        replace_after: Duration,
+    ) -> Sender {
         Sender {
             key,
             chain_id: config.chain_id,
@@ -159,13 +174,26 @@ impl Sender {
                 state,
                 signing: None,
                 halted: false,
+                ready,
+                freed: 0,
                 ends: 0,
                 last_end: HashMap::new(),
                 released: 0,
                 waiting: HashMap::new(),
             }),
             ended: watch::Sender::new(()),
+            replace_after,
         }
+    }
+
+    pub(crate) fn ready(&self) {
+        self.book().0.ready = true;
+        self.ended.send_replace(());
+    }
+
+    /// Nothing more is signed until a restart.
+    pub(crate) fn halt(&self) {
+        self.book().0.halted = true;
     }
 
     pub(crate) fn wallet(&self) -> Address {
@@ -319,9 +347,17 @@ impl Sender {
         if day.is_none_or(|day| day > self.max_day) {
             return Step::Refused(reason::DAILY_LIMIT);
         }
-        // Stuck: it can no longer pay, and every later number waits behind it.
-        let stuck = book.state.open().any(|p| p.auth.valid_before <= now);
-        if stuck || book.state.open().count() >= MAX_OPEN {
+        if !book.ready {
+            return Step::Wait(reason::UNAVAILABLE);
+        }
+        // Stuck: every later number waits behind it. One that can no longer pay, or the
+        // lowest when it has been replaced or is long not mined.
+        let expired = book.state.open().any(|p| p.auth.valid_before <= now);
+        let slow = book.state.open().next().is_some_and(|p| {
+            let waited = now.saturating_sub(p.time.max(book.freed));
+            p.sent.len() > 1 || waited >= self.replace_after.as_secs()
+        });
+        if expired || slow || book.state.open().count() >= MAX_OPEN {
             return Step::Wait(reason::BUSY);
         }
         let Some(number) = book.state.next_number().or(fees.number) else {
@@ -355,19 +391,163 @@ impl Sender {
             reserved,
             time: now,
         });
-        let written = journal.write(&event, now);
-        if let Err(e) = &written {
-            eprintln!("anvil-pay: ERROR the journal could not be written, restart: {e}");
-        }
-        let (mut book, poisoned) = self.book();
-        // Also when the write failed: the line may be on the disk.
-        book.state.apply(&event, now);
-        book.halted |= written.is_err();
-        book.signing = None;
+        let written = self.record(journal, &event, now);
+        self.book().0.signing = None;
         Step::Signed {
             hash: signed.hash,
-            raw: (written.is_ok() && !poisoned).then_some(signed.raw),
+            raw: written.then_some(signed.raw),
         }
+    }
+
+    /// The fees of a new transaction for the number of `old`, or `None` when none that is
+    /// higher by enough fits the cap.
+    fn above(&self, old: &[u8], cancel: bool, fees: &Fees) -> Option<Bid> {
+        let old = Transaction::read(old)?;
+        let (gas, cap) = match cancel {
+            true => (PLAIN_GAS, self.max_fee.checked_mul(2)?),
+            false => (GAS_LIMIT, self.max_fee),
+        };
+        let room = cap.checked_sub(fees.extra)? / u128::from(gas);
+        let (mut tip, mut max_fee) = (bumped(old.tip)?, bumped(old.max_fee)?);
+        let going = fees.view.base_fee.checked_add(fees.view.tip)?;
+        // What a transaction signed now would offer, when the going fee fits.
+        if going <= room {
+            tip = tip.max(fees.view.tip);
+            max_fee = max_fee.max(room.min(going.saturating_add(fees.view.base_fee)));
+        } else if !cancel {
+            // Higher than before and still not enough to be mined: no use.
+            return None;
+        }
+        max_fee = max_fee.max(tip);
+        let reserved = u128::from(gas)
+            .checked_mul(max_fee)?
+            .checked_add(fees.extra)?;
+        (max_fee <= room).then_some(Bid {
+            gas,
+            tip,
+            max_fee,
+            reserved,
+            data: old.data,
+        })
+    }
+
+    /// Whether [`Sender::reprice`] has a fee to offer.
+    pub(crate) fn fits(&self, old: &[u8], cancel: bool, fees: &Fees) -> bool {
+        self.above(old, cancel, fees).is_some()
+    }
+
+    /// Signs the number of an open payment again, at higher fees: the same call, or with
+    /// `cancel` an empty transaction to ourselves. `seen` is how many transactions the
+    /// caller knows of the number. Gives the bytes to send only when they are on disk. The
+    /// day's budget is not asked: a stuck number stops all sales.
+    pub(crate) async fn reprice(
+        self: &Arc<Self>,
+        number: u64,
+        seen: usize,
+        cancel: bool,
+        fees: Fees,
+    ) -> Option<Vec<u8>> {
+        let mut journal = self.journal.clone().lock_owned().await;
+        let sender = self.clone();
+        let step = move || sender.reprice_now(&mut journal, number, seen, cancel, &fees);
+        tokio::task::spawn_blocking(step)
+            .await
+            .unwrap_or_else(|_| self.fault())
+    }
+
+    fn reprice_now(
+        &self,
+        journal: &mut Journal,
+        number: u64,
+        seen: usize,
+        cancel: bool,
+        fees: &Fees,
+    ) -> Option<Vec<u8>> {
+        let now = now();
+        let (auth, signed, reserved) = {
+            let (book, poisoned) = self.book();
+            if poisoned || book.halted || book.signing.is_some() || fees.asked.elapsed() > FEES_GOOD
+            {
+                return None;
+            }
+            let payment = book.state.open().find(|p| p.number == number)?;
+            let last = payment.sent.last()?;
+            // A cancel is never turned back into a payment.
+            if payment.sent.len() != seen || (last.cancel && !cancel) {
+                return None;
+            }
+            let bid = self.above(&last.raw, cancel, fees)?;
+            let (to, data) = match cancel {
+                true => (self.wallet(), Vec::new()),
+                false => (self.token, bid.data),
+            };
+            let signed = self.key.sign(&Transaction {
+                chain_id: self.chain_id,
+                number,
+                tip: bid.tip,
+                max_fee: bid.max_fee,
+                gas: bid.gas,
+                to,
+                data,
+            });
+            (payment.auth.from, signed, bid.reserved)
+        };
+        let (raw, hash) = (signed.raw.clone(), signed.hash);
+        let event = match cancel {
+            true => Event::Cancelled {
+                number,
+                raw,
+                hash,
+                reserved,
+            },
+            false => Event::Replaced {
+                number,
+                raw,
+                hash,
+                reserved,
+            },
+        };
+        let written = self.record(journal, &event, now);
+        let what = if cancel { "cancelled" } else { "replaced" };
+        eprintln!(
+            "anvil-pay: the transaction of payer {auth} is being {what} by {}",
+            hex(hash)
+        );
+        written.then_some(signed.raw)
+    }
+
+    /// Writes `event` and takes it in, also when the write failed: the line may be on the
+    /// disk. Whether it is there for certain.
+    fn record(&self, journal: &mut Journal, event: &Event, now: u64) -> bool {
+        let written = journal.write(event, now);
+        let (mut book, poisoned) = self.book();
+        book.state.apply(event, now);
+        if let Err(e) = &written
+            && !book.halted
+        {
+            eprintln!("anvil-pay: ERROR the journal could not be written, restart: {e}");
+            book.halted = true;
+        }
+        written.is_ok() && !poisoned
+    }
+
+    /// Records what a look once final found.
+    pub(crate) async fn checked(self: &Arc<Self>, number: u64, there: bool) {
+        let mut journal = self.journal.clone().lock_owned().await;
+        let sender = self.clone();
+        let step = move || {
+            sender.record(&mut journal, &Event::Final { number, there }, now());
+        };
+        tokio::task::spawn_blocking(step)
+            .await
+            .unwrap_or_else(|_| self.fault());
+    }
+
+    /// A panic where something is written: what is on the disk is unknown.
+    fn fault<T: Default>(&self) -> T {
+        eprintln!("anvil-pay: ERROR a fault in writing the journal, restart");
+        self.halt();
+        T::default()
     }
 
     /// Records how `auth`'s payment ended and gives what is recorded, which is the first word
@@ -382,7 +562,9 @@ impl Sender {
         let mut journal = self.journal.clone().lock_owned().await;
         let sender = self.clone();
         let end = move || sender.end_now(&mut journal, &auth, hash, how, cost);
-        tokio::task::spawn_blocking(end).await.ok().flatten()
+        tokio::task::spawn_blocking(end)
+            .await
+            .unwrap_or_else(|_| self.fault())
     }
 
     fn end_now(
@@ -411,10 +593,8 @@ impl Sender {
             how,
             cost,
         };
-        let written = journal.write(&event, now);
-        if let Err(e) = &written {
-            eprintln!("anvil-pay: ERROR the journal could not be written, restart: {e}");
-        }
+        let lowest = self.book().0.state.open().next().map(|p| p.number);
+        self.record(journal, &event, now);
         if how == Outcome::UsedElsewhere {
             eprintln!(
                 "anvil-pay: authorization of payer {} was used elsewhere, not by {}",
@@ -423,8 +603,9 @@ impl Sender {
             );
         }
         let (mut book, _) = self.book();
-        book.state.apply(&event, now);
-        book.halted |= written.is_err();
+        if lowest == Some(number) {
+            book.freed = now;
+        }
         book.released = book.released.saturating_add(reserved);
         book.ends += 1;
         let ends = book.ends;
@@ -434,6 +615,21 @@ impl Sender {
         self.ended.send_replace(());
         end
     }
+}
+
+/// What [`Sender::reprice`] would sign with.
+struct Bid {
+    gas: u64,
+    tip: u128,
+    max_fee: u128,
+    reserved: u128,
+    /// The call data of the transaction before.
+    data: Vec<u8>,
+}
+
+/// A quarter higher, rounded up: nodes want at least a tenth more on both fees.
+fn bumped(fee: u128) -> Option<u128> {
+    fee.checked_add(fee.div_ceil(4).max(1))
 }
 
 /// The fee a gas and the most the transaction may cost, within `cap`; `None` when the going
@@ -491,7 +687,8 @@ mod tests {
             max_gas_per_day: 1_000_000_000_000_000,
             low_gas: 0,
         };
-        let sender = Sender::new(&config, key, journal, state);
+        let slow = Duration::from_secs(30);
+        let sender = Sender::new(&config, key, journal, state, true, slow);
         let sign = |send_by| {
             let job = Job {
                 auth: Authorization {

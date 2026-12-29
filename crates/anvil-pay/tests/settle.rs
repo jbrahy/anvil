@@ -104,7 +104,7 @@ impl Shop {
         let key = key(self.dir.path());
         let (mut journal, mut state) = journal(self.dir.path(), &key);
         before(&mut journal, &mut state);
-        Arc::new(Engine::new(checked, chain, key, journal, state))
+        Arc::new(Engine::unfollowed(checked, chain, key, journal, state))
     }
 
     fn journal(&self) -> State {

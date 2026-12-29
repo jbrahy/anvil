@@ -378,6 +378,31 @@ impl Chain {
         Err(self.failed(&answered))
     }
 
+    /// The number the wallet has reached, `at` "latest" for what is mined and "pending" with
+    /// what waits: enough providers have it that far, and one behind only delays.
+    pub async fn reached(&self, wallet: Address, at: &'static str) -> Result<u64, ChainError> {
+        let call = |provider: Provider| async move {
+            let params = json!([wallet.to_string(), at]);
+            let count = provider.result("eth_getTransactionCount", params).await?;
+            u64::try_from(rpc::quantity(&count)?).ok()
+        };
+        self.safer(call, u64::min).await
+    }
+
+    /// When the block was made, as enough providers have it.
+    pub async fn block_time(&self, number: u64) -> Result<u64, ChainError> {
+        self.same(|provider| async move {
+            let params = json!([format!("{number:#x}"), false]);
+            let block = provider.result("eth_getBlockByNumber", params).await?;
+            let asked = rpc::block_number(&block)? == number;
+            asked
+                .then(|| rpc::quantity(&block["timestamp"]))??
+                .try_into()
+                .ok()
+        })
+        .await
+    }
+
     /// Hands a signed transaction to every provider and says how many had taken it by the
     /// time it returns. The count is no proof of anything: only a receipt is.
     pub async fn send(&self, raw: &[u8]) -> usize {
@@ -435,15 +460,17 @@ impl Chain {
             .map_err(|answers| self.failed(&answers))
     }
 
-    /// The last block that can no longer change; the lower of the providers'.
-    pub async fn finalized(&self) -> Result<u64, ChainError> {
+    /// The number and time of the last block that can no longer change; the lower of the
+    /// providers'.
+    pub async fn finalized(&self) -> Result<(u64, u64), ChainError> {
         let call = |provider: Provider| async move {
             let block = provider
                 .result("eth_getBlockByNumber", json!(["finalized", false]))
                 .await?;
-            rpc::block_number(&block)
+            let time = rpc::quantity(&block["timestamp"])?.try_into().ok()?;
+            Some((rpc::block_number(&block)?, time))
         };
-        self.safer(call, u64::min).await
+        self.safer(call, std::cmp::min::<(u64, u64)>).await
     }
 }
 

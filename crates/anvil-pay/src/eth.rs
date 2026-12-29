@@ -219,6 +219,57 @@ impl Transaction {
         out.push(0xc0); // access list
         out
     }
+
+    /// The transaction in `raw`, as this program signed it: what a replacement is built from,
+    /// also after a restart. `None` for anything else.
+    pub(crate) fn read(raw: &[u8]) -> Option<Transaction> {
+        let (list, items, rest) = rlp_item(raw.strip_prefix(&[0x02])?)?;
+        if !list || !rest.is_empty() {
+            return None;
+        }
+        let mut items = items;
+        let mut next = || {
+            let (list, payload, rest) = rlp_item(items)?;
+            items = rest;
+            Some((list, payload))
+        };
+        let mut string = || next().and_then(|(list, payload)| (!list).then_some(payload));
+        Some(Transaction {
+            chain_id: integer(string()?)?.try_into().ok()?,
+            number: integer(string()?)?.try_into().ok()?,
+            tip: integer(string()?)?,
+            max_fee: integer(string()?)?,
+            gas: integer(string()?)?.try_into().ok()?,
+            to: Address(string()?.try_into().ok()?),
+            data: {
+                string()?; // value
+                string()?.to_vec()
+            },
+        })
+    }
+}
+
+/// The first RLP item of `bytes`: whether it is a list, its payload, and what follows it.
+fn rlp_item(bytes: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    let (list, short) = match first {
+        0..=0x7f => return Some((false, &bytes[..1], rest)),
+        0x80..=0xbf => (false, first - 0x80),
+        _ => (true, first - 0xc0),
+    };
+    let (rest, len) = if short <= 55 {
+        (rest, usize::from(short))
+    } else {
+        let (size, rest) = rest.split_at_checked(usize::from(short - 55))?;
+        (rest, usize::try_from(integer(size)?).ok()?)
+    };
+    let (payload, rest) = rest.split_at_checked(len)?;
+    Some((list, payload, rest))
+}
+
+fn integer(big_endian: &[u8]) -> Option<u128> {
+    let fold = |n: u128, &byte: &u8| n << 8 | u128::from(byte);
+    (big_endian.len() <= 16).then(|| big_endian.iter().fold(0, fold))
 }
 
 /// A signed transaction, ready to send.
@@ -392,6 +443,23 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         format!("0x{all}")
+    }
+
+    /// Regression caught: a replacement built from fields read wrong out of the journal's bytes,
+    /// or a damaged line that stops the program.
+    #[test]
+    fn a_signed_transaction_reads_back() {
+        let t = real_transaction();
+        let raw = assemble(&t, true, &array(TX_R), &array(TX_S)).raw;
+        let back = Transaction::read(&raw).unwrap();
+        assert_eq!(
+            (back.chain_id, back.number, back.tip, back.max_fee, back.gas),
+            (t.chain_id, t.number, t.tip, t.max_fee, t.gas)
+        );
+        assert_eq!((back.to, back.data), (t.to, t.data));
+        for length in 0..raw.len() {
+            assert!(Transaction::read(&raw[..length]).is_none(), "{length}");
+        }
     }
 
     /// Regression caught: a wrong field order, integer encoding or type byte, so the hash
