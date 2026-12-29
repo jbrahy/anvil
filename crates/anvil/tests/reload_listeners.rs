@@ -642,6 +642,8 @@ async fn added_listener_on_http_port_answers_http01() {
         listeners,
         AccessLog::new(Box::new(Out::default())),
     ));
+    // Serving before the reload, or the reload may come before `serve` can take a listener.
+    assert_eq!(tokio::task::block_in_place(|| get(pa)), "a");
     std::fs::write(&path, respond("a", pa, "a") + &respond("h", ph, "h")).unwrap();
     reload_here(&handle);
     let body = tokio::task::block_in_place(|| {
