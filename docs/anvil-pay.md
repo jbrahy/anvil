@@ -20,8 +20,8 @@ If something is wrong now, start here:
 
 ## Set up
 
-Linux with systemd. The unit is in `examples/anvil-pay/` and **has not yet been run under a real
-systemd**. anvil is taken to run as user `anvil` with group `anvil`; check with
+Linux with systemd. The unit is in `examples/anvil-pay/`; these steps were run under systemd 257,
+with test payments, a restart and a crash. anvil is taken to run as user `anvil` with group `anvil`; check with
 `ps -o user,group -C anvil`. If yours differ, change `client_user` in the config and the group in
 `anvil-pay.tmpfiles.conf`.
 
