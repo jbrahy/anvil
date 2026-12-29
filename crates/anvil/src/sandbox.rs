@@ -202,6 +202,10 @@ enum Use {
     /// A directory read, never written (a `[handlers.static_files]` root, `conf.d`); never
     /// a broad directory.
     DirRead,
+    /// The directory of the payment helper's socket (`[x402] facilitator = "unix:..."`):
+    /// sockets beneath it may be connected to, and nothing there read or written. The
+    /// directory and not the socket, which a restarted helper makes anew.
+    ConnectDir,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
     /// The directory the sites' access log files are made and written in
@@ -268,6 +272,16 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
                 need(format!("[x402] {what}"), base.join(p), Use::File);
             }
         }
+    }
+    if let Some(x) = &config.x402
+        && let Some(Ok(socket)) = anvil_config::paths::unix_socket(&x.facilitator)
+        && let Some(dir) = socket.parent()
+    {
+        need(
+            "[x402] facilitator socket's directory".to_string(),
+            dir.to_path_buf(),
+            Use::ConnectDir,
+        );
     }
     if let Some(a) = &config.asn {
         need(
@@ -393,6 +407,7 @@ struct Grants<'a> {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     sockets: Vec<PathBuf>,
+    connect: Vec<PathBuf>,
     logs: Vec<PathBuf>,
     unresolved: Vec<PathBuf>,
     warnings: Vec<String>,
@@ -571,6 +586,10 @@ impl Grants<'_> {
                 };
                 self.write.push(dir);
             }
+            Use::ConnectDir => {
+                let dir = self.dir(&n.what, &n.path)?;
+                self.connect.push(dir);
+            }
             Use::DirRead => {
                 let dir = self.dir(&n.what, &n.path)?;
                 if self.broad.contains(&dir) {
@@ -631,6 +650,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         read: Vec::new(),
         write: Vec::new(),
         sockets: Vec::new(),
+        connect: Vec::new(),
         logs: Vec::new(),
         unresolved: Vec::new(),
         warnings: Vec::new(),
@@ -680,7 +700,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
             }
         }
     }
-    let mut connect = Vec::new();
+    let mut connect = std::mem::take(&mut g.connect);
     for p in SYSTEM_CONNECT {
         match resolve(Path::new(p)) {
             Ok(r) => connect.push(r),
@@ -1209,6 +1229,10 @@ pub(crate) struct Guard {
     write: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved socket directories.
     socket_dirs: Vec<PathBuf>,
+    /// Where sockets may be connected to, with their identity at startup: a rule holds that
+    /// directory. Kernels before Landlock ABI 9 do not restrict this, and a reload is held
+    /// to it on them too.
+    connect: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved log directories, with their identity at startup: a rule holds that
     /// directory, so nothing can be made in another one, or in a new one put in its place.
     log_dirs: Vec<(PathBuf, Option<FileId>)>,
@@ -1246,6 +1270,11 @@ impl Guard {
                 .map(|p| (p.clone(), id(p)))
                 .collect(),
             socket_dirs: envelope.socket_dirs.clone(),
+            connect: envelope
+                .connect_sockets
+                .iter()
+                .map(|p| (p.clone(), id(p)))
+                .collect(),
             log_dirs: envelope
                 .log_dirs
                 .iter()
@@ -1374,6 +1403,15 @@ impl Guard {
                 Ok(()) => None,
                 Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
                 Err(_) => Some(outside("reading", "extra_read")),
+            },
+            Use::ConnectDir => match beneath(&self.connect, &resolved) {
+                Ok(()) => None,
+                Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
+                Err(_) => Some(format!(
+                    "sandbox: {what} {} is outside the sandbox fixed at startup; connecting \
+                     there takes a restart",
+                    path.display()
+                )),
             },
             Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
                 format!(
@@ -2019,6 +2057,87 @@ mod tests {
         gone.config.maps.get_mut("m").unwrap().file = "sub/m.map".into();
         let e = build_envelope(&gone).unwrap_err();
         assert!(e.to_string().contains("map \"m\" file"), "{e}");
+    }
+
+    /// A canonical directory beside this test binary, so under the target directory.
+    fn built_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let exe = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        (tmp, dir)
+    }
+
+    fn pays_through(socket: &Path) -> String {
+        format!(
+            "[x402]\npay_to = \"0x{}\"\nfacilitator = \"unix:{}\"\n",
+            "0".repeat(40),
+            socket.display()
+        )
+    }
+
+    /// Regression: the payment helper's directory granted more than connecting (anvil could
+    /// then read or replace what is there), or its socket alone, which a restarted helper
+    /// makes anew.
+    #[test]
+    fn the_payment_helpers_directory_is_a_connect_grant_only() {
+        let (_tmp, dir) = built_tempdir();
+        let conf = dir.join("conf");
+        let pay = dir.join("pay");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&pay).unwrap();
+        // The socket is not there: a helper that is down does not stop anvil.
+        let text = format!("{}{LISTENERS}", pays_through(&pay.join("pay.sock")));
+        let e = build_envelope(&loaded_from(&conf, &text)).unwrap();
+        assert!(e.connect_sockets.contains(&pay), "{e:?}");
+        let others = e.read_only.iter().chain(&e.read_write);
+        let others = others.chain(&e.socket_dirs).chain(&e.log_dirs);
+        for p in others {
+            assert!(!p.starts_with(&pay) && !pay.starts_with(p), "{e:?}");
+        }
+    }
+
+    /// Regression: a directory that is not there passed over, so that anvil starts, is
+    /// confined, and can never reach the helper.
+    #[test]
+    fn a_missing_payment_helper_directory_stops_the_start() {
+        let (_tmp, dir) = built_tempdir();
+        let text = format!("{}{LISTENERS}", pays_through(&dir.join("gone/pay.sock")));
+        let why = build_envelope(&loaded_from(&dir, &text))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("[x402] facilitator socket"), "{why}");
+    }
+
+    /// Regression: a reload that moves payments to a socket the confined process cannot
+    /// reach, taken: every sale would then fail.
+    #[test]
+    fn guard_refuses_a_payment_helper_outside_the_envelope() {
+        let (_tmp, dir) = built_tempdir();
+        let conf = dir.join("conf");
+        let pay = dir.join("pay");
+        let other = dir.join("other");
+        for d in [&conf, &pay, &other] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let refused = |guard: &Guard, path: &Path, socket: &Path| {
+            let text = format!("{}{LISTENERS}", pays_through(socket));
+            let config = anvil_config::parse_str(&text, path).unwrap();
+            guard.check_config(&config, path)
+        };
+        let (without, path) = guard_for(&conf, "");
+        let why = refused(&without, &path, &pay.join("pay.sock"));
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("takes a restart"), "{why:?}");
+        let (with, path) = guard_for(&conf, &pays_through(&pay.join("pay.sock")));
+        assert!(refused(&with, &path, &pay.join("pay.sock")).is_empty());
+        assert!(refused(&with, &path, &pay.join("another.sock")).is_empty());
+        assert_eq!(refused(&with, &path, &other.join("pay.sock")).len(), 1);
+        // A new directory in its place is not the one the rule holds.
+        std::fs::remove_dir(&pay).unwrap();
+        std::fs::create_dir(dir.join("kept-inode")).unwrap();
+        std::fs::create_dir(&pay).unwrap();
+        let why = refused(&with, &path, &pay.join("pay.sock"));
+        assert_eq!(why.len(), 1, "{why:?}");
     }
 
     fn guard_for(dir: &Path, extra: &str) -> (Guard, PathBuf) {
@@ -2696,6 +2815,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             sockets: Vec::new(),
+            connect: Vec::new(),
             logs: Vec::new(),
             unresolved: Vec::new(),
             warnings: Vec::new(),

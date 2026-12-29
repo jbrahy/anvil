@@ -2353,7 +2353,7 @@ plus `extra_read` and `extra_read_write`. `anvil validate -v` prints it.
 | Read only | The directory of the config file; its `conf.d` directory (never a broad one, and none beside a config file in one of the fixed broad directories `conf.d` skips; a config directly in `$HOME` does get its `conf.d` granted, alone), which covers every file in it, and for a `conf.d` file that is a link, the file it leads to alone (replacing that file by a rename over it takes a restart); the directory of every map and list, of `[x402]` `bot_list`, `bot_list_extra`, `credentials_file` and `challenge_key_file`, of `[asn] database`, of `[acme] ca_roots_file` and DNS `credentials_file`, and of upstream `tls.ca_file`. `[tls] cert_dir` (without `[acme]`, with a TLS listener) and where its links lead. Every `[handlers.static_files]` root (never a broad one). `extra_read`. The system files below, and the paths in `SSL_CERT_FILE` and `SSL_CERT_DIR` when set. |
 | Read and write | `[acme] store`, `extra_read_write`, `/dev/null`. |
 | Admin socket directory | The directory of `[global] admin_socket`: list it, make the socket and a staging directory, remove and rename entries. Its files can be neither read nor written. |
-| Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. |
+| Connect to a Unix socket | The old admin socket (only with `--upgrade-from`), a `NOTIFY_SOCKET` that is a path, and `/run/systemd/resolve`, `/run/systemd/userdb` and `/run/nscd` when present. The directory of a `unix:` [`[x402] facilitator`](#a-payment-helper-on-this-host): any socket beneath it. |
 | Access log directory | The directory of the `[sites.*] access_log` files and everything beneath it: create files and write to them. No reading, listing, deleting or renaming. **Not append-only**: see below. |
 | Bind TCP | Every port in a listener's `bind` (port 0 allows any ephemeral port). |
 
@@ -2509,6 +2509,7 @@ envelope is refused as a whole, naming it, and the running config stays:
 | A granted directory renamed away and a new one made in its place | `was replaced by a new one since startup` |
 | A file granted alone that was replaced | `was replaced by a new file since startup` |
 | A moved admin socket | `moving the admin socket takes a restart` |
+| A `unix:` `[x402] facilitator` in a directory not granted at startup | `connecting there takes a restart` |
 | Another [log directory](#per-site-access-log-files), or a first log file | `is not the log directory fixed at startup; changing it takes a restart` |
 | The log directory renamed away and a new one made in its place | `was replaced by a new directory since startup` |
 | A needed file inside the admin socket's directory | `is inside the admin socket's directory ..., which must hold the socket alone` |
@@ -5219,7 +5220,7 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `asset_name` | `"USD Coin"` | EIP-712 domain name, sent to the client in `extra`. |
 | `asset_version` | `"2"` | EIP-712 domain version, sent in `extra`. |
 | `pay_to` | required | Receiving address, `0x` plus 40 hex digits. |
-| `facilitator` | required | `https` URL with a host and no credentials, query or fragment. |
+| `facilitator` | required | `https` URL with a host and no credentials, query or fragment, or `unix:/absolute/path`, [a payment helper on this host](#a-payment-helper-on-this-host). |
 | `auth` | `"none"` | `"none"` or `"cdp"` (Coinbase CDP, a fresh signed token per facilitator call). |
 | `credentials_file` | none | Required when `auth = "cdp"`; see below. |
 | `max_timeout_seconds` | `60` | 10 to 86400. Offered to the client as `maxTimeoutSeconds`: how long to sign the authorization for. |
@@ -5229,6 +5230,37 @@ config on reload. Unknown fields are errors. An `x402` action with no `[x402]` s
 | `replay_capacity` | `65536` | 1024 to 4194304. Charged (or possibly charged) payments the [replay record](#replay-record) holds. |
 | `bot_list` | built-in list | List file (one token per line) that replaces the built-in bot list. |
 | `bot_list_extra` | none | List file whose tokens are added to the bot list. |
+
+### A payment helper on this host
+
+`facilitator = "unix:/run/anvil-pay/pay.sock"` sends `/verify` and `/settle` to a program on this
+host over its Unix socket, one connection a call, with the same timeouts, limits and answers as an
+`https` facilitator. `anvil-pay` is such a program.
+
+- The path is absolute, has no `..` and names the socket itself.
+- The socket needs a directory of its own. It may not sit directly in `/`, `/run`, `/var/run`,
+  `/tmp`, `/var/tmp`, `/etc`, `/root`, `/home`, `/var`, `/opt`, `/srv`, `/usr` or `$HOME`, since
+  anybody who can write there can put a socket of their own in its place, and it may not be inside
+  the directory of `admin_socket`.
+- `auth` is `"none"`.
+- The directory must exist when anvil starts. The socket need not: while nobody answers there, a
+  payment is refused at verify (`facilitator_error`) and pages that cost nothing are served as
+  usual. A helper that goes away between verify and settle leaves the payment
+  [pending](#what-a-client-gets-while-a-payment-is-pending): when the customer asks again, anvil
+  sends the same payment again.
+- To this socket, and to no `https` facilitator, anvil also sends `anvil-instance`: 16 random
+  bytes in hex, made once by each anvil process, kept across reloads and never logged. `anvil-pay`
+  answers a payment it has collected with success again only to the process that first asked, so
+  a lost answer does not lose the page. After a restart or a binary upgrade anvil is another
+  process to it.
+- Where the [sandbox](#sandbox) applies Landlock, anvil may connect to sockets in the directory and
+  nothing more: it can read and write nothing there. The rule holds the directory that is there
+  when anvil starts, so the directory must outlive the helper's restarts: under systemd, create it
+  with `tmpfiles.d`, or give the helper's `RuntimeDirectory=` `RuntimeDirectoryPreserve=yes`. A
+  directory removed and made again is out of anvil's reach until anvil restarts. A reload that
+  moves the socket to another directory is refused until a restart. Kernels before Landlock ABI 9
+  do not restrict Unix socket connects: there anvil could connect to any
+  socket its user may, and only the reload rule holds it to this one.
 
 ### The CDP credentials file
 
