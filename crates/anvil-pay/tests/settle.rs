@@ -1156,3 +1156,24 @@ async fn a_poisoned_lock_refuses_and_never_says_yes() {
     assert!(!verified.is_valid);
     assert_eq!(shop.pool(), 0);
 }
+
+/// Regression caught: a call that waited before it got here given its whole time again, so
+/// that it signs after anvil has given up on it, or an arrival long past that panics.
+#[tokio::test]
+async fn a_call_that_arrived_too_long_ago_signs_nothing() {
+    let shop = shop().await;
+    let engine = shop.engine();
+    let paid = pay(&shop.payer, 1);
+    for ago in [
+        SEND_BY,
+        ANSWER_BY + Duration::from_secs(1),
+        Duration::from_secs(3600),
+    ] {
+        let now = tokio::time::Instant::now();
+        let arrived = now.checked_sub(ago).unwrap_or(now - SEND_BY);
+        let answer = engine.settle_at(&paid, &required(), &ANVIL, arrived).await;
+        unsigned(&answer, reason::BUSY);
+    }
+    assert_eq!((shop.stand.calls(), shop.pool()), (0, 0));
+    assert_eq!(shop.journal().open().count(), 0);
+}

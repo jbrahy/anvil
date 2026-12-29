@@ -298,7 +298,19 @@ impl Engine {
         required: &PaymentRequirements,
         instance: &Hash,
     ) -> SettleResponse {
-        let arrived = Instant::now();
+        self.settle_at(payment, required, instance, Instant::now())
+            .await
+    }
+
+    /// [`Engine::settle`] of a call that `arrived` before now: what it waited on the way
+    /// counts against its time, and one already too old is not signed for.
+    pub async fn settle_at(
+        &self,
+        payment: &PaymentPayload,
+        required: &PaymentRequirements,
+        instance: &Hash,
+        arrived: Instant,
+    ) -> SettleResponse {
         let inner = self.inner.clone();
         let call = read(&payment.payload).map(|(auth, _)| {
             Arc::new(Call {
@@ -423,6 +435,9 @@ impl Inner {
             Some(Held::Answer(answer)) => return answer,
             Some(Held::Open(hash)) => return self.follow(&call, hash).await,
             None => {}
+        }
+        if Instant::now() >= call.send_by {
+            return self.refused(reason::BUSY, Some(call.auth.from), None);
         }
         let (reason, payer) = match self.judge(payment, required, call.send_by).await {
             Ok(good) => match self.collect(&call, good).await {
