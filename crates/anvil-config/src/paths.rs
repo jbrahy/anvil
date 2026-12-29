@@ -5,6 +5,7 @@
 //! overlapping nothing else anvil reads, writes or serves.
 
 use crate::{Config, Diagnostic};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Directories too broad to grant or serve as a whole: the sandbox (`anvil::sandbox`) grants only the file
@@ -64,6 +65,7 @@ fn secret_dirs() -> Vec<PathBuf> {
 /// certificates there opens (the sandbox grants these, and a static root may not serve
 /// them). Every entry is looked at, however many there are: one left out would be served
 /// without a word. A link that leads nowhere is left out (loading it fails on its own).
+/// A directory that several links lead to is read once.
 pub fn link_targets(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let visit = |d: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| {
@@ -90,9 +92,12 @@ pub fn link_targets(dir: &Path) -> Vec<PathBuf> {
     };
     let mut subdirs = Vec::new();
     visit(dir, &mut out, &mut subdirs);
+    let mut seen: HashSet<PathBuf> = std::fs::canonicalize(dir).into_iter().collect();
     let mut ignored = Vec::new();
     for s in subdirs {
-        visit(&s, &mut out, &mut ignored);
+        if std::fs::canonicalize(&s).is_ok_and(|real| seen.insert(real)) {
+            visit(&s, &mut out, &mut ignored);
+        }
     }
     out
 }
@@ -173,12 +178,62 @@ fn broad_or_data_volume() -> Vec<PathBuf> {
     out
 }
 
+/// Where a secret file the config names really is.
+enum Place {
+    /// It is there, at this resolved path.
+    Found(PathBuf),
+    /// This user may not look that far.
+    Unreachable,
+    /// Not there (yet): it will be where it is written.
+    Absent,
+    /// Where it will be cannot be told: a link on the way leads nowhere.
+    Unknown(std::io::Error),
+}
+
+fn place(file: &Path) -> Place {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let error = match std::fs::canonicalize(file) {
+        Ok(real) => return Place::Found(real),
+        Err(e) if denied(&e) => return Place::Unreachable,
+        Err(e) => e,
+    };
+    // The file, or a directory above it.
+    let leads_nowhere = file.ancestors().any(|a| {
+        std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::canonicalize(a).is_err_and(|e| !denied(&e))
+    });
+    let parent = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if leads_nowhere || resolve_lenient(parent).is_none() {
+        return Place::Unknown(error);
+    }
+    // A link replaced between the two looks leads somewhere now.
+    std::fs::canonicalize(file).map_or(Place::Absent, Place::Found)
+}
+
+/// [`secret_files`], each looked up once, so that what is checked is what is guarded.
+fn placed_secrets(config: &Config, config_path: &Path) -> Vec<(String, PathBuf, Place)> {
+    secret_files(config, config_path)
+        .into_iter()
+        .map(|(what, file)| {
+            let at = place(&file);
+            (what, file, at)
+        })
+        .collect()
+}
+
 /// The paths a static root must neither be, sit inside, nor hold, each with what it is.
 /// Paths are taken the way anvil uses them: relative `[x402] credentials_file` against the
 /// config file's directory, the others as written; each is resolved (links followed). An
 /// error listing the `conf.d` files is returned, never dropped: without that list the
 /// linked members cannot be guarded.
-fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
+fn guarded(
+    config: &Config,
+    config_path: &Path,
+    secrets: &[(String, PathBuf, Place)],
+) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
     let base = crate::confd::config_dir(config_path);
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut add = |what: String, dir: Option<&Path>| {
@@ -253,19 +308,22 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
     }
     // The directory each is written in and, when the file is a link (or a chain of
     // them), the one the file really is in.
-    for (what, file) in secret_files(config, config_path) {
+    for (what, file, at) in secrets {
         add(format!("the directory of {what}"), file.parent());
         let written = file.parent().and_then(resolve_lenient);
-        if let Ok(real) = std::fs::canonicalize(&file)
+        if let Place::Found(real) = at
             && real.parent() != written.as_deref()
         {
             let link = match what.strip_prefix("[peers] ") {
                 Some(field) => format!("the [peers] {field} link"),
-                None => what,
+                None => what.clone(),
             };
             add(format!("where {link} leads,"), real.parent());
         }
     }
+    // Many links lead to one directory: say it once.
+    let mut seen = HashSet::new();
+    out.retain(|entry| seen.insert(entry.clone()));
     Ok(out)
 }
 
@@ -278,7 +336,9 @@ fn guarded(config: &Config, config_path: &Path) -> Result<Vec<(String, PathBuf)>
 /// link leads; a root that is,
 /// holds or sits inside one of the [secret system directories](SECRET_DIRS); a root that
 /// is or holds one of the [broad directories](broad_dirs); and a root beneath a hidden
-/// directory (a name starting with `.`). A root that cannot be resolved is refused too. `config`
+/// directory (a name starting with `.`). A root that cannot be resolved is refused too, and
+/// so is every root while a secret file is behind a link that leads nowhere. A secret file
+/// that is only missing is guarded where it is written. `config`
 /// comes from [`crate::parse_config`], so each root is already resolved against the config
 /// file's directory. Paths are compared resolved (symlinks followed).
 ///
@@ -294,20 +354,16 @@ pub fn static_root_problems(
     if statics.is_empty() {
         return Vec::new();
     }
-    let guarded = match guarded(config, config_path) {
+    let secrets = placed_secrets(config, config_path);
+    let guarded = match guarded(config, config_path, &secrets) {
         Ok(guarded) => guarded,
         Err(d) => return vec![d],
     };
     let broad = broad_or_data_volume();
     let secret = secret_dirs();
     let mut out = Vec::new();
-    // Where a missing file or a link to nothing will be is unknown, so no root can be
-    // shown to stay clear of it; a reload reads few of these files again. One this user
-    // may not reach, it cannot serve either.
-    for (what, file) in secret_files(config, config_path) {
-        if let Err(e) = std::fs::canonicalize(&file)
-            && e.kind() != std::io::ErrorKind::PermissionDenied
-        {
+    for (what, file, at) in &secrets {
+        if let Place::Unknown(e) = at {
             out.push(Diagnostic {
                 file: config_path.to_path_buf(),
                 line: None,
@@ -387,6 +443,25 @@ pub fn static_root_problems(
         }
     }
     out
+}
+
+/// What [`static_root_problems`] could not check and does not refuse: a secret file this
+/// user may not reach, so where it leads is unknown. Names settings, never a path. Empty
+/// without a static root.
+pub fn static_root_warnings(config: &Config, config_path: &Path) -> Vec<String> {
+    if config.handlers.static_files.is_empty() {
+        return Vec::new();
+    }
+    placed_secrets(config, config_path)
+        .into_iter()
+        .filter(|(_, _, at)| matches!(at, Place::Unreachable))
+        .map(|(what, _, _)| {
+            format!(
+                "{what} cannot be reached (permission denied), so where it leads is not \
+                 checked against the [handlers.static_files.*] roots"
+            )
+        })
+        .collect()
 }
 
 /// Most distinct log files one config may name (each gets a queue and a writer thread).
@@ -592,7 +667,7 @@ fn log_dir_rivals(
     config: &Config,
     config_path: &Path,
 ) -> Result<Vec<(String, PathBuf)>, Diagnostic> {
-    let mut out = guarded(config, config_path)?;
+    let mut out = guarded(config, config_path, &placed_secrets(config, config_path))?;
     for (name, s) in &config.handlers.static_files {
         if let Some(p) = resolve_lenient(&s.root) {
             out.push((format!("[handlers.static_files.{name}] root"), p));
@@ -1212,37 +1287,151 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
     }
 
-    /// Regression caught: a secret file that is missing or a link to nothing leaves the
-    /// place it will be in unguarded, and the config loads.
+    /// The `[acme.dns.cf]` and `[peers]` tops that name `file`, each with its key.
+    fn naming(file: &Path) -> [(String, &'static str); 2] {
+        let dns = format!(
+            "[acme]\nemail = \"a@example.test\"\nstore = \"../store\"\n\
+             [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {:?}\n",
+            shown(file)
+        );
+        [
+            (dns, "[acme.dns.cf] credentials_file"),
+            (peers(file, file, file), "[peers] key"),
+        ]
+    }
+
+    /// Regression caught: a secret file behind a link that leads nowhere (the file or a
+    /// directory above it) loads, so the place it will be in is not guarded.
     #[cfg(unix)]
     #[test]
-    fn a_static_root_needs_every_secret_file_to_resolve() {
+    fn a_secret_file_behind_a_link_to_nothing_is_refused() {
         let (_tmp, dir) = scratch();
         fs::create_dir_all(dir.join("www")).unwrap();
         fs::create_dir_all(dir.join("keys")).unwrap();
-        std::os::unix::fs::symlink(dir.join("gone/key"), dir.join("keys/dangling")).unwrap();
-        for file in ["keys/missing", "keys/dangling"] {
-            let file = shown(&dir.join(file));
-            let dns = format!(
-                "[acme]\nemail = \"a@example.test\"\nstore = \"../store\"\n\
-                 [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {file:?}\n"
-            );
-            let top = peers(Path::new(&file), Path::new(&file), Path::new(&file));
-            for (top, what) in [
-                (dns, "[acme.dns.cf] credentials_file"),
-                (top, "[peers] key"),
-            ] {
+        for (to, link) in [
+            ("gone/key", "keys/dangling"),
+            ("gone", "keys/nowhere"),
+            ("keys/loop", "keys/loop"),
+        ] {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(link)).unwrap();
+        }
+        for file in [
+            "keys/dangling",
+            "keys/nowhere/key",
+            "keys/loop",
+            // Where this will be cannot be told before `missing` exists.
+            "keys/missing/../key",
+        ] {
+            for (top, what) in naming(&dir.join(file)) {
                 let Err(errs) = load(&dir, &top, &dir.join("www")) else {
-                    panic!("{what}: accepted");
+                    panic!("{file} {what}: accepted");
                 };
                 assert!(
                     errs.iter()
                         .any(|e| e.message.starts_with(what)
                             && e.message.contains("cannot be resolved")),
-                    "{what}: {errs:?}"
+                    "{file} {what}: {errs:?}"
                 );
             }
         }
+    }
+
+    /// Regression caught: a file that is only missing for now (being rewritten) refuses
+    /// the config, or the directory it is written in stops being guarded.
+    #[test]
+    fn a_plain_missing_secret_file_is_guarded_where_it_is_written() {
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("www")).unwrap();
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        for file in ["keys/missing", "keys/later/key"] {
+            for (top, what) in naming(&dir.join(file)) {
+                let ok = load(&dir, &top, &dir.join("www"));
+                assert!(ok.is_ok(), "{file} {what}: {:?}", ok.err());
+                let Err(errs) = load(&dir, &top, &dir.join("keys")) else {
+                    panic!("{file} {what}: a root over its directory was accepted");
+                };
+                assert!(
+                    errs.iter()
+                        .all(|e| !e.message.contains("cannot be resolved")),
+                    "{errs:?}"
+                );
+            }
+        }
+        // As in 0.12.0: nothing is said about an `[x402]` file that is not there yet.
+        let x402 = format!(
+            "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\n\
+             facilitator = \"https://127.0.0.1:1/f\"\npayment_auth = true\n\
+             challenge_key_file = {:?}\n",
+            shown(&dir.join("keys/missing"))
+        );
+        let ok = load(&dir, &x402, &dir.join("www"));
+        assert!(ok.is_ok(), "{:?}", ok.err());
+    }
+
+    /// Regression caught: a secret file this user may not reach is passed over without a
+    /// word, so nobody learns that where it leads was not checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_out_of_reach_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, dir) = scratch();
+        fs::create_dir_all(dir.join("www")).unwrap();
+        fs::create_dir_all(dir.join("locked")).unwrap();
+        let file = dir.join("locked/key");
+        fs::write(&file, "made up").unwrap();
+        let mode = |m| fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(m));
+        mode(0).unwrap();
+        // As root nothing is out of reach.
+        let reached = fs::metadata(&file).is_ok();
+        let [(_, _), (top, _)] = naming(&file);
+        let loaded = load(&dir, &top, &dir.join("www"));
+        let said = loaded.as_ref().map(|config| {
+            super::static_root_warnings(&config.config, &dir.join("conf/anvil.toml"))
+        });
+        mode(0o700).unwrap();
+        let said = said.unwrap();
+        if reached {
+            return;
+        }
+        let expected: Vec<String> = ["cert", "key", "ca"]
+            .map(|field| {
+                format!(
+                    "[peers] {field} cannot be reached (permission denied), so where it \
+                     leads is not checked against the [handlers.static_files.*] roots"
+                )
+            })
+            .into();
+        assert_eq!(said, expected);
+    }
+
+    /// Regression caught: many links into one directory have it read, and guarded, once
+    /// for each of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_many_links_lead_to_is_read_and_guarded_once() {
+        let (_tmp, dir) = scratch();
+        for d in ["certs", "shared", "moved", "www"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        fs::write(dir.join("moved/key"), "made up").unwrap();
+        std::os::unix::fs::symlink(dir.join("moved/key"), dir.join("shared/k")).unwrap();
+        for name in ["a.test", "b.test", "c.test"] {
+            std::os::unix::fs::symlink(dir.join("shared"), dir.join("certs").join(name)).unwrap();
+        }
+        // A link back to the store itself reads nothing twice either.
+        std::os::unix::fs::symlink(dir.join("certs"), dir.join("certs/self")).unwrap();
+        let targets = super::link_targets(&dir.join("certs"));
+        let key = targets.iter().filter(|t| **t == dir.join("moved/key"));
+        assert_eq!(key.count(), 1, "{targets:?}");
+        let tls = format!("[tls]\ncert_dir = {:?}\n", shown(&dir.join("certs")));
+        let Err(errs) = load(&dir, &tls, &dir.join("shared")) else {
+            panic!("accepted");
+        };
+        let said = errs
+            .iter()
+            .filter(|e| e.message.contains("[tls] cert_dir link"))
+            .count();
+        assert_eq!(said, 1, "{errs:?}");
     }
 
     /// Regression caught: links past a fixed number of entries in a certificate store
@@ -1255,16 +1444,17 @@ mod tests {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         let tls = format!("[tls]\ncert_dir = {:?}\n", shown(&dir.join("certs")));
+        // Every entry is a link, each to a file of its own.
         for i in 0..5000 {
-            fs::write(dir.join(format!("certs/{i}")), "").unwrap();
+            let target = dir.join(format!("moved/{i}"));
+            fs::write(&target, "").unwrap();
+            std::os::unix::fs::symlink(target, dir.join(format!("certs/{i}"))).unwrap();
         }
-        fs::write(dir.join("moved/key"), "made up").unwrap();
-        // Several, so one of them is listed late whatever order the directory is read in.
-        for name in ["0a", "M", "zz", "~a"] {
-            std::os::unix::fs::symlink(dir.join("moved/key"), dir.join("certs").join(name))
-                .unwrap();
-        }
-        assert_eq!(super::link_targets(&dir.join("certs")).len(), 4);
+        assert_eq!(super::link_targets(&dir.join("certs")).len(), 5000);
+        let Err(errs) = load(&dir, &tls, &dir.join("moved")) else {
+            panic!("accepted");
+        };
+        assert_eq!(errs.len(), 1, "{errs:?}");
         refused(load(&dir, &tls, &dir.join("moved")), "[tls] cert_dir link");
         assert!(load(&dir, &tls, &dir.join("www")).is_ok());
     }

@@ -238,6 +238,9 @@ fn run(config: &Path, upgrade_from: Option<PathBuf>) -> ExitCode {
     for w in policy.trusted_proxy_warnings() {
         tracing::warn!("{}", printable(&w));
     }
+    for w in anvil_config::paths::static_root_warnings(&loaded.config, &loaded.config_path) {
+        tracing::warn!("{}", printable(&w));
+    }
     // `[peers]` with nothing shared still opens its listener and dials every node.
     for w in anvil_policy::peers_warnings(&loaded.config) {
         tracing::warn!("{}", printable(&w));
@@ -742,6 +745,10 @@ fn validate(config: &Path, verbose: bool) -> ExitCode {
                 complain!("warning: {w}");
             }
             for w in policy.trusted_proxy_warnings() {
+                complain!("warning: {w}");
+            }
+            for w in anvil_config::paths::static_root_warnings(&loaded.config, &loaded.config_path)
+            {
                 complain!("warning: {w}");
             }
             for w in anvil_handlers::static_files::root_warnings(&loaded.config) {

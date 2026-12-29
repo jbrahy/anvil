@@ -778,6 +778,46 @@ async fn a_reload_checks_where_a_linked_secret_file_leads() {
     assert_eq!(s.body().await, "two");
 }
 
+/// Regression caught: a reload that goes through with a secret file out of reach does not
+/// say that where it leads was not checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_warns_about_a_secret_file_out_of_reach() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let dir = dir.path();
+    for d in ["locked", "site"] {
+        std::fs::create_dir(dir.join(d)).unwrap();
+    }
+    let secret = dir.join("locked/credentials");
+    std::fs::write(&secret, "made up").unwrap();
+    // With no `auth = "cdp"` the file is named and not read.
+    let top = format!(
+        "[x402]\npay_to = \"0x0000000000000000000000000000000000000001\"\n\
+         facilitator = \"https://127.0.0.1:1/f\"\ncredentials_file = {secret:?}\n\
+         [handlers.static_files.w]\nroot = {:?}\n",
+        dir.join("site")
+    );
+    let s = Srv::start(&respond(&top, "one"), false).await;
+    let mode = |m| {
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(0);
+    // As root nothing is out of reach.
+    let reached = std::fs::metadata(&secret).is_ok();
+    s.write(&respond(&top, "two"));
+    let outcome = s.handle.reload().await;
+    mode(0o700);
+    let said = outcome.expect("the reload goes through").diagnostics;
+    if !reached {
+        assert!(
+            said.iter().any(|d| d.starts_with(
+                "warning: [x402] credentials_file cannot be reached (permission denied)"
+            )),
+            "{said:?}"
+        );
+    }
+}
+
 /// A reload of a config `anvil import` marked INCOMPLETE is refused with the load error,
 /// naming the file and line, and the running config is kept. With the line deleted, the
 /// same config applies.

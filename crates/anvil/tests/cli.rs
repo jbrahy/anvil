@@ -303,6 +303,53 @@ fn explain_notes_a_real_ip_header_it_could_not_read() {
     );
 }
 
+/// Regression caught: `validate` passes a secret file it cannot reach with a static
+/// root, and does not say that where it leads was not checked.
+#[test]
+fn validate_warns_about_a_secret_file_out_of_reach() {
+    use std::os::unix::fs::PermissionsExt;
+    // Not `tempdir()`: its names are hidden, and a hidden root is refused.
+    let tmp = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let dir = tmp.path();
+    for d in ["conf", "site", "locked", "store"] {
+        std::fs::create_dir(dir.join(d)).unwrap();
+    }
+    let secret = dir.join("locked/token");
+    std::fs::write(&secret, "made up").unwrap();
+    let config = dir.join("conf/anvil.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[acme]\nemail = \"a@example.test\"\nstore = {:?}\n\
+             [acme.dns.cf]\nprovider = \"cloudflare\"\ncredentials_file = {secret:?}\n\
+             [handlers.static_files.w]\nroot = {:?}\n\
+             [[listeners]]\nname = \"http\"\nbind = [\"127.0.0.1:8080\"]\n\
+             [[listeners.rules]]\nthen = [{{ deny = 404 }}]\n",
+            dir.join("store"),
+            dir.join("site"),
+        ),
+    )
+    .unwrap();
+    let mode = |m| {
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(0);
+    // As root nothing is out of reach.
+    let reached = std::fs::metadata(&secret).is_ok();
+    let out = anvil().arg("validate").arg(&config).output().unwrap();
+    mode(0o700);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    if !reached {
+        assert!(
+            said.contains(
+                "warning: [acme.dns.cf] credentials_file cannot be reached (permission denied)"
+            ),
+            "{said}"
+        );
+    }
+}
+
 #[test]
 fn default_peer_ip_is_reported_last() {
     let out = explain(&["--host", "a.example", "--path", "/healthz"]);

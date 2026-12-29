@@ -878,6 +878,64 @@ fn a_renewed_peers_certificate_is_reported_and_not_loaded() {
     assert!(!r.to_string().contains(changed), "{r}");
 }
 
+/// Regression caught: with a static root, a `[peers]` file rewritten in place or gone for
+/// a moment is judged differently than without one, or a key behind a link to nothing
+/// passes.
+#[test]
+fn a_static_root_judges_a_missing_peers_file_as_no_root_does() {
+    let _t = Timed::start("a_static_root_judges_a_missing_peers_file_as_no_root_does");
+    let ca = Ca::new();
+    let (a, b) = (Node::new(&ca, "edge-a"), Node::new(&ca, "edge-b"));
+    a.write(Opts {
+        nodes: Some(&[&b]),
+        ..SHARED
+    });
+    // Not `tempdir()`: its names are hidden, and a hidden root is refused.
+    let site = tempfile::Builder::new().prefix("anvil").tempdir().unwrap();
+    let mut config = std::fs::read_to_string(&a.config).unwrap();
+    config.push_str(&format!(
+        "\n[handlers.static_files.w]\nroot = {:?}\n",
+        site.path()
+    ));
+    std::fs::write(&a.config, config).unwrap();
+    let _pa = a.start(true);
+
+    let keys = a.dir.path().join("keys");
+    let key = keys.join("edge-a.key");
+    let made_up = std::fs::read(&key).unwrap();
+    let goes_through_saying = |said: &str| {
+        let r = a.reload();
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(r["diagnostics"].to_string().contains(said), "{said}: {r}");
+    };
+    // Deleted: refused for what it is, with no word about the root. Written again (the
+    // same bytes, a new time): the reload goes through and says so.
+    std::fs::remove_file(&key).unwrap();
+    let r = a.reload();
+    assert_eq!(r["ok"], false, "{r}");
+    let said = r["diagnostics"].as_array().unwrap();
+    assert_eq!(said.len(), 1, "{r}");
+    let said = said[0].as_str().unwrap();
+    assert!(
+        said.contains("[peers] key") && said.ends_with("cannot read file: entity not found"),
+        "{r}"
+    );
+    std::fs::write(&key, &made_up).unwrap();
+    goes_through_saying("[peers] key changed on disk");
+
+    std::fs::remove_file(&key).unwrap();
+    std::os::unix::fs::symlink(keys.join("nowhere"), &key).unwrap();
+    let r = a.reload();
+    assert_eq!(r["ok"], false, "{r}");
+    let said = r.to_string();
+    assert!(
+        said.contains("[peers] key") && said.contains("cannot be resolved"),
+        "{r}"
+    );
+    std::fs::remove_file(&key).unwrap();
+    std::fs::write(&key, &made_up).unwrap();
+}
+
 /// Regression caught: shutdown waits for a link that never comes up (a dial in its
 /// backoff, or a connect to an address that does not answer).
 #[test]
