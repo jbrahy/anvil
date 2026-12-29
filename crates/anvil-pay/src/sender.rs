@@ -32,9 +32,48 @@ pub(crate) struct Book {
     last_end: HashMap<[u8; 20], u64>,
     /// What the ended ones had reserved, all together.
     released: u128,
+    /// The jobs that wait, by payer.
+    waiting: HashMap<[u8; 20], Waiting>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    jobs: usize,
+    /// What they are to pay, all together.
+    amount: u128,
+    /// Their last balance reading: one of them reads again after an end, for all.
+    balance: SharedBalance,
+}
+
+pub(crate) type SharedBalance = Arc<tokio::sync::Mutex<Option<Balance>>>;
+
+/// A job's place among those of its payer that wait, given back when dropped.
+pub(crate) struct Waiter {
+    sender: Arc<Sender>,
+    payer: Address,
+    value: u128,
+    pub(crate) balance: SharedBalance,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let (mut book, _) = self.sender.book();
+        if let Some(waiting) = book.waiting.get_mut(&self.payer.0) {
+            waiting.jobs -= 1;
+            waiting.amount -= self.value;
+            if waiting.jobs == 0 {
+                book.waiting.remove(&self.payer.0);
+            }
+        }
+    }
 }
 
 impl Book {
+    fn current(&self, payer: Address, balance: &Balance) -> bool {
+        let last = self.last_end.get(&payer.0);
+        last.is_none_or(|&e| e <= balance.ends)
+    }
+
     /// Whether something was signed for this authorization, applied yet or not.
     pub(crate) fn holds(&self, payer: Address, nonce: &Hash) -> bool {
         let signing = self.signing.as_ref();
@@ -123,6 +162,7 @@ impl Sender {
                 ends: 0,
                 last_end: HashMap::new(),
                 released: 0,
+                waiting: HashMap::new(),
             }),
             ended: watch::Sender::new(()),
         }
@@ -151,6 +191,40 @@ impl Sender {
 
     pub(crate) fn changes(&self) -> watch::Receiver<()> {
         self.ended.subscribe()
+    }
+
+    /// Lets a job wait when `balance` pays for it beside those of its payer that wait
+    /// already: more could never all be signed, and each holds one of anvil's calls.
+    pub(crate) fn wait(
+        self: &Arc<Self>,
+        payer: Address,
+        value: u128,
+        balance: u128,
+    ) -> Option<Waiter> {
+        let (mut book, _) = self.book();
+        let waiting = book.waiting.entry(payer.0).or_default();
+        let amount = waiting.amount.checked_add(value).filter(|&a| a <= balance);
+        let Some(amount) = amount else {
+            if waiting.jobs == 0 {
+                book.waiting.remove(&payer.0);
+            }
+            return None;
+        };
+        waiting.amount = amount;
+        waiting.jobs += 1;
+        let shared = waiting.balance.clone();
+        drop(book);
+        Some(Waiter {
+            sender: self.clone(),
+            payer,
+            value,
+            balance: shared,
+        })
+    }
+
+    /// Whether no payment of `payer` has ended since `balance` was asked for.
+    pub(crate) fn current(&self, payer: Address, balance: &Balance) -> bool {
+        self.book().0.current(payer, balance)
     }
 
     /// The signing step, once it is this job's turn.
@@ -197,10 +271,7 @@ impl Sender {
         // A payment that ended after the balance was asked for is in neither the balance nor
         // the open ones.
         let stale = Step::Stale {
-            balance: book
-                .last_end
-                .get(&auth.from.0)
-                .is_some_and(|&e| e > balance.ends),
+            balance: !book.current(auth.from, &balance),
             fees: fees.asked.elapsed() > FEES_GOOD,
         };
         if !matches!(

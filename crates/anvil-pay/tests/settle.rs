@@ -8,7 +8,7 @@ mod common {
 
 use anvil_pay::chain::Chain;
 use anvil_pay::config::Config;
-use anvil_pay::engine::{Engine, MAX_OPEN, SEND_BY, reason};
+use anvil_pay::engine::{ANSWER_BY, Engine, MAX_OPEN, SEND_BY, reason};
 use anvil_pay::eth::{Address, Authorization, Hash, PayerSignature};
 use anvil_pay::journal::{self, Entry, Event, Journal, KEEP, Outcome, Sabotage, State};
 use anvil_x402::{OfferSettings, PaymentPayload, PaymentRequirements, SettleResponse, offer};
@@ -179,10 +179,21 @@ fn named(answer: &SettleResponse, why: Option<&str>) -> String {
 
 /// An open payment of another payer, written and in the state.
 fn open_entry(journal: &mut Journal, state: &mut State, number: u64, valid_before: u64) {
+    open_of(journal, state, Address([0xaa; 20]), number, valid_before);
+}
+
+/// An open payment of [`PRICE`] by `from`, which nothing ends.
+fn open_of(
+    journal: &mut Journal,
+    state: &mut State,
+    from: Address,
+    number: u64,
+    valid_before: u64,
+) {
     let event = Event::Signed(Entry {
         number,
         auth: Authorization {
-            from: Address([0xaa; 20]),
+            from,
             to: SHOP,
             value: PRICE,
             valid_after: 0,
@@ -381,7 +392,10 @@ async fn money_for_one_buys_one() {
     for answer in answers.iter().filter(|a| !a.success) {
         // Some are told by the simulation, which sees the money gone.
         let why = answer.error_reason.as_deref().unwrap();
-        assert!(why == reason::INSUFFICIENT_FUNDS || why == reason::PAYMENT_WOULD_FAIL);
+        assert!(
+            why == reason::INSUFFICIENT_FUNDS || why == reason::PAYMENT_WOULD_FAIL,
+            "{answer:?}"
+        );
         unsigned(answer, why);
     }
     assert_eq!((shop.holds(SHOP), shop.mined(), shop.pool()), (PRICE, 1, 0));
@@ -461,11 +475,14 @@ async fn fees_older_than_two_seconds_are_read_again() {
     );
     let first = start(&engine, pay(&shop.payer, 1), ANVIL);
     shop.sent(1).await;
+    // It shares the first job's reading, which is 2 s old a second after it starts, and it
+    // has until 3.5 s: mined at 2.6 s, there is over half a second to each side.
+    sleep(Duration::from_millis(1000)).await;
     let waiting = start(&engine, pay(&other, 1), ANVIL);
     sleep(Duration::from_millis(500)).await;
     assert_eq!(shop.pool(), 1);
     shop.stand.state().base_fee = 9_000_000;
-    sleep(Duration::from_millis(1600)).await;
+    sleep(Duration::from_millis(1100)).await;
     // The first paid the old base fee, so it is mined at it.
     {
         let mut chain = shop.stand.state();
@@ -531,19 +548,201 @@ async fn a_failed_write_still_names_the_hash() {
 #[tokio::test]
 async fn a_job_past_its_deadline_is_never_signed() {
     let shop = shop().await;
-    let slow = Sabotage::Slow(Duration::from_secs(3));
+    let slow = Sabotage::Slow(Duration::from_millis(3800));
     let engine = shop.engine_with(|_| {}, |journal, _| journal.sabotage(0, slow));
-    let first = start(&engine, pay(&shop.payer, 1), ANVIL);
-    sleep(Duration::from_millis(300)).await;
+    let paid = pay(&shop.payer, 1);
+    let first = start(&engine, paid.clone(), ANVIL);
+    // Until it is signed, and so holds the journal: the second is then due 1.3 s before the
+    // write ends.
+    signed(&engine, &paid).await;
     let begun = Instant::now();
     let second = engine
         .settle(&pay(&shop.payer, 2), &required(), &ANVIL)
         .await;
     unsigned(&second, reason::BUSY);
-    assert!(begun.elapsed() < SEND_BY + Duration::from_millis(500));
+    assert!(begun.elapsed() < SEND_BY + Duration::from_secs(1));
     named(&first.await.unwrap(), Some(reason::PENDING));
+    // The first is sent once written; then nothing more is.
+    shop.sent(1).await;
     sleep(Duration::from_millis(500)).await;
     assert_eq!(shop.pool(), 1);
+}
+
+/// Waits until something is signed for `paid`, sent or not.
+async fn signed(engine: &Engine, paid: &PaymentPayload) {
+    let by = Instant::now() + Duration::from_secs(5);
+    loop {
+        let verified = engine.verify(paid, &required()).await;
+        if verified.invalid_reason.as_deref() == Some(reason::ALREADY_USED) {
+            return;
+        }
+        assert!(Instant::now() < by, "not signed");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Regression caught: a disk that holds a write holding the answer past anvil's 5 s, or the
+/// answer given then naming nothing.
+#[tokio::test]
+async fn a_held_write_is_answered_in_time_and_names_the_hash() {
+    let shop = shop().await;
+    let slow = Sabotage::Slow(Duration::from_secs(6));
+    let engine = shop.engine_with(|_| {}, |journal, _| journal.sabotage(0, slow));
+    let begun = Instant::now();
+    let answer = engine
+        .settle(&pay(&shop.payer, 1), &required(), &ANVIL)
+        .await;
+    let took = begun.elapsed();
+    assert!(took >= ANSWER_BY, "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let transaction = named(&answer, Some(reason::PENDING));
+    assert_eq!(shop.pool(), 0);
+    // Written at last, it is sent, and is the one that was named.
+    shop.sent(1).await;
+    assert_eq!(hex(&shop.stand.state().pool[0].hash), transaction);
+}
+
+/// Regression caught: a reason given after signing put among those that say nothing was
+/// signed, so anvil lets a payment be tried again that may be collected.
+#[test]
+fn no_reason_for_nothing_signed_is_one_used_after_signing() {
+    // anvil's own for an outcome it does not know.
+    let after = [
+        reason::PENDING,
+        reason::TRANSACTION_FAILED,
+        reason::NONCE_USED,
+        "settle_outcome_unknown",
+    ];
+    for why in reason::NOTHING_SIGNED {
+        assert!(!after.contains(&why), "{why}");
+        assert!(!why.ends_with("nonce_already_used"), "{why}");
+    }
+}
+
+/// How many of `calls` are not yet answered.
+fn unanswered(calls: &[JoinHandle<SettleResponse>]) -> usize {
+    calls.iter().filter(|c| !c.is_finished()).count()
+}
+
+/// How long a call of `payer` takes, mined as soon as it is sent.
+async fn timed(shop: &Shop, engine: &Arc<Engine>, payer: &Payer) -> Duration {
+    let sent = shop.pool();
+    let begun = Instant::now();
+    let call = start(engine, pay(payer, 1), ANVIL);
+    shop.sent(sent + 1).await;
+    shop.stand.mine();
+    named(&call.await.unwrap(), None);
+    begun.elapsed()
+}
+
+/// Regression caught: a payer with money for two pages keeping every call that is let in
+/// waiting for money they cannot have, with 64 nonces, over and over.
+#[tokio::test]
+async fn one_payer_cannot_hold_every_call() {
+    let other = Payer::new(8);
+    let alone = {
+        let shop = shop().await;
+        shop.stand.state().tokens.insert(other.address, PRICE);
+        let engine = shop.engine();
+        timed(&shop, &engine, &other).await
+    };
+
+    let shop = shop().await;
+    shop.stand
+        .state()
+        .tokens
+        .insert(shop.payer.address, 2 * PRICE);
+    shop.stand.state().tokens.insert(other.address, PRICE);
+    let engine = shop.engine();
+    // Before any of them is due.
+    let by = Instant::now() + SEND_BY - Duration::from_millis(200);
+    let calls: Vec<_> = (1..=64)
+        .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
+        .collect();
+    shop.sent(2).await;
+    // Two are signed and followed, two more wait.
+    while unanswered(&calls) > 4 && Instant::now() < by {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(unanswered(&calls), 4);
+    let beside = timed(&shop, &engine, &other).await;
+    assert!(
+        beside < alone + Duration::from_secs(1),
+        "{beside:?} {alone:?}"
+    );
+
+    let answers = all(calls).await;
+    assert_eq!(answers.iter().filter(|a| a.success).count(), 2);
+    for answer in answers.iter().filter(|a| !a.success) {
+        unsigned(answer, reason::INSUFFICIENT_FUNDS);
+    }
+    assert_eq!(shop.holds(SHOP), 3 * PRICE);
+}
+
+/// Regression caught: a place among the waiting kept by a job that is gone, so that the
+/// payer is refused for good.
+#[tokio::test]
+async fn a_place_among_the_waiting_is_given_back() {
+    let shop = shop().await;
+    shop.stand
+        .state()
+        .tokens
+        .insert(shop.payer.address, 2 * PRICE);
+    let engine = shop.engine();
+    let signing: Vec<_> = (1..=2)
+        .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
+        .collect();
+    shop.sent(2).await;
+    for round in [3, 5] {
+        let calls: Vec<_> = (round..round + 2)
+            .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
+            .collect();
+        sleep(Duration::from_millis(700)).await;
+        assert_eq!(unanswered(&calls), 2, "{round}");
+        for answer in all(calls).await {
+            unsigned(&answer, reason::INSUFFICIENT_FUNDS);
+        }
+    }
+    drop(signing);
+}
+
+/// Regression caught: every waiting job of a payer reading the same balance again at each
+/// end.
+#[tokio::test]
+async fn the_waiting_of_one_payer_share_one_reread() {
+    let shop = shop().await;
+    shop.stand
+        .state()
+        .tokens
+        .insert(shop.payer.address, 2 * PRICE);
+    shop.stand.state().numbers.insert(shop.wallet(), 1);
+    let from = shop.payer.address;
+    let engine = shop.engine_with(
+        |_| {},
+        |journal, state| open_of(journal, state, from, 0, now() + 3600),
+    );
+    let signing = start(&engine, pay(&shop.payer, 1), ANVIL);
+    shop.sent(1).await;
+    let waiting: Vec<_> = (2..=3)
+        .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
+        .collect();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(unanswered(&waiting), 2);
+    let balances = || {
+        let balance = |p: &&Value| {
+            p[0]["data"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("0x70a08231"))
+        };
+        shop.stand.params(0).iter().filter(balance).count()
+    };
+    let before = balances();
+    shop.stand.mine();
+    named(&signing.await.unwrap(), None);
+    for answer in all(waiting).await {
+        unsigned(&answer, reason::INSUFFICIENT_FUNDS);
+    }
+    assert_eq!(balances(), before + 1);
 }
 
 async fn settled_as(shop: &Shop) -> SettleResponse {

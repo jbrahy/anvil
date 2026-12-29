@@ -17,7 +17,7 @@ use crate::eth::{
 use crate::journal::{End, Journal, KEEP, Outcome, State};
 use crate::key::GasKey;
 pub use crate::sender::MAX_OPEN;
-use crate::sender::{Balance, FEES_GOOD, Fees, Job, Sender, Step, now};
+use crate::sender::{Balance, FEES_GOOD, Fees, Job, Sender, Step, Waiter, now};
 use anvil_x402::{
     PaymentPayload, PaymentRequirements, SettleResponse, VerifyResponse, local_check,
 };
@@ -377,6 +377,7 @@ impl Inner {
         let mut ends = self.sender.changes();
         let (mut balance, mut fees) = (None, None);
         let mut waiting = None;
+        let mut waiter: Option<Waiter> = None;
         loop {
             if Instant::now() >= call.send_by {
                 return Collected::Refused(waiting.unwrap_or(reason::BUSY));
@@ -386,7 +387,10 @@ impl Inner {
                     async {
                         match balance {
                             Some(balance) => Some(balance),
-                            None => self.balance(job.auth.from).await,
+                            None => match &waiter {
+                                Some(waiter) => self.shared_balance(job.auth.from, waiter).await,
+                                None => self.balance(job.auth.from).await,
+                            },
                         }
                     },
                     async {
@@ -421,6 +425,13 @@ impl Inner {
                     fees = fees.filter(|_| !old_fees);
                 }
                 Step::Wait(reason) => {
+                    if waiter.is_none() {
+                        let (payer, value) = (job.auth.from, job.auth.value);
+                        waiter = self.sender.wait(payer, value, token.amount);
+                        if waiter.is_none() {
+                            return Collected::Refused(reason::INSUFFICIENT_FUNDS);
+                        }
+                    }
                     waiting = Some(reason);
                     if timeout_at(call.send_by, ends.changed()).await.is_err() {
                         return Collected::Refused(reason);
@@ -445,6 +456,19 @@ impl Inner {
             .await
             .ok()?;
         Some(Balance { amount, ends })
+    }
+
+    /// The reading the waiting jobs of a payer share.
+    async fn shared_balance(&self, payer: Address, waiter: &Waiter) -> Option<Balance> {
+        let mut last = waiter.balance.lock().await;
+        if let Some(balance) = *last
+            && self.sender.current(payer, &balance)
+        {
+            return Some(balance);
+        }
+        let balance = self.balance(payer).await?;
+        *last = Some(balance);
+        Some(balance)
     }
 
     async fn fees(&self) -> Option<Fees> {
