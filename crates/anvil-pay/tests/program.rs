@@ -740,7 +740,8 @@ async fn a_wrong_chain_at_the_start_stops_the_program() {
             .fault(provider, |f| f.say("eth_chainId", json!("0x1")));
     }
     let mut helper = Helper::spawn(shop.command("run"));
-    assert_eq!(helper.exit().await.code(), Some(78), "{}", helper.log());
+    // A node that is catching up answers like this and then stops: to be tried again.
+    assert_eq!(helper.exit().await.code(), Some(1), "{}", helper.log());
     let log = helper.log();
     assert!(log.contains("cannot run"), "{log}");
     assert!(log.contains("provider 127.0.0.1: "), "{log}");
@@ -823,6 +824,8 @@ async fn stops(run: Command, code: i32, why: &str) {
 async fn the_exit_code_says_whether_a_restart_can_help() {
     let shop = shop().await;
     let first = shop.started(&[]).await;
+    shop.stand.mine_every(Duration::from_millis(200));
+    paid(&settle(&shop.socket(), &pay(&shop.payer, 1)).await);
     // Another socket, so that the journal's lock is what stops it.
     let text = fs::read_to_string(shop.path("c")).unwrap();
     let socket = |name: &str| format!("socket = \"{}\"", shop.path(name).display());
@@ -846,6 +849,12 @@ async fn the_exit_code_says_whether_a_restart_can_help() {
     shop.configure("no-such-user-anywhere");
     stops(shop.command("run"), 78, "no such user").await;
     shop.configure(&me().name);
+
+    // Another program has used the key, and no restart takes that back.
+    let wallet = shop.wallet();
+    let number = shop.stand.state().numbers.insert(wallet, 5).unwrap();
+    stops(shop.command("run"), 78, "another program uses this key").await;
+    shop.stand.state().numbers.insert(wallet, number);
 
     let journal = fs::read_dir(shop.path("s")).unwrap();
     let journal = journal
@@ -878,7 +887,12 @@ async fn a_key_or_config_inside_state_dir_is_refused() {
     let text = fs::read_to_string(shop.path("c")).unwrap();
     let key = |name: &str| format!("key_file = \"{}\"", shop.path(name).display());
     fs::write(shop.path("c"), text.replace(&key("k"), &key("l/k"))).unwrap();
-    stops(shop.command("run"), 78, "key_file is inside state_dir").await;
+    stops(
+        shop.command("run"),
+        78,
+        "key_file must not be inside state_dir",
+    )
+    .await;
 }
 
 /// Regression caught: a stop that drops a settle half way, so that anvil does not learn

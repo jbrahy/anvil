@@ -4,7 +4,7 @@
 use crate::chain::{Chain, ChainError};
 use crate::config::Config;
 use crate::confine;
-use crate::engine::{Engine, IN_DOUBT, STOPPED_ON_FAULT};
+use crate::engine::{Engine, WALLET_AHEAD};
 use crate::eth::Domain;
 use crate::journal::{self, Journal, State};
 use crate::key::GasKey;
@@ -67,8 +67,9 @@ fn open(path: &Path) -> Result<Opened, Cannot> {
     crate::hooks::panic_at_start();
     let config = Config::load(path).map_err(|problems| lasting(problems.join("; ")))?;
     let key = GasKey::read(&config.key_file).map_err(lasting)?;
-    if let Some(why) = confine::inside_state(&config, path).map_err(passing)? {
-        return Err(lasting(why));
+    if confine::inside_state(&config, path).map_err(passing)? {
+        let why = "the config file is inside state_dir: the helper may write there";
+        return Err(lasting(why.to_owned()));
     }
     let roots = anvil_x402::system_roots();
     if roots.is_empty() {
@@ -170,10 +171,10 @@ async fn serve(opened: Opened) -> Result<(), Cannot> {
     ));
     tokio::spawn(watch(chain, server.clone(), settings));
     let ended = server::serve(server, listener, stop(&mut term, fails)).await;
-    ended.map_err(|why| match why.as_str() {
-        STOPPED_ON_FAULT | IN_DOUBT => passing(why),
-        // Another chain or token, or a wallet ahead of the journal.
-        _ => lasting(why),
+    // Another chain or token may be a node that is catching up, so that passes too.
+    ended.map_err(|why| match why.contains(WALLET_AHEAD) {
+        true => lasting(why),
+        false => passing(why),
     })
 }
 

@@ -6,7 +6,7 @@
 //! bytes that are known to be on disk; watching goes on.
 
 use crate::chain::{ChainError, Receipt};
-use crate::engine::{ANSWER_BY, IN_DOUBT, Inner, hex};
+use crate::engine::{ANSWER_BY, IN_DOUBT, Inner, WALLET_AHEAD, hex};
 use crate::eth::Hash;
 use crate::journal::{End, Outcome, Payment, Sent};
 use crate::sender::{Sender, now};
@@ -196,7 +196,7 @@ impl Inner {
             if low > next {
                 return Err(Stop::Fatal(format!(
                     "the gas wallet {wallet} is at transaction {low} and the journal at {next}: \
-                     another program uses this key, or a line of the journal was lost; see \
+                     {WALLET_AHEAD}, or a line of the journal was lost; see \
                      docs/anvil-pay.md"
                 )));
             }

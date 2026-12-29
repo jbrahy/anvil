@@ -591,6 +591,17 @@ fn a_secret_inside_state_dir_is_refused() {
     let text = with("rpc", &format!("rpc_file = \"{}\"", rpc.display()))
         .replace("/nonexistent/state", &dir.path().display().to_string());
     one_problem(&text, "rpc_file must not be inside state_dir");
+
+    // Reached through a link, it is there all the same.
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::rename(&rpc, state.join("rpc")).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let linked = link.join("rpc").display().to_string();
+    let text = with("rpc", &format!("rpc_file = \"{linked}\""))
+        .replace("/nonexistent/state", &state.display().to_string());
+    one_problem(&text, "rpc_file must not be inside state_dir");
 }
 
 /// Regression caught: a secret written as a key's name reaching a log.

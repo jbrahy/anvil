@@ -30,8 +30,9 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout_at};
 
-/// Why a start failed, when a restart may cure it.
-pub(crate) const STOPPED_ON_FAULT: &str = "the start stopped on a fault";
+/// In the reason of the one failed start that no restart cures.
+pub(crate) const WALLET_AHEAD: &str = "another program uses this key";
+const STOPPED_ON_FAULT: &str = "the start stopped on a fault";
 pub(crate) const IN_DOUBT: &str = "the state is in doubt";
 
 /// Within this a verify is answered: anvil waits 2 s.

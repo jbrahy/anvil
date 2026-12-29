@@ -8,18 +8,12 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// What is wrong when the key or the config is in the state directory by whatever path: the
-/// confined helper may write there. `Err` when that cannot be seen, which may pass.
-pub(crate) fn inside_state(config: &Config, file: &Path) -> Result<Option<String>, String> {
+/// Whether the config file is in the state directory by whatever path: the confined helper
+/// may write there. `Config::load` has looked at the secrets it names. `Err` when it cannot
+/// be seen, which may pass.
+pub(crate) fn inside_state(config: &Config, file: &Path) -> Result<bool, String> {
     let real = |path: &Path| fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()));
-    let state = real(&config.state_dir)?;
-    for (what, path) in [("the config file", file), ("key_file", &config.key_file)] {
-        if real(path)?.starts_with(&state) {
-            let why = format!("{what} is inside state_dir: the helper may write there");
-            return Ok(Some(why));
-        }
-    }
-    Ok(None)
+    Ok(real(file)?.starts_with(real(&config.state_dir)?))
 }
 
 /// Drops the capabilities and confines the process. For the one thread of a start, before

@@ -162,10 +162,12 @@ impl Keys {
         let rpc = self.rpc();
         let key_file = self.path("key_file");
         let state_dir = self.path("state_dir");
-        // The helper may write in its state directory, so no secret belongs there.
+        // The helper may write in its state directory, so no secret belongs there, by the
+        // path as written or by where it leads.
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         for (key, secret) in [("key_file", &key_file), ("rpc_file", &rpc_file)] {
             if let (Some(secret), Some(state_dir)) = (secret, &state_dir)
-                && secret.starts_with(state_dir)
+                && (secret.starts_with(state_dir) || real(secret).starts_with(real(state_dir)))
             {
                 self.problems.push(format!(
                     "{key} must not be inside state_dir: the helper may write there"
