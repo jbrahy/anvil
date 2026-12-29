@@ -3142,7 +3142,9 @@ are not touched unless a shared table was added, removed or replaced.
   key changed on disk since anvil started; this process keeps what it read then, and the new files take
   effect after a restart (or a binary upgrade)`. The warning names settings, never a path. A tool that
   rewrites identical files also triggers it, and a replacement of the same length with the same
-  modification time is not noticed.
+  modification time is not noticed. One that is
+  missing or cannot be reached is not a change to report: the reload is refused, as `validate`
+  refuses it.
 
 **Binary upgrade.** The peers listener is not handed over. The new process of a
 [binary upgrade](#binary-upgrade) binds its own on the same address and reads the three files fresh (so an
@@ -3606,11 +3608,15 @@ Every file is answered with validators, and conditional and range requests are h
   the directory of `[x402] credentials_file` or `challenge_key_file`, or of an `[acme.dns.<label>] credentials_file`;
   the directory of `[peers] cert`, `key` or `ca`; and, for any of these files that is a link
   (or a chain of links), the directory holding the file it leads to. With a `static_files`
-  root configured, each of these files must also resolve: a missing one, or a link to
-  nothing, refuses the config. A `root` that is one of these directories under another name,
+  root configured, a config that names one of these files through a link that leads nowhere
+  (the file itself, or a directory above it) is refused, since where the file will be cannot
+  be told. A file that is only missing is guarded where it is written. Where anvil's user may
+  not reach the file, a `validate`, start or reload that goes through warns, naming the
+  setting, that where it leads was not checked. A `root` that is one of these directories under another name,
   is one that holds it under another name, or lies under another name of it (macOS's
   `/System/Volumes/Data/...`, a bind mount) is refused too. A mount placed inside a `root`,
-  or a mount of a directory below one of these, is not seen.
+  or a mount of a directory below one of these, is not seen. Nor is one seen when the config
+  names one of these files through a mount of a directory inside the `root`.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
   state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
   `/dev`, `/boot` and `/run`. On macOS `/System/Volumes/Data` counts as a broad directory. It also refuses a `root` that is or holds `/` or one of the
@@ -4484,8 +4490,9 @@ Changes an operator can notice after an upgrade, newest first.
   such a header left the proxy's address, so behind a proxy that appends, rate rules, address
   rules, the upstream client share and the log now see the real client, and a limit sized for
   the proxy's address is now per client. Check that each trusted list holds your proxies only:
-  a client at an address in it is skipped like a proxy. A header that names no address adds the
-  access log key `real_ip_unusable`. An imported `set-src` behaves this way too. A proxy that
+  a client at an address in it is skipped like a proxy. Reading that stops at an entry that is
+  not an address, the first one or one past a trusted proxy, adds the access log key
+  `real_ip_unusable`. An imported `set-src` behaves this way too. A proxy that
   appends must put the address it saw last. Where a trusted range is shared with other tenants
   of the same provider, prefer a header the CDN overwrites, such as `CF-Connecting-IP`, over an
   appended `X-Forwarded-For`.
@@ -4493,8 +4500,8 @@ Changes an operator can notice after an upgrade, newest first.
   check or another option anvil does not reproduce, and a file it cannot read (an absolute path
   among them), are SECURITY entries: the import exits 1, writes the INCOMPLETE line and leaves
   that address closed. A list with SNI filters is a SECURITY approximation (exit 1), with the
-  address open. Before, the file was not opened. Put it beside `haproxy.cfg`, name it by
-  a relative path and import again. Check configs an earlier version imported from a
+  address open. Before, the file was not opened. Put the `crt-list` file beside
+  `haproxy.cfg`, name it by a relative path and import again. Check configs an earlier version imported from a
   `crt-list` for a client certificate check that is missing.
 - **`max_connections_per_ip` counts an IPv6 /64 as one address (0.12.1).** Clients that share a
   /64 now share the cap (256 unless set), and `::ffff:a.b.c.d` is counted with `a.b.c.d`. Raise
@@ -4504,9 +4511,10 @@ Changes an operator can notice after an upgrade, newest first.
   directory that a linked `[x402]` or DNS credentials file, or a linked part of the `[acme]`
   store, leads to, and on macOS a root that reaches such a directory, or the system's, through
   `/System/Volumes/Data`. On Linux a second name through a bind mount can be refused too. With a
-  `static_files` root, a configured secret file that is missing or a link to nothing now refuses
+  `static_files` root, a configured secret file behind a link that leads nowhere now refuses
   the config, even one anvil would not open (a relative path is looked up from the working
-  directory). Every entry of a certificate directory is now looked at, where only the first
+  directory); a file that is only missing does not, and one anvil's user cannot reach is
+  warned about. Every entry of a certificate directory is now looked at, where only the first
   4096 were. The `access_log` directory checks compare the same way. A config that loaded before
   can be refused: move the root or the file. A credentials link into your home directory refuses
   every root beneath it, as a credentials file written there already did.
