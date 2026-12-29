@@ -1,0 +1,30 @@
+//! `anvil-pay` verifies and collects x402 EIP-3009 payments on Base Sepolia for the sites
+//! anvil hosts. So far: the encodings, the signatures and the gas key that pays for sending.
+
+pub mod eth;
+pub mod key;
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::ExitCode;
+
+/// The whole program. `args` are the arguments after the program's name.
+pub fn cli(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.collect();
+    match args.as_slice() {
+        [command, file] if command == "new-key" => match key::GasKey::create(Path::new(file)) {
+            Ok(address) => {
+                println!("{address}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("anvil-pay: {}: {e}", Path::new(file).display());
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("usage: anvil-pay new-key <file>");
+            ExitCode::from(2)
+        }
+    }
+}
