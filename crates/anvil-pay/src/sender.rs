@@ -222,6 +222,13 @@ impl Sender {
         })
     }
 
+    /// For the tests: the jobs of `payer` that wait now.
+    #[cfg(debug_assertions)]
+    pub(crate) fn waiting(&self, payer: Address) -> usize {
+        let (book, _) = self.book();
+        book.waiting.get(&payer.0).map_or(0, |waiting| waiting.jobs)
+    }
+
     /// Whether no payment of `payer` has ended since `balance` was asked for.
     pub(crate) fn current(&self, payer: Address, balance: &Balance) -> bool {
         self.book().0.current(payer, balance)

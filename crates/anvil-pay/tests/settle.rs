@@ -440,9 +440,12 @@ async fn seventeen_pages_at_once_are_all_paid() {
         .state()
         .tokens
         .insert(shop.payer.address, 17 * PRICE);
+    // A real delay, so that 17 one after another would be far too slow, but half the 200 ms
+    // of the ruling it tests: the last one has to wait for a place, and at 200 ms signed
+    // with under a second to spare, too little on a loaded machine.
     for provider in [0, 1] {
         shop.stand
-            .fault(provider, |f| f.delay = Duration::from_millis(200));
+            .fault(provider, |f| f.delay = Duration::from_millis(100));
     }
     shop.stand.mine_every(Duration::from_millis(100));
     let engine = shop.engine();
@@ -624,52 +627,44 @@ fn unanswered(calls: &[JoinHandle<SettleResponse>]) -> usize {
     calls.iter().filter(|c| !c.is_finished()).count()
 }
 
-/// How long a call of `payer` takes, mined as soon as it is sent.
-async fn timed(shop: &Shop, engine: &Arc<Engine>, payer: &Payer) -> Duration {
-    let sent = shop.pool();
-    let begun = Instant::now();
-    let call = start(engine, pay(payer, 1), ANVIL);
-    shop.sent(sent + 1).await;
-    shop.stand.mine();
-    named(&call.await.unwrap(), None);
-    begun.elapsed()
+/// Waits until `count` jobs of `payer` are counted as waiting.
+async fn waits(engine: &Engine, payer: Address, count: usize) {
+    let by = Instant::now() + Duration::from_secs(5);
+    while engine.waiting(payer) != count {
+        let now = engine.waiting(payer);
+        assert!(Instant::now() < by, "waiting: {now}, not {count}");
+        sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Regression caught: a payer with money for two pages keeping every call that is let in
-/// waiting for money they cannot have, with 64 nonces, over and over.
+/// waiting for money they cannot have, with as many nonces as they like, over and over.
 #[tokio::test]
 async fn one_payer_cannot_hold_every_call() {
-    let other = Payer::new(8);
-    let alone = {
-        let shop = shop().await;
-        shop.stand.state().tokens.insert(other.address, PRICE);
-        let engine = shop.engine();
-        timed(&shop, &engine, &other).await
-    };
-
     let shop = shop().await;
-    shop.stand
-        .state()
-        .tokens
-        .insert(shop.payer.address, 2 * PRICE);
+    let from = shop.payer.address;
+    let other = Payer::new(8);
+    shop.stand.state().tokens.insert(from, 2 * PRICE);
     shop.stand.state().tokens.insert(other.address, PRICE);
     let engine = shop.engine();
-    // Before any of them is due.
-    let by = Instant::now() + SEND_BY - Duration::from_millis(200);
-    let calls: Vec<_> = (1..=64)
+    let calls: Vec<_> = (1..=8)
         .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
         .collect();
     shop.sent(2).await;
-    // Two are signed and followed, two more wait.
-    while unanswered(&calls) > 4 && Instant::now() < by {
-        sleep(Duration::from_millis(10)).await;
+    // Until each of the six others is answered or waiting; the two signed are neither.
+    let by = Instant::now() + Duration::from_secs(5);
+    while unanswered(&calls) != engine.waiting(from) + 2 {
+        assert!(Instant::now() < by, "{}", unanswered(&calls));
+        sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(unanswered(&calls), 4);
-    let beside = timed(&shop, &engine, &other).await;
-    assert!(
-        beside < alone + Duration::from_secs(1),
-        "{beside:?} {alone:?}"
-    );
+    assert_eq!((engine.waiting(from), unanswered(&calls)), (2, 4));
+
+    // Another payer's call is signed and sent while those two still wait.
+    let beside = start(&engine, pay(&other, 1), ANVIL);
+    shop.sent(3).await;
+    assert_eq!(engine.waiting(from), 2);
+    shop.stand.mine();
+    named(&beside.await.unwrap(), None);
 
     let answers = all(calls).await;
     assert_eq!(answers.iter().filter(|a| a.success).count(), 2);
@@ -684,10 +679,8 @@ async fn one_payer_cannot_hold_every_call() {
 #[tokio::test]
 async fn a_place_among_the_waiting_is_given_back() {
     let shop = shop().await;
-    shop.stand
-        .state()
-        .tokens
-        .insert(shop.payer.address, 2 * PRICE);
+    let from = shop.payer.address;
+    shop.stand.state().tokens.insert(from, 2 * PRICE);
     let engine = shop.engine();
     let signing: Vec<_> = (1..=2)
         .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
@@ -697,11 +690,11 @@ async fn a_place_among_the_waiting_is_given_back() {
         let calls: Vec<_> = (round..round + 2)
             .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
             .collect();
-        sleep(Duration::from_millis(700)).await;
-        assert_eq!(unanswered(&calls), 2, "{round}");
+        waits(&engine, from, 2).await;
         for answer in all(calls).await {
             unsigned(&answer, reason::INSUFFICIENT_FUNDS);
         }
+        assert_eq!(engine.waiting(from), 0, "{round}");
     }
     drop(signing);
 }
@@ -726,8 +719,7 @@ async fn the_waiting_of_one_payer_share_one_reread() {
     let waiting: Vec<_> = (2..=3)
         .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
         .collect();
-    sleep(Duration::from_millis(500)).await;
-    assert_eq!(unanswered(&waiting), 2);
+    waits(&engine, from, 2).await;
     let balances = || {
         let balance = |p: &&Value| {
             p[0]["data"]

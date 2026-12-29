@@ -179,6 +179,13 @@ impl Engine {
         assert!(panicked.join().is_err());
     }
 
+    /// For the tests: the jobs of `payer` that wait now, for money or for a place.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn waiting(&self, payer: Address) -> usize {
+        self.inner.sender.waiting(payer)
+    }
+
     /// Collects the payment, at most once however often and by however many it is asked. A
     /// caller that goes away changes nothing.
     pub async fn settle(
