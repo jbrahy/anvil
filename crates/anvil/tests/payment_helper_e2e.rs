@@ -420,9 +420,12 @@ async fn come_back(t: &T, path: &str, payment: &Paying) -> Resp {
     }
 }
 
-/// Why an x402 payment was refused at settle.
-fn reason(r: &Resp) -> Value {
-    r.decoded("payment-response")["errorReason"].clone()
+/// Why a payment was refused at settle.
+fn reason(r: &Resp, scheme: Scheme) -> Value {
+    match scheme {
+        Scheme::X402 => r.decoded("payment-response")["errorReason"].clone(),
+        Scheme::Payment => serde_json::from_slice::<Value>(&r.body).unwrap()["detail"].clone(),
+    }
 }
 
 /// Waits until `done`.
@@ -491,24 +494,30 @@ async fn a_lost_answer_still_gives_the_page() {
 /// pay for another transaction today, or anything sent for them.
 async fn a_customer_returns_when_the_day_budget_is_spent() {
     for proto in PROTOS {
-        let what = format!("{proto:?}");
-        // Room for one payment's reserve, and not for a second after the first one's cost.
-        let shop = shop_with("0.000002", "0.000002").await;
-        let _helper = shop.helper().await;
-        let relay = relay(&shop);
-        shop.mine();
-        let t = anvil(proto, Scheme::X402, &relay.socket).await;
-        let customer = shop.payer(7);
-        let payment = new_payment(&t, Scheme::X402, "/a", &customer).await;
-        assert_page(&send(&t, "/a", &payment).await, &what);
-        let other = new_payment(&t, Scheme::X402, "/a", &shop.payer(9)).await;
-        let r = send(&t, "/a", &other).await;
-        assert_eq!(r.status, 402, "{what}: status {}", r.status);
-        assert_eq!(reason(&r), "daily_limit", "{what}: the budget is not spent");
-        let again = new_payment(&t, Scheme::X402, "/a", &customer).await;
-        assert_page(&send(&t, "/a", &again).await, &what);
-        assert_eq!(shop.chain(), (PRICE, 1, 0), "{what}: something was sent");
-        assert_eq!(relay.settles(), 2, "{what}: asked to settle again");
+        for scheme in SCHEMES {
+            let what = format!("{proto:?} {scheme:?}");
+            // Room for one payment's reserve, and not for a second after the first one's cost.
+            let shop = shop_with("0.000002", "0.000002").await;
+            let _helper = shop.helper().await;
+            let relay = relay(&shop);
+            shop.mine();
+            let t = anvil(proto, scheme, &relay.socket).await;
+            let customer = shop.payer(7);
+            let payment = new_payment(&t, scheme, "/a", &customer).await;
+            assert_page(&send(&t, "/a", &payment).await, &what);
+            let other = new_payment(&t, scheme, "/a", &shop.payer(9)).await;
+            let r = send(&t, "/a", &other).await;
+            assert_eq!(r.status, 402, "{what}: status {}", r.status);
+            assert_eq!(
+                reason(&r, scheme),
+                "daily_limit",
+                "{what}: the budget is not spent"
+            );
+            let again = new_payment(&t, scheme, "/a", &customer).await;
+            assert_page(&send(&t, "/a", &again).await, &what);
+            assert_eq!(shop.chain(), (PRICE, 1, 0), "{what}: something was sent");
+            assert_eq!(relay.settles(), 2, "{what}: asked to settle again");
+        }
     }
 }
 
@@ -540,40 +549,42 @@ async fn a_slow_payment_is_pending_then_served() {
 /// before the restart forgotten. anvil is the real binary here, to be confined.
 async fn the_helper_restarts_and_paid_pages_return() {
     for proto in PROTOS {
-        let what = format!("{proto:?}");
-        let shop = shop().await;
-        let helper = shop.helper().await;
-        // The in-process server writes the config and the certificates; the binary serves.
-        let mut t = anvil(proto, Scheme::X402, &shop.socket()).await;
-        let port = free_port();
-        let config = fs::read_to_string(&t.anvil.config_path).unwrap();
-        let config = config.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
-        let file = t.anvil.config_path.with_file_name("run.toml");
-        fs::write(&file, config).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_anvil"));
-        command.arg("run").arg(&file);
-        for var in ["LISTEN_PID", "LISTEN_FDS", "NOTIFY_SOCKET"] {
-            command.env_remove(var);
+        for scheme in SCHEMES {
+            let what = format!("{proto:?} {scheme:?}");
+            let shop = shop().await;
+            let helper = shop.helper().await;
+            // The in-process server writes the config and the certificates; the binary serves.
+            let mut t = anvil(proto, scheme, &shop.socket()).await;
+            let port = free_port();
+            let config = fs::read_to_string(&t.anvil.config_path).unwrap();
+            let config = config.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
+            let file = t.anvil.config_path.with_file_name("run.toml");
+            fs::write(&file, config).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_anvil"));
+            command.arg("run").arg(&file);
+            for var in ["LISTEN_PID", "LISTEN_FDS", "NOTIFY_SOCKET"] {
+                command.env_remove(var);
+            }
+            // The port is bound by then: a connection waits until it is accepted.
+            let binary = running(command, "anvil: listener \"web\" on").await;
+            t.anvil.addr = ([127, 0, 0, 1], port).into();
+            if cfg!(target_os = "linux") {
+                let log = binary.log.lock().unwrap().clone();
+                assert!(log.contains("sandbox: Landlock applied"), "{what}: {log}");
+            }
+            let customer = shop.payer(7);
+            let payment = new_payment(&t, scheme, "/a", &customer).await;
+            let r = send(&t, "/a", &payment).await;
+            assert_pending(&r, scheme, &what);
+            drop(helper);
+            let _helper = shop.helper().await;
+            shop.mine();
+            wait_for("the transfer", || shop.chain().0 == PRICE).await;
+            assert_page(&come_back(&t, "/a", &payment).await, &what);
+            let second = new_payment(&t, scheme, "/b", &customer).await;
+            assert_page(&send(&t, "/b", &second).await, &what);
+            assert_eq!(shop.chain(), (2 * PRICE, 2, 0), "{what}");
         }
-        // The port is bound by then: a connection waits until it is accepted.
-        let binary = running(command, "anvil: listener \"web\" on").await;
-        t.anvil.addr = ([127, 0, 0, 1], port).into();
-        if cfg!(target_os = "linux") {
-            let log = binary.log.lock().unwrap().clone();
-            assert!(log.contains("sandbox: Landlock applied"), "{what}: {log}");
-        }
-        let customer = shop.payer(7);
-        let payment = new_payment(&t, Scheme::X402, "/a", &customer).await;
-        let r = send(&t, "/a", &payment).await;
-        assert_pending(&r, Scheme::X402, &what);
-        drop(helper);
-        let _helper = shop.helper().await;
-        shop.mine();
-        wait_for("the transfer", || shop.chain().0 == PRICE).await;
-        assert_page(&come_back(&t, "/a", &payment).await, &what);
-        let second = new_payment(&t, Scheme::X402, "/b", &customer).await;
-        assert_page(&send(&t, "/b", &second).await, &what);
-        assert_eq!(shop.chain(), (2 * PRICE, 2, 0), "{what}");
     }
 }
 
@@ -581,40 +592,42 @@ async fn the_helper_restarts_and_paid_pages_return() {
 /// or using up the payment of a customer whom nothing was asked of.
 async fn the_helper_down_refuses_and_free_pages_work() {
     for proto in PROTOS {
-        let what = format!("{proto:?}");
-        let shop = shop().await;
-        shop.mine();
-        let t = anvil(proto, Scheme::X402, &shop.socket()).await;
-        let customer = shop.payer(7);
-        let payment = new_payment(&t, Scheme::X402, "/a", &customer).await;
-        let r = send(&t, "/a", &payment).await;
-        assert_eq!(r.status, 402, "{what}: status {}", r.status);
-        let error = r.decoded("payment-required")["error"].clone();
-        assert_eq!(error, "facilitator connection failed", "{what}");
-        let free = t.send("GET", "/a", &[("user-agent", BROWSER)]).await;
-        assert_page(&free, &what);
-        // Nothing was asked of anybody: the same payment buys the page once it is back.
-        let helper = shop.helper().await;
-        assert_page(&send(&t, "/a", &payment).await, &what);
+        for scheme in SCHEMES {
+            let what = format!("{proto:?} {scheme:?}");
+            let shop = shop().await;
+            shop.mine();
+            let t = anvil(proto, scheme, &shop.socket()).await;
+            let customer = shop.payer(7);
+            let payment = new_payment(&t, scheme, "/a", &customer).await;
+            let r = send(&t, "/a", &payment).await;
+            assert_eq!(r.status, 402, "{what}: status {}", r.status);
+            let error = r.decoded("payment-required")["error"].clone();
+            assert_eq!(error, "facilitator connection failed", "{what}");
+            let free = t.send("GET", "/a", &[("user-agent", BROWSER)]).await;
+            assert_page(&free, &what);
+            // Nothing was asked of anybody: the same payment buys the page once it is back.
+            let helper = shop.helper().await;
+            assert_page(&send(&t, "/a", &payment).await, &what);
 
-        // Gone between verify and settle: anvil cannot say that nothing was collected, so
-        // the customer asks again, which sends the same payment.
-        let held = new_payment(&t, Scheme::X402, "/held-0", &customer).await;
-        let kill = async {
-            wait_for("the site asked", || {
-                let seen = t.up.seen();
-                seen.iter().any(|r| r.request_line().contains("/held-0"))
-            })
-            .await;
-            drop(helper);
-            t.held[0].send(true).unwrap();
-        };
-        let (r, ()) = tokio::join!(send(&t, "/held-0", &held), kill);
-        assert_pending(&r, Scheme::X402, &what);
-        assert_eq!(shop.chain(), (PRICE, 1, 0), "{what}");
-        let _helper = shop.helper().await;
-        assert_page(&send(&t, "/held-0", &held).await, &what);
-        assert_eq!(shop.chain(), (2 * PRICE, 2, 0), "{what}");
+            // Gone between verify and settle: anvil cannot say that nothing was collected, so
+            // the customer asks again, which sends the same payment.
+            let held = new_payment(&t, scheme, "/held-0", &customer).await;
+            let kill = async {
+                wait_for("the site asked", || {
+                    let seen = t.up.seen();
+                    seen.iter().any(|r| r.request_line().contains("/held-0"))
+                })
+                .await;
+                drop(helper);
+                t.held[0].send(true).unwrap();
+            };
+            let (r, ()) = tokio::join!(send(&t, "/held-0", &held), kill);
+            assert_pending(&r, scheme, &what);
+            assert_eq!(shop.chain(), (PRICE, 1, 0), "{what}");
+            let _helper = shop.helper().await;
+            assert_page(&send(&t, "/held-0", &held).await, &what);
+            assert_eq!(shop.chain(), (2 * PRICE, 2, 0), "{what}");
+        }
     }
 }
 
