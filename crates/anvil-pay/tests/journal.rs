@@ -84,6 +84,13 @@ fn checked(number: u64) -> Event {
     }
 }
 
+/// What `status` sees, which must be of this wallet and chain.
+fn read(dir: &Path, now: u64) -> State {
+    let (wallet, chain, state) = journal::read(dir, now).unwrap().expect("no journal");
+    assert_eq!((wallet, chain), (WALLET, CHAIN));
+    state
+}
+
 fn has(state: &State, number: u64) -> bool {
     state.find(payer(number), &nonce(number)).is_some()
 }
@@ -129,10 +136,7 @@ fn what_is_written_is_read_back() {
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    for state in [
-        journal::read(dir.path(), NOW + 63).unwrap(),
-        open(dir.path(), NOW + 63).1,
-    ] {
+    for state in [read(dir.path(), NOW + 63), open(dir.path(), NOW + 63).1] {
         assert_eq!(state.next_number(), Some(7));
         let open: Vec<_> = state.open().collect();
         assert_eq!(open.len(), 1);
@@ -186,7 +190,10 @@ fn a_torn_last_line_is_dropped() {
         // A line that lacks only its end is whole: it is kept, never forgotten.
         let second = cut == whole.len() - 1;
         let first = cut >= one - 1;
+        // Before the header is whole there is no journal yet.
         let state = journal::read(dir.path(), NOW).unwrap();
+        assert_eq!(state.is_none(), cut < header - 1, "{cut}");
+        let state = state.map_or_else(State::default, |(_, _, state)| state);
         assert_eq!((has(&state, 1), has(&state, 2)), (first, second), "{cut}");
         assert_eq!(fs::read(&file).unwrap(), whole[..cut], "read changed it");
 
@@ -200,6 +207,19 @@ fn a_torn_last_line_is_dropped() {
             (first, second, true),
             "after a write following a cut at {cut} (header ends at {header})"
         );
+    }
+}
+
+/// Regression caught: a refused start that leaves the owner to delete the file, and with it
+/// the open payments, the day's spending and the blocked payers.
+fn says_what_to_do(why: &str) {
+    for words in [
+        "do not delete or move",
+        "keep a copy",
+        "wallet's transactions",
+        "docs/anvil-pay.md, \"A damaged journal\"",
+    ] {
+        assert!(why.contains(words), "no {words:?} in: {why}");
     }
 }
 
@@ -237,12 +257,20 @@ fn damage_before_the_last_line_stops_the_start() {
         ("junk", [whole.as_slice(), b"junk\n"].concat()),
         ("a line twice", [whole.as_slice(), &whole[one..]].concat()),
         ("no header", whole[header..].to_vec()),
+        ("an end by no transaction of the number", {
+            let body = format!(
+                r#"{{"t":{NOW},"e":"ended","number":1,"hash":"0x{}","how":"paid","cost":"1"}}"#,
+                "77".repeat(32)
+            );
+            [whole.as_slice(), &journal::frame(body.as_bytes())].concat()
+        }),
     ];
     for (name, bytes) in cases {
         fs::write(&file, &bytes).unwrap();
         let why = refused(dir.path());
         assert!(why.contains(DECEMBER), "{name}: {why}");
         assert!(!why.contains("0x"), "{name}: the line is shown: {why}");
+        says_what_to_do(&why);
         assert!(journal::read(dir.path(), NOW).is_err(), "{name}");
         assert_eq!(fs::read(&file).unwrap(), bytes, "{name}: changed");
     }
@@ -290,7 +318,7 @@ fn the_month_turns_with_payments_open() {
         fs::write(&old, &december).unwrap();
         mode(&old, 0o600);
         fs::write(&new, &january[..cut]).unwrap();
-        let state = journal::read(dir.path(), NEXT_MONTH).unwrap();
+        let state = read(dir.path(), NEXT_MONTH);
         assert!(has(&state, 1) && has(&state, 2), "{cut}");
         if cut % 37 != 0 && cut != header - 2 {
             continue;
@@ -305,6 +333,12 @@ fn the_month_turns_with_payments_open() {
         let state = open(dir.path(), NEXT_MONTH).1;
         assert!(has(&state, 1) && has(&state, 3), "{cut}");
     }
+
+    // Neither file has a whole first line.
+    fs::write(&old, &december[..10]).unwrap();
+    fs::write(&new, &january[..10]).unwrap();
+    says_what_to_do(&refused(dir.path()));
+    fs::write(&old, &december).unwrap();
 
     // A whole first line that is wrong is damage, not a crash: no going back.
     let mut bytes = january;
@@ -340,7 +374,7 @@ fn two_helpers_cannot_share_a_directory() {
     let first = open(dir.path(), NOW);
     assert!(refused(dir.path()).contains("another"));
     // `status` asks while the helper runs.
-    journal::read(dir.path(), NOW).unwrap();
+    read(dir.path(), NOW);
     drop(first);
     open(dir.path(), NOW);
 }
@@ -398,7 +432,7 @@ fn the_day_budget_survives_a_restart() {
     let state = open_after(journal, dir.path(), NOW + 700);
     // Forgotten, and still counted and blocked.
     assert!(!has(&state, 2));
-    assert_eq!(state.spent_today(NOW + 700), 150 + 30 + 20 + 100);
+    assert_eq!(state.spent_today(NOW + 700), 100 + 30 + 20 + 100);
     assert_eq!(state.spent_today(NOW + DAY), 100);
     assert!(state.blocked(payer(2), NOW + 700));
     assert!(state.blocked(payer(2), NOW + 10 + 3599));
@@ -444,13 +478,13 @@ fn entries_go_after_keep_and_not_before() {
     drop(journal);
 
     let gone = NOW + 60 + journal::KEEP;
-    let state = journal::read(dir.path(), gone).unwrap();
+    let state = read(dir.path(), gone);
     assert!(has(&state, 1) && has(&state, 2) && has(&state, 3));
-    let state = journal::read(dir.path(), gone + 1).unwrap();
+    let state = read(dir.path(), gone + 1);
     assert!(!has(&state, 1));
     assert!(has(&state, 2), "not yet checked");
     assert!(state.unchecked().map(|p| p.number).eq([2]));
-    let state = journal::read(dir.path(), u64::MAX).unwrap();
+    let state = read(dir.path(), u64::MAX);
     assert!(has(&state, 3), "still open");
     // Its number is not given out again.
     assert_eq!(state.next_number(), Some(4));
@@ -469,6 +503,13 @@ fn an_event_that_does_not_fit_is_not_written() {
         signed(5, NOW + 60, 1),
         signed(4, NOW + 60, 1),
         ended(9, Outcome::Paid, 1),
+        // A transaction this number never had.
+        Event::Ended {
+            number: 5,
+            hash: [1; 32],
+            how: Outcome::Paid,
+            cost: 1,
+        },
         checked(5),
     ] {
         let error = journal.write(&event, NOW).unwrap_err();
@@ -501,4 +542,42 @@ fn a_clock_that_goes_back_keeps_counting_the_day() {
     assert_eq!(pay(9, 5, NOW), 10);
     drop(journal);
     assert_eq!(open(dir.path(), NOW).1.spent_today(NOW), 10);
+}
+
+/// Regression caught: a receipt of the first transaction charged up to what its dearer
+/// replacement reserved.
+#[test]
+fn each_transaction_is_charged_at_its_own_reservation() {
+    let dir = dir();
+    let (mut journal, _) = open(dir.path(), NOW);
+    for number in [1, 2] {
+        journal.write(&signed(number, NOW + 60, 100), NOW).unwrap();
+        let replaced = Event::Replaced {
+            number,
+            raw: vec![1],
+            hash: [number as u8; 32],
+            reserved: 150,
+        };
+        journal.write(&replaced, NOW).unwrap();
+    }
+    journal
+        .write(&ended(1, Outcome::Paid, u128::MAX), NOW)
+        .unwrap();
+    assert_eq!(read(dir.path(), NOW).spent_today(NOW), 100 + 150);
+    let by_the_replacement = Event::Ended {
+        number: 2,
+        hash: [2; 32],
+        how: Outcome::Paid,
+        cost: u128::MAX,
+    };
+    journal.write(&by_the_replacement, NOW).unwrap();
+    drop(journal);
+    assert_eq!(read(dir.path(), NOW).spent_today(NOW), 100 + 150);
+}
+
+/// Regression caught: `status` showing an empty directory as a journal.
+#[test]
+fn a_directory_with_no_journal_reads_as_none() {
+    let dir = dir();
+    assert!(journal::read(dir.path(), NOW).unwrap().is_none());
 }

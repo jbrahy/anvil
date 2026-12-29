@@ -31,6 +31,12 @@ const DAYS_KEPT: usize = 7;
 const VERSION: u64 = 1;
 const OPEN: &[u8] = br#"{"body":"#;
 const SUM: &[u8] = br#","sum":""#;
+/// What goes with every refusal for damage: the owner's first idea, removing the file, is
+/// the harmful one.
+const DAMAGED: &str = "do not delete or move any journal file, which would forget open \
+    payments, the day's spending and blocked payers: keep a copy, compare the last payments \
+    with the wallet's transactions on the chain, and see docs/anvil-pay.md, \"A damaged \
+    journal\"";
 
 /// A payment as first signed. No `Debug`: `raw` holds the payer's signature.
 pub struct Entry {
@@ -112,6 +118,12 @@ pub struct Payment {
 }
 
 impl Payment {
+    /// What the transaction of `hash` may cost; `None` when it is none of this number's.
+    fn reserved_for(&self, hash: &Hash) -> Option<u128> {
+        let of_it = self.sent.iter().filter(|s| s.hash == *hash);
+        of_it.map(|s| s.reserved).max()
+    }
+
     /// The most that any transaction of this number may cost.
     pub fn reserved(&self) -> u128 {
         self.sent.iter().map(|s| s.reserved).max().unwrap_or(0)
@@ -138,9 +150,15 @@ impl State {
         match event {
             // Never a number again, also one whose payment is forgotten.
             Event::Signed(e) => e.number >= self.next.unwrap_or(0) && e.number < u64::MAX,
-            Event::Replaced { number, .. }
-            | Event::Cancelled { number, .. }
-            | Event::Ended { number, .. } => open(number),
+            Event::Replaced { number, .. } | Event::Cancelled { number, .. } => open(number),
+            // Only by a transaction of this number: what it reserved bounds the cost.
+            Event::Ended { number, hash, .. } => {
+                open(number)
+                    && self
+                        .payments
+                        .get(number)
+                        .is_some_and(|p| p.reserved_for(hash).is_some())
+            }
             Event::Final { number, .. } => {
                 self.payments.get(number).is_some_and(|p| p.end.is_some())
             }
@@ -207,8 +225,9 @@ impl State {
                 cost,
             } => {
                 if let Some(payment) = self.payments.get_mut(number) {
-                    // A provider names the cost, and may lie: never above what was reserved.
-                    let cost = (*cost).min(payment.reserved());
+                    // A provider names the cost, and may lie: never above what was reserved
+                    // for the transaction it names.
+                    let cost = (*cost).min(payment.reserved_for(hash).unwrap_or(0));
                     payment.end = Some(End {
                         hash: *hash,
                         how: *how,
@@ -347,7 +366,7 @@ impl Journal {
             TryLockError::Error(e) => at(&lock_path, e),
         })?;
 
-        let found = find_newest(dir)?;
+        let found = find_newest(dir, &mut read_file)?;
         let mut state = match found.loaded {
             Some(loaded) => {
                 if loaded.wallet != wallet {
@@ -466,13 +485,33 @@ impl Journal {
     }
 }
 
-/// The state in `dir` as it stands, without the lock and changing nothing: for `status`.
-pub fn read(dir: &Path, now: u64) -> Result<State, String> {
-    let mut state = find_newest(dir)?
-        .loaded
-        .map_or_else(State::default, |loaded| loaded.state);
-    state.prune(now);
-    Ok(state)
+/// Wallet, chain and state of the journal in `dir` as it stands, without the lock and
+/// changing nothing: for `status`. `None` when there is no journal.
+pub fn read(dir: &Path, now: u64) -> Result<Option<(Address, u64, State)>, String> {
+    read_through(dir, now, read_file)
+}
+
+/// [`read`], with the reading of a file passed in, for tests to change it under its feet.
+fn read_through(
+    dir: &Path,
+    now: u64,
+    mut file: impl FnMut(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Option<(Address, u64, State)>, String> {
+    // Once more before calling it damage: a helper that is starting may cut a torn last
+    // line between two reads of one file.
+    let found = find_newest(dir, &mut file).or_else(|_| find_newest(dir, &mut file))?;
+    Ok(found.loaded.map(|mut loaded| {
+        loaded.state.prune(now);
+        (loaded.wallet, loaded.chain, loaded.state)
+    }))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    open_private(path)?
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// What one file says.
@@ -549,7 +588,10 @@ struct Found {
     loaded: Option<Loaded>,
 }
 
-fn find_newest(dir: &Path) -> Result<Found, String> {
+fn find_newest(
+    dir: &Path,
+    file: &mut impl FnMut(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Found, String> {
     let fail = |path: &Path, why: String| format!("journal {}: {why}", path.display());
     let mut months = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| fail(dir, e.to_string()))? {
@@ -557,13 +599,10 @@ fn find_newest(dir: &Path) -> Result<Found, String> {
         months.extend(name.to_str().and_then(month_named));
     }
     months.sort_unstable();
-    let load = |month: u32| -> Result<Option<Loaded>, String> {
+    let mut load = |month: u32| -> Result<Option<Loaded>, String> {
         let path = dir.join(file_name(month));
-        let mut bytes = Vec::new();
-        open_private(&path)
-            .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
-            .map_err(|why| fail(&path, why))?;
-        parse(&bytes).map_err(|line| fail(&path, format!("line {line} is damaged")))
+        let bytes = file(&path).map_err(|why| fail(&path, why))?;
+        parse(&bytes).map_err(|line| fail(&path, format!("line {line} is damaged; {DAMAGED}")))
     };
 
     let Some(month) = months.pop() else {
@@ -581,7 +620,7 @@ fn find_newest(dir: &Path) -> Result<Found, String> {
     {
         loaded = load(before)?;
         if loaded.is_none() {
-            let why = "neither it nor the newer file has a first line".to_owned();
+            let why = format!("neither it nor the newer file has a first line; {DAMAGED}");
             return Err(fail(&dir.join(file_name(before)), why));
         }
     }
@@ -1051,6 +1090,27 @@ mod tests {
         fs::create_dir(&taken).unwrap();
         assert!(journal.write(&signed(1), NOW + 10 * DAY).is_err());
         assert!(journal.write(&signed(1), NOW).is_err());
+    }
+
+    /// Regression caught: `status` calling damage what it read while a restarting helper cut
+    /// a torn tail between two of its reads.
+    #[test]
+    fn what_reads_wrong_once_is_read_again() {
+        let dir = dir();
+        open(dir.path()).0.write(&signed(1), NOW).unwrap();
+        for (wrong, expected) in [(1, true), (usize::MAX, false)] {
+            let mut reads = 0;
+            let read = read_through(dir.path(), NOW, |path| {
+                reads += 1;
+                let mut bytes = read_file(path)?;
+                if reads <= wrong {
+                    bytes[20] = b'!';
+                }
+                Ok(bytes)
+            });
+            assert_eq!(read.is_ok(), expected, "wrong {wrong} times");
+            assert_eq!(reads, 2);
+        }
     }
 
     #[test]
