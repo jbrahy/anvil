@@ -323,6 +323,7 @@ async fn the_payment_itself_is_simulated_from_the_gas_wallet() {
     let engine = shop.engine(State::default());
     let answer = engine.verify(&shop.good(), &shop.required).await;
     assert_eq!(answer, valid(shop.payer.address));
+    assert_eq!(shop.stand.calls(), 2);
 
     let call = transfer_call(&shop.auth, &shop.payer.sign(&shop.auth));
     assert_eq!(shop.stand.asked(0), ["eth_call"]);
@@ -379,6 +380,7 @@ async fn a_one_hour_authorization_passes() {
         .verify(&shop.good(), &shop.required)
         .await;
     assert_eq!(answer, valid(shop.payer.address));
+    assert_eq!(shop.stand.calls(), 2);
 }
 
 /// Regression caught: a smart wallet told its signature is wrong, when it is only of a kind
@@ -428,6 +430,7 @@ async fn verify_answers_within_its_budget() {
     let took = start.elapsed();
     let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
     assert_eq!(answer, unavailable);
+    assert_eq!(shop.stand.calls(), 2);
     // anvil waits 2 s; the budget is 1.8.
     assert!(took < VERIFY_BUDGET + (VERIFY_BUDGET / 18), "{took:?}");
 }
