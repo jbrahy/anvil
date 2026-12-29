@@ -207,7 +207,7 @@ These sign nothing and name no transaction, so the customer may try again:
 |---|---|---|
 | `invalid_payment` | Not a payment this helper collects: network, asset, name, version, `pay_to`, amount or time window | Compare anvil's `[x402]` with the helper's config. If they match, the client is at fault |
 | `invalid_signature` | Not signed by the payer it names | Nothing |
-| `unsupported_signature` | A smart wallet's signature | Nothing: not supported |
+| `unsupported_signature` | A smart wallet's signature, or a payer's address that has code (EIP-7702 gives a key wallet code) | Nothing: not supported |
 | `payer_blocked` | This payer's earlier transaction failed on chain by their doing | Lifts after 1 hour |
 | `insufficient_funds` | The payer's balance does not cover this and their open payments | Nothing |
 | `chain_unavailable` | The providers do not answer, do not agree, or name another chain or token | Check the providers |

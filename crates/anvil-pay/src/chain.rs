@@ -284,6 +284,17 @@ impl Chain {
         .await
     }
 
+    /// Whether `account` has code, a delegation by EIP-7702 too: then the token asks that
+    /// code whether a signature is good, and it may answer a simulation as it pleases.
+    pub async fn has_code(&self, account: Address) -> Result<bool, ChainError> {
+        self.same(|provider| async move {
+            let params = json!([account.to_string(), "latest"]);
+            let code = provider.result("eth_getCode", params).await?;
+            rpc::is_data(&code).then(|| code != "0x")
+        })
+        .await
+    }
+
     /// The lowest of the balances.
     pub async fn token_balance(&self, token: Address, owner: Address) -> Result<u128, ChainError> {
         let call = |provider: Provider| async move {

@@ -265,6 +265,8 @@ pub struct State {
     pub eth: HashMap<Address, u128>,
     pub tokens: HashMap<Address, u128>,
     pub used: HashSet<(Address, Hash)>,
+    /// The code of the accounts that have any.
+    pub code: HashMap<Address, Vec<u8>>,
     pub numbers: HashMap<Address, u64>,
     /// Changes what a receipt says was moved.
     pub tamper: Option<fn(&mut Vec<Value>)>,
@@ -851,6 +853,10 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
         }
         "eth_getBalance" => quantity(chain.eth.get(&address(&params[0])).copied().unwrap_or(0)),
         "eth_maxPriorityFeePerGas" => quantity(faults.tip.unwrap_or(chain.tip)),
+        "eth_getCode" => {
+            let code = chain.code.get(&address(&params[0]));
+            Value::String(code.map_or_else(|| "0x".to_owned(), |code| hex(code)))
+        }
         "eth_getTransactionCount" => {
             let from = address(&params[0]);
             let mut number = chain.numbers.get(&from).copied().unwrap_or(0);

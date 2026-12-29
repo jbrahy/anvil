@@ -231,6 +231,15 @@ async fn every_method(shop: &Shop) -> Vec<(&'static str, String)> {
             ),
         ),
         (
+            "has_code",
+            show(
+                chain
+                    .has_code(shop.payer.address)
+                    .await
+                    .map(|b| b.to_string()),
+            ),
+        ),
+        (
             "extra_fees",
             show(chain.extra_fees(400, 150_000).await.map(|n| n.to_string())),
         ),
@@ -454,6 +463,7 @@ async fn nothing_a_provider_says_reaches_an_error() {
                 "eth_getTransactionCount",
                 "eth_getTransactionReceipt",
                 "eth_getBalance",
+                "eth_getCode",
                 "eth_sendRawTransaction",
             ] {
                 f.says
@@ -503,6 +513,20 @@ async fn only_a_revert_means_it_would_fail() {
         });
     }
     assert_eq!(shop.simulate(&data).await, Ok(false));
+}
+
+/// Regression caught: a delegation, or any code, not seen, or `0x` taken for some.
+#[tokio::test]
+async fn code_at_an_account_is_seen() {
+    let shop = shop(2).await;
+    let from = shop.payer.address;
+    assert_eq!(shop.chain.has_code(from).await, Ok(false));
+    let delegation = [vec![0xef, 0x01, 0x00], vec![0xde; 20]].concat();
+    shop.stand.state().code.insert(from, delegation);
+    assert_eq!(shop.chain.has_code(from).await, Ok(true));
+    shop.stand.fault(1, |f| f.say("eth_getCode", json!("0x")));
+    let one_says_none = shop.chain.has_code(from).await;
+    assert_eq!(one_says_none, Err(ChainError::NoAgreement));
 }
 
 /// Regression caught: an authorization the token has used up taken for a free one.

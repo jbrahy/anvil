@@ -313,13 +313,13 @@ async fn a_used_or_unfunded_payment_would_fail() {
         .insert((shop.payer.address, shop.auth.nonce));
     let answer = engine.verify(&shop.good(), &shop.required).await;
     assert_eq!(answer, fails);
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 
     shop.stand.state().used.clear();
     shop.stand.state().tokens.clear();
     let answer = engine.verify(&shop.good(), &shop.required).await;
     assert_eq!(answer, fails);
-    assert_eq!(shop.stand.calls(), 4);
+    assert_eq!(shop.stand.calls(), 8);
 }
 
 /// Regression caught: another call being simulated than the one that would be sent.
@@ -329,11 +329,14 @@ async fn the_payment_itself_is_simulated_from_the_gas_wallet() {
     let engine = shop.engine(State::default());
     let answer = engine.verify(&shop.good(), &shop.required).await;
     assert_eq!(answer, valid(shop.payer.address));
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 
     let call = transfer_call(&shop.auth, &shop.payer.sign(&shop.auth));
-    assert_eq!(shop.stand.asked(0), ["eth_call"]);
-    let sent = &shop.stand.params(0)[0][0];
+    let mut asked = shop.stand.asked(0);
+    let at = asked.iter().position(|m| m == "eth_call").unwrap();
+    let sent = &shop.stand.params(0)[at][0];
+    asked.sort();
+    assert_eq!(asked, ["eth_call", "eth_getCode"]);
     let wallet = key(shop.dir.path()).address();
     assert_eq!(sent["from"], json!(wallet.to_string()));
     assert_eq!(sent["to"], json!(domain().token.to_string()));
@@ -373,7 +376,7 @@ async fn no_gas_no_budget_or_a_blocked_payer_still_verifies() {
         .verify(&shop.good(), &shop.required)
         .await;
     assert_eq!(answer, valid(shop.payer.address));
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 }
 
 /// Regression caught: the offer's window used as the limit, refusing the Go client, which
@@ -388,7 +391,7 @@ async fn a_one_hour_authorization_passes() {
         .verify(&shop.good(), &shop.required)
         .await;
     assert_eq!(answer, valid(shop.payer.address));
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 }
 
 /// Regression caught: a smart wallet told its signature is wrong, when it is only of a kind
@@ -422,7 +425,7 @@ async fn no_agreement_refuses() {
     let answer = engine.verify(&shop.good(), &shop.required).await;
     let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
     assert_eq!(answer, unavailable);
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 }
 
 /// Regression caught: a provider's own trouble read as the payment being one that fails.
@@ -437,7 +440,7 @@ async fn an_error_that_is_no_revert_is_not_the_payments_fault() {
     let answer = engine.verify(&shop.good(), &shop.required).await;
     let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
     assert_eq!(answer, unavailable);
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
 }
 
 /// Regression caught: a payment that cannot be collected yet, or no longer by the time it is
@@ -471,7 +474,93 @@ async fn verify_answers_within_its_budget() {
     let took = start.elapsed();
     let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
     assert_eq!(answer, unavailable);
-    assert_eq!(shop.stand.calls(), 2);
+    assert_eq!(shop.stand.calls(), 4);
     // anvil waits 2 s; the budget is 1.8.
+    assert!(took < VERIFY_BUDGET + (VERIFY_BUDGET / 18), "{took:?}");
+}
+
+/// A key account that EIP-7702 has given code: `0xef0100` and the delegate.
+fn delegation() -> Vec<u8> {
+    let mut code = vec![0xef, 0x01, 0x00];
+    code.extend([0xde; 20]);
+    code
+}
+
+fn code_of(shop: &Shop, code: Option<Vec<u8>>) {
+    let mut chain = shop.stand.state();
+    match code {
+        Some(code) => chain.code.insert(shop.payer.address, code),
+        None => chain.code.remove(&shop.payer.address),
+    };
+}
+
+/// Regression caught: a payer whose own code says yes to our simulation and no to the
+/// transaction, and so burns the gas wallet at no cost.
+#[tokio::test]
+async fn a_payer_with_code_is_refused() {
+    let shop = shop().await;
+    let engine = shop.engine(State::default());
+    let told = refused(reason::UNSUPPORTED_SIGNATURE, Some(shop.payer.address));
+    for code in [delegation(), vec![0x60, 0x00]] {
+        code_of(&shop, Some(code));
+        assert_eq!(engine.verify(&shop.good(), &shop.required).await, told);
+    }
+    code_of(&shop, None);
+    let answer = engine.verify(&shop.good(), &shop.required).await;
+    assert_eq!(answer, valid(shop.payer.address), "`0x` is no code");
+    let asked = shop.stand.asked(0);
+    let at = asked.iter().position(|m| m == "eth_getCode").unwrap();
+    let account = shop.payer.address.to_string();
+    assert_eq!(shop.stand.params(0)[at], json!([account, "latest"]));
+}
+
+/// Regression caught: one provider's word taken for a payer having no code, or one liar of
+/// three stopping or making a sale.
+#[tokio::test]
+async fn one_provider_does_not_say_whether_a_payer_has_code() {
+    let unavailable = |shop: &Shop| refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
+    for (providers, has) in [(2, true), (2, false), (3, true), (3, false)] {
+        let mut shop = shop().await;
+        shop.stand = StandIn::start(providers).await;
+        shop.stand.state().tokens.insert(shop.payer.address, PRICE);
+        code_of(&shop, has.then(delegation));
+        let lie = if has { "0x" } else { "0x6000" };
+        shop.stand.fault(0, |f| f.say("eth_getCode", json!(lie)));
+        let answer = shop
+            .engine(State::default())
+            .verify(&shop.good(), &shop.required)
+            .await;
+        let truth = match has {
+            true => refused(reason::UNSUPPORTED_SIGNATURE, Some(shop.payer.address)),
+            false => valid(shop.payer.address),
+        };
+        let expected = if providers == 2 {
+            unavailable(&shop)
+        } else {
+            truth
+        };
+        assert_eq!(answer, expected, "{providers} providers, code {has}");
+    }
+}
+
+/// Regression caught: an answer about code that cannot be read taken for "no code".
+#[tokio::test]
+async fn no_answer_about_code_refuses() {
+    let shop = shop().await;
+    let engine = shop.engine(State::default());
+    let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
+    for wrong in [Value::Null, json!("0x6"), json!(""), json!(0)] {
+        shop.stand.fault(1, |f| f.say("eth_getCode", wrong.clone()));
+        let answer = engine.verify(&shop.good(), &shop.required).await;
+        assert_eq!(answer, unavailable, "{wrong}");
+    }
+    shop.stand.heal();
+    shop.stand.fault(1, |f| {
+        f.slow.insert("eth_getCode".to_owned(), 2 * VERIFY_BUDGET);
+    });
+    let start = Instant::now();
+    let answer = engine.verify(&shop.good(), &shop.required).await;
+    assert_eq!(answer, unavailable);
+    let took = start.elapsed();
     assert!(took < VERIFY_BUDGET + (VERIFY_BUDGET / 18), "{took:?}");
 }

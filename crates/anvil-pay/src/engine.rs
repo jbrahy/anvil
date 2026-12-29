@@ -413,7 +413,8 @@ impl Inner {
             return Err(unproven(reason::ALREADY_USED));
         }
 
-        // A smart wallet's signature has another length.
+        // A smart wallet's signature has another length. One of this length from an account
+        // with code is refused below.
         if signature.len() != 2 + 2 * 65 {
             return Err(unproven(reason::UNSUPPORTED_SIGNATURE));
         }
@@ -431,13 +432,17 @@ impl Inner {
             reason,
             payer: Some(payer),
         };
-        match timeout_at(deadline, simulated).await {
-            Ok(Ok(true)) => Ok(Good {
+        // Side by side, so that neither makes the answer later.
+        let both = async { tokio::join!(self.chain.has_code(payer), simulated) };
+        match timeout_at(deadline, both).await {
+            // The token would ask that code, which can accept here and refuse on the chain.
+            Ok((Ok(true), _)) => Err(refusal(reason::UNSUPPORTED_SIGNATURE)),
+            Ok((Ok(false), Ok(true))) => Ok(Good {
                 auth: authorization,
                 call,
             }),
-            Ok(Ok(false)) => Err(refusal(reason::PAYMENT_WOULD_FAIL)),
-            Ok(Err(_)) | Err(_) => Err(refusal(reason::CHAIN_UNAVAILABLE)),
+            Ok((Ok(false), Ok(false))) => Err(refusal(reason::PAYMENT_WOULD_FAIL)),
+            _ => Err(refusal(reason::CHAIN_UNAVAILABLE)),
         }
     }
 

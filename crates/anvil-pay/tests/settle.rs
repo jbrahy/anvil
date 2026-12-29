@@ -1179,3 +1179,19 @@ async fn a_call_that_arrived_too_long_ago_signs_nothing() {
     assert_eq!((shop.stand.calls(), shop.pool()), (0, 0));
     assert_eq!(shop.journal().open().count(), 0);
 }
+
+/// Regression caught: code given to the payer's account after verify, and before signing,
+/// that nobody looks for.
+#[tokio::test]
+async fn code_that_appears_after_verify_is_not_signed_for() {
+    let shop = shop().await;
+    let engine = shop.engine();
+    let paid = pay(&shop.payer, 1);
+    assert!(engine.verify(&paid, &required()).await.is_valid);
+    let code = [vec![0xef, 0x01, 0x00], vec![0xde; 20]].concat();
+    shop.stand.state().code.insert(shop.payer.address, code);
+    let answer = engine.settle(&paid, &required(), &ANVIL).await;
+    unsigned(&answer, reason::UNSUPPORTED_SIGNATURE);
+    assert_eq!(answer.payer, Some(shop.payer.address.to_string()));
+    assert_eq!((shop.pool(), shop.journal().open().count()), (0, 0));
+}
