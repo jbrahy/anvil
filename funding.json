@@ -1,0 +1,87 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "John Brahy",
+    "email": "john@brahy.com",
+    "description": "Author and sole maintainer of Anvil. More than 25 years running production edge infrastructure (reverse proxies, TLS termination, load balancing).",
+    "webpageUrl": {
+      "url": "https://github.com/jbrahy"
+    }
+  },
+  "projects": [
+    {
+      "guid": "anvil",
+      "name": "Anvil",
+      "description": "Anvil is a security-focused reverse proxy and edge server written in Rust. It terminates HTTP and HTTPS (TLS 1.2 and 1.3, HTTP/1.1 and HTTP/2), applies ordered routing policy, and forwards to configured upstreams. The workspace forbids unsafe Rust with one reviewed exception. It has its own strict HTTP/1 codec that rejects ambiguous framing instead of normalizing it, built-in ACME certificate issuance and renewal (HTTP-01, TLS-ALPN-01, DNS-01), per-client rate limits, static file serving, and on Linux a default sandbox that drops capabilities and applies Landlock and seccomp. It also implements x402 payment gating for automated clients. Funding pays for an independent security audit, continuous fuzzing, and signed, attested releases.",
+      "webpageUrl": {
+        "url": "https://github.com/jbrahy/anvil"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/jbrahy/anvil"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "reverse-proxy",
+        "web-server",
+        "security",
+        "networking",
+        "rust",
+        "tls",
+        "http",
+        "infrastructure"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "Bank transfer (USD). Account details are provided on request by email."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "security-audit",
+        "status": "active",
+        "name": "Independent security audit",
+        "description": "A third-party audit of the HTTP/1 codec, HTTP/2 request validation, TLS and ACME handling, and the Linux sandbox, with a public report and a regression test for every finding.",
+        "amount": 50000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "hardening",
+        "status": "active",
+        "name": "Fuzzing, conformance tests and signed releases",
+        "description": "Continuous fuzzing of all parsers, a public HTTP request-smuggling conformance suite, signed releases with build provenance and an SBOM, and ACME verification against a production certificate authority.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "General support",
+        "description": "Any amount, toward maintenance and security fixes.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank"
+        ]
+      }
+    ]
+  }
+}
