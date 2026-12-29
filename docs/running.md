@@ -1497,7 +1497,7 @@ share off.
   key: it can rotate the value to dodge the share, or name another address to fill that
   address's share. The same holds for a client at an address in the trusted list, which is
   skipped as a proxy: list the proxies only.
-- Over HTTP/2, the per-address request concurrency is otherwise `max_connections_per_ip` times
+- Over HTTP/2, the per-address (IPv6 /64) request concurrency is otherwise `max_connections_per_ip` times
   100 streams, so without this share one address could hold an upstream's whole `max_connections`.
 - On HTTP/1, a refused request that sent `Expect: 100-continue` receives the 100 before the 503,
   so it may start sending its body first.
@@ -3378,7 +3378,8 @@ The access log writes one line when the tunnel ends, with `outcome` `upgrade`, `
 Before enabling WebSocket routes:
 
 - A tunnel holds its connection slots for as long as it lives, and traffic keeps it alive.
-  `max_connections_per_ip` defaults to 256 (peers in `[trusted_proxies]` are not counted),
+  `max_connections_per_ip` defaults to 256 per address, one IPv6 /64 being one address (peers
+  in `[trusted_proxies]` are not counted),
   so lower it or add a `conn_cur` rule if that is too many, and
   size the upstream's [`max_connections`](#max_connections) for the tunnels you expect.
 - A candidate sent with `Expect: 100-continue` is answered `100 Continue` and then the 101.
@@ -4462,8 +4463,8 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
   524288, about 235930 connections and 460 GiB. The memory check does not bound this: it gates
   admission only, and idle connections are admitted cheaply and can fill their windows later.
   A set `max_connections` or a smaller `h2_connection_window` is the real bound; anvil warns at
-  startup (Linux) when the unset worst case is above the memory limit. Per client address it
-  is at most `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of
+  startup (Linux) when the unset worst case is above the memory limit. Per client address (all
+  of an IPv6 /64 is one) it is at most `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of
   256 (a peer in `[trusted_proxies]` is not held to that, only to a set `max_connections` and
   the admission check). Lower either to fit the host's memory; `h2_connection_window` ranges
   from 65535 to 16777216, and a stream's window is that or 1 MiB, whichever is less.
