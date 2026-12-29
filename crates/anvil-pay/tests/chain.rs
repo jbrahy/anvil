@@ -8,7 +8,8 @@ use anvil_pay::chain::{Chain, ChainError, Receipt, Transfer};
 use anvil_pay::eth::{Address, Domain, Hash, Signed, Transaction, transfer_call};
 use anvil_pay::key::GasKey;
 use common::chain::{
-    CHAIN_ID, Faults, Payer, SHOP, Say, StandIn, TOKEN, TRANSFER_GAS, domain, hex, transfer_log,
+    CHAIN_ID, Faults, Payer, SHOP, Say, StandIn, TOKEN, TRANSFER_GAS, domain, hex, now,
+    transfer_log,
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -392,7 +393,8 @@ async fn a_slow_provider_does_not_hold_the_others() {
     assert_eq!(number, Err(ChainError::NoAnswer));
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(3), "{took:?}");
-    assert!(took < Duration::from_millis(3600), "{took:?}");
+    // One more limit's wait, from calls made in turn or a retry past it, would be 4.5 s.
+    assert!(took < Duration::from_millis(4400), "{took:?}");
 }
 
 /// Regression caught: the helper starting on another chain or for another token, where every
@@ -778,4 +780,114 @@ async fn the_largest_numbers_are_no_panic() {
     assert_eq!(view.map(|v| v.head), Ok(u64::MAX));
     let extra = shop.chain.extra_fees(400, 150_000).await;
     assert_eq!(extra, Err(ChainError::NoAnswer));
+}
+
+/// Regression caught: an honest provider that is slow never being heard, so that one fast
+/// liar stops all sales although two agree.
+#[tokio::test]
+async fn a_slow_honest_provider_is_still_heard() {
+    let shop = shop(3).await;
+    shop.stand
+        .fault(0, |f| f.say("eth_getTransactionCount", json!("0x7")));
+    shop.stand
+        .fault(2, |f| f.delay = Duration::from_millis(500));
+    assert_eq!(shop.chain.number(shop.key.address()).await, Ok(0));
+}
+
+/// Regression caught: one provider of several making an authorization look used.
+#[tokio::test]
+async fn one_liar_cannot_mark_it_used() {
+    for providers in [2, 3] {
+        let shop = shop(providers).await;
+        let yes = format!("0x{:064x}", 1);
+        shop.stand.fault(0, |f| f.say("0xe94a0102", json!(yes)));
+        let used = shop.chain.used(TOKEN, shop.payer.address, &[1; 32]).await;
+        assert_eq!(used, outvoted(providers, false), "{providers}");
+    }
+}
+
+/// Regression caught: a contract that is no such token, and says so by reverting, taken for
+/// providers that are down.
+#[tokio::test]
+async fn a_token_that_reverts_is_the_wrong_token() {
+    let shop = shop(2).await;
+    let revert = |f: &mut Faults| {
+        let reverted = Say::Error(3, "execution reverted".to_owned());
+        f.says.insert("0x3644e515".to_owned(), reverted);
+    };
+    shop.stand.fault(0, revert);
+    // One provider's word is not enough for this.
+    assert_eq!(shop.chain.check(&domain()).await, Err(ChainError::NoAnswer));
+    shop.stand.fault(1, revert);
+    assert_eq!(
+        shop.chain.check(&domain()).await,
+        Err(ChainError::WrongToken)
+    );
+}
+
+/// Regression caught: the stand-in accepting what the wallet cannot pay for, or taking less
+/// from it than the receipt says, so later budget tests compare with a wrong balance.
+#[tokio::test]
+async fn the_stand_in_charges_every_fee() {
+    let shop = shop(1).await;
+    let wallet = shop.key.address();
+    {
+        let mut state = shop.stand.state();
+        state.operator_scalar = 3;
+        state.operator_constant = 11;
+    }
+    let (signed, _) = shop.payment(0, 1);
+    let gas = 150_000 * 11_000_000;
+    let all = gas + 141_313 + 150_000 * 3 * 100 + 11;
+    shop.stand.state().eth.insert(wallet, all - 1);
+    assert_eq!(shop.chain.send(&signed.raw).await, 0, "one wei short");
+    shop.stand.state().eth.insert(wallet, all);
+    assert_eq!(shop.chain.send(&signed.raw).await, 1);
+    shop.stand.mine();
+    let (_, _, cost, _) = mined(shop.chain.receipt(&signed.hash).await.unwrap());
+    assert_eq!(all - shop.stand.state().eth[&wallet], cost);
+}
+
+/// Regression caught: a gas limit too small for the transfer passing the simulation.
+#[tokio::test]
+async fn the_stand_in_runs_out_of_gas() {
+    let shop = shop(1).await;
+    let (_, data) = shop.payment(0, 1);
+    let call = |gas| shop.chain.simulate(shop.key.address(), TOKEN, &data, gas);
+    assert_eq!(call(TRANSFER_GAS).await, Ok(true));
+    assert_eq!(call(TRANSFER_GAS - 1).await, Err(ChainError::NoAnswer));
+}
+
+/// Regression caught: a call encoded with stray bytes above an address, a number or `v`
+/// passing here and reverting on the real token.
+#[tokio::test]
+async fn the_stand_in_refuses_dirty_words() {
+    let shop = shop(1).await;
+    let (_, data) = shop.payment(0, 1);
+    assert_eq!(shop.simulate(&data).await, Ok(true));
+    // from, to, value, validAfter, validBefore and v.
+    for word in [0, 1, 2, 3, 4, 6] {
+        let mut dirty = data.clone();
+        dirty[4 + 32 * word] ^= 1;
+        assert_eq!(shop.simulate(&dirty).await, Ok(false), "{word}");
+    }
+}
+
+/// Regression caught: the time window judged by the test machine's clock and not by the
+/// block's, which is what the token sees.
+#[tokio::test]
+async fn the_stand_in_judges_time_by_the_block() {
+    let shop = shop(1).await;
+    let call = |after: u64, before: u64| {
+        let (mut auth, _) = shop.payer.pay(PRICE, 1);
+        auth.valid_after = after;
+        auth.valid_before = before;
+        transfer_call(&auth, &shop.payer.sign(&auth))
+    };
+    // The head is 20 seconds old.
+    shop.stand.fault(0, |f| f.stale = 20);
+    let expired_since = call(0, now() - 10);
+    assert_eq!(shop.simulate(&expired_since).await, Ok(true));
+    let valid_since = call(now() - 10, now() + 3600);
+    assert_eq!(shop.simulate(&valid_since).await, Ok(false));
 }

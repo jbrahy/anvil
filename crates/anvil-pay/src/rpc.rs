@@ -168,9 +168,13 @@ pub fn receipt(value: &Value, tx: &Hash) -> Option<Receipt> {
     })
 }
 
-/// The inner `None` is a log of something else. A transfer that cannot be read makes the
-/// whole receipt unusable: left out, it would not be counted.
+/// The inner `None` is a log of something else. A removed log, or a transfer that cannot be
+/// read, makes the whole receipt unusable: left out, it would not be counted.
 fn transfer(log: &Value) -> Option<Option<Transfer>> {
+    // A reorganisation took it back: what this receipt says no longer holds.
+    if !matches!(log["removed"], Value::Null | Value::Bool(false)) {
+        return None;
+    }
     let topics = log["topics"].as_array()?;
     // A token's transfer has three topics; another kind of contract's has four.
     if topics.len() != 3 || bytes::<32>(&topics[0]) != Some(TRANSFER) {
@@ -268,6 +272,24 @@ mod tests {
         assert_eq!(reads(both), Answer::Failed);
         assert_eq!(receipt(&Value::Null, &[0; 32]), Some(Receipt::Unknown));
         assert_eq!(receipt(&json!({}), &[0; 32]), None);
+    }
+
+    /// Regression caught: a transfer that a reorganisation took back counted as made.
+    #[test]
+    fn a_removed_log_is_no_receipt() {
+        let log = |removed: Value| {
+            let value = json!({
+                "transactionHash": format!("0x{}", "00".repeat(32)),
+                "status": "0x1", "blockNumber": "0x1",
+                "gasUsed": "0x2", "effectiveGasPrice": "0x3",
+                "logs": [{"topics": [], "removed": removed}],
+            });
+            receipt(&value, &[0; 32])
+        };
+        assert!(log(json!(false)).is_some());
+        assert!(log(Value::Null).is_some());
+        assert_eq!(log(json!(true)), None);
+        assert_eq!(log(json!("true")), None);
     }
 
     /// Regression caught: a parser that takes what is not a number for one, or cuts one short.

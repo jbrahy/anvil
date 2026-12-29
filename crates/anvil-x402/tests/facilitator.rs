@@ -54,7 +54,7 @@ struct Fake {
 
 impl Fake {
     fn url(&self) -> String {
-        format!("https://127.0.0.1:{}/base", self.addr.port())
+        format!("https://{}/base", self.addr)
     }
 
     fn facilitator(&self, auth: FacilitatorAuth) -> Facilitator {
@@ -74,6 +74,11 @@ impl Fake {
 }
 
 async fn fake(mode: Mode) -> Fake {
+    fake_on(mode, "127.0.0.1").await
+}
+
+/// A fake that listens on, and has its certificate for, the loopback address `ip`.
+async fn fake_on(mode: Mode, ip: &str) -> Fake {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
@@ -81,7 +86,8 @@ async fn fake(mode: Mode) -> Fake {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    leaf.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let ip: std::net::IpAddr = ip.parse().unwrap();
+    leaf.subject_alt_names = vec![rcgen::SanType::IpAddress(ip)];
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
 
@@ -97,7 +103,7 @@ async fn fake(mode: Mode) -> Fake {
     )
     .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let gate = Arc::new(Semaphore::new(0));
@@ -832,4 +838,17 @@ async fn a_long_transaction_and_network_are_cut() {
             }
         }
     }
+}
+
+/// Regression caught: the brackets of an IPv6 address in a URL handed to the certificate
+/// check and the connect, neither of which takes them.
+#[tokio::test]
+async fn an_ipv6_literal_url_connects() {
+    let fake = fake_on(Mode::Ok, "::1").await;
+    assert!(fake.url().starts_with("https://[::1]:"));
+    let answer = fake
+        .facilitator(FacilitatorAuth::None)
+        .verify(&client_payment(), &requirements())
+        .await;
+    assert!(answer.unwrap().is_valid);
 }

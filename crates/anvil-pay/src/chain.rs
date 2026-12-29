@@ -22,9 +22,8 @@ pub const HEAD_SPREAD: u64 = 5;
 /// Nor does one whose head is older than this.
 pub const HEAD_AGE: u64 = 30;
 
-/// How long the slower providers get once enough have answered a number and differ, and the
-/// pause before all are asked again: a moment apart is not a disagreement.
-const PATIENCE: Duration = Duration::from_millis(250);
+/// The pause before a provider is asked for its number again: a moment apart is not a
+/// disagreement.
 const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// How long [`Chain::send`] waits for the others once one has taken the transaction.
 const SEND_GRACE: Duration = Duration::from_millis(250);
@@ -58,6 +57,15 @@ impl fmt::Display for ChainError {
 }
 
 impl std::error::Error for ChainError {}
+
+/// What one provider's answer says about the token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Right,
+    Wrong,
+    Reverted,
+    Unknown,
+}
 
 /// The chain as agreeing providers see it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,11 +106,9 @@ impl Chain {
 
     /// Asks every provider and returns as soon as `agreed` accepts what has come in; each
     /// provider is in it once. `Err` holds what had come in when there was nothing left to
-    /// wait for: at `until`, or `patience` after enough had answered.
+    /// wait for.
     async fn ask<T, R, F>(
         &self,
-        mut until: Instant,
-        patience: Option<Duration>,
         call: impl Fn(Provider) -> F,
         agreed: impl Fn(&[T]) -> Option<R>,
     ) -> Result<R, Vec<T>>
@@ -116,6 +122,7 @@ impl Chain {
             calls.spawn(call(provider.clone()));
         }
         let mut answers = Vec::new();
+        let until = deadline();
         while let Ok(Some(done)) = timeout_at(until, calls.join_next()).await {
             let Ok(Some(answer)) = done else {
                 continue;
@@ -123,11 +130,6 @@ impl Chain {
             answers.push(answer);
             if let Some(result) = agreed(&answers) {
                 return Ok(result);
-            }
-            if let Some(patience) = patience
-                && answers.len() == self.needed()
-            {
-                until = until.min(Instant::now() + patience);
             }
         }
         Err(answers)
@@ -149,7 +151,7 @@ impl Chain {
         F: Future<Output = Option<T>> + Send + 'static,
     {
         let needed = self.needed();
-        self.ask(deadline(), None, call, |answers| twice(answers, needed))
+        self.ask(call, |answers| twice(answers, needed))
             .await
             .map_err(|answers| self.failed(&answers))
     }
@@ -169,7 +171,7 @@ impl Chain {
         let enough = |answers: &[T]| {
             (answers.len() >= needed).then(|| answers.iter().copied().reduce(pick))?
         };
-        self.ask(deadline(), None, call, enough)
+        self.ask(call, enough)
             .await
             .map_err(|_| ChainError::NoAnswer)
     }
@@ -185,29 +187,30 @@ impl Chain {
                 eth_call(&provider, token, &DOMAIN_SEPARATOR, &[]),
             );
             let id = rpc::quantity(&id?)?;
-            // Only a result judges the token: an error says nothing about it.
-            let right = match answered {
-                Answer::Result(value) => Some(rpc::word(&value) == Some(separator)),
-                _ => None,
+            // A result or a revert judges the token; another error says nothing about it.
+            let token = match answered {
+                Answer::Result(value) if rpc::word(&value) == Some(separator) => Token::Right,
+                Answer::Result(_) => Token::Wrong,
+                Answer::Reverted => Token::Reverted,
+                _ => Token::Unknown,
             };
-            Some((id, right))
+            Some((id, token))
         };
         let needed = self.needed();
-        let right = |answers: &[(u128, Option<bool>)]| {
-            let right = answers.iter().filter(|a| **a == (chain, Some(true)));
+        let right = |answers: &[(u128, Token)]| {
+            let right = answers.iter().filter(|a| **a == (chain, Token::Right));
             (right.count() >= needed).then_some(())
         };
-        self.ask(deadline(), None, call, right)
-            .await
-            .map_err(|answers| {
-                if answers.iter().any(|(id, _)| *id != chain) {
-                    ChainError::WrongChain
-                } else if answers.iter().any(|(_, right)| *right == Some(false)) {
-                    ChainError::WrongToken
-                } else {
-                    ChainError::NoAnswer
-                }
-            })
+        self.ask(call, right).await.map_err(|answers| {
+            let count = |token| answers.iter().filter(|(_, t)| *t == token).count();
+            if answers.iter().any(|(id, _)| *id != chain) {
+                ChainError::WrongChain
+            } else if count(Token::Wrong) > 0 || count(Token::Reverted) >= needed {
+                ChainError::WrongToken
+            } else {
+                ChainError::NoAnswer
+            }
+        })
     }
 
     /// The head that enough providers are near, with the wallet's balance and the fees.
@@ -249,7 +252,7 @@ impl Chain {
                 })
             })
         };
-        self.ask(deadline(), None, call, near)
+        self.ask(call, near)
             .await
             .map_err(|answers| self.failed(&answers))
     }
@@ -327,31 +330,51 @@ impl Chain {
 
     /// The number the wallet's next transaction takes, those not yet mined counted.
     pub async fn number(&self, wallet: Address) -> Result<u64, ChainError> {
-        let call = |provider: Provider| async move {
-            let count = |at| json!([wallet.to_string(), at]);
-            let (latest, pending) = tokio::join!(
-                provider.result("eth_getTransactionCount", count("latest")),
-                provider.result("eth_getTransactionCount", count("pending")),
-            );
-            let number = rpc::quantity(&latest?)?.max(rpc::quantity(&pending?)?);
-            u64::try_from(number).ok()
-        };
-        let needed = self.needed();
-        let until = deadline();
-        let mut error = ChainError::NoAnswer;
-        loop {
-            let twice = |answers: &[u64]| twice(answers, needed);
-            match self.ask(until, Some(PATIENCE), call, twice).await {
-                Ok(number) => return Ok(number),
-                // A last round that the time limit cuts short does not undo a disagreement.
-                Err(answers) if answers.len() >= needed => error = ChainError::NoAgreement,
-                Err(_) => return Err(error),
-            }
-            if Instant::now() + ASK_AGAIN >= until {
-                return Err(error);
-            }
-            sleep(ASK_AGAIN).await;
+        // Each provider is asked again and again on its own, so that a slow one is heard
+        // however often the others have answered by then.
+        let (sender, mut heard) = mpsc::channel(self.providers.len());
+        let mut calls = JoinSet::new();
+        for (i, provider) in self.providers.iter().enumerate() {
+            let (provider, sender) = (provider.clone(), sender.clone());
+            calls.spawn(async move {
+                let count = |at| json!([wallet.to_string(), at]);
+                loop {
+                    let (latest, pending) = tokio::join!(
+                        provider.result("eth_getTransactionCount", count("latest")),
+                        provider.result("eth_getTransactionCount", count("pending")),
+                    );
+                    let number = || {
+                        let number = rpc::quantity(&latest?)?.max(rpc::quantity(&pending?)?);
+                        u64::try_from(number).ok()
+                    };
+                    if sender.send((i, number())).await.is_err() {
+                        return;
+                    }
+                    sleep(ASK_AGAIN).await;
+                }
+            });
         }
+        let needed = self.needed();
+        // What each said last, and whether it was heard from and ever answered.
+        let mut last = vec![None; self.providers.len()];
+        let mut heard_from = vec![false; self.providers.len()];
+        let mut answered = heard_from.clone();
+        let until = deadline();
+        while let Ok(Some((i, number))) = timeout_at(until, heard.recv()).await {
+            last[i] = number;
+            heard_from[i] = true;
+            answered[i] |= number.is_some();
+            let numbers: Vec<u64> = last.iter().flatten().copied().collect();
+            if let Some(number) = twice(&numbers, needed) {
+                return Ok(number);
+            }
+            let can_answer = answered.iter().filter(|&&a| a).count();
+            if can_answer < needed && heard_from.iter().all(|&h| h) {
+                break;
+            }
+        }
+        let answered: Vec<_> = answered.into_iter().filter(|&a| a).collect();
+        Err(self.failed(&answered))
     }
 
     /// Hands a signed transaction to every provider and says how many had taken it by the
@@ -406,7 +429,7 @@ impl Chain {
                 (count >= needed).then_some(receipt)
             })
         };
-        self.ask(deadline(), None, call, matching)
+        self.ask(call, matching)
             .await
             .map_err(|answers| self.failed(&answers))
     }

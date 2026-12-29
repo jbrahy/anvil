@@ -281,11 +281,18 @@ struct Move {
 }
 
 impl State {
-    fn transfer(&self, data: &[u8]) -> Result<Move, &'static str> {
+    /// What the token would do at a block of `time`.
+    fn transfer(&self, data: &[u8], time: u64) -> Result<Move, &'static str> {
         if data.len() != 292 || data[..4] != [0xe3, 0xee, 0x16, 0x0e] {
             return Err("unknown function");
         }
         let at = |i: usize| -> Hash { data[4 + 32 * i..36 + 32 * i].try_into().unwrap() };
+        // The bytes above an address, a number this small or `v` must be zero.
+        for (word, unused) in [(0, 12), (1, 12), (2, 16), (3, 24), (4, 24), (6, 31)] {
+            if at(word)[..unused].iter().any(|&b| b != 0) {
+                return Err("dirty call data");
+            }
+        }
         let address = |i: usize| Address(at(i)[12..].try_into().unwrap());
         let uint = |i: usize| u128::from_be_bytes(at(i)[16..].try_into().unwrap());
         let authorization = Authorization {
@@ -302,10 +309,10 @@ impl State {
             s: at(8),
         };
         let a = authorization;
-        if now() <= a.valid_after {
+        if time <= a.valid_after {
             return Err("authorization is not yet valid");
         }
-        if now() >= a.valid_before {
+        if time >= a.valid_before {
             return Err("authorization is expired");
         }
         if self.used.contains(&(a.from, a.nonce)) {
@@ -325,6 +332,15 @@ impl State {
         })
     }
 
+    /// The operator fee for `gas`, as the receipt's two terms give it.
+    fn operator_charge(&self, gas: u64) -> u128 {
+        if self.operator_scalar == 0 && self.operator_constant == 0 {
+            return 0;
+        }
+        u128::from(gas) * u128::from(self.operator_scalar) * 100
+            + u128::from(self.operator_constant)
+    }
+
     /// Takes a transaction into the pool, by a node's rules.
     fn accept(&mut self, raw: &[u8]) -> Result<Hash, &'static str> {
         let tx = decode(raw).ok_or("invalid transaction")?;
@@ -338,7 +354,9 @@ impl State {
             return Err("intrinsic gas too low");
         }
         let balance = self.eth.get(&tx.from).copied().unwrap_or(0);
-        if balance < u128::from(tx.gas) * tx.max_fee {
+        // All it may cost: its whole gas limit, the L1 fee and the operator fee.
+        let most = u128::from(tx.gas) * tx.max_fee + self.l1_fee + self.operator_charge(tx.gas);
+        if balance < most {
             return Err("insufficient funds for gas * price + value");
         }
         let same = |p: &Tx| p.from == tx.from && p.number == tx.number;
@@ -370,7 +388,7 @@ impl State {
         let (needed, moved) = if tx.data.is_empty() {
             (PLAIN_GAS, Ok(None))
         } else if tx.to == TOKEN {
-            (TRANSFER_GAS, self.transfer(&tx.data).map(Some))
+            (TRANSFER_GAS, self.transfer(&tx.data, now()).map(Some))
         } else {
             (PLAIN_GAS, Ok(None))
         };
@@ -388,7 +406,7 @@ impl State {
             Err(_) => (false, REVERT_GAS.min(tx.gas)),
         };
         let price = tx.max_fee.min(self.base_fee + tx.tip);
-        let cost = u128::from(used) * price + self.l1_fee;
+        let cost = u128::from(used) * price + self.l1_fee + self.operator_charge(used);
         let balance = self.eth.entry(tx.from).or_default();
         *balance = balance.saturating_sub(cost);
         *self.numbers.entry(tx.from).or_default() += 1;
@@ -694,7 +712,10 @@ fn refusal(message: &str) -> Say {
 fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Say {
     let address = |v: &Value| Address(unhex(v.as_str().unwrap()).try_into().unwrap());
     let hash = |v: &Value| -> Hash { unhex(v.as_str().unwrap()).try_into().unwrap() };
-    let head = chain.head.saturating_sub(faults.lag);
+    let chain_head = chain.head;
+    let head = chain_head.saturating_sub(faults.lag);
+    // The head's timestamp: two seconds a block, and as stale as the provider is.
+    let time = |number: u64| now() - 2 * (chain_head - number).min(faults.lag) - faults.stale;
     Say::Result(match method {
         "eth_chainId" => quantity(CHAIN_ID),
         "eth_getBlockByNumber" => {
@@ -705,7 +726,7 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
             };
             json!({
                 "number": quantity(number),
-                "timestamp": quantity(now() - 2 * (chain.head - number).min(faults.lag) - faults.stale),
+                "timestamp": quantity(time(number)),
                 "baseFeePerGas": quantity(faults.base_fee.unwrap_or(chain.base_fee)),
             })
         }
@@ -752,12 +773,24 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
                 (TOKEN, [0xe9, 0x4a, 0x01, 0x02]) => {
                     word(u128::from(chain.used.contains(&(holder(0), arg(1)))))
                 }
-                (TOKEN, _) => match chain.transfer(&data) {
-                    Ok(_) => Value::String("0x".to_owned()),
-                    Err(why) => {
-                        return Say::Error(3, format!("execution reverted: {why}"));
+                (TOKEN, _) => {
+                    let outcome = chain.transfer(&data, time(head));
+                    let needed = if outcome.is_ok() {
+                        TRANSFER_GAS
+                    } else {
+                        REVERT_GAS
+                    };
+                    let gas = params[0]["gas"].as_str();
+                    if gas.is_some_and(|g| u64::from_str_radix(&g[2..], 16).unwrap() < needed) {
+                        return refusal("out of gas");
                     }
-                },
+                    match outcome {
+                        Ok(_) => Value::String("0x".to_owned()),
+                        Err(why) => {
+                            return Say::Error(3, format!("execution reverted: {why}"));
+                        }
+                    }
+                }
                 (Address(ORACLE), [0xf1, 0xc7, 0xa5, 0x8b]) => word(chain.l1_fee),
                 (Address(ORACLE), [0x27, 0x5a, 0xed, 0xd2]) => word(chain.operator_fee),
                 // No code there.
