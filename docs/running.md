@@ -4492,8 +4492,11 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 Changes an operator can notice after an upgrade, newest first.
 
-- **A paid page is free to fetch again for 10 minutes, and a slow payment is no longer lost (after
-  0.12.0).** On by default for every `[x402]` section; see
+- **`anvil-pay`, a payment helper of your own (0.13.0).** A second program, off unless you install
+  it and set `facilitator = "unix:/absolute/path"`; for the test network only. See
+  [anvil-pay.md](anvil-pay.md).
+- **A paid page is free to fetch again for 10 minutes, and a slow payment is no longer lost
+  (0.13.0).** On by default for every `[x402]` section; see
   [Pending and repeated payments](#pending-and-repeated-payments). What you can notice:
   - **A new answer while a payment is unresolved**, with `Retry-After: 5`: to x402 a `402` with no
     offer, to a `Payment` client a `500`.

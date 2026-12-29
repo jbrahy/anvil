@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-capacity"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "libc",
  "tracing",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-config"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "rustix",
  "serde",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-h1"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-message",
  "bytes",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-message"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-policy",
  "http",
@@ -71,12 +71,17 @@ dependencies = [
 
 [[package]]
 name = "anvil-pay"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
+ "anvil-sandbox",
  "anvil-x402",
  "getrandom 0.4.3",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "k256",
+ "nix",
  "rustls",
  "serde_json",
  "sha3",
@@ -87,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-peers"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-policy",
  "anvil-stick",
@@ -102,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-policy"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-config",
  "anvil-stick",
@@ -121,15 +126,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-sandbox"
+version = "0.13.0"
+dependencies = [
+ "caps",
+ "landlock",
+ "libc",
+ "rustix",
+ "seccompiler",
+]
+
+[[package]]
 name = "anvil-stick"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "anvil-tls"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-policy",
  "arc-swap",
@@ -144,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-x402"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anvil-capacity",
  "aws-lc-rs",
@@ -301,6 +317,15 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "caps"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd1ddba47aba30b6a889298ad0109c3b8dcb0e8fc993b459daa7067d46f865e0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "cc"
@@ -565,6 +590,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,6 +802,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -845,6 +891,17 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror",
 ]
 
 [[package]]
@@ -1286,6 +1343,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1403,6 +1469,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
@@ -1545,6 +1621,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
